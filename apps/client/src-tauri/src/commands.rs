@@ -77,6 +77,13 @@ fn settings(k: &str, input: &V) -> V {
     }
     result
 }
+
+fn read_typography(p: &Partition) -> Result<V> {
+    // Stored preferences can predate the paragraph and pixel margin controls.
+    let saved = get(p, "typography", V::Null)?;
+    Ok(settings("typography", &saved))
+}
+
 fn lock_config(input: &V) -> V {
     let mut config = settings("lock", input);
     config["biometricSupported"] = json!(false);
@@ -212,10 +219,8 @@ impl Client {
                     self.shelf(Some(&ids))
                 }
             }
-            "prefs_get_appearance" | "prefs_get_typography" => {
-                let key = &name[10..];
-                get(p, key, defaults(key))
-            }
+            "prefs_get_appearance" => get(p, "appearance", defaults("appearance")),
+            "prefs_get_typography" => read_typography(p),
             "prefs_save_appearance" | "prefs_save_typography" => {
                 let key = &name[11..];
                 set(p, key, &settings(key, &a["prefs"]))?;
@@ -511,4 +516,28 @@ impl Client {
             _ => remote::execute(self, name, a, app),
         }
     }
+}
+
+#[test]
+fn typography_adds_missing_defaults_without_overwriting_saved_spacing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p = Partition::open(dir.path(), "device")?;
+    prepare(&p)?;
+    assert_eq!(read_typography(&p)?, defaults("typography"));
+
+    let legacy = json!({"marginPreset":"wide","lineHeight":2.08,"fontKey":"wenkai"});
+    set(&p, "typography", &legacy)?;
+    let mut prefs = read_typography(&p)?;
+    assert_eq!(prefs["paragraphGap"], 0.9);
+    assert_eq!(prefs["marginPx"], 0);
+    assert_eq!(prefs["marginPreset"], "wide");
+    assert_eq!(prefs["lineHeight"], 2.08);
+    assert_eq!(prefs["fontKey"], "wenkai");
+    assert_eq!(get(&p, "typography", V::Null)?, legacy);
+
+    prefs["paragraphGap"] = json!(0);
+    prefs["marginPx"] = json!(31);
+    set(&p, "typography", &prefs)?;
+    assert_eq!(read_typography(&p)?, prefs);
+    Ok(())
 }
