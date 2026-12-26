@@ -167,7 +167,7 @@ export function NoteQuickEditor({
     <dialog
       ref={dialogRef}
       aria-label={isCoReading ? "写共读批注" : "写笔记"}
-      className="fixed inset-0 z-50 m-0 flex max-h-none max-w-none items-end justify-center border-0 bg-transparent p-0 sm:items-center sm:p-4"
+      className="fixed inset-0 z-50 m-0 flex h-full max-h-none w-full max-w-none items-end justify-center border-0 bg-transparent p-0 sm:items-center sm:p-4"
       style={{ paddingBottom: "var(--ps-ime-bottom)" }}
       onKeyDown={onDialogKeyDown}
       onCancel={(event) => {
