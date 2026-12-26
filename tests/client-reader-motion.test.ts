@@ -5,7 +5,7 @@ import {
   linePitch,
   marginOf,
   matchingPreset,
-  snapToPreset,
+  sliderValue,
   SPACING_PRESETS,
   SPACING_RANGE,
 } from "../apps/client/src/reader/spacing";
@@ -66,9 +66,18 @@ describe("reader spacing", () => {
   });
 
   it("settles on a nearby preset without swallowing the values between", () => {
-    expect(snapToPreset("lineHeight", 1.86)).toBe(1.85);
-    expect(snapToPreset("lineHeight", 1.78)).toBe(1.78);
-    expect(snapToPreset("marginPx", 30)).toBe(30);
+    expect(sliderValue("lineHeight", 1.86, true)).toBe(1.85);
+    expect(sliderValue("lineHeight", 1.78, true)).toBe(1.78);
+    expect(sliderValue("marginPx", 30, true)).toBe(30);
+  });
+
+  it("can step away from every line-height preset with the keyboard", () => {
+    for (const preset of SPACING_PRESETS) {
+      for (const direction of [-1, 1]) {
+        const next = preset.lineHeight + direction * SPACING_RANGE.lineHeight.step;
+        expect(sliderValue("lineHeight", next, false)).toBe(next);
+      }
+    }
   });
 
   it("opens long lines, closes short ones and gives Latin text less leading", () => {

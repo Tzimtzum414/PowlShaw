@@ -29,8 +29,9 @@ export function matchingPreset(prefs: ReaderTypographyPrefs) {
   );
 }
 
-/** 拖到某一档附近时轻轻吸住，方便回到推荐值。 */
-export function snapToPreset(field: keyof Spacing, value: number) {
+/** 只在拖动时吸附，键盘与辅助设备每次都能按原生步长调节。 */
+export function sliderValue(field: keyof Spacing, value: number, dragging: boolean) {
+  if (!dragging) return value;
   const { min, max } = SPACING_RANGE[field];
   const near = SPACING_PRESETS.find(
     (preset) => Math.abs(preset[field] - value) <= (max - min) * 0.018,

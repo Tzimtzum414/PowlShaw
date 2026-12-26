@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
 import type { ReaderTypographyPrefs } from "@/ports/types";
-import { marginOf, matchingPreset, snapToPreset, SPACING_PRESETS, SPACING_RANGE } from "./spacing";
+import { marginOf, matchingPreset, sliderValue, SPACING_PRESETS, SPACING_RANGE } from "./spacing";
 
 type Field = keyof typeof SPACING_RANGE;
 type Patch = Partial<ReaderTypographyPrefs>;
@@ -27,7 +27,7 @@ function SpacingSlider({
   const { min, max, step } = SPACING_RANGE[field];
   const percent = (at: number) => ((Math.min(max, Math.max(min, at)) - min) / (max - min)) * 100;
   const commit = useEffectEvent(() =>
-    onCommit({ [field]: snapToPreset(field, input.current!.valueAsNumber) }),
+    onCommit({ [field]: sliderValue(field, input.current!.valueAsNumber, active) }),
   );
   useEffect(() => {
     // 原生 change 只在松手或按键后触发一次，正好用来保存；拖动途中只预览。
@@ -37,9 +37,9 @@ function SpacingSlider({
     return () => el.removeEventListener("change", save);
   }, []);
   useEffect(() => {
-    if (!active || !live) return;
+    if (!active) return;
     // 拖动时面板让开，只留手里这一根，整页正文都能看见。
-    const panel = input.current?.closest<HTMLElement>('[role="dialog"]');
+    const panel = live ? input.current?.closest<HTMLElement>('[role="dialog"]') : null;
     panel?.setAttribute("data-adjusting", "");
     const end = (event: Event) => {
       // 手势被系统接走时不会有 change，按当前位置收尾。
@@ -76,7 +76,7 @@ function SpacingSlider({
           style={{ "--range-pct": `${percent(value)}%` } as CSSProperties}
           onPointerDown={() => setActive(true)}
           onChange={(event) =>
-            onPreview({ [field]: snapToPreset(field, event.currentTarget.valueAsNumber) })
+            onPreview({ [field]: sliderValue(field, event.currentTarget.valueAsNumber, active) })
           }
         />
       </span>
