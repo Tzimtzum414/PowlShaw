@@ -186,7 +186,6 @@ export function NoteQuickEditor({
       ref={dialogRef}
       aria-label={isCoReading ? "写共读批注" : "写笔记"}
       className="fixed inset-0 z-50 m-0 flex h-full max-h-none w-full max-w-none items-end justify-center border-0 bg-transparent p-0 sm:items-center sm:p-4"
-      style={{ paddingBottom: "var(--ps-ime-bottom)" }}
       onKeyDown={onDialogKeyDown}
       onCancel={(event) => {
         event.preventDefault();
@@ -203,7 +202,10 @@ export function NoteQuickEditor({
       <div
         ref={sheet}
         className="reader-note ps-surface-mist relative z-10 w-full max-w-[540px] rounded-t-[var(--ps-radius-drawer)] border border-b-0 border-[var(--ps-border-card-strong)] p-4 shadow-[var(--ps-shadow-float)] sm:rounded-[var(--ps-radius-modal)] sm:border-b"
-        style={{ paddingBottom: "calc(16px + var(--ps-safe-bottom))" }}
+        style={{
+          marginBottom: "var(--ps-ime-bottom)",
+          paddingBottom: "calc(16px + var(--ps-safe-bottom))",
+        }}
       >
         {error && (
           <p role="alert" className="ps-ui-label mb-2 text-[var(--accent-vermilion-ink)]">
