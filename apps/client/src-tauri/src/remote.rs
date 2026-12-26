@@ -1,8 +1,8 @@
 use crate::{State, commands::*, reader};
 use anyhow::{Context, Result, ensure};
 use ps_api_client::{
-    ApiClient, DEFAULT_BASE_URL, Grant, HttpFailure, Revision, checked_response,
-    network_error_code, normalize_base_url, read_json, send_get_with_retry,
+    ApiClient, BookState, DEFAULT_BASE_URL, Grant, HttpFailure, Revision, StatusBatch,
+    checked_response, network_error_code, normalize_base_url, read_json, send_get_with_retry,
 };
 use ps_db::Partition;
 use ps_keystore::KeyStore;
@@ -456,15 +456,14 @@ pub struct ReadingAccess {
     refresh: refresh::Queue,
     writes: Arc<std::sync::Mutex<()>>,
     sockets: HashMap<u64, std::net::TcpStream>,
+    socket_epoch: Arc<std::sync::atomic::AtomicU64>,
     next_socket: u64,
-    retry_waiter: Option<std::thread::Thread>,
     revisions: HashMap<String, u64>,
     blocked: HashMap<String, Block>,
     denial_retry: HashMap<String, u64>,
     restore_hints: HashMap<String, u64>,
     purging: HashSet<String>,
     cleanup: Option<std::sync::mpsc::Sender<Cleanup>>,
-    retry_epoch: Option<u64>,
     renew_after: i64,
 }
 
@@ -482,14 +481,6 @@ impl ReadingAccess {
         let (sender, _pending) = std::sync::mpsc::channel();
         self.cleanup = Some(sender);
         self.block(&BookIds::new(), key, 1, true)
-    }
-
-    fn begin_retry(&mut self, epoch: u64) -> bool {
-        if self.closed || self.retry_epoch.is_some_and(|prior| prior >= epoch) {
-            return false;
-        }
-        self.retry_epoch = Some(epoch);
-        true
     }
 
     pub(crate) fn denied(&self, id: &str) -> bool {
@@ -839,8 +830,9 @@ impl Client {
                     let _ = queue.send(Cleanup::Discard(active.batch));
                 }
             }
-            let sockets = std::mem::take(&mut old.sockets);
-            old.retire(&self.epoch);
+            self.epoch.fetch_add(1, SeqCst);
+            old.refresh.stop();
+            let sockets = old.retire_sockets();
             drop(old);
             shutdown_sockets(sockets);
         }
@@ -879,7 +871,7 @@ impl Client {
         self.account = Some(p);
         set(&self.personal, "scope", &json!(scope))
     }
-    fn profile(&self, profile: &V) -> Result<V> {
+    fn profile(&self, origin: &str, profile: &V) -> Result<V> {
         self.check_scope()?;
         let p = self.account.as_ref().context("login")?;
         let mut v = get(p, "session", json!({}))?;
@@ -897,7 +889,7 @@ impl Client {
                 .unwrap_or("")
         );
         v["bio"] = json!(profile["bio"].as_str().unwrap_or(""));
-        v["avatarUrl"] = public_image(&profile["avatarUrl"]);
+        v["avatarUrl"] = public_image(origin, &profile["avatarUrl"]);
         v["role"] = json!(
             profile["role"]
                 .as_str()
@@ -915,33 +907,23 @@ impl Client {
         set(p, "session", &v)?;
         Ok(v)
     }
-    fn refresh_subscription(&mut self, app: &AppHandle) {
-        if let Err(error) = self.reconcile(app) {
-            if error
-                .downcast_ref::<HttpFailure>()
-                .is_some_and(|e| !e.rate_limited() && e.status.as_u16() == 401)
-            {
-                let _ = self.expire_current(app);
-                return;
-            }
-            // A failed status request must not cancel a working subscription.
-            self.schedule_retry(app);
-        }
-    }
-    fn schedule_retry(&self, app: &AppHandle) {
-        let epoch = self.epoch.load(SeqCst);
-        if self.reconciler.lock().unwrap().begin_retry(epoch) {
-            let active = self.epoch.clone();
-            let app = app.clone();
-            std::thread::spawn(move || retry(&app, &active, epoch));
-        }
-    }
     // A foreground check can overlap session verification. Debounce renewals
     // at the account boundary and commit their results only to the issuing session.
-    pub fn foreground(&mut self, app: &AppHandle) {
-        if self.renew_foreground(app).is_ok() {
-            self.refresh_subscription(app);
+    fn refresh_subscription(&mut self, app: &AppHandle, foreground: bool) -> Result<()> {
+        self.renew_foreground(app)?;
+        let result = self.reconcile(app);
+        if let Err(error) = &result
+            && error
+                .downcast_ref::<HttpFailure>()
+                .is_some_and(|e| !e.rate_limited() && e.status.as_u16() == 401)
+        {
+            self.expire_current(app)?;
         }
+        // Timed fallback must not also poll the progress/bookmark endpoints.
+        if foreground && result.is_ok() {
+            crate::reading_sync::schedule(self, None);
+        }
+        result
     }
 
     fn renew_foreground(&mut self, app: &AppHandle) -> Result<()> {
@@ -998,7 +980,6 @@ impl Client {
                     .is_some_and(HttpFailure::rate_limited) =>
             {
                 self.defer_status(&e);
-                self.schedule_retry(app);
                 return Err(e);
             }
             Err(_) => {}
@@ -1024,7 +1005,7 @@ impl Client {
     fn defer_status(&self, error: &anyhow::Error) {
         if let Some(failure) = error
             .downcast_ref::<HttpFailure>()
-            .filter(|e| e.rate_limited())
+            .filter(|e| e.rate_limited() || e.retry_after_sec.is_some())
         {
             let until =
                 Instant::now() + Duration::from_secs(failure.retry_after_sec.unwrap_or(60).max(1));
@@ -1200,6 +1181,7 @@ impl Client {
         let (ids, refs) = status_refs(p, &self.reconciler)?;
         let ids = Arc::new(ids);
         let mut grants = Vec::new();
+        let mut missing_grant = false;
         let mut pending = Ok(());
         // A missing legacy id makes the endpoint reject the entire request.
         // Bisect just input/not-found failures, never fan out a network outage.
@@ -1252,37 +1234,40 @@ impl Client {
             {
                 pending = pending.and(self.apply_status(app, &ids, generation, state));
             }
-            grants.push(status.subscription);
+            if let Some(grant) = status.subscription {
+                grants.push(grant);
+            } else {
+                missing_grant = true;
+            }
         }
-        {
-            let mut gate = self.reconciler.lock().unwrap();
-            ensure!(
-                !gate.closed && self.epoch.load(SeqCst) == generation,
-                "session changed"
-            );
-            ensure!(
-                gate.downloads.keys().all(|key| ids.contains_key(key)),
-                "download started during refresh"
-            );
-            let sockets = std::mem::take(&mut gate.sockets);
-            gate.retire(&self.epoch);
-            drop(gate);
-            shutdown_sockets(sockets);
-        }
+        let sockets = self.reconciler.lock().unwrap().finish_reconcile(
+            &self.epoch,
+            generation,
+            &ids,
+            missing_grant,
+        )?;
+        shutdown_sockets(sockets);
         for grant in grants {
             self.subscribe(app, grant, ids.clone());
-        }
-        if pending.is_err() {
-            self.schedule_retry(app);
-        } else {
-            crate::reading_sync::schedule(self, None);
         }
         pending
     }
 
+    fn watch_download(&self, app: &AppHandle, grant: Option<Grant>, ids: Arc<BookIds>) {
+        if let Some(grant) = grant {
+            self.subscribe(app, grant, ids);
+        } else {
+            self.reconciler
+                .lock()
+                .unwrap()
+                .poll_after(app, &self.reconciler, Instant::now());
+        }
+    }
+
     fn subscribe(&self, app: &AppHandle, grant: Grant, ids: Arc<BookIds>) {
         let app = app.clone();
-        let active = self.epoch.clone();
+        let checked = Instant::now();
+        let active = self.reconciler.lock().unwrap().socket_epoch.clone();
         let epoch = active.load(SeqCst);
         let reconciler = self.reconciler.clone();
         let host = self.host.clone();
@@ -1361,8 +1346,9 @@ impl Client {
                 }
                 Ok(())
             })();
-            if active.load(SeqCst) == epoch && reconciler.lock().unwrap().begin_retry(epoch) {
-                retry(&app, &active, epoch);
+            let mut gate = reconciler.lock().unwrap();
+            if active.load(SeqCst) == epoch {
+                gate.poll_after(&app, &reconciler, checked);
             }
         });
     }
@@ -1422,32 +1408,6 @@ fn shutdown_sockets(sockets: HashMap<u64, std::net::TcpStream>) {
     }
 }
 
-fn retry(app: &AppHandle, active: &std::sync::atomic::AtomicU64, epoch: u64) {
-    let mut delay = 1;
-    while active.load(SeqCst) == epoch {
-        let Ok(session) = app.state::<State>().local(|c| Ok(c.reconciler.clone())) else {
-            return;
-        };
-        let wait = {
-            let mut gate = session.lock().unwrap();
-            if gate.closed || active.load(SeqCst) != epoch {
-                return;
-            }
-            gate.retry_waiter = Some(std::thread::current());
-            let cooldown = gate
-                .status_retry_at
-                .map(|t| t.saturating_duration_since(Instant::now()))
-                .unwrap_or_default();
-            Duration::from_secs(delay).max(cooldown)
-        };
-        std::thread::park_timeout(wait);
-        if active.load(SeqCst) != epoch {
-            return;
-        }
-        refresh_later(app, &session, true);
-        delay = (delay * 2).min(60);
-    }
-}
 fn invalidate(app: &AppHandle, ids: &BookIds, reference: &str, status: &str) {
     let (id, slug) = ids
         .get(reference)
@@ -1461,14 +1421,38 @@ fn invalidate(app: &AppHandle, ids: &BookIds, reference: &str, status: &str) {
         );
     }
 }
-fn public_image(value: &V) -> V {
-    match value.as_str() {
-        Some(path) if path.starts_with('/') && !path.starts_with("//") && !path.contains('\\') => {
-            json!(format!("https://powlshaw.com{path}"))
-        }
-        Some(path) if path.starts_with("https://powlshaw.com/") => value.clone(),
-        _ => V::Null,
+// The API client supplies a normalized HTTPS origin. Only remap absolute
+// images from that origin or the canonical site, never arbitrary hosts.
+fn public_image(origin: &str, value: &V) -> V {
+    let Some(raw) = value.as_str() else {
+        return V::Null;
+    };
+    let path = raw
+        .strip_prefix(origin)
+        .filter(|p| p.starts_with('/'))
+        .or_else(|| raw.strip_prefix(DEFAULT_BASE_URL))
+        .unwrap_or(raw);
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return V::Null;
     }
+    let route = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if route.contains("%2f")
+        || route.contains("%5c")
+        || route
+            .split('/')
+            .any(|part| matches!(part.replace("%2e", ".").as_str(), "." | ".."))
+    {
+        return V::Null;
+    }
+    json!(format!("{origin}{path}"))
 }
 
 fn co_reading_html(ch: &V) -> Result<String> {
@@ -1535,7 +1519,7 @@ fn profile_update(
                 .send()?,
         )?;
     }
-    c.current(app, |live| live.profile(&p))
+    c.current(app, |live| live.profile(api.base_url(), &p))
 }
 
 // One durable marker per account/book/batch. Every file is discoverable by
@@ -1605,6 +1589,22 @@ impl DownloadStage {
     }
 
     fn validate(&self, gate: &ReadingAccess) -> Result<()> {
+        // Push or a poll can cancel the stage before the final status read.
+        if let Some(block) = gate.blocked.get(&self.book) {
+            let code = if block.taken_down {
+                "taken_down"
+            } else {
+                "forbidden"
+            };
+            return Err(ApiError(code.into()).into());
+        }
+        if gate
+            .revisions
+            .get(&self.book)
+            .is_some_and(|&current| current > self.revision)
+        {
+            return Err(ApiError("revision_conflict".into()).into());
+        }
         gate.check_revision(&self.scope, &self.book, self.revision)?;
         ensure!(
             !gate.denied(&self.book)
@@ -1787,6 +1787,81 @@ fn download_covers(
     Ok(variants)
 }
 
+fn authorize_download(
+    batch: StatusBatch,
+    expected: &Revision,
+    apply: impl FnOnce(&BookState) -> Result<()>,
+) -> Result<(BookState, Option<Grant>)> {
+    let mut books = batch.books.into_iter();
+    let state = books.next().context("book status")?;
+    ensure!(
+        books.next().is_none() && state.book_ref == expected.book_ref,
+        ApiError("revision_conflict".into())
+    );
+    // Always apply authoritative denials, including cleanup of a partial book.
+    let applied = apply(&state);
+    let reason = if state.status == "taken_down" {
+        "taken_down"
+    } else if state.enrolled == Some(false) {
+        "not_enrolled"
+    } else if !state.can_read || state.enrolled != Some(true) {
+        "forbidden"
+    } else if state.revision != expected.revision {
+        "revision_conflict"
+    } else {
+        applied?;
+        return Ok((state, batch.subscription));
+    };
+    Err(ApiError(reason.into()).into())
+}
+
+// Keep transport details for the retry decision. The download UI has a single
+// network message, while the origin probe still distinguishes DNS and TLS.
+fn download_error(error: anyhow::Error) -> anyhow::Error {
+    let error = public_error(error);
+    if error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|code| matches!(code.0.as_str(), "dns" | "tls"))
+    {
+        return ApiError("network_error".into()).into();
+    }
+    error
+}
+
+fn transient_download_error(error: &anyhow::Error) -> bool {
+    if let Some(http) = error.downcast_ref::<HttpFailure>() {
+        return matches!(http.status.as_u16(), 408 | 502..=504)
+            && !http.rate_limited()
+            && !matches!(
+                http.code.as_str(),
+                "taken_down" | "forbidden" | "not_enrolled" | "unauthorized"
+            );
+    }
+    matches!(
+        network_error_code(error),
+        Some("network_error" | "timeout" | "dns")
+    )
+}
+
+// Only manifest and chapter POSTs are replayable here. Rebuild the request
+// after each delay so a cancelled stage never starts another attempt.
+fn retry_book_read(mut read: impl FnMut() -> Result<V>) -> Result<V> {
+    for delay in [350, 900] {
+        match read() {
+            Err(error)
+                if transient_download_error(&error)
+                    && error
+                        .downcast_ref::<HttpFailure>()
+                        .is_none_or(|http| http.retry_after_sec.is_none()) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    read()
+}
+
 fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Result<V> {
     let info = request(api, "GET", "reading/overview", json!({"bookSlug":slug}))?;
     let reference = text(&info, "bookRef")?;
@@ -1805,41 +1880,37 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
         book_ref: reference.into(),
         revision,
     }];
-    // A first download has no local_books row and no subscription yet. Get
-    // its grant before streaming content, then recheck before installing.
+    // Check access before streaming and again before installing. Push is optional.
     let generation = c.epoch.load(SeqCst);
-    let initial = c.reading_status(api, &revisions)?;
-    let state = initial.books.first().context("book status")?;
-    c.apply_status(app, &ids, generation, state)?;
-    ensure!(
-        state.can_read && state.enrolled == Some(true) && state.revision == revision,
-        "book unavailable"
-    );
+    let (_, grant) =
+        authorize_download(c.reading_status(api, &revisions)?, &revisions[0], |state| {
+            c.apply_status(app, &ids, generation, state)
+                .inspect_err(|_| refresh_later(app, &c.reconciler, true))
+        })?;
     let stage = DownloadStage::begin(account, &c.reconciler, reference, slug, revision)?;
-    c.subscribe(app, initial.subscription, ids.clone());
+    c.watch_download(app, grant, ids.clone());
     let reading = account.dir.join("reading");
+    let page = |args: V| -> Result<V> {
+        let data = retry_book_read(|| {
+            stage.check()?;
+            request(api, "POST", "reading/book", args.clone())
+        })?;
+        stage.check()?;
+        ensure!(
+            data["bookRef"] == reference && data["contentRevision"] == revision,
+            ApiError("revision_conflict".into())
+        );
+        Ok(data)
+    };
     let mut size = 0;
     loop {
-        stage.check()?;
-        let manifest = request(
-            api,
-            "POST",
-            "reading/book",
-            json!({"kind":"manifest","bookSlug":slug,"cursor":cursor,"limit":100}),
-        )?;
-        stage.check()?;
-        ensure!(manifest["bookRef"] == reference && manifest["contentRevision"] == revision);
+        let manifest =
+            page(json!({"kind":"manifest","bookSlug":slug,"cursor":cursor,"limit":100}))?;
         cover = cover.or_else(|| manifest["coverMediaRef"].as_str().map(str::to_owned));
         for item in manifest["items"].as_array().context("manifest")? {
-            stage.check()?;
-            let ch = request(
-                api,
-                "POST",
-                "reading/book",
+            let ch = page(
                 json!({"kind":"chapter","bookSlug":slug,"chapterIndex":item["chapterIndex"],"contentRevision":revision}),
             )?;
-            stage.check()?;
-            ensure!(ch["bookRef"] == reference && ch["contentRevision"] == revision);
             cover = cover.or_else(|| ch["coverMediaRef"].as_str().map(str::to_owned));
             let html = co_reading_html(&ch)?;
             for (index, media) in ch["mediaRefs"]
@@ -1903,21 +1974,21 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
     );
     let variants = if let Some(media) = cover.or(first_image) {
         let dir = c.account.as_ref().context("account")?.dir.join("covers");
-        download_covers(api, &stage, &dir, slug, &media)?
+        match download_covers(api, &stage, &dir, slug, &media) {
+            Err(error) if transient_download_error(&error) => Vec::new(),
+            result => result?,
+        }
     } else {
         Vec::new()
     };
     // Authorize after every body and derivative has arrived, before switching the local revision.
     stage.check()?;
     let generation = c.epoch.load(SeqCst);
-    let status = c.reading_status(api, &revisions)?;
-    let live = status.books.first().context("book status")?;
-    if let Err(error) = c.apply_status(app, &ids, generation, live) {
-        c.schedule_retry(app);
-        return Err(error);
-    }
-    ensure!(live.can_read, "book unavailable");
-    ensure!(live.book_ref == reference && live.revision == revision && live.enrolled == Some(true));
+    let (live, grant) =
+        authorize_download(c.reading_status(api, &revisions)?, &revisions[0], |state| {
+            c.apply_status(app, &ids, generation, state)
+                .inspect_err(|_| refresh_later(app, &c.reconciler, true))
+        })?;
     stage.check()?;
     c.current(app, |live| {
         live.close_book(reference);
@@ -1994,9 +2065,8 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
         gate.revisions.insert(reference.into(), revision);
         c.host.authorize_after_reconciliation(reference);
     }
-    // local_books is the durable startup queue. Use the grant immediately,
-    // before any fallible file cleanup or the second authenticated status read.
-    c.subscribe(app, status.subscription, ids);
+    // Install monitoring before any fallible cleanup, then refresh all batches.
+    c.watch_download(app, grant, ids);
     if std::fs::remove_file(&stage.marker).is_err()
         && let Some(queue) = &c.reconciler.lock().unwrap().cleanup
     {
@@ -2007,7 +2077,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
     crate::reading_sync::schedule(c, Some(reference));
     Ok(V::Null)
 }
-fn bubble(b: &V, book: &str, index: u64) -> V {
+fn bubble(origin: &str, b: &V, book: &str, index: u64) -> V {
     let revision = b["revision"].as_u64();
     let is_withdrawn_placeholder = revision == Some(2) || b["noteText"] == "[批注已撤回]";
     let mut row = json!({
@@ -2023,7 +2093,7 @@ fn bubble(b: &V, book: &str, index: u64) -> V {
         "body": b["noteText"],
         "isWithdrawnPlaceholder": is_withdrawn_placeholder,
         "authorName": b["displayName"],
-        "authorAvatarUrl": public_image(&b["authorAvatarUrl"]),
+        "authorAvatarUrl": public_image(origin, &b["authorAvatarUrl"]),
         "isMine": b["isMine"].as_bool().unwrap_or(false),
         "authorFilterKey": b["readerRef"],
         "visibility": if b["visibility"] == "private_self" { "private_self" } else { "public" },
@@ -2102,7 +2172,7 @@ fn remember_essay(p: Option<&Partition>, book: &str, data: &V) -> Result<()> {
     Ok(())
 }
 
-fn essay(e: &V, book: &str) -> V {
+fn essay(origin: &str, e: &V, book: &str) -> V {
     let blocks = e["blocks"]
         .as_array()
         .filter(|blocks| !blocks.is_empty())
@@ -2117,7 +2187,7 @@ fn essay(e: &V, book: &str) -> V {
                 .join("\n")
         },
     );
-    json!({"id":e["essayRef"],"bookId":book,"title":e["title"],"authorSlug":e["authorSlug"],"revision":e["revision"],"visibility":e["visibility"],"authorName":e.get("authorName").unwrap_or(&e["authorSlug"]),"authorAvatarUrl":public_image(&e["authorAvatarUrl"]),"excerpt":e["excerpt"].as_str().map(str::to_owned).unwrap_or_else(||body.chars().take(100).collect::<String>()),"body":body,"blocks":blocks,"hasSpoilerWarning":e["hasSpoilerWarning"],"quoteCountChars":e.get("quoteCountChars").unwrap_or(&e["quotedOriginalWordsCount"]),"updatedAt":e["updatedAt"]})
+    json!({"id":e["essayRef"],"bookId":book,"title":e["title"],"authorSlug":e["authorSlug"],"revision":e["revision"],"visibility":e["visibility"],"authorName":e.get("authorName").unwrap_or(&e["authorSlug"]),"authorAvatarUrl":public_image(origin, &e["authorAvatarUrl"]),"excerpt":e["excerpt"].as_str().map(str::to_owned).unwrap_or_else(||body.chars().take(100).collect::<String>()),"body":body,"blocks":blocks,"hasSpoilerWarning":e["hasSpoilerWarning"],"quoteCountChars":e.get("quoteCountChars").unwrap_or(&e["quotedOriginalWordsCount"]),"updatedAt":e["updatedAt"]})
 }
 
 fn salon_list_query(a: &V) -> V {
@@ -2432,36 +2502,39 @@ fn salon_detail(post: &str, mut cursor: V, mut fetch: impl FnMut(V) -> Result<V>
     Ok(detail)
 }
 
-fn published_salon(post: &V, input: &V, user: &V, refreshed: Result<V>) -> V {
+fn published_salon(origin: &str, post: &V, input: &V, user: &V, refreshed: Result<V>) -> V {
     if let Ok(row) = refreshed
         && row["postRef"] == post["id"]
     {
-        return salon(&row);
+        return salon(origin, &row);
     }
     // The write receipt is authoritative. A failed GET must never send the
     // composer down its publish-again path. Only include submitted plain text.
-    let mut row = salon(&json!({
-        "postRef": post["id"],
-        "kind": input["kind"].as_str().unwrap_or("note"),
-        "title": input["title"],
-        "bodyMarkdown": input["body"],
-        "author": user["displayName"],
-        "authorAvatarUrl": user["avatarUrl"],
-        "visibility": input["visibility"],
-        "isPublic": input["isPublic"],
-        "sourceWorkPublic": input["sourceWorkPublic"],
-        "createdAt": now()
-    }));
+    let mut row = salon(
+        origin,
+        &json!({
+            "postRef": post["id"],
+            "kind": input["kind"].as_str().unwrap_or("note"),
+            "title": input["title"],
+            "bodyMarkdown": input["body"],
+            "author": user["displayName"],
+            "authorAvatarUrl": user["avatarUrl"],
+            "visibility": input["visibility"],
+            "isPublic": input["isPublic"],
+            "sourceWorkPublic": input["sourceWorkPublic"],
+            "createdAt": now()
+        }),
+    );
     row["refreshPending"] = json!(true);
     row
 }
 
-fn salon(v: &V) -> V {
+fn salon(origin: &str, v: &V) -> V {
     let replies = v["replies"]["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|r| json!({"id": r["replyRef"], "parentRef": r["parentRef"], "authorName": r["author"], "authorAvatarUrl": public_image(&r["authorAvatarUrl"]), "body": r["bodyMarkdown"], "createdAt": r["createdAt"]}))
+        .map(|r| json!({"id": r["replyRef"], "parentRef": r["parentRef"], "authorName": r["author"], "authorAvatarUrl": public_image(origin, &r["authorAvatarUrl"]), "body": r["bodyMarkdown"], "createdAt": r["createdAt"]}))
         .collect::<Vec<_>>();
     let body = v["bodyMarkdown"]
         .as_str()
@@ -2481,7 +2554,7 @@ fn salon(v: &V) -> V {
         .chars()
         .take(120)
         .collect::<String>();
-    json!({"id": v["postRef"], "kind": v["kind"], "title": v["title"].as_str().unwrap_or(""), "summary": summary, "body": body, "sanitizedHtml": v["sanitizedHtml"], "authorName": v["author"], "authorAvatarUrl": public_image(&v["authorAvatarUrl"]), "categoryLabel": category, "prefixTag": v["prefixTag"], "folioType": v["folioType"], "workSlug": v["workSlug"], "quoteText": v["quoteText"], "sourceWork": v["sourceWork"], "linkedWorks": v["linkedWorks"], "visibility": v["visibility"], "isPublic": v["isPublic"], "sourceWorkPublic": v["sourceWorkPublic"].as_bool().or_else(|| v["sourceWork"]["isPublic"].as_bool()), "publishedMonth": v["publishedMonth"], "likeCount": v["likeCount"].as_u64().unwrap_or(0), "viewerLiked": v["viewerLiked"].as_bool().unwrap_or(false), "replyCount": v["replyCount"].as_u64().unwrap_or(replies.len() as u64), "pinned": v["pinned"].as_bool().unwrap_or(false), "createdAt": v["createdAt"], "lastReplyAt": v["lastReplyAt"], "replies": replies, "repliesNextCursor": v["replies"]["nextCursor"]})
+    json!({"id": v["postRef"], "kind": v["kind"], "title": v["title"].as_str().unwrap_or(""), "summary": summary, "body": body, "sanitizedHtml": v["sanitizedHtml"], "authorName": v["author"], "authorAvatarUrl": public_image(origin, &v["authorAvatarUrl"]), "categoryLabel": category, "prefixTag": v["prefixTag"], "folioType": v["folioType"], "workSlug": v["workSlug"], "quoteText": v["quoteText"], "sourceWork": v["sourceWork"], "linkedWorks": v["linkedWorks"], "visibility": v["visibility"], "isPublic": v["isPublic"], "sourceWorkPublic": v["sourceWorkPublic"].as_bool().or_else(|| v["sourceWork"]["isPublic"].as_bool()), "publishedMonth": v["publishedMonth"], "likeCount": v["likeCount"].as_u64().unwrap_or(0), "viewerLiked": v["viewerLiked"].as_bool().unwrap_or(false), "replyCount": v["replyCount"].as_u64().unwrap_or(replies.len() as u64), "pinned": v["pinned"].as_bool().unwrap_or(false), "createdAt": v["createdAt"], "lastReplyAt": v["lastReplyAt"], "replies": replies, "repliesNextCursor": v["replies"]["nextCursor"]})
 }
 fn sanitize_editorial_html(raw: &str) -> String {
     let mut marked = raw.to_owned();
@@ -2704,7 +2777,7 @@ fn circle_activity(v: &V) -> &str {
         .unwrap_or_default()
 }
 
-fn feed(v: &V) -> V {
+fn feed(origin: &str, v: &V) -> V {
     let e = &v["excerpt"];
     let l = &v["list"];
     let entry_id = format!(
@@ -2712,11 +2785,11 @@ fn feed(v: &V) -> V {
         v["kind"].as_str().unwrap_or("excerpt"),
         v["entityRef"].as_str().unwrap_or_default()
     );
-    let mut item = json!({"id":entry_id,"authorName":v["author"],"authorAvatarUrl":public_image(&v["authorAvatarUrl"]),"bookCoverUrl":public_image(&v["bookCoverUrl"]),"createdAt":v["createdAt"],"likeCount":v["likeCount"].as_u64().unwrap_or(0),"viewerLiked":v["viewerLiked"].as_bool().unwrap_or(false),"replyCount":v["replyCount"].as_u64().unwrap_or(0),"replies":v["replies"].as_array().cloned().unwrap_or_default()});
+    let mut item = json!({"id":entry_id,"authorName":v["author"],"authorAvatarUrl":public_image(origin, &v["authorAvatarUrl"]),"bookCoverUrl":public_image(origin, &v["bookCoverUrl"]),"createdAt":v["createdAt"],"likeCount":v["likeCount"].as_u64().unwrap_or(0),"viewerLiked":v["viewerLiked"].as_bool().unwrap_or(false),"replyCount":v["replyCount"].as_u64().unwrap_or(0),"replies":v["replies"].as_array().cloned().unwrap_or_default()});
     item["lastReplyAt"] = json!(circle_last_reply(v));
     if let Some(replies) = item["replies"].as_array_mut() {
         for reply in replies {
-            reply["authorAvatarUrl"] = public_image(&reply["authorAvatarUrl"]);
+            reply["authorAvatarUrl"] = public_image(origin, &reply["authorAvatarUrl"]);
         }
     }
     let fields = match v["kind"].as_str() {
@@ -2844,8 +2917,9 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             c.expire_current(app)?;
             return Ok(V::Null);
         };
-        return match session_profile(&client(Some(bearer), &get_api_origin(c)?)?) {
-            Ok(profile) => c.current(app, |live| live.profile(&profile)),
+        let api = client(Some(bearer), &get_api_origin(c)?)?;
+        return match session_profile(&api) {
+            Ok(profile) => c.current(app, |live| live.profile(api.base_url(), &profile)),
             Err(e) if session_denied(&e) => {
                 c.expire_current(app)?;
                 Ok(V::Null)
@@ -2859,6 +2933,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
         refresh_later(app, &c.reconciler, false);
     }
     let api = c.api()?;
+    let origin = api.base_url();
     let i = &a["input"];
     let uid = c.account.as_ref();
     let user = uid
@@ -2978,7 +3053,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                     "session",
                     &json!({"username":username}),
                 )?;
-                let session = c.profile(&profile)?;
+                let session = c.profile(api.base_url(), &profile)?;
                 refresh_later(app, &c.reconciler, true);
                 Ok(session)
             })?;
@@ -3038,7 +3113,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                 if !b["enrolled"].is_boolean() {
                     b["enrolled"] = json!(local.is_some());
                 }
-                result.push(json!({"id":key,"slug":b["bookSlug"],"editionNo":b["editionNo"],"title":b["title"],"author":b["author"],"description":b["description"],"coverUrl":public_image(&b["coverUrl"]),"coverAspectRatio":lobby_cover_ratio(&b, local),"status":if b["status"]=="concluded"{"concluded"}else{"active"},"softDeleted":b["softDeleted"],"enrolled":b["enrolled"],"enrolledCount":b["enrolledCount"],"bubbleCount":b["bubbleCount"],"essayCount":b["essayCount"],"totalChapters":b["chapterCount"],"viewerCompletedChapters":local.map_or(0,|v|v.completed_chapter_keys.len()),"viewerCurrentChapter":local.map_or(0,|v|v.current_chapter_index),"offlineCached":local.is_some_and(|v|v.offline_ready)}))
+                result.push(json!({"id":key,"slug":b["bookSlug"],"editionNo":b["editionNo"],"title":b["title"],"author":b["author"],"description":b["description"],"coverUrl":public_image(origin, &b["coverUrl"]),"coverAspectRatio":lobby_cover_ratio(&b, local),"status":if b["status"]=="concluded"{"concluded"}else{"active"},"softDeleted":b["softDeleted"],"enrolled":b["enrolled"],"enrolledCount":b["enrolledCount"],"bubbleCount":b["bubbleCount"],"essayCount":b["essayCount"],"totalChapters":b["chapterCount"],"viewerCompletedChapters":local.map_or(0,|v|v.completed_chapter_keys.len()),"viewerCurrentChapter":local.map_or(0,|v|v.current_chapter_index),"offlineCached":local.is_some_and(|v|v.offline_ready)}))
             }
             if let Some(p) = uid {
                 let mut denied = HashSet::new();
@@ -3080,7 +3155,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             post("reading/enroll", json!({"bookSlug":slug}))?;
             return Ok(V::Null);
         }
-        "reading_download_offline" => return download(c, &api, &slug, app),
+        "reading_download_offline" => return download(c, &api, &slug, app).map_err(download_error),
         "reading_list_matrix" => {
             for r in items("reading/matrix", json!({"bookSlug":slug}))? {
                 let ch = r["chapterIndex"].as_u64().unwrap_or(1).saturating_sub(1);
@@ -3099,7 +3174,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                             vec![]
                         }
                     });
-                result.push(json!({"readerFilterKey":r["readerRef"],"readerName":r["displayName"],"avatarUrl":public_image(&r["avatarUrl"]),"currentChapterIndex":ch,"completedChapterIndices":completed,"totalMinutes":r["totalMinutes"].as_u64().unwrap_or_else(||r["readingSeconds"].as_u64().unwrap_or(0)/60)}))
+                result.push(json!({"readerFilterKey":r["readerRef"],"readerName":r["displayName"],"avatarUrl":public_image(origin, &r["avatarUrl"]),"currentChapterIndex":ch,"completedChapterIndices":completed,"totalMinutes":r["totalMinutes"].as_u64().unwrap_or_else(||r["readingSeconds"].as_u64().unwrap_or(0)/60)}))
             }
         }
         "reading_list_bubbles" => {
@@ -3108,8 +3183,8 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                 json!({"bookSlug":slug,"chapterIndex":index+1}),
             )?;
             for r in rows.iter().filter(|r| r["parentRef"].is_null()) {
-                let mut v = bubble(r, book, index);
-                v["replies"]=json!(rows.iter().filter(|x| !x["parentRef"].is_null() && x.get("rootRef").unwrap_or(&x["parentRef"])==&r["bubbleRef"]).map(|x|json!({"id":x["bubbleRef"],"authorName":x["displayName"],"authorAvatarUrl":public_image(&x["authorAvatarUrl"]),"body":x["noteText"],"createdAt":x["createdAt"]})).collect::<Vec<_>>());
+                let mut v = bubble(origin, r, book, index);
+                v["replies"]=json!(rows.iter().filter(|x| !x["parentRef"].is_null() && x.get("rootRef").unwrap_or(&x["parentRef"])==&r["bubbleRef"]).map(|x|json!({"id":x["bubbleRef"],"authorName":x["displayName"],"authorAvatarUrl":public_image(origin, &x["authorAvatarUrl"]),"body":x["noteText"],"createdAt":x["createdAt"]})).collect::<Vec<_>>());
                 if let Some(p) = uid {
                     sync_like(
                         p,
@@ -3136,7 +3211,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             if let Some(p) = uid {
                 c.ensure_readable(p, book)?;
             }
-            return Ok(bubble(&row, book, index));
+            return Ok(bubble(origin, &row, book, index));
         }
         "reading_withdraw_bubble" => {
             post(
@@ -3152,7 +3227,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                 c.ensure_readable(p, reference)?;
             }
             remember_essay(uid, reference, &data)?;
-            return Ok(essay(&data, reference));
+            return Ok(essay(origin, &data, reference));
         }
         "reading_reply_bubble" => {
             post(
@@ -3192,7 +3267,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                     fetch("reading/essays/detail", json!({"essayRef":e["essayRef"]}))?
                 };
                 remember_essay(uid, book, &data)?;
-                result.push(essay(&data, book));
+                result.push(essay(origin, &data, book));
             }
         }
         "reading_save_essay" => {
@@ -3254,7 +3329,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             if let Some(p) = uid {
                 c.ensure_readable(p, book)?;
             }
-            return Ok(essay(&saved, book));
+            return Ok(essay(origin, &saved, book));
         }
         "circle_list_feed" => {
             let (mut rows, cursor) = timeline(a, circle_query(a), |q| fetch("circle/feed", q))?;
@@ -3265,7 +3340,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             }
             next_cursor = cursor;
             for row in rows {
-                let mut item = feed(&row);
+                let mut item = feed(origin, &row);
                 if let Some(p) = uid {
                     let key = format!("liked:{}", text(&item, "id")?);
                     sync_like(p, &key, &row, &mut item)?;
@@ -3323,7 +3398,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                 row["entityRef"] = l["listId"].clone();
                 row["list"] = l;
             }
-            return Ok(feed(&row));
+            return Ok(feed(origin, &row));
         }
         "circle_reply_entry" => {
             let (kind, target) = entry_target(text(a, "entryId")?);
@@ -3355,7 +3430,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             cache = metadata;
             next_cursor = cursor;
             for b in rows {
-                let mut item = salon(&b);
+                let mut item = salon(origin, &b);
                 if let Some(p) = uid {
                     let key = format!("liked:salon:{}", text(&item, "id")?);
                     sync_like(p, &key, &b, &mut item)?;
@@ -3367,7 +3442,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             let b = salon_detail(text(a, "postId")?, a["cursor"].clone(), |query| {
                 fetch("powlshaw/salon/detail", query)
             })?;
-            let mut item = salon(&b);
+            let mut item = salon(origin, &b);
             if let Some(p) = uid {
                 let key = format!("liked:salon:{}", text(&item, "id")?);
                 sync_like(p, &key, &b, &mut item)?;
@@ -3380,7 +3455,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                 json!({"title":i["title"],"bodyMarkdown":i["body"],"visibility":"public","kind":i["kind"].as_str().unwrap_or("note")}),
             )?;
             let refreshed = fetch("powlshaw/salon/detail", json!({"postRef":data["id"]}));
-            return Ok(published_salon(&data, i, &user, refreshed));
+            return Ok(published_salon(origin, &data, i, &user, refreshed));
         }
         "powlshaw_reply_salon_post" => {
             let mut body = json!({"postRef":a["postId"],"bodyMarkdown":a["body"]});
@@ -3554,6 +3629,172 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
 mod mapping_tests {
     use super::*;
 
+    fn download_batch() -> Result<StatusBatch> {
+        Ok(serde_json::from_value(json!({
+            "books": [{
+                "bookRef":"book", "status":"concluded", "revision":7,
+                "canRead":true, "enrolled":true, "softDeleted":true
+            }],
+            "subscription":null
+        }))?)
+    }
+
+    #[test]
+    fn grantless_download_survives_polling_between_authorization_and_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = ps_db::Library::open(dir.path(), "reader")?;
+        let access = SharedAccess::default();
+        let epoch = std::sync::atomic::AtomicU64::new(3);
+        let generation = epoch.load(SeqCst);
+        let expected = Revision {
+            book_ref: "book".into(),
+            revision: 7,
+        };
+        let ids = BookIds::from([("book".into(), ("book".into(), Some("slug".into())))]);
+        let mut checks = 0;
+        let mut apply = |_: &BookState| {
+            checks += 1;
+            Ok(())
+        };
+        let (_, initial) = authorize_download(download_batch()?, &expected, &mut apply)?;
+        assert!(initial.is_none());
+        let stage = DownloadStage::begin(&library.account, &access, "book", "slug", 7)?;
+        let (_, final_grant) = authorize_download(download_batch()?, &expected, &mut apply)?;
+        assert!(final_grant.is_none());
+        assert_eq!(checks, 2);
+        let mut gate = access.lock().unwrap();
+        for missing in [true, true, false] {
+            let old = gate.socket_epoch.load(SeqCst);
+            assert!(
+                gate.finish_reconcile(&epoch, generation, &ids, missing)?
+                    .is_empty()
+            );
+            assert_ne!(gate.socket_epoch.load(SeqCst), old);
+            stage.validate(&gate)?;
+            assert_eq!(epoch.load(SeqCst), generation);
+        }
+        let (cleanup, _pending) = std::sync::mpsc::channel();
+        gate.cleanup = Some(cleanup);
+        gate.block(&ids, "book", 8, true)?;
+        let error = stage.validate(&gate).unwrap_err();
+        assert_eq!(error.downcast_ref::<ApiError>().unwrap().0, "taken_down");
+        epoch.fetch_add(1, SeqCst);
+        assert!(
+            gate.finish_reconcile(&epoch, generation, &ids, true)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn download_denials_apply_status_and_expose_specific_codes() -> Result<()> {
+        let expected = Revision {
+            book_ref: "book".into(),
+            revision: 7,
+        };
+        for (code, enrolled, readable, revision) in [
+            ("taken_down", None, false, 8),
+            ("not_enrolled", Some(false), false, 7),
+            ("forbidden", Some(true), false, 7),
+            ("revision_conflict", Some(true), true, 8),
+        ] {
+            let mut batch = download_batch()?;
+            let state = &mut batch.books[0];
+            if code == "taken_down" {
+                state.status = code.into();
+                state.soft_deleted = None;
+            }
+            state.can_read = readable;
+            state.enrolled = enrolled;
+            state.revision = revision;
+            let mut applied = false;
+            let result = authorize_download(batch, &expected, |_| {
+                applied = true;
+                Ok(())
+            });
+            assert!(applied);
+            let error = result.err().context("unexpected authorization")?;
+            assert_eq!(error.downcast_ref::<ApiError>().unwrap().0, code);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn download_ipc_uses_known_network_codes_and_preserves_access_errors() {
+        for (raw, expected) in [
+            ("dns", "network_error"),
+            ("tls", "network_error"),
+            ("timeout", "timeout"),
+            ("rate_limited:30", "rate_limited:30"),
+            ("taken_down", "taken_down"),
+            ("forbidden", "forbidden"),
+        ] {
+            let error = download_error(ApiError(raw.into()).into());
+            assert_eq!(error.downcast_ref::<ApiError>().unwrap().0, expected);
+        }
+    }
+
+    #[test]
+    fn download_retries_only_transport_and_transient_gateway_failures() {
+        for (status, code, transient) in [
+            (502, "unavailable", true),
+            (503, "unavailable", true),
+            (504, "timeout", true),
+            (401, "unauthorized", false),
+            (403, "forbidden", false),
+            (410, "taken_down", false),
+            (503, "taken_down", false),
+            (429, "rate_limited", false),
+        ] {
+            let error = HttpFailure {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                code: code.into(),
+                retry_after_sec: None,
+            };
+            assert_eq!(transient_download_error(&error.into()), transient);
+        }
+        let mut attempts = 0;
+        let result = retry_book_read(|| {
+            attempts += 1;
+            Err(HttpFailure {
+                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable".into(),
+                retry_after_sec: Some(30),
+            }
+            .into())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn public_images_use_the_configured_origin_and_reject_unsafe_paths() -> Result<()> {
+        let api = client(None, "https://mirror.example.org:8443/")?;
+        let origin = api.base_url();
+        let expected = "https://mirror.example.org:8443/api/media/avatar.png?w=240";
+        for path in [
+            "/api/media/avatar.png?w=240",
+            "https://powlshaw.com/api/media/avatar.png?w=240",
+            expected,
+        ] {
+            assert_eq!(public_image(origin, &json!(path)), expected);
+        }
+        for path in [
+            "//outside.invalid/a",
+            "/\\outside.invalid/a",
+            "/api/media/../other",
+            "/api/media/%2e%2E/other",
+            "/%2foutside.invalid/a",
+            "http://powlshaw.com/api/media/a",
+            "https://powlshaw.com.invalid/a",
+            "https://mirror.example.org:8443@outside.invalid/a",
+        ] {
+            assert!(public_image(origin, &json!(path)).is_null());
+        }
+        assert!(public_image(origin, &V::Null).is_null());
+        Ok(())
+    }
+
     #[test]
     fn public_snapshots_strip_content_and_viewer_state() {
         let row = json!({"bookRef":"book", "bookSlug":"slug", "status":"recruiting",
@@ -3726,12 +3967,18 @@ mod mapping_tests {
             ("list", "list", "book_list"),
         ] {
             assert_eq!(circle_query(&json!({"filter":filter}))["kind"], wire);
-            assert_eq!(feed(&json!({"kind":wire,"entityRef":"x"}))["kind"], dto);
+            assert_eq!(
+                feed(DEFAULT_BASE_URL, &json!({"kind":wire,"entityRef":"x"}))["kind"],
+                dto
+            );
         }
         assert!(circle_query(&json!({"filter":"all"}))["kind"].is_null());
         let replied = json!({"kind":"excerpt","createdAt":"2026-01-01T00:00:00Z",
             "replies":[{"createdAt":"2026-01-02T00:00:00Z"},{"createdAt":"2026-01-03T00:00:00Z"}]});
-        assert_eq!(feed(&replied)["lastReplyAt"], "2026-01-03T00:00:00Z");
+        assert_eq!(
+            feed(DEFAULT_BASE_URL, &replied)["lastReplyAt"],
+            "2026-01-03T00:00:00Z"
+        );
         assert_eq!(circle_activity(&replied), "2026-01-03T00:00:00Z");
         for invalid in [
             json!({"id":"a"}),
@@ -3767,7 +4014,10 @@ mod mapping_tests {
             .is_err()
         );
         let row = json!({"lastReplyAt":"2026-12-21T15:00:00Z"});
-        assert_eq!(salon(&row)["lastReplyAt"], row["lastReplyAt"]);
+        assert_eq!(
+            salon(DEFAULT_BASE_URL, &row)["lastReplyAt"],
+            row["lastReplyAt"]
+        );
         Ok(())
     }
 
@@ -4130,7 +4380,7 @@ mod mapping_tests {
                 ],"nextCursor":null}}))
             }
         })?;
-        let item = salon(&row);
+        let item = salon(DEFAULT_BASE_URL, &row);
         assert_eq!(calls, 2);
         assert_eq!(item["replies"].as_array().unwrap().len(), 2);
         assert_eq!(item["replies"][0]["body"], "first");
@@ -4147,7 +4397,10 @@ mod mapping_tests {
             Ok(json!({"postRef":"p","replies":{"items":[],"nextCursor":{"id":pages}}}))
         })?;
         assert_eq!(pages, SALON_REPLY_PAGES);
-        assert_eq!(salon(&detail)["repliesNextCursor"]["id"], SALON_REPLY_PAGES);
+        assert_eq!(
+            salon(DEFAULT_BASE_URL, &detail)["repliesNextCursor"]["id"],
+            SALON_REPLY_PAGES
+        );
         assert!(
             salon_detail("p", json!({"id":1}), |_| {
                 Ok(json!({"postRef":"p","replies":{"items":[],"nextCursor":{"id":1}}}))
@@ -4162,12 +4415,19 @@ mod mapping_tests {
         let receipt = json!({"id":"saved"});
         let input = json!({"title":"Title","body":"text","kind":"thread","categoryLabel":"custom"});
         let user = json!({"displayName":"Writer"});
-        let row = published_salon(&receipt, &input, &user, Err(anyhow::anyhow!("offline")));
+        let row = published_salon(
+            DEFAULT_BASE_URL,
+            &receipt,
+            &input,
+            &user,
+            Err(anyhow::anyhow!("offline")),
+        );
         assert_eq!(row["id"], "saved");
         assert_eq!(row["body"], "text");
         assert_eq!(row["authorName"], "Writer");
         assert_eq!(row["refreshPending"], true);
         let refreshed = published_salon(
+            DEFAULT_BASE_URL,
             &receipt,
             &input,
             &user,
@@ -4186,12 +4446,22 @@ mod mapping_tests {
             (2, "正常批注", true),
             (1, "[批注已撤回]", true),
         ] {
-            let row = bubble(&json!({"revision":revision,"noteText":note}), "b", 0);
+            let row = bubble(
+                DEFAULT_BASE_URL,
+                &json!({"revision":revision,"noteText":note}),
+                "b",
+                0,
+            );
             assert_eq!(row["revision"], revision);
             assert_eq!(row["isWithdrawnPlaceholder"], withdrawn);
             assert!(row.get("is_withdrawn_placeholder").is_none());
         }
-        let legacy = bubble(&json!({"noteText":"[批注已撤回]"}), "b", 0);
+        let legacy = bubble(
+            DEFAULT_BASE_URL,
+            &json!({"noteText":"[批注已撤回]"}),
+            "b",
+            0,
+        );
         assert_eq!(legacy["isWithdrawnPlaceholder"], true);
         assert!(legacy.get("revision").is_none());
     }
@@ -4204,7 +4474,7 @@ mod mapping_tests {
         assert_eq!(row["targetRef"], "book:3");
         assert_eq!(row["charOffsetEnd"], 8);
         assert_eq!(row["quotePrefix"], "甲");
-        assert_eq!(bubble(&row, "b", 2)["quoteSuffix"], "乙");
+        assert_eq!(bubble(DEFAULT_BASE_URL, &row, "b", 2)["quoteSuffix"], "乙");
         input["paragraphIndex"] = json!(-1);
         let chapter = bubble_input(&input, "book", 2)?;
         assert_eq!(chapter["quoteExact"], "");
@@ -4224,13 +4494,15 @@ mod mapping_tests {
         assert_eq!(share_progress(&json!({"progressPercent":20}), 3)?, None);
         assert!(share_progress(&json!({"progressPercent":101}), 19).is_err());
         let entry = feed(
+            DEFAULT_BASE_URL,
             &json!({"kind":"excerpt","authorAvatarUrl":"/api/a","bookCoverUrl":"/api/b","excerpt":{"book":{"progress":0.375}}}),
         );
         assert_eq!(entry["progressPercent"], 37.5);
         assert_eq!(entry["authorAvatarUrl"], "https://powlshaw.com/api/a");
         assert_eq!(entry["bookCoverUrl"], "https://powlshaw.com/api/b");
-        assert!(public_image(&json!("//outside.invalid")).is_null());
+        assert!(public_image(DEFAULT_BASE_URL, &json!("//outside.invalid")).is_null());
         let row = bubble(
+            DEFAULT_BASE_URL,
             &json!({"isMine":true,"viewerLiked":true,"likeCount":5,"authorAvatarUrl":"/api/a"}),
             "b",
             0,
@@ -4297,6 +4569,7 @@ mod mapping_tests {
     fn feed_targets_preserve_kind_and_server_state() {
         for kind in ["bubble", "list", "excerpt"] {
             let v = feed(
+                DEFAULT_BASE_URL,
                 &json!({"entityRef":"id:1","kind":kind,"likeCount":3,"viewerLiked":true,"replyCount":1,"replies":[{"body":"reply"}]}),
             );
             assert_eq!(entry_target(v["id"].as_str().unwrap()), (kind, "id:1"));
@@ -4313,7 +4586,10 @@ mod mapping_tests {
             ("thread", "\u{8BA8}\u{8BBA}"),
             ("other", ""),
         ] {
-            assert_eq!(salon(&json!({"kind":kind}))["categoryLabel"], label);
+            assert_eq!(
+                salon(DEFAULT_BASE_URL, &json!({"kind":kind}))["categoryLabel"],
+                label
+            );
         }
     }
     #[test]

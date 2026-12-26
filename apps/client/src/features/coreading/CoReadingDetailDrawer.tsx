@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
 import {
   EmptyPlate,
   Fleuron,
@@ -229,6 +229,7 @@ function BookDetail({
         open={!overlay}
         onClose={onClose}
         title={book.title}
+        mobileHeight="browse"
         maxHeightClass="max-h-[88dvh]"
       >
         <div className="space-y-4 pb-2">
@@ -411,6 +412,8 @@ function ChapterList({
   onClose: () => void;
 }) {
   const action = useReadingAction(book, view, shelf, onClose);
+  const [activeIndex, setActiveIndex] = useState<number>();
+  const errorId = useId();
   const { currentChapterIndex, started } = readingPosition(book, shelf);
   const byIndex = new Map(
     chapters?.map((chapter) => [
@@ -449,12 +452,18 @@ function ChapterList({
           const current = here && started;
           const title = chapter?.title || (here && shelf?.currentChapterTitle);
           const count = readers.get(index)?.size ?? 0;
+          const targeted = activeIndex === index;
+          const busy = targeted && action.pending;
+          const error = targeted && !busy && !action.ready ? action.error : "";
           return (
             <li key={index}>
               <button
                 type="button"
                 disabled={action.disabled}
+                aria-busy={busy}
+                aria-describedby={error ? errorId : undefined}
                 onClick={() => {
+                  if (!action.requiresLogin && !action.ready) setActiveIndex(index);
                   action.activate(index);
                 }}
                 aria-current={current ? "location" : undefined}
@@ -480,8 +489,11 @@ function ChapterList({
                     )}
                     {matrix.state === "ready" && <span>{count} 人共读</span>}
                     {!action.ready && (
-                      <span aria-live="polite" className="text-[var(--accent-vermilion-ink)]">
-                        {action.labelFor(index)}
+                      <span
+                        aria-live={busy ? "polite" : undefined}
+                        className="text-[var(--accent-vermilion-ink)]"
+                      >
+                        {error ? action.labelFor() : action.labelFor(index)}
                       </span>
                     )}
                   </span>
@@ -494,6 +506,15 @@ function ChapterList({
                   />
                 )}
               </button>
+              {error && (
+                <p
+                  id={errorId}
+                  role="status"
+                  className="ps-ui-label mt-0 mb-3 px-1 text-[13px] text-[var(--accent-vermilion-ink)] [overflow-wrap:anywhere]"
+                >
+                  {error}
+                </p>
+              )}
             </li>
           );
         })}
@@ -641,7 +662,13 @@ function EssayReader({
   useBackHandler(true, onClose);
   const { result, reload } = useDetailRequest(() => loadEssay(item, view));
   return (
-    <WarmDrawer open title="长评" onClose={onClose} maxHeightClass="max-h-[92dvh]">
+    <WarmDrawer
+      open
+      title="长评"
+      onClose={onClose}
+      mobileHeight="browse"
+      maxHeightClass="max-h-[92dvh]"
+    >
       <RequestStatus state={result.state} name="长评正文" reload={reload} />
       {result.state === "ready" && (
         <article className="py-3">

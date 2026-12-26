@@ -18,6 +18,13 @@ import {
 } from "./readerAnchor";
 
 export const columnGap = 56;
+
+function isTurning(article: HTMLElement) {
+  return article
+    .getAnimations?.()
+    .some((animation) => animation.pending || animation.playState === "running");
+}
+
 function jumpParagraph(position: ReaderPosition) {
   if (position.resumed || position.landing || position.atEnd) return;
   if (position.paragraphIndex !== undefined && position.paragraphIndex >= 0)
@@ -64,8 +71,31 @@ export function useReaderLayout({
     latestLayout.current = next;
     setLayout(next);
   }, []);
+  const [atChapterEnd, setAtChapterEnd] = useState(false);
+  const lastEnd = useRef(false);
+  const syncChapterEnd = useEffectEvent(() => {
+    const el = frame.current;
+    const article = track.current;
+    let next = false;
+    if (el?.clientWidth && el.clientHeight && article && layout.stride > 0) {
+      if (paged) {
+        // animateTurn enables CSS transitions even after the transform has settled.
+        next = layout.page === layout.total - 1 && !isTurning(article);
+      } else {
+        const extent = vertical
+          ? el.scrollWidth - el.clientWidth
+          : el.scrollHeight - el.clientHeight;
+        const offset = vertical ? Math.abs(el.scrollLeft) : el.scrollTop;
+        next = extent <= 1 || offset >= extent - 2;
+      }
+    }
+    if (lastEnd.current === next) return;
+    lastEnd.current = next;
+    setAtChapterEnd(next);
+  });
   useLayoutEffect(() => {
     renderedLayout.current = layout;
+    syncChapterEnd();
   }, [layout]);
   const anchor = useRef<ReaderPosition | null>(position);
   const direction = useRef<-1 | 1>(1);
@@ -89,9 +119,11 @@ export function useReaderLayout({
   }, [position]);
 
   useLayoutEffect(() => {
-    const el = frame.current!,
-      article = track.current!;
+    const el = frame.current;
+    const article = track.current;
+    if (!el || !article) return;
     let pending = 0;
+    let endFrame = 0;
     let scrollTimer: number | undefined;
     let scrollLeft = el.scrollLeft,
       scrollTop = el.scrollTop;
@@ -136,8 +168,7 @@ export function useReaderLayout({
         queueCapture();
         return;
       }
-      if (paged && article.getAnimations?.().some((animation) => animation.playState === "running"))
-        return;
+      if (paged && isTurning(article)) return;
       const captured = captureReadingAnchor(
         el,
         chapter,
@@ -175,6 +206,12 @@ export function useReaderLayout({
         (vertical ? scrollLeft - el.scrollLeft : el.scrollTop - scrollTop) > 0 ? 1 : -1;
       scrollLeft = el.scrollLeft;
       scrollTop = el.scrollTop;
+      if (!endFrame) {
+        endFrame = requestAnimationFrame(() => {
+          endFrame = 0;
+          syncChapterEnd();
+        });
+      }
       // Range measurement belongs at scroll rest, not on every frame of a fling.
       setJumpFocus(undefined);
       anchor.current = null;
@@ -185,7 +222,10 @@ export function useReaderLayout({
       scrollTimer = window.setTimeout(queueCapture, 90);
     };
     const measure = () => {
-      if (!el.clientWidth || !el.clientHeight) return;
+      if (!el.clientWidth || !el.clientHeight) {
+        syncChapterEnd();
+        return;
+      }
       // Measure at the final single-column width before opting into a spread.
       delete el.dataset.spread;
       delete el.dataset.balanced;
@@ -258,8 +298,12 @@ export function useReaderLayout({
         old.page !== page ||
         old.stride !== stride ||
         old.animateTurn
-      )
+      ) {
         applyLayout({ spread, total, page, stride, leaves, animateTurn: false });
+      } else {
+        // Scroll extents can change without changing the pagination metrics.
+        syncChapterEnd();
+      }
       queueCapture();
     };
     const unbind = bindReaderFrame(
@@ -286,12 +330,18 @@ export function useReaderLayout({
         measure();
       });
     };
+    const onTransition = (event: TransitionEvent) => {
+      if (event.target === article) syncChapterEnd();
+      if (event.type !== "transitionrun") queueCapture();
+    };
     measure();
     const observer = new ResizeObserver(queueMeasure);
     observer.observe(el);
+    if (!paged && el.firstElementChild) observer.observe(el.firstElementChild);
     article.addEventListener("load", queueMeasure, true);
-    article.addEventListener("transitionend", queueCapture);
-    article.addEventListener("transitioncancel", queueCapture);
+    article.addEventListener("transitionrun", onTransition);
+    article.addEventListener("transitionend", onTransition);
+    article.addEventListener("transitioncancel", onTransition);
     document.fonts?.addEventListener("loadingdone", queueMeasure);
     window.addEventListener("resize", queueMeasure);
     el.addEventListener("scroll", scrolled);
@@ -303,11 +353,13 @@ export function useReaderLayout({
       window.clearTimeout(scrollTimer);
       window.clearTimeout(landingTimer);
       cancelAnimationFrame(pending);
+      cancelAnimationFrame(endFrame);
       cancelAnimationFrame(measureFrame);
       observer.disconnect();
       article.removeEventListener("load", queueMeasure, true);
-      article.removeEventListener("transitionend", queueCapture);
-      article.removeEventListener("transitioncancel", queueCapture);
+      article.removeEventListener("transitionrun", onTransition);
+      article.removeEventListener("transitionend", onTransition);
+      article.removeEventListener("transitioncancel", onTransition);
       document.fonts?.removeEventListener("loadingdone", queueMeasure);
       window.removeEventListener("resize", queueMeasure);
       el.removeEventListener("scroll", scrolled);
@@ -333,7 +385,8 @@ export function useReaderLayout({
     viewport,
     () => ({
       snapshot() {
-        const el = frame.current!;
+        const el = frame.current;
+        if (!el) return {};
         const current = latestLayout.current;
         const point =
           !anchor.current?.landing &&
@@ -380,8 +433,8 @@ export function useReaderLayout({
           applyLayout({ ...current, page: next, animateTurn: true });
           return true;
         }
-        const el = frame.current!;
-        if (!el.clientWidth || !el.clientHeight) return false;
+        const el = frame.current;
+        if (!el?.clientWidth || !el.clientHeight) return false;
         const size = vertical ? el.clientWidth : el.clientHeight;
         if (!Number.isFinite(size) || size <= 0) return false;
         const current = vertical ? -el.scrollLeft : el.scrollTop;
@@ -396,7 +449,7 @@ export function useReaderLayout({
     }),
     [applyLayout, chapter, paged, vertical],
   );
-  return { frame, track, vertical, paged, layout, jumpFocus };
+  return { frame, track, vertical, paged, layout, jumpFocus, atChapterEnd };
 }
 
 type FrameRef = ReturnType<typeof useReaderLayout>["frame"];
@@ -456,7 +509,9 @@ export function useMarginBubbles(
   const [clusters, setClusters] = useState<Cluster[]>([]);
   const refresh = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
-    const el = frame.current!;
+    const el = frame.current;
+    const measureElement = el?.firstElementChild;
+    if (!el || !measureElement) return;
     const counts = new Map<number, number>();
     for (const b of bubbles) {
       if (b.visibility === "public" && b.paragraphIndex >= 0)
@@ -472,10 +527,10 @@ export function useMarginBubbles(
     };
     refresh.current = queue;
     const anchors = visibleParagraphs(el, queue, counts);
-    function place() {
+    const place = () => {
       raf = 0;
       const box = el.getBoundingClientRect();
-      const measure = el.firstElementChild!.getBoundingClientRect();
+      const measure = measureElement.getBoundingClientRect();
       const clip = paged
         ? {
             top: Math.max(box.top, measure.top),
@@ -511,7 +566,7 @@ export function useMarginBubbles(
       dots.sort((a, b) => a.paragraphIndex - b.paragraphIndex);
       const next = clusterAnnotationDots(dots);
       setClusters((current) => (!current.length && !next.length ? current : next));
-    }
+    };
     const observer = new ResizeObserver(queue);
     observer.observe(el);
     el.addEventListener("scroll", queue, { passive: true });

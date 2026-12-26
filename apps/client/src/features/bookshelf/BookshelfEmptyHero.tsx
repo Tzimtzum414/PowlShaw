@@ -1,5 +1,4 @@
 import { isTauriRuntime } from "@/ports/client-port";
-import { ArictiaButton } from "@/components/primitives";
 
 const SECONDARY_ACTION =
   "ps-focus-inset ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent px-2";
@@ -26,13 +25,15 @@ export function BookshelfEmptyHero({
           ? "支持 EPUB、TXT、MD、MOBI、AZW3、CBZ、ZIP"
           : "浏览器支持 TXT 和 Markdown"}
       </p>
-      <ArictiaButton
+      <button
+        type="button"
         onClick={onImport}
         disabled={importing}
-        className="mt-8 disabled:cursor-wait disabled:opacity-60"
+        className="ps-ui-label ps-pressable mt-8 inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-[var(--ink-primary)] px-6 py-2 text-[14px] text-[var(--bg-page)] disabled:cursor-wait disabled:bg-[var(--bg-whisper)] disabled:text-[var(--ink-secondary)]"
+        style={{ fontSize: "0.875rem" }}
       >
         导入本地电子书
-      </ArictiaButton>
+      </button>
       <div className="mt-5 flex flex-wrap items-center justify-center gap-x-6 gap-y-1">
         <button
           type="button"

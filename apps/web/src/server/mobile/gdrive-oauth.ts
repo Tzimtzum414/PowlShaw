@@ -32,6 +32,8 @@ export function googleOAuthHeaders(): Headers {
 
 const failures = {
   gdrive_not_configured: [503, "尚未配置 Google Drive 同步服务"],
+  gdrive_client_mismatch: [503, "Google Drive 授权配置不匹配，请联系管理员或改用其他云盘"],
+  gdrive_secret_invalid: [503, "Google Drive 服务端凭据缺失或无效，请联系管理员或改用其他云盘"],
   invalid_input: [400, "授权参数无效，请返回破晓重试"],
   payload_too_large: [413, "授权请求过大，请返回破晓重试"],
   rate_limited: [429, "请求过于频繁，请稍后重试"],
@@ -206,8 +208,15 @@ export async function exchangeGoogleOAuthToken(
     if (!response.ok) {
       if (response.status === 400 || response.status === 401) {
         if (result?.error === "invalid_grant") throw new GoogleOAuthError("invalid_grant");
+        if (
+          result?.error === "invalid_client" &&
+          typeof result?.error_description === "string" &&
+          /client_secret/i.test(result.error_description)
+        ) {
+          throw new GoogleOAuthError("gdrive_secret_invalid");
+        }
         if (result?.error === "invalid_client" || result?.error === "unauthorized_client") {
-          throw new GoogleOAuthError("gdrive_not_configured");
+          throw new GoogleOAuthError("gdrive_client_mismatch");
         }
       }
       throw new GoogleOAuthError("gdrive_unavailable");

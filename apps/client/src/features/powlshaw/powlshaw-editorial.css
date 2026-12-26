@@ -411,13 +411,28 @@
   margin-top: 1.4em;
 }
 .ps-adjacent-works button {
+  display: flex;
   flex: 1;
   flex-direction: column;
-  align-items: flex-start;
   border-top: 1px solid var(--border-hair);
   padding: 14px 0;
+  min-width: 44px;
+}
+.ps-adjacent-works button[data-direction="prev"] {
+  align-items: flex-start;
   text-align: left;
-  min-width: 0;
+}
+.ps-adjacent-works button[data-direction="next"] {
+  align-items: flex-end;
+  text-align: right;
+  margin-inline-start: auto;
+}
+.ps-adjacent-works button:only-child {
+  flex: 0 1 calc((100% - 18px) / 2);
+}
+.ps-adjacent-works button > span {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .ps-adjacent-works .ps-ui-label,
 .ps-work-list .ps-ui-label {
@@ -582,14 +597,6 @@
   box-shadow: inset 0 -2px currentColor;
 }
 
-/* Catalog and Salon entries */
-.ps-library-entries,
-.ps-salon-grid,
-.ps-salon-threads {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0;
-}
 .ps-space-tabs [role="radio"] {
   border-bottom: 2px solid transparent;
 }
@@ -665,49 +672,111 @@
   color: var(--ink-primary);
   cursor: pointer;
 }
-.ps-filter-fade-x {
+
+/* Library catalog */
+.ps-library-entries {
   position: relative;
-  min-width: 0;
-}
-.ps-filter-fade-x::after {
-  position: absolute;
-  inset-block: 0;
-  inset-inline-end: 0;
-  width: 28px;
-  pointer-events: none;
-  content: "";
-  background: linear-gradient(90deg, transparent, var(--bg-page));
-}
-.ps-library-entry,
-.ps-salon-entry[data-preview] {
-  background: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--border-hair);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--bg-sheet);
+  border: 1px solid var(--border-hair);
   border-radius: var(--ps-radius-card);
+  box-shadow: var(--ps-shadow-card);
+  overflow: hidden;
 }
-.ps-library-entry:hover,
-.ps-library-entry:focus-visible,
-.ps-salon-entry[data-preview]:hover {
-  background: color-mix(in oklab, var(--bg-whisper) 72%, transparent);
+/* Paint the inset rim above the opaque rows. The folio clips the outer shadow here. */
+.ps-library-entries::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: var(--ps-shadow-card);
+  pointer-events: none;
 }
 .ps-library-entry {
-  border-inline-start: 2px solid var(--accent-vermilion);
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
+  align-items: baseline;
+  gap: 12px;
+  padding: 14px 14px;
+  border: 0;
+  background: var(--bg-sheet);
+  color: var(--ink-primary);
+  text-align: left;
+  overflow-wrap: anywhere;
   transition: background-color 160ms ease;
 }
-.ps-salon-entry[data-preview] {
+.ps-library-entry + .ps-library-entry {
+  border-top: 1px solid var(--border-hair);
+}
+.ps-library-entry:hover,
+.ps-library-entry:focus-visible {
+  background: color-mix(in oklab, var(--bg-whisper) 72%, var(--bg-sheet));
+}
+.ps-library-entry:focus-visible {
+  outline-offset: -3px;
+}
+.ps-library-entry-main {
+  min-width: 0;
+}
+.ps-library-entry-main:last-child {
+  grid-column: 2 / -1;
+}
+.ps-library-entry .ps-display-title {
+  display: block;
+  font-size: 18px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.ps-library-entry .ps-entry-meta {
   display: flex;
   flex-direction: column;
-  border-inline-start: 2px solid var(--zone-salon-accent);
-  padding: 16px 12px 14px;
-}
-.ps-entry-meta.ps-ui-label,
-.ps-salon-kicker.ps-ui-label {
+  align-items: flex-end;
+  justify-self: end;
+  text-align: right;
+  min-width: 0;
+  max-width: 38%;
+  gap: 2px;
+  color: var(--ink-secondary);
   font-size: 13px;
   font-weight: 500;
 }
-.ps-entry-meta .ps-entry-author {
+/* Measure the cap against the whole row when container units are available. */
+.ps-library-entry > .ps-entry-meta {
+  max-width: 38cqi;
+}
+.ps-library-entry .ps-entry-author {
   font-size: 14px;
   font-weight: 600;
+}
+.ps-library-entry .ps-entry-meta .ps-tabular {
+  color: var(--ink-muted);
+}
+.ps-library-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  max-width: 100%;
+  color: var(--ink-muted);
+  font: 500 12px/1.4 var(--font-ui);
+}
+.ps-library-track::before {
+  content: "";
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--track-special);
+}
+.ps-library-entry[data-track*="文学"] .ps-library-track::before {
+  background: var(--track-literary);
+}
+.ps-library-entry[data-track*="科幻"] .ps-library-track::before {
+  background: var(--track-scifi);
+}
+.ps-library-entry[data-track*="外场"] .ps-library-track::before {
+  background: var(--track-out-of-comp);
 }
 
 /* Salon */
@@ -795,6 +864,12 @@
   color: var(--ink-primary);
   font-weight: 500;
 }
+.ps-salon-grid,
+.ps-salon-threads {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
 .ps-salon-entry {
   --ps-editorial-accent: var(--zone-salon-accent);
   --ps-editorial-ink: var(--zone-salon-ink);
@@ -802,12 +877,44 @@
   overflow-wrap: anywhere;
   color: var(--ink-primary);
 }
+.ps-salon-entry[data-preview] {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px 2px;
+  background: var(--bg-sheet);
+  border: 1px solid var(--border-hair);
+  border-inline-start: 2px solid var(--zone-salon-accent);
+  border-radius: var(--ps-radius-card);
+  box-shadow: var(--ps-shadow-card);
+}
+.ps-salon-entry[data-preview]:hover {
+  background: color-mix(in oklab, var(--bg-whisper) 32%, var(--bg-sheet));
+}
+.ps-salon-entry .ps-entry-meta,
+.ps-salon-kicker.ps-ui-label {
+  font-size: 13px;
+  font-weight: 500;
+}
+.ps-salon-entry .ps-entry-author {
+  font-size: 14px;
+  font-weight: 600;
+}
 .ps-salon-kicker {
   display: flex;
   align-items: baseline;
   gap: 10px;
   margin-bottom: 10px;
   color: var(--ink-secondary);
+}
+.ps-salon-entry[data-preview] .ps-salon-kicker {
+  margin-bottom: 2px;
+  font-size: 12px;
+}
+.ps-salon-entry[data-preview] .ps-salon-kicker > :first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ps-salon-kicker time {
   margin-inline-start: auto;
@@ -830,7 +937,14 @@
 .ps-salon-entry[data-kind="folio"] > h2 {
   font-size: 22px;
 }
-.ps-salon-entry > h2 button {
+.ps-salon-entry[data-preview] > h2 {
+  margin: 0 0 2px;
+  font-size: 17px;
+  line-height: 1.3;
+}
+.ps-salon-entry[data-preview] > h2 button {
+  display: flex;
+  width: fit-content;
   text-align: start;
   overflow-wrap: anywhere;
   max-width: 100%;
@@ -857,26 +971,39 @@
   line-height: 1.9;
   margin-block: 16px;
 }
-.ps-salon-entry[data-preview] .ps-salon-prose {
+.ps-salon-entry[data-preview] :is(.ps-salon-prose, .ps-salon-quote) {
   color: var(--ink-secondary);
-  font-size: 15px;
-  line-height: 1.8;
-  margin: 10px 0 0;
+  font-size: 14px;
+  line-height: 1.48;
+  margin: 0;
+  white-space: normal;
 }
-.ps-salon-entry[data-preview] :is(.ps-salon-prose, .ps-salon-quote) > :only-child {
+.ps-salon-entry[data-preview] .ps-salon-quote {
+  border-inline-start: 2px solid var(--zone-salon-accent);
+  padding: 3px 10px;
+  margin: 2px 0 0;
+  background: transparent;
+}
+.ps-salon-entry[data-preview] .ps-editorial-html :where(p, blockquote, pre, [data-verse]) {
+  margin-block: 0;
+  white-space: normal;
+}
+.ps-salon-entry[data-preview] :is(.ps-salon-prose, .ps-salon-quote > :only-child) {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
-  max-height: 7.2em;
+  -webkit-line-clamp: 2;
+  max-height: 2.96em;
   overflow: hidden;
 }
-.ps-salon-entry[data-preview] .ps-salon-quote > :only-child,
-.ps-salon-entry[data-preview][data-kind="thread"] .ps-salon-prose > :only-child {
-  -webkit-line-clamp: 3;
-  max-height: 5.4em;
+/* A quote and a body share the same two lines. Keep quote padding outside the clamp. */
+.ps-salon-entry[data-preview]:where(:has(.ps-salon-quote):has(.ps-salon-prose))
+  :is(.ps-salon-prose, .ps-salon-quote > :only-child) {
+  -webkit-line-clamp: 1;
+  max-height: 1.55em;
 }
 /* Reveal a keyboard-focused link without expanding the card on a touch or mouse click. */
-.ps-salon-entry[data-preview] .ps-editorial-html:only-child:has(:focus-visible) {
+.ps-salon-entry[data-preview]
+  :is(.ps-salon-prose, .ps-salon-quote > :only-child):has(:focus-visible) {
   display: block;
   max-height: none;
   overflow: visible;
@@ -884,9 +1011,23 @@
 .ps-salon-entry[data-preview] .ps-editorial-image img {
   max-height: 5em;
 }
-/* Keep each row's actions aligned when neighboring excerpts have different lengths. */
-.ps-salon-entry[data-preview] > :has(+ footer) {
-  margin-bottom: auto;
+.ps-salon-entry[data-preview] .ps-salon-inclusions-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 4px;
+  color: var(--ink-secondary);
+  font: 500 12px/1.55 var(--font-ui);
+  white-space: nowrap;
+}
+.ps-salon-inclusions-preview > :not(:last-child) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ps-salon-inclusions-preview > :last-child {
+  flex-shrink: 0;
+  color: var(--zone-salon-ink);
 }
 .ps-salon-entry > footer {
   display: flex;
@@ -897,6 +1038,29 @@
   border-top: 1px solid var(--border-hair);
   margin-top: 14px;
   padding-top: 6px;
+}
+.ps-salon-entry[data-preview] > footer {
+  flex-wrap: nowrap;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 0;
+  border-top: 0;
+  min-height: 36px;
+  white-space: nowrap;
+}
+.ps-salon-entry[data-preview] > footer .ps-entry-meta {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 6px;
+}
+.ps-salon-entry[data-preview] > footer .ps-entry-author {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 500;
 }
 .ps-salon-entry > footer:empty {
   display: none;
@@ -916,7 +1080,7 @@
 .ps-salon-like[aria-pressed="true"] svg {
   fill: currentColor;
 }
-.ps-salon-entry .ps-salon-inclusions button,
+.ps-salon-entry .ps-salon-inclusions button:has(> .ps-display-title),
 .ps-salon-entry button.ps-salon-source {
   width: 100%;
   min-width: 44px;
@@ -933,6 +1097,16 @@
   border: none;
   border-radius: var(--ps-radius-control);
   padding: 10px 12px;
+}
+.ps-salon-entry:not([data-preview]) .ps-salon-inclusions {
+  margin-block: 20px;
+}
+.ps-salon-entry:not([data-preview]) .ps-salon-curator-note {
+  margin-block: 8px 16px;
+  color: var(--ink-secondary);
+  font-size: 15px;
+  line-height: 1.8;
+  white-space: pre-wrap;
 }
 .ps-salon-inclusions h3 {
   margin: 12px 0 8px;
@@ -956,7 +1130,7 @@
   font-size: 16px;
   line-height: 1.55;
 }
-:is(.ps-salon-inclusions, .ps-salon-source) .ps-ui-label:not(h3) {
+:is(.ps-salon-inclusions, .ps-salon-source) .ps-display-title + .ps-ui-label {
   max-width: 35%;
   text-align: right;
   line-height: 1.6;
@@ -1015,9 +1189,6 @@
 @media (min-width: 640px) {
   .ps-salon-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .ps-salon-entry[data-preview] {
-    padding: 20px 18px 16px;
   }
   .ps-salon-threads {
     margin-inline: auto;

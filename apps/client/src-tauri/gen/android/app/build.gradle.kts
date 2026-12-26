@@ -16,8 +16,8 @@ android {
         applicationId = "com.powlshaw.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 30003
-        versionName = "3.0.3"
+        versionCode = 30004
+        versionName = "3.0.4"
     }
     packaging { jniLibs { useLegacyPackaging = false } }
     System.getenv("POWLSHAW_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }?.let { path ->

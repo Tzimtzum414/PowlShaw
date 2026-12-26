@@ -30,6 +30,7 @@ import {
   ProfileSwitch,
   ProgressLabel,
   readerCopy,
+  SettingsGroup,
   useProfileAction,
 } from "./ProfileShared";
 
@@ -1222,20 +1223,121 @@ function FontManager({
   );
 }
 
+function SettingsIndex({
+  storage,
+  appLock,
+  onImportBackup,
+  updateInfo,
+  updateIgnoredVersion,
+  onOpen,
+}: Pick<
+  Dashboard,
+  "storage" | "appLock" | "onImportBackup" | "updateInfo" | "updateIgnoredVersion"
+> & {
+  onOpen: (page: SettingsPage) => void;
+}) {
+  const titles = settingsTitles();
+  const release = newRelease(updateInfo, updateIgnoredVersion);
+  const used =
+    storage.localBooksBytes +
+    storage.coReadingCacheBytes +
+    storage.ftsIndexBytes +
+    storage.coverThumbnailsBytes;
+
+  return (
+    <div className="profile-stack">
+      <SettingsGroup title="备份与存储">
+        <ProfileRow
+          title={titles.backup}
+          hint="备份书架、进度、笔记和统计，可选是否包含原书"
+          icon="download"
+          onClick={() => onOpen("backup")}
+        />
+        <ProfileRow
+          title={titles.restore}
+          hint={
+            onImportBackup
+              ? "选择 PowlShaw 导出的 .psv3 或 ZIP 备份"
+              : "请在 PowlShaw 客户端中恢复备份"
+          }
+          icon="file-up"
+          disabled={!onImportBackup}
+          onClick={() => onOpen("restore")}
+        />
+        <ProfileRow
+          title={titles.storage}
+          hint={`已用 ${formatBytes(used)} · ${nativePlatform() === "desktop" ? "管理书库文件夹和缓存" : "管理缓存"}`}
+          onClick={() => onOpen("storage")}
+        />
+      </SettingsGroup>
+      <SettingsGroup title="隐私与版本">
+        <ProfileRow
+          title={titles.privacy}
+          hint={`应用锁${appLock.enabled ? "已开启" : "未开启"} · 后台${appLock.privacyMaskOnBackground ? "隐藏" : "显示"}阅读内容`}
+          icon="shield"
+          onClick={() => onOpen("privacy")}
+        />
+        <ProfileRow
+          title={titles.about}
+          hint={
+            release ? (
+              <span className="profile-pill" data-tone="update">
+                发现新版本 {version(release.latestVersion)}
+              </span>
+            ) : (
+              currentVersion(updateInfo)
+            )
+          }
+          icon="info"
+          onClick={() => onOpen("about")}
+        />
+      </SettingsGroup>
+    </div>
+  );
+}
+
 export function SettingsSheets({
   page,
   onClose,
+  onOpen = onClose,
   backup,
   ...props
-}: Dashboard & FontActions & { page: SettingsPage; onClose: () => void; backup: BackupState }) {
-  useBackHandler(true, onClose);
+}: Dashboard &
+  FontActions & {
+    page: SettingsPage;
+    onClose: () => void;
+    onOpen?: (page: SettingsPage) => void;
+    backup: BackupState;
+  }) {
+  const isSubpage =
+    page === "backup" ||
+    page === "restore" ||
+    page === "storage" ||
+    page === "privacy" ||
+    page === "about";
+  const goBack = isSubpage ? () => onOpen("settings") : onClose;
+  useBackHandler(true, goBack);
+
   return (
     <WarmDrawer
       open
-      title={page === "about" ? "关于 PowlShaw" : settingsTitles()[page]}
+      title={settingsTitles()[page]}
       onClose={onClose}
-      maxHeightClass="profile-settings-drawer [--ps-radius-drawer:18px] lg:[--ps-radius-drawer:6px]"
+      headerLeft={
+        isSubpage && (
+          <button
+            type="button"
+            aria-label="返回设置与系统"
+            onClick={goBack}
+            className="ps-touch-btn ps-pressable -ml-1.5 flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
+          >
+            <Icon name="arrow-left" size={18} />
+          </button>
+        )
+      }
+      maxHeightClass="[--ps-radius-drawer:18px] lg:[--ps-radius-drawer:6px]"
     >
+      {page === "settings" && <SettingsIndex {...props} onOpen={onOpen} />}
       {page === "about" && <About {...props} />}
       {page === "account" && <Account {...props} onClose={onClose} />}
       {page === "inbox" && <Inbox {...props} />}

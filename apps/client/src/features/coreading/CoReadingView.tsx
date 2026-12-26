@@ -274,6 +274,7 @@ export function CoReadingView(props: CoReadingViewProps) {
         open={mode === "choose"}
         onClose={closeComposer}
         title="发布到书友圈"
+        mobileHeight="compact"
         autoHeightDesktop
       >
         {(

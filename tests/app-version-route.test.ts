@@ -339,9 +339,9 @@ describe("GET /api/app/version", () => {
     const json = (await response.json()) as Record<string, unknown>;
     expect(json["source"]).toBe("fallback");
     expect(json["latestVersion"]).toBe(clientPkg.version);
-    expect(json["latestVersion"]).toBe("3.0.3");
-    expect(json["tagName"]).toBe("app-v3.0.3");
-    const release = (await import("../apps/web/src/config/mobile-releases/3.0.3.json")).default;
+    expect(json["latestVersion"]).toBe("3.0.4");
+    expect(json["tagName"]).toBe("app-v3.0.4");
+    const release = (await import("../apps/web/src/config/mobile-releases/3.0.4.json")).default;
     expect(json["notesSummary"]).toEqual(release.highlights);
     expect(json["releaseUrl"]).toBe("https://github.com/Tzimtzum414/PowlShaw/releases/latest");
   });

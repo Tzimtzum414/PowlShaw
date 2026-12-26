@@ -28,6 +28,8 @@ import {
   readingBookStateSchema,
   readingOverviewOutput,
   powlshawLibraryWorkOutput,
+  powlshawSalonDetailOutput,
+  powlshawSalonListOutput,
   profileOutput,
   z,
 } from "@powlshaw/contracts";
@@ -265,6 +267,22 @@ describe("B0 mobile registry", () => {
       expect(input.safeParse({ sort }).success).toBe(false);
   });
 
+  it("preserves optional curator notes up to 200 characters on Salon linked works", () => {
+    const { replies, ...entry } = post;
+    const work = { slug: "first", title: "篇名", penName: "作者" };
+    const curatorNote = "[黑幕]推荐[/黑幕]".padEnd(200, "A");
+    const linkedWorks = [work, { ...work, slug: "second", curatorNote }];
+    const thread = { ...entry, kind: "thread", linkedWorks };
+    const list = { ...page, items: [thread] };
+    const detail = { ...thread, replies };
+    expect(powlshawSalonListOutput.parse(list)).toStrictEqual(list);
+    expect(powlshawSalonDetailOutput.parse(detail)).toStrictEqual(detail);
+
+    const tooLong = { ...thread, linkedWorks: [{ ...work, curatorNote: curatorNote + "字" }] };
+    expect(powlshawSalonListOutput.safeParse({ ...page, items: [tooLong] }).success).toBe(false);
+    expect(powlshawSalonDetailOutput.safeParse({ ...tooLong, replies }).success).toBe(false);
+  });
+
   it("freezes exactly 45 primary paths / 48 operations plus logout", () => {
     const primary = MOBILE_V3_ENDPOINTS.filter((e) => e.path !== "/api/mobile/session/logout");
     expect(Object.isFrozen(MOBILE_V3_ENDPOINTS)).toBe(true);
@@ -481,6 +499,22 @@ describe("V3 invariants", () => {
     ).toBe(false);
     expect(readingSyncInput.safeParse({ ...sync, chapterCompletions: [1, 1] }).success).toBe(false);
   });
+  it("requires an explicit null or a complete subscription grant on reading status", () => {
+    const books = [state];
+    const withoutGrant = { books, subscription: null };
+    expect(readingStatusOutput.parse(withoutGrant)).toStrictEqual(withoutGrant);
+    expect(readingStatusOutput.safeParse({ books }).success).toBe(false);
+    expect(readingStatusOutput.safeParse({ books, subscription: {} }).success).toBe(false);
+  });
+  it("keeps status batch bounds and unique book references without a subscription", () => {
+    const books = Array.from({ length: 100 }, (_, i) => ({ ...state, bookRef: `ref-${i}` }));
+    expect(readingStatusOutput.safeParse({ books, subscription: null }).success).toBe(true);
+    for (const invalid of [[], [state, state], [...books, state]]) {
+      expect(readingStatusOutput.safeParse({ books: invalid, subscription: null }).success).toBe(
+        false,
+      );
+    }
+  });
   it("rejects ambiguous status batches even at different revisions", () => {
     const known = { bookRef: state.bookRef, revision: 1 };
     expect(
@@ -517,6 +551,11 @@ describe("V3 invariants", () => {
     expect(readingBookStateSchema.safeParse(live).success).toBe(true);
     expect(readingBookStateSchema.safeParse({ ...live, enrolled: false }).success).toBe(false);
     const restored = { bookRef: "ref", revision: 3, status: "restored" };
+    for (const invalid of [{ ...state, canRead: true }, { ...live, enrolled: false }, restored]) {
+      expect(readingStatusOutput.safeParse({ books: [invalid], subscription: null }).success).toBe(
+        false,
+      );
+    }
     expect(revocationEventSchema.parse(restored)).toEqual(restored);
     expect(revocationEventSchema.safeParse({ ...restored, bookSlug: "slug" }).success).toBe(false);
     expect(readingStatusOutput.safeParse({ books: [restored], subscription }).success).toBe(false);

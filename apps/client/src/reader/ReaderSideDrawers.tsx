@@ -297,14 +297,25 @@ function ChapterWindow({
   );
 }
 
-function Contents({ reader, chapter, jump }: Subject) {
+function Contents({ reader, chapter, jump, paneMode }: Subject & Pick<Props, "paneMode">) {
   const [bookmarks, setBookmarks] = useState(false);
   const [reverse, setReverse] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
   const [locate, setLocate] = useState(0);
+  const header = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    // The portal moves between a drawer and a pinned pane. Size only the drawer,
+    // leaving its scroll area free to shrink even when the keyboard is open.
+    if (paneMode?.pinned) return;
+    const sheet = header.current?.closest(".ps-sheet-panel");
+    if (!sheet) return;
+    const height = "max-sm:h-[min(78dvh,var(--ps-overlay-available,100dvh))]";
+    sheet.classList.add(height);
+    return () => sheet.classList.remove(height);
+  }, [paneMode?.pinned]);
   useLayoutEffect(() => {
     if (searching) search.current?.focus();
   }, [searching]);
@@ -334,7 +345,7 @@ function Contents({ reader, chapter, jump }: Subject) {
   }, [reader.coReadingBubbles, reader.book.origin, reader.book.hideAnnotations]);
   return (
     <>
-      <div className="reader-toc-header">
+      <div ref={header} className="reader-toc-header">
         <Tabs
           labels={[`章节 · ${reader.chapters.length}`, `书签 · ${markers.bookmarks.length}`]}
           second={bookmarks}
@@ -517,14 +528,30 @@ function BookSearch({
   lookup?: string;
   at?: TextPlace;
 }) {
+  const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState(lookup ?? "");
+  const [composing, setComposing] = useState(false);
+  const [submitCount, setSubmitCount] = useState(0);
   const [showLater, setShowLater] = useState(false);
-  const term = query.trim();
+  const term = composing ? "" : query.trim();
   const [result, setResult] = useState<{
     term: string;
     hits: readonly SearchHit[];
     error?: boolean;
   } | null>(null);
+  useEffect(() => {
+    // React's autoFocus may run before WarmDrawer opens the native dialog.
+    input.current?.focus({ preventScroll: true });
+  }, []);
+  function editQuery(value: string) {
+    setQuery(value);
+    setSubmitCount(0);
+  }
+  function submitSearch() {
+    if (!term) return;
+    input.current?.closest(".ps-drawer-scroll")?.scrollTo({ top: 0 });
+    if (result?.term !== term || result.error) setSubmitCount((count) => count + 1);
+  }
   // BookSearch is keyed by book. A new inline callback from the parent
   // must not restart the debounce or duplicate an outstanding search.
   const inFlight = useRef(new Map<string, Promise<readonly SearchHit[]>>());
@@ -548,18 +575,18 @@ function BookSearch({
           if (active) setResult({ term, hits: [], error: true });
         }
       },
-      lookup ? 0 : 250,
+      lookup || submitCount ? 0 : 250,
     );
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [term, lookup]);
+  }, [term, lookup, submitCount]);
   const row = (hit: SearchHit, i: number) => (
     <button
       type="button"
       key={`${hit.chapterIndex}-${hit.paragraphIndex}-${i}`}
-      className="reader-row reader-entry"
+      className={`reader-row reader-entry${lookup ? "" : " scroll-mt-16"}`}
       onClick={() => {
         jump({
           chapterIndex: hit.chapterIndex,
@@ -595,15 +622,55 @@ function BookSearch({
           <h3 className="mt-5">此前出现</h3>
         </div>
       ) : (
-        <input
-          type="search"
-          className="reader-field"
-          autoFocus
-          aria-label="书内关键词"
-          placeholder="输入书内关键词…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
+        <div role="search" className="reader-search-sticky flex items-center gap-1">
+          <input
+            ref={input}
+            type="search"
+            enterKeyHint="search"
+            className="reader-field flex-1 [&::-webkit-search-cancel-button]:hidden"
+            autoFocus
+            aria-label="书内关键词"
+            placeholder="输入书内关键词…"
+            value={query}
+            onChange={(event) => editQuery(event.target.value)}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={(event) => {
+              setComposing(false);
+              editQuery(event.currentTarget.value);
+            }}
+            onKeyDown={(event) => {
+              if (
+                event.key === "Enter" &&
+                !event.nativeEvent.isComposing &&
+                event.keyCode !== 229
+              ) {
+                event.preventDefault();
+                submitSearch();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="reader-action"
+            aria-label="清空搜索"
+            disabled={!query}
+            onClick={() => {
+              editQuery("");
+              input.current?.focus({ preventScroll: true });
+            }}
+          >
+            <Icon name="x" size={17} />
+          </button>
+          <button
+            type="button"
+            className="reader-action"
+            aria-label="搜索"
+            disabled={!term}
+            onClick={submitSearch}
+          >
+            <Icon name="search" size={17} />
+          </button>
+        </div>
       )}
       {term && (
         <div aria-live="polite">
@@ -1267,6 +1334,7 @@ function EncodingDrawer({ reader, close }: Pick<Props, "reader" | "close">) {
     <WarmDrawer
       open
       title="文本编码"
+      mobileHeight="compact"
       maxHeightClass="reader-drawer max-h-[78dvh]"
       onClose={() => {
         if (!busy) close();
@@ -1355,7 +1423,13 @@ export function ReaderSideDrawers(props: Props) {
       {body}
     </PinnedReaderPane>
   ) : (
-    <WarmDrawer open title={title} onClose={close} maxHeightClass="reader-drawer max-h-[78dvh]">
+    <WarmDrawer
+      open
+      title={title}
+      onClose={close}
+      mobileHeight="browse"
+      maxHeightClass="reader-drawer max-h-[78dvh]"
+    >
       {body}
     </WarmDrawer>
   );

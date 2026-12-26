@@ -217,7 +217,8 @@ pub fn network_error_code(error: &anyhow::Error) -> Option<&'static str> {
     network.then_some("network_error")
 }
 
-const GET_BACKOFF_MS: [u64; 2] = [350, 900];
+const READING_STATUS_PATH: &str = "/api/mobile/reading/status";
+const READ_BACKOFF_MS: [u64; 2] = [350, 900];
 
 fn retry_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 502..=504)
@@ -227,16 +228,27 @@ fn retry_status(status: reqwest::StatusCode) -> bool {
 /// attempt must decode into fresh, disposable state. Never replay a write.
 pub fn send_get_with_retry<T>(
     builder: RequestBuilder,
+    read: impl FnMut(Response) -> Result<T>,
+) -> Result<T> {
+    send_read_with_retry(builder, Method::GET, read)
+}
+
+// The status query is the only read carried by POST that may be replayed here.
+fn send_read_with_retry<T>(
+    builder: RequestBuilder,
+    expected: Method,
     mut read: impl FnMut(Response) -> Result<T>,
 ) -> Result<T> {
     let (client, request) = builder.build_split();
     let request = request.map_err(reqwest::Error::without_url)?;
     ensure!(
-        request.method() == Method::GET && request.body().is_none(),
-        "expected GET"
+        request.method() == expected
+            && ((expected == Method::GET && request.body().is_none())
+                || (expected == Method::POST && request.url().path() == READING_STATUS_PATH)),
+        "expected bodyless GET or reading status POST"
     );
-    for delay in GET_BACKOFF_MS {
-        let result = client.execute(request.try_clone().context("unrepeatable GET")?);
+    for delay in READ_BACKOFF_MS {
+        let result = client.execute(request.try_clone().context("unrepeatable read")?);
         let error = match result {
             Ok(response) if retry_status(response.status()) => None,
             Ok(response) if !response.status().is_success() => return read(response),
@@ -431,26 +443,13 @@ impl ApiClient {
             r.check()?;
             ensure!(keys.insert(r.book_ref.as_str()));
         }
-        let response = self
-            .request("POST", "/api/mobile/reading/status")?
-            .json(&serde_json::json!({"books":refs}))
-            .send()?;
-        let body = read_json(response, 1 << 20)?;
-        ensure!(
-            body["version"] == "v3" && body["ok"] == true,
-            "status rejected"
-        );
-        let batch: StatusBatch = serde_json::from_value(body["data"].clone())?;
-        for item in &batch.books {
-            item.check()?;
-            ensure!(keys.remove(item.book_ref.as_str()));
-        }
-        ensure!(
-            keys.is_empty()
-                && batch.subscription.url.starts_with("wss://")
-                && !batch.subscription.ticket.is_empty()
-        );
-        Ok(batch)
+        let request = self
+            .request("POST", READING_STATUS_PATH)?
+            .json(&serde_json::json!({"books":refs}));
+        let body = send_read_with_retry(request, Method::POST, |response| {
+            read_json(response, 1 << 20)
+        })?;
+        StatusBatch::from_response(body, keys)
     }
 }
 fn validate(key: &str, n: u64) -> Result<()> {
@@ -492,7 +491,43 @@ pub struct Grant {
 #[serde(deny_unknown_fields)]
 pub struct StatusBatch {
     pub books: Vec<BookState>,
-    pub subscription: Grant,
+    #[serde(default, deserialize_with = "optional_grant")]
+    pub subscription: Option<Grant>,
+}
+
+// A malformed push grant must never suppress authoritative book revocations.
+fn optional_grant<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Grant>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|raw| serde_json::from_value::<Grant>(raw).ok())
+        .filter(|grant| {
+            grant.url.starts_with("wss://")
+                && !grant.ticket.is_empty()
+                && reqwest::Url::parse(&grant.url).is_ok_and(|url| {
+                    url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none()
+                })
+        }))
+}
+
+impl StatusBatch {
+    fn from_response(mut body: serde_json::Value, mut keys: HashSet<&str>) -> Result<Self> {
+        ensure!(
+            body["version"] == "v3" && body["ok"] == true,
+            "status rejected"
+        );
+        let batch: Self = serde_json::from_value(body["data"].take())?;
+        for item in &batch.books {
+            item.check()?;
+            ensure!(keys.remove(item.book_ref.as_str()));
+        }
+        ensure!(keys.is_empty());
+        Ok(batch)
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -783,6 +818,74 @@ impl Reconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn takedown_response() -> serde_json::Value {
+        json!({
+            "version": "v3", "ok": true,
+            "data": {
+                "books": [{"bookRef":"b", "revision":2, "status":"taken_down", "canRead":false}]
+            }
+        })
+    }
+
+    #[test]
+    fn status_accepts_null_and_missing_subscription() -> Result<()> {
+        let mut explicit_null = takedown_response();
+        explicit_null["data"]["subscription"] = json!(null);
+        for body in [explicit_null, takedown_response()] {
+            let batch = StatusBatch::from_response(body, HashSet::from(["b"]))?;
+            assert!(batch.subscription.is_none());
+            assert_eq!(batch.books[0].status, "taken_down");
+            assert!(!batch.books[0].can_read);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn status_keeps_valid_grants_and_discards_only_malformed_grants() -> Result<()> {
+        let mut body = takedown_response();
+        body["data"]["subscription"] = json!({
+            "url": "wss://push.example.org", "ticket": "test", "expiresAt": "2030-01-01T00:00:00Z"
+        });
+        let batch = StatusBatch::from_response(body.clone(), HashSet::from(["b"]))?;
+        let grant = batch.subscription.context("missing grant")?;
+        assert_eq!(grant.url, "wss://push.example.org");
+        assert_eq!(grant.expires_at, "2030-01-01T00:00:00Z");
+
+        for (field, invalid) in [
+            ("url", json!("ws://push.example.org")),
+            ("url", json!("wss://")),
+            ("url", json!("wss://bad host")),
+            ("url", json!("wss://user@push.example.org")),
+            ("url", json!("wss://push.example.org/#fragment")),
+            ("ticket", json!("")),
+            ("expiresAt", json!(null)),
+            ("unexpected", json!(true)),
+        ] {
+            let mut reply = body.clone();
+            reply["data"]["subscription"][field] = invalid;
+            let batch = StatusBatch::from_response(reply, HashSet::from(["b"]))?;
+            assert!(batch.subscription.is_none());
+            assert_eq!(batch.books[0].status, "taken_down");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn status_without_grant_requires_exact_refs_and_valid_takedowns() {
+        let mut body = takedown_response();
+        assert!(StatusBatch::from_response(body.clone(), HashSet::from(["b", "c"])).is_err());
+        assert!(StatusBatch::from_response(body.clone(), HashSet::from(["other"])).is_err());
+        for field in ["canRead", "enrolled", "softDeleted"] {
+            let mut invalid = body.clone();
+            invalid["data"]["books"][0][field] = json!(true);
+            assert!(StatusBatch::from_response(invalid, HashSet::from(["b"])).is_err());
+        }
+        let book = &body["data"]["books"][0];
+        body["data"]["books"] = json!([book, book]);
+        assert!(StatusBatch::from_response(body, HashSet::from(["b"])).is_err());
+    }
 
     #[test]
     fn mirror_requires_a_public_https_authority() -> Result<()> {
@@ -913,11 +1016,9 @@ mod tests {
         ps_db::index_chapter(&account.db, "b", 0, &["example passage".into()])?;
         assert_eq!(account.search(None, "example")?.len(), 1);
         reconciler.installed("b", 1, &host);
-        let state = serde_json::from_str(
-            r#"{"bookRef":"b","status":"taken_down","revision":2,"canRead":false}"#,
-        )?;
+        let batch = StatusBatch::from_response(takedown_response(), HashSet::from(["b"]))?;
         let mut notified = false;
-        let result = reconciler.reconcile_with(&state, &host, &mut account, || {
+        let result = reconciler.reconcile_with(&batch.books[0], &host, &mut account, || {
             notified = true;
         });
         assert!(result.is_err() && notified);

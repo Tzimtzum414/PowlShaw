@@ -10,6 +10,64 @@ export const presets = [
 
 export type CloudPreset = (typeof presets)[number][0];
 export type DirectPreset = Exclude<CloudPreset, "gdrive">;
+
+export type GoogleDriveFailure = {
+  kind: "configuration" | "expired" | "denied" | "temporary" | "unknown";
+  message: string;
+};
+
+const missingConfiguration = "Google Drive 授权配置缺失，请改用其他云盘。";
+export const googleDriveTestingGuidance =
+  "如果 Google 提示 403 或应用正在测试，请换用已获邀请的测试账号，或联系破晓管理员将你的 Google 账号加入测试名单。";
+
+export function classifyGoogleDriveError(error: unknown): GoogleDriveFailure {
+  const detail = error as { code?: unknown; message?: unknown; status?: unknown } | null;
+  const value = (
+    typeof error === "object" ? [detail?.code, detail?.message, detail?.status] : [error]
+  )
+    .filter((part) => typeof part === "string" || typeof part === "number")
+    .join(" ")
+    .toLowerCase();
+
+  if (value.includes("native_required"))
+    return { kind: "unknown", message: "请在 PowlShaw 客户端中连接 Google Drive。" };
+  if (value.includes("gdrive_client_mismatch"))
+    return {
+      kind: "configuration",
+      message: "Google Drive 授权配置不匹配，请联系管理员或改用其他云盘。",
+    };
+  if (value.includes("gdrive_secret_invalid"))
+    return {
+      kind: "configuration",
+      message: "Google Drive 服务端凭据缺失或无效，请联系管理员或改用其他云盘。",
+    };
+  // Older exchanges retained only the safe display message.
+  if (value.includes("gdrive_not_configured") || error === missingConfiguration)
+    return { kind: "configuration", message: missingConfiguration };
+  if (
+    value.includes("gdrive_invalid_state") ||
+    value.includes("invalid_grant") ||
+    value.includes("expired")
+  )
+    return { kind: "expired", message: "授权已过期，请重新授权。" };
+  if (value.includes("timeout") || value.includes("network_error"))
+    return {
+      kind: "temporary",
+      message: "无法连接 Google Drive，请检查网络后重试，或选择其他云盘。",
+    };
+  if (value.includes("gdrive_unavailable"))
+    return {
+      kind: "temporary",
+      message: "Google Drive 服务暂时不可用，请稍后重试或选择其他云盘。",
+    };
+  if (value.includes("access_denied") || /\b403\b/.test(value))
+    return {
+      kind: "denied",
+      message: "Google 未授予访问权限。你可以重新授权或选择其他云盘。" + googleDriveTestingGuidance,
+    };
+  return { kind: "unknown", message: "Google 授权未完成，请重新授权。" };
+}
+
 export const defaultJianGuoYunUrl = "https://dav.jianguoyun.com/dav/PowlShaw/";
 const nutCloud = new URL(defaultJianGuoYunUrl);
 

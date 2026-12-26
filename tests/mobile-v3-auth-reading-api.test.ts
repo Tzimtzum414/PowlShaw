@@ -1168,6 +1168,102 @@ it("limits device touches to one day and validates a multipart avatar with profi
   );
   expect(pending).toContain("author:writer");
 });
+it.each([
+  { reason: "missing hub URL", key: "REVOCATION_HUB_URL", value: undefined },
+  { reason: "malformed hub URL", key: "REVOCATION_HUB_URL", value: "invalid" },
+  { reason: "insecure hub URL", key: "REVOCATION_HUB_URL", value: "http://hub.test" },
+  { reason: "missing signing key", key: "SUBSCRIPTION_SECRET", value: undefined },
+  { reason: "short signing key", key: "SUBSCRIPTION_SECRET", value: "x".repeat(31) },
+])("returns HTTP 200 and authoritative D94 states with a $reason", async ({ key, value }) => {
+  await enroll();
+  expect((await setReadingDeleted(db, "admin", "dawn", true)).ok).toBe(true);
+  await seedReadingBook(db, {
+    id: "finished",
+    slug: "finished",
+    status: "concluded",
+    accessMode: "concluded_members_readonly",
+    uploadedById: "admin",
+  });
+  await seedReadingBook(db, {
+    id: "active",
+    status: "active",
+    accessMode: "enrolled_only",
+    uploadedById: "admin",
+  });
+  await seedReadingBook(db, { id: "removed", status: "taken_down", uploadedById: "admin" });
+
+  const books = ["finished", "bk", "removed", "active"].map((bookRef) => ({
+    bookRef,
+    revision: 0,
+  }));
+  const signed = await api("POST reading/status", { books });
+  expect(signed.subscription).not.toBeNull();
+  vi.stubEnv(key, value);
+  const status = await api("POST reading/status", { books });
+  expect(status).toStrictEqual({ books: signed.books, subscription: null });
+  expect(status.books).toStrictEqual([
+    {
+      bookRef: "finished",
+      revision: 1,
+      status: "concluded",
+      softDeleted: false,
+      enrolled: false,
+      canRead: true,
+    },
+    {
+      bookRef: "bk",
+      revision: 2,
+      status: "concluded",
+      softDeleted: true,
+      enrolled: true,
+      canRead: true,
+    },
+    { bookRef: "removed", revision: 1, status: "taken_down", canRead: false },
+    {
+      bookRef: "active",
+      revision: 1,
+      status: "active",
+      softDeleted: false,
+      enrolled: false,
+      canRead: false,
+    },
+  ]);
+
+  // A concluded book's read-only exception ends on soft deletion for nonmembers.
+  expect((await setReadingDeleted(db, "admin", "finished", true)).ok).toBe(true);
+  const stale = [{ bookRef: "finished", revision: 1 }];
+  expect(await api("POST reading/status", { books: stale })).toStrictEqual({
+    books: [
+      {
+        bookRef: "finished",
+        revision: 2,
+        status: "concluded",
+        softDeleted: true,
+        enrolled: false,
+        canRead: false,
+      },
+    ],
+    subscription: null,
+  });
+});
+it("enforces authentication, complete batches and new takedowns without a subscription", async () => {
+  await enroll();
+  vi.stubEnv("SUBSCRIPTION_SECRET", undefined);
+  const books = [{ bookRef: "bk", revision: 1 }];
+  await api("POST reading/status", { books }, "", 401);
+  await api(
+    "POST reading/status",
+    { books: [...books, { bookRef: "missing", revision: 0 }] },
+    token,
+    404,
+  );
+  expect((await api("POST reading/status", { books })).books[0].canRead).toBe(true);
+  expect((await takeDownReadingBook(db, "admin", "dawn")).ok).toBe(true);
+  expect(await api("POST reading/status", { books })).toStrictEqual({
+    books: [{ bookRef: "bk", revision: 2, status: "taken_down", canRead: false }],
+    subscription: null,
+  });
+});
 it("recovers missed broadcasts on status reconciliation", async () => {
   await enroll();
   vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));

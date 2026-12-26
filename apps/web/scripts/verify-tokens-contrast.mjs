@@ -584,24 +584,31 @@ async function auditMobileSources(root, issues, prefix, preloaded) {
   return files.length;
 }
 
-// V3 inherits the web palette, then overrides the rail and calendar in CSS.
+// V3 inherits Web tokens, then overrides each interface paper in the client shell.
 // The reader sets its own inline properties, including the solved dim colors.
-function readClientRules(css) {
+function readClientRules(css, systemDark) {
   const rules = new Map();
   postcss.parse(css).walkRules((rule) => {
+    const target =
+      systemDark &&
+      rule.parent.name === "media" &&
+      /^\(\s*prefers-color-scheme\s*:\s*dark\s*\)$/i.test(rule.parent.params)
+        ? systemDark
+        : rules;
     for (const selector of rule.selectors) {
-      const values = rules.get(selector) ?? {};
+      const values = target.get(selector) ?? {};
       rule.walkDecls(({ prop, value }) => {
         values[prop] = value.replace(/\s+/g, " ");
       });
-      rules.set(selector, values);
+      target.set(selector, values);
     }
   });
   return rules;
 }
 
 function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
-  const shell = readClientRules(shellCss);
+  const systemDark = new Map();
+  const shell = readClientRules(shellCss, systemDark);
   const reader = readClientRules(readerCss);
   const editorial = readClientRules(editorialCss);
   let assertions = 0;
@@ -654,9 +661,16 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
   );
 
   const darkRoot = ':root[data-theme="dark"]';
+  const darkMetaRoot = ':root:has(> head > meta[name="color-scheme"][content="dark"])';
+  const systemRoot = ':root:not([data-theme="light"])';
   for (const paper of INTERFACE_PAPERS) {
     const selector = `[data-paper="${paper.key}"]`;
-    const day = { ...web.get(":root"), ...web.get(":root" + selector), ...shell.get(":root") };
+    const day = {
+      ...web.get(":root"),
+      ...web.get(":root" + selector),
+      ...shell.get(":root"),
+      ...shell.get(":root" + selector),
+    };
     const night = {
       ...day,
       ...web.get(darkRoot),
@@ -670,15 +684,48 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
     ]) {
       const label = paper.key + " " + mode;
       const palette = paper[mode];
+      const rail = resolveRailSurfaceHex(paper.key, mode === "night");
+      const expected = {
+        "--bg-page": palette.page,
+        "--bg-sheet": palette.sheet,
+        "--bg-whisper": palette.whisper,
+        "--ps-surface-rail": rail,
+        "--ink-primary": palette.ink,
+      };
+      // A matching inherited value can mask a missing client override.
+      const overrides = shell.get((mode === "night" ? darkRoot : ":root") + selector);
+      for (const [name, value] of Object.entries(expected)) {
+        if (!overrides?.[name]) {
+          issues.push(`[v3] ${label} missing client override for ${name}`);
+        } else if (tokens[name] !== value) {
+          issues.push(`[v3] ${label} ${name} expected ${value}, got ${tokens[name]}`);
+        }
+      }
+      if (mode === "night") {
+        const roles = [
+          ...Object.keys(expected),
+          "--ink-secondary",
+          "--ink-muted",
+          "--border-control",
+        ];
+        for (const [source, fallback] of [
+          ["dark meta", shell.get(darkMetaRoot + selector)],
+          ["system dark", systemDark.get(systemRoot + selector)],
+        ]) {
+          for (const name of roles) {
+            if (fallback?.[name] !== tokens[name]) {
+              issues.push(
+                `[v3] ${label} ${source} ${name} expected ${tokens[name]}, got ${fallback?.[name]}`,
+              );
+            }
+          }
+        }
+      }
       for (const name of ["page", "sheet", "whisper"]) {
         check(label + " native " + name, palette.ink, palette[name]);
         checkSurface(label + " " + name, tokens, tokens["--bg-" + name]);
       }
-      check(
-        label + " native rail",
-        palette.ink,
-        resolveRailSurfaceHex(paper.key, mode === "night"),
-      );
+      check(label + " native rail", palette.ink, rail);
       checkSurface(label + " rail", tokens, tokens["--ps-surface-rail"]);
       for (const tier of [1, 2, 3]) {
         check(
@@ -1448,6 +1495,7 @@ export async function verifyTokensContrast() {
   const totalContrast = contrastChecks + matrixAssertions + running.assertions;
   const legacyAssertions = totalContrast + mobile.paletteChecks;
   const v3 = auditV3Contrast({ shellCss, readerCss, editorialCss }, rules, issues);
+  const totalAssertions = legacyAssertions + v3.assertions;
   if (
     contrastChecks < 1118 ||
     mobileGroups !== 404 ||
@@ -1458,6 +1506,11 @@ export async function verifyTokensContrast() {
     legacyAssertions < 2924
   ) {
     issues.push("[contrast] incomplete web or mobile coverage");
+  }
+  if (!(v3.readingPalettes === 25 && v3.assertions >= 928 && totalAssertions >= 3852)) {
+    issues.push(
+      `[contrast] incomplete V3 coverage: ${v3.readingPalettes} reading palettes, ${v3.assertions} V3 assertions, ${totalAssertions} total assertions`,
+    );
   }
   if (issues.length > 0) {
     throw new Error(
@@ -1478,7 +1531,7 @@ export async function verifyTokensContrast() {
     paletteChecks: mobile.paletteChecks,
     legacyAssertions,
     v3,
-    totalAssertions: legacyAssertions + v3.assertions,
+    totalAssertions,
     mobileFiles,
     clientFiles,
     sourceFilesScanned: sourceFiles.length,

@@ -220,6 +220,7 @@ export function SalonDetailDrawer({
   return (
     <WarmDrawer
       open
+      mobileHeight="browse"
       onClose={onClose}
       title="展厅详情"
       maxHeightClass="max-h-[90dvh] [--ps-radius-drawer:18px]"

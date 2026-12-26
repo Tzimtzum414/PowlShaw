@@ -141,7 +141,11 @@ export function LibraryEditionPicker({
   return (
     <div className="ps-library-picker min-w-0">
       <div className="ps-library-tier-one">
-        <div role="group" aria-label="作品类别" className="ps-library-scope">
+        <div
+          role="group"
+          aria-label="作品类别"
+          className="ps-library-scope ps-no-scrollbar overflow-x-auto"
+        >
           {categories.map(([key, name]) => (
             <button
               type="button"
@@ -153,7 +157,7 @@ export function LibraryEditionPicker({
                 "justify-center gap-1 rounded-none border-0 border-b-2 border-transparent bg-transparent " +
                 "px-2 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] " +
                 "hover:bg-[var(--bg-whisper)] aria-pressed:border-b-[var(--accent-vermilion)] " +
-                "aria-pressed:text-[var(--accent-vermilion-ink)] disabled:cursor-default disabled:opacity-60"
+                "aria-pressed:text-[var(--accent-vermilion-ink)] disabled:cursor-default disabled:text-[var(--ink-muted)]"
               }
               onClick={() => {
                 if (key !== category) onChoose(key, "");
@@ -169,10 +173,10 @@ export function LibraryEditionPicker({
           aria-expanded={open}
           disabled={busy}
           onClick={() => setOpen(true)}
-          className="ps-library-edition-trigger"
+          className="ps-library-edition-trigger max-w-[45%]"
         >
-          <span className="ps-display-title min-w-0 flex-1 truncate text-[16px]">
-            {selectedText}
+          <span className="ps-display-title min-w-0 flex-1 text-[15px] leading-snug">
+            <span className="block truncate">{selectedText}</span>
           </span>
           {selectedCount != null && (
             <span className="ps-tabular shrink-0 text-[12px] text-[var(--ink-secondary)]">

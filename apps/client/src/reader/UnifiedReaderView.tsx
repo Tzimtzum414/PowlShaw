@@ -1286,6 +1286,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             onRetryChapter={retryCurrentChapter}
             onSelectionInvalidated={clearHiddenSelection}
             hudVisible={hud}
+            obstructed={rest.visible || blocked}
             onPositionChange={checkpoint}
             onPrefetch={prefetchNeighbor}
             onProgress={setOverallPercent}

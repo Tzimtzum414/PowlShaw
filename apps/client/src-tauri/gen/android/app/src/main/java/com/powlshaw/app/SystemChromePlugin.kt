@@ -292,6 +292,14 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }
     }
 
+    private val webLocation = IntArray(2)
+    private val insetLayoutListener =
+        View.OnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if ((top != oldTop || bottom != oldBottom) && view === v) {
+                ViewCompat.getRootWindowInsets(v)?.let(::publish)
+            }
+        }
+
     private fun detachView() {
         resetSelection()
         hostRef.get()?.window?.peekDecorView()?.viewTreeObserver
@@ -299,6 +307,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         backCallback.remove()
         webRef.get()?.let {
             it.removeOnAttachStateChangeListener(selectionLifecycle)
+            it.removeOnLayoutChangeListener(insetLayoutListener)
             ViewCompat.setOnApplyWindowInsetsListener(it, null)
             ViewCompat.setWindowInsetsAnimationCallback(it, null)
         }
@@ -345,6 +354,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                 applyChrome(activity, state, rebind = true)
             }
             (activity as? MainActivity)?.setVolumeTurn(webView, volumeEnabled, volumeBlocked)
+            webView.addOnLayoutChangeListener(insetLayoutListener)
             ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
                 if (view === webView) publish(insets)
                 insets
@@ -415,11 +425,19 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         val live = i.getInsets(bars)
         val gestures = i.getInsets(WindowInsetsCompat.Type.systemGestures())
         val ime = i.getInsets(WindowInsetsCompat.Type.ime())
+        // adjustResize may already have lifted the WebView. Compare both edges in window coordinates.
+        val imeBottom = if (ime.bottom > 0 && web.height > 0) {
+            val decorView = web.rootView
+            web.getLocationInWindow(webLocation)
+            val webBottom = webLocation[1] + web.height
+            val unobscuredBottom = decorView.height - ime.bottom
+            (webBottom - unobscuredBottom).coerceIn(0, ime.bottom)
+        } else 0
         val top = if (lastChrome?.hideStatusBar == true) {
             i.getInsets(WindowInsetsCompat.Type.displayCutout()).top
         } else stable.top
         val values = listOf(top,stable.right,stable.bottom,stable.left,
-            live.top,live.right,live.bottom,live.left,ime.bottom,gestures.left,gestures.right)
+            live.top,live.right,live.bottom,live.left,imeBottom,gestures.left,gestures.right)
         val names = "native-safe-top native-safe-right native-safe-bottom native-safe-left " +
             "live-top live-right live-bottom live-left ime-bottom gesture-left gesture-right"
         web.evaluateJavascript("(()=>{const s=document.documentElement?.style;if(!s)return;" +

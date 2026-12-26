@@ -1,4 +1,5 @@
 import { AsyncActionButton, WarmDrawer } from "@/components/primitives";
+import { readingDownloadFailure } from "@/features/coreading/readingDownloadFailure";
 import type { ShelfBook } from "@/ports/types";
 
 export type BookActionHandlers = Readonly<{
@@ -12,8 +13,21 @@ export type BookActionHandlers = Readonly<{
   removeBusy: boolean;
 }>;
 
-const rowClass =
-  "ps-ui-label ps-focus-inset ps-pressable inline-flex min-h-[48px] min-w-[44px] w-full cursor-pointer items-center rounded-none! border-0! border-b! border-b-[var(--border-hair)]! bg-transparent! px-3 py-2.5 text-left text-[14px] text-[var(--ink-primary)] hover:bg-[var(--bg-whisper)] disabled:cursor-default disabled:opacity-60";
+// The shared async button's unlayered styles take precedence over Tailwind utilities.
+const rowProps = {
+  className:
+    "group/book-action ps-ui-label ps-focus-inset ps-pressable inline-flex min-w-[44px] w-full cursor-pointer items-center border-solid bg-transparent text-left text-[var(--ink-primary)] enabled:hover:bg-[var(--bg-whisper)] enabled:active:bg-[var(--bg-whisper)] disabled:cursor-default disabled:opacity-60",
+  style: {
+    minHeight: 48,
+    justifyContent: "flex-start",
+    padding: "10px 12px",
+    borderRadius: 0,
+    borderWidth: "0 0 1px",
+    borderColor: "var(--border-hair)",
+    fontSize: "0.875rem",
+    lineHeight: 1.35,
+  },
+} as const;
 
 function ActionRow({
   label,
@@ -23,7 +37,7 @@ function ActionRow({
   onClick: () => void;
 }>) {
   return (
-    <button type="button" onClick={onClick} className={rowClass}>
+    <button type="button" onClick={onClick} {...rowProps}>
       {label}
     </button>
   );
@@ -56,8 +70,8 @@ export function BookActions({
           action={onDownload}
           pendingLabel="下载中…"
           doneLabel="已下载"
-          errorLabel="下载失败，重试"
-          className={`${rowClass} justify-start!`}
+          errorLabel={readingDownloadFailure}
+          {...rowProps}
         >
           更新离线内容
         </AsyncActionButton>
@@ -73,9 +87,11 @@ export function BookActions({
         pendingLabel={coreading ? "清除中…" : "移除中…"}
         doneLabel={coreading ? "已清除" : "已移除"}
         errorLabel={coreading ? "清除失败，重试" : "移除失败，重试"}
-        className={`${rowClass} justify-start! text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)]`}
+        {...rowProps}
       >
-        {coreading ? "清除离线内容" : "从书架移除"}
+        <span className="text-[var(--ink-secondary)] group-hover/book-action:text-[var(--accent-vermilion-ink)]">
+          {coreading ? "清除离线内容" : "从书架移除"}
+        </span>
       </AsyncActionButton>
     </fieldset>
   );
@@ -98,6 +114,7 @@ export function BookActionSheet({
       open={open}
       onClose={onClose}
       title={book?.title ?? "书籍操作"}
+      mobileHeight="compact"
       maxHeightClass="max-h-[78dvh] [--ps-radius-drawer:18px]"
     >
       {book && <BookActions book={book} {...actions} />}

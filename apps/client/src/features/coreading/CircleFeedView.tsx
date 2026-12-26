@@ -244,7 +244,7 @@ export function CircleFeedView({
           发布
         </button>
       </div>
-      <div key={filter} className="ps-tab-fade flex min-w-0 flex-col">
+      <div key={filter} className="ps-tab-fade flex min-w-0 flex-col gap-3">
         {!circleFeed.length && loading && <LoadingPlate>正在加载书友圈…</LoadingPlate>}
         {!entries.length &&
           ((!loading && !failed) || circleFeed.length > 0) &&
@@ -352,7 +352,7 @@ function FeedCard({
     .filter(Boolean)
     .join(" · ");
   return (
-    <article className="min-w-0 border-b border-[var(--border-hair)] py-5 [overflow-wrap:anywhere] last:border-b-0 sm:py-6">
+    <article className="ps-card min-w-0 p-4 [overflow-wrap:anywhere]">
       {entry.quoteText && (
         <blockquote className="ps-marginalia border-l-2 border-[var(--border-control)] pl-3 m-0 text-[18px] leading-[1.8] whitespace-pre-wrap text-[var(--ink-primary)] sm:text-[20px]">
           {entry.quoteText}
@@ -421,7 +421,7 @@ function FeedCard({
           ))}
         </ol>
       )}
-      <div className="flex items-center gap-2 pt-1">
+      <div className="flex flex-wrap items-center gap-2 pt-1">
         <button
           type="button"
           className={control + " ps-tabular"}

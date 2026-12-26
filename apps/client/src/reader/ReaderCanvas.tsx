@@ -11,7 +11,6 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { Fleuron } from "@/components/primitives";
 import { opticalFontSize, type ReadingFontPreset } from "@/lib/v3-tokens";
 import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
@@ -51,6 +50,7 @@ type CanvasProps = {
   position: ReaderPosition;
   activeFont: ReadingFontPreset;
   hudVisible: boolean;
+  obstructed: boolean;
   onProgress?: ((percent: number) => void) | undefined;
   viewport: Ref<ReaderViewport>;
   onPositionChange: () => void;
@@ -492,7 +492,42 @@ function RunningHeader({
   );
 }
 
-export function ReaderCanvas({
+export function ReaderCanvas(props: CanvasProps) {
+  const { reader, activeFont, chapterState = "ready", ordinal, onRetryChapter, onNext } = props;
+  const { prefs, chapters } = reader;
+  const fontSize = opticalFontSize(
+    prefs.fontSizePx,
+    prefs.usePublisherStyles ? 1 : activeFont.opticalScale,
+  );
+  // Mount frame observers and the viewport handle only when the chapter has a track.
+  if (chapterState === "ready") return <ReadyReaderCanvas {...props} fontSize={fontSize} />;
+
+  const message =
+    chapterState === "deferred" || chapterState === "loading"
+      ? "正在加载章节…"
+      : chapterState === "failed"
+        ? "章节加载失败"
+        : "本章无正文内容";
+  return (
+    <div className="reader-canvas grid place-items-center" style={{ fontSize }}>
+      <div className="reader-chapter-status" role={chapterState === "failed" ? "alert" : "status"}>
+        <p>{message}</p>
+        {chapterState === "failed" && onRetryChapter && (
+          <button type="button" onClick={onRetryChapter}>
+            重试
+          </button>
+        )}
+        {chapterState === "empty" && chapters[ordinal + 1] && (
+          <button type="button" onClick={onNext}>
+            前往下一章
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ReadyReaderCanvas({
   reader,
   chapter: sourceChapter,
   ordinal,
@@ -500,11 +535,11 @@ export function ReaderCanvas({
   viewport,
   onPositionChange,
   onPrefetch,
-  chapterState = "ready",
-  onRetryChapter,
   onSelectionInvalidated,
   activeFont,
+  fontSize,
   hudVisible,
+  obstructed,
   onProgress,
   onSelect,
   onImage,
@@ -514,7 +549,7 @@ export function ReaderCanvas({
   readingFocusEnabled = false,
   resumeCue = false,
   onOpenFootnote,
-}: CanvasProps) {
+}: CanvasProps & { fontSize: number }) {
   const { prefs, book, chapters } = reader;
   const chapter = useMemo(() => withDisplayParagraphs(sourceChapter), [sourceChapter]);
   const readable = useMemo(() => hasReadableContent(chapter), [chapter]);
@@ -524,11 +559,7 @@ export function ReaderCanvas({
   const bodyFont = prefs.usePublisherStyles ? "var(--font-body-serif)" : activeFont.cssFamily;
   const fontFamily =
     prefs.writingDirection === "vertical-rl" ? `"PS Vertical Punct", ${bodyFont}` : bodyFont;
-  const fontSize = opticalFontSize(
-    prefs.fontSizePx,
-    prefs.usePublisherStyles ? 1 : activeFont.opticalScale,
-  );
-  const { frame, track, paged, vertical, layout, jumpFocus } = useReaderLayout({
+  const { frame, track, paged, vertical, layout, jumpFocus, atChapterEnd } = useReaderLayout({
     prefs,
     position,
     chapter,
@@ -537,6 +568,7 @@ export function ReaderCanvas({
     onPrefetch,
     typography: `${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
   });
+  const showFinis = readable && atChapterEnd && !hudVisible && !obstructed;
   useMarkShift(track, fontFamily);
   const marks = useMemo(() => projectMarks(chapter, reader.marks), [chapter, reader.marks]);
   const grouped = useMemo(() => {
@@ -651,34 +683,11 @@ export function ReaderCanvas({
     "--ps-reader-font": fontFamily,
     fontSize,
   } as CSSProperties;
-  if (chapterState !== "ready") {
-    const message =
-      chapterState === "deferred" || chapterState === "loading"
-        ? "正在加载章节…"
-        : chapterState === "failed"
-          ? "章节加载失败"
-          : "本章无正文内容";
-    return (
-      <div className="reader-canvas grid place-items-center" style={style}>
-        <div className="reader-finis" role={chapterState === "failed" ? "alert" : "status"}>
-          <p>{message}</p>
-          {chapterState === "failed" && onRetryChapter && (
-            <button type="button" onClick={onRetryChapter}>
-              重试
-            </button>
-          )}
-          {chapterState === "empty" && next && (
-            <button type="button" onClick={onNext}>
-              前往下一章
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
   return (
     <div
       className="reader-canvas"
+      data-reader-ready="true"
+      data-vertical-bubbles={vertical && bubbles.length > 0 ? "true" : undefined}
       data-reader-book={book.id}
       data-reader-chapter={chapter.index}
       style={style}
@@ -735,28 +744,9 @@ export function ReaderCanvas({
               </h1>
             )}
             {readable ? (
-              <>
-                {paragraphs}
-                <footer className="reader-finis" inert={paged && layout.page + 1 < layout.total}>
-                  <Fleuron variant={isLastChapter ? "eclipse-phases" : "cjk-rings"} />
-                  <button
-                    type="button"
-                    className="flex items-center justify-center gap-2 text-center [max-inline-size:100%]"
-                    onClick={isLastChapter ? onFinish : onNext}
-                  >
-                    <span className="wrap-anywhere text-balance leading-normal">
-                      {isLastChapter
-                        ? "生成 3:4 读完藏书票"
-                        : nextTitle
-                          ? `下一章 · ${nextTitle}`
-                          : "下一章"}
-                    </span>
-                    {!isLastChapter && <span aria-hidden="true">→</span>}
-                  </button>
-                </footer>
-              </>
+              paragraphs
             ) : (
-              <div className="reader-finis">
+              <div className="reader-chapter-status">
                 <p role="status">本章无正文内容</p>
                 {next && (
                   <button type="button" onClick={onNext}>
@@ -781,6 +771,26 @@ export function ReaderCanvas({
           <span>{cluster.label}</span>
         </button>
       ))}
+      <footer
+        className="reader-finis"
+        data-visible={showFinis ? "true" : "false"}
+        aria-hidden={!showFinis}
+        inert={!showFinis}
+      >
+        <button
+          type="button"
+          data-reader-interactive="true"
+          onClick={isLastChapter ? onFinish : onNext}
+        >
+          <span className="reader-finis-kicker">
+            {isLastChapter ? "读完" : "下一章"}
+            <span aria-hidden="true"> →</span>
+          </span>
+          <span className="reader-finis-title">
+            {isLastChapter ? "生成藏书票" : nextTitle || `第 ${ordinal + 2} 章`}
+          </span>
+        </button>
+      </footer>
       {prefs.showHeaderFooterMeta &&
         (layout.spread ? (
           <div

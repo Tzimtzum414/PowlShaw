@@ -1,8 +1,9 @@
+import { isUtf8 } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bookFromRow, readingPredicates } from "../apps/web/src/server/reading/permissions";
-import { changeTheme } from "../packages/contracts/src/mobile/extra-dim";
+import { changeTheme, solveExtraDim } from "../packages/contracts/src/mobile/extra-dim";
 import { getClientPort } from "../apps/client/src/ports/client-port";
 import type {
   ReaderChapter,
@@ -27,6 +28,8 @@ import { conflictPreview } from "../apps/client/src/features/profile/conflictPre
 import {
   deriveEffectiveTheme,
   getReadingSurfaceCssVars,
+  INTERFACE_PAPERS,
+  resolveRailSurfaceHex,
   resolveReadingPaperPalette,
   resolveShellSurfaceHex,
 } from "../apps/client/src/lib/v3-tokens";
@@ -539,6 +542,167 @@ describe("同步冲突与纸色", () => {
   });
 });
 
+// Locked v3.0.4 values from solved-palette.json, independent of the runtime token tables.
+// Colors: page, sheet, whisper, rail, primary, secondary, muted, control.
+// prettier-ignore
+const interfacePapers = [
+  { key: "washi", isDark: false, label: "暖白", colors: ["#f5f2ec", "#fdfcf8", "#f1ede5", "#f2efe8", "#1e1c19", "#514e4b", "#676461", "#807e7a"] },
+  { key: "washi", isDark: true, label: "暖灰", colors: ["#1c1915", "#26221e", "#2c2924", "#151310", "#efece7", "#bcb9b5", "#9a9893", "#7f7d79"] },
+  { key: "porcelain", isDark: false, label: "浅米", colors: ["#f6efe3", "#fef9f2", "#f2eadd", "#f4ece0", "#1f1c17", "#514d48", "#67625d", "#817c77"] },
+  { key: "porcelain", isDark: true, label: "深灰", colors: ["#161616", "#202020", "#272727", "#111111", "#ecebeb", "#b8b7b7", "#969595", "#7b7b7b"] },
+  { key: "dawn", isDark: false, label: "冷白", colors: ["#ecf4f7", "#f9fcfe", "#e5eff3", "#e9f1f5", "#191d1f", "#4a5052", "#606568", "#797f81"] },
+  { key: "dawn", isDark: true, label: "冷灰", colors: ["#12181e", "#1a2229", "#212a31", "#0c1217", "#e8eff3", "#b3babe", "#93999c", "#787e81"] },
+  { key: "gallery", isDark: false, label: "纯白", colors: ["#f6f6f6", "#ffffff", "#eeeeee", "#f2f2f2", "#1a1a1a", "#4f4f4f", "#656565", "#7f7f7f"] },
+  { key: "gallery", isDark: true, label: "纯黑", colors: ["#0b0b0c", "#17171a", "#232328", "#080809", "#eeeff0", "#b2b3b4", "#919293", "#767778"] },
+] as const;
+
+// Colors: sheet, whisper, primary, secondary, muted, control, display red, text red, salon, yellow.
+// prettier-ignore
+const readingPapers = [
+  { key: "default", isDark: false, label: "纯白", colors: ["#ffffff", "#f2f1ee", "#211f1d", "#54524f", "#686663", "#84827f", "#b2342c", "#9e2a22", "#2b665b", "#8c6200"] },
+  { key: "warm", isDark: false, label: "米白", colors: ["#fbf7ef", "#f3ede2", "#201c17", "#56504a", "#69645e", "#858079", "#ad322a", "#992820", "#275e54", "#8c6200"] },
+  { key: "sage", isDark: false, label: "浅绿", colors: ["#eff9f1", "#e3f1e6", "#181e19", "#4b534d", "#5f6760", "#7a837c", "#ad322a", "#992820", "#255b51", "#8c6200"] },
+  { key: "mist", isDark: false, label: "浅灰", colors: ["#f3f4f5", "#e9ebec", "#191a1b", "#4d5050", "#616364", "#7d7f80", "#ad322a", "#992820", "#255b51", "#8c6200"] },
+  { key: "sepia", isDark: false, label: "暖黄", colors: ["#faf1e2", "#f3e8d6", "#1e1710", "#554d44", "#6a6158", "#857c73", "#a82f27", "#94251e", "#24574e", "#8c6200"] },
+  { key: "default", isDark: true, label: "深灰", colors: ["#222324", "#2a2b2c", "#efeeeb", "#bfbebb", "#a4a3a0", "#7c7b78", "#d56e64", "#f4a9a0", "#88c9bc", "#ddb052"] },
+  { key: "warm", isDark: true, label: "暖黑", colors: ["#27231e", "#302b25", "#f4efe9", "#c3bfb9", "#a8a39d", "#807c76", "#d87267", "#f5aca3", "#8ccbc0", "#ddb052"] },
+  { key: "sage", isDark: true, label: "墨绿", colors: ["#1c2620", "#232e28", "#e9f1eb", "#b9c1bb", "#9fa6a1", "#777e79", "#d56f65", "#f4a9a0", "#8acbbf", "#ddb052"] },
+  { key: "indigo", isDark: true, label: "深蓝", colors: ["#1b252e", "#222d37", "#e9f1f7", "#b8c0c6", "#9da5aa", "#767d83", "#d56f65", "#f4a9a0", "#8acbbf", "#ddb052"] },
+  { key: "obsidian", isDark: true, label: "纯黑", colors: ["#0e0e10", "#1b1b1f", "#ebecee", "#abadae", "#939496", "#6d6e70", "#ca6258", "#eea096", "#7fc0b3", "#ddb052"] },
+] as const;
+
+function cssRule(css: string, selector: string) {
+  const body = css.split(selector)[1]?.match(/^[^{}]*\{([^{}]*)\}/)?.[1];
+  expect(body, selector).toBeDefined();
+  return body!;
+}
+
+describe("locked interface and reading papers", () => {
+  const css = clientSource("styles/v3-tokens.css");
+
+  it.each(interfacePapers)(
+    "matches shell and rail colors for $key ($label)",
+    ({ key, isDark, label, colors }) => {
+      const paper = INTERFACE_PAPERS.find((entry) => entry.key === key)!;
+      const mode = isDark ? "night" : "day";
+      const [page, sheet, whisper, rail, ink] = colors;
+      expect(paper[isDark ? "nightLabel" : "dayLabel"]).toBe(label);
+      expect(paper[mode]).toMatchObject({ page, sheet, whisper, ink });
+      expect(resolveShellSurfaceHex(key, isDark)).toBe(page);
+      expect(resolveRailSurfaceHex(key, isDark)).toBe(rail);
+
+      const selector = `:root${isDark ? '[data-theme="dark"]' : ""}[data-paper="${key}"]`;
+      const rule = cssRule(css, selector);
+      const properties = [
+        "--bg-page",
+        "--bg-sheet",
+        "--bg-whisper",
+        "--ps-surface-rail",
+        "--ink-primary",
+        "--ink-secondary",
+        "--ink-muted",
+        "--border-control",
+      ];
+      expect(
+        properties.map((name) => rule.match(new RegExp(name + ":\\s*(#[a-f0-9]+)"))?.[1]),
+      ).toEqual(colors);
+    },
+  );
+
+  it.each(readingPapers)("binds all reading colors for $key ($label)", (paper) => {
+    const { isDark, key, label, colors } = paper;
+    const palette = resolveReadingPaperPalette({
+      isDark,
+      dayPaper: isDark ? "default" : key,
+      nightPaper: isDark ? key : "default",
+      extraDim: 0,
+    });
+    const [
+      sheet,
+      whisper,
+      ink1,
+      ink2,
+      ink3,
+      borderControl,
+      redDisplay,
+      redText,
+      salonText,
+      yellowMark,
+    ] = colors;
+    expect(palette).toMatchObject({
+      key,
+      label,
+      sheet,
+      whisper,
+      ink1,
+      ink2,
+      ink3,
+      borderControl,
+      redDisplay,
+      redText,
+      salonText,
+      yellowMark,
+    });
+    expect(getReadingSurfaceCssVars(palette)).toMatchObject({
+      "--bg-page": sheet,
+      "--bg-sheet": sheet,
+      "--bg-whisper": whisper,
+      "--ink-primary": ink1,
+      "--ink-secondary": ink2,
+      "--ink-muted": ink3,
+      "--border-control": borderControl,
+      "--accent-vermilion": redDisplay,
+      "--accent-vermilion-ink": redText,
+      "--zone-salon-ink": salonText,
+      "--ps-mark-yellow": yellowMark,
+    });
+  });
+
+  for (const paper of readingPapers) {
+    if (!paper.isDark) continue;
+    const nightPaper = paper.key;
+    it.each([15, 30, 45] as const)(`solves ${nightPaper} at %i%% Extra-Dim`, (extraDim) => {
+      const prefs = { isDark: true, dayPaper: "default", nightPaper } as const;
+      const base = resolveReadingPaperPalette({ ...prefs, extraDim: 0 });
+      const solved = solveExtraDim(base, extraDim);
+      const palette = resolveReadingPaperPalette({ ...prefs, extraDim });
+      expect(palette).toMatchObject({
+        key: nightPaper,
+        extraDim,
+        sheet: solved.sheet,
+        ink1: solved.body,
+        ink2: solved.secondary,
+        ink3: solved.muted,
+        redText: solved.shared,
+        salonText: solveExtraDim({ ...base, ink1: base.salonText }, extraDim).body,
+      });
+      const vars = getReadingSurfaceCssVars(palette);
+      expect(vars["--ps-fill-strength"]).toBe("14%");
+      expect(vars["--zone-salon-ink"]).toBe(palette.salonText);
+      for (const bg of [palette.sheet, palette.whisper]) {
+        expect(contrast(palette.salonText, bg)).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(new Set(solved.states.map(({ color }) => color))).toEqual(
+        new Set(["red", "green", "yellow", "gray"]),
+      );
+      for (const { color, stroke, bg } of solved.states) {
+        expect(vars[`--ps-mark-${color}`]).toBe(stroke);
+        expect(vars[`--ps-fill-${color}`]).toBe(stroke);
+        expect(contrast(stroke, bg)).toBeGreaterThanOrEqual(3);
+        for (const ink of [palette.ink1, palette.ink2, palette.ink3]) {
+          expect(contrast(ink, bg)).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    });
+  }
+});
+
+function contrast(a: string, b: string) {
+  const l1 = luminance(a);
+  const l2 = luminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
 function luminance(hex: string) {
   expect(hex).toMatch(/^#[0-9a-f]{6}$/i);
   return [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
@@ -556,6 +720,9 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(emptyHero).toContain("导入本地电子书");
     expect(emptyHero).toContain("去共读室看看");
     expect(emptyHero).toContain("从云盘恢复");
+    const importButton = emptyHero.match(/<button\b[^>]*onClick=\{onImport\}[^>]*>/)?.[0];
+    expect(importButton).toContain("bg-[var(--ink-primary)]");
+    expect(emptyHero).not.toContain("ArictiaButton");
 
     const toolbar = clientSource("features/bookshelf/BookshelfToolbar.tsx");
     for (const label of [
@@ -612,14 +779,123 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     }
   });
 
-  it("keeps profile settings on the PowlShaw naming boundary and exposes safe mirrors and fonts", () => {
+  it("includes linked works in both thread and collection previews and detail views", () => {
+    const entry = clientSource("features/powlshaw/SalonEntry.tsx");
+    expect(entry).toContain('post.kind === "thread"');
+    expect(entry).toContain("(post.linkedWorks ?? []).filter(");
+    expect(entry).toContain("!isDeniedWork?.(work.slug.trim())");
+    expect(entry).toMatch(/showLinkedWorks\s*=\s*collection\s*\|\|\s*thread/);
+    expect(entry).toMatch(/showLinkedWorks\s*&&\s*inclusions\.length > 0/);
+    expect(entry).toContain("preview ? works.slice(0, 3) : works");
+    expect(entry).toContain("ps-salon-inclusions-preview");
+    expect(entry).toContain("共 {works.length} 篇");
+    expect(entry).toContain('className="ps-salon-inclusions"');
+    expect(entry).toContain("onOpenWork(item)");
+    expect(entry).toContain("item.curatorNote?.trim()");
+    expect(entry).toContain("{item.curatorNote}");
+  });
+
+  it("right-aligns library authors and word counts and keeps one-sided navigation directional", () => {
+    const catalog = clientSource("features/powlshaw/LibraryCatalogView.tsx");
+    const css = clientSource("features/powlshaw/powlshaw-editorial.css");
+    const meta = catalog.match(/className="ps-entry-meta\b([\s\S]*?)<\/button>/)?.[1];
+    expect(meta).toContain('className="ps-entry-author"');
+    expect(meta).toContain('work.wordCount.toLocaleString("zh-CN")');
+    expect(cssRule(css, ".ps-library-entry .ps-entry-meta")).toMatch(/text-align:\s*(right|end);/);
+
+    const drawers = clientSource("features/powlshaw/LibraryReaderDrawers.tsx");
+    const adjacent = drawers.match(/className="ps-adjacent-works"([\s\S]*?)<\/div>/)?.[1];
+    expect(adjacent).toContain("data-direction={key}");
+    expect(adjacent).toContain('key === "prev" ? "上一篇" : "下一篇"');
+    expect(adjacent).toContain("onRead(item)");
+    expect(cssRule(css, '.ps-adjacent-works button[data-direction="prev"]')).toMatch(
+      /text-align:\s*(left|start);/,
+    );
+    expect(cssRule(css, '.ps-adjacent-works button[data-direction="next"]')).toMatch(
+      /text-align:\s*(right|end);/,
+    );
+  });
+
+  it("keeps the typographic chapter ending outside the paginated reader track", () => {
+    const canvas = clientSource("reader/ReaderCanvas.tsx");
+    const reader = clientSource("reader/reader.css");
+    expect(canvas).toContain('data-reader-ready="true"');
+    expect(cssRule(reader, '.reader-canvas[data-reader-ready="true"] .reader-frame')).toContain(
+      "var(--reader-finis-h)",
+    );
+    expect(cssRule(reader, ".reader-finis-title")).toContain("text-overflow: ellipsis");
+    const track = canvas.indexOf('"reader-track"');
+    const trackEnd = canvas.indexOf("</article>", track);
+    expect(track).toBeGreaterThan(-1);
+    expect(trackEnd).toBeGreaterThan(track);
+    expect(canvas.match(/className="reader-finis"/g)).toHaveLength(1);
+    expect(canvas.indexOf('className="reader-finis"')).toBeGreaterThan(trackEnd);
+    const footer = canvas.match(/<footer\s+className="reader-finis"([\s\S]*?)<\/footer>/)?.[1];
+    expect(footer).toContain("inert={!showFinis}");
+    expect(footer).toContain("isLastChapter ? onFinish : onNext");
+    expect(footer).toContain("reader-finis-kicker");
+    expect(footer).toContain('isLastChapter ? "读完" : "下一章"');
+    expect(footer).toContain("reader-finis-title");
+    expect(footer).toContain('isLastChapter ? "生成藏书票" : nextTitle ||');
+    expect(footer).not.toMatch(/<(Fleuron|Icon|svg)\b/);
+  });
+
+  it("defaults WarmDrawer to browsing height and lifts the sheet above the keyboard", () => {
+    const primitives = clientSource("components/primitives/index.tsx");
+    const drawer = primitives.split("export function WarmDrawer(")[1]?.split("export function ")[0];
+    expect(drawer).toContain('mobileHeight?: "browse" | "compact"');
+    expect(drawer).toContain('mobileHeight = "browse"');
+    expect(drawer).toContain("data-mobile-height={mobileHeight}");
+    expect(drawer).toContain('paddingBottom: "var(--ps-overlay-bottom)"');
+    const tokens = clientSource("styles/v3-tokens.css");
+    expect(tokens).toMatch(
+      /--ps-overlay-bottom:\s*max\(\s*var\(--ps-safe-bottom\),\s*var\(--ps-ime-bottom\),\s*var\(--ps-viewport-occlusion, 0px\)\s*\)/,
+    );
+    expect(tokens).toMatch(
+      /--ps-overlay-available:\s*max\(0px,\s*calc\(100dvh - var\(--ps-overlay-top\) - var\(--ps-overlay-bottom\)\)/,
+    );
+    const styles = clientSource("styles/v3-client.css");
+    for (const [mode, min, max] of [
+      ["browse", 56, 92],
+      ["compact", 34, 85],
+    ] as const) {
+      const panel = cssRule(styles, `.ps-sheet-panel[data-mobile-height="${mode}"]`);
+      expect(panel).toContain(`min-height: min(${min}dvh, var(--ps-overlay-available))`);
+      expect(panel).toContain(`max-height: min(${max}dvh, var(--ps-overlay-available))`);
+    }
+  });
+
+  it("opens the settings index from the profile gear and uses the locked paper and archive labels", () => {
     const profile = clientSource("features/profile/ProfileDashboardView.tsx");
+    const identity = clientSource("features/profile/ProfileIdentityCard.tsx");
+    const settings = clientSource("features/profile/SettingsSheets.tsx");
+    expect(identity).toContain('aria-label="设置"');
+    expect(identity).toContain('name="settings"');
+    expect(identity).toContain("onClick={onSettings}");
+    expect(profile).toContain('onSettings={() => setPage("settings")}');
+    expect(profile).toContain('settings: "设置与系统"');
+    expect(profile).toMatch(/<SettingsSheets\b[^>]*\bonOpen=\{setPage\}/);
+    expect(settings).toMatch(/page === "settings" && <SettingsIndex/);
+    const index = settings
+      .split("function SettingsIndex(")[1]
+      ?.split("export function SettingsSheets")[0];
+    for (const page of ["backup", "restore", "storage", "privacy", "about"]) {
+      expect(index).toContain(`onOpen("${page}")`);
+    }
+    expect(settings).toContain('aria-label="返回设置与系统"');
+    expect(settings).toContain('onOpen("settings")');
     expect(profile).toContain('about: "关于 PowlShaw"');
     expect(profile).not.toContain('about: "关于破晓"');
     expect(profile).toContain('fonts: "本地阅读字体"');
     expect(profile).toContain('aria-label="界面纸色"');
-    expect(profile).toContain("rounded-[5px]!");
+    expect(profile).toContain("isDark ? paper.nightLabel : paper.dayLabel");
+    expect(INTERFACE_PAPERS.find(({ key }) => key === "washi")?.nightLabel).toBe("暖灰");
+    expect(profile + settings).not.toContain("炭灰");
+    expect(clientSource("features/profile/ReadingCalendarCard.tsx")).toContain("全部笔记与划线");
+    expect(clientSource("features/profile/AllNotesSheet.tsx")).toContain("全部笔记与划线");
+  });
 
+  it("exposes safe mirrors, fonts and cloud settings", () => {
     const settings = clientSource("features/profile/SettingsSheets.tsx");
     for (const label of [
       "高级 / 网络连接",
@@ -654,7 +930,6 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     const excerpt = clientSource("reader/ExcerptAndLightbox.tsx");
     const tokens = clientSource("styles/v3-tokens.css");
     const clientStyles = clientSource("styles/v3-client.css");
-    const paperTokens = clientSource("lib/v3-tokens.ts");
     const themes = /const EXCERPT_THEMES\b[^=]*=\s*\[([\s\S]*?)\];/u.exec(excerpt)?.[1] ?? "";
     expect(Array.from(themes.matchAll(/key:\s*"([^"]+)"/gu), (match) => match[1])).toEqual([
       "washi",
@@ -680,21 +955,34 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(tokens).toContain("--ps-radius-drawer: 18px");
     expect(tokens).toContain("--ps-radius-switch: 9999px");
     expect(tokens).toContain("color-mix(in oklab");
-    expect(paperTokens).toContain('page: "#0b0b0c"');
     expect(clientStyles).toContain("@media (pointer: coarse)");
+  });
 
+  it("keeps journey sources in valid UTF-8 without a byte order mark", () => {
     for (const relativePath of [
       "features/bookshelf/BookshelfEmptyHero.tsx",
       "features/bookshelf/BookshelfToolbar.tsx",
       "features/coreading/CoReadingView.tsx",
       "features/powlshaw/PowlshawSpaceView.tsx",
       "features/powlshaw/LibraryCatalogView.tsx",
+      "features/powlshaw/LibraryReaderDrawers.tsx",
+      "features/powlshaw/SalonEntry.tsx",
       "features/profile/ProfileDashboardView.tsx",
+      "features/profile/ProfileIdentityCard.tsx",
+      "features/profile/ProfileShared.tsx",
+      "features/profile/ReadingCalendarCard.tsx",
+      "features/profile/AllNotesSheet.tsx",
       "features/profile/SettingsSheets.tsx",
       "features/profile/ByosSyncSheet.tsx",
+      "features/profile/cloudPresets.ts",
+      "features/coreading/readingDownloadFailure.ts",
+      "components/primitives/index.tsx",
+      "reader/ReaderCanvas.tsx",
       "reader/ExcerptAndLightbox.tsx",
     ]) {
-      expect(clientSource(relativePath).charCodeAt(0)).not.toBe(0xfeff);
+      const bytes = readFileSync(join("apps/client/src", relativePath));
+      expect(isUtf8(bytes), relativePath).toBe(true);
+      expect(bytes.toString("utf8").charCodeAt(0), relativePath).not.toBe(0xfeff);
     }
   });
 });

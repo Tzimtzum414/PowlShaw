@@ -82,7 +82,7 @@ export function CoReadingLobby({
                 </span>
               }
             />
-            <div className="grid divide-y divide-[var(--border-hair)] lg:grid-cols-2 lg:gap-x-10 lg:divide-y-0">
+            <div className="grid gap-3 lg:grid-cols-2">
               {group.map(({ book, shelf }, index) => (
                 <BookCard
                   key={book.id}
@@ -125,7 +125,12 @@ function BookCard({
   const ended = book.status === "concluded";
   const percent = readingPercent(book);
   return (
-    <article className="flex min-w-0 flex-col py-5 lg:border-b lg:border-[var(--border-hair)] lg:py-6">
+    <article
+      className="ps-card flex min-w-0 flex-col rounded-[var(--ps-radius-card)] border-[var(--border-hair)] bg-[var(--bg-sheet)] p-4 shadow-[var(--ps-shadow-card)]"
+      style={
+        book.status === "active" ? { borderLeft: "2px solid var(--accent-vermilion)" } : undefined
+      }
+    >
       <div className="flex flex-1 items-start gap-4 sm:gap-5">
         <CoReadingCover book={book} eager={eager} />
         <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
@@ -168,7 +173,7 @@ function BookCard({
           />
         </div>
       )}
-      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
+      <div className="mt-3 flex flex-wrap items-start gap-x-3 gap-y-1 [overflow-wrap:anywhere] [&>[role=alert]]:order-last [&>[role=alert]]:basis-full">
         <BookActions book={book} shelf={shelf} view={view} />
         {book.id.trim() && book.title.trim() && (
           <WishAction

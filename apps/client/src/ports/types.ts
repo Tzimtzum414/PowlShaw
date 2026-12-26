@@ -520,6 +520,7 @@ export interface SalonPost {
     readonly title: string;
     readonly penName: string;
     readonly trackLabel?: string;
+    readonly curatorNote?: string;
   }[];
   readonly publishedMonth?: string;
   readonly likeCount: number;

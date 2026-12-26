@@ -32,7 +32,12 @@ import {
   readingInteractionSql,
   readingNotificationSql,
 } from "../reading/permissions";
-import { PERSONAL_COLLECTION_TAG } from "../salon/collections";
+import {
+  isCollection,
+  parseCollectionNotesJson,
+  PERSONAL_COLLECTION_TAG,
+} from "../salon/collections";
+import { parseSalonReferenceIds } from "../salon/references";
 import { createSalonReply } from "../salon/write";
 import { plainText } from "../works/adjacent";
 import { isPublicWorkSlug } from "../works/ids";
@@ -1287,7 +1292,13 @@ type SalonRich = {
     visibility: "published" | "members_only";
     isPublic: boolean;
   } | null;
-  linkedWorks: { slug: string; title: string; penName: string; trackLabel?: string }[];
+  linkedWorks: {
+    slug: string;
+    title: string;
+    penName: string;
+    trackLabel?: string;
+    curatorNote?: string;
+  }[];
   publishedMonth: string;
   likeCount: number;
   viewerLiked: boolean;
@@ -1302,18 +1313,6 @@ function parseSalonSnapshot(raw: unknown): Record<string, unknown> {
       : {};
   } catch {
     return {};
-  }
-}
-
-function parseSalonReferenceIds(raw: unknown): string[] {
-  if (typeof raw !== "string" || raw.length === 0) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((value): value is string => typeof value === "string" && value.length > 0)
-      : [];
-  } catch {
-    return [];
   }
 }
 
@@ -1364,13 +1363,14 @@ async function salonRichRows(
   user: string | null,
 ): Promise<Map<string, SalonRich>> {
   const works = user ? "IN ('published','members_only')" : "='published'";
-  const sourceIds = [
-    ...new Set(rows.map((row) => String(row.source_work_id ?? "")).filter(Boolean)),
-  ];
-  const linkedIds = [
-    ...new Set(rows.flatMap((row) => parseSalonReferenceIds(row.referenced_work_ids_json))),
-  ];
-  const allWorkIds = [...new Set([...sourceIds, ...linkedIds])];
+  const sourceIds = rows.map((row) => String(row.source_work_id ?? "")).filter(Boolean);
+  const references = rows.map((row) => {
+    const raw = row.referenced_work_ids_json;
+    // V3 returns the full stored list, without the automatic reference limit.
+    const ids = parseSalonReferenceIds(typeof raw === "string" ? raw : null, true);
+    return { row, ids };
+  });
+  const allWorkIds = [...new Set([...sourceIds, ...references.flatMap(({ ids }) => ids)])];
   const workRows =
     allWorkIds.length === 0
       ? []
@@ -1402,18 +1402,32 @@ async function salonRichRows(
     : [];
   const likesById = new Map(likes.map((row) => [row.ref, row]));
   const rich = new Map<string, SalonRich>();
-  for (const row of rows) {
+  for (const { row, ids } of references) {
     const snapshot = parseSalonSnapshot(row.source_ref_json);
     const sourceRow = byId.get(String(row.source_work_id ?? ""));
-    const linkedWorks = parseSalonReferenceIds(row.referenced_work_ids_json)
+    const prefixTag = row.prefix_tag == null ? null : String(row.prefix_tag);
+    const notes =
+      isCollection(prefixTag) || String(row.channel ?? "") === "folios"
+        ? parseCollectionNotesJson(
+            typeof row.collection_notes_json === "string" ? row.collection_notes_json : null,
+          )
+        : null;
+    const linkedWorks = ids
       .map((id) => byId.get(id))
       .filter((entry): entry is Row => entry !== undefined)
-      .map((entry) => ({
-        slug: String(entry.slug),
-        title: String(entry.title),
-        penName: penName(String(entry.slug)),
-        ...(entry.track_label ? { trackLabel: String(entry.track_label) } : {}),
-      }));
+      .map((entry) => {
+        const note = notes?.[String(entry.id)];
+        // The 200-unit cut can leave an unpaired surrogate that Rust JSON rejects.
+        const curatorNote =
+          typeof note === "string" ? plainText(note.replace(/\p{Surrogate}/gu, "")) : "";
+        return {
+          slug: String(entry.slug),
+          title: String(entry.title),
+          penName: penName(String(entry.slug)),
+          ...(entry.track_label ? { trackLabel: String(entry.track_label) } : {}),
+          ...(curatorNote ? { curatorNote } : {}),
+        };
+      });
     // A published work can still have a members-only chapter.
     const publicSource = sourceRow?.visibility === "published" && Number(row.public_source) === 1;
     const sourceWork: SalonRich["sourceWork"] = sourceRow
@@ -1436,7 +1450,7 @@ async function salonRichRows(
     rich.set(String(row.ref), {
       sanitizedHtml: sanitizeSalonHtml(bodyHtml),
       bodyMarkdown,
-      prefixTag: row.prefix_tag == null ? null : String(row.prefix_tag),
+      prefixTag,
       ...(folioType ? { folioType } : {}),
       ...(kind === "folio" && row.slug ? { workSlug: String(row.slug) } : {}),
       ...(typeof snapshot.quoteText === "string" && snapshot.quoteText.length > 0

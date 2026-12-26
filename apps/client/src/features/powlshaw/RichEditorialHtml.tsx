@@ -26,6 +26,7 @@ export type EditorialMedia =
       scope?: "library";
     };
 type Props = {
+  preview?: boolean;
   html?: string | undefined;
   fallback?: string;
   paragraphs?: LibraryWorkContent["paragraphs"];
@@ -90,14 +91,69 @@ function imageSource(raw: string | null) {
   }
 }
 
+function isHeimu(node: Element) {
+  return node.classList.contains("ps-block-heimu") || node.getAttribute("data-heimu") === "true";
+}
+
+const concealedPreview = "【黑幕】";
+const previewBreaks = new Set(
+  "p div section article aside h1 h2 h3 h4 h5 h6 pre br blockquote hr figure figcaption ul ol li dl dt dd details summary table thead tbody tr th td caption".split(
+    " ",
+  ),
+);
+
+// Collect visible text only. Links and references contribute their labels, never their attributes.
+function previewHtmlText(parent: Node, depth = 0): string {
+  if (depth > 64) return "";
+  return Array.from(parent.childNodes, (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+    if (!(node instanceof Element) || blocked.has(node.localName)) return "";
+    const tag = node.localName;
+    const text = isHeimu(node)
+      ? concealedPreview
+      : tag === "img"
+        ? "[图片]"
+        : previewHtmlText(node, depth + 1);
+    return previewBreaks.has(tag) ? `\n${text}\n` : text;
+  }).join("");
+}
+
+function compactPreview(text: string) {
+  // Markers can span inline elements or paragraphs. An unmatched opener hides the remainder.
+  const visible: string[] = [];
+  let depth = 0;
+  for (const part of text.split(/(\[\/?黑幕\])/)) {
+    if (part === "[黑幕]") {
+      if (depth === 0) visible.push(concealedPreview);
+      depth++;
+    } else if (part === "[/黑幕]") {
+      if (depth > 0) {
+        depth--;
+      } else {
+        // A clipped excerpt can start inside a spoiler whose opener was cut off.
+        visible.length = 0;
+        visible.push(concealedPreview);
+      }
+    } else if (depth === 0) {
+      visible.push(part);
+    }
+  }
+  return visible
+    .join("")
+    .split(/[\r\n\u2028\u2029]+/)
+    .map((line) => line.trim().replace(/\s+/g, " "))
+    .filter(Boolean)
+    .join(" / ");
+}
+
 // Parse in inert template contents. Only recreate known elements and individually validated attributes.
-function renderHtml({ html, sidenotes, onMedia, onRead }: Props) {
+function renderHtml({ html = "", preview, sidenotes, onMedia, onRead }: Props) {
   const template = document.createElement("template");
-  template.innerHTML = (html ?? "").replace(
-    /\[黑幕\]([\s\S]*?)\[\/黑幕\]/g,
-    '<span class="ps-block-heimu">$1</span>',
-  );
+  template.innerHTML = preview
+    ? html
+    : html.replace(/\[黑幕\]([\s\S]*?)\[\/黑幕\]/g, '<span class="ps-block-heimu">$1</span>');
   const root = template.content;
+  if (preview) return compactPreview(previewHtmlText(root));
   const definitions = new Map(
     Array.from(root.querySelectorAll("[id]"), (el) => [el.id, el.textContent?.trim()]),
   );
@@ -112,7 +168,7 @@ function renderHtml({ html, sidenotes, onMedia, onRead }: Props) {
       if (blocked.has(tag)) return null;
       const attr = (name: string) => node.getAttribute(name);
       const has = (name: string) => node.classList.contains(name);
-      if (has("ps-block-heimu") || attr("data-heimu") === "true") {
+      if (isHeimu(node)) {
         return <Heimu key={key}>{node.textContent}</Heimu>;
       }
       if (tag === "img") {
@@ -253,6 +309,7 @@ function renderHtml({ html, sidenotes, onMedia, onRead }: Props) {
 }
 
 export const RichEditorialHtml = memo(function RichEditorialHtml({
+  preview = false,
   html,
   fallback,
   paragraphs,
@@ -260,21 +317,26 @@ export const RichEditorialHtml = memo(function RichEditorialHtml({
   onMedia,
   onRead,
 }: Props) {
-  const contents = useMemo(
-    () =>
-      html?.trim() ? (
-        renderHtml({ html, sidenotes, onMedia, onRead })
-      ) : paragraphs?.length ? (
-        paragraphs.map((p) => (
-          <p className="whitespace-pre-wrap" key={p.id}>
-            {markedText(p.text, p.hasHeimu)}
-          </p>
-        ))
-      ) : (
-        <p className="whitespace-pre-wrap">{markedText(fallback ?? "")}</p>
-      ),
-    [html, fallback, paragraphs, sidenotes, onMedia, onRead],
-  );
+  const contents = useMemo(() => {
+    if (html?.trim()) return renderHtml({ html, preview, sidenotes, onMedia, onRead });
+    if (preview) {
+      const text = paragraphs?.length
+        ? paragraphs
+            .map((p) => (p.hasHeimu && !/\[\/?黑幕\]/.test(p.text) ? concealedPreview : p.text))
+            .join("\n")
+        : (fallback ?? "");
+      return compactPreview(text);
+    }
+    return paragraphs?.length ? (
+      paragraphs.map((p) => (
+        <p className="whitespace-pre-wrap" key={p.id}>
+          {markedText(p.text, p.hasHeimu)}
+        </p>
+      ))
+    ) : (
+      <p className="whitespace-pre-wrap">{markedText(fallback ?? "")}</p>
+    );
+  }, [preview, html, fallback, paragraphs, sidenotes, onMedia, onRead]);
   return <div className="ps-editorial-html ps-prose">{contents}</div>;
 });
 

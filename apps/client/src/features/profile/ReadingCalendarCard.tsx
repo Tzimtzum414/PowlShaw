@@ -2,7 +2,7 @@ import { lazy, Suspense, useId, useMemo, useState } from "react";
 import { Icon, PaperCard } from "@/components/primitives";
 import { isTauriRuntime } from "@/ports/client-port";
 import type { ProfileDashboardViewProps } from "./ProfileDashboardView";
-import { Choices, ProfileRow, SectionHeading } from "./ProfileShared";
+import { Choices, SectionHeading } from "./ProfileShared";
 import {
   booksForDay,
   buildArchive,
@@ -79,7 +79,7 @@ export function ArchiveControls({ archive, onPeriod }: Controls) {
 }
 
 const metricNumberStyle = {
-  fontFamily: "var(--font-ui)",
+  fontFamily: '"JetBrains Mono", var(--font-mono), monospace',
   fontVariantNumeric: "tabular-nums",
   fontFeatureSettings: '"zero" 0',
 };
@@ -96,12 +96,12 @@ export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
         <dt>阅读时长</dt>
         <dd style={metricNumberStyle}>
           {minutes >= 60 && (
-            <span className="whitespace-nowrap">
+            <span className="max-w-full">
               {Math.floor(minutes / 60)}
               <small style={{ fontFamily: "var(--font-ui)" }}>时</small>
             </span>
           )}
-          <span className="whitespace-nowrap">
+          <span className="max-w-full">
             {minutes % 60}
             <small style={{ fontFamily: "var(--font-ui)" }}>分</small>
           </span>
@@ -110,7 +110,7 @@ export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
       <div>
         <dt>阅读天数</dt>
         <dd style={metricNumberStyle}>
-          <span className="whitespace-nowrap">
+          <span className="max-w-full">
             {activeDays}
             <small style={{ fontFamily: "var(--font-ui)" }}>天</small>
           </span>
@@ -120,7 +120,7 @@ export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
         <div>
           <dt title="按有阅读记录的天数计算">日均时长</dt>
           <dd style={metricNumberStyle}>
-            <span className="whitespace-nowrap">
+            <span className="max-w-full">
               {activeDays ? Math.round(minutes / activeDays) : 0}
               <small style={{ fontFamily: "var(--font-ui)" }}>分</small>
             </span>
@@ -130,7 +130,7 @@ export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
       <div>
         <dt>读过的书</dt>
         <dd style={metricNumberStyle}>
-          <span className="whitespace-nowrap">
+          <span className="max-w-full">
             {ranking.length}
             <small style={{ fontFamily: "var(--font-ui)" }}>本</small>
           </span>
@@ -171,7 +171,7 @@ export function ArchiveBreakdown({ archive, onPeriod }: Controls) {
   );
 }
 
-type Props = Pick<ProfileDashboardViewProps, "stats" | "books" | "marks" | "onNotify"> & {
+type Props = Pick<ProfileDashboardViewProps, "stats" | "books" | "onNotify"> & {
   onNotes: () => void;
   savePng: ProfileDashboardViewProps["onSavePng"];
 };
@@ -291,22 +291,15 @@ function MonthGrid({ archive, stats, books }: CalendarData & { archive: ReadingA
   );
 }
 
-export function ReadingCalendarCard({ stats, books, marks, onNotes, savePng, onNotify }: Props) {
+export function ReadingCalendarCard({ stats, books, onNotes, savePng, onNotify }: Props) {
   const [period, setPeriod] = useState<ArchivePeriod>(() => localMonth());
   const [report, setReport] = useState(false);
   const archive = useMemo(() => buildArchive(stats, books, period), [books, stats, period]);
   const controls = { archive, onPeriod: setPeriod };
   return (
     <>
-      <PaperCard className="profile-section profile-archive rounded-[var(--ps-radius-card)]! border-t-[1px]! border-t-[var(--border-hair)]! bg-transparent!">
-        <SectionHeading
-          title="阅读记录"
-          action={
-            <button className="profile-link" onClick={() => setReport(true)}>
-              统计与报告 <Icon name="chevron-right" size={14} />
-            </button>
-          }
-        />
+      <PaperCard className="profile-section profile-archive">
+        <SectionHeading title="阅读档案" />
         <ArchiveControls {...controls} />
         <ArchiveSummary archive={archive} />
         {period.scope === "month" ? (
@@ -318,12 +311,15 @@ export function ReadingCalendarCard({ stats, books, marks, onNotes, savePng, onN
           <span>累计读完 {stats.finishedCount} 本</span>
           <span>全部笔记 {stats.notesCount} 条</span>
         </div>
-        <div className="mt-3 border-t border-[var(--border-hair)]">
-          <ProfileRow
-            title="全部笔记与书摘"
-            hint={marks[0]?.note || marks[0]?.exact || "长按选中文字，即可划线或写笔记"}
-            onClick={onNotes}
-          />
+        <div className="profile-archive-actions">
+          <button type="button" onClick={onNotes} aria-haspopup="dialog">
+            <Icon name="pen-line" size={16} />
+            全部笔记与划线
+          </button>
+          <button type="button" onClick={() => setReport(true)} aria-haspopup="dialog">
+            <Icon name="file-text" size={16} />
+            生成阅读报告
+          </button>
         </div>
       </PaperCard>
       {report && (

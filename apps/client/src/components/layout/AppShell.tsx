@@ -251,13 +251,13 @@ export function AppShell({
                   type="button"
                   aria-current={active ? "page" : undefined}
                   onClick={() => onSelectTab(tab.key)}
-                  className={`group relative flex min-h-[48px] min-w-[44px] items-center rounded-[2px] border-y-0 border-r-0 border-l-2 transition-colors cursor-pointer ${
+                  className={`group relative flex min-h-[48px] min-w-[44px] items-center rounded-[2px] border-y-0 border-r-0 border-l-2 cursor-pointer motion-safe:transition-colors ${
                     sidebarExpanded
                       ? "flex-col justify-center gap-0.5 px-1.5 lg:flex-row lg:justify-start lg:gap-3 lg:px-3"
                       : "flex-col justify-center gap-0.5 px-1.5"
                   } ${
                     active
-                      ? "border-l-[var(--accent-vermilion)] bg-transparent text-[var(--ink-primary)]"
+                      ? "border-l-[var(--accent-vermilion)] bg-[var(--bg-sheet)] text-[var(--ink-primary)]"
                       : "border-l-transparent bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                   }`}
                 >
@@ -430,7 +430,7 @@ export function AppShell({
               aria-current={active ? "page" : undefined}
               onClick={() => onSelectTab(tab.key)}
               className={`ps-focus-inset relative flex min-h-[48px] min-w-[44px] cursor-pointer flex-col items-center justify-center gap-1 border-0 bg-transparent p-0 motion-safe:transition-colors motion-safe:duration-150 ${
-                active ? "text-[var(--accent-vermilion-ink)]" : "text-[var(--ink-secondary)]"
+                active ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]"
               }`}
             >
               {active ? (

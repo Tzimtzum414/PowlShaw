@@ -173,7 +173,9 @@ describe("GET Google Drive start", () => {
       ok: false,
       error: { code: "gdrive_not_configured", message: "尚未配置 Google Drive 同步服务" },
     });
-    checkResponse(await post(refresh), 503);
+    const tokenResponse = await post(refresh);
+    checkResponse(tokenResponse, 503);
+    expect((await tokenResponse.json()).error.code).toBe("gdrive_not_configured");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -428,14 +430,57 @@ describe("POST Google Drive token", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("maps a rejected client configuration to 503 without revealing Google details", async () => {
-    fetchMock.mockResolvedValueOnce(
-      Response.json({ error: "invalid_client", error_description: "sensitive" }, { status: 401 }),
-    );
-    const response = await post(grant);
-    checkResponse(response, 503);
-    expect(await response.text()).not.toContain("sensitive");
-  });
+  it.each([
+    ["authorization code", grant],
+    ["refresh token", refresh],
+  ] as const)(
+    "maps rejected clients for %s to 503 without revealing Google details",
+    async (_label, input) => {
+      const logSpies = (["debug", "info", "log", "warn", "error"] as const).map((method) =>
+        vi.spyOn(console, method).mockImplementation(() => undefined),
+      );
+      for (const status of [400, 401] as const) {
+        for (const [error, description, code] of [
+          [
+            "unauthorized_client",
+            "the OAuth client registration was rejected",
+            "gdrive_client_mismatch",
+          ],
+          [
+            "invalid_client",
+            "the OAuth client registration does not match",
+            "gdrive_client_mismatch",
+          ],
+          ["invalid_client", "client_secret is missing", "gdrive_secret_invalid"],
+          ["invalid_client", "client_secret is invalid", "gdrive_secret_invalid"],
+        ] as const) {
+          fetchMock.mockResolvedValueOnce(
+            Response.json({ error, error_description: description }, { status }),
+          );
+
+          const response = await post(input);
+          checkResponse(response, 503);
+          const body = await response.text();
+          const payload = JSON.parse(body);
+          expect(payload).toMatchObject({
+            version: "v3",
+            ok: false,
+            error: { code, message: expect.any(String) },
+          });
+
+          const logs = logSpies
+            .flatMap((spy) => spy.mock.calls)
+            .flatMap((args) => args.map((value) => JSON.stringify(value) ?? String(value)))
+            .join("\n");
+          for (const sensitive of [description, "client_secret", "test-secret"]) {
+            expect(body).not.toContain(sensitive);
+            expect(logs).not.toContain(sensitive);
+          }
+        }
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(8);
+    },
+  );
 
   it("rejects malformed grants and redirect overrides before making any requests", async () => {
     for (const input of [

@@ -3,7 +3,8 @@ import { computePaperIndex } from "@/lib/v3-tokens";
 import { Icon } from "@/components/primitives";
 import type { CoReadingBookSummary, ShelfBook } from "@/ports/types";
 import type { CoReadingViewProps } from "./CoReadingView";
-import { readingPrimary, usePendingAction } from "./CommunityControls";
+import { Feedback, readingPrimary, usePendingAction } from "./CommunityControls";
+import { isDownloadAuthError, readingDownloadFailure } from "./readingDownloadFailure";
 
 const readingRequests = new Map<string, Promise<void>>();
 
@@ -157,55 +158,76 @@ export function useReadingAction(
   shelf: ShelfBook | undefined,
   onBeforeOpen?: () => void,
 ) {
-  const { pending, error, run } = usePendingAction();
-  const [target, setTarget] = useState<number>();
+  const { pending, error: failure, run } = usePendingAction();
+  const [target, setTarget] = useState<{ index: number | undefined; requiresLogin: boolean }>();
+  const scope = view.session?.accountScope ?? "current";
+  useLayoutEffect(() => {
+    setTarget(undefined);
+  }, [book.id, book.enrolled, view.isLoggedIn, scope]);
+
   const withdrawn = book.status === "taken_down" || !!shelf?.coReadingTakenDown;
   // The server summary is only a hint. A real local shelf row is required
   // before the reader can be opened.
   const localRecord = shelf?.origin === "coreading" && shelf.offlineReady;
   const ready = !withdrawn && view.isLoggedIn && book.enrolled && !!localRecord;
+  const error = target && !withdrawn && !ready ? failure : "";
+  const requiresLogin = !view.isLoggedIn || (!!error && !!target?.requiresLogin);
   const disabled =
-    withdrawn || pending || (view.isLoggedIn && book.enrolled && !localRecord && view.isOffline);
+    withdrawn || pending || (!requiresLogin && book.enrolled && !localRecord && view.isOffline);
 
   function labelFor(index?: number) {
     if (withdrawn) return "已下架";
-    if (!view.isLoggedIn) return "登录后阅读";
+    if (requiresLogin) return "登录后阅读";
     if (ready) return readingPosition(book, shelf).started ? "继续阅读" : "开始阅读";
-    if (index === target && pending) return book.enrolled ? "正在下载…" : "正在报名…";
+    if (target && index === target.index && pending)
+      return book.enrolled ? "正在下载…" : "正在报名…";
     if (book.enrolled && view.isOffline) return "联网下载后可阅读";
-    if (index === target && error) return error;
     if (!book.enrolled) return book.status === "concluded" ? "补报名共读" : "加入共读";
+    // The failed chapter also asks for the short, unindexed label beside its status.
+    if (error && (index === undefined || index === target?.index)) return "重新下载";
     return "下载整本后阅读";
   }
 
   function activate(index?: number) {
     if (disabled) return;
-    if (!view.isLoggedIn) return view.onRequireLogin();
+    if (requiresLogin) {
+      // Reauthenticating the same account need not change the session's scope or login flag.
+      setTarget(undefined);
+      return view.onRequireLogin();
+    }
     if (ready) {
       // A shelf item matched by slug can have a different local identifier.
       const id = shelf?.coReadingBookId ?? shelf?.id ?? book.id;
       onBeforeOpen?.();
       return view.onOpenCoReadingBook(id, index);
     }
-    setTarget(index);
-    const scope = view.session?.accountScope ?? "current";
+    const attempt = { index, requiresLogin: false };
+    setTarget(attempt);
     const bookKey = book.slug || book.id;
     if (!book.enrolled)
       void run(
         () => dedupeReadingRequest(`${scope}:enroll:${bookKey}`, () => view.onEnrollBook(book.id)),
-        "报名失败，重试",
+        "报名失败，请重试",
       );
     else
       void run(
         () =>
           dedupeReadingRequest(`${scope}:download:${bookKey}`, () =>
             view.onDownloadOffline(book.id),
-          ),
-        "下载失败，重试",
+          ).catch((cause: unknown) => {
+            if (isDownloadAuthError(cause)) {
+              // A late rejection must not redirect a different book or account to login.
+              setTarget((current) =>
+                current === attempt ? { ...attempt, requiresLogin: true } : current,
+              );
+            }
+            throw cause;
+          }),
+        readingDownloadFailure,
       );
   }
 
-  return { ready, withdrawn, disabled, pending, labelFor, activate };
+  return { ready, withdrawn, disabled, pending, error, requiresLogin, labelFor, activate };
 }
 
 export function BookActions({
@@ -222,16 +244,21 @@ export function BookActions({
   const action = useReadingAction(book, view, shelf, onBeforeOpen);
   if (action.withdrawn) return null;
   return (
-    <button
-      type="button"
-      className={readingPrimary}
-      aria-live="polite"
-      aria-busy={action.pending}
-      disabled={action.disabled}
-      onClick={() => action.activate()}
-    >
-      {view.isLoggedIn && book.enrolled && !action.ready && <Icon size={15} name="download" />}
-      {action.labelFor()}
-    </button>
+    <>
+      <button
+        type="button"
+        className={readingPrimary}
+        aria-live="polite"
+        aria-busy={action.pending}
+        disabled={action.disabled}
+        onClick={() => action.activate()}
+      >
+        {!action.requiresLogin && book.enrolled && !action.ready && (
+          <Icon size={15} name="download" />
+        )}
+        {action.labelFor()}
+      </button>
+      <Feedback error={action.error} />
+    </>
   );
 }

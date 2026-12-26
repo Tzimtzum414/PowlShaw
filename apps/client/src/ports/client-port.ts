@@ -414,7 +414,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.0.3";
+const CURRENT_APP_VERSION = "3.0.4";
 
 function browserPlatform(): string {
   if (typeof navigator === "undefined") return "windows";

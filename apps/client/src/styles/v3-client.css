@@ -392,13 +392,14 @@ button.ps-ui-label[aria-pressed],
 }
 
 dialog.ps-dialog {
+  inset-block: var(--ps-overlay-top) var(--ps-overlay-bottom);
   margin: auto;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--ink-primary);
   max-width: calc(100vw - 24px);
-  max-height: calc(100dvh - var(--ps-safe-top) - var(--ps-safe-bottom) - 24px);
+  max-height: max(0px, calc(var(--ps-overlay-available) - 24px));
   /* Keep the fixed notification region outside the panel's clipping and transform. */
   overflow: visible;
   overscroll-behavior: contain;
@@ -489,19 +490,28 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   }
 }
 
-/* The panel can shrink below its own height limit on inset screens. */
-.ps-drawer,
-.ps-drawer-scroll {
-  max-height: calc(92dvh - var(--ps-safe-top) - var(--ps-safe-bottom));
+/* Keep the scrim full-screen. Only the drawer's content box excludes the insets. */
+.ps-drawer {
+  box-sizing: border-box;
+  height: 100dvh;
+  max-height: none;
+  padding-block: var(--ps-overlay-top) var(--ps-overlay-bottom);
 }
 
 .ps-drawer::backdrop {
   background: transparent;
 }
 
+.ps-sheet-panel {
+  min-block-size: 0;
+  max-height: min(92dvh, var(--ps-overlay-available));
+}
+
 /* Single vertical scroll container inside drawers */
 .ps-drawer-scroll {
+  flex: 1 1 auto;
   min-block-size: 0;
+  max-height: none;
   overflow-y: auto;
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
@@ -509,17 +519,30 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   scrollbar-color: var(--border-control) transparent;
 }
 
+@media (max-width: 639px) {
+  .ps-sheet-panel[data-mobile-height="browse"] {
+    min-height: min(56dvh, var(--ps-overlay-available));
+    max-height: min(92dvh, var(--ps-overlay-available));
+  }
+
+  .ps-sheet-panel[data-mobile-height="compact"] {
+    min-height: min(34dvh, var(--ps-overlay-available));
+    max-height: min(85dvh, var(--ps-overlay-available));
+  }
+}
+
 @media (min-width: 640px) {
   .ps-drawer-floating {
     margin-block: 24px;
     margin-inline-end: 20px;
+    max-height: max(0px, calc(var(--ps-overlay-available) - 48px));
     border: 1px solid var(--ps-border-card-strong);
     border-radius: var(--ps-radius-modal);
   }
 
   .ps-drawer-compact {
     height: auto;
-    max-height: min(680px, calc(100dvh - 48px));
+    max-height: clamp(0px, calc(var(--ps-overlay-available) - 48px), 680px);
   }
 }
 
@@ -855,8 +878,8 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 /* The shelf filter row also includes user-defined groups and the management action. */
 .ps-touch-btn,
 .ps-shelf-container .snap-x > button.snap-start {
-  min-width: 44px;
-  min-height: 44px;
+  min-width: var(--ps-touch-target);
+  min-height: var(--ps-touch-target);
 }
 
 .ps-no-scrollbar {

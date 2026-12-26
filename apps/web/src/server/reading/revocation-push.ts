@@ -1,5 +1,10 @@
 import { signPush, signSubscription } from "../../../../revocation-hub/src/token";
-import { revocationEventSchema, type RevocationEvent } from "@powlshaw/contracts";
+import {
+  revocationEventSchema,
+  revocationSubscriptionGrantSchema,
+  type RevocationEvent,
+  type RevocationSubscriptionGrant,
+} from "@powlshaw/contracts";
 import type { LibsqlClient } from "../db";
 import { after } from "next/server";
 
@@ -9,17 +14,32 @@ function hubUrl(path: string) {
   return url;
 }
 
-export async function issueSubscription(sub: string, scope: string, books: string[]) {
-  const now = Math.floor(Date.now() / 1000);
-  const exp = now + 240;
-  const url = hubUrl("/ws");
-  url.protocol = "wss:";
-  const ticket = await signSubscription(
-    process.env["SUBSCRIPTION_SECRET"] ?? "",
-    { sub, scope, books, exp },
-    now,
-  );
-  return { url: url.href, ticket, expiresAt: new Date(exp * 1000).toISOString() };
+export async function issueSubscription(
+  sub: string,
+  scope: string,
+  books: string[],
+): Promise<RevocationSubscriptionGrant | null> {
+  const secret = process.env["SUBSCRIPTION_SECRET"];
+  if (!process.env["REVOCATION_HUB_URL"] || !secret?.trim()) return null;
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const exp = now + 240;
+    const url = hubUrl("/ws");
+    // Never forward credentials from the configured Hub URL to a device.
+    if (url.username || url.password) return null;
+    url.protocol = "wss:";
+    const ticket = await signSubscription(secret, { sub, scope, books, exp }, now);
+    const grant = revocationSubscriptionGrantSchema.safeParse({
+      url: url.href,
+      ticket,
+      expiresAt: new Date(exp * 1000).toISOString(),
+    });
+    return grant.success ? grant.data : null;
+  } catch {
+    // Book status remains authoritative even when live updates are unavailable.
+    return null;
+  }
 }
 
 // Keep only the latest committed transition per book. A stale ACK cannot

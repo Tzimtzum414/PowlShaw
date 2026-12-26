@@ -1,7 +1,7 @@
 use crate::{commands::*, native, reader};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ps_api_client::ApiClient;
+use ps_api_client::{ApiClient, HttpFailure};
 use ps_keystore::KeyStore;
 use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, Credentials, DestinationKind, GoogleDriveRemote,
@@ -182,6 +182,13 @@ fn valid_result(value: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || c == '\u{fffd}')
 }
 
+fn valid_nonce(value: &str) -> bool {
+    (16..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+}
+
 pub(crate) fn callback_result(url: &reqwest::Url) -> Result<(String, bool)> {
     ensure!(url.fragment().is_none());
     let query = url.query().context("callback query")?;
@@ -194,13 +201,7 @@ pub(crate) fn callback_result(url: &reqwest::Url) -> Result<(String, bool)> {
     let mut success = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
-            "nonce"
-                if nonce.is_none()
-                    && (16..=128).contains(&value.len())
-                    && value
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)) =>
-            {
+            "nonce" if nonce.is_none() && valid_nonce(&value) => {
                 nonce = Some(value.into_owned());
             }
             "code" | "error" if success.is_none() && valid_result(&value) => {
@@ -225,6 +226,10 @@ mod callback {
         time::Instant,
     };
     use tauri::Emitter;
+
+    pub(super) fn unavailable() -> crate::remote::ApiError {
+        crate::remote::ApiError("gdrive_unavailable".into())
+    }
 
     pub(super) fn parse(line: &str, port: u16, nonce: &str) -> Result<(String, bool)> {
         ensure!(!line.chars().any(char::is_control));
@@ -290,16 +295,11 @@ mod callback {
     }
 
     fn receive(
-        app: AppHandle,
         listener: TcpListener,
-        nonce: String,
-        generation: u64,
-        deadline: Instant,
-    ) -> Result<()> {
-        let state = app.state::<crate::State>();
-        let auth = &state.drive_auth;
-        let active = || Instant::now() < deadline && auth.check(generation).is_ok();
-        let port = listener.local_addr()?.port();
+        port: u16,
+        nonce: &str,
+        active: impl Fn() -> bool,
+    ) -> Result<(TcpStream, String, bool)> {
         while active() {
             let mut stream = match listener.accept() {
                 Ok((stream, _)) => stream,
@@ -319,21 +319,24 @@ mod callback {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if stream.set_nonblocking(true).is_err() {
-                continue;
-            }
+            stream.set_nonblocking(true)?;
             // Browsers can preconnect, request a favicon, or close a socket early.
-            let Ok((url, success)) = read_request(&mut stream, port, &nonce, active) else {
+            let Ok((url, success)) = read_request(&mut stream, port, nonce, &active) else {
                 continue;
             };
             ensure!(active());
-            auth.cache_callback(generation, &url)?;
-            respond(stream, success);
-            auth.check(generation)?;
-            app.emit_to("main", "ps-oauth-callback", json!({"url":url}))?;
-            break;
+            return Ok((stream, url, success));
         }
-        Ok(())
+        Err(invalid_state().into())
+    }
+
+    pub(super) fn failure_url(port: u16, nonce: &str, expired: bool) -> String {
+        let code = if expired {
+            "gdrive_invalid_state"
+        } else {
+            "gdrive_unavailable"
+        };
+        format!("http://127.0.0.1:{port}/oauth/gdrive?nonce={nonce}&error={code}")
     }
 
     pub(super) fn listen(
@@ -343,11 +346,30 @@ mod callback {
         generation: u64,
         deadline: Instant,
     ) -> Result<()> {
+        ensure!(valid_nonce(&nonce), invalid_state());
+        let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         thread::Builder::new()
             .name("gdrive-callback".into())
             .spawn(move || {
-                let _ = receive(app, listener, nonce, generation, deadline);
+                let state = app.state::<crate::State>();
+                let auth = &state.drive_auth;
+                let active = || Instant::now() < deadline && auth.check(generation).is_ok();
+                let (url, response) = match receive(listener, port, &nonce, active) {
+                    Ok((stream, url, success)) => (url, Some((stream, success))),
+                    Err(_) => (failure_url(port, &nonce, Instant::now() >= deadline), None),
+                };
+                // Cancellation or exchange retires this generation, including its errors.
+                if auth.cache_callback(generation, &url).is_err() {
+                    return;
+                }
+                if let Some((stream, success)) = response {
+                    respond(stream, success);
+                }
+                if auth.check(generation).is_ok() {
+                    // A missing webview can still take the cached outcome on focus.
+                    let _ = app.emit_to("main", "ps-oauth-callback", json!({"url":url}));
+                }
             })?;
         Ok(())
     }
@@ -380,6 +402,17 @@ fn sync_options(input: &V) -> V {
         "autoSyncOnLaunch":input["autoSyncOnLaunch"].as_bool().unwrap_or(true)})
 }
 
+fn drive_start_error(error: anyhow::Error) -> anyhow::Error {
+    // The shared decoder uses internal_error for a 503 without a public code.
+    if error.downcast_ref::<HttpFailure>().is_some_and(|failure| {
+        failure.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && failure.code == "internal_error"
+    }) {
+        return crate::remote::ApiError("gdrive_not_configured".into()).into();
+    }
+    error
+}
+
 pub(crate) fn start_auth(c: &Client, app: &AppHandle, generation: u64) -> Result<V> {
     let state = app.state::<crate::State>();
     let auth = &state.drive_auth;
@@ -390,11 +423,15 @@ pub(crate) fn start_auth(c: &Client, app: &AppHandle, generation: u64) -> Result
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let nonce = Uuid::new_v4().simple().to_string();
     #[cfg(desktop)]
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| callback::unavailable())?;
     #[cfg(desktop)]
     let return_to = format!(
         "http://127.0.0.1:{}/oauth/gdrive",
-        listener.local_addr()?.port()
+        listener
+            .local_addr()
+            .map_err(|_| callback::unavailable())?
+            .port()
     );
     #[cfg(mobile)]
     let return_to = "com.powlshaw.app://oauth/gdrive".to_owned();
@@ -422,16 +459,14 @@ pub(crate) fn start_auth(c: &Client, app: &AppHandle, generation: u64) -> Result
                 ("return_to", &return_to),
             ])
             .send()?;
-        if reply.status().as_u16() == 503 {
-            return Err(crate::remote::ApiError("gdrive_not_configured".into()).into());
-        }
-        let data = crate::remote::response(reply)?;
+        let data = crate::remote::response(reply).map_err(drive_start_error)?;
         let auth_url = text(&data, "authUrl")?;
         ensure!(auth_url.starts_with("https://accounts.google.com/o/oauth2/"));
         auth.check(generation)?;
         ensure!(now_ms() < expires_at_ms, invalid_state());
         #[cfg(desktop)]
-        callback::listen(app.clone(), listener, nonce.clone(), generation, deadline)?;
+        callback::listen(app.clone(), listener, nonce.clone(), generation, deadline)
+            .map_err(|_| callback::unavailable())?;
         native::open_external_url(app, auth_url)?;
         auth.check(generation)?;
         Ok(serde_json::to_value(ByosGdriveAuthStart {
@@ -529,7 +564,7 @@ fn pending_metadata(
     p: &ps_db::Partition,
     auth: &DriveAuth,
     at: i64,
-    on_resume: impl FnOnce(&V, &str, i64),
+    on_resume: impl FnOnce(&V, &str, i64) -> Result<()>,
 ) -> Result<V> {
     let state = get(p, PKCE_KEY, V::Null)?;
     let (Some(nonce), Some(created)) = (nonempty(&state, "nonce"), state["createdAtMs"].as_i64())
@@ -543,7 +578,18 @@ fn pending_metadata(
         return Ok(V::Null);
     };
     match auth.resume(nonce, expiry) {
-        Ok(true) => on_resume(&state, nonce, expiry),
+        Ok(true) => {
+            let resumed = on_resume(&state, nonce, expiry);
+            // A cancellation or exchange during listener setup retires generation
+            // zero. Discard both stale metadata and any stale setup error.
+            if auth.check(0).is_err() {
+                return Ok(V::Null);
+            }
+            if let Err(error) = resumed {
+                retire_pending(p, auth, nonce, created)?;
+                return Err(error);
+            }
+        }
         Ok(false) => {}
         Err(_) => return Ok(V::Null),
     }
@@ -558,15 +604,24 @@ fn recover_auth(p: &ps_db::Partition, _app: &AppHandle, auth: &DriveAuth) -> Res
         // Restore only the original IPv4 loopback listener, for the remaining
         // lifetime. A queued deep link needs no listener.
         #[cfg(desktop)]
-        if let Some(url) = nonempty(_state, "returnTo").and_then(|s| reqwest::Url::parse(s).ok())
-            && let Some(port) = url.port()
-            && url.as_str() == format!("http://127.0.0.1:{port}/oauth/gdrive")
-            && let Ok(listener) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-            && let Ok(ms) = u64::try_from(_expiry - now_ms())
         {
-            let deadline = std::time::Instant::now() + Duration::from_millis(ms.min(300_000));
-            let _ = callback::listen(_app.clone(), listener, _nonce.to_owned(), 0, deadline);
+            let target = nonempty(_state, "returnTo").ok_or_else(invalid_state)?;
+            let port = reqwest::Url::parse(target)
+                .ok()
+                .and_then(|url| url.port())
+                .filter(|&port| {
+                    port != 0 && target == format!("http://127.0.0.1:{port}/oauth/gdrive")
+                })
+                .ok_or_else(invalid_state)?;
+            let ms = u64::try_from(_expiry - now_ms()).map_err(|_| invalid_state())?;
+            ensure!(ms > 0, invalid_state());
+            let deadline = std::time::Instant::now() + Duration::from_millis(ms).min(AUTH_TIMEOUT);
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .map_err(|_| callback::unavailable())?;
+            callback::listen(_app.clone(), listener, _nonce.to_owned(), 0, deadline)
+                .map_err(|_| callback::unavailable())?;
         }
+        Ok(())
     })
 }
 
@@ -773,15 +828,19 @@ fn stored_config(vault: &impl KeyStore) -> Result<V> {
     Ok(serde_json::from_str(&raw)?)
 }
 
-fn refresh_drive(app: &AppHandle, destination: &str) -> Result<String> {
+fn drive_refresh_client(api_origin: &str) -> Result<ApiClient> {
+    // The registered exchange route is public. Never attach a site login to a refresh.
+    ApiClient::with_base_url(None, env!("CARGO_PKG_VERSION"), api_origin)
+}
+
+fn refresh_drive(app: &AppHandle, destination: &str, api_origin: &str) -> Result<String> {
     let mut vault = native::vault(app);
     let mut config = stored_config(&vault)?;
     ensure!(config["provider"] == "gdrive" && destination_id(&config)? == destination);
     let refresh_token = nonempty(&config, "refreshToken").context("missing refresh token")?;
     let at = now_ms();
-    // The registered exchange route is public. Never attach a site login to a refresh.
     let token = drive_token(
-        &ApiClient::with_client_version(None, env!("CARGO_PKG_VERSION"))?,
+        &drive_refresh_client(api_origin)?,
         json!({
             "grantType":"refresh_token", "refreshToken":refresh_token
         }),
@@ -793,12 +852,13 @@ fn refresh_drive(app: &AppHandle, destination: &str) -> Result<String> {
     Ok(text(&config, "accessToken")?.to_owned())
 }
 
-fn cloud(app: &AppHandle, config: &V) -> Result<CloudBackend> {
+fn cloud(c: &Client, app: &AppHandle, config: &V) -> Result<CloudBackend> {
     let provider = DestinationKind::deserialize(&config["provider"])?;
     if provider == DestinationKind::GoogleDrive {
         let destination = destination_id(config)?;
+        let api_origin = crate::remote::get_api_origin(c)?;
         let app = app.clone();
-        let refresh = move || refresh_drive(&app, &destination);
+        let refresh = move || refresh_drive(&app, &destination, &api_origin);
         let access = match nonempty(config, "accessToken") {
             Some(access) if config["expiresAtMs"].as_i64().unwrap_or(0) > now_ms() + 60_000 => {
                 access.to_owned()
@@ -833,6 +893,24 @@ fn cloud(app: &AppHandle, config: &V) -> Result<CloudBackend> {
         Credentials::Basic(user, secret)
     };
     Ok(CloudBackend::WebDavOrS3(Remote::new(&endpoint, creds)?))
+}
+
+fn drive_probe_result(result: Result<()>, latency: u64) -> Result<V> {
+    let ok = result.is_ok();
+    let message = match result {
+        Ok(()) => format!("连接成功（{latency} ms）"),
+        // A 401 can trigger a refresh inside test_connection. Use the same
+        // sanitized IPC rejection as an eager refresh in cloud().
+        Err(error) if error.is::<crate::remote::ApiError>() => return Err(error),
+        // read_cloud_response reports direct Drive failures as "cloud HTTP {status}".
+        Err(error) => match error.to_string().as_str() {
+            "cloud HTTP 401 Unauthorized" | "cloud HTTP 403 Forbidden" => {
+                "账号或应用密码不正确".to_owned()
+            }
+            _ => "无法连接到服务器地址，请检查网络或链接".to_owned(),
+        },
+    };
+    Ok(json!({"ok":ok,"message":message,"latencyMs":latency}))
 }
 
 fn byos_connection_error_message(error_code: &str) -> &'static str {
@@ -1855,7 +1933,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 status["autoSyncOnLaunch"] =
                     json!(input["autoSyncOnLaunch"].as_bool().unwrap_or(true));
             } else {
-                let _ = cloud(app, input)?;
+                let _ = cloud(c, app, input)?;
                 let endpoint = reqwest::Url::parse(text(input, "endpointUrl")?)?;
                 status = connected(provider, endpoint.host_str().context("host")?, input);
                 commit_config(p, &mut c.vault, Some(input.clone()), &status)?;
@@ -1867,9 +1945,9 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             let backend = if input["provider"] == "gdrive" {
                 let config = stored_config(&c.vault)?;
                 ensure!(config["provider"] == "gdrive");
-                cloud(app, &config)?
+                cloud(c, app, &config)?
             } else {
-                cloud(app, input)?
+                cloud(c, app, input)?
             };
             return match backend {
                 CloudBackend::WebDavOrS3(remote) => Ok(match remote.test_connection() {
@@ -1889,17 +1967,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                     let started = std::time::Instant::now();
                     let result = drive.test_connection().map(|_| ());
                     let latency = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                    let message = match &result {
-                        Ok(()) => format!("连接成功（{latency} ms）"),
-                        Err(error)
-                            if error.to_string().contains("401")
-                                || error.to_string().contains("403") =>
-                        {
-                            "账号或应用密码不正确".to_owned()
-                        }
-                        Err(_) => "无法连接到服务器地址，请检查网络或链接".to_owned(),
-                    };
-                    Ok(json!({"ok":result.is_ok(),"message":message,"latencyMs":latency}))
+                    drive_probe_result(result, latency)
                 }
             };
         }
@@ -1911,7 +1979,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
         "byos_trigger_sync" => {
             let config = stored_config(&c.vault)?;
             let account_key = destination_id(&config)?;
-            let remote = cloud(app, &config)?;
+            let remote = cloud(c, app, &config)?;
             let checkpoint_key = match &remote {
                 CloudBackend::GoogleDrive(drive) => {
                     let folder_id = drive.ensure_root_folder()?;
@@ -1941,6 +2009,109 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_refresh_builds_an_anonymous_request_at_the_custom_origin() -> Result<()> {
+        let api = drive_refresh_client("https://mirror.example.org:8443/")?;
+        let request = api
+            .request("POST", "/api/mobile/byos/gdrive/token")?
+            .build()?;
+        assert_eq!(
+            request.url().as_str(),
+            "https://mirror.example.org:8443/api/mobile/byos/gdrive/token"
+        );
+        assert!(
+            !request
+                .headers()
+                .contains_key(reqwest::header::AUTHORIZATION)
+        );
+        assert!(drive_refresh_client("http://mirror.example.org").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn drive_start_and_probe_keep_public_relay_errors() {
+        use reqwest::StatusCode;
+
+        // Match remote::response: an ApiError context over the transport failure.
+        let decoded = |status, code: &str| {
+            let failure = HttpFailure {
+                status,
+                code: code.to_owned(),
+                retry_after_sec: Some(12),
+            };
+            let public = crate::remote::ApiError(failure.to_string());
+            anyhow::Error::new(failure).context(public)
+        };
+        for (status, code, expected) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gdrive_not_configured",
+                "gdrive_not_configured",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gdrive_client_mismatch",
+                "gdrive_client_mismatch",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gdrive_secret_invalid",
+                "gdrive_secret_invalid",
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "gdrive_unavailable",
+                "gdrive_unavailable",
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "rate_limited:12",
+            ),
+            (StatusCode::UNAUTHORIZED, "invalid_grant", "invalid_grant"),
+            (StatusCode::BAD_GATEWAY, "internal_error", "internal_error"),
+        ] {
+            let start = drive_start_error(decoded(status, code));
+            assert_eq!(
+                crate::request_error_code("byos_gdrive_start_auth", &start),
+                expected
+            );
+            let retry = decoded(status, code).context("Drive retry after 401");
+            let probe = drive_probe_result(Err(retry), 7).unwrap_err();
+            assert_eq!(
+                crate::request_error_code("byos_test_connection", &probe),
+                expected
+            );
+        }
+        let legacy = drive_start_error(decoded(StatusCode::SERVICE_UNAVAILABLE, "internal_error"));
+        assert_eq!(
+            crate::request_error_code("byos_gdrive_start_auth", &legacy),
+            "gdrive_not_configured"
+        );
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn listener_errors_are_nonce_bound_and_retired_with_the_attempt() -> Result<()> {
+        let auth = DriveAuth::default();
+        let nonce = "expected01234567";
+        let generation = auth.invalidate(None)?.unwrap();
+        auth.begin(generation, nonce, i64::MAX)?;
+        let failure = callback::failure_url(49152, nonce, false);
+        let url = reqwest::Url::parse(&failure)?;
+        assert_eq!(callback_result(&url)?, (nonce.to_owned(), false));
+        assert!(failure.ends_with("error=gdrive_unavailable"));
+        assert!(callback::failure_url(49152, nonce, true).ends_with("error=gdrive_invalid_state"));
+        auth.cache_callback(generation, &failure)?;
+        assert_eq!(auth.take_callback(nonce)?, Some(failure.clone()));
+        assert!(auth.take_callback(nonce)?.is_none());
+        let next = auth.invalidate(None)?.unwrap();
+        auth.begin(next, "next012345678901", i64::MAX)?;
+        assert!(auth.cache_callback(generation, &failure).is_err());
+        assert!(auth.take_callback("next012345678901")?.is_none());
+        Ok(())
+    }
 
     #[cfg(desktop)]
     #[test]
@@ -2129,6 +2300,57 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_recovery_suppresses_both_listener_outcomes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        let created = now_ms();
+        let nonce = "resume0123456789";
+        for failed in [false, true] {
+            let auth = DriveAuth::default();
+            set(
+                &p,
+                PKCE_KEY,
+                &json!({"nonce":nonce,"createdAtMs":created,"verifier":"fixture"}),
+            )?;
+            let pending = pending_metadata(&p, &auth, created + 1, |_, n, _| {
+                cancel_auth(&p, &auth, n)?;
+                ensure!(!failed, "listener setup failed after cancellation");
+                Ok(())
+            })?;
+            assert!(pending.is_null());
+            assert!(get(&p, PKCE_KEY, V::Null)?.is_null());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_listener_recovery_retires_the_pending_attempt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        let auth = DriveAuth::default();
+        let created = now_ms();
+        let nonce = "resume0123456789";
+        set(
+            &p,
+            PKCE_KEY,
+            &json!({"nonce":nonce,"createdAtMs":created,"verifier":"fixture"}),
+        )?;
+        let error = pending_metadata(&p, &auth, created + 1, |_, _, _| {
+            Err(crate::remote::ApiError("gdrive_unavailable".into()).into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            crate::request_error_code("byos_get_status", &error),
+            "gdrive_unavailable"
+        );
+        assert!(get(&p, PKCE_KEY, V::Null)?.is_null());
+        assert!(!auth.accepts_callback(nonce));
+        Ok(())
+    }
+
+    #[test]
     fn cold_start_restores_only_public_attempt_data_and_consumes_once() -> Result<()> {
         let root = tempfile::tempdir()?;
         let created = now_ms();
@@ -2149,6 +2371,7 @@ mod tests {
         let metadata = pending_metadata(&p, &auth, created + 1, |_, n, deadline| {
             assert_eq!(n, nonce);
             assert_eq!(deadline, created + 300_000);
+            Ok(())
         })?;
         assert_eq!(
             metadata,

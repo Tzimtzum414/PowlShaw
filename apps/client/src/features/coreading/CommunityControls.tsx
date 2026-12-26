@@ -49,11 +49,14 @@ export function hasNul(value: string | null | undefined) {
   return (value ?? "").includes("\u0000");
 }
 
+type FailureMessage = string | ((error: unknown) => string);
+type PendingJob = { start: () => Promise<void>; message: FailureMessage };
+
 export function usePendingAction() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const busy = useRef(false);
-  const queued = useRef<{ start: () => Promise<void>; message: string } | null>(null);
+  const queued = useRef<PendingJob | null>(null);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -61,14 +64,16 @@ export function usePendingAction() {
       mounted.current = false;
     };
   }, []);
-  async function start(job: { start: () => Promise<void>; message: string }) {
+  async function start(job: PendingJob) {
     busy.current = true;
     setError("");
     setPending(true);
     try {
       await job.start();
-    } catch {
-      if (mounted.current) setError(job.message);
+    } catch (error) {
+      if (mounted.current) {
+        setError(typeof job.message === "function" ? job.message(error) : job.message);
+      }
     } finally {
       busy.current = false;
       if (!mounted.current) return;
@@ -78,7 +83,11 @@ export function usePendingAction() {
       else setPending(false);
     }
   }
-  function run<T>(action: () => T, message: string, onSuccess?: (value: Awaited<T>) => void) {
+  function run<T>(
+    action: () => T,
+    message: FailureMessage,
+    onSuccess?: (value: Awaited<T>) => void,
+  ) {
     const job = {
       message,
       start: async () => {

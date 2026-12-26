@@ -854,6 +854,98 @@ it("keeps the library public-only for all viewers, including requested chapters"
   });
 });
 
+it.each(["清单", "书单", "文章单"])(
+  "preserves ordered %s thread links and filters curator notes in Salon list and detail",
+  async (prefixTag) => {
+    const alphaId = await seedWork(db, {
+      id: "work-alpha",
+      slug: "alpha",
+      visibility: "published",
+    });
+    const betaId = await seedWork(db, { id: "work-beta", slug: "beta", visibility: "published" });
+    const memberId = await seedWork(db, {
+      id: "work-member-link",
+      slug: "member-link",
+      title: "Member title",
+      visibility: "members_only",
+    });
+    const draftId = await seedWork(db, {
+      id: "work-draft-link",
+      slug: "draft-link",
+      title: "Draft title",
+      visibility: "draft",
+    });
+    const zetaId = await seedWork(db, {
+      id: "work-zeta",
+      slug: "zeta",
+      visibility: "published",
+    });
+    const postRef = await seedSalonPost(db, {
+      userId: "alice",
+      channel: "threads",
+      referencedWorkIds: [zetaId, memberId, draftId, alphaId, zetaId, betaId],
+    });
+    await db.execute({
+      sql: "UPDATE salon_posts SET prefix_tag=?, collection_notes_json=? WHERE id=?",
+      args: [
+        prefixTag,
+        JSON.stringify({
+          [alphaId]: "评".repeat(201),
+          [betaId]: ["Invalid note"],
+          [memberId]: "Member note",
+          [draftId]: "Draft note",
+          [zetaId]: "  先\u0007读\r\n<em>这一篇</em>  ",
+        }),
+        postRef,
+      ],
+    });
+
+    async function readThread(viewer: string) {
+      const { items } = await ok("GET powlshaw/salon/list", { kind: "thread" }, viewer);
+      const detail = await ok("GET powlshaw/salon/detail", { postRef }, viewer);
+      const card = items.find((item) => item.postRef === postRef);
+      const thread = { postRef, kind: "thread", prefixTag };
+      expect(card).toMatchObject(thread);
+      expect(detail).toMatchObject(thread);
+      expect(card?.linkedWorks).toStrictEqual(detail.linkedWorks);
+      return { items, detail };
+    }
+
+    const zeta = { slug: "zeta", curatorNote: "先读 这一篇" };
+    const alpha = { slug: "alpha", curatorNote: "评".repeat(200) };
+    const guest = await readThread("");
+    expect(guest.detail.linkedWorks).toMatchObject([zeta, alpha, { slug: "beta" }]);
+    expect(guest.detail.linkedWorks?.at(-1)).not.toHaveProperty("curatorNote");
+    expect(JSON.stringify(guest)).not.toMatch(
+      /member-link|Member title|Member note|draft-link|Draft title|Draft note/,
+    );
+
+    const member = await readThread("bob");
+    expect(member.detail.linkedWorks).toMatchObject([
+      zeta,
+      { slug: "member-link", curatorNote: "Member note" },
+      alpha,
+      { slug: "beta" },
+    ]);
+    expect(member.detail.linkedWorks?.at(-1)).not.toHaveProperty("curatorNote");
+    expect(JSON.stringify(member)).not.toMatch(/draft-link|Draft title|Draft note/);
+
+    await db.execute({
+      sql: "UPDATE salon_posts SET collection_notes_json=? WHERE id=?",
+      args: ["{", postRef],
+    });
+    const malformed = await readThread("");
+    expect(malformed.detail.linkedWorks?.map((work) => work.slug)).toEqual([
+      "zeta",
+      "alpha",
+      "beta",
+    ]);
+    for (const work of malformed.detail.linkedWorks ?? []) {
+      expect(work).not.toHaveProperty("curatorNote");
+    }
+  },
+);
+
 it("projects rich Salon links and the selected multi-chapter reading view", async () => {
   const authorId = await seedAuthor(db, { claimedByUserId: "alice", displayName: "Pen" });
   const sourceWorkId = await seedWork(db, {

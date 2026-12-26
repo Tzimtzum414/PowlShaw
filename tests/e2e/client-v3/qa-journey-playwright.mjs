@@ -30,7 +30,88 @@ const fixtures = [
   { title: "林间来信", ext: "md", mimeType: "text/markdown", quote: "晨光落在山间的小路上" },
 ];
 
-function files() {
+// Independent expectations from the locked v3.0.4 palette. Do not import client tokens.
+const papers = {
+  light: [
+    ["washi", "暖白", "#f5f2ec", "#fdfcf8"],
+    ["porcelain", "浅米", "#f6efe3", "#fef9f2"],
+    ["dawn", "冷白", "#ecf4f7", "#f9fcfe"],
+    ["gallery", "纯白", "#f6f6f6", "#ffffff"],
+  ],
+  dark: [
+    ["washi", "暖灰", "#1c1915", "#26221e"],
+    ["porcelain", "深灰", "#161616", "#202020"],
+    ["dawn", "冷灰", "#12181e", "#1a2229"],
+    ["gallery", "纯黑", "#0b0b0c", "#17171a"],
+  ],
+};
+const readingPapers = {
+  light: { 纯白: "#ffffff", 米白: "#fbf7ef", 浅绿: "#eff9f1", 浅灰: "#f3f4f5", 暖黄: "#faf1e2" },
+  dark: { 深灰: "#222324", 暖黑: "#27231e", 墨绿: "#1c2620", 深蓝: "#1b252e", 纯黑: "#0e0e10" },
+};
+const rgb = (hex) =>
+  "rgb(" +
+  hex
+    .slice(1)
+    .match(/../g)
+    .map((v) => parseInt(v, 16))
+    .join(", ") +
+  ")";
+const normalizeHex = (value) => {
+  const raw = value?.trim().toLowerCase() ?? "";
+  if (/^#[0-9a-f]{3}$/.test(raw)) {
+    return "#" + raw[1] + raw[1] + raw[2] + raw[2] + raw[3] + raw[3];
+  }
+  return raw;
+};
+const matchesColor = (value, hex) =>
+  normalizeHex(value) === normalizeHex(hex) || (/^#[0-9a-f]{6}$/i.test(hex) && value === rgb(hex));
+function contrast(foreground, background) {
+  const luminance = (color) => {
+    const normalized = /^#[0-9a-f]{6}$/i.test(color) ? rgb(color) : color;
+    const channels = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(normalized);
+    if (!channels) return NaN;
+    return [0.2126, 0.7152, 0.0722].reduce((total, weight, index) => {
+      const n = Number(channels[index + 1]) / 255;
+      return total + weight * (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
+    }, 0);
+  };
+  const a = luminance(foreground),
+    b = luminance(background);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+const catalog = [
+  {
+    slug: "mist",
+    title: "雾里的灯",
+    penName: "沈岚",
+    wordCount: 1860,
+    curatorNote: "从雾中亮起的第一盏灯读起。",
+  },
+  {
+    slug: "tide",
+    title: "候潮小记",
+    penName: "林舟",
+    wordCount: 3284,
+    curatorNote: "留意第三声钟响。",
+  },
+  {
+    slug: "sails",
+    title: "归帆",
+    penName: "夏川",
+    wordCount: 920,
+    curatorNote: "换到船上的视角。",
+  },
+  {
+    slug: "pier",
+    title: "最后一班渡轮与写给港口的信 TheLastFerryAcrossTheHarbour",
+    penName: "陈渡 HarborCorrespondent",
+    wordCount: 0,
+    curatorNote: "最后回到岸边。",
+  },
+];
+
+function files(longChapter = false) {
   return fixtures.map(({ title, ext, mimeType, quote }) => ({
     name: title + "." + ext,
     mimeType,
@@ -42,6 +123,12 @@ function files() {
             quote + "，远处传来一声汽笛。",
             "我们沿着旧路慢慢往前走。",
             "风从窗外吹进来，翻动了桌上的书页。",
+            ...(longChapter && i === 1
+              ? Array.from(
+                  { length: 52 },
+                  (_, n) => "第" + (n + 1) + "日，海风吹过旧码头，白帆渐渐消失在天边。",
+                )
+              : []),
           ].join("\n"),
         )
         .join("\n"),
@@ -52,8 +139,8 @@ function files() {
 
 // The browser port intentionally returns no Library works and has no native file
 // picker cancellation. Use a separate context at the Tauri boundary for those flows.
-// No selectors, component state, styles, or rendered content are patched.
-function installIpc({ appearance, typography }) {
+// Keep fixtures at the port boundary. The IME test below simulates only the OS inset.
+function installIpc({ appearance, typography, catalog, member }) {
   const passage = "旧港的钟声响过，渔船沿着防波堤缓缓驶出。";
   const edition = {
     id: "edition",
@@ -62,18 +149,19 @@ function installIpc({ appearance, typography }) {
     kind: "contest",
     theme: "春天",
     editionNumber: "1",
-    workCount: 1,
+    workCount: catalog.length,
   };
-  const work = {
-    id: "work",
-    slug: "tide",
-    title: "候潮小记",
+  const works = catalog.map(({ slug, title, penName, wordCount }, index) => ({
+    id: "work-" + slug,
+    slug,
+    title,
+    penName,
+    wordCount,
     editionSlug: edition.slug,
-    ordinal: "1",
-    penName: "林舟",
-    trackLabel: "短篇",
-    wordCount: passage.length,
-  };
+    ordinal: String(index + 1),
+    trackLabel: index === 3 ? "" : "短篇",
+  }));
+  const work = works[1];
   const content = {
     ...work,
     penNames: [work.penName],
@@ -89,42 +177,127 @@ function installIpc({ appearance, typography }) {
     backlinks: [],
     adjacent: { prev: null, next: null },
   };
-  const posts = ["official_work", "personal_collection"].map((folioType, i) => ({
-    id: "folio-" + i,
-    kind: "folio",
-    folioType,
-    title: i ? "春日短篇集" : work.title,
-    ...(i ? { linkedWorks: [work], entryCount: 1 } : { workSlug: work.slug }),
-    summary: i ? "收录写在春天的短篇。" : "一座小港的早晨。",
-    body: "春天的故事。",
+  const linkedWorks = catalog.map(({ slug, title, penName, curatorNote }) => ({
+    slug,
+    title,
+    penName,
+    curatorNote,
+  }));
+  const posts = [
+    {
+      kind: "folio",
+      folioType: "official_work",
+      pinned: true,
+      title: "雾里的灯",
+      workSlug: "mist",
+      authorName: "沈岚",
+      summary: "雾把海岸折起来\n\n灯塔还留着一角\n\n一只白鸟\n\n在天亮之前\n\n替我们翻页",
+    },
+    {
+      kind: "folio",
+      folioType: "official_work",
+      workSlug: "tide",
+      title: "候潮小记",
+      summary: "外公说，潮水从不看表。那年春天，我在渡口等了一整个下午。",
+    },
+    {
+      kind: "folio",
+      folioType: "personal_collection",
+      title: "春日短篇集",
+      summary: "沿着春潮走一趟海岸。",
+      linkedWorks,
+      entryCount: 4,
+    },
+    {
+      kind: "note",
+      title: "钟声之后",
+      authorName: "陈渡",
+      summary: "读第二遍才发现，船离开时，岸上的人才刚刚到达。",
+      quoteText: passage,
+      sourceWork: {
+        slug: work.slug,
+        title: work.title,
+        penName: work.penName,
+        visibility: "published",
+        isPublic: true,
+      },
+    },
+    {
+      kind: "thread",
+      categoryLabel: "文章单",
+      title: "四种写海的方法",
+      authorName: "夏川",
+      summary: "从岸上到船上，你最喜欢哪一种视角？",
+      linkedWorks,
+    },
+  ].map((post, i) => ({
+    id: post.kind + "-" + i,
     authorName: work.penName,
     authorAvatarUrl: null,
     categoryLabel: "",
-    likeCount: 0,
+    body: post.summary,
+    likeCount: 12 - i,
     replyCount: 0,
     viewerLiked: false,
-    createdAt: "2026-03-0" + (2 - i) + "T08:00:00Z",
+    createdAt: "2026-03-0" + (8 - i) + "T08:00:00Z",
     lastReplyAt: null,
     replies: [],
+    ...post,
   }));
+  const account = member
+    ? {
+        authenticated: true,
+        userId: "qa-reader",
+        accountScope: "qa-reader",
+        username: "reader",
+        displayName: "小满",
+        bio: "",
+        avatarUrl: null,
+        role: "member",
+        primaryPenName: "小满",
+      }
+    : null;
+  const lobbyBook = {
+    id: "qa-harbor",
+    slug: "harbor",
+    editionNo: "1",
+    title: "港口来信",
+    author: "沈岚",
+    description: "海港小镇的四季。",
+    coverUrl: null,
+    status: "active",
+    enrolled: true,
+    enrolledCount: 8,
+    bubbleCount: 0,
+    essayCount: 0,
+    totalChapters: 3,
+    viewerCompletedChapters: 0,
+    viewerCurrentChapter: 0,
+    offlineCached: false,
+  };
   let seq = 0;
+  let drivePending = false;
   const callbacks = new Map();
   const audit = (window.qaIpc = {
     cancelled: 0,
     unknown: 0,
     workReads: 0,
+    detailReads: 0,
+    driveExchanges: 0,
+    downloads: 0,
+    appearanceWrites: 0,
     chrome: null,
     paperWrites: 0,
   });
   const empty = new Set([
     "library_list_groups",
-    "library_list_shelf",
     "library_list_watch_roots",
     "reader_list_marks",
     "reader_list_bookmarks",
     "wishlist_list",
     "fonts_list_custom",
-    "reading_list_lobby",
+    "reading_list_matrix",
+    "reading_list_essays",
     "auth_list_devices",
     "inbox_list",
     "powlshaw_list_bulletins",
@@ -132,8 +305,9 @@ function installIpc({ appearance, typography }) {
   const responses = {
     prefs_get_appearance: appearance,
     prefs_get_typography: typography,
-    auth_get_cached_session: null,
-    auth_get_session: null,
+    auth_get_cached_session: account,
+    auth_get_session: account,
+    api_origin_get: { origin: location.origin, defaultOrigin: location.origin, isCustom: false },
     applock_get_config: {
       enabled: false,
       hasPin: false,
@@ -166,17 +340,16 @@ function installIpc({ appearance, typography }) {
       pendingOps: 0,
       conflicts: [],
     },
-    byos_gdrive_take_pending_callback: { url: null },
     circle_list_feed: { items: [], hasMore: false },
     powlshaw_list_library_editions: [edition],
     // Keep one duplicate slug in the response to verify catalog deduplication.
-    powlshaw_list_library_works: [work, { ...work, id: "work-duplicate" }],
+    powlshaw_list_library_works: [...works, { ...work, id: "work-duplicate" }],
     app_check_update: {
       status: "current",
       hasUpdate: false,
-      currentVersion: "3.0.2",
-      latestVersion: "3.0.2",
-      tagName: "app-v3.0.2",
+      currentVersion: "3.0.4",
+      latestVersion: "3.0.4",
+      tagName: "app-v3.0.4",
       title: "破晓",
       notesSummary: [],
       publishedAt: null,
@@ -212,14 +385,87 @@ function installIpc({ appearance, typography }) {
           audit.chrome = args.state.surfaceHex.toLowerCase();
           return;
         case "prefs_save_typography":
-          if (args.prefs.dayPaper !== typography.dayPaper) audit.paperWrites++;
+          audit.paperWrites++;
+          return;
+        case "prefs_save_appearance":
+          responses.prefs_get_appearance = structuredClone(args.prefs);
+          audit.appearanceWrites++;
           return;
         case "powlshaw_list_salon":
-          return { items: args.kind === "folio" ? posts : [], hasMore: false };
-        case "powlshaw_load_library_work":
-          if (args.workSlug !== work.slug) return null;
+          return structuredClone({
+            items: posts.filter((post) => post.kind === args.kind),
+            hasMore: false,
+          });
+        case "powlshaw_get_salon_detail":
+          audit.detailReads++;
+          return structuredClone(posts.find((post) => post.id === args.postId) ?? null);
+        case "powlshaw_load_library_work": {
+          const index = works.findIndex((item) => item.slug === args.workSlug);
+          if (index < 0) return null;
+          const selected = works[index];
           audit.workReads++;
-          return content;
+          return structuredClone({
+            ...content,
+            ...selected,
+            penNames: [selected.penName],
+            adjacent: {
+              prev: index > 0 && index < 3 ? works[index - 1] : null,
+              next: index < 2 ? works[index + 1] : null,
+            },
+          });
+        }
+        case "reading_list_lobby":
+          return member ? [structuredClone(lobbyBook)] : [];
+        case "library_list_shelf":
+          return lobbyBook.offlineCached
+            ? [
+                {
+                  id: "local-harbor",
+                  coReadingBookId: lobbyBook.id,
+                  coReadingSlug: lobbyBook.slug,
+                  origin: "coreading",
+                  stableIdentity: lobbyBook.slug,
+                  title: lobbyBook.title,
+                  author: lobbyBook.author,
+                  format: "COREADING",
+                  groupIds: [],
+                  storageMode: "copy",
+                  bindingStatus: "ready",
+                  currentChapterIndex: 0,
+                  currentChapterTitle: "早春",
+                  totalChapters: 3,
+                  completedChapterKeys: [],
+                  progressPercent: 0,
+                  isFinished: false,
+                  importedAt: "2026-03-08T08:00:00Z",
+                  fileSizeBytes: 12000,
+                  offlineReady: true,
+                },
+              ]
+            : [];
+        case "reading_download_offline":
+          if (!member || args.bookId !== lobbyBook.id) throw new Error("Unexpected book");
+          if (++audit.downloads === 1) throw new Error("network_error");
+          lobbyBook.offlineCached = true;
+          return;
+        case "byos_gdrive_start_auth":
+          drivePending = true;
+          return { started: true, nonce: "qa-only", expiresAtMs: Date.now() + 60000 };
+        case "byos_gdrive_take_pending_callback":
+          if (!drivePending) return { url: null };
+          drivePending = false;
+          return { url: "powlshaw://qa?nonce=qa-only&code=fixture" };
+        case "byos_gdrive_cancel_auth":
+          drivePending = false;
+          return;
+        case "byos_gdrive_finish_auth":
+          audit.driveExchanges++;
+          // Exercise both public configuration errors without starting a real authorization.
+          throw new Error(
+            appearance.themePreference === "dark"
+              ? "gdrive_secret_invalid"
+              : "gdrive_client_mismatch",
+          );
         case "backup_export_local":
           if (typeof args.includeOriginals !== "boolean") throw new Error("Missing backup scope");
           audit.cancelled++;
@@ -245,7 +491,8 @@ async function settle(page) {
   });
 }
 async function dismiss(page) {
-  const dialog = modal(page);
+  const dialogs = visible(page, "dialog[open]");
+  const dialog = dialogs.nth((await dialogs.count()) - 1);
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
 }
@@ -330,12 +577,14 @@ async function journeys(browser, width, height, dark) {
     volumeKeyTurn: false,
     defaultHighlightStyle: "fill",
   };
-  const shellColor = dark ? "rgb(11, 11, 12)" : "rgb(246, 246, 245)";
+  const mode = appearance.themePreference;
+  const [, , shellColor, sheetColor] = papers[mode].at(-1);
+  const readerColor = dark ? readingPapers.dark.纯黑 : readingPapers.light.纯白;
   const contextOptions = {
     viewport: { width, height },
     hasTouch: mobile,
     isMobile: mobile,
-    deviceScaleFactor: 1,
+    deviceScaleFactor: 2,
     locale: "zh-CN",
     reducedMotion: "reduce",
     colorScheme: dark ? "dark" : "light",
@@ -426,7 +675,8 @@ async function journeys(browser, width, height, dark) {
       path: join(output, filename),
       animations: "disabled",
       caret: "hide",
-      scale: "css",
+      type: "png",
+      scale: "device",
     });
     result.screenshots.push(filename);
   }
@@ -446,7 +696,7 @@ async function journeys(browser, width, height, dark) {
       await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
     }
   }
-  async function session(native, run) {
+  async function session(native, run, { member = false, prefs = typography } = {}) {
     stage = native ? "ipc-start" : "browser-start";
     const context = await browser.newContext(contextOptions);
     try {
@@ -459,6 +709,8 @@ async function journeys(browser, width, height, dark) {
       if (native)
         await context.addInitScript(installIpc, {
           appearance,
+          member,
+          catalog,
           typography: { ...typography, dayPaper: "warm" },
         });
       else
@@ -468,7 +720,7 @@ async function journeys(browser, width, height, dark) {
             localStorage.setItem("ps_v3_appearance", JSON.stringify(appearance));
             localStorage.setItem("ps_v3_typography", JSON.stringify(typography));
           },
-          { appearance, typography },
+          { appearance, typography: prefs },
         );
       const page = await context.newPage();
       page.setDefaultTimeout(6000);
@@ -489,14 +741,13 @@ async function journeys(browser, width, height, dark) {
           .toLowerCase(),
         coarse: matchMedia("(pointer: coarse)").matches,
       }));
-      check(
-        "effective shell color",
-        (dark ? ["#0b0b0c", "#121315"] : ["#f6f6f5"]).includes(shell.page) ||
-          shell.page === shellColor,
-        shell.page,
-      );
+      check("effective shell color", matchesColor(shell.page, shellColor), shell.page);
       check("pointer mode", shell.coarse === mobile);
       await run(page);
+      if (native) {
+        const unknown = await page.evaluate(() => window.qaIpc.unknown);
+        check("no unmapped IPC commands", unknown === 0, unknown);
+      }
     } catch (error) {
       check("session", false, error?.name === "TimeoutError" ? "timeout" : "failed");
       const page = context.pages()[0];
@@ -584,7 +835,198 @@ async function journeys(browser, width, height, dark) {
     return box;
   }
 
-  async function read(page, book) {
+  async function inspectReaderDrawers(page, root, toggle) {
+    await toggle(true);
+    await root.getByRole("button", { name: "目录", exact: true }).click();
+    const drawer = modal(page);
+    const panel = drawer.locator(".ps-sheet-panel");
+    await drawer.getByRole("tab", { name: /章节\s*·\s*3/ }).waitFor();
+    check(
+      "TOC uses the browsing sheet",
+      (await panel.getAttribute("data-mobile-height")) === "browse",
+    );
+    await drawer.getByText(/再访/).first().waitFor();
+    await settle(page);
+    const chapterHeight = (await panel.boundingBox()).height;
+    await capture(page, "reader-toc");
+    await drawer.getByRole("tab", { name: /书签\s*·\s*0/ }).click();
+    await exact(drawer, "还没有书签").waitFor();
+    await settle(page);
+    const emptyHeight = (await panel.boundingBox()).height;
+    result.measurements.drawers = { chapterHeight, emptyHeight };
+    if (mobile) {
+      check(
+        "TOC and empty bookmarks remain stable",
+        Math.min(chapterHeight, emptyHeight) >= height * 0.56 - 1 &&
+          Math.abs(chapterHeight - emptyHeight) <= 2,
+        result.measurements.drawers,
+      );
+    }
+    await capture(page, "reader-bookmarks-empty");
+    await dismiss(page);
+    await toggle(true);
+    await root.getByRole("button", { name: "搜索", exact: true }).click();
+    const search = drawer.getByRole("searchbox", { name: "书内关键词" });
+    await search.waitFor();
+    await search.focus();
+    const originalBottom = await panel.evaluate((el) => el.getBoundingClientRect().bottom);
+    await capture(page, "reader-search");
+    const inset = Math.round(height * 0.38);
+    // Android can report the same obstruction through both the IME and visualViewport.
+    // Give each source the larger value once, and check the resolved drawer padding.
+    const previous = await page.evaluate(() => {
+      const style = document.documentElement.style;
+      return ["--ps-ime-bottom", "--ps-viewport-occlusion"].map((key) => [
+        key,
+        style.getPropertyValue(key),
+      ]);
+    });
+    async function checkObstruction(ime, viewport, shot) {
+      await page.evaluate(
+        ({ ime, viewport }) => {
+          const style = document.documentElement.style;
+          style.setProperty("--ps-ime-bottom", ime + "px");
+          style.setProperty("--ps-viewport-occlusion", viewport + "px");
+        },
+        { ime, viewport },
+      );
+      await settle(page);
+      const geometry = await search.evaluate((input) => {
+        const box = input.getBoundingClientRect();
+        const sheet = input.closest(".ps-sheet-panel");
+        const panel = sheet.getBoundingClientRect();
+        const overlay = getComputedStyle(input.closest("dialog"));
+        return {
+          browse: sheet.dataset.mobileHeight === "browse",
+          sticky: getComputedStyle(input.closest(".reader-search-sticky")).position === "sticky",
+          obstruction: parseFloat(overlay.paddingBottom),
+          available:
+            innerHeight - parseFloat(overlay.paddingTop) - parseFloat(overlay.paddingBottom),
+          panelHeight: panel.height,
+          top: box.top,
+          bottom: box.bottom,
+          panelTop: panel.top,
+          panelBottom: panel.bottom,
+          inset: parseFloat(getComputedStyle(input).getPropertyValue("--ps-ime-bottom")),
+          focused: input === document.activeElement,
+          unobscured: [box.top + 2, box.bottom - 2].every(
+            (y) => document.elementFromPoint(box.left + box.width / 2, y) === input,
+          ),
+        };
+      });
+      result.measurements[shot] = geometry;
+      check(
+        shot + " clears the larger obstruction",
+        geometry.browse &&
+          geometry.sticky &&
+          geometry.inset === ime &&
+          Math.abs(geometry.obstruction - Math.max(ime, viewport)) <= 1 &&
+          geometry.panelHeight <= geometry.available + 1 &&
+          geometry.focused &&
+          geometry.unobscured &&
+          geometry.top >= Math.max(0, geometry.panelTop) &&
+          geometry.bottom <= geometry.panelBottom &&
+          geometry.panelBottom <= height - inset + 1,
+        geometry,
+      );
+      await capture(page, shot);
+    }
+    try {
+      const smaller = Math.round(inset / 2);
+      await checkObstruction(inset, smaller, "reader-search-ime");
+      await checkObstruction(smaller, inset, "reader-search-viewport");
+    } finally {
+      await page.evaluate((original) => {
+        const style = document.documentElement.style;
+        for (const [key, value] of original) {
+          if (value) style.setProperty(key, value);
+          else style.removeProperty(key);
+        }
+      }, previous);
+    }
+    await settle(page);
+    const restoredBottom = await panel.evaluate((el) => el.getBoundingClientRect().bottom);
+    check("search panel returns when IME closes", Math.abs(originalBottom - restoredBottom) <= 1, {
+      originalBottom,
+      restoredBottom,
+    });
+    await dismiss(page);
+  }
+
+  async function inspectFinis(page, root, name, next, withFooter) {
+    const marker = root.locator(
+      '.reader-canvas[data-reader-ready="true"] .reader-finis[data-visible="true"]',
+    );
+    await marker.waitFor();
+    await settle(page);
+    const metrics = await marker.evaluate((el) => {
+      const canvas = el.closest(".reader-canvas");
+      const box = el.getBoundingClientRect();
+      const frame = canvas.querySelector(".reader-frame").getBoundingClientRect();
+      const action = el.querySelector("button");
+      const button = action.getBoundingClientRect();
+      const kicker = action.querySelector(".reader-finis-kicker");
+      const title = action.querySelector(".reader-finis-title");
+      const rule = getComputedStyle(action, "::before");
+      const footer = canvas.querySelector(".reader-running.reader-folio");
+      const running = footer?.getBoundingClientRect();
+      return {
+        outside:
+          !el.closest(".reader-track") && !canvas.querySelector(".reader-track .reader-finis"),
+        graphics: el.querySelectorAll("svg").length,
+        rule: [rule.width, rule.height],
+        kicker: kicker.innerText.trim(),
+        title: title.innerText.trim(),
+        aligned:
+          getComputedStyle(action).textAlign === "right" &&
+          [kicker, title, action].every(
+            (node) => Math.abs(node.getBoundingClientRect().right - box.right) <= 1,
+          ) &&
+          Math.abs(button.bottom - box.bottom) <= 1,
+        right: button.right,
+        bottom: button.bottom,
+        top: button.top,
+        frameBottom: frame.bottom,
+        markerTop: box.top,
+        markerBottom: box.bottom,
+        footerTop: running?.top,
+        running:
+          !!running &&
+          running.height > 0 &&
+          running.bottom <= innerHeight + 1 &&
+          getComputedStyle(footer).visibility === "visible" &&
+          Number(getComputedStyle(footer).opacity) > 0,
+      };
+    });
+    result.measurements[name] = metrics;
+    check(
+      "Pure Type C chapter marker outside reader track",
+      metrics.outside &&
+        !metrics.graphics &&
+        metrics.rule[0] === "20px" &&
+        metrics.rule[1] === "1px" &&
+        metrics.kicker === (next ? "下一章 →" : "读完 →") &&
+        (next ? metrics.title.endsWith(next) : metrics.title === "生成藏书票"),
+      metrics,
+    );
+    check(
+      "bottom-right marker clears text and running footer",
+      metrics.aligned &&
+        metrics.right > width * 0.65 &&
+        metrics.right <= width &&
+        metrics.bottom > height * 0.8 &&
+        metrics.bottom <= height &&
+        metrics.frameBottom <= metrics.markerTop + 0.5 &&
+        metrics.markerTop <= metrics.top &&
+        metrics.bottom <= metrics.markerBottom + 0.5 &&
+        metrics.running === withFooter &&
+        (!withFooter || metrics.markerBottom <= metrics.footerTop + 0.5),
+      metrics,
+    );
+    await capture(page, name);
+  }
+
+  async function read(page, book, layout) {
     const prefix = book.ext + "-";
     await page.locator("[data-shelf-book]").filter({ hasText: book.title }).first().click();
     const root = visible(page, ".ps-reader-root");
@@ -598,8 +1040,9 @@ async function journeys(browser, width, height, dark) {
         if (!canvas || !stage) return null;
         const canvasBox = canvas.getBoundingClientRect();
         const paragraphBox = paragraph.getBoundingClientRect();
-        const footer = canvas.querySelector(".reader-finis");
-        const footerTop = footer?.getBoundingClientRect().top ?? canvasBox.bottom;
+        const marker = canvas
+          .querySelector('.reader-finis[data-visible="true"] button')
+          ?.getBoundingClientRect();
         const x = Math.min(innerWidth - 1, Math.max(1, innerWidth / 2));
         const candidates = [
           paragraphBox.top + paragraphBox.height / 2,
@@ -611,10 +1054,17 @@ async function journeys(browser, width, height, dark) {
           const y = Math.min(
             innerHeight - 1,
             canvasBox.bottom - 1,
-            footerTop - 24,
             Math.max(canvasBox.top + 1, candidate),
           );
-          if (y <= canvasBox.top || y >= footerTop - 8) continue;
+          if (
+            y <= canvasBox.top ||
+            (marker &&
+              x >= marker.left &&
+              x <= marker.right &&
+              y >= marker.top &&
+              y <= marker.bottom)
+          )
+            continue;
           const target = document.elementFromPoint(x, y);
           if (
             !target ||
@@ -640,6 +1090,48 @@ async function journeys(browser, width, height, dark) {
     }
     await toggle(false);
     await settle(page);
+    if (layout) {
+      const prefix = "reader-" + layout;
+      const frame = root.locator(".reader-frame");
+      const marker = root.locator(".reader-finis");
+      await inspectFinis(page, root, prefix + "-next", "再访", false);
+      await marker.locator("button").click();
+      await root.locator(".reader-chapter-title").filter({ hasText: "再访" }).waitFor();
+      await toggle(false);
+      await settle(page);
+      const paged = layout === "paged" || layout === "spread";
+      check(
+        "actual " + layout + " layout",
+        (await frame.getAttribute("data-mode")) === (paged ? "paged" : layout) &&
+          ((await frame.getAttribute("data-spread")) === "true") === (layout === "spread"),
+      );
+      check(
+        "non-terminal page leaves marker inert",
+        !(await marker.isVisible()) &&
+          (await marker.evaluate((el) => el.inert && el.getAttribute("aria-hidden") === "true")),
+      );
+      await capture(page, prefix + "-body");
+      if (paged) {
+        // The long fixture must overflow before spread is enabled. Use the actual turn handler.
+        for (let turn = 0; turn < 16 && !(await marker.isVisible()); turn++) {
+          await page.keyboard.press("PageDown");
+          await settle(page);
+        }
+      } else {
+        await frame.evaluate((el) =>
+          el.scrollTo({ left: -el.scrollWidth, top: el.scrollHeight, behavior: "instant" }),
+        );
+      }
+      await inspectFinis(page, root, prefix + "-chapter-end", "归途", true);
+      await marker.locator("button").click();
+      await root.locator(".reader-chapter-title").filter({ hasText: "归途" }).waitFor();
+      await toggle(false);
+      await inspectFinis(page, root, prefix + "-book-end", null, true);
+      await marker.locator("button").click();
+      await modal(page).locator(".reader-bookplate").waitFor();
+      await capture(page, prefix + "-bookplate");
+      return;
+    }
     const painted = await line.evaluate((el) => {
       const r = el.getBoundingClientRect();
       const css = getComputedStyle(el);
@@ -664,7 +1156,7 @@ async function journeys(browser, width, height, dark) {
       "no quiet hairline",
       (await root.locator('.reader-filament,[data-quiet="true"]').count()) === 0,
     );
-    await capture(page, prefix + "reader");
+    await inspectFinis(page, root, prefix + "reader", "再访", false);
     await toggle(true);
     const buttons = root.locator(".reader-scrubber-step");
     await buttons.first().waitFor();
@@ -699,6 +1191,7 @@ async function journeys(browser, width, height, dark) {
     });
     check("symmetric previous and next chapter controls", symmetry);
     await capture(page, prefix + "hud");
+    if (book.ext === "txt") await inspectReaderDrawers(page, root, toggle);
     await toggle(false);
     // Use Chromium's actual Selection and Range. The reader observes selectionchange
     // and computes its own UTF-16 spans and dock placement, including on touch.
@@ -826,10 +1319,20 @@ async function journeys(browser, width, height, dark) {
     );
     check("typography drawer has an 18px mobile sheet", !mobile || typoRadius >= 17.5, typoRadius);
     const paperSwatches = typoDialog.getByRole("group", { name: "纸色选项", exact: true });
+    await paperSwatches.scrollIntoViewIfNeeded();
     check(
       "typography drawer exposes paper swatches",
-      (await paperSwatches.isVisible()) && (await paperSwatches.getByRole("button").count()) >= 4,
+      (await paperSwatches.isVisible()) && (await paperSwatches.getByRole("button").count()) === 5,
     );
+    for (const [name, color] of Object.entries(readingPapers[mode])) {
+      const swatch = paperSwatches.getByRole("button", { name, exact: true });
+      check(
+        name + " reading paper",
+        (await swatch.isVisible()) &&
+          (await swatch.evaluate((el) => getComputedStyle(el).backgroundColor)) === rgb(color) &&
+          (await swatch.getAttribute("aria-pressed")) === String(color === readerColor),
+      );
+    }
     await capture(page, prefix + "typo");
     await typoDialog.getByRole("button", { name: "关闭排版与纸色", exact: true }).click();
     const returnToShelf = root.getByRole("button", { name: "返回书架" });
@@ -906,7 +1409,8 @@ async function journeys(browser, width, height, dark) {
     await filter.waitFor();
     const rows = page.locator(".ps-salon-entry[data-preview]");
     const kickers = rows.locator(".ps-salon-kicker");
-    await rows.nth(1).waitFor();
+    await rows.nth(2).waitFor();
+    await settle(page);
     const filterOptions = await filter.locator("option").allTextContents();
     check(
       "collection filter options",
@@ -918,23 +1422,90 @@ async function journeys(browser, width, height, dark) {
     check("no official picks", (await page.getByText("官方精选").count()) === 0);
     check("no essay composer on collections", (await exact(page, "写随笔").count()) === 0);
     const separation = await rows.evaluateAll((nodes) => {
-      const [a, b] = nodes.map((n) => n.getBoundingClientRect());
-      const gap = Math.max(b.top - a.bottom, b.left - a.right);
-      const edge = Math.min(
-        ...nodes.map((n) => {
-          const s = getComputedStyle(n);
-          return s.borderLeftStyle === "none" || s.borderLeftColor === "rgba(0, 0, 0, 0)"
-            ? 0
-            : parseFloat(s.borderLeftWidth);
+      const boxes = nodes.map((node) => node.getBoundingClientRect());
+      const gaps = [];
+      for (const box of boxes) {
+        const below = boxes.find(
+          (other) => other.top > box.top && Math.abs(other.left - box.left) <= 1,
+        );
+        const beside = boxes.find(
+          (other) => other.left > box.left && Math.abs(other.top - box.top) <= 1,
+        );
+        if (below) gaps.push(below.top - box.bottom);
+        if (beside) gaps.push(beside.left - box.right);
+      }
+      return {
+        gaps,
+        heights: boxes.map((box) => box.height),
+        visible: nodes.filter((node, i) => {
+          const { top, bottom, left, width } = boxes[i];
+          return [top + 3, bottom - 3].every((y) =>
+            node.contains(document.elementFromPoint(left + width / 2, y)),
+          );
+        }).length,
+        cards: nodes.map((node) => {
+          const style = getComputedStyle(node);
+          const prose = node.querySelector(".ps-salon-prose");
+          return {
+            color: style.backgroundColor,
+            accent: style.getPropertyValue("--zone-salon-accent").trim(),
+            edge: style.borderLeftColor,
+            rim:
+              style.borderRightWidth === "1px" &&
+              style.borderRightStyle === "solid" &&
+              style.borderRightColor !== "rgba(0, 0, 0, 0)" &&
+              style.boxShadow !== "none",
+            width: parseFloat(style.borderLeftWidth),
+            title: getComputedStyle(node.querySelector("h2")).fontSize,
+            ink: getComputedStyle(node.querySelector("h2")).color,
+            date: node.querySelector("time")?.innerText.trim(),
+            lines: prose
+              ? prose.getBoundingClientRect().height /
+                parseFloat(getComputedStyle(prose).lineHeight)
+              : 0,
+            footer: node.querySelector("footer")?.getBoundingClientRect().height,
+          };
         }),
-      );
-      return { gap, edge };
+      };
     });
     result.measurements.salon = separation;
     check(
       "separate entries with accent edge",
-      separation.gap >= 0 && separation.edge >= 2,
+      separation.gaps.length >= 2 &&
+        separation.gaps.every((gap) => Math.abs(gap - 10) <= 1) &&
+        separation.cards.every(
+          (card) =>
+            card.width >= 2 &&
+            card.rim &&
+            card.color === rgb(sheetColor) &&
+            card.color !== rgb(shellColor) &&
+            contrast(card.ink, card.color) >= 4.5 &&
+            matchesColor(card.edge, card.accent),
+        ),
       separation,
+    );
+    check(
+      "compact title, date, two-line preview and footer",
+      separation.cards.every(
+        (card) =>
+          card.title === "17px" &&
+          /^\d\d-\d\d$/.test(card.date) &&
+          card.lines > 0 &&
+          card.lines <= 2.05 &&
+          card.footer > 0 &&
+          card.footer < 60,
+      ),
+      separation.cards,
+    );
+    if (mobile)
+      check(
+        "three complete mobile Salon cards fit above navigation",
+        separation.visible >= 3 && separation.heights.every((h) => h <= height / 3),
+        separation,
+      );
+    check(
+      "pinned poem preview",
+      await rows.filter({ hasText: "雾把海岸折起来" }).getByText(/置顶/).isVisible(),
     );
     await capture(page, "salon");
     await filter.selectOption({ label: "个人合集" });
@@ -946,6 +1517,81 @@ async function journeys(browser, width, height, dark) {
         (await exact(kickers, "个人合集").isVisible()),
     );
     await capture(page, "salon-collections");
+    async function linkedList(kind, title) {
+      const row = rows.filter({ hasText: title });
+      const strip = row.locator(".ps-salon-inclusions-preview");
+      await strip.waitFor();
+      const preview = await strip.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return {
+          titles: [...el.children]
+            .filter((child) => child.getClientRects().length)
+            .map((child) => child.innerText),
+          singleLine:
+            box.height <= parseFloat(getComputedStyle(el).lineHeight) + 1 &&
+            el.scrollWidth <= el.clientWidth + 1,
+        };
+      });
+      const items = preview.titles.slice(0, -1);
+      check(
+        kind + " compact linked works preview",
+        preview.singleLine &&
+          items.length >= 2 &&
+          items.length <= 3 &&
+          items.every(
+            (text, i) => text.includes(catalog[i].title) && text.includes(catalog[i].penName),
+          ) &&
+          /共\s*4\s*篇/.test(preview.titles.at(-1)),
+        preview,
+      );
+      const reads = await page.evaluate(() => window.qaIpc.detailReads);
+      await row.locator("h2 button").press("Enter");
+      const drawer = modal(page);
+      const list = drawer.locator(".ps-salon-inclusions");
+      await list.waitFor();
+      check(
+        kind + " loads SalonDetailDrawer via IPC",
+        (await exact(drawer, "展厅详情").isVisible()) &&
+          (await page.evaluate(() => window.qaIpc.detailReads)) > reads,
+      );
+      const titles = list.locator("button .ps-display-title");
+      check(
+        kind + " full ordered list",
+        JSON.stringify(await titles.allTextContents()) ===
+          JSON.stringify(catalog.map((item) => item.title)),
+      );
+      check(
+        kind + " independent wishlist actions",
+        (await list.getByRole("button", { name: /想读/ }).count()) === 4,
+      );
+      for (const item of catalog) {
+        check(
+          kind + " curator note for " + item.slug,
+          await exact(list, item.curatorNote).isVisible(),
+        );
+      }
+      await capture(page, "salon-" + kind + "-detail");
+      await titles.last().scrollIntoViewIfNeeded();
+      await capture(page, "salon-" + kind + "-works");
+      await dismiss(page);
+    }
+    await linkedList("collection", "春日短篇集");
+    await exact(sections, "随笔").click();
+    const quote = rows.locator(".ps-salon-quote");
+    await quote.waitFor();
+    check(
+      "quoted note has its own rule",
+      await quote.evaluate(
+        (el) =>
+          el.innerText.includes("旧港的钟声") &&
+          parseFloat(getComputedStyle(el).borderLeftWidth) >= 2,
+      ),
+    );
+    await capture(page, "salon-note");
+    await exact(sections, "讨论").click();
+    await exact(kickers, "讨论 · 文章单").waitFor();
+    await capture(page, "salon-thread");
+    await linkedList("thread", "四种写海的方法");
   }
 
   async function library(page) {
@@ -962,18 +1608,60 @@ async function journeys(browser, width, height, dark) {
     const closeSearch = page.getByRole("button", { name: "关闭搜索", exact: true });
     await closeSearch.click();
     await searchInput.waitFor({ state: "hidden" });
-    const work = page.locator(".ps-library-entry").filter({ hasText: "候潮小记" }).first();
+    const entries = visible(page, ".ps-library-entries .ps-library-entry");
+    const work = entries.filter({ hasText: "候潮小记" });
     await work.waitFor();
     const catalogTrigger = page.locator(".ps-library-edition-trigger");
     check(
       "library deduplicates repeated work slugs",
-      (await page.locator(".ps-library-entry").count()) === 1,
+      (await entries.count()) === catalog.length && (await work.count()) === 1,
     );
     check(
-      "library count header reports one distinct work",
-      await catalogTrigger.getByText("全部作品 · 1", { exact: true }).isVisible(),
+      "library count header reports distinct works",
+      await catalogTrigger.getByText("全部作品 · " + catalog.length, { exact: true }).isVisible(),
     );
     await settle(page);
+    const metadata = await entries.evaluateAll((rows) =>
+      rows.map((row) => {
+        const title = row.querySelector(".ps-display-title");
+        const meta = row.querySelector(".ps-entry-meta");
+        const author = meta?.querySelector(".ps-entry-author");
+        const count = meta?.querySelector(".ps-tabular");
+        if (!title || !author) return null;
+        const box = row.getBoundingClientRect();
+        const right = box.right - parseFloat(getComputedStyle(row).paddingRight);
+        return {
+          title: title.textContent.trim(),
+          author: author.textContent.trim(),
+          count: count?.innerText.trim(),
+          aligned:
+            row.scrollWidth <= row.clientWidth + 1 &&
+            meta.scrollWidth <= meta.clientWidth + 1 &&
+            getComputedStyle(meta).textAlign === "right" &&
+            meta.getBoundingClientRect().left >= title.getBoundingClientRect().right - 1 &&
+            [author, count]
+              .filter(Boolean)
+              .every((el) => Math.abs(right - el.getBoundingClientRect().right) <= 2),
+        };
+      }),
+    );
+    check(
+      "author and word count align with catalog right edge",
+      catalog.every((item) => {
+        const row = metadata.find((row) => row?.title === item.title);
+        return (
+          row?.aligned &&
+          row.author === item.penName &&
+          row.count ===
+            (item.wordCount ? item.wordCount.toLocaleString("zh-CN") + " 字" : undefined)
+        );
+      }),
+      metadata,
+    );
+    check(
+      "grouped Library sheet",
+      (await background(page.locator(".ps-library-entries"))) === rgb(sheetColor),
+    );
     const shell = async () =>
       page.evaluate(() => {
         const root = document.documentElement;
@@ -997,32 +1685,95 @@ async function journeys(browser, width, height, dark) {
     await prose.waitFor();
     await settle(page);
     const paper = await background(prose);
-    result.measurements.library = { paper, behind };
+    result.measurements.library = { paper, behind, metadata };
     // Gallery is the shell. The Library uses its own white day or Obsidian night paper.
-    check(
-      dark ? "Library Obsidian" : "Library pure white",
-      dark
-        ? ["rgb(21, 21, 20)", "rgb(21, 22, 24)"].includes(paper)
-        : paper === "rgb(255, 255, 255)",
-      paper,
-    );
+    check(dark ? "Library Obsidian" : "Library pure white", paper === rgb(readerColor), paper);
     const readerChrome = await page.evaluate(() => window.qaIpc.chrome);
     check(
       "Library system chrome matches paper",
-      dark
-        ? ["#151514", "rgb(21, 21, 20)", "#151618", "rgb(21, 22, 24)"].includes(readerChrome)
-        : readerChrome === "#ffffff",
+      matchesColor(readerChrome, readerColor),
       readerChrome,
     );
     check("work loaded via IPC", await page.evaluate(() => window.qaIpc.workReads > 0));
     await capture(page, "library-reading");
+    const adjacent = dialog.locator(".ps-adjacent-works");
+    async function neighbours(index, prev, next) {
+      await dialog
+        .getByRole("heading", { level: 1, name: catalog[index].title, exact: true })
+        .waitFor();
+      await settle(page);
+      if (prev === null && next === null) {
+        check("standalone work has no adjacent links", (await adjacent.count()) === 0);
+        return;
+      }
+      await adjacent.scrollIntoViewIfNeeded();
+      const layout = await adjacent.evaluate((bar) => {
+        const bounds = bar.getBoundingClientRect();
+        return [...bar.querySelectorAll("button")].map((button) => {
+          const style = getComputedStyle(button);
+          const box = button.getBoundingClientRect();
+          const label = button.querySelector(".ps-ui-label");
+          const title = button.querySelector(".ps-display-title");
+          const left = button.dataset.direction === "prev";
+          const edge = left ? "left" : "right";
+          const labelRect = label?.getBoundingClientRect();
+          const titleRect = title?.getBoundingClientRect();
+          return {
+            label: label?.innerText,
+            direction: button.dataset.direction,
+            title: title?.innerText,
+            textAlign: style.textAlign,
+            alignItems: style.alignItems,
+            edgeDelta: Math.abs(box[edge] - bounds[edge]),
+            labelDelta: labelRect ? Math.abs(labelRect[edge] - box[edge]) : null,
+            titleDelta: titleRect ? Math.abs(titleRect[edge] - box[edge]) : null,
+            aligned:
+              style.textAlign === edge &&
+              (left
+                ? ["flex-start", "start", "flow-start"].includes(style.alignItems)
+                : ["flex-end", "end", "flow-end"].includes(style.alignItems)) &&
+              Math.abs(box[edge] - bounds[edge]) <= 1 &&
+              [labelRect, titleRect].every((r) => r && Math.abs(r[edge] - box[edge]) <= 2),
+          };
+        });
+      });
+      const expected = [
+        ["上一篇", prev],
+        ["下一篇", next],
+      ].filter(([, i]) => i !== null);
+      check(
+        "physical previous/next alignment for " + catalog[index].slug,
+        layout.length === expected.length &&
+          expected.every(
+            ([label, i], n) =>
+              layout[n].aligned &&
+              layout[n].direction === (label === "上一篇" ? "prev" : "next") &&
+              layout[n].label === label &&
+              layout[n].title === catalog[i].title,
+          ),
+        layout,
+      );
+      await capture(page, "library-adjacent-" + catalog[index].slug);
+    }
+    await neighbours(1, 0, 2);
+    await exact(adjacent, "上一篇").click();
+    await neighbours(0, null, 1);
+    await exact(adjacent, "下一篇").click();
+    await dialog.getByRole("heading", { level: 1, name: catalog[1].title, exact: true }).waitFor();
+    await exact(adjacent, "下一篇").click();
+    await neighbours(2, 1, null);
+    await dialog.getByRole("button", { name: "返回", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await entries.filter({ hasText: catalog[3].title }).click();
+    await neighbours(3, null, null);
+    await capture(page, "library-standalone");
     await dialog.getByRole("button", { name: "返回", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     await work.waitFor();
     await settle(page);
     const after = await shell();
     const { chrome, paperWrites } = await page.evaluate(() => window.qaIpc);
-    check("Library exit restores system chrome", chrome === (dark ? "#0b0b0c" : "#f6f6f5"), chrome);
+    check("Library exit restores system chrome", matchesColor(chrome, shellColor), chrome);
     check("Library leaves saved shelf paper intact", paperWrites === 0, paperWrites);
     const restored = await background(page.locator('[aria-label="破晓分区"]'));
     check(
@@ -1068,6 +1819,50 @@ async function journeys(browser, width, height, dark) {
         emptyShelf.transparent || emptyShelf.matchesPage,
         emptyShelf,
       );
+      const hero = page
+        .locator("section")
+        .filter({ has: page.getByRole("heading", { name: "书架还是空的" }) })
+        .last();
+      const primaryBtn = hero.getByRole("button", { name: "导入本地电子书", exact: true });
+      await primaryBtn.evaluate((button) =>
+        Promise.all(button.getAnimations().map((animation) => animation.finished.catch(() => {}))),
+      );
+      const primary = await primaryBtn.evaluate((button) => {
+        const css = getComputedStyle(button);
+        const box = button.getBoundingClientRect();
+        const parent = button.closest("section").getBoundingClientRect();
+        return {
+          ink: css.getPropertyValue("--ink-primary").trim(),
+          background: css.backgroundColor,
+          foreground: css.color,
+          solid: css.backgroundImage === "none" && css.opacity === "1",
+          radius: css.borderRadius,
+          width: box.width,
+          height: box.height,
+          offset: Math.abs(box.left + box.width / 2 - parent.left - parent.width / 2),
+          arictia: !!button.closest(".ps-arictia-btn"),
+        };
+      });
+      const ink = dark ? "#eeeff0" : "#1a1a1a";
+      check(
+        "empty import uses solid --ink-primary",
+        primary.solid &&
+          matchesColor(primary.ink, ink) &&
+          primary.background === rgb(ink) &&
+          primary.foreground === rgb(shellColor) &&
+          contrast(primary.foreground, primary.background) >= 4.5,
+        primary,
+      );
+      check(
+        "centered import has 5px corners and a full target",
+        !primary.arictia &&
+          (await hero.locator(".ps-arictia-btn").count()) === 0 &&
+          primary.offset <= 2 &&
+          primary.radius === "5px" &&
+          primary.width >= 44 &&
+          primary.height >= 44,
+        primary,
+      );
       await inspectShelf(page, "shelf-empty");
     });
     await step(page, "shelf-import", async () => {
@@ -1111,6 +1906,93 @@ async function journeys(browser, width, height, dark) {
     await step(page, "circle", () => circle(page));
   });
 
+  // Exercise all four layout engines in both themes without changing the immersive journeys.
+  const layout = { 360: "scroll", 390: "vertical", 1280: "paged", 1440: "spread" }[width];
+  await session(
+    false,
+    async (page) => {
+      await step(page, "reader-" + layout, async () => {
+        const [chooser] = await Promise.all([
+          page.waitForEvent("filechooser"),
+          exact(page, "导入本地电子书").click(),
+        ]);
+        await chooser.setFiles(files(true)[0]);
+        await read(page, fixtures[0], layout);
+      });
+    },
+    {
+      prefs: {
+        ...typography,
+        showHeaderFooterMeta: true,
+        pageTurnMode: layout === "paged" || layout === "spread" ? "none" : "scroll",
+        writingDirection: layout === "vertical" ? "vertical-rl" : "horizontal",
+        twoColumnDesktop: layout === "spread",
+      },
+    },
+  );
+
+  const settingsItems = [
+    "导出本地备份",
+    "从本地备份恢复",
+    "本机存储",
+    "应用锁与隐私",
+    "关于 PowlShaw",
+  ];
+  const gear = (page) => page.getByRole("button", { name: "设置", exact: true });
+
+  async function cyclePapers(page) {
+    await go(page, "我的");
+    const group = page.getByRole("group", { name: "界面纸色", exact: true });
+    await group.waitFor();
+    check("four interface papers", (await group.getByRole("button").count()) === 4);
+    // Each viewport runs twice. Finish both cycles on Gallery for the remaining journeys.
+    for (const [key, label, surface, sheet] of papers[mode]) {
+      const button = group.getByRole("button", { name: label, exact: true });
+      await button.click();
+      await page
+        .locator('html[data-theme="' + mode + '"][data-paper="' + key + '"]')
+        .waitFor({ state: "attached" });
+      await settle(page);
+      const actual = await button.evaluate((el) => {
+        const css = getComputedStyle(document.documentElement);
+        return {
+          page: css.getPropertyValue("--bg-page").trim(),
+          sheet: css.getPropertyValue("--bg-sheet").trim(),
+          sample: getComputedStyle(el).backgroundColor,
+          text: getComputedStyle(el).color,
+          control: css.getPropertyValue("--border-control").trim(),
+          card: getComputedStyle(el.closest(".ps-card")).backgroundColor,
+          chrome: window.qaIpc.chrome,
+        };
+      });
+      check(
+        label + " is exclusively selected",
+        (await button.getAttribute("aria-pressed")) === "true" &&
+          (await group.locator('[aria-pressed="true"]').count()) === 1,
+      );
+      check(
+        label + " page, sample and sheet",
+        matchesColor(actual.page, surface) &&
+          matchesColor(actual.sheet, sheet) &&
+          actual.sample === rgb(surface) &&
+          actual.card === rgb(sheet),
+        actual,
+      );
+      check(label + " system chrome", matchesColor(actual.chrome, surface), actual.chrome);
+      check(
+        label + " paper contrast",
+        contrast(actual.text, actual.sample) >= 4.5 &&
+          contrast(actual.control, actual.sample) >= 3 &&
+          contrast(actual.control, actual.card) >= 3,
+        actual,
+      );
+      await capture(page, "profile-paper-" + key);
+    }
+    await page.waitForFunction(() => window.qaIpc.appearanceWrites > 0);
+    const writes = await page.evaluate(() => window.qaIpc.paperWrites);
+    check("interface papers leave typography alone", writes === 0, writes);
+  }
+
   await session(true, async (page) => {
     await step(page, "salon", () => salon(page));
     await step(page, "library", () => library(page));
@@ -1119,7 +2001,58 @@ async function journeys(browser, width, height, dark) {
       await exact(page, "跨设备云同步").waitFor();
       await exact(page, "本机书架").waitFor();
       check("guest profile has no 破 initial", (await exact(page, "破").count()) === 0);
-      await exact(page, "关于 PowlShaw").waitFor();
+      await gear(page).waitFor();
+      const gearPosition = await gear(page).evaluate((el) => {
+        const header = el.closest("header");
+        if (!header) return false;
+        const rect = el.getBoundingClientRect();
+        return (
+          rect.right >= header.getBoundingClientRect().right - 24 && rect.top < innerHeight / 4
+        );
+      });
+      check("top-right settings gear", gearPosition);
+      const signIn = page.locator(".profile-identity-card .profile-signin-cta");
+      const signInColors = await signIn.evaluate((el) => ({
+        text: getComputedStyle(el).color,
+        background: getComputedStyle(el).backgroundColor,
+      }));
+      check(
+        "guest sign-in uses solid ink",
+        signInColors.background === rgb(dark ? "#eeeff0" : "#1a1a1a") &&
+          signInColors.text === rgb(shellColor) &&
+          contrast(signInColors.text, signInColors.background) >= 4.5,
+        signInColors,
+      );
+      for (const label of settingsItems)
+        check(label + " absent from dashboard", !(await exact(page, label).count()));
+      const cards = page.locator(
+        ".ps-card:is(.profile-identity-card,.profile-archive,.profile-appearance-card,.profile-sync-card)",
+      );
+      const surfaces = await cards.evaluateAll((els) =>
+        els.map((el) => ({
+          color: getComputedStyle(el).backgroundColor,
+          rim:
+            getComputedStyle(el).borderRightWidth === "1px" &&
+            getComputedStyle(el).boxShadow !== "none",
+          standalone: !el.parentElement.closest(".ps-card"),
+          top: getComputedStyle(el).borderTopWidth,
+          archive: el.classList.contains("profile-archive"),
+        })),
+      );
+      check(
+        "independent profile paper cards",
+        surfaces.length === 4 &&
+          surfaces.every((s) => s.standalone && s.rim && s.color === rgb(sheetColor)) &&
+          surfaces.some((s) => s.archive && s.top === "2px"),
+        surfaces,
+      );
+      const archive = page.locator(".ps-card.profile-archive");
+      for (const label of ["阅读档案", "全部笔记与划线", "生成阅读报告"])
+        check(label + " in reading archive", await exact(archive, label).isVisible());
+      check(
+        "sync status card",
+        await exact(page.locator(".profile-sync-card"), "未连接").isVisible(),
+      );
       const profileSwitch = page.locator('.profile-switch [role="switch"]').first();
       await profileSwitch.waitFor();
       const switchMetrics = await profileSwitch.evaluate((button) => {
@@ -1154,15 +2087,38 @@ async function journeys(browser, width, height, dark) {
         !(await page.getByText(/同步成功|已与云盘同步|备份已导出/).count()),
       );
       await capture(page, "profile");
+      await page.locator(".profile-sync-card").scrollIntoViewIfNeeded();
+      await capture(page, "profile-appearance-sync");
     });
+    await step(page, "interface-papers", () => cyclePapers(page));
     for (const [id, title] of [
       ["sync", "跨设备云同步"],
-      ["notes", "全部笔记与书摘"],
+      ["notes", "全部笔记与划线"],
+      ["report", "生成阅读报告"],
+      ["about", "关于 PowlShaw"],
       ["backup", "导出本地备份"],
     ]) {
       await step(page, id, async () => {
         await go(page, "我的");
-        await exact(page, title).click();
+        const settings = id === "about" || id === "backup";
+        if (settings) {
+          await gear(page).click();
+          await exact(modal(page), "设置与系统").waitFor();
+          const menu = await inspectModal(page);
+          for (const label of settingsItems)
+            check("settings contains " + label, await exact(menu, label).isVisible());
+          if (id === "about") await capture(page, "profile-settings");
+          await exact(menu, title).click();
+          await menu.getByRole("button", { name: "返回设置与系统" }).waitFor();
+        } else {
+          await exact(
+            page.locator(id === "sync" ? ".profile-sync-card" : ".profile-archive"),
+            title,
+          ).click();
+        }
+        if (id === "notes") await exact(modal(page), "还没有笔记").waitFor();
+        if (id === "report")
+          await modal(page).locator('canvas[aria-label$="阅读报告预览"]').waitFor();
         const dialog = await inspectModal(page);
         const text = await dialog.innerText();
         if (id === "sync") {
@@ -1182,8 +2138,46 @@ async function journeys(browser, width, height, dark) {
           }));
           check("Google Drive connect is immediately visible", driveControl.visible, driveControl);
           check("Google Drive connect is a routine button", !driveControl.arictia, driveControl);
+          await capture(page, "sync");
+          await driveConnect.click();
+          const error = dialog.getByRole("alert").filter({
+            hasText: dark ? "服务端凭据缺失或无效" : "授权配置不匹配",
+          });
+          await error.waitFor();
+          await error.scrollIntoViewIfNeeded();
+          check(
+            "Drive exchange failure explains provider fallback",
+            /其他云盘/.test(await error.innerText()) &&
+              /坚果云/.test(await error.innerText()) &&
+              (await dialog.getByRole("group", { name: "选择个人云盘" }).isVisible()),
+          );
+          check(
+            "one simulated Drive exchange",
+            await page.evaluate(() => window.qaIpc.driveExchanges === 1),
+          );
+          check(
+            "failed authorization never reports success",
+            !/已连接|同步成功|gdrive_/.test(await dialog.innerText()),
+          );
         } else if (id === "notes") {
           check("honest empty notes", /还没有笔记|暂无笔记/.test(text) && /划线|选中/.test(text));
+        } else if (id === "report") {
+          await dialog.locator("button:enabled").filter({ hasText: "保存高清阅读报告" }).waitFor();
+          check(
+            "book titles private by default",
+            (await dialog
+              .getByRole("switch", { name: "显示书名" })
+              .getAttribute("aria-checked")) === "false",
+          );
+          check(
+            "report preview generated locally",
+            !/报告图片生成失败/.test(await dialog.innerText()),
+          );
+        } else if (id === "about") {
+          await exact(dialog, "检查更新").waitFor();
+          await dialog.getByText(/当前服务器（默认）/).waitFor();
+          await capture(page, "about");
+          await exact(dialog, "高级 / 网络连接").scrollIntoViewIfNeeded();
         } else {
           check("backup scope", /进度/.test(text) && /笔记/.test(text) && /原书|原文件/.test(text));
           await capture(page, "backup");
@@ -1195,13 +2189,54 @@ async function journeys(browser, width, height, dark) {
             !/备份已导出|导出成功|导出失败/.test(await dialog.innerText()),
           );
         }
-        await capture(page, id === "backup" ? "backup-cancel" : id);
+        const shots = {
+          backup: "backup-cancel",
+          sync: "sync-drive-fallback",
+          about: "about-network",
+        };
+        await capture(page, shots[id] ?? id);
+        if (settings) {
+          await dialog.getByRole("button", { name: "返回设置与系统" }).click();
+          await exact(dialog, "设置与系统").waitFor();
+        }
         await dismiss(page);
       });
     }
-    const unknown = await page.evaluate(() => window.qaIpc.unknown);
-    check("no unmapped IPC commands", unknown === 0, unknown);
   });
+  await session(
+    true,
+    async (page) => {
+      await step(page, "member-profile", async () => {
+        await go(page, "我的");
+        await exact(page.locator(".profile-identity-card"), "小满").waitFor();
+        await capture(page, "profile-member");
+      });
+      await step(page, "offline-download", async () => {
+        await go(page, "共读");
+        await exact(page, "港口来信").waitFor();
+        const download = page.getByRole("button", { name: "下载整本后阅读" });
+        await download.click();
+        const retry = page.getByRole("button", { name: "重新下载", exact: true });
+        await retry.waitFor();
+        check(
+          "download error retains an explicit retry",
+          (await page
+            .getByRole("alert")
+            .filter({ hasText: "无法连接主站，请检查网络后重试" })
+            .isVisible()) && (await page.evaluate(() => window.qaIpc.downloads === 1)),
+        );
+        await capture(page, "room-download-retry");
+        await retry.click();
+        await page.getByRole("button", { name: "开始阅读" }).waitFor();
+        check(
+          "one retry refreshes the local shelf",
+          await page.evaluate(() => window.qaIpc.downloads === 2),
+        );
+        await capture(page, "room-offline-ready");
+      });
+    },
+    { member: true },
+  );
   stage = "runtime";
   check(
     "zero horizontal overflow",
@@ -1218,8 +2253,32 @@ async function journeys(browser, width, height, dark) {
 await mkdir(output, { recursive: true });
 const report = {
   sources: {
-    browser: ["shelf", "txt", "md", "circle"],
-    fixtureIpc: ["salon", "library", "profile", "sync", "notes", "backup"],
+    browser: [
+      "shelf",
+      "txt",
+      "md",
+      "circle",
+      "reader-toc",
+      "reader-search-ime",
+      "reader-search-viewport",
+      "scroll",
+      "vertical",
+      "paged",
+      "spread",
+    ],
+    fixtureIpc: [
+      "salon",
+      "library",
+      "profile",
+      "interface-papers",
+      "sync",
+      "notes",
+      "report",
+      "about",
+      "backup",
+      "member-profile",
+      "offline-download",
+    ],
   },
   runs: [],
   complete: false,

@@ -441,6 +441,7 @@ export function ReaderTypographyDrawer(props: Props) {
   const local = reader.bookTypographyOverride != null && !!onUpdateBookTypography;
   const update = (patch: Partial<ReaderTypographyPrefs>) => updateTypography(reader, patch);
   const controls = { ...reader, onUpdatePrefs: update };
+  // reader-preview-sheet caps the main page at 54dvh and --ps-overlay-available.
   const main = !direction && page === "main";
   const title = direction
     ? "漫画显示设置"
@@ -454,6 +455,7 @@ export function ReaderTypographyDrawer(props: Props) {
       open
       onClose={close}
       title={title}
+      mobileHeight="browse"
       scrimLight
       desktopFloating
       autoHeightDesktop

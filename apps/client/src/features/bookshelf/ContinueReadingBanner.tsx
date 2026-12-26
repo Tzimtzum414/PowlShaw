@@ -28,7 +28,7 @@ export function ContinueReadingBanner({
 
   return (
     <div className="mb-5">
-      <section className="flex min-w-0 items-center gap-3 rounded-[5px] border border-[var(--border-hair)] bg-[color-mix(in_oklab,var(--bg-sheet)_42%,var(--bg-page))] p-3 sm:gap-4 sm:px-4">
+      <section className="relative flex min-w-0 items-center gap-3 rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] p-3 shadow-[var(--ps-shadow-card)] before:pointer-events-none before:absolute before:inset-y-3 before:left-0 before:w-[2px] before:bg-[var(--accent-vermilion)] sm:gap-4 sm:px-4">
         <div className="w-[44px] shrink-0">
           <HardcoverCover book={book} size="thumb" />
         </div>
@@ -37,7 +37,11 @@ export function ContinueReadingBanner({
             <span className="ps-display-title line-clamp-2 min-w-0 text-balance text-[16px] leading-snug text-[var(--ink-primary)]">
               {book.title}
             </span>
-            {book.origin === "coreading" ? <Stamp tone="vermilion">共读</Stamp> : null}
+            {book.origin === "coreading" ? (
+              <Stamp tone="vermilion" className="shrink-0">
+                共读
+              </Stamp>
+            ) : null}
           </div>
           <div className="ps-ui-label mt-1 flex min-w-0 items-baseline gap-2 text-[var(--ink-secondary)]">
             {chapter ? <span className="truncate">{chapter}</span> : null}

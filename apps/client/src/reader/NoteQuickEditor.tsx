@@ -194,8 +194,11 @@ export function NoteQuickEditor({
     <dialog
       ref={dialogRef}
       aria-label={canPublish ? "写共读批注" : "写笔记"}
-      className="fixed inset-0 z-50 m-0 flex max-h-none max-w-none items-end justify-center border-0 bg-transparent p-0 sm:items-center sm:p-4"
-      style={{ paddingBottom: "var(--ps-ime-bottom)" }}
+      className="fixed inset-0 z-50 m-0 flex h-dvh max-h-none w-full max-w-none items-end justify-center border-0 bg-transparent p-0 sm:items-center sm:px-4"
+      style={{
+        paddingTop: "var(--ps-overlay-top, var(--ps-safe-top, 0px))",
+        paddingBottom: "var(--ps-overlay-bottom, var(--ps-ime-bottom))",
+      }}
       onKeyDown={onDialogKeyDown}
       onCancel={(event) => {
         event.preventDefault();
@@ -209,7 +212,10 @@ export function NoteQuickEditor({
         onClick={requestClose}
         className="fixed inset-0 border-0 bg-[var(--ps-reader-scrim)] p-0 cursor-default"
       />
-      <div className="reader-note relative z-10 w-full max-w-[540px] border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)]">
+      <div
+        className="reader-note relative z-10 w-full max-w-[540px] border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)]"
+        style={{ maxHeight: "100%" }}
+      >
         <div className="p-4">
           {error && (
             <p role="alert" className="ps-ui-label mb-2 text-[var(--accent-vermilion-ink)]">
@@ -337,7 +343,7 @@ export function NoteQuickEditor({
           className="reader-note-actions sticky bottom-0 z-10 flex items-center justify-between gap-2 border-t border-[var(--border-hair)] bg-[var(--bg-sheet)] px-4 pt-3"
           style={{
             borderTop: "1px solid var(--border-hair)",
-            paddingBottom: "var(--ps-safe-bottom)",
+            paddingBottom: "0.75rem",
           }}
         >
           {onDelete ? (

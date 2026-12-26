@@ -1,29 +1,27 @@
 .profile-section,
-.profile-identity {
+.profile-identity,
+.profile-sync-card > button {
   container-type: inline-size;
   padding: 16px;
 }
 .profile-section {
   padding-bottom: 5px;
 }
-.ps-card.profile-identity-card {
-  border-radius: 2px;
+.ps-card.profile-identity-card,
+.ps-card.profile-archive,
+.ps-card.profile-appearance-card,
+.ps-card.profile-sync-card {
+  border-radius: var(--ps-radius-card);
+  background: var(--bg-sheet);
+  border: 1px solid var(--border-hair);
+  box-shadow: var(--ps-shadow-card);
 }
 .ps-card.profile-archive {
-  border-top: 1.5px solid var(--accent-vermilion);
-  border-radius: var(--ps-radius-card);
-  box-shadow: none;
+  border-top: 2px solid var(--accent-vermilion);
 }
 .profile-settings-group {
   padding-block: 18px 0;
   border-top: 1px solid var(--border-hair);
-}
-.profile-settings-drawer {
-  max-height: calc(90dvh - var(--ps-safe-top, 0px) - var(--ps-safe-bottom, 0px));
-}
-.profile-settings-drawer > .ps-drawer-scroll {
-  max-height: calc(90dvh - var(--ps-safe-top, 0px) - var(--ps-safe-bottom, 0px));
-  min-height: 0;
 }
 .profile-stack .ps-tap-44 {
   min-height: 44px;
@@ -54,7 +52,8 @@
   margin: 0;
 }
 .profile-identity,
-.profile-row {
+.profile-row,
+.profile-sync-card > button {
   display: flex;
   width: 100%;
   min-width: 44px;
@@ -84,18 +83,52 @@
   cursor: default;
   color: var(--ink-secondary);
 }
-.profile-signin {
-  min-width: 0;
-  color: var(--ink-primary);
-  font: 500 12px/1.4 var(--font-ui);
+/* The guest row ends in a label, the signed-in row in a chevron. */
+.profile-signin-cta,
+.profile-identity > span:last-child {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 2px;
+  margin-inline-start: auto;
+  max-width: 100%;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--ink-primary);
+  color: var(--bg-sheet);
+  font: 500 12.5px/1.45 var(--font-ui);
+  white-space: normal;
   overflow-wrap: anywhere;
 }
-.profile-identity:focus-visible .profile-signin {
-  color: var(--accent-vermilion-ink);
+.profile-identity:active > :is(.profile-signin-cta, span:last-child) {
+  background: var(--ink-secondary);
 }
 .profile-hint {
   color: var(--ink-secondary);
   font: 500 12.5px/1.55 var(--font-ui);
+}
+.profile-sync-card > button {
+  border: 0;
+  font: 500 14px/1.5 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.profile-sync-card .profile-hint {
+  align-items: center;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+}
+.profile-sync-conflict {
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid currentColor;
+  border-radius: var(--ps-radius-control);
+  color: var(--accent-vermilion-ink);
+  font: 500 12px/1.5 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .profile-icon,
 .profile-link,
@@ -136,8 +169,11 @@
 }
 @media (hover: hover) and (pointer: fine) {
   .profile-row:enabled:hover,
-  .profile-identity:hover .profile-signin {
+  .profile-sync-card > button:enabled:hover {
     color: var(--accent-vermilion-ink);
+  }
+  .profile-identity:hover > :is(.profile-signin-cta, span:last-child) {
+    background: var(--ink-secondary);
   }
   .profile-link:hover,
   .profile-current:hover {
@@ -260,7 +296,7 @@
   position: absolute;
   inset: 6px 1px;
   z-index: -1;
-  border-radius: 2px;
+  border-radius: var(--ps-radius-control);
 }
 @media (hover: hover) and (pointer: fine) {
   .profile-choices button:hover::before,
@@ -499,6 +535,49 @@
 .profile-breakdown .profile-hint {
   margin-left: auto;
 }
+.profile-archive > .profile-hint {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.profile-archive-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 14px;
+  border-top: 1px solid var(--border-hair);
+  padding-top: 5px;
+}
+.profile-archive-actions > button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px;
+  color: var(--ink-primary);
+  font: 500 13px/1.45 var(--font-ui);
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.profile-archive-actions > button + button {
+  border-inline-start: 1px solid var(--border-hair);
+}
+.profile-archive-actions svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.profile-archive-actions > button:enabled:active {
+  background: var(--bg-whisper);
+}
+@media (hover: hover) and (pointer: fine) {
+  .profile-archive-actions > button:enabled:hover {
+    background: var(--bg-whisper);
+    color: var(--accent-vermilion-ink);
+  }
+}
 .profile-release,
 .profile-version {
   border: 1px solid var(--ps-border-card);
@@ -663,13 +742,12 @@
     padding-inline: 4px;
   }
 }
+@container (max-width: 256px) {
+  .profile-papers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 @media (width < 640px) {
-  .profile-section {
-    margin-inline: -16px;
-  }
-  .ps-card.profile-archive {
-    border-inline: 0;
-  }
   .profile-calendar {
     /* Use the paper margins when seven 44px targets need the extra space. */
     margin-inline: clamp(-16px, (100% - 7 * 44px) / 2, -4px);
@@ -677,7 +755,8 @@
 }
 @media (min-width: 640px) {
   .profile-section,
-  .profile-identity {
+  .profile-identity,
+  .profile-sync-card > button {
     padding-inline: 22px;
   }
   .profile-calendar {

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useState } from "react";
-import { Icon } from "@/components/primitives";
+import { Icon, PaperCard } from "@/components/primitives";
 import { INTERFACE_PAPERS, type HighlightColor } from "@/lib/v3-tokens";
 import { getClientPort, isTauriRuntime, nativePlatform } from "@/ports/client-port";
 import type {
@@ -32,10 +32,9 @@ import { ReadingCalendarCard } from "./ReadingCalendarCard";
 import { canSync, connectionStatus } from "./cloudPresets";
 import {
   Choices,
-  formatBytes,
   ProfileRow,
   ProfileSwitch,
-  SettingsGroup,
+  SectionHeading,
   useProfileAction,
 } from "./ProfileShared";
 import "./profile.css";
@@ -196,6 +195,7 @@ export interface ProfileDashboardViewProps {
 
 export function settingsTitles() {
   return {
+    settings: "设置与系统",
     fonts: "本地阅读字体",
     backup: "导出本地备份",
     restore: "从本地备份恢复",
@@ -209,7 +209,6 @@ export function settingsTitles() {
 export type SettingsPage = keyof ReturnType<typeof settingsTitles>;
 
 type Page = SettingsPage | "notes" | "sync";
-type Open = (page: SettingsPage | "sync") => void;
 
 function AppearanceCard({
   appearance,
@@ -221,25 +220,26 @@ function AppearanceCard({
   ProfileDashboardViewProps,
   "appearance" | "isDark" | "onUpdateAppearance" | "customFonts"
 > & {
-  onOpen: Open;
+  onOpen: (page: SettingsPage) => void;
 }) {
   return (
-    <SettingsGroup
-      title="外观与阅读"
-      action={
-        <Choices
-          label="显示模式"
-          value={appearance.themePreference}
-          onChange={(themePreference) => onUpdateAppearance({ themePreference })}
-          options={[
-            ["system", "跟随系统"],
-            ["light", "日间"],
-            ["dark", "夜间"],
-          ]}
-        />
-      }
-    >
-      <div className="profile-papers @max-[256px]:grid-cols-2!" role="group" aria-label="界面纸色">
+    <PaperCard className="profile-section profile-appearance-card">
+      <SectionHeading
+        title="外观与阅读"
+        action={
+          <Choices
+            label="显示模式"
+            value={appearance.themePreference}
+            onChange={(themePreference) => onUpdateAppearance({ themePreference })}
+            options={[
+              ["system", "跟随系统"],
+              ["light", "日间"],
+              ["dark", "夜间"],
+            ]}
+          />
+        }
+      />
+      <div className="profile-papers" role="group" aria-label="界面纸色">
         {INTERFACE_PAPERS.map((paper) => {
           const tone = isDark ? paper.night : paper.day;
           const selected = appearance.interfacePaper === paper.key;
@@ -247,7 +247,7 @@ function AppearanceCard({
             <button
               type="button"
               key={paper.key}
-              className="profile-stationery box-border w-full rounded-[5px]!"
+              className="profile-stationery box-border w-full rounded-[5px]"
               aria-pressed={selected}
               style={{
                 backgroundColor: tone.page,
@@ -274,7 +274,7 @@ function AppearanceCard({
                 <i className="h-px w-[73%] bg-current opacity-[0.42]" />
               </span>
               <span className="flex items-center justify-center gap-1">
-                {isDark ? (paper.key === "washi" ? "炭灰" : paper.nightLabel) : paper.dayLabel}
+                {isDark ? paper.nightLabel : paper.dayLabel}
                 {selected && <Icon name="check" size={12} />}
               </span>
             </button>
@@ -298,7 +298,7 @@ function AppearanceCard({
         hint={customFonts?.length ? `已导入 ${customFonts.length} 款字体` : "从本机导入字体"}
         onClick={() => onOpen("fonts")}
       />
-    </SettingsGroup>
+    </PaperCard>
   );
 }
 
@@ -314,79 +314,35 @@ export function newRelease(info?: ProfileUpdateInfo | null, ignored?: string | n
   return info?.hasUpdate && info.latestVersion !== ignored ? info : null;
 }
 
-function SettingsCards(props: ProfileDashboardViewProps & { onOpen: Open }) {
-  const { storage, byos, appLock, onOpen } = props;
-  const titles = settingsTitles();
-  const release = newRelease(props.updateInfo, props.updateIgnoredVersion);
-  const used =
-    storage.localBooksBytes +
-    storage.coReadingCacheBytes +
-    storage.ftsIndexBytes +
-    storage.coverThumbnailsBytes;
-  const syncHint =
-    !isTauriRuntime() || byos.available === false
-      ? "请在 PowlShaw 客户端中连接和同步云盘"
-      : byos.conflicts.length
-        ? `有 ${byos.conflicts.length} 处同步冲突需要处理`
-        : byos.connected
-          ? connectionStatus(byos)
-          : "使用个人云盘同步阅读进度、划线与笔记";
+function SyncCard({
+  byos,
+  onOpen,
+}: Pick<ProfileDashboardViewProps, "byos"> & { onOpen: () => void }) {
+  const available = isTauriRuntime() && byos.available !== false;
+  const status = available ? connectionStatus(byos) : "请在 PowlShaw 客户端中连接和同步云盘";
   return (
-    <>
-      <AppearanceCard {...props} />
-      <SettingsGroup title="同步、备份与存储">
-        <ProfileRow
-          title="跨设备云同步"
-          hint={syncHint}
-          icon={canSync(byos) ? "cloud" : "cloud-off"}
-          onClick={() => onOpen("sync")}
+    <PaperCard className="profile-sync-card">
+      <button type="button" aria-haspopup="dialog" onClick={onOpen}>
+        <Icon
+          name={available && canSync(byos) ? "cloud" : "cloud-off"}
+          size={19}
+          className="shrink-0"
         />
-        <ProfileRow
-          title={titles.backup}
-          hint="备份书架、进度、笔记和统计，可选是否包含原书"
-          icon="download"
-          onClick={() => onOpen("backup")}
-        />
-        <ProfileRow
-          title={titles.restore}
-          hint={
-            props.onImportBackup
-              ? "选择 PowlShaw 导出的 .psv3 或 ZIP 备份"
-              : "请在 PowlShaw 客户端中恢复备份"
-          }
-          icon="file-up"
-          disabled={!props.onImportBackup}
-          onClick={() => onOpen("restore")}
-        />
-        <ProfileRow
-          title={titles.storage}
-          hint={`已用 ${formatBytes(used)} · ${nativePlatform() === "desktop" ? "管理书库文件夹和缓存" : "管理缓存"}`}
-          onClick={() => onOpen("storage")}
-        />
-      </SettingsGroup>
-      <SettingsGroup title="隐私与版本">
-        <ProfileRow
-          title={titles.privacy}
-          hint={`应用锁${appLock.enabled ? "已开启" : "未开启"} · 后台${appLock.privacyMaskOnBackground ? "隐藏" : "显示"}阅读内容`}
-          icon="shield"
-          onClick={() => onOpen("privacy")}
-        />
-        <ProfileRow
-          title={titles.about}
-          hint={
-            release ? (
-              <span className="profile-pill" data-tone="update">
-                发现新版本 {version(release.latestVersion)}
+        <span className="min-w-0 flex-1">
+          <span className="block">跨设备云同步</span>
+          <span className="profile-hint mt-1 flex flex-wrap gap-x-3 gap-y-1" role="status">
+            <span>{status}</span>
+            {byos.pendingOps > 0 && <span>待同步 {byos.pendingOps} 条</span>}
+            {byos.conflicts.length > 0 && (
+              <span className="profile-sync-conflict">
+                有 {byos.conflicts.length} 处同步冲突需要处理
               </span>
-            ) : (
-              currentVersion(props.updateInfo)
-            )
-          }
-          icon="info"
-          onClick={() => onOpen("about")}
-        />
-      </SettingsGroup>
-    </>
+            )}
+          </span>
+        </span>
+        <Icon name="chevron-right" size={17} className="shrink-0 text-[var(--ink-secondary)]" />
+      </button>
+    </PaperCard>
   );
 }
 
@@ -463,18 +419,21 @@ function ProfileSession(props: ProfileDashboardViewProps) {
   const { books, stats, marks, isDark, onNotify, onUpdateMark, onDeleteMark } = props;
 
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-[920px] flex-col gap-4 bg-transparent px-4 pt-3 pb-10 sm:px-7 [&>.ps-card]:rounded-[5px]! [&>.ps-card]:bg-transparent! [&>.ps-card]:shadow-none! [&>.profile-archive]:border-t-[1px]! [&>.profile-archive]:border-t-[var(--border-hair)]! [&_.profile-icon]:rounded-[5px]! [&_.profile-choices_button::before]:rounded-[5px]!">
+    <div className="mx-auto flex w-full min-w-0 max-w-[920px] flex-col gap-4 px-4 pt-3 pb-10 sm:px-7">
       <ProfileIdentityCard
         {...props}
         onAccount={() => setPage("account")}
         onInbox={() => setPage("inbox")}
+        onSettings={() => setPage("settings")}
+        hasUpdate={newRelease(updates.updateInfo, updates.updateIgnoredVersion) !== null}
       />
       <ReadingCalendarCard
-        {...{ books, stats, marks, onNotify }}
+        {...{ books, stats, onNotify }}
         onNotes={() => setPage("notes")}
         savePng={savePng}
       />
-      <SettingsCards {...props} {...nativeBackup} {...updates} onOpen={setPage} />
+      <AppearanceCard {...props} onOpen={setPage} />
+      <SyncCard byos={props.byos} onOpen={() => setPage("sync")} />
       {page === "notes" && (
         <Suspense fallback={null}>
           <AllNotesSheet
@@ -519,6 +478,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
               setOriginals,
             }}
             page={page}
+            onOpen={setPage}
             onClose={close}
           />
         </Suspense>

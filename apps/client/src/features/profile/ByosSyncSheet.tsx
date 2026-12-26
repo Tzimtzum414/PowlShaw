@@ -20,8 +20,11 @@ import {
   readAutoSyncOnLaunch,
   autoSyncKey,
   defaultJianGuoYunUrl,
+  classifyGoogleDriveError,
+  googleDriveTestingGuidance,
   type CloudPreset,
   type DirectPreset,
+  type GoogleDriveFailure,
 } from "./cloudPresets";
 import { conflictPreview, normalizeSyncTime } from "./conflictPreview";
 import { wordDiff, type TextRun } from "./wordDiff";
@@ -426,27 +429,8 @@ type GoogleDriveOAuthDetail = {
   readonly error?: unknown;
 };
 
-const nativeRequired = "请在 PowlShaw 客户端中连接 Google Drive。";
-const googleDriveUnavailable = "Google Drive 授权配置缺失，请改用其他云盘。";
-const expired = "授权已过期，请重新授权。";
+const expired = classifyGoogleDriveError("expired");
 const initialSyncFailed = "已连接，但同步失败。请重试。";
-const testingGuidance =
-  "如果 Google 提示 403 或应用正在测试，请换用已获邀请的测试账号，或联系破晓管理员将你的 Google 账号加入测试名单。";
-
-function googleDriveErrorMessage(error: unknown) {
-  const detail = error as { code?: unknown; message?: unknown; status?: unknown } | null;
-  const value =
-    typeof error === "object"
-      ? [detail?.code, detail?.message, detail?.status].join(" ").toLowerCase()
-      : String(error).toLowerCase();
-  if (value.includes("native_required")) return nativeRequired;
-  if (value.includes("gdrive_not_configured")) return googleDriveUnavailable;
-  if (value.includes("gdrive_invalid_state") || value.includes("expired")) return expired;
-  if (value.includes("access_denied"))
-    return "Google 未授予访问权限。你可以重新授权。" + testingGuidance;
-  if (value.includes("403")) return testingGuidance;
-  return "Google 授权未完成，请重新授权。";
-}
 
 function callbackFields(detail: GoogleDriveOAuthDetail | string | null) {
   const url = typeof detail === "string" ? detail : detail?.url;
@@ -466,6 +450,7 @@ export type DriveExchange = {
   phase: "exchanging" | "complete" | "failed";
   previous: ByosStatus;
   error?: string;
+  failureKind?: GoogleDriveFailure["kind"];
 };
 type DriveAttempt = {
   phase: "starting" | "awaiting-browser";
@@ -488,9 +473,16 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
   const attemptId = useRef(0);
   const activeAttempt = useRef<DriveAttempt | null>(null);
   const [pending, setPending] = useState<DriveAttempt["phase"] | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<GoogleDriveFailure | null>(null);
   const connected =
     byos.connected && byos.provider === "gdrive" && byos !== driveExchange?.previous;
+  const exchangeError = !connected ? driveExchange?.error : undefined;
+  const effectiveError = error?.message ?? exchangeError;
+  const failureKind =
+    error?.kind ??
+    (exchangeError
+      ? (driveExchange?.failureKind ?? classifyGoogleDriveError(exchangeError).kind)
+      : undefined);
   const exchanging = driveExchange?.phase === "exchanging";
   const initialSync = exchanging && connected && !byos.conflicts.length;
   const failedSync =
@@ -500,7 +492,11 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
       (driveExchange?.phase === "complete" && !normalizeSyncTime(byos.lastSyncAt)));
   const phase =
     pending ??
-    (error || failedSync ? "failed" : initialSync ? "syncing-initial" : driveExchange?.phase);
+    (effectiveError || failedSync
+      ? "failed"
+      : initialSync
+        ? "syncing-initial"
+        : driveExchange?.phase);
   const enabled =
     native && !!onStartGoogleDriveAuth && !!onCancelGoogleDriveAuth && !!onFinishGoogleDriveAuth;
 
@@ -517,7 +513,7 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
   function cancel() {
     retire(true);
     setPending(null);
-    setError("");
+    setError(null);
   }
 
   async function startAuth(syncBookFiles: boolean, autoSyncOnLaunch: boolean) {
@@ -533,11 +529,11 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
     };
     activeAttempt.current = attempt;
     setPending("starting");
-    function fail(message: string) {
+    function fail(failure: GoogleDriveFailure) {
       if (id !== attemptId.current) return;
       retire(true);
       setPending(null);
-      setError(message);
+      setError(failure);
     }
 
     try {
@@ -549,7 +545,7 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
       }
       if (nonce) attempt.nonce = nonce;
       if (!started || !nonce || !Number.isFinite(expiresAtMs)) {
-        fail("未能开始 Google 授权，请重试。");
+        fail({ kind: "unknown", message: "未能开始 Google 授权，请重试。" });
         return;
       }
       function hasExpired() {
@@ -566,7 +562,7 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
         const fields = callbackFields(detail);
         if (fields?.nonce !== nonce) return;
         if (fields.error) {
-          fail(googleDriveErrorMessage(fields.error));
+          fail(classifyGoogleDriveError(fields.error));
           return;
         }
         if (typeof fields.code !== "string" || !fields.code) return;
@@ -586,10 +582,12 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
           });
           setDriveExchange({ phase: "complete", previous: byos });
         } catch (reason) {
+          const failure = classifyGoogleDriveError(reason);
           setDriveExchange({
             phase: "failed",
             previous: byos,
-            error: googleDriveErrorMessage(reason),
+            error: failure.message,
+            failureKind: failure.kind,
           });
         }
       };
@@ -602,7 +600,7 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
         try {
           await consume(await onTakePendingOAuthUrl());
         } catch (reason) {
-          if (attempt.phase === "awaiting-browser") fail(googleDriveErrorMessage(reason));
+          if (attempt.phase === "awaiting-browser") fail(classifyGoogleDriveError(reason));
         } finally {
           polling = false;
         }
@@ -627,20 +625,20 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
       };
       void takePending();
     } catch (reason) {
-      fail(googleDriveErrorMessage(reason));
+      fail(classifyGoogleDriveError(reason));
     }
   }
 
   return {
     phase,
-    error: error || (!connected && driveExchange?.error),
+    error: effectiveError,
     exchanging,
     pending: !!pending,
     failedSync,
     startAuth,
     cancel,
     enabled,
-    unavailable: error === googleDriveUnavailable,
+    unavailable: failureKind === "configuration",
   };
 }
 
@@ -680,15 +678,10 @@ function GoogleDriveConnectPanel({
             未能保存自动同步设置，请重试。
           </p>
         )}
-        {auth.error && (
-          <p role="alert" className="profile-status" data-state="error">
-            {auth.error}
-          </p>
-        )}
         {waiting && (
           <>
             <p role="status">请在浏览器中选择 Google 账号并确认授权，然后返回 PowlShaw。</p>
-            <p className="profile-hint">{testingGuidance}</p>
+            <p className="profile-hint">{googleDriveTestingGuidance}</p>
           </>
         )}
         {!auth.unavailable && (
@@ -757,7 +750,7 @@ export function ByosSyncSheet(props: Props) {
   const preset =
     selectedPreset === "gdrive" && !googleDriveAvailable ? "jianguoyun" : selectedPreset;
   const targetName = presets.find(([key]) => key === preset)?.[1];
-  const showGoogleDriveFirst = !byos.connected && preset === "gdrive";
+  const showGoogleDriveFirst = !byos.connected && preset === "gdrive" && !auth.error;
   const presetOptions = presets.filter(
     ([key]) => key !== "gdrive" || (googleDriveAvailable && !showGoogleDriveFirst),
   );
@@ -767,12 +760,14 @@ export function ByosSyncSheet(props: Props) {
       key={key}
       type="button"
       aria-pressed={preset === key}
+      style={preset === key ? undefined : { borderColor: "var(--border-control)" }}
       disabled={action.busy || auth.exchanging}
       onClick={() => {
-        if (key === preset) return;
+        if (key === selectedPreset) return;
         props.setDriveExchange(null);
         guardedClose();
         action.clear();
+        if (byos.connected) setConfiguring(true);
         setPreset(key);
       }}
     >
@@ -1018,13 +1013,25 @@ export function ByosSyncSheet(props: Props) {
         )}
         {showForm && (
           <>
+            {auth.error && (
+              <p role="alert" className="profile-status" data-state="error">
+                {auth.error}
+                <br />
+                在国内可直接连接坚果云、自建 WebDAV 或 Cloudflare R2 / S3，无需代理。
+              </p>
+            )}
             {(byos.connected || auth.pending) && (
               <p className="profile-hint" role="status">
                 当前使用：{byos.connected ? connectionName(byos) : "未连接"} / 正在连接：
                 {targetName}
               </p>
             )}
-            {showGoogleDriveFirst && (
+            {!showGoogleDriveFirst && (
+              <div className="profile-presets" role="group" aria-label="选择个人云盘">
+                {presetOptions.map(renderPresetButton)}
+              </div>
+            )}
+            {preset === "gdrive" ? (
               <GoogleDriveConnectPanel
                 byos={byos}
                 auto={auto}
@@ -1032,40 +1039,29 @@ export function ByosSyncSheet(props: Props) {
                 auth={auth}
                 onCancel={() => guardedClose()}
               />
+            ) : (
+              <CloudForm
+                key={preset}
+                {...props}
+                preset={preset}
+                action={action}
+                auto={auto}
+                onConfigureByos={async (input) => {
+                  await onConfigureByos(input);
+                  props.setDriveExchange(null);
+                  auth.cancel();
+                  setPreset(preset);
+                  setConfiguring(false);
+                }}
+              />
             )}
-            {showGoogleDriveFirst ? (
+            {showGoogleDriveFirst && (
               <Disclosure label="选择其他云盘">
                 <div className="profile-presets" role="group" aria-label="选择其他云盘">
                   {presetOptions.map(renderPresetButton)}
                 </div>
               </Disclosure>
-            ) : (
-              <div className="profile-presets" role="group" aria-label="选择个人云盘">
-                {presetOptions.map(renderPresetButton)}
-              </div>
             )}
-            {!showGoogleDriveFirst &&
-              (preset === "gdrive" ? (
-                <GoogleDriveConnectPanel
-                  byos={byos}
-                  auto={auto}
-                  actionBusy={action.busy}
-                  auth={auth}
-                  onCancel={() => guardedClose()}
-                />
-              ) : (
-                <CloudForm
-                  key={preset}
-                  {...props}
-                  preset={preset}
-                  action={action}
-                  auto={auto}
-                  onConfigureByos={async (input) => {
-                    await onConfigureByos(input);
-                    setConfiguring(false);
-                  }}
-                />
-              ))}
             {byos.connected && (
               <button
                 disabled={action.busy || auth.exchanging}

@@ -52,7 +52,7 @@ export const readingStatusInput = z.strictObject({
 });
 export const readingStatusOutput = z.strictObject({
   books: z.array(readingBookStateSchema).min(1).max(100).refine(uniqueBookRefs),
-  subscription: revocationSubscriptionGrantSchema,
+  subscription: revocationSubscriptionGrantSchema.nullable(),
 });
 export type ReadingStatusRequestV3 = z.infer<typeof readingStatusInput>;
 export type ReadingStatusResponseV3 = z.infer<typeof readingStatusOutput>;

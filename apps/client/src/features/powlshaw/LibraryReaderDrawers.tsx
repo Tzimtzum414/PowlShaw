@@ -83,7 +83,7 @@ export function ChapterEnd({
             const item = adjacent[key];
             return (
               item && (
-                <button type="button" key={key} onClick={() => onRead(item)}>
+                <button type="button" key={key} data-direction={key} onClick={() => onRead(item)}>
                   <span className="ps-ui-label">{key === "prev" ? "上一篇" : "下一篇"}</span>
                   <span className="ps-display-title">{item.title}</span>
                   <span className="ps-marginalia">{item.penName}</span>
@@ -156,6 +156,7 @@ export function LibraryReaderDrawers({
       open
       onClose={onClose}
       title={{ toc: "目录", related: "边注与关联", more: "更多" }[panel]}
+      mobileHeight={panel === "more" ? "compact" : "browse"}
       desktopFloating
       autoHeightDesktop
       scrimLight

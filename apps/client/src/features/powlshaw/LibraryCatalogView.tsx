@@ -105,10 +105,10 @@ function LibraryCatalogContent({
     onSelectEdition(slug, commit);
   }
   return (
-    <div className="flex min-w-0 flex-col gap-3.5">
+    <div className="flex min-w-0 flex-col gap-2">
       <TopProgressThread active={busy} />
-      {hasCatalog && (
-        <>
+      {(editions.length > 0 || tracks.size > 1) && (
+        <div className="flex min-w-0 flex-col">
           {editions.length ? (
             <LibraryEditionPicker
               editions={editions}
@@ -120,34 +120,32 @@ function LibraryCatalogContent({
             />
           ) : null}
           {tracks.size > 1 && (
-            <div className="ps-filter-fade-x">
-              <div
-                role="group"
-                aria-label="筛选赛道"
-                className="ps-no-scrollbar flex min-w-0 flex-nowrap gap-1 overflow-x-auto whitespace-nowrap pr-7"
-              >
-                {[["", total ?? scopedWorks.length] as const, ...tracks].map(([name, count]) => (
-                  <button
-                    key={name}
-                    type="button"
-                    aria-pressed={selectedTrack === name}
-                    className={
-                      "ps-ui-label inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center " +
-                      "justify-center gap-1 rounded-none border-0 border-b-2 border-transparent bg-transparent " +
-                      "px-2 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] " +
-                      "hover:bg-[var(--bg-whisper)] aria-pressed:border-b-[var(--accent-vermilion)] " +
-                      "aria-pressed:text-[var(--accent-vermilion-ink)]"
-                    }
-                    onClick={() => setTrack(name)}
-                  >
-                    {name || "全部赛道"}
-                    <span className="ps-tabular ml-1 text-[12px]">{count}</span>
-                  </button>
-                ))}
-              </div>
+            <div
+              role="group"
+              aria-label="筛选赛道"
+              className="ps-filter-fade-x ps-no-scrollbar flex min-w-0 gap-1 overflow-x-auto pr-6"
+            >
+              {[["", total ?? scopedWorks.length] as const, ...tracks].map(([name, count]) => (
+                <button
+                  key={name}
+                  type="button"
+                  aria-pressed={selectedTrack === name}
+                  className={
+                    "ps-ui-label inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center " +
+                    "justify-center gap-1 rounded-none border-0 border-b-2 border-transparent bg-transparent " +
+                    "px-2 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] " +
+                    "hover:bg-[var(--bg-whisper)] aria-pressed:border-b-[var(--accent-vermilion)] " +
+                    "aria-pressed:text-[var(--accent-vermilion-ink)]"
+                  }
+                  onClick={() => setTrack(name)}
+                >
+                  {name || "全部赛道"}
+                  <span className="ps-tabular ml-1 text-[12px]">{count}</span>
+                </button>
+              ))}
             </div>
           )}
-        </>
+        </div>
       )}
       {recentWorks.length > 0 && !search && (
         <section className="flex min-w-0 items-center gap-3 border-t border-[var(--border-hair)]">
@@ -203,40 +201,31 @@ function LibraryCatalogContent({
                 <button
                   type="button"
                   key={work.id}
-                  className={
-                    "ps-library-entry ps-pressable flex min-h-11 w-full min-w-11 cursor-pointer " +
-                    "items-center gap-3 bg-transparent px-3 py-3.5 text-left text-[var(--ink-primary)] " +
-                    `sm:gap-4 sm:px-4${trackLabel ? "" : " border-s-0!"}`
-                  }
+                  className="ps-library-entry ps-pressable min-h-11 w-full min-w-11 cursor-pointer"
                   data-track={trackLabel || undefined}
                   onClick={() => onRead(work)}
                 >
-                  <span className="ps-tabular max-w-[18%] min-w-6 self-start text-[14px] leading-[1.8] text-[var(--accent-vermilion-ink)] [overflow-wrap:anywhere]">
+                  <span className="ps-tabular max-w-[18cqi] min-w-6 text-[14px] text-[var(--accent-vermilion-ink)] [overflow-wrap:anywhere]">
                     {(work.ordinal || String(index + 1)).padStart(2, "0")}
                   </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="ps-display-title block text-[18px] leading-[1.4]">
-                      {work.title}
-                    </span>
-                    <span className="ps-entry-meta ps-ui-label mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+                  <span className="ps-library-entry-main">
+                    <span className="ps-display-title">{work.title}</span>
+                    {trackLabel && (
+                      <span className="ps-library-track [overflow-wrap:anywhere]">
+                        {trackLabel}
+                      </span>
+                    )}
+                  </span>
+                  {(authorName || work.wordCount > 0) && (
+                    <span className="ps-entry-meta ps-ui-label [overflow-wrap:anywhere]">
                       {authorName && <span className="ps-entry-author">{authorName}</span>}
-                      {trackLabel && (
-                        <span className="text-[var(--ink-muted)]">
-                          {authorName ? `· ${trackLabel}` : trackLabel}
-                        </span>
-                      )}
                       {work.wordCount > 0 && (
-                        <span className="ps-tabular whitespace-nowrap text-[var(--ink-muted)]">
+                        <span className="ps-tabular">
                           {work.wordCount.toLocaleString("zh-CN")} 字
                         </span>
                       )}
                     </span>
-                  </span>
-                  <Icon
-                    name="chevron-right"
-                    size={15}
-                    className="shrink-0 text-[var(--ink-muted)]"
-                  />
+                  )}
                 </button>
               );
             })}

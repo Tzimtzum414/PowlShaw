@@ -166,7 +166,7 @@ export function BookListRow({
 
   return (
     <article
-      className="flex min-h-[88px] items-end gap-2 border-b border-[var(--border-hair)] py-2 last:border-0"
+      className="flex min-h-[88px] items-end gap-2 border-b border-[var(--border-hair)] bg-[var(--bg-sheet)] px-3 py-2 last:border-0 sm:px-4"
       {...longPress}
     >
       <button
@@ -184,7 +184,11 @@ export function BookListRow({
             <span className="ps-display-title line-clamp-2 min-w-0 text-balance text-[15px] leading-snug text-[var(--ink-primary)]">
               {book.title}
             </span>
-            {book.origin === "coreading" ? <Stamp tone="vermilion">共读</Stamp> : null}
+            {book.origin === "coreading" ? (
+              <Stamp tone="vermilion" className="shrink-0">
+                共读
+              </Stamp>
+            ) : null}
           </div>
           <div className="ps-ui-label mt-1 truncate text-[12px] text-[var(--ink-secondary)]">
             {displayAuthor(book)} · {formatBookLabel(book)}

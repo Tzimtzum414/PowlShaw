@@ -767,7 +767,7 @@ async function status(db: Db, device: Device, input: MobileV3Request<"POST readi
     String(device.device["id"]),
     opaqueAccountScope(device.actor.id),
     refs,
-  ).catch(() => fail("unavailable", 503));
+  );
   return { books, subscription };
 }
 

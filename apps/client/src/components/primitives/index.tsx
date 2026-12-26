@@ -458,11 +458,11 @@ export function AsyncActionButton({
   action: () => Promise<void>;
   pendingLabel?: string;
   doneLabel: string;
-  errorLabel?: string;
+  errorLabel?: string | ((error: unknown) => string);
   completed?: boolean;
   completedContent?: ReactNode;
 }) {
-  const [state, setState] = useState<"idle" | "pending" | "done" | "error">("idle");
+  const [state, setState] = useState<"idle" | "pending" | "done" | { error: string }>("idle");
   useEffect(() => {
     if (state !== "done") return;
     const timeout = window.setTimeout(() => setState("idle"), 900);
@@ -479,8 +479,8 @@ export function AsyncActionButton({
     try {
       await action();
       setState("done");
-    } catch {
-      setState("error");
+    } catch (error) {
+      setState({ error: typeof errorLabel === "function" ? errorLabel(error) : errorLabel });
     }
   }
 
@@ -501,8 +501,8 @@ export function AsyncActionButton({
           <Icon name="check" size={16} />
           {doneLabel}
         </>
-      ) : state === "error" ? (
-        <span className="text-[var(--accent-vermilion-ink)]">{errorLabel}</span>
+      ) : typeof state === "object" ? (
+        <span className="text-[var(--accent-vermilion-ink)]">{state.error}</span>
       ) : (
         children
       )}
@@ -930,6 +930,7 @@ export function WarmDialog({
       {...({ closedby: "any" } as Record<string, string>)}
       aria-label={title}
       className="ps-dialog overscroll-contain"
+      style={{ top: "var(--ps-overlay-top)", bottom: "var(--ps-overlay-bottom)" }}
       onKeyDown={(event) => handleModalEscape(event, onClose)}
       onCancel={(e) => {
         e.stopPropagation();
@@ -954,15 +955,16 @@ export function WarmDialog({
       }}
     >
       <div
-        className={`ps-dialog-panel flex max-h-[calc(100dvh-var(--ps-safe-top)-var(--ps-safe-bottom)-32px)] flex-col overflow-hidden rounded-[var(--ps-radius-modal)] border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)] ${widthClass}`}
+        className={`ps-dialog-panel flex flex-col overflow-hidden rounded-[var(--ps-radius-modal)] border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)] ${widthClass}`}
+        style={{ maxHeight: "calc(var(--ps-overlay-available) - 24px)" }}
       >
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--border-hair)] px-5 py-3">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hair)] px-5 py-3">
           <div className="min-w-0">
-            <h2 className="ps-display-title m-0 text-[20px] leading-snug text-[var(--ink-primary)]">
+            <h2 className="ps-display-title m-0 truncate text-[20px] leading-snug text-[var(--ink-primary)]">
               {title}
             </h2>
             {subtitle ? (
-              <p className="mt-1 mb-0 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-relaxed text-[var(--ink-secondary)]">
+              <p className="mt-1 mb-0 line-clamp-2 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-relaxed text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
                 {subtitle}
               </p>
             ) : null}
@@ -994,6 +996,7 @@ export function WarmDrawer({
   headerLeft,
   headerRight,
   maxHeightClass = "max-h-[78dvh]",
+  mobileHeight = "browse",
   scrimLight = false,
   desktopFloating = false,
   autoHeightDesktop = false,
@@ -1005,6 +1008,7 @@ export function WarmDrawer({
   headerLeft?: ReactNode;
   headerRight?: ReactNode;
   maxHeightClass?: string;
+  mobileHeight?: "browse" | "compact";
   scrimLight?: boolean;
   desktopFloating?: boolean;
   autoHeightDesktop?: boolean;
@@ -1031,6 +1035,27 @@ export function WarmDrawer({
       close();
     };
   }, [open]);
+
+  // The unlayered tier rules outrank Tailwind's max-h utilities. Preserve a caller's
+  // smaller mobile cap without overriding desktop or custom preview geometry.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const requested = maxHeightClass.match(/(?:^|\s)max-h-\[(\d+)dvh\](?=\s|$)/)?.[1];
+    if (!requested || Number(requested) >= (mobileHeight === "compact" ? 85 : 92)) return;
+    const mobile = window.matchMedia("(max-width: 639px)");
+    const applyLimit = () => {
+      panel.style.maxHeight = mobile.matches
+        ? `min(${requested}dvh, var(--ps-overlay-available))`
+        : "";
+    };
+    applyLimit();
+    mobile.addEventListener("change", applyLimit);
+    return () => {
+      mobile.removeEventListener("change", applyLimit);
+      panel.style.maxHeight = "";
+    };
+  }, [open, maxHeightClass, mobileHeight]);
 
   // Switching pages (for example, Typography to Fonts) removes the trigger.
   // Keep focus in the drawer without reopening it or replacing its opener.
@@ -1066,6 +1091,7 @@ export function WarmDrawer({
       ref={dialogRef}
       aria-labelledby={headingId}
       className="ps-drawer fixed inset-0 mt-auto mb-0 h-full w-full max-w-none flex-col justify-end overflow-visible overscroll-contain border-0 bg-transparent p-0 text-inherit open:flex sm:my-auto sm:items-end sm:justify-center"
+      style={{ paddingBottom: "var(--ps-overlay-bottom)" }}
       onKeyDown={(event) => handleModalEscape(event, onClose)}
       onCancel={(event) => {
         event.stopPropagation();
@@ -1090,13 +1116,14 @@ export function WarmDrawer({
       {/* Drawer body with 1:1 pointer swipe-to-dismiss on mobile sheet header */}
       <div
         ref={panelRef}
+        data-mobile-height={mobileHeight}
         className={`bg-[var(--bg-sheet)] ps-sheet-panel relative z-10 flex w-full flex-col overflow-hidden rounded-t-[var(--ps-radius-drawer)] border-t border-[var(--border-hair)] shadow-[var(--ps-shadow-float)] sm:w-[388px] sm:max-h-none ${
           desktopFloating
             ? "ps-drawer-floating sm:rounded-[var(--ps-radius-modal)]"
             : "sm:h-full sm:rounded-l-[var(--ps-radius-modal)] sm:rounded-r-none sm:border-t-0 sm:border-l"
         } ${autoHeightDesktop ? "ps-drawer-compact" : ""} ${maxHeightClass}`}
         style={{
-          paddingBottom: "var(--ps-safe-bottom)",
+          paddingBottom: "8px",
           paddingLeft: "var(--ps-safe-left)",
           paddingRight: "var(--ps-safe-right)",
         }}

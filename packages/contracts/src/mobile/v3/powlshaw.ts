@@ -35,6 +35,7 @@ const salonLinkedWork = z.strictObject({
   title: ref,
   penName: displayByline,
   trackLabel: z.string().optional(),
+  curatorNote: z.string().max(200).optional(),
 });
 const post = z.strictObject({
   postRef: ref,

@@ -19,6 +19,7 @@ import {
   type PrimaryTab,
 } from "@/components/layout/AppShell";
 import { ToastViewport, type ToastItem } from "@/components/primitives";
+import { useOverlayViewport } from "@/components/primitives/useOverlayViewport";
 import type { NativeAuthModalHandle } from "@/features/auth/AuthAndGlobalOverlays";
 import { BookshelfView } from "@/features/bookshelf/BookshelfView";
 import { importFailureNotice } from "@/features/bookshelf/bookshelf-import";
@@ -411,6 +412,7 @@ async function readSetting<T>(
 }
 
 export function App() {
+  useOverlayViewport();
   const port = useMemo(() => getClientPort(), []);
   const chromeRevRef = useRef(0);
   const chromeStateRef = useRef({
@@ -2607,12 +2609,21 @@ export function App() {
       if (!sameOverlay() || changingSession.current) return null;
       const post = await port.getSalonPostDetail(postId, cursor);
       if (!sameOverlay() || changingSession.current || !post || post.id !== postId) return null;
-      const linkedWorks = post.linkedWorks;
-      if (post.kind === "folio" && linkedWorks) {
+      const { kind, linkedWorks } = post;
+      if ((kind === "folio" || kind === "thread") && linkedWorks) {
         setSalonByKind((prev) => ({
           ...prev,
-          folio: prev.folio.map((entry) =>
-            entry.id === post.id ? { ...entry, linkedWorks } : entry,
+          [kind]: prev[kind].map((entry) =>
+            entry.id === post.id
+              ? {
+                  ...entry,
+                  linkedWorks,
+                  entryCount: linkedWorks.length,
+                  replyCount: post.replyCount,
+                  likeCount: post.likeCount,
+                  viewerLiked: post.viewerLiked,
+                }
+              : entry,
           ),
         }));
       }

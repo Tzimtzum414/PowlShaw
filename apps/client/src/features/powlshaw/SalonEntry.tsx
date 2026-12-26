@@ -1,4 +1,4 @@
-import { Fragment, useContext, type ReactNode } from "react";
+import { useContext, type ReactNode } from "react";
 import { Icon, MoonWindowAvatar } from "@/components/primitives";
 import type { SalonPostItem } from "@/ports/types";
 import type { PowlshawSpaceViewProps, SalonSort } from "./PowlshawSpaceView";
@@ -92,6 +92,7 @@ export function SalonEntry({
   onOpen?: () => void;
   sort?: SalonSort;
 }) {
+  const preview = Boolean(onOpen);
   const folio = post.kind === "folio" ? folioType(post) : undefined;
   const collection = folio === "personal_collection";
   const official = folio === "official_work";
@@ -100,6 +101,7 @@ export function SalonEntry({
   const loginRequired = membersOnly && !view.isLoggedIn;
   const workSlug = official && !membersOnly ? workKey(post) : "";
   const thread = post.kind === "thread";
+  const showLinkedWorks = collection || thread;
   const action = loginRequired
     ? "登录后阅读"
     : thread
@@ -109,6 +111,7 @@ export function SalonEntry({
         : "阅读全文";
   const openDetail = loginRequired ? view.onRequireLogin : onOpen;
   const timestamp = entryTime(post, sort);
+  const timeLabel = timestamp === post.createdAt ? "发布" : "最后回应";
   const isDeniedWork = useContext(SalonWorkGuard) ?? view.isDeniedWork;
   if (deniedSalonSource(post, isDeniedWork)) return null;
   const source = post.sourceWork;
@@ -131,77 +134,84 @@ export function SalonEntry({
   const works = (post.linkedWorks ?? []).filter(
     (work) => work.slug?.trim() && !isDeniedWork?.(work.slug.trim()),
   );
-  const inclusions = onOpen ? works.slice(0, 3) : works;
+  const inclusions = preview ? works.slice(0, 3) : works;
   const liked = like?.liked ?? post.viewerLiked;
-  const body = onOpen ? post.summary || post.body : post.body || post.summary;
+  const body = preview ? post.summary || post.body : post.body || post.summary;
   const tags = folio
     ? [
         collection ? "个人合集" : "个人发布",
         membersOnly && "仅限登录用户",
-        collection && `收录 ${post.entryCount ?? works.length} 篇`,
+        !preview && collection && works.length > 0 && `收录 ${works.length} 篇`,
       ]
     : [...new Set([thread ? "讨论" : "随笔", post.prefixTag?.trim(), post.categoryLabel?.trim()])];
+  const author = (
+    <div className="ps-entry-meta ps-ui-label flex min-w-0 items-center gap-2 text-[var(--ink-secondary)]">
+      <MoonWindowAvatar
+        name={post.authorName}
+        src={post.authorAvatarUrl}
+        size={preview ? 20 : 26}
+        className="pointer-events-none"
+      />
+      <span className="ps-entry-author min-w-0 truncate">{post.authorName}</span>
+    </div>
+  );
   return (
     <article
-      className="ps-salon-entry"
-      style={
-        onOpen
-          ? {
-              borderInlineStartColor:
-                "color-mix(in oklab, var(--zone-salon-accent) 46%, transparent)",
-            }
-          : undefined
-      }
+      className={preview ? "ps-salon-entry relative isolate" : "ps-salon-entry"}
       data-kind={post.kind}
       data-folio={folio}
-      data-preview={!!onOpen || undefined}
+      data-preview={preview || undefined}
     >
       <div className="ps-salon-kicker ps-ui-label">
         <span className="min-w-0">
-          {[...tags, post.pinned && "置顶", post.pendingSync && "仅保存在本机"]
+          {[post.pendingSync && "仅保存在本机", post.pinned && "置顶", ...tags]
             .filter(Boolean)
-            .map((tag, index) => (
-              <Fragment key={index}>
-                {index > 0 && " · "}
-                <span>{tag}</span>
-              </Fragment>
-            ))}
+            .join(" · ")}
         </span>
-        <time className="ps-tabular" dateTime={timestamp}>
-          {timestamp === post.createdAt ? "发布 " : "最后回应 "}
-          {timestamp.slice(0, 16).replace("T", " ")}
+        <time
+          className="ps-tabular"
+          dateTime={timestamp}
+          aria-label={preview ? `${timeLabel} ${timestamp}` : undefined}
+        >
+          {preview
+            ? timestamp.slice(5, 10)
+            : `${timeLabel} ${timestamp.slice(0, 16).replace("T", " ")}`}
         </time>
       </div>
       {post.title && (
         <h2 className="ps-display-title">
-          {onOpen ? (
-            <button type="button" onClick={openDetail}>
-              <span className="line-clamp-2">{post.title}</span>
+          {preview ? (
+            <button type="button" className="after:absolute after:inset-0" onClick={openDetail}>
+              <span className="sr-only">{workSlug ? "查看详情" : action}：</span>
+              <span className="line-clamp-2 min-w-0">{post.title}</span>
             </button>
           ) : (
             post.title
           )}
         </h2>
       )}
-      <div className="ps-entry-meta ps-ui-label flex min-w-0 items-center gap-2 text-[var(--ink-secondary)]">
-        <MoonWindowAvatar name={post.authorName} src={post.authorAvatarUrl} size={26} />
-        <span className="ps-entry-author min-w-0 truncate">{post.authorName}</span>
-      </div>
+      {!preview && author}
       {!loginRequired && !unavailable && post.quoteText && (!memberSource || view.isLoggedIn) && (
         <>
-          <blockquote className={`ps-salon-quote ps-marginalia${onOpen ? " border-s-0!" : ""}`}>
-            {post.quoteText.includes("[黑幕]") ? (
-              <RichEditorialHtml fallback={post.quoteText} onMedia={onMedia} onRead={onOpenWork} />
+          <blockquote className="ps-salon-quote ps-marginalia">
+            {preview || post.quoteText.includes("[黑幕]") ? (
+              <RichEditorialHtml
+                preview={preview}
+                fallback={post.quoteText}
+                onMedia={onMedia}
+                onRead={onOpenWork}
+              />
             ) : (
               <span>{post.quoteText}</span>
             )}
           </blockquote>
-          {quoteAction}
+          {!preview && quoteAction}
         </>
       )}
       {!loginRequired && !unavailable && (post.sanitizedHtml || body) && (
         <div className="ps-salon-prose">
           <RichEditorialHtml
+            preview={preview}
             html={post.sanitizedHtml}
             fallback={body}
             onMedia={onMedia}
@@ -210,13 +220,21 @@ export function SalonEntry({
         </div>
       )}
       {!loginRequired && source && (
-        <div className="mt-3 flex min-h-[44px] w-full items-center border-t border-[var(--border-hair)] bg-transparent text-[var(--ink-secondary)]">
+        <div
+          className={
+            preview
+              ? "ps-ui-label min-w-0 text-[var(--ink-secondary)]"
+              : "mt-3 flex min-h-[44px] w-full items-center border-t border-[var(--border-hair)] bg-transparent text-[var(--ink-secondary)]"
+          }
+        >
           {!sourceSlug ? (
-            <p className="ps-ui-label m-0">《{source.title}》 · 该作品尚未公开原文</p>
+            <p className={preview ? "m-0 truncate" : "ps-ui-label m-0"}>
+              《{source.title}》 · 该作品尚未公开原文
+            </p>
           ) : (
             <button
               type="button"
-              className="ps-pressable min-h-[44px] w-full text-start"
+              className="ps-pressable relative z-10 min-h-[44px] w-full text-start"
               onClick={
                 memberSource && !view.isLoggedIn
                   ? view.onRequireLogin
@@ -230,6 +248,10 @@ export function SalonEntry({
             >
               {memberSource && !view.isLoggedIn ? (
                 "登录后查看引用"
+              ) : preview ? (
+                <span className="w-full truncate">
+                  引自《{source.title}》 · {source.penName}
+                </span>
               ) : (
                 <span className="ps-salon-source flex w-full min-w-0 items-center gap-2">
                   <Icon name="book-open" size={17} />
@@ -242,45 +264,67 @@ export function SalonEntry({
           )}
         </div>
       )}
-      {collection && inclusions.length > 0 && (
-        <section className="ps-salon-inclusions">
-          <h3 className="ps-ui-label">收录篇目</h3>
-          {inclusions.map((item, index) => (
-            <div
-              key={item.slug}
-              className="flex flex-wrap items-center gap-x-3 border-t border-[var(--border-hair)]"
-            >
-              <button
-                type="button"
-                className="flex-[1_1_170px] border-0!"
-                onClick={() => onOpenWork(item)}
+      {showLinkedWorks &&
+        inclusions.length > 0 &&
+        (preview ? (
+          <div className="ps-salon-inclusions-preview">
+            {inclusions.map((item, index) => (
+              <span
+                key={`${item.slug}-${index}`}
+                className={index === 2 ? "hidden flex-1 sm:block" : "flex-1"}
               >
-                <span className="ps-tabular">{String(index + 1).padStart(2, "0")}</span>
-                <span className="ps-display-title">{item.title}</span>
-                <span className="ps-ui-label">
-                  {[item.penName, item.trackLabel].filter(Boolean).join(" · ")}
-                </span>
-                <Icon name="chevron-right" size={14} />
-              </button>
-              {!post.pendingSync && <SalonWishAction work={item} />}
-            </div>
-          ))}
-        </section>
-      )}
+                {String(index + 1).padStart(2, "0")} 《{item.title}》 · {item.penName}
+              </span>
+            ))}
+            <span className="ps-tabular">共 {works.length} 篇</span>
+          </div>
+        ) : (
+          <section className="ps-salon-inclusions">
+            <h3 className="ps-ui-label">{collection ? "收录篇目" : "文章清单"}</h3>
+            {inclusions.map((item, index) => (
+              <div key={`${item.slug}-${index}`} className="flex flex-wrap items-center gap-x-3">
+                <button type="button" className="flex-[1_1_170px]" onClick={() => onOpenWork(item)}>
+                  <span className="ps-tabular">{String(index + 1).padStart(2, "0")}</span>
+                  <span className="ps-display-title">{item.title}</span>
+                  <span className="ps-ui-label">
+                    {[item.penName, item.trackLabel].filter(Boolean).join(" · ")}
+                  </span>
+                  <Icon name="chevron-right" size={14} />
+                </button>
+                {!post.pendingSync && <SalonWishAction work={item} />}
+                {item.curatorNote?.trim() && (
+                  <div className="ps-salon-curator-note min-w-0 basis-full">
+                    {item.curatorNote.includes("[黑幕]") ? (
+                      <RichEditorialHtml
+                        fallback={item.curatorNote}
+                        onMedia={onMedia}
+                        onRead={onOpenWork}
+                      />
+                    ) : (
+                      item.curatorNote
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </section>
+        ))}
       <footer className="ps-ui-label">
-        {onOpen && !official && (
-          <button type="button" onClick={onOpen}>
+        {preview && author}
+        {preview && !official && (
+          <span className="inline-flex items-center gap-1">
             <Icon name="message-circle" size={15} />
-            {post.replyCount} 条回应
-          </button>
+            {post.replyCount}
+            <span className="sr-only">条回应</span>
+          </span>
         )}
         {post.kind === "note" &&
           !post.pendingSync &&
           (onLike ? (
             <button
               type="button"
-              className="ps-salon-like"
-              aria-label={liked ? "取消赞" : "赞"}
+              className="ps-salon-like relative z-10"
+              aria-label={`${liked ? "取消赞" : "赞"}，${like?.count ?? post.likeCount} 个赞`}
               aria-pressed={liked}
               disabled={like?.busy}
               onClick={() => onLike(post)}
@@ -292,21 +336,30 @@ export function SalonEntry({
             <span className="inline-flex items-center gap-1">
               <Icon name="heart" size={16} />
               {post.likeCount}
+              <span className="sr-only">个赞</span>
             </span>
           ))}
-        {collection && !post.pendingSync && <SalonWishAction collection={post} />}
-        {(workSlug || openDetail) && (
-          <button
-            type="button"
-            className="ps-salon-open"
-            onClick={
-              workSlug ? () => onOpenWork({ slug: workSlug, title: post.title }) : openDetail
-            }
-          >
-            {action}
-            {post.title && <span className="sr-only">《{post.title}》</span>}
-            <Icon name="arrow-right" size={15} />
-          </button>
+        {!preview && collection && !post.pendingSync && <SalonWishAction collection={post} />}
+        {preview && post.title && !workSlug ? (
+          <Icon name="arrow-right" size={15} />
+        ) : (
+          (workSlug || openDetail) && (
+            <button
+              type="button"
+              className={
+                preview && !post.title
+                  ? "ps-salon-open after:absolute after:inset-0"
+                  : "ps-salon-open relative"
+              }
+              onClick={
+                workSlug ? () => onOpenWork({ slug: workSlug, title: post.title }) : openDetail
+              }
+            >
+              <span className={preview ? "sr-only" : undefined}>{action}</span>
+              {post.title && <span className="sr-only">《{post.title}》</span>}
+              <Icon name="arrow-right" size={15} />
+            </button>
+          )
         )}
       </footer>
       {like?.failed && (

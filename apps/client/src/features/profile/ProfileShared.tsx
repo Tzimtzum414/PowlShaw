@@ -20,7 +20,7 @@ export function SettingsGroup({
   children: ReactNode;
 }) {
   return (
-    <section className="profile-section profile-settings-group">
+    <section className="profile-settings-group">
       <SectionHeading title={title} action={action} />
       {children}
     </section>
