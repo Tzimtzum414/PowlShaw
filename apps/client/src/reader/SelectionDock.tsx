@@ -6,6 +6,7 @@ import {
   type HighlightColor,
   type HighlightStyle,
 } from "@/lib/v3-tokens";
+import { useLeaveMotion } from "../lib/motion";
 import type { ReaderHighlightMark } from "@/ports/types";
 
 export interface SelectionDockPosition {
@@ -62,6 +63,12 @@ export function SelectionDock({
   const pressPointerIdRef = useRef<number | null>(null);
   const longPressedRef = useRef(false);
   const dockRef = useRef<HTMLDivElement | null>(null);
+  const capsule = useRef<HTMLDivElement | null>(null);
+  useLeaveMotion(
+    capsule,
+    () => ({ to: { transform: "scale(0.98)", opacity: 0 }, ms: 120, ease: "ease-in" }),
+    49,
+  );
 
   // The core solver uses an 84px reference. Anchor the measured rows to the same edge.
   useLayoutEffect(() => {
@@ -230,7 +237,10 @@ export function SelectionDock({
       ) : null}
 
       {/* Main controls */}
-      <div className="ps-surface-mist ps-dock-capsule relative rounded-[14px] border border-[var(--ps-border-card-strong)] shadow-[var(--ps-shadow-float)]">
+      <div
+        ref={capsule}
+        className="ps-surface-mist ps-dock-capsule relative rounded-[14px] border border-[var(--ps-border-card-strong)] shadow-[var(--ps-shadow-float)]"
+      >
         {/* Directional Caret Pointer */}
         <span
           aria-hidden="true"
@@ -297,7 +307,7 @@ export function SelectionDock({
               aria-label="选择线型"
               aria-expanded={Boolean(stylePickerColor)}
               onClick={() => setStylePickerColor(activeColor ?? HIGHLIGHT_SWATCHES[0]!.color)}
-              className="ps-ui-label flex h-11 min-w-11 items-center justify-center rounded-full border border-[var(--ps-border-card)] bg-transparent px-2 text-[12px] text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)]"
+              className="ps-ui-label flex h-11 min-w-11 items-center justify-center rounded-full border-0 bg-transparent px-2 text-[12px] text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)]"
             >
               线型
             </button>
@@ -313,11 +323,7 @@ export function SelectionDock({
               >
                 <Icon name="trash" size={15} />
               </button>
-            ) : (
-              <span className="ps-ui-label text-[12px] text-[var(--ink-secondary)]">
-                长按换线型
-              </span>
-            )}
+            ) : null}
           </div>
         </div>
 

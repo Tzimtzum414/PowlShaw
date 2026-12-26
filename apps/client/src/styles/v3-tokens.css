@@ -80,6 +80,8 @@
   --ps-fill-yellow: #eaa91c;
   --ps-fill-gray: #8a8375;
   --ps-fill-strength: 36%;
+  /* 浮起的一格：日间等于纸面，夜间比底槽更亮。 */
+  --ps-raise: 0%;
 
   /* Reader overlay scrim (light enough that live text remains readable behind drawers) */
   --ps-reader-scrim: color-mix(in oklab, var(--ink-primary) 12%, transparent);
@@ -113,6 +115,7 @@
   --ps-fill-yellow: initial;
   --ps-fill-gray: initial;
   --ps-fill-strength: 24%;
+  --ps-raise: 18%;
 
   --ps-reader-scrim: rgba(0, 0, 0, 0.28);
 
@@ -214,6 +217,7 @@ dialog.ps-dialog::backdrop {
     --ps-fill-yellow: initial;
     --ps-fill-gray: initial;
     --ps-fill-strength: 24%;
+    --ps-raise: 18%;
     --ps-reader-scrim: rgba(0, 0, 0, 0.28);
   }
 }

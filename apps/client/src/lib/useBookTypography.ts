@@ -23,7 +23,9 @@ function mergeTypography(global: ReaderTypographyPrefs, book: Override): ReaderT
     usePublisherStyles: book.usePublisherStyles ?? global.usePublisherStyles,
     fontSizePx: book.fontSizePx ?? global.fontSizePx,
     lineHeight: book.lineHeight ?? global.lineHeight,
+    paragraphGap: book.paragraphGap ?? global.paragraphGap,
     marginPreset: book.marginLevel ?? global.marginPreset,
+    marginPx: book.marginPx ?? (book.marginLevel ? 0 : global.marginPx),
     writingDirection: book.layoutMode ?? global.writingDirection,
     pageTurnMode: book.pageTurnAnimation ?? global.pageTurnMode,
     twoColumnDesktop:

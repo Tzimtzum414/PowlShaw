@@ -24,6 +24,7 @@ import {
   type TypographyPage,
 } from "@/reader/ReaderTypographyDrawer";
 import { readerKeyBlocked, useReaderInputs } from "@/reader/ReaderNavigation";
+import { marginOf } from "@/reader/spacing";
 import "@/reader/reader.css";
 import { control, Feedback } from "../coreading/CommunityControls";
 import type { PowlshawSpaceViewProps } from "./PowlshawSpaceView";
@@ -222,7 +223,9 @@ function LibraryReaderSession(props: Props) {
   const surface = useRef<HTMLDivElement>(null);
   const [localPrefs, setLocalPrefs] = useState(view.readerPrefs);
   const [localDark, setLocalDark] = useState(view.isDark);
-  const prefs = view.onUpdateReaderPrefs ? view.readerPrefs : localPrefs;
+  const [draft, setDraft] = useState<Partial<ReaderTypographyPrefs> | null>(null);
+  const savedPrefs = view.onUpdateReaderPrefs ? view.readerPrefs : localPrefs;
+  const prefs = useMemo(() => ({ ...savedPrefs, ...draft }), [savedPrefs, draft]);
   const dark = view.onToggleDark ? view.isDark : localDark;
   const [panel, setPanel] = useState<LibraryPanel | null>(null);
   const [origin, setOrigin] = useState<TocOrigin | null>(null);
@@ -247,7 +250,7 @@ function LibraryReaderSession(props: Props) {
     "--leaf-size":
       opticalFontSize(prefs.fontSizePx, prefs.usePublisherStyles ? 1 : font.opticalScale) + "px",
     "--leaf-leading": prefs.lineHeight,
-    "--leaf-margin": { compact: 16, standard: 26, wide: 40 }[prefs.marginPreset] + "px",
+    "--leaf-margin": marginOf(prefs) + "px",
     colorScheme: dark ? "dark" : "light",
   } as CSSProperties;
   const pages = useLibraryPages(work, initial, prefs, font.cssFamily, () => {
@@ -423,6 +426,8 @@ function LibraryReaderSession(props: Props) {
     volume,
     oneHand: prefs.oneHandNextOnly,
     turn,
+    atEdge: (delta) =>
+      delta < 0 ? !prev && pages.getRatio() <= 0.001 : !next && pages.getRatio() >= 0.999,
     back,
     toggle: () => setHud((value) => !value),
     search: () => openPanel(multi || origin ? "toc" : "related"),
@@ -676,6 +681,7 @@ function LibraryReaderSession(props: Props) {
             setPage={setTypePage}
             fonts={fonts}
             activeFont={font}
+            onPreview={setDraft}
             direction={null}
             setDirection={() => {}}
             close={() => openPanel(null)}

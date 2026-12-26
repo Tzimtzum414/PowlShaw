@@ -8,6 +8,7 @@ import {
   captureReadingAnchor,
   placeReaderPosition,
 } from "./readerAnchor";
+import { linePitch } from "./spacing";
 
 export const columnGap = 56;
 type LayoutOptions = {
@@ -16,6 +17,8 @@ type LayoutOptions = {
   chapter: ReaderChapter;
   viewport: Ref<ReaderViewport>;
   typography: string;
+  fontSize: number;
+  cjk: boolean;
   onPositionChange: () => void;
 };
 
@@ -25,6 +28,8 @@ export function useReaderLayout({
   chapter,
   viewport,
   typography,
+  fontSize,
+  cjk,
   onPositionChange,
 }: LayoutOptions) {
   const frame = useRef<HTMLDivElement>(null);
@@ -90,6 +95,18 @@ export function useReaderLayout({
       // Measure at the final single-column width before opting into a spread.
       delete el.dataset.spread;
       delete el.dataset.balanced;
+      const setLeading = (length: number) =>
+        el.style.setProperty(
+          "--reader-leading",
+          String(
+            linePitch(prefs.lineHeight, prefs.fontSizePx, {
+              chars: length / fontSize,
+              cjk,
+              dpr: devicePixelRatio,
+            }) / fontSize,
+          ),
+        );
+      setLeading(vertical ? el.clientHeight : article.clientWidth);
       const overflow = paged
         ? article.scrollWidth > article.clientWidth + 2
         : article.scrollHeight > el.clientHeight + 2;
@@ -98,7 +115,10 @@ export function useReaderLayout({
         paged &&
         !vertical &&
         canUseReaderSpread(el.clientWidth, prefs.twoColumnDesktop, vertical, overflow);
-      if (spread) el.dataset.spread = "true";
+      if (spread) {
+        el.dataset.spread = "true";
+        setLeading((article.clientWidth - columnGap) / 2);
+      }
       const stride = article.getBoundingClientRect().width + columnGap;
       const total = paged
         ? Math.max(1, Math.ceil((article.scrollWidth + columnGap - 2) / stride))
@@ -180,7 +200,12 @@ export function useReaderLayout({
     prefs.fontKey,
     prefs.pageTurnMode,
     prefs.lineHeight,
+    prefs.paragraphGap,
     prefs.marginPreset,
+    prefs.marginPx,
+    prefs.fontSizePx,
+    fontSize,
+    cjk,
     typography,
     onPositionChange,
   ]);

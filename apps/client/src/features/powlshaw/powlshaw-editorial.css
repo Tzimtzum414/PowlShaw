@@ -778,10 +778,10 @@
       visibility 180ms;
   }
   .ps-work-canvas[data-motion="slide"]:not([data-dragging]) .ps-work-leaf {
-    transition: transform 220ms cubic-bezier(0.2, 0.7, 0.2, 1);
+    transition: transform var(--turn-ms, 220ms) var(--turn-ease, cubic-bezier(0.2, 0.7, 0.2, 1));
   }
   .ps-work-canvas[data-motion="cover"]:not([data-dragging]) .ps-work-leaf {
-    transition: transform 145ms cubic-bezier(0.25, 0.85, 0.25, 1);
+    transition: transform var(--turn-ms, 145ms) var(--turn-ease, cubic-bezier(0.25, 0.85, 0.25, 1));
   }
   .ps-salon-like[aria-pressed="true"] svg {
     animation: ps-salon-heart 370ms ease-out;

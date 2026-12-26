@@ -12,6 +12,7 @@ import {
   type Ref,
 } from "react";
 import { ReaderFilament } from "./ReaderHud";
+import { marginOf } from "./spacing";
 import { Fleuron } from "@/components/primitives";
 import { opticalFontSize, type ReadingFontPreset } from "@/lib/v3-tokens";
 import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
@@ -131,6 +132,7 @@ const Paragraph = memo(function Paragraph({
   const anchors = useMemo(() => new Map<string, HTMLElement>(), []);
   const slices = useMemo(() => sliceParagraphWithMarks(para.text, marks), [para.text, marks]);
   const hidden = para.hasHeimu && !revealed;
+  const [known] = useState(() => new Set(marks.map((mark) => mark.id)));
   const { segments, fallback } = useMemo(
     () =>
       segmentInlineFootnotes(
@@ -170,6 +172,7 @@ const Paragraph = memo(function Paragraph({
         data-color={primary.color}
         data-style={primary.style}
         data-joined={joined || undefined}
+        data-fresh={slice.marks.some((mark) => !known.has(mark.id)) || undefined}
         data-reader-interactive="true"
         onClick={(event) => {
           event.stopPropagation();
@@ -468,12 +471,18 @@ export function ReaderCanvas({
     prefs.fontSizePx,
     prefs.usePublisherStyles ? 1 : activeFont.opticalScale,
   );
+  const cjk = useMemo(
+    () => chapter.paragraphs.some((para) => /[\u3400-\u9fff\u3040-\u30ff]{4}/.test(para.text)),
+    [chapter],
+  );
   const { frame, track, paged, vertical, layout, focus } = useReaderLayout({
     prefs,
     position,
     chapter,
     viewport,
     onPositionChange,
+    fontSize,
+    cjk,
     typography: `${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
   });
   useMarkShift(track, fontFamily);
@@ -593,10 +602,11 @@ export function ReaderCanvas({
     };
   }, [chapter, marks, onSelect, track]);
 
-  const margin = { compact: 18, standard: 26, wide: 40 }[prefs.marginPreset];
   const style = {
-    "--reader-margin": `${margin}px`,
-    "--reader-edge": bubbles.length && !vertical ? "44px" : "0px",
+    "--reader-margin": `${marginOf(prefs)}px`,
+    "--reader-paragraph-gap": `${prefs.paragraphGap}em`,
+    "--reader-edge": bubbles.length && !vertical ? "calc(44px + 0.25em)" : "0px",
+    "--reader-em": `${fontSize}px`,
     "--reader-gap": `${columnGap}px`,
     "--ps-reader-font": fontFamily,
     fontSize,
@@ -637,10 +647,11 @@ export function ReaderCanvas({
             ref={track}
             data-turn-mode={paged ? prefs.pageTurnMode : undefined}
             data-reading-focus={readingFocusEnabled || undefined}
+            data-cjk={cjk || undefined}
             className={paged ? "reader-track ps-reader-paginated-track" : "reader-track"}
             style={{
               fontFamily,
-              lineHeight: prefs.lineHeight,
+              lineHeight: "var(--reader-leading)",
               ...(paged
                 ? {
                     transform: `translate3d(calc(${-layout.page * layout.stride}px + var(--reader-drag, 0px)), 0, 0)`,

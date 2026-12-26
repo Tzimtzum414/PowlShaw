@@ -8,6 +8,7 @@ import {
 import { Icon } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import { HIGHLIGHT_SWATCHES, type HighlightColor } from "@/lib/v3-tokens";
+import { useLeaveMotion } from "../lib/motion";
 
 export interface NoteQuickEditorProps {
   readonly open: boolean;
@@ -47,6 +48,23 @@ export function NoteQuickEditor({
   const [visibility, setVisibility] = useState<"private_self" | "public">(initialVisibility);
   const [saving, setSaving] = useState(false);
   const inFlight = useRef<symbol | null>(null);
+  const sheet = useRef<HTMLDivElement | null>(null);
+  useLeaveMotion(
+    sheet,
+    () =>
+      window.innerWidth >= 640
+        ? {
+            to: { transform: "translate3d(0, 10px, 0) scale(0.98)", opacity: 0 },
+            ms: 160,
+            ease: "ease-in",
+          }
+        : {
+            to: { transform: "translate3d(0, 100%, 0)", opacity: 1 },
+            ms: 240,
+            ease: "cubic-bezier(0.4, 0, 0.7, 1)",
+          },
+    49,
+  );
   useLayoutEffect(
     () => () => {
       inFlight.current = null;
@@ -167,8 +185,7 @@ export function NoteQuickEditor({
     <dialog
       ref={dialogRef}
       aria-label={isCoReading ? "写共读批注" : "写笔记"}
-      className="fixed inset-0 z-50 m-0 flex max-h-none max-w-none items-end justify-center border-0 bg-transparent p-0 sm:items-center sm:p-4"
-      style={{ paddingBottom: "var(--ps-ime-bottom)" }}
+      className="fixed inset-0 z-50 m-0 flex h-full max-h-none w-full max-w-none items-end justify-center border-0 bg-transparent p-0 sm:items-center sm:p-4"
       onKeyDown={onDialogKeyDown}
       onCancel={(event) => {
         event.preventDefault();
@@ -180,11 +197,15 @@ export function NoteQuickEditor({
         aria-label="收起编辑器"
         disabled={saving}
         onClick={requestClose}
-        className="fixed inset-0 border-0 bg-[var(--ps-reader-scrim)] p-0 cursor-default"
+        className="ps-sheet-scrim fixed inset-0 border-0 bg-[var(--ps-reader-scrim)] p-0 cursor-default"
       />
       <div
-        className="reader-note ps-surface-mist relative z-10 w-full max-w-[540px] rounded-t-[20px] border border-[var(--ps-border-card-strong)] p-4 shadow-[var(--ps-shadow-float)] sm:rounded-[18px]"
-        style={{ paddingBottom: "calc(16px + var(--ps-safe-bottom))" }}
+        ref={sheet}
+        className="reader-note ps-surface-mist relative z-10 w-full max-w-[540px] rounded-t-[var(--ps-radius-drawer)] border border-b-0 border-[var(--ps-border-card-strong)] p-4 shadow-[var(--ps-shadow-float)] sm:rounded-[var(--ps-radius-modal)] sm:border-b"
+        style={{
+          marginBottom: "var(--ps-ime-bottom)",
+          paddingBottom: "calc(16px + var(--ps-safe-bottom))",
+        }}
       >
         {error && (
           <p role="alert" className="ps-ui-label mb-2 text-[var(--accent-vermilion-ink)]">
@@ -193,7 +214,7 @@ export function NoteQuickEditor({
         )}
         <div className="mb-3 flex items-start justify-between gap-3">
           <blockquote
-            className="ps-marginalia m-0 line-clamp-2 flex-1 border-l-[2.5px] pl-2.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]"
+            className="ps-prose m-0 line-clamp-2 flex-1 self-center border-l-[2.5px] pl-2.5 text-[14px] leading-relaxed text-[var(--ink-secondary)]"
             style={{ borderColor: swatchHex }}
           >
             {quoteText}
@@ -220,7 +241,7 @@ export function NoteQuickEditor({
           value={note}
           onChange={(e) => setNote(e.target.value)}
           placeholder={isCoReading ? "写下你的同读批注或想法…" : "写下这一刻的读书笔记…"}
-          className="ps-prose w-full resize-none rounded-[12px] border border-[var(--ps-border-card)] bg-[var(--bg-page)] p-3 text-[16px] leading-relaxed text-[var(--ink-primary)] focus-visible:border-[var(--border-control)] focus-visible:outline-2 focus-visible:outline-[var(--border-control)] focus-visible:outline-offset-2"
+          className="ps-prose w-full resize-none rounded-[var(--ps-radius-control)] border border-[var(--ps-border-card)] bg-[var(--bg-page)] p-3 text-[16px] leading-relaxed text-[var(--ink-primary)]"
         />
         <div
           className="mt-1 text-right ps-tabular text-[11px] text-[var(--ink-secondary)]"

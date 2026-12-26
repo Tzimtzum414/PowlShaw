@@ -26,7 +26,9 @@ fn validate_typography(patch: &V) -> Result<()> {
             }),
             "fontSizePx" => matches!(value.as_u64(), Some(13..=28)),
             "lineHeight" => value.as_f64().is_some_and(|v| (1.0..=3.0).contains(&v)),
+            "paragraphGap" => value.as_f64().is_some_and(|v| (0.0..=2.0).contains(&v)),
             "marginLevel" => matches!(value.as_str(), Some("compact" | "standard" | "wide")),
+            "marginPx" => value.as_f64().is_some_and(|v| (8.0..=64.0).contains(&v)),
             "layoutMode" => matches!(value.as_str(), Some("horizontal" | "vertical-rl")),
             "pageTurnAnimation" => {
                 matches!(value.as_str(), Some("cover" | "slide" | "none" | "scroll"))
@@ -436,6 +438,18 @@ mod tests {
             json!({"fontSizePx":20,"layoutMode":"vertical-rl"})
         );
         // Simulate a denial after each SQL mutation but before the final check.
+        for bad in [
+            json!({"paragraphGap":2.1}),
+            json!({"paragraphGap":"0.9"}),
+            json!({"marginLevel":"huge"}),
+            json!({"marginPx":7}),
+            json!({"marginPx":65}),
+        ] {
+            assert!(c.book_typography("b", Some(&bad)).is_err());
+        }
+        let spaced = c.book_typography("b", Some(&json!({"paragraphGap":0,"marginPx":31.5})))?;
+        assert_eq!(spaced["paragraphGap"], 0);
+        assert_eq!(spaced["marginPx"], 31.5);
         let original = c.book_typography("b", None)?;
         for (event, patch) in [("UPDATE", json!({"fontSizePx":21})), ("DELETE", V::Null)] {
             p.db.execute_batch(&format!(

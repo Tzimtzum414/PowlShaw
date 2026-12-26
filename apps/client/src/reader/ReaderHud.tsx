@@ -2,6 +2,7 @@ import { useRef, useState, type CSSProperties } from "react";
 import { Icon, type ClientIconName } from "@/components/primitives";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { ComicThumbnail } from "./ReaderComicView";
+import { useLeaveMotion } from "../lib/motion";
 import type { ReadingRestMinutes } from "./readingClock";
 
 export type ReaderDrawerKind = "toc" | "search" | "typography" | "notes" | "encoding";
@@ -22,6 +23,12 @@ export function excerptPrefix(text: string, limit: number) {
   }
   return text.slice(0, end);
 }
+
+const hudLeave = (y: string) => ({
+  to: { transform: `translate3d(0, ${y}, 0)`, opacity: 0 },
+  ms: 160,
+  ease: "ease-in",
+});
 
 interface HudProps {
   reader: UnifiedReaderViewProps;
@@ -222,6 +229,10 @@ export function ReaderHud(props: HudProps) {
     label: prefs.immersiveHideStatusBar ? "退出沉浸，显示状态栏" : "全屏沉浸，隐藏状态栏",
     run: () => onUpdatePrefs({ immersiveHideStatusBar: !prefs.immersiveHideStatusBar }),
   });
+  const top = useRef<HTMLElement | null>(null);
+  const bottom = useRef<HTMLElement | null>(null);
+  useLeaveMotion(top, () => hudLeave("-10px"), 39);
+  useLeaveMotion(bottom, () => hudLeave("10px"), 39);
   return (
     <>
       {menuOpen && (
@@ -232,7 +243,7 @@ export function ReaderHud(props: HudProps) {
           onClick={() => setMenu(false)}
         />
       )}
-      <header className="reader-hud reader-top ps-hud-top">
+      <header ref={top} className="reader-hud reader-top ps-hud-top">
         <button type="button" aria-label="返回书架" onClick={leave}>
           <Icon name="arrow-left" size={20} />
         </button>
@@ -305,7 +316,7 @@ export function ReaderHud(props: HudProps) {
           overallPercent={props.overallPercent ?? ((ordinal + 1) * 100) / chapters.length}
         />
       </header>
-      <footer className="reader-hud reader-bottom ps-hud-bottom">
+      <footer ref={bottom} className="reader-hud reader-bottom ps-hud-bottom">
         <div className="relative mx-auto max-w-[760px]">
           {backTitle !== undefined && (
             <button

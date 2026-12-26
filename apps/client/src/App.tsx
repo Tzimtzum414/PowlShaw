@@ -103,6 +103,7 @@ const PaperSwitcher = lazy(async () => {
           activeFont={fonts.find((font) => font.key === reader.prefs.fontKey) ?? fonts[0]!}
           page={page}
           setPage={setPage}
+          paragraphSpacing
           direction={null}
           setDirection={() => {}}
           close={close}
@@ -457,9 +458,10 @@ export function App() {
   const notify = useCallback((message: string, tone: ToastItem["tone"] = "neutral") => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3200);
+    window.setTimeout(
+      () => setToasts((prev) => prev.filter((item) => item.id !== id)),
+      tone !== "error" && message.length <= 10 ? 2000 : 3200,
+    );
   }, []);
 
   const { loadBookTypography, clearBookTypography, ...bookType } = useBookTypography(
