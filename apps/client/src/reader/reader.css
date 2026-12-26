@@ -187,6 +187,10 @@ html:has(.ps-reader-root) {
   font-size: inherit;
   line-height: inherit;
 }
+/* 固定按行宽折行。浏览器的 pretty 排法遇到行内标签会失效，划一条线整段就会重排。 */
+.reader-track .reader-paragraph p.ps-prose {
+  text-wrap: wrap;
+}
 /* 中文行末对齐到同一条竖线，左右留白相等。西文保持左对齐，免得词距忽大忽小。 */
 .reader-track[data-cjk] .reader-paragraph:not([data-poetry]) p.ps-prose {
   text-align: justify;
