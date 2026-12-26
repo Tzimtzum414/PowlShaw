@@ -8,6 +8,13 @@ import {
   type ReactNode,
 } from "react";
 import {
+  releaseVelocity,
+  rubberband,
+  settle,
+  useLeaveMotion,
+  type MotionSample,
+} from "../../lib/motion";
+import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
@@ -859,18 +866,7 @@ export function WarmDialog({
  * - `< 640px`: bottom sheet with 20px top radius & gentle 12% scrim so live paper stays visible.
  * - `>= 640px`: right-aligned 380px floating side panel.
  */
-export function WarmDrawer({
-  open,
-  onClose,
-  title,
-  headerLeft,
-  headerRight,
-  maxHeightClass = "max-h-[78dvh]",
-  scrimLight = false,
-  desktopFloating = false,
-  autoHeightDesktop = false,
-  children,
-}: Readonly<{
+type WarmDrawerProps = Readonly<{
   open: boolean;
   onClose: () => void;
   title: string;
@@ -881,7 +877,24 @@ export function WarmDrawer({
   desktopFloating?: boolean;
   autoHeightDesktop?: boolean;
   children: ReactNode;
-}>) {
+}>;
+
+export function WarmDrawer(props: WarmDrawerProps) {
+  return props.open ? <OpenDrawer {...props} /> : null;
+}
+
+function OpenDrawer({
+  open,
+  onClose,
+  title,
+  headerLeft,
+  headerRight,
+  maxHeightClass = "max-h-[78dvh]",
+  scrimLight = false,
+  desktopFloating = false,
+  autoHeightDesktop = false,
+  children,
+}: WarmDrawerProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const scrimRef = useRef<HTMLButtonElement | null>(null);
   const headingId = `ps-drawer-heading-${useId().replace(/:/g, "")}`;
@@ -890,15 +903,36 @@ export function WarmDrawer({
   const onCloseRef = useRef(onClose);
   const dragRef = useRef<{
     startY: number;
-    startTime: number;
     active: boolean;
     lastDy: number;
-  }>({
-    startY: 0,
-    startTime: 0,
-    active: false,
-    lastDy: 0,
-  });
+    velocity: number;
+    samples: MotionSample[];
+  }>({ startY: 0, active: false, lastDy: 0, velocity: 0, samples: [] });
+  useLeaveMotion(
+    scrimRef,
+    () => ({ to: { transform: "none", opacity: 0 }, ms: 220, ease: "ease-out" }),
+    49,
+  );
+  useLeaveMotion(
+    panelRef,
+    (panel) => {
+      if (window.innerWidth >= 640)
+        return {
+          to: { transform: "translate3d(28px, 0, 0)", opacity: 0 },
+          ms: 180,
+          ease: "cubic-bezier(0.32, 0.72, 0, 1)",
+        };
+      const rest = window.innerHeight - panel.getBoundingClientRect().top;
+      const { velocity } = dragRef.current;
+      return {
+        to: { transform: `translate3d(0, ${rest}px, 0)`, opacity: 1 },
+        ...(velocity > 0
+          ? settle(rest, velocity)
+          : { ms: 260, ease: "cubic-bezier(0.4, 0, 0.7, 1)" }),
+      };
+    },
+    49,
+  );
   onCloseRef.current = onClose;
 
   useEffect(() => {
@@ -1007,8 +1041,6 @@ export function WarmDrawer({
     };
   }, [headingId, open]);
 
-  if (!open) return null;
-
   const resetDragStyles = () => {
     const panel = panelRef.current;
     const scrim = scrimRef.current;
@@ -1062,9 +1094,10 @@ export function WarmDrawer({
             if ((e.target as HTMLElement).closest("button")) return;
             dragRef.current = {
               startY: e.clientY,
-              startTime: performance.now(),
               active: true,
               lastDy: 0,
+              velocity: 0,
+              samples: [],
             };
             panelRef.current?.setAttribute("data-dragging", "true");
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -1072,12 +1105,16 @@ export function WarmDrawer({
           onPointerMove={(e) => {
             if (!dragRef.current.active) return;
             const rawDy = e.clientY - dragRef.current.startY;
-            const dy = rawDy >= 0 ? rawDy : rawDy * 0.18;
+            const dy = rawDy >= 0 ? rawDy : rubberband(rawDy, 120);
             dragRef.current.lastDy = dy;
+            dragRef.current.samples = [
+              ...dragRef.current.samples.slice(-11),
+              { at: performance.now(), pos: e.clientY },
+            ];
             const panel = panelRef.current;
             const scrim = scrimRef.current;
             if (panel) {
-              panel.style.transform = `translate3d(0, ${Math.round(dy)}px, 0)`;
+              panel.style.transform = `translate3d(0, ${dy}px, 0)`;
             }
             if (scrim && panel) {
               const h = Math.max(180, panel.offsetHeight);
@@ -1094,13 +1131,15 @@ export function WarmDrawer({
               // ignore if capture already released
             }
             const dy = dragRef.current.lastDy;
-            const dt = Math.max(16, performance.now() - dragRef.current.startTime);
-            const velocity = dy / dt;
+            const velocity = releaseVelocity(dragRef.current.samples, performance.now());
             const panelH = panelRef.current?.offsetHeight ?? 320;
-            resetDragStyles();
-            if (dy > Math.min(120, panelH * 0.34) || (dy > 28 && velocity > 0.45)) {
+            // 按松手速度预估落点；往回推就留下。
+            if (dy > 0 && dy + velocity * 180 > Math.min(120, panelH * 0.34)) {
+              dragRef.current.velocity = Math.max(0.01, velocity);
               onClose();
-            }
+              // 关闭被拦下（例如还有未保存内容）时，面板回到原位。
+              window.setTimeout(resetDragStyles);
+            } else resetDragStyles();
           }}
           onPointerCancel={() => {
             if (!dragRef.current.active) return;
@@ -1228,6 +1267,57 @@ export interface ToastItem {
   readonly onAction?: () => void;
 }
 
+function ToastCard({
+  toast,
+  onDismiss,
+}: Readonly<{ toast: ToastItem; onDismiss: (id: string) => void }>) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useLeaveMotion(
+    ref,
+    () => ({ to: { transform: "translate3d(0, 4px, 0)", opacity: 0 }, ms: 160, ease: "ease-in" }),
+    60,
+  );
+  // 只报结果的提示很快就会消失，不占一整行，也不放关闭按钮。
+  if (!toast.actionLabel && toast.tone !== "error")
+    return (
+      <div ref={ref} className="ps-toast ps-toast-brief">
+        {toast.tone === "success" ? <Icon name="check" size={14} /> : null}
+        <span className="ps-ui-label text-[13px]">{toast.message}</span>
+      </div>
+    );
+  return (
+    <div
+      ref={ref}
+      className="ps-toast pointer-events-auto flex max-w-[420px] items-center gap-3 rounded-full border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] pr-1 pl-4 text-[13px] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)]"
+    >
+      {toast.tone === "error" ? (
+        <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-vermilion)]" />
+      ) : null}
+      <span className="ps-ui-label py-2 text-[13px]">{toast.message}</span>
+      {toast.actionLabel && toast.onAction ? (
+        <button
+          type="button"
+          onClick={() => {
+            toast.onAction?.();
+            onDismiss(toast.id);
+          }}
+          className="ps-ui-label min-h-11 border-0 bg-transparent p-0 text-[var(--accent-vermilion-ink)] underline underline-offset-2 cursor-pointer"
+        >
+          {toast.actionLabel}
+        </button>
+      ) : null}
+      <button
+        type="button"
+        aria-label={`关闭通知${toast.message}`}
+        onClick={() => onDismiss(toast.id)}
+        className="ps-touch-btn flex shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)]"
+      >
+        <Icon name="x" size={16} />
+      </button>
+    </div>
+  );
+}
+
 export function ToastViewport({
   toasts,
   onDismiss,
@@ -1245,37 +1335,7 @@ export function ToastViewport({
       className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+14px)] z-[60] flex flex-col items-center gap-2 px-4 sm:right-6 sm:bottom-6 sm:left-auto sm:items-end sm:px-0"
     >
       {toasts.map((toast) => (
-        <div
-          key={toast.id}
-          className="pointer-events-auto flex max-w-[420px] items-center gap-3 rounded-full border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] px-4 py-2.5 text-[13px] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)]"
-        >
-          {toast.tone === "error" ? (
-            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-vermilion)]" />
-          ) : toast.tone === "success" ? (
-            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--zone-salon-accent)]" />
-          ) : null}
-          <span className="ps-ui-label text-[13px]">{toast.message}</span>
-          {toast.actionLabel && toast.onAction ? (
-            <button
-              type="button"
-              onClick={() => {
-                toast.onAction?.();
-                onDismiss(toast.id);
-              }}
-              className="ps-ui-label border-0 bg-transparent p-0 text-[var(--accent-vermilion-ink)] underline underline-offset-2 cursor-pointer"
-            >
-              {toast.actionLabel}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            aria-label={`关闭通知${toast.message}`}
-            onClick={() => onDismiss(toast.id)}
-            className="ps-touch-btn flex shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)]"
-          >
-            <Icon name="x" size={16} />
-          </button>
-        </div>
+        <ToastCard key={toast.id} toast={toast} onDismiss={onDismiss} />
       ))}
     </div>
   );

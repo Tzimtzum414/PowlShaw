@@ -6,6 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type MouseEvent,
 } from "react";
+import { releaseVelocity, rubberband, settle, type MotionSample } from "../lib/motion";
 import { readingPoint, readingPercent } from "./reading-progress";
 import type { ReaderChapter } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
@@ -127,6 +128,8 @@ interface InputOptions extends ReaderScope {
   volume: boolean;
   oneHand: boolean;
   turn: (delta: -1 | 1) => void;
+  /** 前后都没有内容时，拖动改为带阻力。 */
+  atEdge?: (delta: -1 | 1) => boolean;
   back: () => void;
   toggle: () => void;
   search: () => void;
@@ -134,6 +137,9 @@ interface InputOptions extends ReaderScope {
   dismissSelection: () => boolean;
 }
 
+const surfaces = ".ps-reader-paginated-track, .ps-work-leaf";
+const offsetX = (surface: Element | null) =>
+  surface ? new DOMMatrixReadOnly(getComputedStyle(surface).transform).m41 : 0;
 const interactive =
   'button, a, input, select, textarea, [role=button], [data-reader-interactive], [contenteditable]:not([contenteditable="false"])';
 const modal = 'dialog[open], [aria-modal="true"]';
@@ -168,6 +174,7 @@ export function useReaderInputs(options: InputOptions) {
     volume,
     oneHand,
     turn,
+    atEdge,
     back,
     toggle,
     search,
@@ -178,10 +185,16 @@ export function useReaderInputs(options: InputOptions) {
     x: number;
     y: number;
     id: number;
-    time: number;
     locked: boolean;
+    /** 锁定方向时手指的位置，以及页面当时离静止位置还有多远。 */
+    from: number;
+    held: number;
+    offset: number;
+    edges: { back: boolean; ahead: boolean };
+    samples: MotionSample[];
   } | null>(null);
   const suppressClick = useRef(0);
+  const settling = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (!active) return;
     const keyDown = (e: KeyboardEvent) => {
@@ -233,17 +246,38 @@ export function useReaderInputs(options: InputOptions) {
     const drag = pointer.current;
     if (!drag || e.pointerId !== drag.id) return;
     pointer.current = null;
-    e.currentTarget.style.removeProperty("--reader-drag");
-    e.currentTarget.removeAttribute("data-dragging");
+    const root = e.currentTarget;
+    const velocity = drag.locked ? releaseVelocity(drag.samples, performance.now()) : 0;
+    // 按松手时的速度预估会停在哪里；往回拨就不翻。
+    const dx = e.clientX - drag.x;
+    const landing = dx + velocity * 180;
+    const delta = dx > 0 === rtl ? 1 : -1;
+    const turning =
+      active &&
+      drag.locked &&
+      !cancel &&
+      landing > 0 === dx > 0 &&
+      Math.abs(landing) > Math.min(84, window.innerWidth * 0.2) &&
+      !drag.edges[delta > 0 ? "ahead" : "back"];
+    if (drag.locked) {
+      const rest = turning ? Math.sign(dx) * root.clientWidth : 0;
+      const { ms, ease } = settle(
+        Math.abs(rest - drag.offset),
+        velocity * Math.sign(rest - drag.offset),
+      );
+      root.style.setProperty("--turn-ms", `${ms}ms`);
+      root.style.setProperty("--turn-ease", ease);
+      clearTimeout(settling.current);
+      settling.current = window.setTimeout(() => {
+        root.style.removeProperty("--turn-ms");
+        root.style.removeProperty("--turn-ease");
+      }, ms);
+    }
+    root.style.removeProperty("--reader-drag");
+    root.removeAttribute("data-dragging");
     if (!active || !drag.locked || cancel) return;
     suppressClick.current = performance.now() + 150;
-    const dx = e.clientX - drag.x,
-      velocity = Math.abs(dx) / Math.max(16, performance.now() - drag.time);
-    if (
-      Math.abs(dx) > Math.min(84, window.innerWidth * 0.2) ||
-      (Math.abs(dx) > 22 && velocity > 0.36)
-    )
-      turn(dx > 0 === rtl ? 1 : -1);
+    if (turning) turn(delta);
   }
   return {
     onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
@@ -262,8 +296,12 @@ export function useReaderInputs(options: InputOptions) {
         x: e.clientX,
         y: e.clientY,
         id: e.pointerId,
-        time: performance.now(),
         locked: false,
+        from: e.clientX,
+        held: 0,
+        offset: 0,
+        edges: { back: false, ahead: false },
+        samples: [],
       };
     },
     onPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
@@ -282,9 +320,20 @@ export function useReaderInputs(options: InputOptions) {
         if (Math.abs(dx) < 12 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
         drag.locked = true;
         e.currentTarget.setPointerCapture(e.pointerId);
+        // 翻页动画还没停就按住：从页面此刻的位置接着拖，不先跳到终点。
+        const surface = e.currentTarget.querySelector(surfaces);
+        const live = offsetX(surface);
         e.currentTarget.dataset.dragging = "true";
+        drag.held = live - offsetX(surface);
+        drag.from = e.clientX;
+        drag.edges = { back: !!atEdge?.(-1), ahead: !!atEdge?.(1) };
       }
-      e.currentTarget.style.setProperty("--reader-drag", `${dx}px`);
+      const moved = e.clientX - drag.from + drag.held;
+      drag.offset = drag.edges[moved > 0 === rtl ? "ahead" : "back"]
+        ? rubberband(moved, window.innerWidth)
+        : moved;
+      drag.samples = [...drag.samples.slice(-11), { at: performance.now(), pos: e.clientX }];
+      e.currentTarget.style.setProperty("--reader-drag", `${drag.offset}px`);
     },
     onPointerCancel: (e: ReactPointerEvent<HTMLDivElement>) => end(e, true),
     onPointerUp: (e: ReactPointerEvent<HTMLDivElement>) => end(e, false),

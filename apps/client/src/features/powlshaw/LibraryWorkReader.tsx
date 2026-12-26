@@ -424,6 +424,8 @@ function LibraryReaderSession(props: Props) {
     volume,
     oneHand: prefs.oneHandNextOnly,
     turn,
+    atEdge: (delta) =>
+      delta < 0 ? !prev && pages.getRatio() <= 0.001 : !next && pages.getRatio() >= 0.999,
     back,
     toggle: () => setHud((value) => !value),
     search: () => openPanel(multi || origin ? "toc" : "related"),

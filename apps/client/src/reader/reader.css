@@ -187,6 +187,10 @@ html:has(.ps-reader-root) {
   font-size: inherit;
   line-height: inherit;
 }
+/* 中文行末对齐到同一条竖线，左右留白相等。西文保持左对齐，免得词距忽大忽小。 */
+.reader-track[data-cjk] .reader-paragraph:not([data-poetry]) p.ps-prose {
+  text-align: justify;
+}
 .reader-paragraph mark {
   cursor: pointer;
   color: inherit;
@@ -420,7 +424,9 @@ html:has(.ps-reader-root) {
   overflow: auto;
   padding: 6px;
 }
+/* 外框 14px、内距 6px，里面的按钮取 8px 才是同心圆角。 */
 .reader-menu button {
+  border-radius: 8px;
   justify-content: start;
   width: 100%;
   gap: 12px;
@@ -544,12 +550,6 @@ html:has(.ps-reader-root) {
   border-color: var(--accent-vermilion);
   box-shadow: inset 0 0 0 1px var(--accent-vermilion);
 }
-.reader-type {
-  display: grid;
-  gap: 12px;
-  grid-template-columns: minmax(0, 1fr);
-}
-.reader-font {
 /* 带标题的一组选择共用一条浅底，选中的一格浮起来。 */
 .reader-stepper {
   display: flex;
@@ -628,9 +628,15 @@ html:has(.ps-reader-root) {
     outline: 2px solid Highlight;
   }
 }
-  text-align: start;
+.reader-type {
   --reader-groove: color-mix(in oklab, var(--ink-primary) 6%, var(--bg-sheet));
   --reader-raised: color-mix(in oklab, var(--ink-primary) var(--ps-raise), var(--bg-sheet));
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.reader-font {
+  text-align: start;
   padding: 8px 12px;
   min-width: 0;
 }
@@ -711,6 +717,51 @@ html:has(.ps-reader-root) {
   .reader-chip {
     min-width: 44px;
     min-height: 44px;
+  }
+}
+
+/* 按下去就有反应，不等松手。 */
+@media (prefers-reduced-motion: no-preference) {
+  .reader-hud button:not(.reader-scrubber-step),
+  .reader-font,
+  .reader-action {
+    transition: transform 120ms ease-out;
+  }
+  .reader-hud button:not(.reader-scrubber-step):enabled:active,
+  .reader-font:active,
+  .reader-action:enabled:active {
+    transform: scale(0.96);
+  }
+  .reader-menu {
+    transform-origin: calc(100% - 22px) 0;
+    transition:
+      opacity 140ms ease-out,
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .reader-note {
+    transition: transform 320ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  @starting-style {
+    .reader-menu {
+      opacity: 0;
+      transform: scale(0.94);
+    }
+    .reader-note {
+      transform: translate3d(0, 100%, 0);
+    }
+  }
+  @media (min-width: 640px) {
+    .reader-note {
+      transition:
+        opacity 160ms ease-out,
+        transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @starting-style {
+      .reader-note {
+        opacity: 0;
+        transform: translate3d(0, 10px, 0) scale(0.98);
+      }
+    }
   }
 }
 
@@ -859,11 +910,14 @@ html:has(.ps-reader-root) {
   .ps-dock-swatches > div {
     gap: 0;
   }
-  .ps-dock-swatches > div > span {
-    display: none;
-  }
 }
 /* Leave the colour and delete buttons reachable after consecutive saves. */
+body:has(.ps-reader-root) [data-toast-viewport] {
+  bottom: calc(var(--ps-safe-bottom, 0px) + 10px);
+}
+body:has(.reader-bottom:not([data-leaving])) [data-toast-viewport] {
+  bottom: calc(var(--ps-safe-bottom, 0px) + 134px);
+}
 body:has([data-selection-bottom]) [data-toast-viewport] {
   top: calc(var(--ps-safe-top, 0px) + 12px);
   bottom: auto;
@@ -906,51 +960,90 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
   opacity: 1;
 }
 .ps-reader-root .reader-note textarea:focus-visible {
-  outline: 2px solid var(--border-control);
-  outline-offset: 1px;
+  border-color: transparent;
+  outline: 1.5px solid var(--border-control);
+  outline-offset: -1px;
 }
 
 /* 划线。底色只包住字身，每行两端都收成圆角；行与行之间留出纸色。 */
+@property --mark-in {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
 .reader-mark {
   color: inherit;
   background: none;
 }
+/* 刚划下的这一条从纸色里渐渐显出来，选区退去时不会闪一下。 */
+@media (prefers-reduced-motion: no-preference) {
+  .reader-mark[data-fresh] {
+    animation: reader-mark-in 260ms ease-out;
+  }
+}
+@keyframes reader-mark-in {
+  from {
+    --mark-in: 0;
+  }
+}
 .reader-mark[data-color="red"] {
   --mark-stroke: var(--ps-mark-red);
+  --mark-wave: var(--ps-wave-red);
   --mark-hue: var(--ps-fill-red, var(--ps-mark-red));
 }
 .reader-mark[data-color="green"] {
   --mark-stroke: var(--ps-mark-green);
+  --mark-wave: var(--ps-wave-green);
   --mark-hue: var(--ps-fill-green, var(--ps-mark-green));
 }
 .reader-mark[data-color="yellow"] {
   --mark-stroke: var(--ps-mark-yellow);
+  --mark-wave: var(--ps-wave-yellow);
   --mark-hue: var(--ps-fill-yellow, var(--ps-mark-yellow));
 }
 .reader-mark[data-color="gray"] {
   --mark-stroke: var(--ps-mark-gray);
+  --mark-wave: var(--ps-wave-gray);
   --mark-hue: var(--ps-fill-gray, var(--ps-mark-gray));
 }
 .reader-mark:is([data-style="line"], [data-style="wave"]) {
-  text-decoration: underline solid var(--mark-stroke) max(1.5px, 0.08em);
+  text-decoration: underline solid
+    color-mix(in oklab, var(--mark-stroke) calc(100% * var(--mark-in)), transparent)
+    max(1.5px, 0.08em);
   text-underline-offset: 0.32em;
   text-decoration-skip-ink: none;
 }
+/* 浏览器自带的波浪线波长跟着粗细走，细了就碎。横排换成约一字一波的缓波，每行从行首重新
+   起笔；竖排和高对比模式仍用自带的线型。 */
 .reader-mark[data-style="wave"] {
   text-decoration-style: wavy;
   text-decoration-thickness: max(1.25px, 0.065em);
   text-underline-offset: 0.28em;
 }
+@media (forced-colors: none) {
+  .reader-frame:not([data-mode="vertical"]) .reader-mark[data-style="wave"] {
+    padding-block: 0.4em;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+    text-decoration: none;
+    background: var(--mark-wave) 0 calc(50% + var(--mark-shift, 0em) + 0.67em) / 0.96em 0.24em
+      repeat-x;
+  }
+}
 .reader-mark[data-style="fill"] {
   /* An opaque mix keeps the overlapping pieces seamless and the contrast independent of
      whatever is behind the paragraph. */
-  --fill: color-mix(in oklab, var(--mark-hue) var(--ps-fill-strength), var(--bg-sheet));
+  --fill: color-mix(
+    in oklab,
+    var(--mark-hue) calc(var(--ps-fill-strength) * var(--mark-in)),
+    var(--bg-sheet)
+  );
   --band: 1.2em;
   --round: 0.22em;
   --shift: var(--mark-shift, 0em);
   --near: calc(50% + var(--shift) - (var(--band) - var(--round)) / 2);
   --far: calc(50% + var(--shift) + (var(--band) - var(--round)) / 2);
-  --dot: var(--fill) calc(100% - 0.5px), transparent;
+  --dot: var(--fill) calc(100% - 0.25px), transparent calc(100% + 0.25px);
   /* Inline block padding paints without moving lines. Some fonts have boxes shorter than the band. */
   padding-block: 0.4em;
   -webkit-box-decoration-break: clone;
@@ -967,8 +1060,8 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
     var(--round) var(--round),
     var(--round) var(--round),
     var(--round) var(--round),
-    calc(100% - 2 * var(--round) + 1px) var(--band),
-    100% calc(var(--band) - 2 * var(--round) + 1px);
+    calc(100% - 2 * var(--round) + 2px) var(--band),
+    100% calc(var(--band) - 2 * var(--round) + 2px);
   background-repeat: no-repeat;
 }
 .reader-frame[data-mode="vertical"] .reader-mark[data-style="fill"] {
@@ -991,8 +1084,8 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
     var(--round) var(--round),
     var(--round) var(--round),
     var(--round) var(--round),
-    var(--band) calc(100% - 2 * var(--round) + 1px),
-    calc(var(--band) - 2 * var(--round) + 1px) 100%;
+    var(--band) calc(100% - 2 * var(--round) + 2px),
+    calc(var(--band) - 2 * var(--round) + 2px) 100%;
 }
 /* 同一条划线被脚注或重叠处切开时，接缝不收圆角。 */
 .reader-mark[data-joined] {

@@ -394,6 +394,12 @@ export function deriveEffectiveTheme(params: {
   ).theme;
 }
 
+/** 一个波长的缓波，首尾相接。背景图不能继承文字颜色，所以每种颜色各有一张。 */
+function wave(color: string) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 12" preserveAspectRatio="none"><path d="M-24 6q12-5.6 24 0t24 0 24 0 24 0" fill="none" stroke="${color}" stroke-width="4"/></svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+}
+
 export function getReadingSurfaceCssVars(
   palette: ReadingPaperSpec & { readonly grayMark: string },
 ): Record<string, string> {
@@ -412,5 +418,9 @@ export function getReadingSurfaceCssVars(
     "--ps-mark-green": palette.salonText,
     "--ps-mark-yellow": palette.yellowMark,
     "--ps-mark-gray": palette.grayMark,
+    "--ps-wave-red": wave(palette.redDisplay),
+    "--ps-wave-green": wave(palette.salonText),
+    "--ps-wave-yellow": wave(palette.yellowMark),
+    "--ps-wave-gray": wave(palette.grayMark),
   };
 }

@@ -663,6 +663,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     volume: prefs.volumeKeyTurn,
     oneHand: prefs.oneHandNextOnly,
     turn,
+    atEdge: (delta) =>
+      delta < 0
+        ? (before === undefined || before < 0) && viewport.current?.fraction() === (comic ? 1 : 0)
+        : comic && (after === undefined || after >= chapters.length),
     // The drawer and dialog primitives handle Escape themselves.
     back: () => {
       const dialog = document.querySelector('dialog[open], [aria-modal="true"]');
@@ -871,11 +875,11 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         {panel === "typography" ? (
           <ReaderTypographyDrawer
             reader={controls}
+            paragraphSpacing={!comic}
             page={typePage}
             setPage={setTypePage}
             fonts={fonts}
             activeFont={activeFont}
-            paragraphSpacing={!comic}
             readingFocusEnabled={readingFocusEnabled}
             onReadingFocusChange={setReadingFocusEnabled}
             resumeCue={resumeCue === "on"}

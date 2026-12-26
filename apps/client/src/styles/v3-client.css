@@ -741,6 +741,35 @@ dialog.ps-dialog:modal {
   }
 }
 
+.ps-toast {
+  opacity: 1;
+}
+.ps-toast-brief {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  max-width: min(420px, 100%);
+  padding: 6px 14px;
+  border-radius: 17px;
+  color: var(--bg-sheet);
+  background: var(--ink-primary);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.14);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ps-toast {
+    transition:
+      opacity 160ms ease-out,
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @starting-style {
+    .ps-toast {
+      opacity: 0;
+      transform: translate3d(0, 8px, 0);
+    }
+  }
+}
+
 /* Native sheet / drawer & HUD compositor-only entry transitions */
 .ps-sheet-scrim {
   opacity: 1;
@@ -758,7 +787,7 @@ dialog.ps-dialog:modal {
   transform: translate3d(0, 0, 0);
   opacity: 1;
   transition:
-    transform 300ms cubic-bezier(0.32, 0.72, 0, 1),
+    transform 340ms cubic-bezier(0.32, 0.72, 0, 1),
     opacity 200ms ease-out;
 }
 
@@ -769,8 +798,7 @@ dialog.ps-dialog:modal {
 @media (prefers-reduced-motion: no-preference) {
   @starting-style {
     .ps-sheet-panel {
-      transform: translate3d(0, 28px, 0);
-      opacity: 0;
+      transform: translate3d(0, 100%, 0);
     }
   }
 
@@ -844,12 +872,12 @@ dialog.ps-dialog:modal {
 }
 
 .ps-reader-paginated-track[data-turn-mode="slide"] {
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform var(--turn-ms, 260ms) var(--turn-ease, cubic-bezier(0.25, 0.8, 0.25, 1));
 }
 
 .ps-reader-paginated-track[data-turn-mode="cover"] {
   transition:
-    transform 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    transform var(--turn-ms, 220ms) var(--turn-ease, cubic-bezier(0.32, 0.72, 0, 1)),
     opacity 180ms ease-out;
 }
 

@@ -132,6 +132,7 @@ const Paragraph = memo(function Paragraph({
   const anchors = useMemo(() => new Map<string, HTMLElement>(), []);
   const slices = useMemo(() => sliceParagraphWithMarks(para.text, marks), [para.text, marks]);
   const hidden = para.hasHeimu && !revealed;
+  const [known] = useState(() => new Set(marks.map((mark) => mark.id)));
   const { segments, fallback } = useMemo(
     () =>
       segmentInlineFootnotes(
@@ -171,6 +172,7 @@ const Paragraph = memo(function Paragraph({
         data-color={primary.color}
         data-style={primary.style}
         data-joined={joined || undefined}
+        data-fresh={slice.marks.some((mark) => !known.has(mark.id)) || undefined}
         data-reader-interactive="true"
         onClick={(event) => {
           event.stopPropagation();
@@ -509,6 +511,10 @@ export function ReaderCanvas({
       ? first
       : undefined;
   const rich = useMemo(() => richChapter(chapter), [chapter]);
+  const cjk = useMemo(
+    () => chapter.paragraphs.some((para) => /[\u3400-\u9fff\u3040-\u30ff]{4}/.test(para.text)),
+    [chapter],
+  );
   const cue = useMemo(() => {
     const { resumed, paragraphIndex, startUtf16 = 0 } = position;
     if (!resumeCue || !resumed || (!paragraphIndex && !startUtf16)) return undefined;
@@ -638,6 +644,7 @@ export function ReaderCanvas({
             ref={track}
             data-turn-mode={paged ? prefs.pageTurnMode : undefined}
             data-reading-focus={readingFocusEnabled || undefined}
+            data-cjk={cjk || undefined}
             className={paged ? "reader-track ps-reader-paginated-track" : "reader-track"}
             style={{
               fontFamily,
