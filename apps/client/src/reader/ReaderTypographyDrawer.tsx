@@ -15,6 +15,7 @@ import type {
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import type { ComicDirection, ComicDisplay } from "./ReaderComicView";
 import { FontComparison } from "./FontComparison";
+import { LINE_HEIGHTS, MARGIN_LEVELS, MARGIN_PX, PARAGRAPH_GAPS, stepValue } from "./spacing";
 
 const fontString = (s: string) => JSON.stringify(s).replaceAll("<", "\\3c ");
 export function readingFonts(
@@ -59,6 +60,7 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
     usePublisherStyles,
     fontSizePx,
     lineHeight,
+    paragraphGap,
     marginPreset,
     writingDirection,
     pageTurnMode,
@@ -74,6 +76,7 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
       : {}),
     ...(fontSizePx !== undefined && { fontSizePx }),
     ...(lineHeight !== undefined && { lineHeight }),
+    ...(paragraphGap !== undefined && { paragraphGap }),
     ...(marginPreset !== undefined && { marginLevel: marginPreset }),
     ...(writingDirection !== undefined && { layoutMode: writingDirection }),
     ...(pageTurnMode !== undefined && { pageTurnAnimation: pageTurnMode }),
@@ -96,6 +99,8 @@ type Props = {
   onReadingFocusChange?: (enabled: boolean) => void;
   resumeCue?: boolean;
   onResumeCueChange?: (enabled: boolean) => void;
+  /** 只在能调段距的阅读页显示。 */
+  paragraphSpacing?: boolean;
   close: () => void;
 };
 
@@ -105,6 +110,43 @@ const modes = [
   ["none", "无动画"],
   ["scroll", "上下滚动"],
 ] as const;
+
+function Stepper({
+  label,
+  value,
+  lower,
+  higher,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  lower: number | undefined;
+  higher: number | undefined;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <div className="reader-stepper" role="group" aria-label={label}>
+      <span className="ps-ui-label">{label}</span>
+      <button
+        type="button"
+        aria-label={`减小${label}`}
+        disabled={lower === undefined}
+        onClick={() => lower !== undefined && onChange(lower)}
+      >
+        −
+      </button>
+      <output className="ps-tabular">{value}</output>
+      <button
+        type="button"
+        aria-label={`增大${label}`}
+        disabled={higher === undefined}
+        onClick={() => higher !== undefined && onChange(higher)}
+      >
+        +
+      </button>
+    </div>
+  );
+}
 
 function LayoutOptions({
   reader,
@@ -119,7 +161,7 @@ function LayoutOptions({
       {vertical ? (
         <p className="ps-ui-label">竖排时左右滚动</p>
       ) : (
-        <div className="reader-choices">
+        <div className="reader-choices" data-segmented>
           {direction
             ? (
                 [
@@ -351,6 +393,7 @@ export function ReaderTypographyDrawer(props: Props) {
   const local = reader.bookTypographyOverride != null && !!onUpdateBookTypography;
   const update = (patch: Partial<ReaderTypographyPrefs>) => updateTypography(reader, patch);
   const controls = { ...reader, onUpdatePrefs: update };
+  const margin = MARGIN_LEVELS.indexOf(prefs.marginPreset);
   const title = direction
     ? "漫画显示设置"
     : page === "fonts"
@@ -424,64 +467,36 @@ export function ReaderTypographyDrawer(props: Props) {
                 )}
               </div>
             )}
-            <div className="reader-choices">
-              <span className="ps-ui-label">字号</span>
-              <button
-                type="button"
-                aria-label="减小字号"
-                disabled={prefs.fontSizePx <= 13}
-                onClick={() => update({ fontSizePx: prefs.fontSizePx - 1 })}
-              >
-                A−
-              </button>
-              <output className="ps-tabular">{prefs.fontSizePx}</output>
-              <button
-                type="button"
-                aria-label="增大字号"
-                disabled={prefs.fontSizePx >= 28}
-                onClick={() => update({ fontSizePx: prefs.fontSizePx + 1 })}
-              >
-                A+
-              </button>
-            </div>
-            <div className="reader-choices">
-              <span className="ps-ui-label">行距</span>
-              {(
-                [
-                  [1.65, "紧凑"],
-                  [1.85, "标准"],
-                  [2.08, "宽松"],
-                ] as const
-              ).map(([lineHeight, label]) => (
-                <button
-                  type="button"
-                  key={lineHeight}
-                  aria-pressed={prefs.lineHeight === lineHeight}
-                  onClick={() => update({ lineHeight })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <div className="reader-choices">
-              <span className="ps-ui-label">边距</span>
-              {(
-                [
-                  ["compact", "窄"],
-                  ["standard", "适中"],
-                  ["wide", "宽"],
-                ] as const
-              ).map(([marginPreset, label]) => (
-                <button
-                  type="button"
-                  key={marginPreset}
-                  aria-pressed={prefs.marginPreset === marginPreset}
-                  onClick={() => update({ marginPreset })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <Stepper
+              label="字号"
+              value={String(prefs.fontSizePx)}
+              lower={prefs.fontSizePx > 13 ? prefs.fontSizePx - 1 : undefined}
+              higher={prefs.fontSizePx < 28 ? prefs.fontSizePx + 1 : undefined}
+              onChange={(fontSizePx) => update({ fontSizePx })}
+            />
+            <Stepper
+              label="行距"
+              value={`${prefs.lineHeight} 倍`}
+              lower={stepValue(LINE_HEIGHTS, prefs.lineHeight, -1)}
+              higher={stepValue(LINE_HEIGHTS, prefs.lineHeight, 1)}
+              onChange={(lineHeight) => update({ lineHeight })}
+            />
+            {props.paragraphSpacing && (
+              <Stepper
+                label="段距"
+                value={prefs.paragraphGap ? `${prefs.paragraphGap} 字` : "无"}
+                lower={stepValue(PARAGRAPH_GAPS, prefs.paragraphGap, -1)}
+                higher={stepValue(PARAGRAPH_GAPS, prefs.paragraphGap, 1)}
+                onChange={(paragraphGap) => update({ paragraphGap })}
+              />
+            )}
+            <Stepper
+              label="边距"
+              value={String(MARGIN_PX[prefs.marginPreset])}
+              lower={margin > 0 ? margin - 1 : undefined}
+              higher={margin < MARGIN_LEVELS.length - 1 ? margin + 1 : undefined}
+              onChange={(index) => update({ marginPreset: MARGIN_LEVELS[index]! })}
+            />
             {props.onReadingFocusChange && (
               <WarmSwitch
                 label="突出当前段"

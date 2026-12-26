@@ -144,7 +144,7 @@ html:has(.ps-reader-root) {
   break-after: avoid-column;
 }
 .reader-paragraph {
-  margin-block-end: 0.9em;
+  margin-block-end: var(--reader-paragraph-gap, 0.9em);
   border-radius: 4px;
 }
 .reader-track[data-reading-focus="true"] .reader-paragraph {
@@ -550,7 +550,87 @@ html:has(.ps-reader-root) {
   grid-template-columns: minmax(0, 1fr);
 }
 .reader-font {
+/* 带标题的一组选择共用一条浅底，选中的一格浮起来。 */
+.reader-stepper {
+  display: flex;
+  align-items: center;
+}
+.reader-choices:is(:has(> .ps-ui-label), [data-segmented]) {
+  gap: 0;
+  flex-wrap: nowrap;
+}
+.reader-stepper > .ps-ui-label,
+.reader-choices > .ps-ui-label {
+  flex: 0 0 auto;
+  min-width: 48px;
+  padding-inline-end: 12px;
+}
+.reader-stepper > :not(.ps-ui-label),
+.reader-choices:is(:has(> .ps-ui-label), [data-segmented]) > button {
+  position: relative;
+  z-index: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--ink-primary);
+  background: var(--reader-groove);
+}
+.reader-stepper > output {
+  flex: 1;
+  font: 500 14px/1 var(--font-ui);
+}
+.reader-stepper > button {
+  flex: 0 0 64px;
+  padding: 0;
+  cursor: pointer;
+  font: 500 18px/1 var(--font-ui);
+}
+.reader-type .reader-stepper > button:disabled {
+  background: var(--reader-groove);
+  color: color-mix(in oklab, var(--ink-secondary) 55%, transparent);
+}
+.reader-stepper > .ps-ui-label + *,
+.reader-choices > .ps-ui-label + button,
+.reader-choices[data-segmented] > button:first-child {
+  border-start-start-radius: 12px;
+  border-end-start-radius: 12px;
+}
+.reader-stepper > :last-child,
+.reader-choices:is(:has(> .ps-ui-label), [data-segmented]) > button:last-child {
+  border-start-end-radius: 12px;
+  border-end-end-radius: 12px;
+}
+.reader-stepper > button::before,
+.reader-choices:is(:has(> .ps-ui-label), [data-segmented]) > button::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 4px;
+  border-radius: 8px;
+}
+.reader-choices:is(:has(> .ps-ui-label), [data-segmented]) > button[aria-pressed="true"] {
+  color: var(--accent-vermilion-ink);
+}
+.reader-choices:is(:has(> .ps-ui-label), [data-segmented]) > button[aria-pressed="true"]::before {
+  background: var(--reader-raised);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.16);
+}
+.reader-stepper > button:enabled:active::before {
+  background: var(--reader-raised);
+}
+@media (forced-colors: active) {
+  .reader-choices:is(:has(> .ps-ui-label), [data-segmented]) > button[aria-pressed="true"]::before {
+    outline: 2px solid Highlight;
+  }
+}
   text-align: start;
+  --reader-groove: color-mix(in oklab, var(--ink-primary) 6%, var(--bg-sheet));
+  --reader-raised: color-mix(in oklab, var(--ink-primary) var(--ps-raise), var(--bg-sheet));
   padding: 8px 12px;
   min-width: 0;
 }

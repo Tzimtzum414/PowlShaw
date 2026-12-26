@@ -12,6 +12,7 @@ import {
   type Ref,
 } from "react";
 import { ReaderFilament } from "./ReaderHud";
+import { MARGIN_PX } from "./spacing";
 import { Fleuron } from "@/components/primitives";
 import { opticalFontSize, type ReadingFontPreset } from "@/lib/v3-tokens";
 import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
@@ -593,9 +594,9 @@ export function ReaderCanvas({
     };
   }, [chapter, marks, onSelect, track]);
 
-  const margin = { compact: 18, standard: 26, wide: 40 }[prefs.marginPreset];
   const style = {
-    "--reader-margin": `${margin}px`,
+    "--reader-margin": `${MARGIN_PX[prefs.marginPreset]}px`,
+    "--reader-paragraph-gap": `${prefs.paragraphGap}em`,
     "--reader-edge": bubbles.length && !vertical ? "44px" : "0px",
     "--reader-gap": `${columnGap}px`,
     "--ps-reader-font": fontFamily,

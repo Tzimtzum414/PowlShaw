@@ -61,7 +61,7 @@ fn defaults(k: &str) -> V {
             json!({"themePreference":"system","interfacePaper":"washi","paperMist":true,"largeText":false})
         }
         "typography" => {
-            json!({"fontSizePx":18,"lineHeight":1.85,"marginPreset":"standard","fontKey":"default","usePublisherStyles":false,"dayPaper":"warm","nightPaper":"obsidian","extraDim":0,"pageTurnMode":"cover","writingDirection":"horizontal","twoColumnDesktop":true,"oneHandNextOnly":false,"showHeaderFooterMeta":true,"immersiveHideStatusBar":false,"volumeKeyTurn":false,"defaultHighlightStyle":"fill"})
+            json!({"fontSizePx":18,"lineHeight":1.85,"paragraphGap":0.9,"marginPreset":"standard","fontKey":"default","usePublisherStyles":false,"dayPaper":"warm","nightPaper":"obsidian","extraDim":0,"pageTurnMode":"cover","writingDirection":"horizontal","twoColumnDesktop":true,"oneHandNextOnly":false,"showHeaderFooterMeta":true,"immersiveHideStatusBar":false,"volumeKeyTurn":false,"defaultHighlightStyle":"fill"})
         }
         _ => {
             json!({"enabled":false,"hasPin":false,"biometricEnabled":false,"biometricSupported":false,"idleLockSeconds":300,"privacyMaskOnBackground":false,"hideTitleInShortcuts":false})

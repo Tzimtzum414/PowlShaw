@@ -24,6 +24,7 @@ import {
   type TypographyPage,
 } from "@/reader/ReaderTypographyDrawer";
 import { readerKeyBlocked, useReaderInputs } from "@/reader/ReaderNavigation";
+import { MARGIN_PX } from "@/reader/spacing";
 import "@/reader/reader.css";
 import { control, Feedback } from "../coreading/CommunityControls";
 import type { PowlshawSpaceViewProps } from "./PowlshawSpaceView";
@@ -247,7 +248,7 @@ function LibraryReaderSession(props: Props) {
     "--leaf-size":
       opticalFontSize(prefs.fontSizePx, prefs.usePublisherStyles ? 1 : font.opticalScale) + "px",
     "--leaf-leading": prefs.lineHeight,
-    "--leaf-margin": { compact: 16, standard: 26, wide: 40 }[prefs.marginPreset] + "px",
+    "--leaf-margin": { ...MARGIN_PX, compact: 16 }[prefs.marginPreset] + "px",
     colorScheme: dark ? "dark" : "light",
   } as CSSProperties;
   const pages = useLibraryPages(work, initial, prefs, font.cssFamily, () => {

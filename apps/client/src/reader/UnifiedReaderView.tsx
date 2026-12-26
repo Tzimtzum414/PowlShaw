@@ -317,6 +317,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         "usePublisherStyles" in patch ||
         "fontSizePx" in patch ||
         "lineHeight" in patch ||
+        "paragraphGap" in patch ||
         "marginPreset" in patch ||
         "twoColumnDesktop" in patch ||
         "pageTurnMode" in patch ||
@@ -874,6 +875,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             setPage={setTypePage}
             fonts={fonts}
             activeFont={activeFont}
+            paragraphSpacing={!comic}
             readingFocusEnabled={readingFocusEnabled}
             onReadingFocusChange={setReadingFocusEnabled}
             resumeCue={resumeCue === "on"}

@@ -180,6 +180,7 @@ export function useReaderLayout({
     prefs.fontKey,
     prefs.pageTurnMode,
     prefs.lineHeight,
+    prefs.paragraphGap,
     prefs.marginPreset,
     typography,
     onPositionChange,

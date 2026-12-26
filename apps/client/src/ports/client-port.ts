@@ -60,6 +60,7 @@ export const DEFAULT_APPEARANCE_PREFS: AppearancePrefs = {
 export const DEFAULT_TYPOGRAPHY_PREFS: ReaderTypographyPrefs = {
   fontSizePx: 18,
   lineHeight: 1.85,
+  paragraphGap: 0.9,
   marginPreset: "standard",
   fontKey: "default",
   usePublisherStyles: false,
@@ -734,7 +735,9 @@ function previewTypography(
       /^(default|genryumin|fangsong|wenkai|system_sans|system_serif)$/.test(v),
     fontSizePx: (v) => typeof v === "number" && Number.isInteger(v) && v >= 13 && v <= 28,
     lineHeight: (v) => typeof v === "number" && v >= 1 && v <= 3,
-    marginLevel: (v) => v === "compact" || v === "standard" || v === "wide",
+    paragraphGap: (v) => typeof v === "number" && v >= 0 && v <= 2,
+    marginLevel: (v) =>
+      typeof v === "string" && /^(narrowest|compact|snug|standard|roomy|wide|widest)$/.test(v),
     layoutMode: (v) => v === "horizontal" || v === "vertical-rl",
     pageTurnAnimation: (v) => v === "cover" || v === "slide" || v === "none" || v === "scroll",
     spreadColumns: (v) => v === 1 || v === 2,
