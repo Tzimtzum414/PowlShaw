@@ -12,7 +12,7 @@ import {
   type Ref,
 } from "react";
 import { ReaderFilament } from "./ReaderHud";
-import { MARGIN_PX } from "./spacing";
+import { marginOf } from "./spacing";
 import { Fleuron } from "@/components/primitives";
 import { opticalFontSize, type ReadingFontPreset } from "@/lib/v3-tokens";
 import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
@@ -471,12 +471,18 @@ export function ReaderCanvas({
     prefs.fontSizePx,
     prefs.usePublisherStyles ? 1 : activeFont.opticalScale,
   );
+  const cjk = useMemo(
+    () => chapter.paragraphs.some((para) => /[\u3400-\u9fff\u3040-\u30ff]{4}/.test(para.text)),
+    [chapter],
+  );
   const { frame, track, paged, vertical, layout, focus } = useReaderLayout({
     prefs,
     position,
     chapter,
     viewport,
     onPositionChange,
+    fontSize,
+    cjk,
     typography: `${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
   });
   useMarkShift(track, fontFamily);
@@ -511,10 +517,6 @@ export function ReaderCanvas({
       ? first
       : undefined;
   const rich = useMemo(() => richChapter(chapter), [chapter]);
-  const cjk = useMemo(
-    () => chapter.paragraphs.some((para) => /[\u3400-\u9fff\u3040-\u30ff]{4}/.test(para.text)),
-    [chapter],
-  );
   const cue = useMemo(() => {
     const { resumed, paragraphIndex, startUtf16 = 0 } = position;
     if (!resumeCue || !resumed || (!paragraphIndex && !startUtf16)) return undefined;
@@ -601,9 +603,10 @@ export function ReaderCanvas({
   }, [chapter, marks, onSelect, track]);
 
   const style = {
-    "--reader-margin": `${MARGIN_PX[prefs.marginPreset]}px`,
+    "--reader-margin": `${marginOf(prefs)}px`,
     "--reader-paragraph-gap": `${prefs.paragraphGap}em`,
-    "--reader-edge": bubbles.length && !vertical ? "44px" : "0px",
+    "--reader-edge": bubbles.length && !vertical ? "calc(44px + 0.25em)" : "0px",
+    "--reader-em": `${fontSize}px`,
     "--reader-gap": `${columnGap}px`,
     "--ps-reader-font": fontFamily,
     fontSize,
@@ -648,7 +651,7 @@ export function ReaderCanvas({
             className={paged ? "reader-track ps-reader-paginated-track" : "reader-track"}
             style={{
               fontFamily,
-              lineHeight: prefs.lineHeight,
+              lineHeight: "var(--reader-leading)",
               ...(paged
                 ? {
                     transform: `translate3d(calc(${-layout.page * layout.stride}px + var(--reader-drag, 0px)), 0, 0)`,

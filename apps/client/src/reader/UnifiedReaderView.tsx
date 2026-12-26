@@ -242,7 +242,9 @@ function BubbleDraftSession({ children }: { children: ReactNode }) {
 
 function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   // The shell supplies the effective preferences, including pending book edits.
-  const { book, chapters, prefs, isDark, onChromeSync } = reader;
+  const { book, chapters, isDark, onChromeSync } = reader;
+  const [draft, setDraft] = useState<Partial<ReaderTypographyPrefs> | null>(null);
+  const prefs = useMemo(() => ({ ...reader.prefs, ...draft }), [reader.prefs, draft]);
   const comic = book.format === "CBZ" || book.format === "ZIP";
   const fonts = useMemo(() => readingFonts(reader.customFonts), [reader.customFonts]);
   const activeFont = fonts.find((font) => font.key === prefs.fontKey) ?? fonts[0]!;
@@ -301,6 +303,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   // The native status bar follows preferences. Browser fullscreen also needs a user gesture.
   const controls = {
     ...reader,
+    prefs,
     ...(reader.onUpdateBookTypography && {
       async onUpdateBookTypography(patch: BookTypographyOverride | null) {
         if (!patch || Object.keys(patch).length) beforeReflow();
@@ -318,7 +321,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         "fontSizePx" in patch ||
         "lineHeight" in patch ||
         "paragraphGap" in patch ||
-        "marginPreset" in patch ||
+        "marginPx" in patch ||
         "twoColumnDesktop" in patch ||
         "pageTurnMode" in patch ||
         "writingDirection" in patch
@@ -876,6 +879,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           <ReaderTypographyDrawer
             reader={controls}
             paragraphSpacing={!comic}
+            onPreview={(patch) => {
+              if (patch) beforeReflow();
+              setDraft(patch);
+            }}
             page={typePage}
             setPage={setTypePage}
             fonts={fonts}

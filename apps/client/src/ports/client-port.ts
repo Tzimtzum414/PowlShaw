@@ -62,6 +62,7 @@ export const DEFAULT_TYPOGRAPHY_PREFS: ReaderTypographyPrefs = {
   lineHeight: 1.85,
   paragraphGap: 0.9,
   marginPreset: "standard",
+  marginPx: 0,
   fontKey: "default",
   usePublisherStyles: false,
   dayPaper: "warm",
@@ -736,8 +737,8 @@ function previewTypography(
     fontSizePx: (v) => typeof v === "number" && Number.isInteger(v) && v >= 13 && v <= 28,
     lineHeight: (v) => typeof v === "number" && v >= 1 && v <= 3,
     paragraphGap: (v) => typeof v === "number" && v >= 0 && v <= 2,
-    marginLevel: (v) =>
-      typeof v === "string" && /^(narrowest|compact|snug|standard|roomy|wide|widest)$/.test(v),
+    marginLevel: (v) => typeof v === "string" && /^(compact|standard|wide)$/.test(v),
+    marginPx: (v) => typeof v === "number" && v >= 8 && v <= 64,
     layoutMode: (v) => v === "horizontal" || v === "vertical-rl",
     pageTurnAnimation: (v) => v === "cover" || v === "slide" || v === "none" || v === "scroll",
     spreadColumns: (v) => v === 1 || v === 2,

@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { releaseVelocity, rubberband, settle } from "../apps/client/src/lib/motion";
+import type { ReaderTypographyPrefs } from "../apps/client/src/ports/types";
 import {
-  LINE_HEIGHTS,
-  MARGIN_LEVELS,
-  MARGIN_PX,
-  PARAGRAPH_GAPS,
-  stepValue,
+  linePitch,
+  marginOf,
+  matchingPreset,
+  snapToPreset,
+  SPACING_PRESETS,
+  SPACING_RANGE,
 } from "../apps/client/src/reader/spacing";
 
 describe("reader gesture motion", () => {
@@ -39,19 +41,42 @@ describe("reader gesture motion", () => {
   });
 });
 
-describe("reader spacing steps", () => {
-  it("keeps every previously stored value on a step", () => {
-    for (const value of [1.65, 1.85, 2.08]) expect(LINE_HEIGHTS).toContain(value);
-    expect(MARGIN_PX).toMatchObject({ compact: 18, standard: 26, wide: 40 });
-    expect(PARAGRAPH_GAPS).toContain(0.9);
+describe("reader spacing", () => {
+  const prefs = {
+    lineHeight: 1.85,
+    paragraphGap: 0.9,
+    marginPreset: "standard",
+    marginPx: 0,
+  } as ReaderTypographyPrefs;
+
+  it("opens on the standard preset and keeps older margin choices", () => {
+    expect(matchingPreset(prefs)?.label).toBe("标准");
+    expect(marginOf({ ...prefs, marginPreset: "wide" })).toBe(40);
+    expect(marginOf({ ...prefs, marginPreset: "wide", marginPx: 20 })).toBe(20);
+    expect(matchingPreset({ ...prefs, lineHeight: 2.08 })).toBeUndefined();
   });
 
-  it("moves to the nearest neighbour and stops at both ends", () => {
-    expect(stepValue(LINE_HEIGHTS, 1.85, 1)).toBe(1.95);
-    expect(stepValue(LINE_HEIGHTS, 1.9, -1)).toBe(1.85);
-    expect(stepValue(PARAGRAPH_GAPS, 0, -1)).toBeUndefined();
-    expect(stepValue(PARAGRAPH_GAPS, 1.8, 1)).toBeUndefined();
-    const widths = MARGIN_LEVELS.map((level) => MARGIN_PX[level]);
-    expect(widths).toEqual([...widths].sort((a, b) => a - b));
+  it("orders the presets and keeps them inside every slider", () => {
+    for (const field of ["lineHeight", "paragraphGap", "marginPx"] as const) {
+      const values = SPACING_PRESETS.map((preset) => preset[field]);
+      expect(values).toEqual([...values].sort((a, b) => a - b));
+      expect(values[0]).toBeGreaterThan(SPACING_RANGE[field].min);
+      expect(values.at(-1)).toBeLessThan(SPACING_RANGE[field].max);
+    }
+  });
+
+  it("settles on a nearby preset without swallowing the values between", () => {
+    expect(snapToPreset("lineHeight", 1.86)).toBe(1.85);
+    expect(snapToPreset("lineHeight", 1.78)).toBe(1.78);
+    expect(snapToPreset("marginPx", 30)).toBe(30);
+  });
+
+  it("opens long lines, closes short ones and gives Latin text less leading", () => {
+    const at = (chars: number, cjk = true) => linePitch(1.85, 18, { chars, cjk, dpr: 2 });
+    expect(at(19)).toBe(33.5);
+    expect(at(37)).toBeGreaterThan(at(19));
+    expect(at(11)).toBeLessThan(at(19));
+    expect(at(19, false)).toBeLessThan(at(19));
+    expect((at(30) * 2) % 1).toBe(0);
   });
 });

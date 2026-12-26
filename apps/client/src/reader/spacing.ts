@@ -1,22 +1,54 @@
 import type { ReaderTypographyPrefs } from "@/ports/types";
 
-export const LINE_HEIGHTS = [1.45, 1.55, 1.65, 1.75, 1.85, 1.95, 2.08, 2.2, 2.35] as const;
-/** 段间空白，单位为字。 */
-export const PARAGRAPH_GAPS = [0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8] as const;
-export const MARGIN_PX: Readonly<Record<ReaderTypographyPrefs["marginPreset"], number>> = {
-  narrowest: 12,
-  compact: 18,
-  snug: 22,
-  standard: 26,
-  roomy: 33,
-  wide: 40,
-  widest: 52,
-};
-export const MARGIN_LEVELS = Object.keys(MARGIN_PX) as ReaderTypographyPrefs["marginPreset"][];
+type Spacing = Pick<ReaderTypographyPrefs, "lineHeight" | "paragraphGap" | "marginPx">;
 
-/** 从当前值往上或往下取最近的一档；旧版存下的中间值也能接着调。到头时返回 undefined。 */
-export function stepValue(steps: readonly number[], current: number, direction: 1 | -1) {
-  return direction > 0
-    ? steps.find((value) => value > current + 1e-6)
-    : steps.findLast((value) => value < current - 1e-6);
+/** 三档都同时设好行距、段距（字）、边距（px），行间空白在字高的 0.7 到 1 倍之间。 */
+export const SPACING_PRESETS: readonly (Spacing & { readonly label: string })[] = [
+  { label: "紧凑", lineHeight: 1.7, paragraphGap: 0.5, marginPx: 20 },
+  { label: "标准", lineHeight: 1.85, paragraphGap: 0.9, marginPx: 26 },
+  { label: "宽松", lineHeight: 2, paragraphGap: 1.2, marginPx: 34 },
+];
+export const SPACING_RANGE = {
+  lineHeight: { min: 1.5, max: 2.2, step: 0.01 },
+  paragraphGap: { min: 0, max: 1.6, step: 0.05 },
+  marginPx: { min: 12, max: 48, step: 1 },
+} as const;
+
+const LEGACY_MARGIN = { compact: 18, standard: 26, wide: 40 } as const;
+/** 没单独调过边距时，沿用旧版存下的档位。 */
+export function marginOf(prefs: Pick<ReaderTypographyPrefs, "marginPx" | "marginPreset">) {
+  return prefs.marginPx || LEGACY_MARGIN[prefs.marginPreset];
+}
+
+export function matchingPreset(prefs: ReaderTypographyPrefs) {
+  return SPACING_PRESETS.find(
+    (preset) =>
+      Math.abs(preset.lineHeight - prefs.lineHeight) < 0.001 &&
+      Math.abs(preset.paragraphGap - prefs.paragraphGap) < 0.001 &&
+      preset.marginPx === marginOf(prefs),
+  );
+}
+
+/** 拖到某一档附近时轻轻吸住，方便回到推荐值。 */
+export function snapToPreset(field: keyof Spacing, value: number) {
+  const { min, max } = SPACING_RANGE[field];
+  const near = SPACING_PRESETS.find(
+    (preset) => Math.abs(preset[field] - value) <= (max - min) * 0.018,
+  );
+  return near ? near[field] : value;
+}
+
+/**
+ * 一行的高度（px）。行越长，视线换行时越容易串行，所以宽屏自动放开一点，窄行收一点。
+ * 西文字母矮、行间本来就空，同一档要比中文收四分之一字。
+ * 按字号而不是字体的实际大小算，换字体时行距不会跟着跳；取整到物理像素，每行等高。
+ */
+export function linePitch(
+  lineHeight: number,
+  fontSizePx: number,
+  { chars, cjk, dpr = 1 }: { chars: number; cjk: boolean; dpr?: number },
+) {
+  const shift = Math.min(0.1, Math.max(-0.05, (chars - 19) * 0.005));
+  const ratio = Math.max(cjk ? 1.45 : 1.35, lineHeight + shift - (cjk ? 0 : 0.25));
+  return Math.round(fontSizePx * ratio * dpr) / dpr;
 }

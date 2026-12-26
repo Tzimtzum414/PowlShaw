@@ -70,22 +70,58 @@ html:has(.ps-reader-root) {
   --reader-inset-top: calc(var(--reader-top) + clamp(12px, 3dvh, 36px));
   --reader-inset-bottom: calc(var(--reader-bottom) + 46px);
   --reader-folio-edge: max(var(--reader-margin), var(--reader-edge));
+  --reader-side: var(--reader-folio-edge);
+  /* 行长上限随边距走，宽屏上调边距也看得出变化。 */
+  --reader-cap: calc(
+    clamp(30 * var(--reader-em), 39 * var(--reader-em), 680px) + (26px - var(--reader-margin)) * 5
+  );
+}
+/* 正文宽度取整数个字：每行正好排满，不用把字拉开去凑右边线。
+   再宽的边距也至少留十个字，再窄也离屏幕边十像素。末尾的半像素是给取整误差留的。 */
+@supports (width: round(down, 1px, 1px)) {
+  .reader-canvas {
+    --reader-avail: (100% - var(--reader-left) - var(--reader-right));
+    --reader-text: round(
+      down,
+      min(
+        max(var(--reader-avail) - 2 * var(--reader-folio-edge), 10 * var(--reader-em)) + 0.5 *
+          var(--reader-em),
+        var(--reader-avail) - 20px
+      ),
+      var(--reader-em)
+    );
+    --reader-side: calc((var(--reader-avail) - var(--reader-text) - 0.5px) / 2);
+  }
 }
 .reader-frame {
   position: absolute;
-  inset: var(--reader-inset-top)
-    calc(var(--reader-right) + max(var(--reader-margin), var(--reader-edge)))
-    var(--reader-inset-bottom)
-    calc(var(--reader-left) + max(var(--reader-margin), var(--reader-edge)));
+  inset: var(--reader-inset-top) calc(var(--reader-right) + var(--reader-side))
+    var(--reader-inset-bottom) calc(var(--reader-left) + var(--reader-side));
   overflow: auto;
   overscroll-behavior: contain;
 }
 .reader-measure {
   margin-inline: auto;
-  width: min(100%, clamp(30em, 39em, 680px));
+  width: min(100%, var(--reader-cap));
 }
 .reader-frame[data-spread] .reader-measure {
-  width: min(100%, calc(1360px + var(--reader-gap)));
+  width: min(100%, calc(2 * var(--reader-cap) + var(--reader-gap)));
+}
+@supports (width: round(nearest, 1px, 1px)) {
+  .reader-measure {
+    width: min(100%, calc(round(nearest, var(--reader-cap), var(--reader-em)) + 0.5px));
+  }
+  .reader-frame[data-spread] .reader-measure {
+    width: calc(
+      2 *
+        round(
+          down,
+          (min(100%, 2 * var(--reader-cap) + var(--reader-gap)) - var(--reader-gap)) / 2,
+          var(--reader-em)
+        ) +
+        var(--reader-gap) + 1px
+    );
+  }
 }
 .reader-frame[data-mode="paged"] {
   overflow: clip;
@@ -277,6 +313,13 @@ html:has(.ps-reader-root) {
   user-select: none;
   opacity: 1;
   visibility: visible;
+}
+/* 手机上页眉页脚和正文的左右边线对齐。 */
+@media (max-width: 639px) {
+  .reader-running {
+    left: calc(var(--reader-left) + var(--reader-side));
+    right: calc(var(--reader-right) + var(--reader-side));
+  }
 }
 .reader-running[aria-hidden="true"] {
   opacity: 0;
@@ -639,6 +682,112 @@ html:has(.ps-reader-root) {
   gap: 12px;
   grid-template-columns: minmax(0, 1fr);
 }
+.reader-tune {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+}
+.reader-tune[data-open] {
+  grid-template-rows: 1fr;
+  visibility: visible;
+}
+.reader-tune > div {
+  min-height: 0;
+  overflow: hidden;
+}
+[data-adjusting] .reader-tune > div {
+  overflow: visible;
+}
+.reader-slider {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+}
+.reader-slider:first-child {
+  margin-top: 8px;
+}
+.reader-slider > .ps-ui-label {
+  flex: 0 0 48px;
+}
+.reader-slider > output {
+  flex: 0 0 56px;
+  text-align: end;
+  font: 500 14px/1 var(--font-ui);
+  color: var(--ink-primary);
+}
+.reader-slider-track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+/* 三个小刻度是三档推荐值的位置；滑块中心的行程比轨道两头各短半个滑块。 */
+.reader-slider-track i {
+  position: absolute;
+  top: calc(50% + 14px);
+  left: calc(11px + (100% - 22px) * var(--at));
+  width: 3px;
+  height: 3px;
+  margin-left: -1.5px;
+  border-radius: 50%;
+  background: var(--ink-secondary);
+  opacity: 0.55;
+  pointer-events: none;
+}
+.reader-slider .ps-range {
+  touch-action: pan-y;
+}
+.reader-slider .ps-range::-webkit-slider-thumb {
+  width: 22px;
+  height: 22px;
+  margin-top: -9.5px;
+}
+.reader-slider .ps-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 639px) {
+  [data-adjusting] .ps-sheet-scrim {
+    opacity: 0;
+  }
+  [data-adjusting] .ps-sheet-panel {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  [data-adjusting] .ps-sheet-panel > :first-child,
+  [data-adjusting] .reader-type > :not(.reader-spacing),
+  [data-adjusting] .reader-spacing > .reader-choices,
+  [data-adjusting] .reader-slider:not([data-active]) {
+    opacity: 0;
+  }
+  [data-adjusting] .reader-slider[data-active] {
+    border-radius: 14px;
+    background: var(--bg-sheet);
+    box-shadow:
+      0 0 0 8px var(--bg-sheet),
+      0 0 0 9px var(--reader-rule),
+      0 8px 24px 8px rgb(0 0 0 / 0.12);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .reader-tune {
+    transition:
+      grid-template-rows 260ms cubic-bezier(0.32, 0.72, 0, 1),
+      visibility 260ms;
+  }
+  .ps-sheet-panel:has(.reader-spacing):not([data-dragging]) {
+    transition:
+      transform 340ms cubic-bezier(0.32, 0.72, 0, 1),
+      opacity 200ms ease-out,
+      background-color 180ms ease-out;
+  }
+  .ps-sheet-panel:has(.reader-spacing) > :first-child,
+  .reader-type > *,
+  .reader-spacing > .reader-choices,
+  .reader-slider {
+    transition: opacity 180ms ease-out;
+  }
+}
 .reader-font {
   text-align: start;
   padding: 8px 12px;
@@ -820,10 +969,6 @@ html:has(.ps-reader-root) {
     --reader-inset-top: calc(var(--reader-top) + clamp(20px, 5.5dvh, 76px));
     --reader-inset-bottom: calc(var(--reader-bottom) + clamp(52px, 8dvh, 96px));
     --reader-folio-edge: calc(var(--reader-margin) + clamp(28px, 3vw, 52px));
-  }
-  .reader-canvas .reader-frame {
-    left: calc(var(--reader-left) + var(--reader-folio-edge));
-    right: calc(var(--reader-right) + var(--reader-folio-edge));
   }
   [data-pane-pinned] .reader-canvas {
     --reader-folio-edge: min(

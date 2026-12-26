@@ -15,7 +15,7 @@ import type {
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import type { ComicDirection, ComicDisplay } from "./ReaderComicView";
 import { FontComparison } from "./FontComparison";
-import { LINE_HEIGHTS, MARGIN_LEVELS, MARGIN_PX, PARAGRAPH_GAPS, stepValue } from "./spacing";
+import { SpacingControls } from "./SpacingControls";
 
 const fontString = (s: string) => JSON.stringify(s).replaceAll("<", "\\3c ");
 export function readingFonts(
@@ -61,7 +61,7 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
     fontSizePx,
     lineHeight,
     paragraphGap,
-    marginPreset,
+    marginPx,
     writingDirection,
     pageTurnMode,
     twoColumnDesktop,
@@ -77,7 +77,7 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
     ...(fontSizePx !== undefined && { fontSizePx }),
     ...(lineHeight !== undefined && { lineHeight }),
     ...(paragraphGap !== undefined && { paragraphGap }),
-    ...(marginPreset !== undefined && { marginLevel: marginPreset }),
+    ...(marginPx !== undefined && { marginPx }),
     ...(writingDirection !== undefined && { layoutMode: writingDirection }),
     ...(pageTurnMode !== undefined && { pageTurnAnimation: pageTurnMode }),
     ...(twoColumnDesktop !== undefined && { spreadColumns: twoColumnDesktop ? 2 : 1 }),
@@ -101,6 +101,8 @@ type Props = {
   onResumeCueChange?: (enabled: boolean) => void;
   /** 只在能调段距的阅读页显示。 */
   paragraphSpacing?: boolean;
+  /** 拖动间距时先让正文跟着变，松手再保存；传 null 表示结束。 */
+  onPreview?: (patch: Partial<ReaderTypographyPrefs> | null) => void;
   close: () => void;
 };
 
@@ -389,11 +391,16 @@ function FontList({
 
 export function ReaderTypographyDrawer(props: Props) {
   const { reader, page, setPage, direction, close, activeFont } = props;
-  const { isDark, prefs, onToggleDark, onUpdateBookTypography, bookTypographyError } = reader;
+  const { isDark, onToggleDark, onUpdateBookTypography, bookTypographyError } = reader;
+  const [draft, setDraft] = useState<Partial<ReaderTypographyPrefs> | null>(null);
+  const prefs = { ...reader.prefs, ...draft };
+  const preview = (patch: Partial<ReaderTypographyPrefs> | null) => {
+    setDraft(patch);
+    props.onPreview?.(patch);
+  };
   const local = reader.bookTypographyOverride != null && !!onUpdateBookTypography;
   const update = (patch: Partial<ReaderTypographyPrefs>) => updateTypography(reader, patch);
   const controls = { ...reader, onUpdatePrefs: update };
-  const margin = MARGIN_LEVELS.indexOf(prefs.marginPreset);
   const title = direction
     ? "漫画显示设置"
     : page === "fonts"
@@ -474,28 +481,15 @@ export function ReaderTypographyDrawer(props: Props) {
               higher={prefs.fontSizePx < 28 ? prefs.fontSizePx + 1 : undefined}
               onChange={(fontSizePx) => update({ fontSizePx })}
             />
-            <Stepper
-              label="行距"
-              value={`${prefs.lineHeight} 倍`}
-              lower={stepValue(LINE_HEIGHTS, prefs.lineHeight, -1)}
-              higher={stepValue(LINE_HEIGHTS, prefs.lineHeight, 1)}
-              onChange={(lineHeight) => update({ lineHeight })}
-            />
-            {props.paragraphSpacing && (
-              <Stepper
-                label="段距"
-                value={prefs.paragraphGap ? `${prefs.paragraphGap} 字` : "无"}
-                lower={stepValue(PARAGRAPH_GAPS, prefs.paragraphGap, -1)}
-                higher={stepValue(PARAGRAPH_GAPS, prefs.paragraphGap, 1)}
-                onChange={(paragraphGap) => update({ paragraphGap })}
-              />
-            )}
-            <Stepper
-              label="边距"
-              value={String(MARGIN_PX[prefs.marginPreset])}
-              lower={margin > 0 ? margin - 1 : undefined}
-              higher={margin < MARGIN_LEVELS.length - 1 ? margin + 1 : undefined}
-              onChange={(index) => update({ marginPreset: MARGIN_LEVELS[index]! })}
+            <SpacingControls
+              prefs={prefs}
+              paragraphs={!!props.paragraphSpacing}
+              live={!!props.onPreview}
+              onPreview={preview}
+              onCommit={(patch) => {
+                update(patch);
+                preview(null);
+              }}
             />
             {props.onReadingFocusChange && (
               <WarmSwitch

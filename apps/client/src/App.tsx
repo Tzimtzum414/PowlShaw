@@ -103,6 +103,7 @@ const PaperSwitcher = lazy(async () => {
           activeFont={fonts.find((font) => font.key === reader.prefs.fontKey) ?? fonts[0]!}
           page={page}
           setPage={setPage}
+          paragraphSpacing
           direction={null}
           setDirection={() => {}}
           close={close}

@@ -125,6 +125,7 @@ export function useLibraryPages(
     prefs.twoColumnDesktop,
     prefs.lineHeight,
     prefs.marginPreset,
+    prefs.marginPx,
     prefs.fontSizePx,
     prefs.usePublisherStyles,
     font,

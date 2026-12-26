@@ -187,8 +187,9 @@ export interface ReaderTypographyPrefs {
   readonly lineHeight: number;
   /** 段间空白，单位为字。 */
   readonly paragraphGap: number;
-  readonly marginPreset:
-    "narrowest" | "compact" | "snug" | "standard" | "roomy" | "wide" | "widest";
+  /** 旧版的三档边距；marginPx 为 0 时才用它。 */
+  readonly marginPreset: "compact" | "standard" | "wide";
+  readonly marginPx: number;
   readonly fontKey: string;
   readonly usePublisherStyles: boolean;
   readonly dayPaper: DayReadingPaper;
@@ -211,6 +212,7 @@ export interface BookTypographyOverride {
   readonly lineHeight?: number;
   readonly paragraphGap?: number;
   readonly marginLevel?: ReaderTypographyPrefs["marginPreset"];
+  readonly marginPx?: number;
   readonly layoutMode?: WritingDirection;
   readonly pageTurnAnimation?: PageTurnMode;
   readonly spreadColumns?: 1 | 2;
