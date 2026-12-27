@@ -37,7 +37,10 @@ type Options = {
   showComicDisplay: () => void;
   showWishes: () => void;
   showNotes: () => void;
+  showSettings?: () => void;
 };
+
+const TAB_SHORTCUTS: readonly PrimaryTab[] = ["shelf", "coreading", "powlshaw", "profile"];
 
 export function useAppCommands(options: Options) {
   const { activeBook, books, chapters, marks, readerKey } = options;
@@ -47,8 +50,20 @@ export function useAppCommands(options: Options) {
   );
   const shortcut = useEffectEvent((event: KeyboardEvent) => {
     const modified = event.ctrlKey || event.metaKey;
+    const keyLower = event.key.toLowerCase();
     const help = !modified && (event.key === "?" || event.key === "？");
-    if (!help && !(modified && !event.shiftKey && event.key.toLowerCase() === "k")) return;
+    const paletteKey = modified && !event.shiftKey && keyLower === "k";
+    const tabDigit =
+      modified && !event.shiftKey && !activeBook && /^[1-4]$/.test(event.key)
+        ? Number(event.key) - 1
+        : -1;
+    const settingsKey =
+      modified &&
+      !event.shiftKey &&
+      !activeBook &&
+      event.key === "," &&
+      Boolean(options.showSettings);
+    if (!help && !paletteKey && tabDigit < 0 && !settingsKey) return;
     if (
       event.defaultPrevented ||
       event.isComposing ||
@@ -67,6 +82,15 @@ export function useAppCommands(options: Options) {
     )
       return;
     event.preventDefault();
+    if (tabDigit >= 0) {
+      const targetTab = TAB_SHORTCUTS[tabDigit];
+      if (targetTab) options.selectTab(targetTab);
+      return;
+    }
+    if (settingsKey) {
+      options.showSettings?.();
+      return;
+    }
     setStartInShortcuts(help);
     options.openSearch();
   });
@@ -92,6 +116,16 @@ export function useAppCommands(options: Options) {
     { id: "open-shelf", label: "打开书架", onSelect: () => options.selectTab("shelf") },
     { id: "open-wishes", label: "打开想读", onSelect: options.showWishes },
     { id: "open-notes", label: "打开全部笔记", keywords: ["划线"], onSelect: options.showNotes },
+    ...(options.showSettings
+      ? [
+          {
+            id: "open-settings",
+            label: "打开设置",
+            keywords: ["外观", "字体", "存储"],
+            onSelect: options.showSettings,
+          },
+        ]
+      : []),
   ];
 
   function navigate(book: ShelfBook, target?: OpenTarget) {

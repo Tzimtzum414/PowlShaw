@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { WarmDialog } from "@/components/primitives";
+import { formatShortcut } from "@/ports/client-port";
 import type { ReaderHighlightMark, SearchHit, ShelfBook } from "@/ports/types";
 import {
   buildPaletteSections,
@@ -72,24 +73,30 @@ function HighlightedText({ text, term }: Readonly<{ text: string; term: string }
   );
 }
 
-const generalShortcuts = [
-  ["搜索与快捷操作", "Ctrl + K / ⌘ + K"],
-  ["快捷键", "?"],
-  ["选择搜索结果", "↑ ↓"],
-  ["打开所选结果", "Enter"],
-  ["关闭弹窗", "Esc"],
-] as const;
+function getGeneralShortcuts(): readonly (readonly [string, string])[] {
+  return [
+    ["搜索与快捷操作", formatShortcut("K")],
+    ["切换书架 / 共读 / 破晓 / 我的", `${formatShortcut("1")} – 4`],
+    ["打开设置", formatShortcut(",")],
+    ["快捷键", "?"],
+    ["选择搜索结果", "↑ ↓"],
+    ["打开所选结果", "Enter"],
+    ["关闭弹窗", "Esc"],
+  ];
+}
 
-const readerShortcuts = [
-  ["上一页", "Page Up"],
-  ["下一页", "Page Down"],
-  ["按阅读方向翻页", "← →"],
-  ["前进", "空格"],
-  ["后退", "Shift + 空格"],
-  ["查找", "Ctrl + F / ⌘ + F"],
-  ["添加书签", "Ctrl + D / ⌘ + D"],
-  ["返回", "Esc"],
-] as const;
+function getReaderShortcuts(): readonly (readonly [string, string])[] {
+  return [
+    ["上一页", "Page Up"],
+    ["下一页", "Page Down"],
+    ["按阅读方向翻页", "← →"],
+    ["前进", "空格"],
+    ["后退", "Shift + 空格"],
+    ["查找", formatShortcut("F")],
+    ["添加书签", formatShortcut("D")],
+    ["返回", "Esc"],
+  ];
+}
 
 function ShortcutList({ rows }: { rows: readonly (readonly [string, string])[] }) {
   return (
@@ -512,13 +519,13 @@ export function CommandPalette({
       </div>
       {showShortcuts ? (
         <>
-          <ShortcutList rows={generalShortcuts} />
+          <ShortcutList rows={getGeneralShortcuts()} />
           {readerActive && (
             <>
               <h3 className="ps-ui-label mt-5 mb-1 text-[13px] text-[var(--ink-secondary)]">
                 阅读时
               </h3>
-              <ShortcutList rows={readerShortcuts} />
+              <ShortcutList rows={getReaderShortcuts()} />
             </>
           )}
         </>

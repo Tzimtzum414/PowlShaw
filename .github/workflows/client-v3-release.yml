@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 3.0.5)"
+        description: "Release version without leading v (e.g. 3.0.6)"
         required: false
-        default: "3.0.5"
+        default: "3.0.6"
       platform:
         description: "Target platform(s)"
         type: choice
@@ -179,6 +179,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - name: Cache Cargo registry and dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
       - name: Install Android NDK 29 & Build Tools 36
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
@@ -320,6 +328,14 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
       - shell: pwsh
         run: |
           pnpm install --frozen-lockfile
@@ -353,7 +369,7 @@ jobs:
     needs: [prepare, gates]
     if: needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos'
     runs-on: ${{ needs.prepare.outputs.macos_runner }}
-    timeout-minutes: 40
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -366,6 +382,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Cache Cargo registry and dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
       - run: pnpm install --frozen-lockfile
       - name: Build separate Apple Silicon and Intel apps and verify Zero-Demo
         env:
@@ -407,6 +431,14 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
       - name: Install Linux WebKitGTK & Packaging Dependencies
         run: |
           sudo apt-get update
@@ -434,7 +466,7 @@ jobs:
     needs: [prepare, gates]
     if: needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'ios'
     runs-on: ${{ needs.prepare.outputs.macos_runner }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       pnpm_config_enable_global_virtual_store: "false"
       pnpm_config_verify_deps_before_run: "false"
@@ -450,6 +482,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Cache Cargo registry and dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
       - run: pnpm install --frozen-lockfile
       - name: Build Client Dist & Unsigned iOS IPA
         env:
@@ -603,16 +643,30 @@ jobs:
           fi
           LC_ALL=C sort -k2 SHA256SUMS.txt > release-assets/SHA256SUMS.txt
 
+          # Only describe exact, versioned filenames in the merged inventory.
+          node <<'NODE' > install-notes.md
+          const sums = require('node:fs').readFileSync('release-assets/SHA256SUMS.txt', 'utf8');
+          const files = new Set([...sums.matchAll(/^[a-f0-9]{64}  (.+)$/gim)].map(match => match[1]));
+          function note(suffix, platform, instructions) {
+            const filename = `PowlShaw-v${process.env.VERSION}-${suffix}`;
+            if (files.has(filename)) console.log(`- **${platform}** \`${filename}\` ${instructions}`);
+          }
+          note('android-arm64-release.apk', 'Android ARM64', '现代手机优先选择此正式签名包，支持 16 KiB 页对齐和覆盖升级。');
+          note('android-release.apk', 'Android 通用包', '架构不确定时选择此正式签名包，支持 16 KiB 页对齐和覆盖升级。');
+          note('android-release.aab', 'Android 应用商店', '仅供商店分发。');
+          note('windows-x64-setup.exe', 'Windows x64', '运行 NSIS 安装程序。');
+          note('linux-amd64.deb', 'Linux amd64', '使用系统软件包管理器安装。');
+          note('macos-arm64.zip', 'macOS Apple Silicon', '解压后将应用移入「应用程序」。');
+          note('macos-x64.zip', 'macOS Intel', '解压后将应用移入「应用程序」。');
+          note('ios-unsigned.ipa', 'iOS / iPadOS', '未签名 IPA，需使用 AltStore、SideStore 或 Sideloadly 签名侧载。');
+          NODE
+
           cat <<EOF > release-notes.md
           ## 破晓 PowlShaw 全平台阅读器 v${VERSION}（Tauri v2）
 
           - **线上站点**：\`https://powlshaw.com\`
           - **应用包名**：\`com.powlshaw.app\`
-          - **Android 签名状态**：正式签名（16 KiB 页对齐），可直接覆盖升级 \`v0.3.0\`（自动清零旧版演示书并脱锚保留真实笔记）
-          - **iOS 构建状态**：未签名 IPA，需使用 AltStore / SideStore / Sideloadly / TrollStore 签名侧载
-          - **Android 安装** 现代手机优先下载 \`PowlShaw-v${VERSION}-android-arm64-release.apk\`。架构不确定或不兼容时使用通用包 \`PowlShaw-v${VERSION}-android-release.apk\`。\`PowlShaw-v${VERSION}-android-release.aab\` 供应用商店分发。
-          - **macOS 安装** Apple Silicon 请选择 \`PowlShaw-v${VERSION}-macos-arm64.zip\`，Intel 请选择 \`PowlShaw-v${VERSION}-macos-x64.zip\`。
-          - **其他桌面端** Windows x64（NSIS 安装包）、Linux amd64（DEB）
+          $(cat install-notes.md)
 
           ### 核心更新亮点（v${VERSION}）
           $(node -e 'const r = require("./apps/web/src/config/mobile-releases/" + process.env.VERSION + ".json"); for (const line of r.highlights) console.log("- " + line)')

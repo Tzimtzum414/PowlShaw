@@ -201,10 +201,12 @@ export function CoReadingView(props: CoReadingViewProps) {
   useBackHandler(mode === "choose", closeComposer);
   return (
     <div className="mx-auto w-full min-w-0 max-w-[980px] px-4 pt-3 pb-8 sm:px-7">
-      <div className="@container sticky top-[var(--ps-safe-top)] z-20 mb-3 bg-[var(--bg-page)]">
+      <div className="@container sticky top-[var(--ps-shell-sticky-top)] z-20 mb-3 bg-[var(--bg-page)]">
         <TopProgressThread active={refreshing} />
         <header className="grid h-[56px] grid-cols-[minmax(0,1fr)_auto_minmax(88px,1fr)] items-center border-0!">
-          <h1 className="ps-display-title m-0 text-[22px] leading-none whitespace-nowrap">共读</h1>
+          <h1 className="ps-display-title m-0 text-[25px] leading-none tracking-[0.02em] whitespace-nowrap lg:text-[28px]">
+            共读
+          </h1>
           <div className="w-[clamp(104px,100cqi_-_176px,140px)] sm:w-[176px]">
             <SlidingSegmentedControl
               variant="flat"

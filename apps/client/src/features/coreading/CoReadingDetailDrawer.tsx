@@ -1,10 +1,19 @@
-import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   EmptyPlate,
   Fleuron,
   Icon,
   MoonWindowAvatar,
   SlidingSegmentedControl,
+  Stamp,
   WarmDialog,
   WarmDrawer,
   WarmSwitch,
@@ -26,15 +35,7 @@ import {
   useReadingAction,
 } from "./CoReadingBook";
 import type { CoReadingViewProps } from "./CoReadingView";
-import {
-  control,
-  Feedback,
-  field,
-  pill,
-  RetryBanner,
-  selected,
-  usePendingAction,
-} from "./CommunityControls";
+import { control, Feedback, field, RetryBanner, usePendingAction } from "./CommunityControls";
 import { EssayBody, parseEssayBlocks, type EssayBlock } from "./EssayBody";
 
 type ChapterInfo = { title: string; bubbleCount?: number } & (
@@ -174,6 +175,9 @@ function BookDetail({
 }: DetailProps & { shelf: (ShelfBook & { chapters?: readonly ChapterInfo[] }) | undefined }) {
   const [section, setSection] = useState<"overview" | "contents" | "matrix" | "essays">("overview");
   const [overlay, setOverlay] = useState<Overlay | null>(null);
+  const drawerContent = useRef<HTMLDivElement>(null);
+  const composeButton = useRef<HTMLButtonElement>(null);
+  const returnPoint = useRef<{ scrollTop: number; essayId: string | null } | null>(null);
   const [saved, setSaved] = useState<Essay[]>([]);
   const [draftWarning, setDraftWarning] = useState("");
   const checkSession = appView.isLoggedIn && !!appView.onCheckSession;
@@ -187,11 +191,9 @@ function BookDetail({
   );
   const view =
     session.result.state === "ready" ? { ...appView, session: session.result.data } : appView;
-  const matrixEnabled =
-    section === "matrix" &&
-    view.isLoggedIn &&
-    view.session?.authenticated !== false &&
-    book.enrolled;
+  // BookDetail is keyed by book and account. Keep this request alive across tabs
+  // so the contents and progress views share the same reader counts.
+  const matrixEnabled = view.isLoggedIn && view.session?.authenticated !== false && book.enrolled;
   const matrix = useDetailRequest(() => view.onLoadMatrix(book.id), matrixEnabled);
   const list = useDetailRequest(() => view.onLoadEssays(book.id), section === "essays");
   // Keep only chapter labels while the drawer is open. Switching tabs should
@@ -210,16 +212,50 @@ function BookDetail({
     },
     !!localId && section === "contents",
   );
-  const essays: readonly Essay[] =
-    list.result.state === "ready"
-      ? [...saved, ...list.result.data.filter((e) => !saved.some((s) => s.id === e.id))]
-      : saved;
-  const ownershipKnown = !checkSession || session.result.state === "ready";
+  const fetched = list.result.state === "ready" ? list.result.data : [];
+  // Revisions stay in their original row so the restored focus remains in view.
+  const essays: readonly Essay[] = [
+    ...saved.filter((item) => !fetched.some((e) => e.id === item.id)),
+    ...fetched.map((item) => saved.find((e) => e.id === item.id) ?? item),
+  ];
+  const [lastCount, setLastCount] = useState(0);
+  const essayCount = Math.max(
+    book.essayCount,
+    list.result.state === "ready" ? essays.length : lastCount,
+  );
+  useEffect(() => {
+    if (list.result.state === "ready") setLastCount(essays.length);
+  }, [list.result.state, essays.length]);
+  const ownershipKnown =
+    !view.isLoggedIn ||
+    (list.result.state === "ready" && (!checkSession || session.result.state === "ready"));
   const mine = ownershipKnown ? essays.find((item) => ownsEssay(item, view)) : undefined;
+  function openChild(child: Overlay) {
+    const viewport = drawerContent.current?.closest(".ps-drawer-scroll");
+    returnPoint.current = {
+      scrollTop: viewport?.scrollTop ?? 0,
+      essayId: child.mode === "read" ? child.essay.id : null,
+    };
+    setOverlay(child);
+  }
+  // WarmDrawer unmounts its children while closed. Restore after it opens its
+  // dialog, retaining the original row even when the reader leads to editing.
+  useLayoutEffect(() => {
+    const point = returnPoint.current;
+    const content = drawerContent.current;
+    if (overlay || !point || !content) return;
+    returnPoint.current = null;
+    const viewport = content.closest(".ps-drawer-scroll");
+    if (viewport) viewport.scrollTop = point.scrollTop;
+    const row =
+      point.essayId &&
+      content.querySelector<HTMLButtonElement>(`[data-essay-id="${CSS.escape(point.essayId)}"]`);
+    (row || composeButton.current)?.focus({ preventScroll: true });
+  }, [overlay]);
   function compose() {
     if (!view.isLoggedIn) return view.onRequireLogin();
     if (!ownershipKnown) return;
-    setOverlay({ mode: "compose", essay: mine ?? null });
+    openChild({ mode: "compose", essay: mine ?? null });
   }
   const closeChild = () => setOverlay(null);
   useBackHandler(!overlay, onClose);
@@ -227,62 +263,87 @@ function BookDetail({
     <>
       <WarmDrawer
         open={!overlay}
+        presentation="reading"
         onClose={onClose}
         title={book.title}
         mobileHeight="browse"
         maxHeightClass="max-h-[88dvh]"
       >
-        <div className="space-y-4 pb-2">
-          <SlidingSegmentedControl
-            ariaLabel="共读详情"
-            variant="flat"
-            options={
-              [
-                { value: "overview", label: "简介" },
-                { value: "contents", label: "目录" },
-                { value: "matrix", label: "共读进度" },
-                { value: "essays", label: "长评" },
-              ] as const
-            }
-            value={section}
-            onChange={(value) => {
-              if (
-                value === "overview" ||
-                value === "contents" ||
-                value === "matrix" ||
-                value === "essays"
-              )
-                setSection(value);
-            }}
-          />
+        <div ref={drawerContent} className="space-y-5 pb-3">
+          <div className="border-b border-[var(--border-hair)]">
+            <SlidingSegmentedControl
+              ariaLabel="共读详情"
+              variant="flat"
+              options={
+                [
+                  { value: "overview", label: "简介" },
+                  { value: "contents", label: "目录" },
+                  { value: "matrix", label: "共读进度" },
+                  {
+                    value: "essays",
+                    label: essayCount > 0 ? `长评 · ${essayCount}` : "长评",
+                  },
+                ] as const
+              }
+              value={section}
+              onChange={(value) => {
+                if (
+                  value === "overview" ||
+                  value === "contents" ||
+                  value === "matrix" ||
+                  value === "essays"
+                )
+                  setSection(value);
+              }}
+            />
+          </div>
           {(section === "overview" || section === "contents") && (
-            <p className="ps-ui-label my-0 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+            <p className="ps-marginalia my-0 border-l-2 border-[var(--border-hair)] pl-3 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
               默认显示他人批注，可在阅读页按书隐藏。
             </p>
           )}
-          <div key={section} className="ps-tab-fade space-y-4">
+          <div key={section} className="ps-tab-fade space-y-5">
             {section === "overview" && (
               <>
-                <div className="@container">
-                  <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2 [overflow-wrap:anywhere]">
+                <div className="@container ps-double-rule pt-5">
+                  <div className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-4 gap-y-3 [overflow-wrap:anywhere] sm:gap-x-5">
                     <div className="@min-[336px]:row-span-2">
                       <CoReadingCover book={book} {...(shelf ? { shelf } : {})} eager />
                     </div>
                     <div className="min-w-0">
-                      <p className="ps-ui-label my-1 text-[13px] text-[var(--ink-secondary)]">
+                      <div className="mb-1 flex flex-wrap items-center gap-2">
+                        {book.editionNo && (
+                          <span className="ps-tabular text-[12px] text-[var(--ink-muted)]">
+                            {book.editionNo}
+                          </span>
+                        )}
+                        <Stamp tone={book.status === "concluded" ? "neutral" : "vermilion"}>
+                          {book.status === "concluded"
+                            ? "已结营"
+                            : book.enrolled
+                              ? "共读进行中"
+                              : "开放报名"}
+                        </Stamp>
+                      </div>
+                      <p className="ps-marginalia my-1 text-[15px] text-[var(--ink-primary)]">
                         {book.author}
                       </p>
                       <BookMetadata book={book} shelf={shelf} />
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 @max-[336px]:col-span-full">
+                    <div className="flex flex-wrap items-center gap-2 pt-1 @max-[336px]:col-span-full">
                       <BookActions book={book} shelf={shelf} view={view} onBeforeOpen={onClose} />
                     </div>
                   </div>
                 </div>
                 {book.description && (
-                  <p className="ps-prose whitespace-pre-wrap text-[15px] leading-[1.85] text-[var(--ink-secondary)]">
-                    {book.description}
-                  </p>
+                  <section className="ps-double-rule pt-4">
+                    <h3 className="ps-ui-label m-0 mb-2.5 text-[12px] tracking-[0.08em] text-[var(--ink-muted)]">
+                      书目导读
+                    </h3>
+                    <p className="ps-prose m-0 whitespace-pre-wrap text-[15.5px] leading-[1.9] text-[var(--ink-secondary)]">
+                      {book.description}
+                    </p>
+                  </section>
                 )}
               </>
             )}
@@ -294,11 +355,7 @@ function BookDetail({
                 chapters={localId && local.result.state === "ready" ? local.result.data : metadata}
                 book={book}
                 shelf={shelf}
-                matrix={
-                  view.isLoggedIn && view.session?.authenticated !== false && book.enrolled
-                    ? matrix.result
-                    : { state: "loading" }
-                }
+                matrix={matrixEnabled ? matrix.result : { state: "loading" }}
                 view={view}
                 onClose={onClose}
               />
@@ -307,9 +364,22 @@ function BookDetail({
               (matrixEnabled ? (
                 <RequestStatus state={matrix.result.state} name="共读进度" reload={matrix.reload} />
               ) : (
-                <Feedback>
-                  {!view.isLoggedIn ? "登录后可查看共读进度。" : "报名后可查看共读进度。"}
-                </Feedback>
+                <EmptyPlate
+                  icon="users"
+                  title={!view.isLoggedIn ? "登录后查看共读进度" : "报名后可查看共读进度"}
+                  description={
+                    !view.isLoggedIn
+                      ? "登录破晓账号后，可与同读此书的书友同步章节进度矩阵。"
+                      : "加入本书共读后，即可查看各位书友的章节进度与阅读时长。"
+                  }
+                  primaryAction={
+                    !view.isLoggedIn ? (
+                      <button type="button" className="ps-action-btn" onClick={view.onRequireLogin}>
+                        登录破晓账号
+                      </button>
+                    ) : undefined
+                  }
+                />
               ))}
             {section === "essays" && (
               <RequestStatus state={list.result.state} name="长评" reload={list.reload} />
@@ -326,45 +396,81 @@ function BookDetail({
                     reload={session.reload}
                   />
                 )}
-                <button
-                  type="button"
-                  className={pill + " " + selected + " w-full"}
-                  onClick={compose}
-                  disabled={!ownershipKnown || (view.isLoggedIn && list.result.state === "loading")}
-                >
-                  <Icon name="pen-line" size={16} />
-                  {mine ? "编辑我的长评" : "写长评"}
-                </button>
-                <Feedback error={draftWarning} />
-                {essays.length > 0 && (
-                  <p className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
-                    共 {essays.length} 篇长评
-                  </p>
-                )}
-                {list.result.state === "ready" && !essays.length && <EmptyPlate title="暂无长评" />}
-                {essays.map((essay) => (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hair)] pb-3">
+                  <div>
+                    <h3 className="ps-display-title m-0 text-[18px] text-[var(--ink-primary)]">
+                      书友长评
+                    </h3>
+                    <p className="ps-ui-label mt-0.5 mb-0 text-[12px] text-[var(--ink-muted)]">
+                      {essayCount > 0 ? `共收录 ${essayCount} 篇长评` : "留下你的深度读后感"}
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    key={essay.id}
-                    onClick={() => setOverlay({ mode: "read", essay })}
-                    className="block w-full cursor-pointer border-0 border-b border-[var(--border-hair)] bg-transparent p-1 pb-4 text-left text-[var(--ink-primary)]"
+                    className="ps-cta ps-cta--compact"
+                    ref={composeButton}
+                    onClick={compose}
+                    disabled={!ownershipKnown}
                   >
-                    <span className="ps-display-title block text-[18px]">{essay.title}</span>
-                    <span className="ps-ui-label mt-1 flex items-center gap-2 text-[12px] text-[var(--ink-muted)]">
-                      <MoonWindowAvatar
-                        src={essay.authorAvatarUrl}
-                        name={essay.authorName}
-                        size={26}
-                      />
-                      {essay.authorName} · {essay.updatedAt.slice(0, 10)}
-                      <Icon name="arrow-right" size={14} className="ml-auto" />
-                    </span>
-                    {essay.hasSpoilerWarning && <SpoilerNotice />}
-                    <span className="ps-prose mt-2 line-clamp-3 text-[14px] leading-relaxed text-[var(--ink-secondary)]">
-                      {essay.excerpt || essay.body}
-                    </span>
+                    <Icon
+                      name="pen-line"
+                      size={15}
+                      className="text-[var(--accent-vermilion-ink)]"
+                    />
+                    <span>{mine ? "编辑我的长评" : "写长评"}</span>
                   </button>
-                ))}
+                </div>
+                <Feedback error={draftWarning} />
+                {list.result.state === "ready" && !essays.length && (
+                  <EmptyPlate
+                    icon="file-text"
+                    title="暂无长评"
+                    description="读完一章或全书后，写一篇长评与同读的书友交流。"
+                  />
+                )}
+                {essays.length > 0 && (
+                  <div className="divide-y divide-[var(--border-hair)]">
+                    {essays.map((essay) => (
+                      <button
+                        type="button"
+                        key={essay.id}
+                        data-essay-id={essay.id}
+                        onClick={() => openChild({ mode: "read", essay })}
+                        className="ps-pressable group block min-w-0 w-full cursor-pointer bg-transparent px-1 py-5 text-left text-[var(--ink-primary)] [overflow-wrap:anywhere] transition-colors hover:bg-[color-mix(in_oklab,var(--bg-whisper)_56%,var(--bg-sheet))]"
+                      >
+                        <span className="flex min-w-0 items-start gap-3">
+                          <span className="ps-display-title min-w-0 flex-1 text-[19px] leading-snug text-[var(--ink-primary)] [overflow-wrap:anywhere] group-hover:text-[var(--accent-vermilion-ink)]">
+                            {essay.title}
+                          </span>
+                          <Icon
+                            name="arrow-right"
+                            size={15}
+                            className="mt-1 shrink-0 text-[var(--ink-muted)] motion-safe:transition-transform motion-safe:duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--accent-vermilion-ink)]"
+                          />
+                        </span>
+                        <span className="ps-ui-label mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-[var(--ink-secondary)]">
+                          <span className="inline-flex min-w-0 items-center gap-2">
+                            <MoonWindowAvatar
+                              src={essay.authorAvatarUrl}
+                              name={essay.authorName}
+                              size={24}
+                            />
+                            <span className="ps-marginalia min-w-0 text-[13.5px] text-[var(--ink-primary)] [overflow-wrap:anywhere]">
+                              {essay.authorName}
+                            </span>
+                          </span>
+                          <time className="ps-tabular shrink-0 whitespace-nowrap text-[12px] text-[var(--ink-muted)]">
+                            {essay.updatedAt.slice(0, 10)}
+                          </time>
+                        </span>
+                        {essay.hasSpoilerWarning && <SpoilerNotice />}
+                        <span className="ps-prose mt-2.5 line-clamp-3 text-[14.5px] leading-[1.75] text-[var(--ink-secondary)]">
+                          {essay.excerpt || essay.body}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -444,7 +550,10 @@ function ChapterList({
   }
   if (!total) return <EmptyPlate title="暂无章节" />;
   return (
-    <section aria-label="目录与批注">
+    <section
+      aria-label="目录与批注"
+      className="ps-double-rule overflow-hidden rounded-[var(--ps-radius-card)] border border-[var(--border-hair)] bg-[color-mix(in_oklab,var(--bg-whisper)_22%,var(--bg-sheet))]"
+    >
       <ol className="m-0 list-none divide-y divide-[var(--border-hair)] p-0">
         {Array.from({ length: total }, (_, index) => {
           const chapter = byIndex.get(index);
@@ -456,7 +565,14 @@ function ChapterList({
           const busy = targeted && action.pending;
           const error = targeted && !busy && !action.ready ? action.error : "";
           return (
-            <li key={index}>
+            <li
+              key={index}
+              className={
+                current
+                  ? "border-l-2 border-l-[var(--accent-vermilion)] bg-[color-mix(in_oklab,var(--accent-vermilion)_5%,var(--bg-sheet))]"
+                  : undefined
+              }
+            >
               <button
                 type="button"
                 disabled={action.disabled}
@@ -467,21 +583,17 @@ function ChapterList({
                   action.activate(index);
                 }}
                 aria-current={current ? "location" : undefined}
-                className="ps-pressable flex min-h-11 w-full cursor-pointer items-center gap-3 border-0 bg-transparent px-1 py-3 text-left text-[var(--ink-primary)] enabled:hover:bg-[var(--bg-whisper)] disabled:cursor-default"
+                className="ps-pressable flex min-h-12 w-full cursor-pointer items-center gap-3.5 border-0 bg-transparent px-3.5 py-3 text-left text-[var(--ink-primary)] enabled:hover:bg-[var(--bg-whisper)] disabled:cursor-default"
               >
-                {title && (
-                  <span className="ps-tabular text-[13px] text-[var(--ink-muted)]">
-                    {String(index + 1).padStart(2, "0")}
-                  </span>
-                )}
+                <span className="ps-tabular min-w-[3ch] text-[12.5px] text-[var(--ink-muted)]">
+                  {String(index + 1).padStart(2, "0")}
+                </span>
                 <span className="min-w-0 flex-1">
-                  <span className="ps-display-title text-[16px] leading-relaxed [overflow-wrap:anywhere]">
+                  <span className="ps-display-title block text-[16px] leading-snug [overflow-wrap:anywhere]">
                     {title || `第 ${index + 1} 章`}
                   </span>
-                  <span className="ps-ui-label flex flex-wrap gap-x-3 text-[12px] text-[var(--ink-secondary)]">
-                    {current && (
-                      <span className="text-[var(--accent-vermilion-ink)]">上次读到</span>
-                    )}
+                  <span className="ps-ui-label mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-[var(--ink-secondary)]">
+                    {current && <Stamp tone="vermilion">上次读到</Stamp>}
                     {chapter?.bubbleCount != null ? (
                       <span>{chapter.bubbleCount} 条批注</span>
                     ) : (
@@ -510,7 +622,7 @@ function ChapterList({
                 <p
                   id={errorId}
                   role="status"
-                  className="ps-ui-label mt-0 mb-3 px-1 text-[13px] text-[var(--accent-vermilion-ink)] [overflow-wrap:anywhere]"
+                  className="ps-ui-label mt-0 mb-3 px-3.5 text-[13px] text-[var(--accent-vermilion-ink)] [overflow-wrap:anywhere]"
                 >
                   {error}
                 </p>
@@ -556,86 +668,106 @@ function ProgressMatrix({ rows, total }: { rows: readonly CoReadingMatrixRow[]; 
   }, [rows, total]);
   if (!readers.length || !total) return <EmptyPlate title="暂无共读进度" />;
   const readCell =
-    "border-b-2 border-[var(--ink-secondary)] bg-[var(--bg-whisper)] text-[var(--ink-primary)]";
-  const unreadCell = "border border-[var(--border-control)] text-[var(--ink-secondary)]";
+    "border border-[color-mix(in_oklab,var(--ink-primary)_18%,transparent)] border-b-2 border-b-[var(--ink-secondary)] bg-[var(--bg-whisper)] text-[var(--ink-primary)] font-medium";
+  const unreadCell =
+    "border border-[var(--border-hair)] bg-[var(--bg-sheet)] text-[var(--ink-muted)]";
   const currentOutline = "outline-2 outline-offset-1 outline-[var(--accent-vermilion)]";
   return (
-    <section>
-      <div className="flex items-center justify-between">
-        <button
-          type="button"
-          aria-label="上一组章节"
-          className={control}
-          disabled={!start}
-          onClick={() => setPage(start / 20 - 1)}
-        >
-          <Icon name="chevron-left" size={16} />
-        </button>
-        <span className="ps-ui-label text-[13px]">
-          第 {start + 1}–{end} 章
-        </span>
-        <button
-          type="button"
-          aria-label="下一组章节"
-          className={control}
-          disabled={end >= total}
-          onClick={() => setPage(start / 20 + 1)}
-        >
-          <Icon name="chevron-right" size={16} />
-        </button>
-      </div>
-      <div className="ps-ui-label flex justify-center gap-4 text-[12px] text-[var(--ink-secondary)]">
-        <span className="inline-flex items-center gap-1.5">
-          <span aria-hidden="true" className={`size-3 rounded-[2px] ${readCell}`} />
-          已读
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span aria-hidden="true" className={`size-3 rounded-[2px] ${currentOutline}`} />
-          当前章节
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span aria-hidden="true" className={`size-3 rounded-[2px] ${unreadCell}`} />
-          未读
-        </span>
-      </div>
-      {readers.map(({ row, avatarUrl, done, minutes }) => (
-        <div key={row.readerFilterKey} className="border-b border-[var(--border-hair)] py-4">
-          <div className="ps-ui-label mb-3 flex items-center gap-2 text-[13px]">
-            <MoonWindowAvatar src={avatarUrl} name={row.readerName} size={28} />
-            <span className="min-w-0 flex-1 truncate">{row.readerName}</span>
-            <span className="text-[12px] text-[var(--ink-muted)]">
-              {done.size}/{total} 章 · {minutes} 分钟
-            </span>
-          </div>
-          <div
-            className={
-              end > 99 ? "grid grid-cols-5 gap-1.5 sm:grid-cols-10" : "grid grid-cols-10 gap-1.5"
-            }
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            aria-label="上一组章节"
+            className={control}
+            disabled={!start}
+            onClick={() => setPage(start / 20 - 1)}
           >
-            {Array.from({ length: end - start }, (_, n) => {
-              const i = start + n;
-              const completed = done.has(i);
-              const current = row.currentChapterIndex === i;
-              const label = `第 ${i + 1} 章，${completed ? (current ? "已读，当前章节" : "已读") : current ? "在读" : "未读"}`;
-              return (
-                <span
-                  key={i}
-                  title={label}
-                  aria-label={label}
-                  role="img"
-                  className={
-                    "ps-tabular flex h-7 items-center justify-center rounded-[2px] text-[12px] " +
-                    (completed ? readCell : unreadCell) +
-                    (current ? ` ${currentOutline}` : "")
-                  }
-                >
-                  {i + 1}
-                </span>
-              );
-            })}
-          </div>
+            <Icon name="chevron-left" size={16} />
+          </button>
+          <span className="ps-tabular px-1 text-[13px] font-medium text-[var(--ink-primary)]">
+            第 {start + 1}–{end} 章
+          </span>
+          <button
+            type="button"
+            aria-label="下一组章节"
+            className={control}
+            disabled={end >= total}
+            onClick={() => setPage(start / 20 + 1)}
+          >
+            <Icon name="chevron-right" size={16} />
+          </button>
         </div>
-      ))}
+        <div className="ps-ui-label flex flex-wrap items-center gap-3.5 px-2 text-[12px] text-[var(--ink-secondary)]">
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className={`size-3 rounded-[2px] ${readCell}`} />
+            已读
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className={`size-3 rounded-[2px] ${currentOutline}`} />
+            当前章节
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className={`size-3 rounded-[2px] ${unreadCell}`} />
+            未读
+          </span>
+        </div>
+      </div>
+      <div className="ps-double-rule divide-y divide-[var(--border-hair)]">
+        {readers.map(({ row, avatarUrl, done, minutes }) => {
+          const pct = Math.round((done.size * 100) / Math.max(1, total));
+          return (
+            <div key={row.readerFilterKey} className="py-5">
+              <div className="mb-2.5 flex items-center gap-2.5">
+                <MoonWindowAvatar src={avatarUrl} name={row.readerName} size={30} />
+                <div className="min-w-0 flex-1">
+                  <span className="ps-display-title block truncate text-[15px] text-[var(--ink-primary)]">
+                    {row.readerName}
+                  </span>
+                  <span className="ps-ui-label ps-tabular block text-[12px] text-[var(--ink-muted)]">
+                    {done.size} / {total} 章 · {minutes} 分钟
+                  </span>
+                </div>
+                <span className="ps-tabular shrink-0 text-[13px] font-medium text-[var(--accent-vermilion-ink)]">
+                  {pct}%
+                </span>
+              </div>
+              <div className="mb-3 h-[1.5px] overflow-hidden bg-[var(--bg-whisper)]">
+                <div className="h-full bg-[var(--accent-vermilion)]" style={{ width: `${pct}%` }} />
+              </div>
+              <div
+                className={
+                  end > 99
+                    ? "grid grid-cols-5 gap-1.5 sm:grid-cols-10"
+                    : "grid grid-cols-10 gap-1.5"
+                }
+              >
+                {Array.from({ length: end - start }, (_, n) => {
+                  const i = start + n;
+                  const completed = done.has(i);
+                  const current = row.currentChapterIndex === i;
+                  const label = `第 ${i + 1} 章，${completed ? (current ? "已读，当前章节" : "已读") : current ? "在读" : "未读"}`;
+                  return (
+                    <span
+                      key={i}
+                      title={label}
+                      aria-label={label}
+                      role="img"
+                      className={
+                        "ps-tabular flex h-7 items-center justify-center rounded-[3px] text-[12px] " +
+                        (completed ? readCell : unreadCell) +
+                        (current ? ` ${currentOutline}` : "")
+                      }
+                    >
+                      {i + 1}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </section>
   );
 }
@@ -664,6 +796,7 @@ function EssayReader({
   return (
     <WarmDrawer
       open
+      presentation="reading"
       title="长评"
       onClose={onClose}
       mobileHeight="browse"
@@ -671,29 +804,50 @@ function EssayReader({
     >
       <RequestStatus state={result.state} name="长评正文" reload={reload} />
       {result.state === "ready" && (
-        <article className="py-3">
-          <h2 className="ps-display-title m-0 text-[23px]">{result.data.title}</h2>
-          <p className="ps-ui-label flex items-center gap-2 text-[13px] text-[var(--ink-muted)]">
-            <MoonWindowAvatar
-              src={result.data.authorAvatarUrl ?? item.authorAvatarUrl}
-              name={result.data.authorName}
-              size={30}
-            />
-            {result.data.authorName} · {result.data.updatedAt.slice(0, 10)}
-          </p>
-          {canEdit(result.data, view) && (
-            <button type="button" className={control} onClick={() => onEdit(result.data)}>
-              <Icon name="pen-line" size={16} />
-              编辑长评
-            </button>
-          )}
+        <article className="mx-auto max-w-[65ch] py-3">
+          <header className="border-b border-[var(--border-hair)] pb-4">
+            <h2 className="ps-display-title m-0 min-w-0 text-[24px] leading-snug tracking-[0.02em] [overflow-wrap:anywhere] sm:text-[26px]">
+              {result.data.title}
+            </h2>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <MoonWindowAvatar
+                  src={result.data.authorAvatarUrl ?? item.authorAvatarUrl}
+                  name={result.data.authorName}
+                  size={32}
+                />
+                <div className="min-w-0 [overflow-wrap:anywhere]">
+                  <span className="ps-marginalia block text-[14.5px] leading-tight text-[var(--ink-primary)]">
+                    {result.data.authorName}
+                  </span>
+                  <time className="ps-tabular text-[12px] text-[var(--ink-muted)]">
+                    {result.data.updatedAt.slice(0, 10)}
+                  </time>
+                </div>
+              </div>
+              {canEdit(result.data, view) && (
+                <button
+                  type="button"
+                  className="ps-action-btn ps-focus-inset ps-pressable min-h-11 px-3.5 text-[13px]"
+                  onClick={() => onEdit(result.data)}
+                >
+                  <Icon name="pen-line" size={15} />
+                  编辑长评
+                </button>
+              )}
+            </div>
+          </header>
           {result.data.hasSpoilerWarning && <SpoilerNotice />}
-          <EssayBody
-            blocks={
-              result.data.blocks?.length ? result.data.blocks : parseEssayBlocks(result.data.body)
-            }
-          />
-          <Fleuron className="mx-auto" />
+          <div className="pt-2">
+            <EssayBody
+              blocks={
+                result.data.blocks?.length ? result.data.blocks : parseEssayBlocks(result.data.body)
+              }
+            />
+          </div>
+          <div className="mt-6 flex justify-center border-t border-[var(--border-hair)] pt-4">
+            <Fleuron className="mx-auto" />
+          </div>
         </article>
       )}
     </WarmDrawer>

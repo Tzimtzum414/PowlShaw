@@ -501,6 +501,7 @@ export function BookshelfView({
         ref={fileInputRef}
         type="file"
         multiple
+        aria-label="选择一本或多本书籍"
         className="hidden"
         onChange={(event) => {
           const files = Array.from(event.target.files ?? []);
@@ -627,6 +628,7 @@ export function BookshelfView({
         <BookshelfEmptyHero
           importing={Boolean(importingNote)}
           onImport={triggerCopyImport}
+          onImportFolder={() => void runImport(onImportNativeFolder)}
           onGoCoReading={onGoCoReading}
           onGoByosRestore={onGoByosRestore}
         />

@@ -435,6 +435,39 @@ impl GoogleDrive for GoogleDriveRemote {
 }
 
 impl Cloud for GoogleDriveRemote {
+    fn collection(&self, path: &str) -> Result<()> {
+        GoogleDriveRemote::collection(self, path)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        ensure!(valid_key(key), "invalid Drive key");
+        let _guard = self.creating.lock().map_err(poisoned)?;
+        let parent = literal(&self.ensure_root_folder()?);
+        let query = format!(
+            "{parent} in parents and name={} and trashed=false",
+            literal(key)
+        );
+        // Finish pagination before deleting any duplicates.
+        let mut ids = Vec::new();
+        self.files(&query, |file| {
+            ensure!(file.name == key && file.matches_key(), "cloud conflict");
+            check_id(&file.id)?;
+            ids.push(file.id);
+            Ok(())
+        })?;
+        self.ids.write().map_err(poisoned)?.remove(key);
+        for id in ids {
+            let response = self.send(
+                self.client.delete(format!("{}/files/{id}", self.api)),
+                false,
+            )?;
+            ensure!(
+                response.status().is_success() || response.status() == StatusCode::NOT_FOUND,
+                "Drive delete failed: {}",
+                response.status()
+            );
+        }
+        Ok(())
+    }
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
         ensure!(valid_path(prefix), "invalid Drive prefix");
         let parent = literal(&self.ensure_root_folder()?);
@@ -442,7 +475,10 @@ impl Cloud for GoogleDriveRemote {
         // Drive's name contains operator matches prefixes. Older objects have
         // only the path as their name, without a MIME type or psKey property.
         let mut query = format!("{parent} in parents and trashed=false");
-        if prefix.starts_with("vault/journals/") {
+        if prefix.starts_with("vault/journals/")
+            || prefix.starts_with("vault/books/")
+            || prefix.starts_with("vault/book-deletions/")
+        {
             query.push_str(&format!(" and name contains {}", literal(prefix)));
         }
         self.files(&query, |file| {

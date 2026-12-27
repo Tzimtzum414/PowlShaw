@@ -1,5 +1,5 @@
-import { useEffect, useState, type MouseEvent } from "react";
-import { Icon, WarmDrawer } from "@/components/primitives";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { Icon, Stamp, WarmDrawer } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { PowlshawBulletinItem } from "@/ports/types";
 
@@ -10,6 +10,7 @@ type BulletinsSheetProps = {
 };
 
 export function BulletinsSheet({ items, loadState = "ready", isOffline }: BulletinsSheetProps) {
+  const archive = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [browserOffline, setBrowserOffline] = useState(false);
   const close = () => setOpen(false);
@@ -54,10 +55,11 @@ export function BulletinsSheet({ items, loadState = "ready", isOffline }: Bullet
     };
   }, []);
   useBackHandler(open, close);
-  if (lead && dismissedId === lead.id) return null;
+  const dismissed = lead && dismissedId === lead.id;
   function dismiss(event: MouseEvent<HTMLButtonElement>) {
     event.stopPropagation();
     if (!lead) return;
+    archive.current?.focus({ preventScroll: true });
     setDismissedId(lead.id);
     try {
       window.localStorage.setItem("powlshaw.bulletin.dismissed", lead.id);
@@ -67,21 +69,30 @@ export function BulletinsSheet({ items, loadState = "ready", isOffline }: Bullet
   }
   return (
     <>
-      <div className="ps-bulletin-strip ps-ui-label mb-3 flex min-h-11 w-full items-center gap-2 border-0 border-b border-[var(--border-hair)] px-1 text-left text-[var(--ink-primary)]">
+      <div className="ps-bulletin-strip ps-ui-label" data-dismissed={dismissed || undefined}>
         <button
           type="button"
+          ref={archive}
           aria-haspopup="dialog"
           aria-expanded={open}
-          aria-label={lead ? `查看公告：${lead.title}` : "查看公告状态"}
+          aria-label={
+            dismissed ? "查看全部公告" : lead ? `查看公告：${lead.title}` : "查看公告状态"
+          }
           onClick={() => setOpen(true)}
           className="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent text-left text-[var(--ink-primary)] hover:bg-[var(--bg-whisper)]"
         >
-          <Icon name="bell" size={15} className="shrink-0 text-[var(--accent-vermilion-ink)]" />
-          <span className="shrink-0 text-[var(--accent-vermilion-ink)]">公告</span>
-          <span className="min-w-0 flex-1 truncate">{lead?.title ?? emptyState.title}</span>
-          <Icon name="chevron-right" size={15} className="shrink-0" />
+          <Icon name="bell" size={14} className="shrink-0 text-[var(--accent-vermilion-ink)]" />
+          <span className="shrink-0 text-[12px] tracking-[0.04em] text-[var(--accent-vermilion-ink)]">
+            公告
+          </span>
+          {!dismissed && (
+            <span className="ps-display-title min-w-0 flex-1 truncate text-[14px] text-[var(--ink-primary)]">
+              {lead?.title ?? emptyState.title}
+            </span>
+          )}
+          <Icon name="chevron-right" size={15} className="shrink-0 text-[var(--ink-muted)]" />
         </button>
-        {lead && (
+        {lead && !dismissed && (
           <button
             type="button"
             aria-label="隐藏本条公告"
@@ -92,34 +103,39 @@ export function BulletinsSheet({ items, loadState = "ready", isOffline }: Bullet
           </button>
         )}
       </div>
-      <WarmDrawer title="公告与更新日志" open={open} onClose={close} maxHeightClass="max-h-[88dvh]">
+      <WarmDrawer
+        title="公告与更新日志"
+        presentation="reading"
+        open={open}
+        onClose={close}
+        maxHeightClass="max-h-[88dvh]"
+      >
         {ordered.length > 0 ? (
-          ordered.map((item) => (
-            <article
-              key={item.id}
-              className="rounded-[5px] border-t border-[var(--border-hair)] px-3 py-4 first:border-t-0"
-            >
-              <div className="flex items-center gap-2">
-                {item.pinned && (
-                  <span className="ps-ui-label text-[var(--accent-vermilion-ink)]">置顶</span>
-                )}
-                <time
-                  className="ps-tabular text-[12px] text-[var(--ink-muted)]"
-                  dateTime={item.publishedAt}
-                >
-                  {item.publishedAt.slice(0, 10)}
-                </time>
-              </div>
-              <h3 className="ps-display-title my-2 text-[19px] [overflow-wrap:anywhere]">
-                {item.title}
-              </h3>
-              {item.title.trim() !== (item.body || item.summary).trim() && (
-                <p className="ps-prose m-0 text-[15px] leading-[1.8] whitespace-pre-wrap text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
-                  {item.body || item.summary}
-                </p>
-              )}
-            </article>
-          ))
+          <div className="ps-bulletin-ledger">
+            {ordered.map((item) => (
+              <article key={item.id} className="ps-bulletin-record">
+                <div className="ps-bulletin-date">
+                  {item.pinned && <Stamp tone="vermilion">置顶</Stamp>}
+                  <time
+                    className="ps-tabular text-[12px] text-[var(--ink-muted)]"
+                    dateTime={item.publishedAt}
+                  >
+                    {item.publishedAt.slice(0, 10)}
+                  </time>
+                </div>
+                <div className="min-w-0">
+                  <h3 className="ps-display-title mt-0 mb-2 text-[19px] [overflow-wrap:anywhere]">
+                    {item.title}
+                  </h3>
+                  {item.title.trim() !== (item.body || item.summary).trim() && (
+                    <p className="ps-prose m-0 text-[15px] leading-[1.8] whitespace-pre-wrap text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+                      {item.body || item.summary}
+                    </p>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
         ) : (
           <div
             role={loadState === "error" && !offline ? "alert" : "status"}

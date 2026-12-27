@@ -8,10 +8,13 @@ import React, {
   useRef,
   useState,
 } from "react";
+import type { BoxAction, BoxPage, BoxQuery, BoxWorkDirectoryItem } from "@powlshaw/contracts";
 import { Icon, SegmentedTabs } from "@/components/primitives";
+import { getClientPort } from "@/ports/client-port";
 import type { InterfacePaper } from "@/lib/v3-tokens";
 import type {
   CustomReadingFont,
+  FontBatchImportResult,
   LibraryEventEdition,
   LibraryWorkContent,
   LibraryWorkSummary,
@@ -26,6 +29,7 @@ import { BulletinsSheet } from "./BulletinsSheet";
 import { SalonView } from "./SalonView";
 import { SalonWorkGuard } from "./SalonQuoteActions";
 import { LibraryCatalogView } from "./LibraryCatalogView";
+import { AskboxView, type AskboxFocusTarget } from "./AskboxView";
 import { readRecent, recordRecent, type WorkTarget } from "./libraryHistory";
 import type { SalonTarget } from "./SalonDetailDrawer";
 import "./powlshaw-editorial.css";
@@ -38,7 +42,7 @@ type SalonKind = SalonPostItem["kind"];
 export type SalonSort = "recent" | "reply";
 export type SalonReplyCursor = NonNullable<SalonPostItem["repliesNextCursor"]>;
 export type NoteHandoff = { id: number; text: string };
-type Channel = "salon" | "library";
+type Channel = "salon" | "library" | "askbox";
 
 const spaceControl = `${control} rounded-[5px]!`;
 
@@ -54,6 +58,7 @@ export interface PowlshawSpaceViewProps {
   readonly revocationGeneration?: number;
   readonly isLoading?: boolean;
   readonly isLoggedIn: boolean;
+  readonly accountScope?: string | null;
   readonly isOffline: boolean;
   readonly isDark: boolean;
   readonly interfacePaper?: InterfacePaper;
@@ -123,7 +128,9 @@ export interface PowlshawSpaceViewProps {
   readonly onSelectionMenuSuppressed?: (suppressed: boolean) => void;
   readonly isDeniedWork?: (slug: string) => boolean;
   readonly customFonts?: readonly CustomReadingFont[];
-  readonly onImportCustomFont?: () => Promise<void>;
+  readonly onImportCustomFont?: () => Promise<FontBatchImportResult | void>;
+  readonly onImportCustomFontFiles?: (files: readonly File[]) => Promise<FontBatchImportResult>;
+  readonly onImportCustomFontFile?: (file: File) => Promise<void>;
   readonly onRemoveCustomFont?: (id: string) => Promise<void>;
   readonly onOpenSystemLookup?: (term: string) => Promise<boolean>;
   readonly onRefresh: (kind: SalonKind, month?: string, sort?: SalonSort) => Promise<void>;
@@ -131,6 +138,15 @@ export interface PowlshawSpaceViewProps {
   readonly editionError?: string | null;
   readonly initialNoteDraft?: string | null;
   readonly onClearInitialNoteDraft?: () => void;
+  readonly onLoadAskboxPage?: (query: BoxQuery) => Promise<BoxPage>;
+  readonly onLoadAskboxWorks?: (
+    scope: "event" | "standalone",
+    eventSlug?: string,
+  ) => Promise<readonly BoxWorkDirectoryItem[]>;
+  readonly onRunAskboxAction?: (action: BoxAction) => Promise<void>;
+  readonly onNotify?: (message: string, tone?: "neutral" | "success" | "error") => void;
+  readonly initialAskboxFocus?: AskboxFocusTarget | null;
+  readonly onClearInitialAskboxFocus?: () => void;
 }
 
 // Older callers return filtered rows without a selected slug. Recover the scope
@@ -146,6 +162,8 @@ function catalogEdition({ edition, libraryWorks, libraryEditions }: PowlshawSpac
 
 export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
   const [channel, setChannel] = useState<Channel>("salon");
+  const [askboxRefreshNonce, setAskboxRefreshNonce] = useState(0);
+  const [askboxBusy, setAskboxBusy] = useState(false);
   const [target, openWork] = useState<WorkTarget | null>(null);
   const [recent, setRecent] = useState(readRecent);
   // The wishlist reader is a sibling. Its dismissal can reveal an already active catalog.
@@ -162,12 +180,12 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
     openWork(null);
   }, [view.isLoggedIn]);
   const [kind, setKind] = useState<SalonPostItem["kind"]>(view.initialNoteDraft ? "note" : "folio");
-  const section = channel === "library" ? channel : kind;
-  const positions = useRef({ library: 0, folio: 0, note: 0, thread: 0 });
+  const section = channel === "salon" ? kind : channel;
+  const positions = useRef({ library: 0, askbox: 0, folio: 0, note: 0, thread: 0 });
   const current = useRef(section);
   const changeSection = useCallback(
     (next: Channel, nextKind: SalonKind = kind) => {
-      const nextSection = next === "library" ? "library" : nextKind;
+      const nextSection = next === "salon" ? nextKind : next;
       if (nextSection === current.current) return;
       positions.current[current.current] = window.scrollY;
       if (next === "library" && view.libraryWorks.length === 0 && !view.editionLoading) {
@@ -179,6 +197,11 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
     [kind, view.editionLoading, view.libraryWorks.length, view.onEnsureLibrary],
   );
   useLayoutEffect(() => {
+    if (view.initialAskboxFocus && channel !== "askbox") {
+      changeSection("askbox");
+    }
+  }, [view.initialAskboxFocus, channel, changeSection]);
+  useLayoutEffect(() => {
     if (current.current === section) return;
     current.current = section;
     window.scrollTo({ top: positions.current[section], behavior: "instant" });
@@ -188,6 +211,7 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
   const [search, setSearch] = useState<Record<Channel, string | null>>({
     salon: null,
     library: null,
+    askbox: null,
   });
   const searchOpen = search[channel] !== null;
   const searchButton = useRef<HTMLButtonElement>(null);
@@ -254,12 +278,20 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
     salonNotice && !view.listCache?.salon
       ? { ...view, listCache: { ...view.listCache, salon: salonNotice } }
       : view;
-  const staleList = salonView.listCache?.[channel]?.stale;
-  const staleBulletins = view.listCache?.bulletins?.stale;
-  const channelName = channel === "salon" ? "展厅" : "文库";
+  const staleListNotice = channel === "askbox" ? undefined : salonView.listCache?.[channel];
+  const staleBulletinsNotice = view.listCache?.bulletins;
+  const staleList = staleListNotice?.stale && (view.isOffline || Boolean(staleListNotice.reason));
+  const staleBulletins =
+    staleBulletinsNotice?.stale && (view.isOffline || Boolean(staleBulletinsNotice.reason));
+  const channelName = channel === "salon" ? "展厅" : channel === "library" ? "文库" : "提问箱";
   const cachedContent = staleList ? channelName : staleBulletins ? "公告" : "";
-  const refreshSpace = channel === "salon" || !!staleBulletins;
-  const busy = (refreshSpace && salonBusy) || (channel === "library" && libraryBusy);
+  const refreshSpace =
+    channel === "salon" || (channel !== "askbox" && Boolean(staleBulletinsNotice?.stale));
+  const busy =
+    (refreshSpace && salonBusy) ||
+    (channel === "library" && libraryBusy) ||
+    (channel === "askbox" && askboxBusy);
+  const showCacheBanner = view.isOffline || (Boolean(cachedContent) && !busy);
   function selectEdition(slug: string, commit?: () => void, retry = false) {
     void selection.run(
       () => {
@@ -282,6 +314,10 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
   }
   function reload() {
     if (busy) return;
+    if (channel === "askbox") {
+      setAskboxRefreshNonce((n) => n + 1);
+      return;
+    }
     // App refreshes bulletins only as part of the full space refresh.
     if (refreshSpace)
       return void querySalon(() => view.onRefresh(kind, activeMonth, salonSort), true);
@@ -316,10 +352,12 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
     setDetail(post);
   }
   return (
-    <div className="mx-auto w-full min-w-0 max-w-[980px] px-4 pb-8 sm:px-7">
-      <div className="mb-3 [&>.ps-bulletin-strip]:border-0!">
-        <header className="grid h-[56px] grid-cols-[minmax(0,1fr)_clamp(88px,38%,176px)_minmax(0,1fr)] items-center">
-          <h1 className="ps-display-title m-0 text-[22px] leading-none whitespace-nowrap">破晓</h1>
+    <div className="ps-space">
+      <div className="ps-space-head">
+        <header className="ps-space-masthead">
+          <h1 className="ps-display-title m-0 text-[25px] leading-none tracking-[0.02em] whitespace-nowrap lg:text-[28px]">
+            破晓
+          </h1>
           <SegmentedTabs<Channel>
             ariaLabel="破晓分区"
             value={channel}
@@ -327,20 +365,23 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
             options={[
               { value: "salon", label: "展厅" },
               { value: "library", label: "文库" },
+              { value: "askbox", label: "提问箱" },
             ]}
           />
-          <div className="flex items-center justify-end">
-            <button
-              ref={searchButton}
-              type="button"
-              aria-label={searchOpen ? "关闭搜索" : "搜索破晓内容"}
-              aria-expanded={searchOpen}
-              aria-controls={searchOpen ? "powlshaw-space-search" : undefined}
-              onClick={() => setChannelSearch(searchOpen ? null : "")}
-              className={`${spaceControl} aria-expanded:text-[var(--accent-vermilion-ink)]`}
-            >
-              <Icon name="search" size={18} />
-            </button>
+          <div className="ps-space-actions">
+            {channel !== "askbox" && (
+              <button
+                ref={searchButton}
+                type="button"
+                aria-label={searchOpen ? "关闭搜索" : "搜索破晓内容"}
+                aria-expanded={searchOpen}
+                aria-controls={searchOpen ? "powlshaw-space-search" : undefined}
+                onClick={() => setChannelSearch(searchOpen ? null : "")}
+                className={`${spaceControl} aria-expanded:text-[var(--accent-vermilion-ink)]`}
+              >
+                <Icon name="search" size={18} />
+              </button>
+            )}
             <button
               type="button"
               aria-label={busy ? "正在刷新破晓内容" : "刷新破晓内容"}
@@ -356,7 +397,7 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
             </span>
           </div>
         </header>
-        {searchOpen && (
+        {searchOpen && channel !== "askbox" && (
           <div className="ps-space-search focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--border-control)]">
             <Icon name="search" size={16} className="shrink-0 text-[var(--ink-muted)]" />
             <label className="sr-only" htmlFor="powlshaw-space-search">
@@ -394,9 +435,11 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
             )}
           </div>
         )}
-        <BulletinsSheet items={view.bulletins} isOffline={view.isOffline} />
+        {channel === "salon" && (
+          <BulletinsSheet items={view.bulletins} isOffline={view.isOffline} />
+        )}
       </div>
-      {(view.isOffline || cachedContent) && (
+      {showCacheBanner && (
         <div className="ps-ui-label mb-2 flex min-h-11 items-center justify-between gap-2 text-[13px] text-[var(--ink-secondary)]">
           <span role="status" className="min-w-0 truncate">
             {view.isOffline && (cachedContent ? "当前离线，" : "当前离线")}
@@ -463,6 +506,36 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
         loading={libraryBusy}
         refresh={reload}
         searchQuery={search.library ?? ""}
+      />
+      <AskboxView
+        visible={channel === "askbox"}
+        isLoggedIn={view.isLoggedIn}
+        accountKey={view.isLoggedIn ? (view.accountScope ?? "signed-in") : "guest"}
+        isOffline={view.isOffline}
+        refreshNonce={askboxRefreshNonce}
+        onLoadingChange={setAskboxBusy}
+        onRequireLogin={view.onRequireLogin}
+        onLoadPage={(q) =>
+          view.onLoadAskboxPage ? view.onLoadAskboxPage(q) : getClientPort().getAskboxPage(q)
+        }
+        onLoadWorks={(scope, eventSlug) =>
+          view.onLoadAskboxWorks
+            ? view.onLoadAskboxWorks(scope, eventSlug)
+            : getClientPort().listAskboxWorks(scope, eventSlug)
+        }
+        onRunAction={(action) =>
+          view.onRunAskboxAction
+            ? view.onRunAskboxAction(action)
+            : getClientPort().runAskboxAction(action)
+        }
+        onReadWork={openWork}
+        {...(view.onNotify ? { onNotify: view.onNotify } : {})}
+        {...(view.initialAskboxFocus !== undefined
+          ? { initialFocus: view.initialAskboxFocus }
+          : {})}
+        {...(view.onClearInitialAskboxFocus
+          ? { onClearInitialFocus: view.onClearInitialAskboxFocus }
+          : {})}
       />
       {target && (
         <Suspense

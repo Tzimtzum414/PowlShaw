@@ -65,7 +65,7 @@ export function CoReadingLobby({
     );
   }
   return (
-    <div className="w-full min-w-0 space-y-6">
+    <div className="w-full min-w-0 space-y-8">
       {(["active", "concluded"] as const).map((status) => {
         const group = books.filter(({ book }) => book.status === status);
         if (!group.length) return null;
@@ -75,25 +75,41 @@ export function CoReadingLobby({
             <EditorialSectionHeader
               eyebrow={active ? "01 / NOW READING" : "02 / PAST READINGS"}
               title={active ? "当期共读" : "往期共读"}
-              className="[&_.ps-latin-eyebrow]:hidden sm:[&_.ps-latin-eyebrow]:block"
+              className="mb-3 [&_.ps-latin-eyebrow]:hidden sm:[&_.ps-latin-eyebrow]:block"
               action={
                 <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
                   {active ? `共 ${group.length} 本` : "结营后仍可补报名"}
                 </span>
               }
             />
-            <div className="grid gap-3 lg:grid-cols-2">
-              {group.map(({ book, shelf }, index) => (
-                <BookCard
-                  key={book.id}
-                  eager={index === 0}
-                  book={book}
-                  shelf={shelf}
-                  view={view}
-                  onDetail={() => setBookId(book.id)}
-                />
-              ))}
-            </div>
+            {active ? (
+              <div className={`grid gap-4 ${group.length > 1 ? "lg:grid-cols-2" : ""}`}>
+                {group.map(({ book, shelf }, index) => (
+                  <ActiveBookCard
+                    key={book.id}
+                    eager={index === 0}
+                    book={book}
+                    shelf={shelf}
+                    view={view}
+                    onDetail={() => setBookId(book.id)}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="ps-double-rule overflow-hidden rounded-[var(--ps-radius-card)] border border-[var(--border-hair)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-card)]">
+                <div className="divide-y divide-[var(--border-hair)]">
+                  {group.map(({ book, shelf }) => (
+                    <PastBookRow
+                      key={book.id}
+                      book={book}
+                      shelf={shelf}
+                      view={view}
+                      onDetail={() => setBookId(book.id)}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         );
       })}
@@ -109,7 +125,7 @@ export function CoReadingLobby({
   );
 }
 
-function BookCard({
+function ActiveBookCard({
   book,
   shelf,
   view,
@@ -122,59 +138,158 @@ function BookCard({
   onDetail: () => void;
   eager: boolean;
 }) {
-  const ended = book.status === "concluded";
+  const percent = readingPercent(book);
+  const detailSummary =
+    book.essayCount > 0
+      ? `${book.essayCount} 篇长评`
+      : book.enrolledCount > 0
+        ? `${book.enrolledCount} 位书友参与`
+        : "书友进度";
+  return (
+    <article className="ps-card flex min-w-0 flex-col overflow-hidden rounded-[var(--ps-radius-card)] border-[var(--border-hair)] border-t-2 border-t-[var(--accent-vermilion)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-card)]">
+      <div className="flex flex-1 flex-col p-4 sm:p-5">
+        <div className="flex flex-1 items-start gap-4 sm:gap-5">
+          <CoReadingCover book={book} {...(shelf ? { shelf } : {})} eager={eager} />
+          <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+              {book.editionNo && (
+                <span className="ps-tabular text-[12px] text-[var(--ink-muted)]">
+                  {book.editionNo}
+                </span>
+              )}
+              <span className={readingTag}>{book.enrolled ? "进行中" : "报名中"}</span>
+            </div>
+            <h3 className="ps-display-title m-0 text-[22px] leading-snug tracking-[0.01em] sm:text-[24px]">
+              {book.title}
+            </h3>
+            <p className="ps-marginalia mt-1 mb-2 text-[14.5px] text-[var(--ink-secondary)]">
+              {book.author}
+            </p>
+            <BookMetadata book={book} shelf={shelf} />
+          </div>
+        </div>
+        {book.enrolled && (
+          <div
+            role="progressbar"
+            aria-label="已读章节"
+            aria-valuenow={percent}
+            className="mt-3 h-[1.5px] bg-[var(--bg-whisper)]"
+          >
+            <div
+              className="h-full origin-left bg-[var(--accent-vermilion)] motion-safe:transition-transform motion-safe:duration-500"
+              style={{ transform: `scaleX(${percent / 100})` }}
+            />
+          </div>
+        )}
+        <div className="mt-4 flex flex-wrap items-center gap-2.5 [overflow-wrap:anywhere] [&>button:first-child]:flex-1 sm:[&>button:first-child]:flex-initial [&>[role=alert]]:order-last [&>[role=alert]]:basis-full">
+          <BookActions book={book} shelf={shelf} view={view} />
+          {book.id.trim() && book.title.trim() && (
+            <WishAction
+              className={`${readingWish} ml-auto shrink-0`}
+              item={wishOnSelection({
+                key: buildCoreadingWishKey(book.id),
+                sourceKind: "coreading",
+                sourceId: book.id,
+                bookId: book.id,
+                title: book.title,
+                author: book.author,
+              })}
+            />
+          )}
+        </div>
+      </div>
+      <button
+        type="button"
+        className="group ps-focus-inset flex min-h-[46px] w-full cursor-pointer items-center justify-between gap-3 border-0 border-t border-[var(--border-hair)] bg-[color-mix(in_oklab,var(--bg-whisper)_42%,var(--bg-sheet))] px-4 py-2.5 text-left transition-colors hover:bg-[var(--bg-whisper)] active:bg-[var(--bg-whisper)] sm:px-5"
+        aria-label={`查看《${book.title}》进度与长评`}
+        onClick={onDetail}
+      >
+        <span className="inline-flex min-w-0 items-center gap-2.5">
+          <span
+            aria-hidden="true"
+            className="h-3 w-[2px] shrink-0 bg-[color-mix(in_oklab,var(--accent-vermilion)_78%,transparent)]"
+          />
+          <span className="ps-ui-label text-[13px] tracking-[0.02em] text-[var(--ink-primary)] group-hover:text-[var(--accent-vermilion-ink)]">
+            进度与长评
+          </span>
+        </span>
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-[var(--ink-muted)]">
+          <span className="ps-ui-label ps-tabular text-[12px] text-[var(--ink-secondary)]">
+            {detailSummary}
+          </span>
+          <Icon
+            name="chevron-right"
+            size={14}
+            className="text-[var(--ink-muted)] motion-safe:transition-transform motion-safe:duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--accent-vermilion-ink)]"
+          />
+        </span>
+      </button>
+    </article>
+  );
+}
+
+function PastBookRow({
+  book,
+  shelf,
+  view,
+  onDetail,
+}: {
+  book: CoReadingBookSummary;
+  shelf: ShelfBook | undefined;
+  view: CoReadingViewProps;
+  onDetail: () => void;
+}) {
   const percent = readingPercent(book);
   return (
-    <article
-      className="ps-card flex min-w-0 flex-col rounded-[var(--ps-radius-card)] border-[var(--border-hair)] bg-[var(--bg-sheet)] p-4 shadow-[var(--ps-shadow-card)]"
-      style={
-        book.status === "active" ? { borderLeft: "2px solid var(--accent-vermilion)" } : undefined
-      }
-    >
-      <div className="flex flex-1 items-start gap-4 sm:gap-5">
-        <CoReadingCover book={book} {...(shelf ? { shelf } : {})} eager={eager} />
+    <article className="flex min-w-0 flex-col gap-3 px-4 py-4 transition-colors hover:bg-[color-mix(in_oklab,var(--bg-whisper)_45%,var(--bg-sheet))] sm:flex-row sm:items-center sm:gap-5 sm:px-5">
+      <div className="flex min-w-0 flex-1 items-start gap-3.5 sm:items-center">
+        <div className="w-[56px] shrink-0 [&>.ps-book-cover]:w-[56px]!">
+          <CoReadingCover book={book} {...(shelf ? { shelf } : {})} />
+        </div>
         <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-          <div className="mb-1.5 flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
             {book.editionNo && (
               <span className="ps-tabular text-[12px] text-[var(--ink-muted)]">
                 {book.editionNo}
               </span>
             )}
-            <span className={readingTag}>
-              {ended ? "已结营" : book.enrolled ? "进行中" : "报名中"}
+            <h3 className="ps-display-title m-0 text-[17.5px] leading-snug text-[var(--ink-primary)] sm:text-[18.5px]">
+              {book.title}
+            </h3>
+            <span className="ps-marginalia text-[13.5px] text-[var(--ink-secondary)]">
+              {book.author}
             </span>
           </div>
-          <h3 className="ps-display-title m-0 text-[21px] leading-snug">{book.title}</h3>
-          <p className="ps-ui-label mt-1 mb-2 text-[13px] text-[var(--ink-secondary)]">
-            {book.author}
-          </p>
-          <BookMetadata book={book} shelf={shelf} />
-          <button
-            type="button"
-            className="ps-ui-label ps-pressable inline-flex min-h-11 max-w-full min-w-11 cursor-pointer items-center gap-1 border-0 bg-transparent px-0 text-left text-[13px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-            aria-label={`查看《${book.title}》进度与长评`}
-            onClick={onDetail}
-          >
-            <span>进度与长评</span>
-            <Icon name="arrow-right" size={14} />
-          </button>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <BookMetadata book={book} shelf={shelf} />
+            {book.enrolled && percent > 0 ? (
+              <span className="ps-tabular text-[12px] text-[var(--accent-vermilion-ink)]">
+                已读 {percent}%
+              </span>
+            ) : null}
+          </div>
         </div>
       </div>
-      {book.enrolled && (
-        <div
-          role="progressbar"
-          aria-label="已读章节"
-          aria-valuenow={percent}
-          className="mt-1 h-[1.5px] bg-[var(--bg-whisper)]"
-        >
-          <div
-            className="h-full origin-left bg-[var(--accent-vermilion)] motion-safe:transition-transform motion-safe:duration-500"
-            style={{ transform: `scaleX(${percent / 100})` }}
-          />
-        </div>
-      )}
-      <div className="mt-3 flex flex-wrap items-start gap-x-3 gap-y-1 [overflow-wrap:anywhere] [&>[role=alert]]:order-last [&>[role=alert]]:basis-full">
+      <div className="flex flex-wrap items-center gap-2 [overflow-wrap:anywhere] sm:justify-end [&>[role=alert]]:order-last [&>[role=alert]]:basis-full">
         <BookActions book={book} shelf={shelf} view={view} />
+        <button
+          type="button"
+          className="group ps-focus-inset ps-ui-label inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2.5 text-[13px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-whisper)] hover:text-[var(--accent-vermilion-ink)]"
+          aria-label={`查看《${book.title}》进度与长评`}
+          onClick={onDetail}
+        >
+          <span>进度与长评</span>
+          {book.essayCount > 0 ? (
+            <span className="ps-tabular text-[12px] text-[var(--ink-muted)]">
+              {book.essayCount}
+            </span>
+          ) : null}
+          <Icon
+            name="chevron-right"
+            size={13}
+            className="text-[var(--ink-muted)] motion-safe:transition-transform motion-safe:duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--accent-vermilion-ink)]"
+          />
+        </button>
         {book.id.trim() && book.title.trim() && (
           <WishAction
             className={readingWish}

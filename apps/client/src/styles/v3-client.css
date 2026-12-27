@@ -16,6 +16,16 @@
   --radius-full: 9999px;
 }
 
+:root {
+  --ps-shell-sticky-top: var(--ps-safe-top);
+}
+
+@media (min-width: 1024px) {
+  :root {
+    --ps-shell-sticky-top: calc(var(--ps-desktop-titlebar-h) + var(--ps-safe-top));
+  }
+}
+
 html {
   scrollbar-gutter: stable;
   background-color: var(--bg-page);
@@ -34,7 +44,7 @@ html {
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
   overscroll-behavior: none;
-  scroll-padding-top: calc(var(--ps-safe-top) + 16px);
+  scroll-padding-top: calc(var(--ps-shell-sticky-top) + 16px);
   scroll-padding-bottom: calc(var(--ps-bottom-nav-h) + var(--ps-safe-bottom) + 16px);
 }
 
@@ -94,7 +104,8 @@ button,
 }
 
 /* --------------------------------------------------------------------------
- * Typography Helpers (strictly respecting V6 6-tier stack, zero weight 800)
+ * Typography Helpers (layered in `@layer components` so Tailwind utilities
+ * like `text-[14px]` or `leading-relaxed` override cleanly when composed)
  * -------------------------------------------------------------------------- */
 /* Include the four tab headings without styling the in-reader book masthead. */
 .ps-page-header,
@@ -103,44 +114,55 @@ button,
   border-bottom: 1px solid var(--border-hair);
 }
 
-.ps-display-title {
-  font-family: var(--font-display-serif);
-  font-weight: 500;
-  text-wrap: balance;
-  line-break: strict;
-  overflow-wrap: break-word;
-}
+@layer components {
+  .ps-display-title {
+    font-family: var(--font-display-serif);
+    font-weight: 500;
+    text-wrap: balance;
+    line-break: strict;
+    overflow-wrap: break-word;
+  }
 
-.ps-prose {
-  font-family: var(--ps-reader-font, var(--font-body-serif));
-  text-wrap: pretty;
-  line-break: strict;
-  overflow-wrap: break-word;
-}
+  .ps-prose {
+    font-family: var(--ps-reader-font, var(--font-body-serif));
+    text-wrap: pretty;
+    line-break: strict;
+    overflow-wrap: break-word;
+  }
 
-.ps-marginalia {
-  font-family: var(--font-marginalia);
-}
+  .ps-marginalia {
+    font-family: var(--font-marginalia);
+  }
 
-.ps-latin-eyebrow {
-  font-family: var(--font-en);
-  font-size: 0.72rem;
-  line-height: 1.2;
-  font-weight: 500;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-}
+  .ps-latin-eyebrow {
+    font-family: var(--font-en);
+    font-size: 0.72rem;
+    line-height: 1.2;
+    font-weight: 500;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
 
-.ps-ui-label {
-  font-family: var(--font-ui);
-  font-size: 0.75rem;
-  line-height: 1.35;
-  font-weight: 500;
-}
+  .ps-ui-label {
+    font-family: var(--font-ui);
+    font-size: 0.75rem;
+    line-height: 1.35;
+    font-weight: 500;
+  }
 
-.ps-tabular {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums lining-nums;
+  .ps-tabular {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  /* PowlShaw signature double-hairline editorial ledger rule */
+  .ps-double-rule {
+    border-top: 1px solid color-mix(in oklab, var(--ink-primary) 24%, transparent);
+    box-shadow:
+      inset 0 3px 0 var(--bg-page),
+      inset 0 4px 0 var(--border-hair);
+    padding-top: 4px;
+  }
 }
 
 :root[data-theme="dark"],
@@ -540,6 +562,25 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
     border-radius: var(--ps-radius-modal);
   }
 
+  .ps-sheet-panel.ps-drawer-reading {
+    width: min(760px, calc(100vw - 48px));
+    height: min(86dvh, calc(var(--ps-overlay-available) - 48px));
+    max-height: max(0px, calc(var(--ps-overlay-available) - 48px));
+    margin-block: 24px;
+    box-shadow: var(--ps-drawer-reading-shadow);
+    transition:
+      width 220ms var(--ease-editorial),
+      height 220ms var(--ease-editorial),
+      transform 260ms var(--ease-editorial),
+      opacity 180ms ease-out;
+  }
+
+  .ps-sheet-panel.ps-drawer-reading[data-expanded="true"] {
+    width: min(1080px, calc(100vw - 36px));
+    height: min(94dvh, calc(var(--ps-overlay-available) - 32px));
+    max-height: max(0px, calc(var(--ps-overlay-available) - 32px));
+  }
+
   .ps-drawer-compact {
     height: auto;
     max-height: clamp(0px, calc(var(--ps-overlay-available) - 48px), 680px);
@@ -581,7 +622,7 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   align-items: start;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   column-gap: 16px;
-  row-gap: 22px;
+  row-gap: 26px;
 }
 
 .ps-shelf-grid[data-density="large"],
@@ -598,6 +639,7 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 @container bookshelf (min-width: 560px) {
   .ps-shelf-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+    column-gap: 20px;
   }
   .ps-shelf-grid[data-density="large"] {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -629,7 +671,7 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   justify-self: center;
 }
 
-/* Hardcover with a straight spine and a 4px fore-edge. */
+/* Hardcover with a straight spine, unified crease fold, and crisp fore-edge rim. */
 .ps-book-cover {
   position: relative;
   aspect-ratio: 2 / 3;
@@ -644,9 +686,24 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
     box-shadow 180ms var(--ease-editorial);
 }
 
+.ps-book-cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    inset -1px 0 0 color-mix(in oklab, #ffffff 34%, transparent),
+    inset 0 -1px 0 color-mix(in oklab, var(--ink-primary) 12%, transparent);
+  pointer-events: none;
+  z-index: 3;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .ps-book-tile:hover .ps-book-cover {
-    transform: translateY(-2px);
+    transform: translateY(-2.5px);
+    box-shadow:
+      0 2px 4px color-mix(in oklab, var(--ink-primary) 15%, transparent),
+      0 10px 22px -8px color-mix(in oklab, var(--ink-primary) 24%, transparent);
   }
 }
 
@@ -654,14 +711,14 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   position: absolute;
   inset-block: 0;
   inset-inline-start: 0;
-  width: 6px;
+  width: 7px;
   background: linear-gradient(
     90deg,
-    rgba(0, 0, 0, 0.16) 0px,
-    rgba(0, 0, 0, 0.05) 2px,
-    rgba(255, 255, 255, 0.24) 3px,
-    rgba(0, 0, 0, 0.06) 4.5px,
-    transparent 6px
+    rgba(0, 0, 0, 0.2) 0px,
+    rgba(0, 0, 0, 0.07) 2px,
+    rgba(255, 255, 255, 0.28) 3.2px,
+    rgba(0, 0, 0, 0.1) 5px,
+    transparent 7px
   );
   pointer-events: none;
   z-index: 2;
@@ -734,6 +791,147 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 @media (hover: hover) and (pointer: fine) {
   .ps-arictia-btn:hover:enabled {
     background-color: color-mix(in oklab, var(--accent-vermilion) 7%, var(--bg-sheet));
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Three-Tier PowlShaw Editorial CTA System
+ * Tier 1 (.ps-cta--hero): Empty bookshelf double-frame invitation
+ * Tier 2 (.ps-cta / .ps-cta--compact): Paper-framed mineral primary CTA
+ * Tier 3 (.ps-cta--quiet): Quiet neutral secondary paper frame
+ * -------------------------------------------------------------------------- */
+.ps-cta {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 9px 18px;
+  border: 1px solid var(--ps-cta-edge);
+  border-radius: var(--ps-radius-control);
+  background-color: var(--ps-cta-rest);
+  color: var(--ps-cta-text);
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  letter-spacing: 0.025em;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.ps-cta::after {
+  content: "";
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline: 0;
+  block-size: 2px;
+  background-color: var(--ps-cta-rule);
+  transform: scaleX(0.28);
+  transform-origin: center;
+  pointer-events: none;
+}
+
+.ps-cta--compact {
+  padding: 7px 14px;
+  font-size: 13px;
+  letter-spacing: 0.015em;
+}
+
+.ps-cta--hero {
+  min-height: 52px;
+  padding: 12px 30px;
+  background-color: var(--ps-cta-hero-rest);
+  font-family: var(--font-display-serif);
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: 0.07em;
+}
+
+.ps-cta--hero::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border: 1px solid color-mix(in oklab, var(--ps-cta-edge) 42%, transparent);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.ps-cta--hero::after {
+  transform: scaleX(0.4);
+}
+
+.ps-cta--quiet {
+  border-color: var(--ps-cta-quiet-edge);
+  background-color: var(--bg-sheet);
+  color: var(--ink-primary);
+  font-size: 13px;
+  letter-spacing: 0.015em;
+}
+
+.ps-cta--quiet::after {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ps-cta:hover:not(:disabled) {
+    background-color: var(--ps-cta-hover);
+  }
+  .ps-cta--hero:hover:not(:disabled) {
+    background-color: var(--ps-cta-hero-hover);
+  }
+  .ps-cta--quiet:hover:not(:disabled) {
+    border-color: var(--ink-primary);
+    background-color: var(--bg-whisper);
+  }
+  .ps-cta:hover:not(:disabled)::after,
+  .ps-cta:focus-visible:not(:disabled)::after {
+    transform: scaleX(1);
+  }
+}
+
+.ps-cta:active:not(:disabled) {
+  background-color: var(--ps-cta-active);
+}
+
+.ps-cta--quiet:active:not(:disabled) {
+  border-color: var(--ink-primary);
+  background-color: var(--bg-whisper);
+}
+
+.ps-cta:active:not(:disabled)::after {
+  transform: scaleX(1);
+}
+
+.ps-cta:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 2px;
+}
+
+.ps-cta:disabled {
+  border-color: var(--border-control);
+  background-color: var(--bg-whisper);
+  color: var(--ink-secondary);
+  cursor: default;
+}
+
+.ps-cta:disabled::after {
+  background-color: var(--border-control);
+  opacity: 0.45;
+  transform: scaleX(0.28);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ps-cta {
+    transition:
+      background-color 140ms var(--ease-editorial),
+      border-color 140ms var(--ease-editorial),
+      color 140ms var(--ease-editorial);
+  }
+  .ps-cta::after {
+    transition: transform 220ms var(--ease-editorial);
   }
 }
 
@@ -916,10 +1114,12 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .ps-pressable:active,
-  .ps-arictia-btn:active,
+  .ps-pressable:not(.ps-library-entry):not(.ps-salon-entry):active,
+  .ps-arictia-btn:active {
+    transform: scale(0.985);
+  }
   .ps-book-tile:active .ps-book-cover {
-    transform: scale(0.975);
+    transform: translateY(0) scale(0.985);
   }
 }
 
@@ -1059,8 +1259,12 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 
   @media (min-width: 640px) {
     @starting-style {
-      .ps-sheet-panel {
+      .ps-sheet-panel:not(.ps-drawer-reading) {
         transform: translate3d(28px, 0, 0);
+        opacity: 0;
+      }
+      .ps-sheet-panel.ps-drawer-reading {
+        transform: translate3d(0, 14px, 0) scale(0.985);
         opacity: 0;
       }
     }

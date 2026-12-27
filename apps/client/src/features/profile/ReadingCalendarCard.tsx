@@ -90,9 +90,9 @@ export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
   return (
     <dl
       className="profile-metrics border-y border-[var(--border-hair)]"
-      style={allTime ? { gridTemplateColumns: "repeat(3, minmax(0, 1fr))" } : undefined}
+      data-all-time={allTime ? "true" : undefined}
     >
-      <div>
+      <div className="profile-metric-hero">
         <dt>阅读时长</dt>
         <dd style={metricNumberStyle}>
           {minutes >= 60 && (

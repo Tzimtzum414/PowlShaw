@@ -12,6 +12,7 @@ import {
   type Ref,
 } from "react";
 import { opticalFontSize, type ReadingFontPreset } from "@/lib/v3-tokens";
+import { Icon } from "@/components/primitives";
 import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
@@ -62,6 +63,7 @@ type CanvasProps = {
   onImage: (src: string, alt: string) => void;
   onDiscuss: (paragraphs: number[]) => void;
   onNext: () => void;
+  onTurn?: (delta: -1 | 1) => void;
   onFinish: () => void;
   readingFocusEnabled?: boolean;
   resumeCue?: boolean;
@@ -569,6 +571,7 @@ function ReadyReaderCanvas({
   onImage,
   onDiscuss,
   onNext,
+  onTurn,
   onFinish,
   readingFocusEnabled = false,
   resumeCue = false,
@@ -802,7 +805,36 @@ function ReadyReaderCanvas({
           </article>
         </div>
       </div>
-      {layout.spread && <div className="reader-gutter" aria-hidden="true" />}
+      {paged && onTurn && !hudVisible && !obstructed && (
+        <>
+          <button
+            type="button"
+            aria-label="上一页"
+            data-reader-interactive="true"
+            className="reader-edge-nav reader-edge-nav--prev"
+            onClick={(event) => {
+              event.stopPropagation();
+              if (event.detail > 0) event.currentTarget.blur();
+              onTurn(-1);
+            }}
+          >
+            <Icon name="chevron-left" size={20} />
+          </button>
+          <button
+            type="button"
+            aria-label="下一页"
+            data-reader-interactive="true"
+            className="reader-edge-nav reader-edge-nav--next"
+            onClick={(event) => {
+              event.stopPropagation();
+              if (event.detail > 0) event.currentTarget.blur();
+              onTurn(1);
+            }}
+          >
+            <Icon name="chevron-right" size={20} />
+          </button>
+        </>
+      )}
       <footer
         className="reader-finis"
         data-visible={showFinis ? "true" : "false"}

@@ -14,10 +14,19 @@ fn port_argument_keys(tail: &str) -> Vec<&str> {
     if args.starts_with("options?.cacheOnly") {
         return vec!["cacheOnly"];
     }
-    let (properties, _) = args
-        .strip_prefix('{')
-        .and_then(|args| args.split_once('}'))
+    // Conditional spreads contain nested object literals.
+    let mut depth = 0;
+    let end = args
+        .find(|ch| {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })
         .expect("expected a literal argument object");
+    let properties = &args[1..end];
     let mut depth = 0;
     properties
         .split(|ch| match ch {
@@ -34,14 +43,20 @@ fn port_argument_keys(tail: &str) -> Vec<&str> {
         })
         .map(|field| {
             let trimmed = field.trim();
-            if trimmed.starts_with("...(options?.cacheOnly") {
-                "cacheOnly"
+            let trimmed = if trimmed.starts_with("...(") {
+                trimmed
+                    .split_once('{')
+                    .and_then(|(_, s)| s.split_once('}'))
+                    .expect("conditional property")
+                    .0
+                    .trim()
             } else {
                 trimmed
-                    .split_once(':')
-                    .map_or(trimmed, |(key, _)| key)
-                    .trim()
-            }
+            };
+            trimmed
+                .split_once(':')
+                .map_or(trimmed, |(key, _)| key)
+                .trim()
         })
         .filter(|key| !key.is_empty())
         .collect()
@@ -115,6 +130,7 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
 fn font_origin_and_byos_ipc_allowlists_match_the_port() {
     let commands: &[(&str, &[&str])] = &[
         ("fonts_import_from_path", &["path"]),
+        ("fonts_import_picker", &[]),
         (
             "fonts_import_chunk",
             &["filename", "transferId", "offset", "total", "base64"],
@@ -123,10 +139,42 @@ fn font_origin_and_byos_ipc_allowlists_match_the_port() {
         ("api_origin_set", &["origin"]),
         ("api_origin_probe", &["origin"]),
         ("byos_test_connection", &["input"]),
+        (
+            "media_share_png",
+            &["filename", "base64Png", "bookKey", "scopeKey"],
+        ),
+        (
+            "media_copy_png",
+            &["filename", "base64Png", "bookKey", "scopeKey"],
+        ),
+        ("media_clear_share_cache", &["bookKey", "scopeKey"]),
+        ("byos_update_policy", &["policy"]),
+        ("byos_list_content", &[]),
+        ("byos_delete_cloud_book", &["bookId"]),
     ];
     for &(name, keys) in commands {
         assert_eq!(fields(name), Some(keys), "{name}");
     }
+}
+
+#[test]
+fn scoped_share_keys_are_optional_but_never_blank() {
+    for field in ["bookKey", "scopeKey"] {
+        for invalid in [json!(""), json!("  "), json!(12)] {
+            assert!(crate::commands::share_keys(&json!({(field):invalid})).is_err());
+        }
+    }
+    let args = json!({"bookKey":"book","scopeKey":"account"});
+    let keys = crate::commands::share_keys(&args).unwrap();
+    assert_eq!(keys, (Some("book"), Some("account")));
+    assert_eq!(
+        crate::native::png_payload("x", "png", keys.0, keys.1),
+        json!({"filename":"x","base64Png":"png","bookKey":"book","scopeKey":"account"})
+    );
+    assert_eq!(
+        crate::native::png_payload("x", "png", None, None),
+        json!({"filename":"x","base64Png":"png"})
+    );
 }
 
 #[test]
@@ -267,6 +315,128 @@ fn offline_client(root: &std::path::Path) -> Result<Client> {
 }
 
 #[test]
+fn scoped_png_requires_current_account_and_live_reading_access() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut client = offline_client(root.path())?;
+    let account = ps_db::Partition::open(&root.path().join("account"), "acct:user")?;
+    prepare(&account)?;
+    crate::commands::set(
+        &account,
+        "session",
+        &json!({"authenticated":true,"accountScope":"user"}),
+    )?;
+    account.db.execute_batch(
+        "INSERT INTO local_books(id,remote_ref,source_kind,stable_identity,title,format,
+            created_at,enrolled,status,slug,availability)
+         VALUES('b','ref','reading_book','reading:slug','Book','COREADING',0,1,'concluded','slug','ready');",
+    )?;
+    client.account = Some(account);
+    let state = State::default();
+    *state.client.lock().unwrap() = Some(client);
+    let mut args =
+        json!({"filename":"x.png","base64Png":"iVBORw0KGgo=","bookKey":"ref","scopeKey":"wrong"});
+    let fail = |_: &str, _: Value| -> Result<Value> { panic!("unauthorized delivery") };
+    assert!(state.run_media("media_share_png", &args, fail).is_err());
+    args["scopeKey"] = json!("user");
+    let prepared = state.run_media("media_share_png", &args, |method, payload| {
+        assert_eq!(method, "sharePng");
+        Ok(payload)
+    })?;
+    state.local(|c| {
+        c.account
+            .as_ref()
+            .unwrap()
+            .record_denied_book("ref", Some("slug"), "taken_down")
+    })?;
+    state.invalidate_shares();
+    assert!(
+        state
+            .present_png(prepared["generation"].as_u64().unwrap(), || panic!(
+                "revoked"
+            ))
+            .is_err()
+    );
+    assert!(state.run_media("media_copy_png", &args, fail).is_err());
+    Ok(())
+}
+
+#[test]
+fn queued_native_handoff_checks_rust_before_platform_cleanup_arrives() -> Result<()> {
+    use crate::native::{
+        SHARE_FENCE,
+        handoff::{ps_begin_png, ps_end_png},
+    };
+    let queued = SHARE_FENCE.current();
+    let fresh = SHARE_FENCE.invalidate();
+    assert!(!ps_begin_png(queued));
+    assert!(ps_begin_png(fresh));
+    assert!(!ps_begin_png(fresh));
+    ps_end_png();
+    assert!(ps_begin_png(fresh));
+    ps_end_png();
+
+    let state = State::default();
+    let generation = state.share_fence().current();
+    state.present_png(generation, || {
+        let next = state.invalidate_shares();
+        // Neither clearShareCache nor the file deletion worker has run yet.
+        assert!(state.share_fence().authorize(generation).is_none());
+        let handoff = state.share_fence().authorize(next).unwrap();
+        assert!(state.share_fence().authorize(next).is_none());
+        drop(handoff);
+        assert!(state.share_fence().authorize(next).is_some());
+        Ok(Value::Null)
+    })?;
+    Ok(())
+}
+
+#[test]
+fn pending_native_png_does_not_block_clear_or_allow_late_delivery() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+    let root = tempfile::tempdir()?;
+    let state = State::default();
+    *state.client.lock().unwrap() = Some(offline_client(root.path())?);
+    let args = json!({"filename":"test.png","base64Png":"iVBORw0KGgo="});
+    for command in ["media_share_png", "media_copy_png"] {
+        let (ready, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        std::thread::scope(|threads| -> Result<()> {
+            let state = &state;
+            let args = &args;
+            let pending = threads.spawn(move || {
+                state.run_media(command, args, |_, payload| {
+                    ready.send(payload["generation"].as_u64().unwrap())?;
+                    paused.recv_timeout(Duration::from_secs(5))?;
+                    Ok(Value::Null)
+                })
+            });
+            let generation = waiting.recv_timeout(Duration::from_secs(5))?;
+            assert!(state.client.try_lock().is_ok());
+            state.run_media("media_clear_share_cache", &json!({}), |method, payload| {
+                assert_eq!(method, "clearShareCache");
+                assert_eq!(payload["generation"], generation + 1);
+                Ok(Value::Null)
+            })?;
+            assert!(
+                state
+                    .present_png(generation, || panic!("stale presentation"))
+                    .is_err()
+            );
+            resume.send(())?;
+            pending.join().unwrap()?;
+            Ok(())
+        })?;
+        let scoped = json!({"filename":"test.png","base64Png":"iVBORw0KGgo=","bookKey":"ref","scopeKey":"old"});
+        assert!(
+            state
+                .run_media(command, &scoped, |_, _| panic!("inactive account"))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn api_origin_set_preserves_the_last_valid_mirror_and_resets_to_default() -> Result<()> {
     use ps_api_client::DEFAULT_BASE_URL;
     use remote::{get_api_origin, set_api_origin};
@@ -336,7 +506,7 @@ fn fonts_list_custom_reopens_all_five_imported_formats_after_restart() -> Result
     }
     drop(c);
 
-    // Only the files survive. Listing must register fresh reader resources.
+    // Reader tokens are transient. Listing must register fresh reader resources.
     let mut c = offline_client(temp.path())?;
     let listing = media::fonts(&mut c, "fonts_list_custom", &json!({}))?;
     let fonts = listing.as_array().expect("font list");

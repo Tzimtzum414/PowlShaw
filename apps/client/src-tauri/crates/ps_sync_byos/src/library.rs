@@ -177,7 +177,7 @@ fn rebuild_book(
     );
     Ok(())
 }
-pub(super) const TABLES: &[&str] = &[
+pub const TABLES: &[&str] = &[
     "local_books",
     "shelves",
     "shelf_books",
@@ -285,10 +285,109 @@ fn snapshot_row(
     Ok(())
 }
 
+pub fn typography_defaults() -> Value {
+    json!({
+        "fontSizePx":18,"lineHeight":1.85,"marginPreset":"standard","fontKey":"default",
+        "usePublisherStyles":false,"dayPaper":"app","nightPaper":"app","extraDim":0,
+        "pageTurnMode":"cover","writingDirection":"horizontal","twoColumnDesktop":true,
+        "oneHandNextOnly":false,"showHeaderFooterMeta":true,"immersiveHideStatusBar":false,
+        "volumeKeyTurn":false,"defaultHighlightStyle":"fill"
+    })
+}
+
+// Only portable reader values cross devices. Custom font identifiers and
+// arbitrary strings from older clients must never become cloud data.
+fn portable_typography(input: &Value) -> Value {
+    let mut result = typography_defaults();
+    for (key, default) in result.as_object_mut().unwrap() {
+        let value = &input[key];
+        let valid = match key.as_str() {
+            "fontSizePx" => matches!(value.as_u64(), Some(13..=28)),
+            "lineHeight" => value.as_f64().is_some_and(|n| (1.0..=3.0).contains(&n)),
+            "marginPreset" => matches!(value.as_str(), Some("compact" | "standard" | "wide")),
+            "fontKey" => matches!(
+                value.as_str(),
+                Some(
+                    "default"
+                        | "genryumin"
+                        | "fangsong"
+                        | "wenkai"
+                        | "system_sans"
+                        | "system_serif"
+                )
+            ),
+            "dayPaper" => matches!(
+                value.as_str(),
+                Some(
+                    "app"
+                        | "washi"
+                        | "porcelain"
+                        | "dawn"
+                        | "gallery"
+                        | "warm"
+                        | "sepia"
+                        | "sage"
+                        | "mist"
+                        | "default"
+                )
+            ),
+            "nightPaper" => matches!(
+                value.as_str(),
+                Some(
+                    "app"
+                        | "washi"
+                        | "porcelain"
+                        | "dawn"
+                        | "gallery"
+                        | "charcoal"
+                        | "warm"
+                        | "sage"
+                        | "indigo"
+                        | "default"
+                        | "obsidian"
+                )
+            ),
+            "extraDim" => matches!(value.as_u64(), Some(0 | 15 | 30 | 45)),
+            "pageTurnMode" => matches!(value.as_str(), Some("cover" | "slide" | "none" | "scroll")),
+            "writingDirection" => matches!(value.as_str(), Some("horizontal" | "vertical-rl")),
+            "defaultHighlightStyle" => matches!(value.as_str(), Some("fill" | "line" | "wave")),
+            _ => default.is_boolean() && value.is_boolean(),
+        };
+        if valid {
+            *default = value.clone();
+        }
+    }
+    result
+}
+
+fn is_typography(row: &Value) -> bool {
+    row["target_kind"] == "global" && row["target_id"] == "reader" && row["key"] == "typography.v1"
+}
+
+// Represent this singleton as a virtual preferences row. Reading one indexed
+// key also covers upgrades where incremental capture was already initialized.
+fn typography_row(db: &Connection) -> Result<Option<Value>> {
+    let raw = db
+        .query_row(
+            "SELECT value FROM client_settings WHERE key='typography'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    raw.map(|raw| {
+        let prefs = portable_typography(&serde_json::from_str(&raw)?);
+        Ok(
+            json!({"scope_key":"device","target_kind":"global","target_id":"reader",
+            "key":"typography.v1","value_json":prefs.to_string(),"revision":1}),
+        )
+    })
+    .transpose()
+}
+
 fn normalize(table: &str, row: &mut Value) -> bool {
     match table {
         "marks" => row["owned"] == 1,
-        "preferences" => row["key"] != "golden_metadata",
+        "preferences" => row["key"] != "golden_metadata" && !is_typography(row),
         "local_books" => {
             if row["availability"] == "quarantine" || row["status"] == "taken_down" {
                 return false;
@@ -345,25 +444,48 @@ fn capture_settings(db: &Connection, writer: &str, full: bool) -> Result<()> {
 }
 
 pub(super) fn capture(db: &Connection) -> Result<()> {
+    capture_tables(db, TABLES)
+}
+
+fn clear_changes(db: &Connection, tables: &[&str]) -> Result<()> {
+    if tables == TABLES {
+        db.execute("DELETE FROM journal_changes", [])?;
+    } else {
+        db.execute("DELETE FROM journal_changes WHERE (CASE source WHEN 'mark_tombstones' THEN 'marks' ELSE source END) IN (SELECT value FROM json_each(?))",[serde_json::to_string(tables)?])?;
+    }
+    Ok(())
+}
+
+fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
     let writer = writer(db)?;
     let full = changes::needs_full_capture(db)?;
-    for record in db
-        .prepare(&format!(
-            "SELECT id,deleted_at FROM mark_tombstones{}",
-            changes::filter("mark_tombstones", full)?
-        ))?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+    if tables.contains(&"preferences")
+        && let Some(row) = typography_row(db)?
     {
-        let (id, deleted_at) = record?;
-        snapshot_row(
-            db,
-            &writer,
-            "marks",
-            json!({"id":id,"deleted_at":deleted_at}),
-            true,
-        )?;
+        snapshot_row(db, &writer, "preferences", row, false)?;
+    }
+    if tables.contains(&"marks") {
+        for record in db
+            .prepare(&format!(
+                "SELECT id,deleted_at FROM mark_tombstones{}",
+                changes::filter("mark_tombstones", full)?
+            ))?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        {
+            let (id, deleted_at) = record?;
+            snapshot_row(
+                db,
+                &writer,
+                "marks",
+                json!({"id":id,"deleted_at":deleted_at}),
+                true,
+            )?;
+        }
     }
     for &table in TABLES {
+        if !tables.contains(&table) {
+            continue;
+        }
         if table == "book_settings" {
             capture_settings(db, &writer, full)?;
             continue;
@@ -406,6 +528,9 @@ pub(super) fn capture(db: &Connection) -> Result<()> {
             "book_id=json_extract(o.data,'$.row.book_id') AND reading_round=json_extract(o.data,'$.row.reading_round') AND chapter_key=json_extract(o.data,'$.row.chapter_key')",
         ),
     ] {
+        if !tables.contains(&table) {
+            continue;
+        }
         let changed = if full {
             ""
         } else {
@@ -428,8 +553,9 @@ pub(super) fn capture(db: &Connection) -> Result<()> {
             snapshot_row(db, &writer, table, key, true)?;
         }
     }
-    db.execute("DELETE FROM journal_changes", [])?;
+    clear_changes(db, tables)?;
     if full {
+        changes::queue_deferred(db, tables)?;
         db.execute("INSERT INTO journal_capture VALUES(1)", [])?;
     }
     Ok(())
@@ -449,6 +575,9 @@ fn predicate(op: &Operation) -> Result<String> {
 }
 
 fn current(db: &Connection, op: &Operation, cols: &[String]) -> Result<Option<Value>> {
+    if op.table == "preferences" && is_typography(&op.row) {
+        return typography_row(db);
+    }
     if op.table == "book_settings" {
         let data = db
             .query_row(
@@ -481,7 +610,17 @@ fn current(db: &Connection, op: &Operation, cols: &[String]) -> Result<Option<Va
 
 fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Result<()> {
     let table = &op.table;
-    if table == "book_settings" && op.deleted() {
+    if table == "preferences" && is_typography(&op.row) {
+        ensure!(!op.deleted());
+        let input = serde_json::from_str(op.row["value_json"].as_str().context("typography")?)?;
+        let prefs = portable_typography(&input);
+        ensure!(prefs == input, "invalid portable typography");
+        db.execute(
+            "INSERT INTO client_settings(key,value) VALUES('typography',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [prefs.to_string()],
+        )?;
+    } else if table == "book_settings" && op.deleted() {
         db.execute(
             "DELETE FROM client_settings WHERE key=?",
             [setting_key(&op.row)?],
@@ -588,9 +727,24 @@ fn materialize_table(
     let mut rows = st.query([table])?;
     while let Some(r) = rows.next()? {
         let op: Operation = serde_json::from_str(&r.get::<_, String>(0)?)?;
+        if cloud
+            && matches!(table, "bookmarks" | "marks" | "book_settings")
+            && !op.deleted()
+            && let Some(book_id) = op.row["book_id"].as_str()
+            && !db
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM local_books WHERE id=?)")?
+                .query_row([book_id], |r| r.get::<_, bool>(0))?
+        {
+            // Notes may arrive before their shelf record. Keep them queued.
+            continue;
+        }
         if !locator_available(db, &op)? {
             // A bookmark tombstone also retires its optional locator.
             continue;
+        }
+        if cloud {
+            db.prepare_cached("DELETE FROM journal_project WHERE entity=?")?
+                .execute([op.key()?])?;
         }
         let local = current(db, &op, &cols)?;
         let previous = applied(db, &op.key()?)?;
@@ -642,23 +796,30 @@ fn insert_row(db: &Connection, table: &str, cols: &[String], row: &Value) -> Res
 }
 impl Journal<'_> {
     pub fn capture_local(&self) -> Result<()> {
+        self.capture_for(TABLES)
+    }
+
+    pub fn capture_for(&self, tables: &[&str]) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        capture(&tx)?;
+        capture_tables(&tx, tables)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn apply_cloud(&self) -> Result<()> {
+        self.apply_for(TABLES)
+    }
+
+    pub fn apply_for(&self, tables: &[&str]) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        // Include edits made after staging the upload or during download.
-        capture(&tx)?;
+        // Capture concurrent edits, retaining disabled tables in both queues.
+        capture_tables(&tx, tables)?;
         for &table in TABLES {
-            materialize_table(&tx, table, true, None)?;
+            if tables.contains(&table) {
+                materialize_table(&tx, table, true, None)?;
+            }
         }
-        // This transaction captured every local edit before applying received
-        // rows. The resulting trigger entries are echoes of that same snapshot.
-        tx.execute("DELETE FROM journal_project", [])?;
-        tx.execute("DELETE FROM journal_changes", [])?;
+        clear_changes(&tx, tables)?;
         tx.commit()?;
         Ok(())
     }

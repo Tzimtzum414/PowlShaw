@@ -51,5 +51,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/mobile/inbox/read", "required"),
     ("GET", "/api/mobile/byos/gdrive/start", "none"),
     ("POST", "/api/mobile/byos/gdrive/token", "none"),
+    ("GET", "/api/mobile/askbox/page", "optional"),
+    ("GET", "/api/mobile/askbox/works", "optional"),
+    ("POST", "/api/mobile/askbox/action", "required"),
     ("POST", "/api/mobile/session/logout", "required"),
 ];

@@ -7,8 +7,9 @@ include!("src/ipc.rs");
 fn main() {
     #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
-        println!("cargo:rerun-if-changed=plugins/system_chrome/ios/SystemChromePlugin.swift");
         println!("cargo:rerun-if-changed=plugins/system_chrome/ios/Package.swift");
+        println!("cargo:rerun-if-changed=plugins/system_chrome/ios/SystemChromePlugin.swift");
+        println!("cargo:rerun-if-changed=plugins/system_chrome/ios/PngFence");
         tauri_utils::build::link_apple_library("SystemChrome", "plugins/system_chrome/ios");
     }
     println!("cargo:rerun-if-changed=src/ipc.rs");

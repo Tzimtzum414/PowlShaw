@@ -241,20 +241,12 @@ function LibraryReaderSession(props: Props) {
   } = useLibraryChapter(props);
   const dialog = useRef<HTMLDialogElement>(null);
   const surface = useRef<HTMLDivElement>(null);
-  // Paper belongs to this open Library reader. Never rewrite the user's saved reader paper.
+  // Unify paper & dimming with the app-wide reader preferences (synced to APP paper by default).
   const [localPrefs, setLocalPrefs] = useState<ReaderTypographyPrefs>(() => ({
     ...view.readerPrefs,
-    dayPaper: "default",
   }));
   const [localDark, setLocalDark] = useState(view.isDark);
-  const prefs = view.onUpdateReaderPrefs
-    ? {
-        ...view.readerPrefs,
-        dayPaper: localPrefs.dayPaper,
-        nightPaper: localPrefs.nightPaper,
-        extraDim: localPrefs.extraDim,
-      }
-    : localPrefs;
+  const prefs = view.onUpdateReaderPrefs ? view.readerPrefs : localPrefs;
   const dark = view.onToggleDark ? view.isDark : localDark;
   const [panel, setPanel] = useState<LibraryPanel | null>(null);
   const [origin, setOrigin] = useState<TocOrigin | null>(null);
@@ -273,6 +265,7 @@ function LibraryReaderSession(props: Props) {
     dayPaper: prefs.dayPaper,
     nightPaper: prefs.nightPaper,
     extraDim: dark ? prefs.extraDim : 0,
+    ...(view.interfacePaper ? { interfacePaper: view.interfacePaper } : {}),
   });
   const vars = {
     ...getReadingSurfaceCssVars(palette),
@@ -292,7 +285,13 @@ function LibraryReaderSession(props: Props) {
   const { frame, article, layout, ratio } = pages;
   const { passage, dismiss } = usePassage(frame, blocked || !work);
   const { prev, next } = work ? neighbours(work) : { prev: null, next: null };
-  const authors = work?.penNames?.filter(Boolean).join("、") || work?.penName || "";
+  const authors =
+    work?.penNames
+      ?.map((name) => name.trim())
+      .filter(Boolean)
+      .join("、") ||
+    work?.penName?.trim() ||
+    "";
   const current = work?.currentChapter?.title || work?.toc.find((item) => item.isCurrent)?.title;
   const title = current || work?.title || target.title;
   const count = work ? work.sidenotes.length + work.backlinks.length + work.comments.length : 0;
@@ -300,28 +299,32 @@ function LibraryReaderSession(props: Props) {
 
   function update(patch: Partial<ReaderTypographyPrefs>) {
     setLocalPrefs((old) => ({ ...old, ...patch }));
-    const shared = { ...patch };
-    delete shared.dayPaper;
-    delete shared.nightPaper;
-    delete shared.extraDim;
-    if (Object.keys(shared).length) view.onUpdateReaderPrefs?.(shared);
+    if (Object.keys(patch).length) view.onUpdateReaderPrefs?.(patch);
   }
   const controls = {
     book: { title: work?.title ?? target.title, author: authors },
     prefs,
     isDark: dark,
+    ...(view.interfacePaper ? { interfacePaper: view.interfacePaper } : {}),
     onUpdatePrefs: update,
     onToggleDark: view.onToggleDark ?? (() => setLocalDark(!dark)),
     ...(view.onImportCustomFont ? { onImportCustomFont: view.onImportCustomFont } : {}),
+    ...(view.onImportCustomFontFiles
+      ? { onImportCustomFontFiles: view.onImportCustomFontFiles }
+      : {}),
+    ...(view.onImportCustomFontFile ? { onImportCustomFontFile: view.onImportCustomFontFile } : {}),
     ...(view.onRemoveCustomFont ? { onRemoveCustomFont: view.onRemoveCustomFont } : {}),
     onNotify: (message: string) => notify(message),
   } satisfies Pick<
     TypographyReader,
     | "prefs"
     | "isDark"
+    | "interfacePaper"
     | "onUpdatePrefs"
     | "onToggleDark"
     | "onImportCustomFont"
+    | "onImportCustomFontFiles"
+    | "onImportCustomFontFile"
     | "onRemoveCustomFont"
     | "onNotify"
   > & { book: Pick<TypographyReader["book"], "title" | "author"> };
@@ -479,6 +482,17 @@ function LibraryReaderSession(props: Props) {
     dialog,
     !!work && prefs.volumeKeyTurn && !blocked && !busy && !failure && !passage,
   );
+  const libraryWheel = useEffectEvent((event: WheelEvent) => {
+    pages.onWheel(event, turn);
+  });
+  useEffect(() => {
+    const el = frame.current;
+    if (!el || !layout.paged || blocked) return;
+    const listener = (event: WheelEvent) => libraryWheel(event);
+    el.addEventListener("wheel", listener, { passive: false });
+    return () => el.removeEventListener("wheel", listener);
+  }, [frame, layout.paged, blocked, work]);
+
   const inputs = useReaderInputs({
     ownerDialog: dialog,
     rtl: layout.vertical,
@@ -489,8 +503,6 @@ function LibraryReaderSession(props: Props) {
     turn,
     back,
     toggle: () => setHud((value) => !value),
-    search: () => openPanel(multi || origin ? "toc" : "related"),
-    bookmark: () => openPanel("related"),
     dismissSelection: dismiss,
   });
   function generate() {
@@ -568,15 +580,15 @@ function LibraryReaderSession(props: Props) {
               className="ps-work-canvas"
               inert={blocked}
               data-mode={layout.vertical ? "vertical" : layout.paged ? "paged" : "scroll"}
+              data-meta-visible={prefs.showHeaderFooterMeta ? "true" : "false"}
               data-spread={(layout.paged && prefs.twoColumnDesktop) || undefined}
               data-motion={prefs.pageTurnMode}
               style={{ "--leaf-gap": pages.gap + "px" } as CSSProperties}
             >
               <div
-                className="ps-work-frame pointer-coarse:bottom-[calc(var(--ps-safe-bottom)+64px)]!"
+                className="ps-work-frame"
                 ref={frame}
                 onScroll={pages.onScroll}
-                onWheel={(event) => pages.onWheel(event, turn)}
                 tabIndex={0}
                 aria-label="作品正文"
               >
@@ -592,6 +604,42 @@ function LibraryReaderSession(props: Props) {
                   <ChapterEnd work={work} onChapter={chapter} onRead={onRead} />
                 </article>
               </div>
+              {layout.paged && !shown && !blocked && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="上一页"
+                    data-reader-interactive="true"
+                    className="reader-edge-nav reader-edge-nav--prev"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (event.detail > 0) {
+                        event.currentTarget.blur();
+                        frame.current?.focus({ preventScroll: true });
+                      }
+                      turn(-1);
+                    }}
+                  >
+                    <Icon name="chevron-left" size={20} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="下一页"
+                    data-reader-interactive="true"
+                    className="reader-edge-nav reader-edge-nav--next"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (event.detail > 0) {
+                        event.currentTarget.blur();
+                        frame.current?.focus({ preventScroll: true });
+                      }
+                      turn(1);
+                    }}
+                  >
+                    <Icon name="chevron-right" size={20} />
+                  </button>
+                </>
+              )}
             </div>
             {!shown && !blocked && prefs.showHeaderFooterMeta && (
               <div className="ps-leaf-meta ps-ui-label" aria-hidden="true">
@@ -697,7 +745,7 @@ function LibraryReaderSession(props: Props) {
         {failure && (
           <div className="ps-work-message rounded-[2px]!">
             <Feedback error={failure} />
-            <button type="button" className="ps-action-btn" onClick={retry}>
+            <button type="button" className="ps-cta ps-cta--compact" onClick={retry}>
               重试
             </button>
             {work && (

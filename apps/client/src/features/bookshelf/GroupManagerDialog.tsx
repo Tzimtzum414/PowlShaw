@@ -128,11 +128,7 @@ export function GroupManagerDialog({
               aria-describedby={error ? "bookshelf-group-error" : undefined}
               className="min-h-[44px] min-w-[44px] flex-1 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-transparent px-3 text-[14px] text-[var(--ink-primary)]"
             />
-            <button
-              type="submit"
-              disabled={busy}
-              className="ps-ui-label min-h-[44px] min-w-[44px] shrink-0 cursor-pointer rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--ink-primary)] px-3.5 text-[13px] text-[var(--bg-sheet)]"
-            >
+            <button type="submit" disabled={busy} className="ps-cta ps-cta--compact shrink-0">
               新建
             </button>
           </form>

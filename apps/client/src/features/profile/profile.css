@@ -1,3 +1,19 @@
+.profile-desk-container {
+  container-type: inline-size;
+  container-name: profile-desk;
+}
+.profile-desk-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@container profile-desk (min-width: 660px) {
+  .profile-desk-grid {
+    grid-template-columns: minmax(360px, 1.55fr) minmax(272px, 1fr);
+    gap: 22px;
+  }
+}
 .profile-section,
 .profile-identity,
 .profile-sync-card > button {
@@ -83,26 +99,21 @@
   cursor: default;
   color: var(--ink-secondary);
 }
-/* The guest row ends in a label, the signed-in row in a chevron. */
-.profile-signin-cta,
-.profile-identity > span:last-child {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+/* The guest row ends in an editorial CTA label, the signed-in row in a chevron. */
+.profile-signin-cta {
   flex-shrink: 0;
-  gap: 2px;
   margin-inline-start: auto;
   max-width: 100%;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: var(--ink-primary);
-  color: var(--bg-sheet);
-  font: 500 12.5px/1.45 var(--font-ui);
+  min-height: 38px;
+  padding: 6px 13px;
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.profile-identity:active > :is(.profile-signin-cta, span:last-child) {
-  background: var(--ink-secondary);
+.profile-identity:active > .profile-signin-cta {
+  background-color: var(--ps-cta-active);
+}
+.profile-identity:active > .profile-signin-cta::after {
+  transform: scaleX(1);
 }
 .profile-hint {
   color: var(--ink-secondary);
@@ -172,8 +183,11 @@
   .profile-sync-card > button:enabled:hover {
     color: var(--accent-vermilion-ink);
   }
-  .profile-identity:hover > :is(.profile-signin-cta, span:last-child) {
-    background: var(--ink-secondary);
+  .profile-identity:hover > .profile-signin-cta {
+    background-color: var(--ps-cta-hover);
+  }
+  .profile-identity:hover > .profile-signin-cta::after {
+    transform: scaleX(1);
   }
   .profile-link:hover,
   .profile-current:hover {
@@ -214,6 +228,8 @@
   cursor: default;
 }
 .profile-status {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
   font: 500 13px/1.5 var(--font-ui);
   background: var(--bg-whisper);
   padding: 10px 12px;
@@ -333,14 +349,17 @@
   min-inline-size: 44px;
   border: 1px solid var(--border-control);
   border-radius: var(--ps-radius-control);
-  padding: 9px 7px 8px;
+  padding: 8px 5px 7px;
   overflow: visible;
   font: 500 12px/1.4 var(--font-ui);
   cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    transform 120ms ease;
 }
 .profile-stationery[aria-pressed="true"] {
   border-color: var(--accent-vermilion);
-  box-shadow: inset 0 -2px 0 var(--accent-vermilion);
+  box-shadow: inset 0 0 0 1px var(--accent-vermilion);
 }
 .profile-stationery:focus-visible {
   outline: 2px solid var(--ink-primary);
@@ -377,25 +396,39 @@
 }
 .profile-metrics {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  padding-block: 20px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  row-gap: 16px;
+  padding-block: 18px 20px;
   container-type: inline-size;
   font: 500 12px/1.5 var(--font-ui);
   color: var(--ink-secondary);
 }
+.profile-metrics[data-all-time="true"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .profile-metrics > div {
   display: flex;
   flex-direction: column-reverse;
-  gap: 6px;
+  gap: 5px;
   text-align: center;
 }
-.profile-metrics > div + div {
+.profile-metrics > .profile-metric-hero {
+  grid-column: 1 / -1;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-hair);
+}
+.profile-metrics > .profile-metric-hero dd {
+  font-size: 32px;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+.profile-metrics > div + div:not(:nth-child(2)) {
   border-inline-start: 1px solid var(--border-hair);
 }
 .profile-metrics dd {
   color: var(--ink-primary);
   font:
-    500 22px/1.2 "JetBrains Mono",
+    500 20px/1.2 "JetBrains Mono",
     var(--font-mono),
     monospace;
   font-variant-numeric: tabular-nums;
@@ -730,8 +763,8 @@
   text-underline-offset: 3px;
 }
 @container (max-width: 480px) {
-  .profile-metrics {
-    grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
+  .profile-metrics > .profile-metric-hero dd {
+    font-size: 28px;
   }
   .profile-metrics dd small {
     margin-inline: 1px;

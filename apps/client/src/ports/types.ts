@@ -681,11 +681,13 @@ export interface LibraryWorkContent extends LibraryWorkSummary {
 
 export interface InboxMessage {
   readonly id: string;
-  readonly kind: "bubble_reply" | "like" | "salon_reply" | "system";
+  readonly kind: "bubble_reply" | "like" | "salon_reply" | "askbox" | "system";
   readonly title: string;
   readonly preview: string;
   readonly read: boolean;
   readonly createdAt: string;
+  readonly targetUrl?: string | null;
+  readonly notificationType?: string | null;
 }
 
 export interface ReadingDayStat {
@@ -728,7 +730,60 @@ export interface ByosGdriveAuthStart {
   readonly expiresAtMs: number;
 }
 
+export interface ByosSyncPolicy {
+  readonly syncReadingData: boolean;
+  readonly syncNotes: boolean;
+  readonly syncPreferences: boolean;
+  readonly syncBookFiles: boolean;
+  readonly excludedBookIds: readonly string[];
+}
+
+export type ByosOmissionReason =
+  | "missing"
+  | "permission_lost"
+  | "changed"
+  | "unreadable"
+  | "remote_missing"
+  | "invalid_identity"
+  | "cleanup_failed";
+
+export interface ByosBookSyncItem {
+  readonly bookId: string;
+  readonly title: string;
+  readonly author: string;
+  readonly format: ShelfBook["format"];
+  readonly fileSizeBytes: number;
+  readonly storageMode: StorageMode;
+  readonly includeOriginal: boolean;
+  readonly remoteStored: boolean;
+  readonly state: "synced" | "pending_upload" | "pending_download" | "excluded" | "error";
+  readonly reason?: ByosOmissionReason;
+}
+
+export interface ByosContentInventory {
+  readonly policy: ByosSyncPolicy;
+  readonly counts: {
+    readonly books: number;
+    readonly syncedOriginals: number;
+    readonly pendingOriginals: number;
+    readonly excludedOriginals: number;
+    readonly errorOriginals: number;
+    readonly marks: number;
+    readonly bookmarks: number;
+    readonly groups: number;
+  };
+  readonly books: readonly ByosBookSyncItem[];
+}
+
 export interface ByosStatus {
+  readonly syncPolicy?: ByosSyncPolicy;
+  readonly omittedBookFiles?: number;
+  readonly omissionReasons?: Partial<Record<ByosOmissionReason, number>>;
+  readonly omittedBooks?: readonly {
+    readonly bookId: string;
+    readonly title: string;
+    readonly reason: ByosOmissionReason;
+  }[];
   readonly available?: boolean;
   readonly connected: boolean;
   readonly provider: ByosProviderKind | null;
@@ -783,6 +838,16 @@ export interface WatchRootItem {
   readonly path: string;
   readonly bookCount: number;
   readonly lastScannedAt: string | null;
+}
+
+export interface FontImportFailure {
+  readonly name: string;
+  readonly reason: string;
+}
+
+export interface FontBatchImportResult {
+  readonly fonts: readonly CustomReadingFont[];
+  readonly failures: readonly FontImportFailure[];
 }
 
 export interface CustomReadingFont {

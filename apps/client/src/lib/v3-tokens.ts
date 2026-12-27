@@ -7,8 +7,10 @@ import {
   opticalFontSize,
   paperIndex,
   solveExtraDim,
+  type DayPaperKey,
   type ExtraDim,
   type MarkColor,
+  type NightPaperKey,
   type PaperIndex,
 } from "@powlshaw/contracts";
 
@@ -16,8 +18,12 @@ export { fnv1a32Utf8, opticalFontSize };
 export type { ExtraDim, MarkColor, PaperIndex };
 
 export type InterfacePaper = "washi" | "porcelain" | "dawn" | "gallery";
-export type DayReadingPaper = "default" | "warm" | "sage" | "mist" | "sepia";
-export type NightReadingPaper = "default" | "warm" | "sage" | "indigo" | "obsidian";
+export type DayReadingPaper = DayPaperKey;
+export type NightReadingPaper = NightPaperKey;
+export type DayReadingPaperSlot =
+  "washi" | "porcelain" | "dawn" | "gallery" | "warm" | "sepia" | "sage" | "mist";
+export type NightReadingPaperSlot =
+  "washi" | "porcelain" | "dawn" | "gallery" | "charcoal" | "warm" | "sage" | "indigo";
 export type ThemePreference = "system" | "light" | "dark";
 export type ExtraDimLevel = ExtraDim;
 export type HighlightColor = MarkColor;
@@ -55,15 +61,15 @@ export const INTERFACE_PAPERS: readonly InterfacePaperSpec[] = [
     key: "porcelain",
     dayLabel: "浅米",
     nightLabel: "深灰",
-    day: { page: "#f6efe3", sheet: "#fef9f2", whisper: "#f2eadd", ink: "#1f1c17" },
-    night: { page: "#161616", sheet: "#202020", whisper: "#272727", ink: "#ecebeb" },
+    day: { page: "#fbf7f0", sheet: "#fffefb", whisper: "#f4efe6", ink: "#201d19" },
+    night: { page: "#171616", sheet: "#212020", whisper: "#282727", ink: "#edebea" },
   },
   {
     key: "dawn",
     dayLabel: "冷白",
     nightLabel: "冷灰",
-    day: { page: "#ecf4f7", sheet: "#f9fcfe", whisper: "#e5eff3", ink: "#191d1f" },
-    night: { page: "#12181e", sheet: "#1a2229", whisper: "#212a31", ink: "#e8eff3" },
+    day: { page: "#f4f7fa", sheet: "#fcfdff", whisper: "#ecf1f5", ink: "#1a1e22" },
+    night: { page: "#15191c", sheet: "#1e2327", whisper: "#252b30", ink: "#eaf0f3" },
   },
   {
     key: "gallery",
@@ -80,21 +86,22 @@ export const SHELL_SURFACE_RAILS: Readonly<{
 }> = {
   day: {
     washi: "#f2efe8",
-    porcelain: "#f4ece0",
-    dawn: "#e9f1f5",
+    porcelain: "#f7f2ea",
+    dawn: "#f0f4f8",
     gallery: "#f2f2f2",
   },
   night: {
     washi: "#151310",
-    porcelain: "#111111",
-    dawn: "#0c1217",
+    porcelain: "#121111",
+    dawn: "#0f1316",
     gallery: "#080809",
   },
 };
 
 export interface ReadingPaperSpec {
-  readonly key: DayReadingPaper | NightReadingPaper;
+  readonly key: DayReadingPaperSlot | NightReadingPaperSlot;
   readonly label: string;
+  readonly source: "app" | "reader";
   readonly sheet: string;
   readonly whisper: string;
   readonly ink1: string;
@@ -107,149 +114,259 @@ export interface ReadingPaperSpec {
   readonly yellowMark: string;
 }
 
+/**
+ * 8 Day Reading Papers arranged in a 4×2 grid:
+ * - Row 1 (source="app"): exact `--bg-page` match for all 4 APP interface papers (zero flash on reader entry)
+ * - Row 2 (source="reader"): 4 OKLCH-spaced low-glare reading papers (ΔE_OK >= 0.025 from Row 1)
+ */
 export const DAY_READING_PAPERS: readonly ReadingPaperSpec[] = [
   {
-    key: "default",
-    label: "纯白",
-    sheet: "#ffffff",
-    whisper: "#f2f1ee",
-    ink1: "#211f1d",
-    ink2: "#54524f",
-    ink3: "#686663",
-    borderControl: "#84827f",
-    redDisplay: "#b2342c",
-    redText: "#9e2a22",
-    salonText: "#2b665b",
-    yellowMark: "#8c6200",
+    key: "washi",
+    label: "暖白",
+    source: "app",
+    sheet: "#f5f2ec",
+    whisper: "#ede8df",
+    ink1: "#1e1c19",
+    ink2: "#514e4b",
+    ink3: "#64615d",
+    borderControl: "#7e7b77",
+    redDisplay: "#ad322a",
+    redText: "#972720",
+    salonText: "#255b51",
+    yellowMark: "#845c00",
+  },
+  {
+    key: "porcelain",
+    label: "浅米",
+    source: "app",
+    sheet: "#fbf7f0",
+    whisper: "#f2ece2",
+    ink1: "#201d19",
+    ink2: "#524e49",
+    ink3: "#66615b",
+    borderControl: "#807b75",
+    redDisplay: "#b0322a",
+    redText: "#982820",
+    salonText: "#265c52",
+    yellowMark: "#855d00",
+  },
+  {
+    key: "dawn",
+    label: "冷白",
+    source: "app",
+    sheet: "#f4f7fa",
+    whisper: "#e9eff4",
+    ink1: "#1a1e22",
+    ink2: "#4d5257",
+    ink3: "#61676c",
+    borderControl: "#7b8186",
+    redDisplay: "#af322a",
+    redText: "#972720",
+    salonText: "#255b52",
+    yellowMark: "#845c00",
+  },
+  {
+    key: "gallery",
+    label: "素白",
+    source: "app",
+    sheet: "#f6f6f6",
+    whisper: "#ebebeb",
+    ink1: "#1a1a1a",
+    ink2: "#4f4f4f",
+    ink3: "#636363",
+    borderControl: "#7d7d7d",
+    redDisplay: "#b0322a",
+    redText: "#982820",
+    salonText: "#265d53",
+    yellowMark: "#865d00",
   },
   {
     key: "warm",
-    label: "米白",
-    sheet: "#fbf7ef",
-    whisper: "#f3ede2",
-    ink1: "#201c17",
-    ink2: "#56504a",
-    ink3: "#69645e",
-    borderControl: "#858079",
+    label: "米黄",
+    source: "reader",
+    sheet: "#f8f4e6",
+    whisper: "#f0ebda",
+    ink1: "#201c15",
+    ink2: "#524e44",
+    ink3: "#666156",
+    borderControl: "#807a6e",
     redDisplay: "#ad322a",
-    redText: "#992820",
-    salonText: "#275e54",
-    yellowMark: "#8c6200",
+    redText: "#962720",
+    salonText: "#245a51",
+    yellowMark: "#835b00",
+  },
+  {
+    key: "sepia",
+    label: "浅棕",
+    source: "reader",
+    sheet: "#f3eee8",
+    whisper: "#eae3db",
+    ink1: "#201c18",
+    ink2: "#514c47",
+    ink3: "#635e58",
+    borderControl: "#7d7771",
+    redDisplay: "#aa3028",
+    redText: "#94251e",
+    salonText: "#23574e",
+    yellowMark: "#805800",
   },
   {
     key: "sage",
     label: "浅绿",
-    sheet: "#eff9f1",
-    whisper: "#e3f1e6",
-    ink1: "#181e19",
-    ink2: "#4b534d",
-    ink3: "#5f6760",
-    borderControl: "#7a837c",
+    source: "reader",
+    sheet: "#eff6f4",
+    whisper: "#e5efec",
+    ink1: "#181f1d",
+    ink2: "#4a5350",
+    ink3: "#5e6764",
+    borderControl: "#77817e",
     redDisplay: "#ad322a",
-    redText: "#992820",
-    salonText: "#255b51",
-    yellowMark: "#8c6200",
+    redText: "#962720",
+    salonText: "#245a51",
+    yellowMark: "#835b00",
   },
   {
     key: "mist",
     label: "浅灰",
-    sheet: "#f3f4f5",
-    whisper: "#e9ebec",
-    ink1: "#191a1b",
-    ink2: "#4d5050",
-    ink3: "#616364",
-    borderControl: "#7d7f80",
+    source: "reader",
+    sheet: "#f0f1f5",
+    whisper: "#e6e8ee",
+    ink1: "#191b20",
+    ink2: "#4b4d55",
+    ink3: "#5f616a",
+    borderControl: "#787b84",
     redDisplay: "#ad322a",
-    redText: "#992820",
-    salonText: "#255b51",
-    yellowMark: "#8c6200",
-  },
-  {
-    key: "sepia",
-    label: "暖黄",
-    sheet: "#faf1e2",
-    whisper: "#f3e8d6",
-    ink1: "#1e1710",
-    ink2: "#554d44",
-    ink3: "#6a6158",
-    borderControl: "#857c73",
-    redDisplay: "#a82f27",
-    redText: "#94251e",
-    salonText: "#24574e",
-    yellowMark: "#8c6200",
+    redText: "#962720",
+    salonText: "#245950",
+    yellowMark: "#835b00",
   },
 ];
 
+/**
+ * 8 Night Reading Papers arranged in a 4×2 grid:
+ * - Row 1 (source="app"): exact `--bg-page` match for all 4 APP dark papers (including DK2 OLED `#0b0b0c`)
+ * - Row 2 (source="reader"): 4 OKLCH-balanced low-fatigue matte night papers (`L ≈ 0.27`)
+ */
 export const NIGHT_READING_PAPERS: readonly ReadingPaperSpec[] = [
   {
-    key: "default",
-    label: "深灰",
-    sheet: "#222324",
-    whisper: "#2a2b2c",
-    ink1: "#efeeeb",
-    ink2: "#bfbebb",
-    ink3: "#a4a3a0",
-    borderControl: "#7c7b78",
-    redDisplay: "#d56e64",
-    redText: "#f4a9a0",
-    salonText: "#88c9bc",
+    key: "washi",
+    label: "暖灰",
+    source: "app",
+    sheet: "#1c1915",
+    whisper: "#26221d",
+    ink1: "#efece7",
+    ink2: "#bcb9b5",
+    ink3: "#a09d98",
+    borderControl: "#7f7c77",
+    redDisplay: "#d67066",
+    redText: "#f4aaa1",
+    salonText: "#89cabd",
     yellowMark: "#ddb052",
   },
   {
-    key: "warm",
-    label: "暖黑",
-    sheet: "#27231e",
-    whisper: "#302b25",
-    ink1: "#f4efe9",
-    ink2: "#c3bfb9",
-    ink3: "#a8a39d",
-    borderControl: "#807c76",
-    redDisplay: "#d87267",
-    redText: "#f5aca3",
-    salonText: "#8ccbc0",
+    key: "porcelain",
+    label: "深灰",
+    source: "app",
+    sheet: "#171616",
+    whisper: "#222020",
+    ink1: "#edebea",
+    ink2: "#bab8b7",
+    ink3: "#9f9d9c",
+    borderControl: "#7b7978",
+    redDisplay: "#d46d63",
+    redText: "#f2a79e",
+    salonText: "#86c7ba",
     yellowMark: "#ddb052",
+  },
+  {
+    key: "dawn",
+    label: "冷灰",
+    source: "app",
+    sheet: "#15191c",
+    whisper: "#1e2428",
+    ink1: "#eaf0f3",
+    ink2: "#b6bdc1",
+    ink3: "#9ca3a8",
+    borderControl: "#798085",
+    redDisplay: "#d46d63",
+    redText: "#f2a79e",
+    salonText: "#86c7ba",
+    yellowMark: "#ddb052",
+  },
+  {
+    key: "gallery",
+    label: "纯黑",
+    source: "app",
+    sheet: "#0b0b0c",
+    whisper: "#17171a",
+    ink1: "#eeeff0",
+    ink2: "#b4b5b7",
+    ink3: "#98999b",
+    borderControl: "#727375",
+    redDisplay: "#cc645a",
+    redText: "#eea197",
+    salonText: "#80c1b4",
+    yellowMark: "#ddb052",
+  },
+  {
+    key: "charcoal",
+    label: "炭灰",
+    source: "reader",
+    sheet: "#222225",
+    whisper: "#2c2c30",
+    ink1: "#edeef1",
+    ink2: "#bebfc4",
+    ink3: "#a3a4a9",
+    borderControl: "#818287",
+    redDisplay: "#d9746a",
+    redText: "#f5afa6",
+    salonText: "#8ecec1",
+    yellowMark: "#dfb45a",
+  },
+  {
+    key: "warm",
+    label: "暖褐",
+    source: "reader",
+    sheet: "#25201b",
+    whisper: "#302923",
+    ink1: "#f0ebe5",
+    ink2: "#c2bcb4",
+    ink3: "#a7a199",
+    borderControl: "#857e76",
+    redDisplay: "#da756b",
+    redText: "#f6b0a7",
+    salonText: "#8fcfc2",
+    yellowMark: "#e0b55c",
   },
   {
     key: "sage",
     label: "墨绿",
-    sheet: "#1c2620",
-    whisper: "#232e28",
-    ink1: "#e9f1eb",
-    ink2: "#b9c1bb",
-    ink3: "#9fa6a1",
-    borderControl: "#777e79",
-    redDisplay: "#d56f65",
-    redText: "#f4a9a0",
-    salonText: "#8acbbf",
-    yellowMark: "#ddb052",
+    source: "reader",
+    sheet: "#1c2321",
+    whisper: "#252e2b",
+    ink1: "#ebf1ef",
+    ink2: "#bac2bf",
+    ink3: "#9fa7a4",
+    borderControl: "#7d8582",
+    redDisplay: "#d77268",
+    redText: "#f4aca3",
+    salonText: "#8ccdc0",
+    yellowMark: "#deb257",
   },
   {
     key: "indigo",
     label: "深蓝",
-    sheet: "#1b252e",
-    whisper: "#222d37",
-    ink1: "#e9f1f7",
-    ink2: "#b8c0c6",
-    ink3: "#9da5aa",
-    borderControl: "#767d83",
-    redDisplay: "#d56f65",
-    redText: "#f4a9a0",
-    salonText: "#8acbbf",
-    yellowMark: "#ddb052",
-  },
-  {
-    key: "obsidian",
-    label: "纯黑",
-    sheet: "#0e0e10",
-    whisper: "#1b1b1f",
-    ink1: "#ebecee",
-    ink2: "#abadae",
-    ink3: "#939496",
-    borderControl: "#6d6e70",
-    redDisplay: "#ca6258",
-    redText: "#eea096",
-    salonText: "#7fc0b3",
-    yellowMark: "#ddb052",
+    source: "reader",
+    sheet: "#1c2128",
+    whisper: "#252c35",
+    ink1: "#ebf0f5",
+    ink2: "#bac0c8",
+    ink3: "#9fa6ae",
+    borderControl: "#7c848d",
+    redDisplay: "#d77268",
+    redText: "#f4aca3",
+    salonText: "#8ccdc0",
+    yellowMark: "#deb257",
   },
 ];
 
@@ -362,8 +479,33 @@ export function resolveRailSurfaceHex(paper: InterfacePaper, isDark: boolean): s
   return SHELL_SURFACE_RAILS[isDark ? "night" : "day"][paper];
 }
 
-const DEFAULT_DAY_PAPER = "default";
-const DEFAULT_NIGHT_PAPER = "obsidian";
+const DEFAULT_DAY_PAPER: DayReadingPaper = "app";
+const DEFAULT_NIGHT_PAPER: NightReadingPaper = "app";
+
+export function isFollowingAppPaper(
+  isDark: boolean,
+  dayPaper: DayReadingPaper,
+  nightPaper: NightReadingPaper,
+): boolean {
+  const raw = isDark ? nightPaper : dayPaper;
+  return raw === "app" || (!isDark && raw === "default");
+}
+
+export function resolveReadingPaperSlot(
+  isDark: boolean,
+  dayPaper: DayReadingPaper,
+  nightPaper: NightReadingPaper,
+  interfacePaper: InterfacePaper = "washi",
+): DayReadingPaperSlot | NightReadingPaperSlot {
+  if (isDark) {
+    if (nightPaper === "app") return interfacePaper;
+    if (nightPaper === "obsidian") return "gallery";
+    if (nightPaper === "default") return "charcoal";
+    return nightPaper;
+  }
+  if (dayPaper === "app" || dayPaper === "default") return interfacePaper;
+  return dayPaper;
+}
 
 interface ThemeInput {
   readonly themePreference: ThemePreference;
@@ -397,11 +539,12 @@ export function deriveEffectiveTheme(params: ThemeInput): "light" | "dark" {
 interface ReadingPalette extends ReadingPaperSpec {
   readonly theme: "light" | "dark";
   readonly extraDim: ExtraDimLevel;
+  readonly followsApp: boolean;
   readonly greenMark: string;
   readonly grayMark: string;
 }
 
-// Only the five built-in night papers and three nonzero levels reach the solver.
+// Only the eight built-in night papers and three nonzero levels reach the solver.
 const dimmedPalettes = new Map<string, ReadingPalette>();
 
 export function resolveReadingPaperPalette(params: {
@@ -409,32 +552,37 @@ export function resolveReadingPaperPalette(params: {
   readonly dayPaper: DayReadingPaper;
   readonly nightPaper: NightReadingPaper;
   readonly extraDim: ExtraDimLevel;
+  readonly interfacePaper?: InterfacePaper;
 }): ReadingPalette {
   const preferred = params.isDark ? "dark" : "light";
-  const { theme, paper, extraDim } = resolveAppearance(
+  const interfacePaper = params.interfacePaper ?? "washi";
+  const { theme, extraDim } = resolveAppearance(
     { themePreference: preferred, systemTheme: preferred, extraDim: params.extraDim },
     params.dayPaper,
     params.nightPaper,
   );
-  const papers = theme === "dark" ? NIGHT_READING_PAPERS : DAY_READING_PAPERS;
-  const fallback = theme === "dark" ? DEFAULT_NIGHT_PAPER : DEFAULT_DAY_PAPER;
-  const base = papers.find((p) => p.key === paper) ?? papers.find((p) => p.key === fallback)!;
+  const dark = theme === "dark";
+  const followsApp = isFollowingAppPaper(dark, params.dayPaper, params.nightPaper);
+  const slot = resolveReadingPaperSlot(dark, params.dayPaper, params.nightPaper, interfacePaper);
+  const papers = dark ? NIGHT_READING_PAPERS : DAY_READING_PAPERS;
+  const base = papers.find((p) => p.key === slot) ?? papers[0]!;
   if (extraDim === 0) {
-    return { ...base, theme, extraDim, greenMark: base.salonText, grayMark: base.ink2 };
+    return { ...base, theme, extraDim, followsApp, greenMark: base.salonText, grayMark: base.ink2 };
   }
 
   const key = `${base.key}:${extraDim}`;
   const cached = dimmedPalettes.get(key);
-  if (cached) return cached;
+  if (cached) return cached.followsApp === followsApp ? cached : { ...cached, followsApp };
   const solved = solveExtraDim(base, extraDim);
   const strokeFor = (c: MarkColor) => solved.states.find((s) => s.color === c)!.stroke;
   // The body constraint (5.2:1 across all solved fills) also leaves room for
   // the lighter whisper surface. The stroke constraint alone is only 3.15:1.
   const salonText = solveExtraDim({ ...base, ink1: base.salonText }, extraDim).body;
-  const palette = {
+  const palette: ReadingPalette = {
     ...base,
     theme,
     extraDim,
+    followsApp,
     sheet: solved.sheet,
     whisper: extraDim === 45 ? "#181817" : extraDim === 30 ? "#1c1b19" : base.whisper,
     ink1: solved.body,

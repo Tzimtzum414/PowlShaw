@@ -86,6 +86,8 @@ fn request_error_status(error: &anyhow::Error) -> Option<u16> {
 #[derive(Default)]
 struct State {
     client: Mutex<Option<commands::Client>>,
+    #[cfg(not(mobile))]
+    share_fence: native::ShareFence,
     backups: Mutex<sync::BackupSession>,
     privacy: Mutex<privacy::Access>,
     imports: Mutex<()>,

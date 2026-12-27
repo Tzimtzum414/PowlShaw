@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, type MouseEvent, type PointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+} from "react";
 import { Icon, Stamp } from "@/components/primitives";
 import type { ShelfBook } from "@/ports/types";
 import { HardcoverCover } from "./HardcoverCover";
@@ -94,6 +101,18 @@ function displayAuthor(book: ShelfBook) {
   return authorIsKnown(book) ? book.author : "本地文档";
 }
 
+function handleContextShortcut(
+  event: KeyboardEvent<HTMLElement>,
+  selecting: boolean,
+  onOpenActions: () => void,
+) {
+  if (selecting || event.defaultPrevented) return;
+  if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
+    event.preventDefault();
+    onOpenActions();
+  }
+}
+
 export function BookGridTile({
   book,
   selecting,
@@ -112,6 +131,7 @@ export function BookGridTile({
         event.preventDefault();
         if (!selecting) onOpenActions(book);
       }}
+      onKeyDown={(event) => handleContextShortcut(event, selecting, () => onOpenActions(book))}
       {...longPress}
     >
       <button
@@ -123,18 +143,27 @@ export function BookGridTile({
       >
         <HardcoverCover book={book} size="grid" selecting={selecting} selected={selected} />
         {book.coverUrl ? (
-          <div className="mt-2 flex w-full min-w-0 flex-col gap-1">
-            <h3 className="ps-display-title m-0 line-clamp-2 text-balance text-[14px] leading-[1.35] text-[var(--ink-primary)]">
+          <div className="mt-2.5 flex w-full min-w-0 flex-col gap-1">
+            <h3 className="ps-display-title m-0 line-clamp-2 text-balance text-[14.5px] leading-[1.35] text-[var(--ink-primary)]">
               {book.title}
             </h3>
-            <span className="ps-ui-label line-clamp-2 hyphens-none text-balance text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
-              {displayAuthor(book)}{" "}
-              <span className="whitespace-nowrap">· {formatBookLabel(book)}</span>
+            <span className="ps-marginalia line-clamp-1 hyphens-none text-[12.5px] leading-snug text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+              {displayAuthor(book)}
+              <span className="ps-ui-label whitespace-nowrap text-[12px] text-[var(--ink-muted)]">
+                {" "}
+                · {formatBookLabel(book)}
+              </span>
             </span>
           </div>
-        ) : null}
+        ) : (
+          <div className="mt-2.5 flex w-full min-w-0 flex-col gap-0.5">
+            <span className="ps-marginalia line-clamp-1 text-[12.5px] leading-snug text-[var(--ink-secondary)]">
+              {book.currentChapterTitle || displayAuthor(book)}
+            </span>
+          </div>
+        )}
       </button>
-      <div className="flex min-h-[44px] items-center justify-between gap-1">
+      <div className="mt-auto flex min-h-[44px] items-center justify-between gap-1">
         <span className={STATUS_CLASS}>{progressLabel(book)}</span>
         {!selecting ? (
           <button
@@ -166,7 +195,12 @@ export function BookListRow({
 
   return (
     <article
-      className="flex min-h-[88px] items-end gap-2 border-b border-[var(--border-hair)] bg-[var(--bg-sheet)] px-3 py-2 last:border-0 sm:px-4"
+      className="flex min-h-[84px] items-center gap-2 border-b border-[var(--border-hair)] bg-[var(--bg-sheet)] px-3.5 py-2.5 transition-colors first:border-t first:border-t-[var(--border-hair)] hover:bg-[color-mix(in_oklab,var(--bg-whisper)_50%,var(--bg-sheet))] last:border-b sm:px-4"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        if (!selecting) onOpenActions(book);
+      }}
+      onKeyDown={(event) => handleContextShortcut(event, selecting, () => onOpenActions(book))}
       {...longPress}
     >
       <button
@@ -174,14 +208,14 @@ export function BookListRow({
         data-shelf-book=""
         aria-pressed={selecting ? selected : undefined}
         onClick={() => (selecting ? onToggleSelect(book.id) : onOpenBook(book))}
-        className="flex min-w-0 flex-1 items-center gap-3 border-0 bg-transparent p-0 text-left cursor-pointer"
+        className="flex min-w-0 flex-1 items-center gap-3.5 border-0 bg-transparent p-0 text-left cursor-pointer"
       >
-        <div className="w-[44px] shrink-0">
+        <div className="w-[42px] shrink-0">
           <HardcoverCover book={book} size="thumb" selected={selected} selecting={selecting} />
         </div>
-        <div className="min-w-0 flex-1 pt-1">
-          <div className="flex items-center gap-2">
-            <span className="ps-display-title line-clamp-2 min-w-0 text-balance text-[15px] leading-snug text-[var(--ink-primary)]">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline gap-2">
+            <span className="ps-display-title line-clamp-1 min-w-0 text-balance text-[16px] leading-snug text-[var(--ink-primary)]">
               {book.title}
             </span>
             {book.origin === "coreading" ? (
@@ -190,14 +224,18 @@ export function BookListRow({
               </Stamp>
             ) : null}
           </div>
-          <div className="ps-ui-label mt-1 truncate text-[12px] text-[var(--ink-secondary)]">
-            {displayAuthor(book)} · {formatBookLabel(book)}
-            {book.currentChapterTitle ? ` · ${book.currentChapterTitle}` : ""}
+          <div className="mt-1 truncate text-[13px] text-[var(--ink-secondary)]">
+            <span className="ps-marginalia">{displayAuthor(book)}</span>
+            <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+              {" "}
+              · {formatBookLabel(book)}
+              {book.currentChapterTitle ? ` · ${book.currentChapterTitle}` : ""}
+            </span>
           </div>
-          <div className="flex min-h-[44px] items-center gap-2.5">
+          <div className="mt-2 flex items-center gap-2.5">
             <div className="h-[1.5px] flex-1 overflow-hidden bg-[var(--border-hair)]">
               <div
-                className="h-full bg-[var(--accent-vermilion-ink)]"
+                className="h-full bg-[var(--accent-vermilion)]"
                 style={{
                   width: `${book.isFinished ? 100 : Math.min(100, Math.max(0, book.progressPercent))}%`,
                 }}

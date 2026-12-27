@@ -77,6 +77,7 @@ class TakePendingOAuthArgs {
 
 @InvokeArg
 class SavePngArgs {
+    var generation: Long = -1
     lateinit var filename: String
     lateinit var base64Png: String
     var bookKey: String? = null
@@ -85,6 +86,7 @@ class SavePngArgs {
 
 @InvokeArg
 class ClearShareCacheArgs {
+    var generation: Long = -1
     var bookKey: String? = null
     var scopeKey: String? = null
 }
@@ -141,6 +143,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         private val pickerExecutor = Executors.newSingleThreadExecutor()
         private val pngExecutor = Executors.newSingleThreadExecutor()
         private val pendingPngs = mutableSetOf<File>()
+        private var shareGeneration = 0L
         // Legacy files have only the numeric createTempFile suffix. A scoped purge skips them.
         private const val TAG = "([A-Za-z0-9_-]{43}|~)"
         private val cachedPngName = Regex("""powlshaw-(?:$TAG\.$TAG\.)?-?\d+\.png""")
@@ -481,7 +484,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
 
     private var pendingPng: ByteArray? = null
 
-    private data class PngData(val filename: String, val bytes: ByteArray, val prefix: String)
+    private data class PngData(val filename: String, val bytes: ByteArray, val prefix: String, val generation: Long)
 
     private fun shareTag(key: String?): String? = key?.let {
         require(it.isNotBlank())
@@ -499,7 +502,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             byteArrayOf(0x89.toByte(), 80, 78, 71, 13, 10, 26, 10)))
         val book = shareTag(args.bookKey) ?: "~"
         val scope = shareTag(args.scopeKey) ?: "~"
-        PngData(args.filename, bytes, "powlshaw-$book.$scope.")
+        PngData(args.filename, bytes, "powlshaw-$book.$scope.", args.generation)
     } catch (_: Exception) {
         invoke.reject("Invalid PNG")
         null
@@ -541,6 +544,9 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
     @Command
     fun clearShareCache(invoke: Invoke) {
         val args = invoke.parseArgs(ClearShareCacheArgs::class.java)
+        synchronized(pendingPngs) {
+            shareGeneration = maxOf(shareGeneration, args.generation)
+        }
         pngExecutor.execute {
             val cleared = try {
                 pruneSharePngs(shareTag(args.bookKey), shareTag(args.scopeKey))
@@ -569,9 +575,24 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }
     }
 
-    private fun withCachedPng(invoke: Invoke, deliver: (Activity, Uri) -> Unit) {
+    private external fun beginPng(generation: Long): Boolean
+    private external fun endPng()
+
+    private inline fun grant(generation: Long, action: () -> Unit) {
+        check(beginPng(generation)) { "PNG expired" }
+        try {
+            action()
+        } finally {
+            endPng()
+        }
+    }
+
+    private fun withCachedPng(invoke: Invoke, deliver: (Activity, Uri, Long) -> Unit) {
         pngExecutor.execute {
             val png = readPng(invoke) ?: return@execute
+            synchronized(pendingPngs) {
+                if (png.generation < shareGeneration) return@execute invoke.reject("PNG expired")
+            }
             val (file, uri) = try {
                 cachePng(png)
             } catch (_: Exception) {
@@ -580,11 +601,15 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             synchronized(pendingPngs) { pendingPngs.add(file) }
             mainHandler.post {
                 synchronized(pendingPngs) {
-                    if (!pendingPngs.remove(file)) return@post invoke.reject("PNG expired")
+                    if (!pendingPngs.remove(file) || png.generation < shareGeneration) {
+                        pngExecutor.execute { file.delete() }
+                        return@post invoke.reject("PNG expired")
+                    }
                     val activity = activeHost() ?: return@post invoke.reject("Activity unavailable")
                     try {
-                        deliver(activity, uri)
+                        deliver(activity, uri, png.generation)
                     } catch (_: Exception) {
+                        pngExecutor.execute { file.delete() }
                         invoke.reject("PNG delivery failed")
                     }
                 }
@@ -594,14 +619,15 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
 
     @Command
     fun sharePng(invoke: Invoke) {
-        withCachedPng(invoke) { activity, uri ->
+        withCachedPng(invoke) { activity, uri, generation ->
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "image/png"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 clipData = ClipData.newRawUri("PowlShaw", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            activity.startActivity(Intent.createChooser(send, "分享书摘图"))
+            val chooser = Intent.createChooser(send, "分享书摘图")
+            grant(generation) { activity.startActivity(chooser) }
             // ACTION_SEND does not report whether the recipient completed the share.
             invoke.resolve(JSObject().apply {
                 put("status", "opened")
@@ -613,9 +639,10 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
 
     @Command
     fun copyPng(invoke: Invoke) {
-        withCachedPng(invoke) { _, uri ->
+        withCachedPng(invoke) { _, uri, generation ->
             val clipboard = checkNotNull(appContext.getSystemService(ClipboardManager::class.java))
-            clipboard.setPrimaryClip(ClipData.newUri(appContext.contentResolver, "PowlShaw", uri))
+            val clip = ClipData.newUri(appContext.contentResolver, "PowlShaw", uri)
+            grant(generation) { clipboard.setPrimaryClip(clip) }
             invoke.resolve(JSObject().apply { put("copied", true) })
         }
     }
@@ -874,6 +901,11 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
 
     private fun extensionForMime(mime: String?): String? = when (mime?.substringBefore(';')?.trim()?.lowercase()) {
         "application/epub+zip" -> ".epub"
+        "font/ttf", "font/sfnt", "application/x-font-ttf" -> ".ttf"
+        "font/otf", "application/vnd.ms-opentype" -> ".otf"
+        "font/woff", "application/font-woff" -> ".woff"
+        "font/woff2" -> ".woff2"
+        "font/collection" -> ".ttc"
         "text/plain" -> ".txt"
         "text/markdown" -> ".md"
         "application/vnd.comicbook+zip" -> ".cbz"
@@ -944,21 +976,22 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }
 
         val items = intent.clipData?.let { clip ->
-            (0 until clip.itemCount).asSequence().mapNotNull { clip.getItemAt(it).uri }
-        }.orEmpty().ifEmpty { sequenceOf(requireNotNull(intent.data)) }
+            (0 until clip.itemCount).asSequence().map { clip.getItemAt(it).uri }
+        }.orEmpty().ifEmpty { sequenceOf(intent.data) }
         val columns = if (args.folder) {
             arrayOf(OpenableColumns.DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID)
         } else arrayOf(OpenableColumns.DISPLAY_NAME)
         var truncated = false
         var skipped = 0
-        for (uri in items) {
+        for ((index, uri) in items.withIndex()) {
             signal.throwIfCanceled()
-            if (files.length() >= FILE_LIMIT) {
+            // Limit recursive provider scans only. Explicit selections need a result per item.
+            if (args.folder && files.length() >= FILE_LIMIT) {
                 truncated = true
                 break
             }
             try {
-                require(uri.scheme == "content")
+                require(uri != null && uri.scheme == "content")
                 val persisted = if (args.persist) runCatching {
                     resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     true
@@ -1005,7 +1038,15 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                 }
             } catch (_: Exception) {
                 signal.throwIfCanceled()
-                skipped++
+                if (args.folder) {
+                    skipped++
+                } else {
+                    // No readable URI. Rust reports this item alongside other import failures.
+                    files.put(JSObject().apply {
+                        put("name", uri?.lastPathSegment?.substringAfterLast('/')
+                            ?.takeIf { it.isNotBlank() } ?: "文件 " + (index + 1))
+                    })
+                }
             }
             if (truncated) break
         }

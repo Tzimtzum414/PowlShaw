@@ -224,7 +224,7 @@ export function NoteQuickEditor({
           )}
           <div className="mb-3 flex items-start justify-between gap-3">
             <blockquote
-              className="ps-marginalia m-0 line-clamp-2 flex-1 border-l-[2px] pl-2.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]"
+              className="ps-marginalia m-0 line-clamp-2 flex-1 rounded-r-[4px] border-l-[2px] bg-[var(--bg-whisper)] py-2 pr-3 pl-3 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]"
               style={{ borderColor: swatchHex }}
             >
               {quoteText}
@@ -351,7 +351,7 @@ export function NoteQuickEditor({
               disabled={saving}
               type="button"
               onClick={() => void handleSubmit(true)}
-              className="ps-action-btn ps-ui-label min-h-11 min-w-11 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-2.5 py-2 text-[12.5px] text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)] hover:text-[var(--accent-vermilion-ink)]"
+              className="ps-cta ps-cta--quiet ps-cta--compact text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)]"
             >
               删除
             </button>
@@ -362,7 +362,7 @@ export function NoteQuickEditor({
             type="button"
             disabled={saving || tooLong}
             onClick={() => void handleSubmit()}
-            className="ps-action-btn ps-ui-label min-h-11 min-w-11 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-4 py-2 text-[13px] text-[var(--ink-primary)] cursor-pointer hover:bg-[var(--bg-whisper)] disabled:cursor-not-allowed disabled:opacity-60"
+            className="ps-cta ps-cta--compact"
           >
             {saving ? "保存中…" : "保存"}
           </button>

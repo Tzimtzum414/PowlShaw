@@ -71,10 +71,6 @@ export function HardcoverCover({
       }`}
     >
       <span aria-hidden="true" className="ps-book-crease" />
-      <span
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-y-0 left-0 z-[2] w-[clamp(5px,7%,11px)] border-r border-[color-mix(in_oklab,var(--ink-primary)_14%,transparent)] bg-[color-mix(in_oklab,var(--ink-primary)_4%,transparent)] shadow-[1px_0_0_#ffffff26]"
-      />
       {hasRealCover ? (
         <img
           src={book.coverUrl!}
@@ -84,16 +80,20 @@ export function HardcoverCover({
           onError={() => setFailedSrc(book.coverUrl ?? null)}
         />
       ) : thumb ? (
-        <span className="ps-display-title flex h-full items-center justify-center pl-1 text-[17px] text-[var(--ink-primary)]">
+        <span className="ps-display-title flex h-full items-center justify-center pl-1.5 text-[17px] text-[var(--ink-primary)]">
           {/^[a-z]$/.test(monogram) ? monogram.toUpperCase() : monogram}
         </span>
       ) : (
-        <div className="grid h-full grid-rows-[78%_22%]">
+        <div className="relative flex h-full flex-col justify-between py-[12%] pl-[15%] pr-[9%]">
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-[7px] left-[11%] rounded-[2px] border border-[color-mix(in_oklab,var(--ink-primary)_13%,transparent)]"
+          />
           <div
-            className={`flex min-w-0 flex-col justify-center gap-1.5 pl-[13%] pr-[6%] ${selecting ? "pt-7" : ""}`}
+            className={`relative z-[1] flex min-w-0 flex-col gap-2 ${selecting ? "pt-6" : "pt-2"}`}
           >
             <span
-              className={`ps-display-title text-balance text-[clamp(13px,13cqi,17px)] leading-[1.3] text-[var(--ink-primary)] [overflow-wrap:anywhere] ${
+              className={`ps-display-title text-balance text-[clamp(14px,13.5cqi,19px)] leading-[1.32] tracking-[0.02em] text-[var(--ink-primary)] [overflow-wrap:anywhere] ${
                 selecting && author
                   ? "line-clamp-2 @[128px]:line-clamp-3"
                   : "line-clamp-3 @[128px]:line-clamp-4"
@@ -102,20 +102,24 @@ export function HardcoverCover({
               {book.title}
             </span>
             {author ? (
-              <span className="ps-ui-label line-clamp-2 hyphens-none text-balance text-[12px] leading-tight text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+              <span className="ps-marginalia line-clamp-2 hyphens-none text-balance text-[clamp(12px,9.5cqi,13.5px)] leading-[1.35] text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
                 {author}
               </span>
             ) : null}
           </div>
-          <div className="flex min-w-0 items-center bg-[color-mix(in_oklab,var(--ink-primary)_5%,transparent)] pl-[13%] pr-[6%]">
-            <span className="ps-ui-label tracking-[0.08em] text-[var(--ink-secondary)]">
+          <div className="relative z-[1] flex min-w-0 flex-col gap-1.5">
+            <span
+              aria-hidden="true"
+              className="block h-px w-5 bg-[color-mix(in_oklab,var(--ink-primary)_34%,transparent)]"
+            />
+            <span className="ps-tabular text-[11px] leading-none tracking-[0.1em] text-[var(--ink-secondary)]">
               {displayFormat(book)}
             </span>
           </div>
           {progress > 0 ? (
             <span
               aria-hidden="true"
-              className="absolute bottom-0 left-0 h-[1.5px] bg-[var(--ink-primary)]"
+              className="absolute bottom-0 left-0 h-[1.5px] bg-[var(--accent-vermilion)]"
               style={{ width: `${progress}%` }}
             />
           ) : null}
@@ -125,7 +129,7 @@ export function HardcoverCover({
         <span
           aria-label="共读书"
           title="共读书"
-          className="absolute right-2.5 top-0 z-10 h-3.5 w-[3px] bg-[var(--accent-vermilion-ink)]"
+          className="absolute right-2.5 top-0 z-10 h-4 w-[3px] bg-[var(--accent-vermilion-ink)]"
         />
       ) : null}
 

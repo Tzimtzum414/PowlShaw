@@ -25,6 +25,20 @@ pub struct Client {
 pub fn text<'a>(v: &'a V, k: &str) -> Result<&'a str> {
     v[k].as_str().context("field")
 }
+pub(crate) fn share_keys(args: &V) -> Result<(Option<&str>, Option<&str>)> {
+    let key = |field: &str| {
+        args.get(field)
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .context("invalid share key")
+            })
+            .transpose()
+    };
+    Ok((key("bookKey")?, key("scopeKey")?))
+}
+
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -76,9 +90,7 @@ fn defaults(k: &str) -> V {
         "appearance" => {
             json!({"themePreference":"system","interfacePaper":"washi","paperMist":true,"largeText":false})
         }
-        "typography" => {
-            json!({"fontSizePx":18,"lineHeight":1.85,"marginPreset":"standard","fontKey":"default","usePublisherStyles":false,"dayPaper":"default","nightPaper":"obsidian","extraDim":0,"pageTurnMode":"cover","writingDirection":"horizontal","twoColumnDesktop":true,"oneHandNextOnly":false,"showHeaderFooterMeta":true,"immersiveHideStatusBar":false,"volumeKeyTurn":false,"defaultHighlightStyle":"fill"})
-        }
+        "typography" => ps_sync_byos::typography_defaults(),
         _ => {
             json!({"enabled":false,"hasPin":false,"biometricEnabled":false,"biometricSupported":false,"idleLockSeconds":300,"privacyMaskOnBackground":false,"hideTitleInShortcuts":false})
         }
@@ -248,6 +260,43 @@ impl Client {
         Ok(false)
     }
 
+    pub(crate) fn prepare_png(&self, args: &V, filename: &str, generation: u64) -> Result<V> {
+        let (book, scope) = share_keys(args)?;
+        if book.is_some() || scope.is_some() {
+            let account = self.account.as_ref().context("account unavailable")?;
+            let key = book.context("missing book key")?;
+            ensure!(
+                self.cached_session()?["accountScope"] == scope.context("missing scope")?,
+                "session changed"
+            );
+            let id = account.db.query_row(
+                "SELECT id FROM local_books WHERE coalesce(remote_ref,id)=? AND source_kind='reading_book'",
+                [key], |row| row.get::<_,String>(0))?;
+            ensure!(
+                Self::readable_book_ref(account, &id)?.as_deref() == Some(key),
+                "book unavailable"
+            );
+            self.ensure_readable(account, &id)?;
+            let _gate = remote::lock_readable(&self.reconciler, &id, key)?;
+        }
+        let mut payload = native::png_payload(filename, text(args, "base64Png")?, book, scope);
+        payload["generation"] = json!(generation);
+        Ok(payload)
+    }
+
+    fn imported_books(&mut self, ids: &[String], failures: Vec<V>) -> Result<V> {
+        let books = if ids.is_empty() {
+            json!([])
+        } else {
+            self.shelf(Some(ids))?
+        };
+        if failures.is_empty() {
+            Ok(books)
+        } else {
+            Ok(json!({"books":books,"failures":failures}))
+        }
+    }
+
     pub fn execute(&mut self, name: &str, a: &V, app: &AppHandle) -> Result<V> {
         let p = &self.personal;
         let book = a["bookId"].as_str().unwrap_or("");
@@ -284,10 +333,7 @@ impl Client {
                 }
             }
             "media_save_png" => native::save_png(app, text(a, "filename")?, text(a, "base64Png")?),
-            "media_share_png" => {
-                native::share_png(app, text(a, "filename")?, text(a, "base64Png")?)
-            }
-            "media_copy_png" => native::copy_png(app, text(a, "filename")?, text(a, "base64Png")?),
+            "fonts_import_picker" => native::fonts_import_picker(app, self),
             "fonts_list_custom" | "fonts_import_custom" | "fonts_remove_custom" => {
                 crate::media::fonts(self, name, a)
             }
@@ -296,12 +342,8 @@ impl Client {
             }
             "fonts_import_chunk" => crate::media::fonts_import_chunk(self, a),
             "library_import_bytes" => {
-                let ids = crate::media::import_files(&mut self.personal, &a["files"])?;
-                if ids.is_empty() {
-                    Ok(json!([]))
-                } else {
-                    self.shelf(Some(&ids))
-                }
+                let batch = crate::media::import_files(&mut self.personal, &a["files"])?;
+                self.imported_books(&batch.ids, batch.failures)
             }
             "prefs_get_appearance" | "prefs_get_typography" => {
                 let key = &name[10..];
@@ -448,6 +490,7 @@ impl Client {
                     ids,
                     root,
                     failures,
+                    ..
                 } = native::pick(
                     app,
                     &mut self.personal,
@@ -471,19 +514,11 @@ impl Client {
                 if name == "library_add_watch_root" {
                     return Ok(null);
                 }
-                let books = if ids.is_empty() {
-                    json!([])
-                } else {
-                    self.shelf(Some(&ids))?
-                };
+                let books = self.imported_books(&ids, failures)?;
                 if relink {
                     return Ok(books[0].clone());
                 }
-                if failures.is_empty() {
-                    Ok(books)
-                } else {
-                    Ok(json!({"books":books,"failures":failures}))
-                }
+                Ok(books)
             }
             "library_list_watch_roots" | "library_remove_watch_root" => reader::roots(p, a),
             "reader_save_progress" => {

@@ -208,8 +208,8 @@ export function CircleFeedView({
   const entries =
     filter === "all" ? circleFeed : circleFeed.filter((entry) => entry.kind === filter);
   return (
-    <div className="flex w-full min-w-0 flex-col">
-      <div className="flex min-w-0 items-center gap-2">
+    <div className="mx-auto flex w-full min-w-0 max-w-[740px] flex-col">
+      <div className="mb-3 flex min-w-0 items-center gap-2 border-b border-[var(--border-hair)] pb-1">
         <div
           ref={strip}
           role="group"
@@ -352,52 +352,52 @@ function FeedCard({
     .filter(Boolean)
     .join(" · ");
   return (
-    <article className="ps-card min-w-0 p-4 [overflow-wrap:anywhere]">
+    <article className="ps-card min-w-0 p-4 [overflow-wrap:anywhere] sm:p-5">
       {entry.quoteText && (
-        <blockquote className="ps-marginalia border-l-2 border-[var(--border-control)] pl-3 m-0 text-[18px] leading-[1.8] whitespace-pre-wrap text-[var(--ink-primary)] sm:text-[20px]">
+        <blockquote className="ps-marginalia m-0 border-l-2 border-[color-mix(in_oklab,var(--accent-vermilion)_52%,var(--border-control))] pl-3.5 text-[17.5px] leading-[1.82] whitespace-pre-wrap text-[var(--ink-primary)] sm:text-[19px]">
           {entry.quoteText}
         </blockquote>
       )}
       {metadata && (
-        <div className="ps-ui-label mt-1 mb-3 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+        <div className="ps-ui-label mt-1.5 mb-3 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
           <BookReferenceLink book={book} view={view} chapterIndex={chapterIndex} open={open}>
             {metadata}
           </BookReferenceLink>
         </div>
       )}
       {entry.listTitle && (
-        <h3 className="ps-display-title mt-0 mb-3 text-[19px]">{entry.listTitle}</h3>
+        <h3 className="ps-display-title mt-0 mb-3 text-[20px] leading-snug">{entry.listTitle}</h3>
       )}
       <header className="my-3 flex items-center gap-2.5">
         <MoonWindowAvatar src={entry.authorAvatarUrl} name={entry.authorName} size={34} />
         <div className="ps-ui-label min-w-0 flex-1 text-[14px]">
           <div className="truncate">{entry.authorName}</div>
-          <time className="text-[12px] text-[var(--ink-muted)]">
+          <time className="ps-tabular text-[12px] text-[var(--ink-muted)]">
             {entry.createdAt.slice(0, 16).replace("T", " ")}
           </time>
         </div>
         <span className={readingTag}>{bubble ? "共读批注" : list ? "书单" : "摘句短评"}</span>
       </header>
       {entry.commentary && (
-        <p className="ps-prose my-3 text-[15px] leading-[1.8] whitespace-pre-wrap">
+        <p className="ps-prose my-3 text-[15.5px] leading-[1.85] whitespace-pre-wrap">
           {entry.commentary}
         </p>
       )}
       {list && (
         <ol className="my-3 list-none divide-y divide-[var(--border-hair)] border-t border-[var(--border-hair)] p-0">
           {entry.listItems?.map((item, i) => (
-            <li className="flex min-w-0 items-start gap-2 py-2" key={i}>
+            <li className="flex min-w-0 items-start gap-2.5 py-2.5" key={i}>
               <span className="ps-tabular flex min-h-11 items-center text-[12px] text-[var(--ink-muted)]">
                 {String(i + 1).padStart(2, "0")}
               </span>
               <div className="flex min-h-11 min-w-0 flex-1 items-center">
                 <BookReferenceLink book={match(item)} view={view} open={open}>
                   <span className="ps-display-title text-[16px]">{item.title}</span>
-                  <span className="ps-ui-label ml-2 text-[12px] text-[var(--ink-secondary)]">
+                  <span className="ps-marginalia ml-2 text-[13px] text-[var(--ink-secondary)]">
                     {item.author}
                   </span>
                   {item.recommendation && (
-                    <span className="ps-prose mt-2 block text-[14px] text-[var(--ink-secondary)]">
+                    <span className="ps-prose mt-1.5 block text-[14px] text-[var(--ink-secondary)]">
                       {item.recommendation}
                     </span>
                   )}
@@ -421,7 +421,7 @@ function FeedCard({
           ))}
         </ol>
       )}
-      <div className="flex flex-wrap items-center gap-2 pt-1">
+      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--border-hair)] pt-2">
         <button
           type="button"
           className={control + " ps-tabular"}

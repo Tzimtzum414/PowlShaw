@@ -25,38 +25,38 @@ const EXCERPT_THEMES: readonly {
   {
     key: "washi",
     label: "素白",
-    bg: "#f7f6f3",
-    fg: "#1b1a18",
-    muted: "#6a665e",
+    bg: "#f5f2ec",
+    fg: "#1e1c19",
+    muted: "#64615d",
     accent: "#b2342c",
-    border: "rgba(27,26,24,0.12)",
+    border: "rgba(30,28,25,0.14)",
   },
   {
     key: "vermilion",
     label: "暖纸",
-    bg: "#faf5ea",
-    fg: "#221e17",
-    muted: "#6a6052",
-    accent: "#9e2a22",
-    border: "rgba(34,30,23,0.18)",
+    bg: "#fbf7f0",
+    fg: "#201d19",
+    muted: "#66615b",
+    accent: "#982820",
+    border: "rgba(32,29,25,0.16)",
   },
   {
     key: "inkstone",
     label: "墨黑",
-    bg: "#17181b",
-    fg: "#ebe6de",
-    muted: "#b3afa9",
+    bg: "#171616",
+    fg: "#edebea",
+    muted: "#9f9d9c",
     accent: "#cc6258",
-    border: "rgba(235,230,222,0.16)",
+    border: "rgba(237,235,234,0.16)",
   },
   {
     key: "celadon",
     label: "浅青",
-    bg: "#eff6f1",
-    fg: "#19231d",
-    muted: "#5b6c62",
-    accent: "#2b665b",
-    border: "rgba(43,102,91,0.24)",
+    bg: "#eff6f4",
+    fg: "#181f1d",
+    muted: "#5e6764",
+    accent: "#245a51",
+    border: "rgba(36,90,81,0.20)",
   },
 ];
 
@@ -465,8 +465,8 @@ async function exportCardPng(
   return "图片已复制";
 }
 
-const pngButton =
-  "ps-action-btn ps-ui-label flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center rounded-[5px]! border border-[var(--border-control)] bg-[var(--bg-sheet)] px-1! py-2 text-[13px] text-[var(--ink-primary)] hover:bg-[var(--bg-whisper)] disabled:cursor-wait disabled:opacity-60";
+const pngButton = "ps-cta ps-cta--quiet ps-cta--compact w-full px-1!";
+const pngPrimaryButton = "ps-cta ps-cta--compact w-full px-1!";
 const lightboxControl =
   "ps-action-btn flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border border-[#807f86] bg-[#1d1d21] text-[#ebe6de] hover:bg-[#28282e] disabled:cursor-not-allowed disabled:opacity-45";
 
@@ -550,7 +550,7 @@ function useCardPng(
       <div className={`grid gap-2 ${kind === "excerpt" ? "grid-cols-3" : "grid-cols-2"}`}>
         <button
           type="button"
-          className={pngButton}
+          className={pngPrimaryButton}
           disabled={disabled}
           onClick={() => void run("share")}
         >

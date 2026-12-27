@@ -24,10 +24,16 @@ import {
   getReadingSurfaceCssVars,
   READING_FONT_PRESETS,
   resolveReadingPaperPalette,
+  type InterfacePaper,
 } from "@/lib/v3-tokens";
 import { readingPoint } from "./reading-progress";
 import type { ChapterRequest } from "./book-window";
-import type { CustomReadingFont, ReadingProgress, BookmarkInput } from "@/ports/types";
+import type {
+  CustomReadingFont,
+  FontBatchImportResult,
+  ReadingProgress,
+  BookmarkInput,
+} from "@/ports/types";
 import type {
   BookTypographyOverride,
   CoReadingBubbleInput,
@@ -41,6 +47,7 @@ import type {
   TxtEncoding,
 } from "@/ports/types";
 import { hasReadableContent, ReaderCanvas, withDisplayParagraphs } from "./ReaderCanvas";
+import { createWheelTurnState, handleNormalizedWheelTurn } from "./wheelTurn";
 import { visibleParagraphs } from "./useReaderLayout";
 import { ReaderComicView, useComicLayout, type ComicDirection } from "./ReaderComicView";
 import {
@@ -172,12 +179,14 @@ export interface UnifiedReaderViewProps {
     base64Png: string,
   ) => Promise<{ readonly copied: boolean }>;
   readonly customFonts?: readonly CustomReadingFont[];
-  readonly onImportCustomFont?: () => Promise<void>;
+  readonly onImportCustomFont?: () => Promise<FontBatchImportResult | void>;
+  readonly onImportCustomFontFiles?: (files: readonly File[]) => Promise<FontBatchImportResult>;
   readonly onImportCustomFontFile?: (file: File) => Promise<void>;
   readonly onRemoveCustomFont?: (id: string) => Promise<void>;
   readonly onReloadWithEncoding?: (encoding: TxtEncoding) => Promise<void>;
   readonly onWithdrawBubble?: (bubbleId: string) => Promise<void>;
   readonly isDark: boolean;
+  readonly interfacePaper?: InterfacePaper;
   readonly isLoggedIn: boolean;
   readonly prefs: ReaderTypographyPrefs;
   readonly onToggleDark: () => void;
@@ -741,8 +750,9 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         dayPaper: prefs.dayPaper,
         nightPaper: prefs.nightPaper,
         extraDim: isDark ? prefs.extraDim : 0,
+        ...(reader.interfacePaper ? { interfacePaper: reader.interfacePaper } : {}),
       }),
-    [isDark, prefs.dayPaper, prefs.nightPaper, prefs.extraDim],
+    [isDark, prefs.dayPaper, prefs.nightPaper, prefs.extraDim, reader.interfacePaper],
   );
   useEffect(() => {
     onChromeSync(palette.sheet, !isDark, prefs.immersiveHideStatusBar);
@@ -1113,32 +1123,15 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   useEffect(() => {
     const root = stage.current;
     if (!root || !wheelEnabled) return;
-    let last = -Infinity;
-    let distance = 0;
+    const wheelState = createWheelTurnState();
     // useReaderInputs' capture handler leaves nested scrollers and controls
     // alone. Keep momentum on the stage across chapter remounts.
     const onWheel = (event: WheelEvent) => {
-      if (
-        event.defaultPrevented ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.altKey ||
-        (window.visualViewport?.scale ?? 1) > 1 ||
-        window.getSelection()?.isCollapsed === false ||
-        document.querySelector('dialog[open], [aria-modal="true"], .inline-note-popover') ||
-        !(event.target instanceof Element) ||
-        !event.target.closest('.reader-frame[data-mode="paged"]')
-      )
-        return;
-      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-      if (!delta) return;
-      event.preventDefault();
-      if (event.timeStamp - last >= 180 || distance * delta < 0) distance = 0;
-      last = event.timeStamp;
-      if (Math.abs(distance) >= 48) return;
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? root.clientHeight : 1;
-      distance += delta * unit;
-      if (Math.abs(distance) >= 48) wheelTurn(distance > 0 ? 1 : -1);
+      if (document.querySelector('dialog[open], [aria-modal="true"], .inline-note-popover')) return;
+      handleNormalizedWheelTurn(wheelState, event, root.clientHeight, {
+        allowedFrameSelector: '.reader-frame[data-mode="paged"]',
+        onTurn: (delta) => wheelTurn(delta),
+      });
     };
     root.addEventListener("wheel", onWheel, { passive: false });
     return () => root.removeEventListener("wheel", onWheel);
@@ -1294,6 +1287,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             onImage={openImage}
             onDiscuss={(paragraphs) => open({ paragraphs, chapterKey: chapter.key })}
             onNext={() => step(1, false)}
+            onTurn={turn}
             onFinish={() => {
               commit(ordinal, chapter);
               openFinis();

@@ -1,0 +1,1094 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>破晓 PowlShaw · 五端全平台文学阅读器</title>
+    <meta
+      name="description"
+      content="破晓（PowlShaw · EST. 2017）五端全平台阅读器：Android、iOS、Windows、macOS 与 Linux 本地优先精装书架、护眼分页阅读、共读批注、展厅文库与跨设备云盘同步。"
+    />
+    <link rel="icon" type="image/svg+xml" href="./brand-mark.svg" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg-page: light-dark(#f7f6f3, #0b0b0c);
+        --bg-sheet: light-dark(#fefdfb, #1d1d21);
+        --bg-whisper: light-dark(#f2efe8, #28282e);
+        --ink-primary: light-dark(#1b1a18, #eeeff0);
+        --ink-secondary: light-dark(#504d47, #bebfc2);
+        --ink-muted: light-dark(#6a665e, #9a9b9f);
+        --border-hair: light-dark(rgba(27, 26, 24, 0.12), rgba(238, 239, 240, 0.16));
+        --border-control: light-dark(#7d7870, #84858a);
+        --accent-vermilion: light-dark(#b2342c, #cc6258);
+        --accent-vermilion-ink: light-dark(#9e2a22, #f09f95);
+        --zone-salon-accent: light-dark(#35786c, #65a89b);
+        --zone-salon-ink: light-dark(#2b665b, #82c2b5);
+        --shadow-card:
+          inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.8), rgba(238, 239, 240, 0.08)),
+          0 6px 18px -8px light-dark(rgba(27, 26, 24, 0.12), rgba(0, 0, 0, 0.55));
+        --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif;
+        --font-en: "Newsreader", Georgia, "Times New Roman", serif;
+        --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+        --font-ui:
+          system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+          "Microsoft YaHei UI", sans-serif;
+        --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      :root[data-theme="light"] {
+        color-scheme: light;
+      }
+
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        background: var(--bg-page);
+        color: var(--ink-primary);
+        font-family: var(--font-serif);
+        line-height: 1.75;
+        -webkit-text-size-adjust: 100%;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        background: var(--bg-page);
+        color: var(--ink-primary);
+      }
+
+      a {
+        color: inherit;
+      }
+
+      a,
+      button {
+        min-width: 44px;
+        min-height: 44px;
+      }
+
+      .footer-links a,
+      #sha256-link {
+        display: inline-flex;
+        align-items: center;
+      }
+
+      #downloads {
+        scroll-margin-top: 76px;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--ink-primary);
+        outline-offset: 3px;
+      }
+
+      .wrap {
+        width: min(1040px, 100%);
+        margin: 0 auto;
+        padding: 0 20px;
+      }
+
+      @media (min-width: 640px) {
+        .wrap {
+          padding: 0 32px;
+        }
+      }
+
+      /* Top editorial masthead */
+      .masthead {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        background: color-mix(in oklab, var(--bg-page) 94%, transparent);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        border-bottom: 1px solid var(--border-hair);
+      }
+
+      .masthead-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 58px;
+        gap: 16px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        text-decoration: none;
+      }
+
+      .brand-name {
+        font-family: var(--font-serif);
+        font-size: 18px;
+        font-weight: 500;
+        letter-spacing: 0.06em;
+      }
+
+      .brand-sub {
+        font-family: var(--font-en);
+        font-size: 12px;
+        letter-spacing: 0.14em;
+        color: var(--ink-muted);
+      }
+
+      .nav-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .nav-link,
+      .theme-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        min-width: 44px;
+        padding: 0 12px;
+        border: 1px solid transparent;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--ink-secondary);
+        font-family: var(--font-ui);
+        font-size: 13px;
+        font-weight: 500;
+        text-decoration: none;
+        cursor: pointer;
+        transition:
+          color 140ms var(--ease),
+          background-color 140ms var(--ease),
+          border-color 140ms var(--ease);
+      }
+
+      .nav-link:hover,
+      .theme-btn:hover {
+        color: var(--ink-primary);
+        background: var(--bg-whisper);
+      }
+
+      .theme-btn {
+        border-color: var(--border-hair);
+      }
+
+      @media (width < 640px) {
+        .brand-sub,
+        .nav-link:not([href="#downloads"]) {
+          display: none;
+        }
+      }
+
+      /* Hero plate */
+      .hero {
+        padding: clamp(44px, 7vh, 80px) 0 40px;
+      }
+
+      .eyebrow-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+
+      .eyebrow {
+        font-family: var(--font-en);
+        font-size: 12px;
+        font-weight: 500;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--accent-vermilion-ink);
+      }
+
+      .stamp {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border: 1px dashed color-mix(in oklab, var(--accent-vermilion) 52%, transparent);
+        border-radius: 2px;
+        background: color-mix(in oklab, var(--accent-vermilion) 7%, transparent);
+        color: var(--accent-vermilion-ink);
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(2rem, 4.6vw, 3.1rem);
+        font-weight: 500;
+        line-height: 1.25;
+        letter-spacing: 0.03em;
+        text-wrap: balance;
+      }
+
+      .lead {
+        max-width: 40rem;
+        margin: 18px 0 0;
+        color: var(--ink-secondary);
+        font-size: clamp(1rem, 1.8vw, 1.125rem);
+        line-height: 1.85;
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 18px 24px;
+        margin-top: 30px;
+        padding-left: 6px;
+      }
+
+      /* Signature PowlShaw Arictia cross-crop button */
+      .arictia-btn {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        min-height: 46px;
+        padding: 10px 24px;
+        border: 0;
+        background: var(--bg-sheet);
+        color: var(--accent-vermilion-ink);
+        font-family: var(--font-serif);
+        font-size: 15px;
+        font-weight: 500;
+        letter-spacing: 0.12em;
+        text-decoration: none;
+        cursor: pointer;
+        transition: background-color 160ms var(--ease);
+      }
+
+      .arictia-btn::before,
+      .arictia-btn::after {
+        content: "";
+        position: absolute;
+        pointer-events: none;
+      }
+
+      .arictia-btn::before {
+        inset: 0 -6px;
+        border-block: 1px solid var(--accent-vermilion);
+      }
+
+      .arictia-btn::after {
+        inset: -6px 0;
+        border-inline: 1px solid var(--accent-vermilion);
+      }
+
+      .arictia-btn:hover {
+        background: color-mix(in oklab, var(--accent-vermilion) 8%, var(--bg-sheet));
+      }
+
+      .spine-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 44px;
+        font-family: var(--font-ui);
+        font-size: 14px;
+        font-weight: 500;
+        color: var(--ink-primary);
+        text-decoration: underline;
+        text-decoration-color: var(--border-control);
+        text-underline-offset: 6px;
+        transition:
+          color 140ms var(--ease),
+          text-decoration-color 140ms var(--ease);
+      }
+
+      .spine-link:hover {
+        color: var(--accent-vermilion-ink);
+        text-decoration-color: var(--accent-vermilion);
+      }
+
+      .detected-hint {
+        margin: 14px 0 0;
+        font-family: var(--font-ui);
+        font-size: 13px;
+        color: var(--ink-muted);
+      }
+
+      /* Section rules */
+      section {
+        margin-top: 44px;
+      }
+
+      .double-rule {
+        border-top: 1px solid color-mix(in oklab, var(--ink-primary) 26%, transparent);
+        box-shadow:
+          inset 0 3px 0 var(--bg-page),
+          inset 0 4px 0 var(--border-hair);
+        padding-top: 20px;
+      }
+
+      .section-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px 16px;
+        margin-bottom: 18px;
+      }
+
+      .section-title {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+      }
+
+      .section-meta {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Five-platform download ledger */
+      .platform-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 14px;
+      }
+
+      @media (min-width: 640px) {
+        .platform-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      @media (min-width: 1024px) {
+        .platform-grid {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+      }
+
+      .card {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 18px 20px;
+        border: 1px solid var(--border-hair);
+        border-radius: 5px;
+        background: var(--bg-sheet);
+        box-shadow: var(--shadow-card);
+      }
+
+      .card[data-recommended="true"] {
+        border-top: 2px solid var(--accent-vermilion);
+      }
+
+      .card-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .card h3 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 500;
+      }
+
+      .card-arch {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink-muted);
+      }
+
+      .card-desc {
+        margin: 0;
+        color: var(--ink-secondary);
+        font-family: var(--font-ui);
+        font-size: 13px;
+        line-height: 1.6;
+        flex: 1;
+      }
+
+      .dl-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 4px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border-hair);
+      }
+
+      .dl-btn {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        min-height: 44px;
+        padding: 8px 12px;
+        border: 1px solid var(--border-control);
+        border-radius: 5px;
+        background: transparent;
+        color: var(--ink-primary);
+        font-family: var(--font-ui);
+        font-size: 13px;
+        font-weight: 500;
+        text-decoration: none;
+        transition:
+          background-color 140ms var(--ease),
+          border-color 140ms var(--ease),
+          color 140ms var(--ease);
+      }
+
+      .dl-btn[href]:hover {
+        background: var(--bg-whisper);
+        border-color: var(--ink-primary);
+      }
+
+      .dl-btn[href][data-primary="true"] {
+        border-color: var(--accent-vermilion);
+        color: var(--accent-vermilion-ink);
+      }
+
+      .dl-size {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink-muted);
+        white-space: nowrap;
+      }
+
+      .dl-btn[aria-disabled="true"] {
+        border-color: var(--border-hair);
+        color: var(--ink-muted);
+      }
+
+      /* Numbered editorial index */
+      .pillars {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+
+      .pillar {
+        display: grid;
+        grid-template-columns: 2.5em minmax(0, 1fr);
+        align-items: baseline;
+        row-gap: 6px;
+        padding: 18px 0;
+        border-top: 1px solid var(--border-hair);
+      }
+
+      .pillar-num {
+        grid-row: span 2;
+        font-family: var(--font-mono);
+        font-size: 14px;
+        color: var(--accent-vermilion-ink);
+      }
+
+      @media (min-width: 640px) {
+        .pillar {
+          grid-template-columns: 3em minmax(0, 1fr) minmax(0, 2fr);
+          column-gap: 16px;
+        }
+        .pillar-num {
+          grid-row: auto;
+        }
+      }
+
+      .pillar h3 {
+        margin: 0;
+        font-size: 17px;
+        font-weight: 500;
+      }
+
+      .pillar p {
+        margin: 0;
+        color: var(--ink-secondary);
+        font-family: var(--font-ui);
+        font-size: 13.5px;
+        line-height: 1.7;
+      }
+
+      /* Release highlights */
+      .highlights {
+        margin: 0;
+        padding: 18px 22px 18px 38px;
+        border: 1px solid var(--border-hair);
+        border-radius: 5px;
+        background: var(--bg-sheet);
+        box-shadow: var(--shadow-card);
+        font-family: var(--font-ui);
+        font-size: 14px;
+        line-height: 1.8;
+        color: var(--ink-secondary);
+      }
+
+      .highlights li + li {
+        margin-top: 8px;
+      }
+
+      .highlights li::marker {
+        color: var(--accent-vermilion-ink);
+      }
+
+      footer {
+        margin-top: 56px;
+        padding: 24px 0 44px;
+        border-top: 1px solid var(--border-hair);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-family: var(--font-ui);
+        font-size: 13px;
+        color: var(--ink-muted);
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+      }
+
+      .footer-links a {
+        text-decoration: none;
+      }
+
+      .footer-links a:hover {
+        color: var(--ink-primary);
+        text-decoration: underline;
+        text-underline-offset: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="wrap masthead-inner">
+        <a class="brand" href="https://powlshaw.com" rel="noopener">
+          <svg width="28" height="28" viewBox="0 0 1000 1000" fill="none" aria-hidden="true">
+            <defs>
+              <mask
+                id="ps-pages-mask"
+                maskUnits="userSpaceOnUse"
+                x="0"
+                y="0"
+                width="1000"
+                height="1000"
+              >
+                <rect width="1000" height="1000" fill="white" />
+                <g transform="translate(468 502) scale(0.89) translate(-485 -495)">
+                  <path
+                    d="M30 208C144 252 256 226 366 244C452 258 512 302 552 358C596 308 636 278 668 262C640 252 612 244 586 234C660 220 720 196 772 198C826 200 874 224 914 252C854 252 812 286 782 356C738 462 688 586 576 666C502 718 420 744 344 770C308 810 264 854 206 878C228 840 254 802 286 770C232 814 178 860 124 878C168 818 222 762 288 716C372 658 450 598 470 548C484 516 472 486 430 470C350 440 248 432 156 426C112 422 84 402 68 368C126 374 184 366 234 350C136 338 66 286 30 208Z"
+                    fill="black"
+                    stroke="black"
+                    stroke-width="32"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    d="M304 100C428 134 524 208 566 312C518 258 452 224 366 214C348 212 334 212 320 212C300 174 296 136 304 100Z"
+                    fill="black"
+                    stroke="black"
+                    stroke-width="56"
+                    stroke-linejoin="round"
+                  />
+                </g>
+              </mask>
+            </defs>
+            <g mask="url(#ps-pages-mask)">
+              <path
+                d="M636.5 152.9A370.0 370.0 0 1 1 164.9 624.5A340.0 340.0 0 1 0 636.5 152.9Z"
+                fill="var(--accent-vermilion)"
+              />
+            </g>
+            <g transform="translate(468 502) scale(0.89) translate(-485 -495)">
+              <path
+                fill="var(--ink-primary)"
+                d="M304 100C428 134 524 208 566 312C518 258 452 224 366 214C348 212 334 212 320 212C300 174 296 136 304 100Z"
+              />
+              <path
+                fill="var(--ink-primary)"
+                d="M30 208C144 252 256 226 366 244C452 258 512 302 552 358C596 308 636 278 668 262C640 252 612 244 586 234C660 220 720 196 772 198C826 200 874 224 914 252C854 252 812 286 782 356C738 462 688 586 576 666C502 718 420 744 344 770C308 810 264 854 206 878C228 840 254 802 286 770C232 814 178 860 124 878C168 818 222 762 288 716C372 658 450 598 470 548C484 516 472 486 430 470C350 440 248 432 156 426C112 422 84 402 68 368C126 374 184 366 234 350C136 338 66 286 30 208Z"
+              />
+            </g>
+          </svg>
+          <span>
+            <span class="brand-name">破晓</span>
+            <span class="brand-sub">POWLSHAW · EST. 2017</span>
+          </span>
+        </a>
+        <nav class="nav-actions" aria-label="快捷入口">
+          <a class="nav-link" href="#downloads">五端下载</a>
+          <a class="nav-link" href="https://powlshaw.com" rel="noopener">线上主站</a>
+          <a class="nav-link" href="https://github.com/Tzimtzum414/PowlShaw/releases" rel="noopener"
+            >Releases</a
+          >
+          <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换明暗主题">
+            夜间
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <section class="hero" aria-labelledby="hero-title" style="margin-top: 0">
+        <div class="eyebrow-row">
+          <span class="eyebrow">PowlShaw Five-Platform Reader</span>
+          <span class="stamp" id="release-version-badge">v3.0.6</span>
+          <span class="section-meta" id="release-date-label"
+            >Android · iOS · Windows · macOS · Linux</span
+          >
+        </div>
+        <h1 id="hero-title">一册可以随身携带的破晓</h1>
+        <p class="lead">
+          以素纸与装帧为骨相的五端原生阅读器。支持本地 EPUB、TXT、MD、MOBI、AZW3 与 CBZ/ZIP
+          漫画，与破晓主站共读室、展厅、文库、提问箱及个人云盘无缝衔接，阅读时主动退场，还文字以安静纸面。
+        </p>
+        <div class="hero-actions">
+          <a class="arictia-btn" id="primary-download-btn" href="#downloads">
+            <span aria-hidden="true">✥</span>
+            <span id="primary-download-label">选择系统版本</span>
+          </a>
+          <a class="spine-link" href="https://powlshaw.com" rel="noopener"
+            >访问线上站点 powlshaw.com →</a
+          >
+          <a
+            class="spine-link"
+            id="release-page-link"
+            href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+            rel="noopener"
+            >查看 GitHub Release 与 SHA-256 →</a
+          >
+        </div>
+        <p class="detected-hint" id="detected-hint">请从下方选择对应系统版本</p>
+      </section>
+
+      <section id="downloads" class="double-rule" aria-labelledby="downloads-title">
+        <div class="section-head">
+          <h2 class="section-title" id="downloads-title">五端正式安装包</h2>
+          <span class="section-meta" id="checksum-link-wrap">
+            <a
+              id="sha256-link"
+              href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+              rel="noopener"
+              >查看发布文件与校验清单</a
+            >
+          </span>
+        </div>
+
+        <div class="platform-grid" id="platform-grid">
+          <article class="card" data-platform="android">
+            <div class="card-head">
+              <h3>Android</h3>
+              <span class="card-arch">ARM64 / 通用 / 16 KiB</span>
+            </div>
+            <p class="card-desc">
+              正式签名，16 KiB 页对齐，现代手机优先下载 arm64 精简包；架构不确定时选用通用包。
+            </p>
+            <div class="dl-list">
+              <a
+                class="dl-btn"
+                data-primary="true"
+                data-asset="android-arm64-release.apk"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                rel="noopener"
+              >
+                <span>Android ARM64 APK</span>
+                <span class="dl-size" data-size="android-arm64-release.apk">推荐</span>
+              </a>
+              <a
+                class="dl-btn"
+                data-asset="android-release.apk"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                rel="noopener"
+              >
+                <span>Android 通用 APK</span>
+                <span class="dl-size" data-size="android-release.apk">全架构</span>
+              </a>
+              <a class="dl-btn" aria-disabled="true" id="domestic-android-link" rel="noopener">
+                <span>国内直连下载</span>
+                <span class="dl-size">通用包 · powlshaw.com</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="card" data-platform="windows">
+            <div class="card-head">
+              <h3>Windows</h3>
+              <span class="card-arch">x64 · NSIS</span>
+            </div>
+            <p class="card-desc">
+              支持键盘快捷切换、双栏展开阅读、边缘悬停翻页、拖放导书与本地文件夹扫描。
+            </p>
+            <div class="dl-list">
+              <a
+                class="dl-btn"
+                data-primary="true"
+                data-asset="windows-x64-setup.exe"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                rel="noopener"
+              >
+                <span>Windows x64 安装包 (.exe)</span>
+                <span class="dl-size" data-size="windows-x64-setup.exe">NSIS</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="card" data-platform="macos">
+            <div class="card-head">
+              <h3>macOS</h3>
+              <span class="card-arch">Apple Silicon / Intel</span>
+            </div>
+            <p class="card-desc">
+              保留原生窗口红绿灯与 ⌘ 快捷键体系，适配触控板归一化翻页与系统词典查词。
+            </p>
+            <div class="dl-list">
+              <a
+                class="dl-btn"
+                data-primary="true"
+                data-asset="macos-arm64.zip"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                rel="noopener"
+              >
+                <span>macOS Apple Silicon (M 系列)</span>
+                <span class="dl-size" data-size="macos-arm64.zip">arm64</span>
+              </a>
+              <a
+                class="dl-btn"
+                data-asset="macos-x64.zip"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                rel="noopener"
+              >
+                <span>macOS Intel (.zip)</span>
+                <span class="dl-size" data-size="macos-x64.zip">x64</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="card" data-platform="ios">
+            <div class="card-head">
+              <h3>iOS / iPadOS</h3>
+              <span class="card-arch">ARM64 · 未签名 IPA</span>
+            </div>
+            <p class="card-desc">
+              适配 iPhone 与 iPad 分屏阅读、全面屏安全区与系统分享面板；使用 AltStore / SideStore /
+              TrollStore 侧载安装。
+            </p>
+            <div class="dl-list">
+              <a
+                class="dl-btn"
+                data-primary="true"
+                data-asset="ios-unsigned.ipa"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                rel="noopener"
+              >
+                <span>iOS / iPadOS IPA</span>
+                <span class="dl-size" data-size="ios-unsigned.ipa">侧载</span>
+              </a>
+              <a class="dl-btn" aria-disabled="true" id="domestic-ios-link" rel="noopener">
+                <span>国内直连下载</span>
+                <span class="dl-size">powlshaw.com</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="card" data-platform="linux">
+            <div class="card-head">
+              <h3>Linux</h3>
+              <span class="card-arch">amd64 · DEB</span>
+            </div>
+            <p class="card-desc">
+              面向 Debian / Ubuntu 桌面环境的原生安装包，与桌面端共享完整键盘命令面板与本地书库。
+            </p>
+            <div class="dl-list">
+              <a
+                class="dl-btn"
+                data-primary="true"
+                data-asset="linux-amd64.deb"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                rel="noopener"
+              >
+                <span>Linux amd64 (.deb)</span>
+                <span class="dl-size" data-size="linux-amd64.deb">DEB</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="card" data-platform="web">
+            <div class="card-head">
+              <h3>Web 线上站</h3>
+              <span class="card-arch">免安装直达</span>
+            </div>
+            <p class="card-desc">
+              浏览器直连破晓主站，浏览正赛、常规活动、共读室、展厅、评议与完整存档。
+            </p>
+            <div class="dl-list">
+              <a class="dl-btn" href="https://powlshaw.com" rel="noopener">
+                <span>打开 powlshaw.com</span>
+                <span class="dl-size">HTTPS</span>
+              </a>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="double-rule" aria-labelledby="pillars-title">
+        <div class="section-head">
+          <h2 class="section-title" id="pillars-title">核心体验</h2>
+          <span class="section-meta">全昼夜护眼排印 · 素纸与纯黑适配</span>
+        </div>
+        <ol class="pillars">
+          <li class="pillar">
+            <span class="pillar-num">01</span>
+            <h3>破晓素纸与 4×2 护眼纸色体系</h3>
+            <p>
+              阅读底色默认与四案应用纸色（暖白/浅米/冷白/纯白与纯黑 OLED）同步，附四套 OKLCH
+              精算专属阅读纸色；内置思源宋体、源流明体、朱雀仿宋、霞鹜文楷与本地字体导入。
+            </p>
+          </li>
+          <li class="pillar">
+            <span class="pillar-num">02</span>
+            <h3>五端人体工学与精装书架</h3>
+            <p>
+              手机底栏、平板书脊轨、桌面折叠侧栏与个人双栏阅读档案按容器自适应；支持大屏动态双栏分割线、全屏
+              90%+ 净读画布、桌面键盘快切与触控板归一化翻页。
+            </p>
+          </li>
+          <li class="pillar">
+            <span class="pillar-num">03</span>
+            <h3>破晓空间与共读全链路</h3>
+            <p>
+              客户端原生集成共读大厅、书友圈、展厅（合集/随笔/讨论）、纯排印文库目录与轻量提问箱，全站共读书支持整本离线阅读与书摘图直接分享。
+            </p>
+          </li>
+          <li class="pillar">
+            <span class="pillar-num">04</span>
+            <h3>个人云盘分层同步与离线主权</h3>
+            <p>
+              本地书籍、进度、笔记、书签与排版偏好通过自备 Google Drive、坚果云 WebDAV
+              或对象存储跨设备同步，支持按分类和单本精细管理与云端原书空间清理。
+            </p>
+          </li>
+        </ol>
+      </section>
+
+      <section class="double-rule" aria-labelledby="changelog-title">
+        <div class="section-head">
+          <h2 class="section-title" id="changelog-title">最新版本亮点</h2>
+          <span class="section-meta" id="highlights-tag">app-v3.0.6</span>
+        </div>
+        <ul class="highlights" id="highlights-list">
+          <li>
+            高雅矿物纸色与去纯黑纸面细线按钮：OKLCH 重算日间 6 款矿物阅读纸与夜间 6
+            款端砚暗纸（4,324 项对比度 0
+            违规）；全面淘汰生硬纯黑/纯白实底按钮，升级为三层破晓纸面细线
+            `.ps-cta`（空书架双框压印、日常朱砂底线、静谧次按钮）。
+          </li>
+          <li>
+            破晓空间与阅读器全浮层装帧重塑：重构展厅桌面双栏策展、文库双细线排印目录与开篇扉页、书信体原生提问箱（D86
+            首次回答默认私密）与编年体公告；排版纸色板、字体试排、朱雀仿宋脚注纸签、快速笔记与共读「进度与长评」全面对齐破晓质感。
+          </li>
+          <li>
+            五端批量多选导入与原生可靠性升级：全端支持电子书与本地字体多选批量导入；保留 macOS
+            原生红绿灯与 ⌘ 快捷键、支持 Windows 标题栏双击最大化、Ctrl/⌘+1–4
+            快切与归一化触控板翻页，加固 D94 分享原子屏障与 BYOS 云盘删除墓碑一致性。
+          </li>
+        </ul>
+      </section>
+
+      <footer>
+        <span>破晓 PowlShaw · EST. 2017</span>
+        <div class="footer-links">
+          <a href="https://powlshaw.com" rel="noopener">powlshaw.com</a>
+          <a href="https://github.com/Tzimtzum414/PowlShaw" rel="noopener">GitHub 仓库</a>
+          <a href="https://github.com/Tzimtzum414/PowlShaw/releases" rel="noopener">全部版本</a>
+          <a href="https://github.com/Tzimtzum414/PowlShaw/blob/main/CHANGELOG.md" rel="noopener"
+            >完整更新日志</a
+          >
+        </div>
+      </footer>
+    </main>
+
+    <script>
+      (function () {
+        var REPO = "Tzimtzum414/PowlShaw";
+
+        const root = document.documentElement;
+        const toggle = document.getElementById("theme-toggle");
+        const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+        function currentDark() {
+          return root.dataset.theme ? root.dataset.theme === "dark" : systemTheme.matches;
+        }
+        function syncThemeButton() {
+          toggle.textContent = currentDark() ? "日间" : "夜间";
+          toggle.setAttribute("aria-label", "切换到" + toggle.textContent + "主题");
+        }
+        syncThemeButton();
+        systemTheme.addEventListener("change", syncThemeButton);
+        toggle.addEventListener("click", function () {
+          root.dataset.theme = currentDark() ? "light" : "dark";
+          syncThemeButton();
+        });
+
+        const ua = navigator.userAgent;
+        let platform;
+        let primarySuffix;
+        let primaryLabel;
+        const hint = document.getElementById("detected-hint");
+        if (/android/i.test(ua)) {
+          platform = "android";
+          primarySuffix = "android-arm64-release.apk";
+          primaryLabel = "下载 Android ARM64 安装包";
+          hint.textContent = "Android（请按设备架构选择 ARM64 或通用包）";
+        } else if (
+          /iphone|ipad|ipod/i.test(ua) ||
+          (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1)
+        ) {
+          platform = "ios";
+          primarySuffix = "ios-unsigned.ipa";
+          primaryLabel = "下载 iOS / iPadOS IPA";
+          hint.textContent = "iOS / iPadOS（未签名 IPA 侧载包）";
+        } else if (/macintosh|mac os x/i.test(ua)) {
+          // The macOS user agent can report Intel even on Apple Silicon.
+          platform = "macos";
+          hint.textContent = "macOS（请选择 Apple Silicon 或 Intel）";
+        } else if (/windows nt/i.test(ua)) {
+          platform = "windows";
+          primarySuffix = "windows-x64-setup.exe";
+          primaryLabel = "下载 Windows 安装包";
+          hint.textContent = "Windows（适用于 x64 系统）";
+        } else if (/linux/i.test(ua)) {
+          platform = "linux";
+          if (/x86_64|amd64/i.test(ua)) {
+            primarySuffix = "linux-amd64.deb";
+            primaryLabel = "下载 Linux DEB 安装包";
+          }
+          hint.textContent = "Linux（请确认系统支持 amd64 DEB 安装包）";
+        }
+
+        const releasePath = /^https:\/\/github\.com\/Tzimtzum414\/PowlShaw\/releases\//;
+        function isReleaseUrl(url) {
+          return (
+            typeof url === "string" && releasePath.test(url) && releasePath.test(new URL(url).href)
+          );
+        }
+
+        function unavailable(link) {
+          link.removeAttribute("href");
+          link.setAttribute("aria-disabled", "true");
+          link.querySelector(".dl-size").textContent = "暂未包含于此版本";
+        }
+
+        function formatBytes(n) {
+          if (!n || n <= 0) return "";
+          return (n / (1024 * 1024)).toFixed(1) + " MB";
+        }
+
+        // Hydrate live latest GitHub Release metadata safely with graceful static fallback
+        fetch("https://api.github.com/repos/" + REPO + "/releases/latest", {
+          headers: { Accept: "application/vnd.github+json" },
+        })
+          .then(function (r) {
+            return r.ok ? r.json() : null;
+          })
+          .then(function (rel) {
+            if (typeof rel?.tag_name !== "string" || !/^app-v\d+\.\d+\.\d+$/.test(rel.tag_name))
+              return;
+            const version = rel.tag_name.slice("app-v".length);
+            const assets = new Map();
+            for (const asset of Array.isArray(rel.assets) ? rel.assets : []) {
+              if (typeof asset?.name === "string" && isReleaseUrl(asset.browser_download_url)) {
+                assets.set(asset.name, asset);
+              }
+            }
+            const installer = (suffix) => assets.get("PowlShaw-v" + version + "-" + suffix);
+            document.getElementById("release-version-badge").textContent = "v" + version;
+            if (typeof rel.published_at === "string") {
+              document.getElementById("release-date-label").textContent =
+                "发布于 " + rel.published_at.slice(0, 10);
+            }
+            if (isReleaseUrl(rel.html_url)) {
+              document.getElementById("release-page-link").href = rel.html_url;
+            }
+            const checksum = assets.get("SHA256SUMS.txt");
+            if (checksum) {
+              const link = document.getElementById("sha256-link");
+              link.href = checksum.browser_download_url;
+              link.textContent = "SHA256SUMS.txt 校验清单";
+            }
+
+            document.querySelectorAll("[data-asset]").forEach(function (link) {
+              const asset = installer(link.dataset.asset);
+              if (!asset) return unavailable(link);
+              link.href = asset.browser_download_url;
+              if (Number.isFinite(asset.size) && asset.size > 0) {
+                link.querySelector(".dl-size").textContent = formatBytes(asset.size);
+              }
+              const card = link.closest("[data-platform]");
+              if (card.dataset.platform === platform) card.dataset.recommended = "true";
+            });
+
+            for (const [os, suffix] of [
+              ["android", "android-release.apk"],
+              ["ios", "ios-unsigned.ipa"],
+            ]) {
+              const link = document.getElementById("domestic-" + os + "-link");
+              if (installer(suffix)) {
+                link.href = "https://powlshaw.com/api/app/download/" + rel.tag_name + "/" + os;
+                link.removeAttribute("aria-disabled");
+              } else {
+                unavailable(link);
+              }
+            }
+
+            const primary = primarySuffix && installer(primarySuffix);
+            if (primary) {
+              document.getElementById("primary-download-btn").href = primary.browser_download_url;
+              document.getElementById("primary-download-label").textContent = primaryLabel;
+            }
+
+            if (typeof rel.body === "string") {
+              var match = rel.body.match(
+                /###\s*核心更新亮点[^\n]*\n([\s\S]*?)(?:\n###|\n\[完整更新日志|$)/,
+              );
+              if (match && match[1]) {
+                var bullets = match[1]
+                  .split(/\r?\n/)
+                  .map(function (line) {
+                    return line.trim();
+                  })
+                  .filter(function (line) {
+                    return line.startsWith("- ");
+                  })
+                  .map(function (line) {
+                    return line.slice(2).replace(/\*\*/g, "").trim();
+                  })
+                  .filter(Boolean);
+                if (bullets.length > 0) {
+                  document.getElementById("highlights-tag").textContent = rel.tag_name;
+                  var list = document.getElementById("highlights-list");
+                  list.textContent = "";
+                  bullets.forEach(function (text) {
+                    var li = document.createElement("li");
+                    li.textContent = text;
+                    list.appendChild(li);
+                  });
+                }
+              }
+            }
+          })
+          .catch(function () {
+            // Keep the static release notes and GitHub Releases links on network errors.
+          });
+      })();
+    </script>
+  </body>
+</html>

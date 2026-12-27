@@ -1,3 +1,4 @@
+import type { BoxAction, BoxPage, BoxQuery, BoxWorkDirectoryItem } from "@powlshaw/contracts";
 import { verifiedSpans } from "@/reader/mark-ranges";
 import { useEffect, useRef } from "react";
 import type {
@@ -6,6 +7,8 @@ import type {
   AppLockState,
   BackupPreview,
   CustomReadingFont,
+  FontBatchImportResult,
+  FontImportFailure,
   ListCacheNotice,
   LocalBackupExportResult,
   LocalBackupImportResult,
@@ -18,6 +21,8 @@ import type {
   BookJourneySummary,
   BookTypographyOverride,
   ByosGdriveAuthStart,
+  ByosSyncPolicy,
+  ByosContentInventory,
   ByosSyncConfigInput,
   ByosStatus,
   ByosConnectionTestResult,
@@ -74,8 +79,8 @@ export const DEFAULT_TYPOGRAPHY_PREFS: ReaderTypographyPrefs = {
   marginPreset: "standard",
   fontKey: "default",
   usePublisherStyles: false,
-  dayPaper: "default",
-  nightPaper: "obsidian",
+  dayPaper: "app",
+  nightPaper: "app",
   extraDim: 0,
   pageTurnMode: "cover",
   writingDirection: "horizontal",
@@ -101,13 +106,27 @@ export function nativePlatform() {
   );
 }
 
+export function desktopOs(): "macos" | "windows" | "linux" | "unknown" {
+  if (typeof window === "undefined") return "unknown";
+  const injected = (window as Window & { __PS_DESKTOP_OS__?: string }).__PS_DESKTOP_OS__;
+  if (injected === "macos" || injected === "windows" || injected === "linux") return injected;
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent.toLowerCase() : "";
+  if (ua.includes("mac") && !ua.includes("iphone") && !ua.includes("ipad")) return "macos";
+  if (ua.includes("win")) return "windows";
+  if (ua.includes("linux") && !ua.includes("android")) return "linux";
+  return "unknown";
+}
+
+export function formatShortcut(key: string): string {
+  return desktopOs() === "macos" ? `⌘ ${key}` : `Ctrl ${key}`;
+}
+
 export function supportsSystemLookup(): boolean {
   const platform = nativePlatform();
   return (
     platform === "android" ||
     platform === "ios" ||
-    (platform === "desktop" &&
-      (window as Window & { __PS_DESKTOP_OS__?: string }).__PS_DESKTOP_OS__ === "macos")
+    (platform === "desktop" && desktopOs() === "macos")
   );
 }
 
@@ -206,17 +225,24 @@ export interface ClientPort {
     base64Png: string,
     bookKey?: string,
     scopeKey?: string,
-  ): Promise<{ readonly shared: boolean }>;
+  ): Promise<{
+    readonly shared: boolean;
+    readonly opened?: boolean;
+    readonly cancelled?: boolean;
+    readonly status?: "opened" | "completed" | "cancelled";
+  }>;
   copyPng(
     filename: string,
     base64Png: string,
     bookKey?: string,
     scopeKey?: string,
   ): Promise<{ readonly copied: boolean }>;
-  clearShareCacheForBook?(bookKey: string, scopeKey?: string): Promise<void>;
+  clearShareCacheForBook(bookKey: string, scopeKey?: string): Promise<void>;
   listCustomFonts(): Promise<readonly CustomReadingFont[]>;
   importCustomFont(filename: string, base64Font: string): Promise<CustomReadingFont>;
   importCustomFontFile(file: File): Promise<CustomReadingFont>;
+  importCustomFontsFromPicker?(): Promise<FontBatchImportResult>;
+  importCustomFontFiles?(files: readonly File[]): Promise<FontBatchImportResult>;
   importCustomFontFromPath?(path: string): Promise<CustomReadingFont>;
   removeCustomFont(id: string): Promise<void>;
   getApiOrigin(): Promise<ApiOriginInfo>;
@@ -415,12 +441,23 @@ export interface ClientPort {
   ): Promise<readonly LibraryWorkSummary[] | null>;
   loadLibraryWork(workSlug: string, chapterSlug?: string): Promise<LibraryWorkContent | null>;
   toggleSalonLike(postId: string): Promise<void>;
+  getAskboxPage(query?: BoxQuery): Promise<BoxPage>;
+  listAskboxWorks(
+    scope: "event" | "standalone",
+    eventSlug?: string,
+  ): Promise<readonly BoxWorkDirectoryItem[]>;
+  runAskboxAction(action: BoxAction): Promise<void>;
 
   // Inbox, stats, BYOS, backup, storage & privacy lock
   listInbox(): Promise<readonly InboxMessage[]>;
   markAllInboxRead(): Promise<void>;
   getReadingStats(): Promise<ReadingStatsSummary>;
   getByosStatus(): Promise<ByosStatus>;
+  updateByosPolicy(
+    policy: ByosSyncPolicy & { readonly autoSyncOnLaunch?: boolean },
+  ): Promise<ByosStatus>;
+  listByosContent(): Promise<ByosContentInventory>;
+  deleteByosCloudBook(bookId: string): Promise<ByosContentInventory>;
   byosGdriveStartAuth(): Promise<ByosGdriveAuthStart>;
   startGoogleDriveAuth(): Promise<ByosGdriveAuthStart>;
   byosGdriveCancelAuth(nonce: string): Promise<void>;
@@ -432,7 +469,7 @@ export interface ClientPort {
     autoSyncOnLaunch?: boolean;
   }): Promise<ByosStatus>;
   takePendingOAuthUrl(): Promise<string | null>;
-  configureByos(input: ByosSyncConfigInput & { syncBookFiles: boolean }): Promise<ByosStatus>;
+  configureByos(input: ByosSyncConfigInput): Promise<ByosStatus>;
   testByosConnection(input: ByosSyncConfigInput): Promise<ByosConnectionTestResult>;
   triggerByosSync(): Promise<ByosStatus>;
   resolveByosConflict(
@@ -459,7 +496,11 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.0.5";
+const CURRENT_APP_VERSION = "3.0.6";
+
+export function getCurrentAppVersion(): string {
+  return CURRENT_APP_VERSION;
+}
 
 function browserPlatform(): string {
   if (typeof navigator === "undefined") return "windows";
@@ -1138,7 +1179,64 @@ const FONT_EXTENSION = /\.(?:ttf|otf|woff2?|ttc)$/i;
 function validateFontFile(filename: string, bytes: number) {
   if (!FONT_EXTENSION.test(filename))
     throw new Error("请选择 TTF、OTF、WOFF、WOFF2 或 TTC 字体文件");
-  if (!bytes || bytes > MAX_FONT_BYTES) throw new Error("字体文件不能为空或超过 96 MiB");
+  if (!bytes) throw new Error("字体文件为空");
+  if (bytes > MAX_FONT_BYTES) throw new Error("字体文件不能超过 96 MiB");
+}
+
+function fontFailureReason(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /[\u4e00-\u9fff]/.test(message) ? message : "无法导入字体，请检查文件格式和读取权限";
+}
+
+// Older hosts return void after updating their own list. Each resolved call still counts.
+export async function importFontFiles<T>(
+  files: readonly File[],
+  importOne: (file: File) => Promise<T>,
+) {
+  const fonts: T[] = [];
+  const failures: FontImportFailure[] = [];
+  for (const file of files) {
+    try {
+      validateFontFile(file.name, file.size);
+      fonts.push(await importOne(file));
+    } catch (error) {
+      failures.push({ name: file.name, reason: fontFailureReason(error) });
+    }
+  }
+  return { fonts, failures };
+}
+
+export function fontImportNotice({
+  fonts,
+  failures,
+}: {
+  fonts: readonly unknown[];
+  failures: readonly FontImportFailure[];
+}) {
+  if (!fonts.length && !failures.length) return "";
+  const summary = `已导入 ${fonts.length} 款字体`;
+  if (!failures.length) return summary;
+  return [
+    `${summary}，另有 ${failures.length} 个文件未导入：`,
+    ...failures.map(({ name, reason }) => `${name} · ${reason}`),
+  ].join("\n");
+}
+
+function normalizeFontBatch(result: FontBatchImportResult): FontBatchImportResult {
+  if (!Array.isArray(result?.fonts) || !Array.isArray(result.failures)) {
+    throw new Error("无法读取字体导入结果");
+  }
+  const failures = result.failures.map((item) => ({
+    name: item?.name || "字体文件",
+    reason: fontFailureReason(item?.reason),
+  }));
+  const fonts = result.fonts.filter((font) => {
+    if (font?.id && font.family && font.url && font.name && font.fileName && font.bytes > 0)
+      return true;
+    failures.push({ name: font?.fileName || "字体文件", reason: "无法读取字体信息" });
+    return false;
+  });
+  return { fonts, failures };
 }
 
 const DEFAULT_API_ORIGIN = "https://powlshaw.com";
@@ -1175,6 +1273,62 @@ function createZeroDemoWebAdapter(): ClientPort {
     { encoding: TxtEncoding | undefined; chapters: readonly ReaderChapter[] }
   >();
 
+  let policy: ByosSyncPolicy = {
+    syncReadingData: true,
+    syncNotes: true,
+    syncPreferences: true,
+    syncBookFiles: true,
+    excludedBookIds: [],
+  };
+  let autoSyncOnLaunch = true;
+  const previewByosStatus = async (): Promise<ByosStatus> => ({
+    available: false,
+    connected: false,
+    provider: null,
+    endpointLabel: "",
+    syncBookFiles: policy.syncBookFiles,
+    syncPolicy: policy,
+    autoSyncOnLaunch,
+    lastSyncAt: null,
+    pendingOps: 0,
+    conflicts: [],
+  });
+  const previewInventory = (): ByosContentInventory => {
+    const books = lsGet<ShelfBook[]>("books", [])
+      .filter((b) => b.origin === "local")
+      .map((b) => {
+        const includeOriginal = !policy.excludedBookIds.includes(b.id);
+        return {
+          bookId: b.id,
+          title: b.title,
+          author: b.author,
+          format: b.format,
+          fileSizeBytes: b.fileSizeBytes,
+          storageMode: b.storageMode,
+          includeOriginal,
+          remoteStored: false,
+          state:
+            policy.syncBookFiles && includeOriginal
+              ? ("pending_upload" as const)
+              : ("excluded" as const),
+        };
+      });
+    const excluded = books.filter((b) => b.state === "excluded").length;
+    return {
+      policy,
+      books,
+      counts: {
+        books: books.length,
+        syncedOriginals: 0,
+        pendingOriginals: books.length - excluded,
+        excludedOriginals: excluded,
+        errorOriginals: 0,
+        marks: lsGet<unknown[]>("marks", []).length,
+        bookmarks: lsGet<unknown[]>("bookmarks", []).length,
+        groups: lsGet<unknown[]>("groups", []).length,
+      },
+    };
+  };
   const loadChaptersMap = async (bookId: string): Promise<readonly ReaderChapter[]> => {
     const book = lsGet<ShelfBook[]>("books", []).find((item) => item.id === bookId);
     const encoding = book?.txtEncoding;
@@ -1202,6 +1356,7 @@ function createZeroDemoWebAdapter(): ClientPort {
     async sharePng() {
       return { shared: false };
     },
+    async clearShareCacheForBook() {},
     async copyPng() {
       return { copied: false };
     },
@@ -1216,6 +1371,7 @@ function createZeroDemoWebAdapter(): ClientPort {
       return importCustomFontFile(new File([bytes], filename));
     },
     importCustomFontFile,
+    importCustomFontFiles: (files) => importFontFiles(files, importCustomFontFile),
     async importCustomFontFromPath() {
       throw new Error("请在浏览器中选择字体文件");
     },
@@ -1968,6 +2124,27 @@ function createZeroDemoWebAdapter(): ClientPort {
       );
       lsSet("salon_outbox", list);
     },
+    async getAskboxPage(): Promise<BoxPage> {
+      return {
+        viewer: null,
+        work: null,
+        person: null,
+        event: null,
+        search: null,
+        peopleDirectory: [],
+        penDirectory: [],
+        workCatalog: { events: [], standaloneCount: 0 },
+        groups: [],
+        more: false,
+        missing: false,
+      };
+    },
+    async listAskboxWorks() {
+      return [];
+    },
+    async runAskboxAction() {
+      throw new Error("请在 PowlShaw 客户端中操作提问箱");
+    },
 
     async listInbox() {
       return [];
@@ -1989,19 +2166,19 @@ function createZeroDemoWebAdapter(): ClientPort {
         days,
       };
     },
-    async getByosStatus() {
-      return {
-        available: false,
-        connected: false,
-        provider: null,
-        endpointLabel: "",
-        syncBookFiles: false,
-        autoSyncOnLaunch: true,
-        lastSyncAt: null,
-        pendingOps: 0,
-        conflicts: [],
-      };
+    async updateByosPolicy({ autoSyncOnLaunch: launch, ...next }) {
+      policy = next;
+      autoSyncOnLaunch = launch ?? autoSyncOnLaunch;
+      return previewByosStatus();
     },
+    async listByosContent() {
+      return previewInventory();
+    },
+    async deleteByosCloudBook(bookId) {
+      policy = { ...policy, excludedBookIds: [...new Set([...policy.excludedBookIds, bookId])] };
+      return previewInventory();
+    },
+    getByosStatus: previewByosStatus,
     byosGdriveStartAuth: nativeOnly,
     startGoogleDriveAuth: nativeOnly,
     async byosGdriveCancelAuth() {},
@@ -2217,12 +2394,15 @@ async function importIndividually(
   importFile: (file: File, position: number) => Promise<readonly ShelfBook[]>,
 ): Promise<readonly ShelfBook[]> {
   const imported: ShelfBook[] = [];
+  const seen = new Set<string>();
   const failures: { name: string; reason: string }[] = [];
   for (const file of files) {
     try {
       validateImportFile(file);
       const books = await importFile(file, imported.length);
       if (!books.length) throw new Error("import_no_book");
+      if (books.every((book) => seen.has(book.id))) throw new Error("import_duplicate");
+      for (const book of books) seen.add(book.id);
       imported.push(...books);
     } catch (error) {
       failures.push({
@@ -2357,7 +2537,7 @@ async function importDroppedFiles(input: readonly File[]): Promise<readonly Shel
     for (let offset = 0; offset < file.size; offset += chunk) {
       const base64 = await blobBase64(file.slice(offset, offset + chunk));
       const files = [{ filename: file.name, transferId, offset, total: file.size, base64 }];
-      const books: ShelfBook[] = await tauriInvoke("library_import_bytes", { files });
+      const books = unpackImport(await tauriInvoke("library_import_bytes", { files }));
       imported.push(...books);
     }
     return imported;
@@ -2526,21 +2706,29 @@ function createTauriClientAdapter(): ClientPort {
     ...fallback,
     setSelectionMenuSuppressed: (enabled) => tauriInvoke("selection_menu_set", { enabled }),
     savePng: (filename, base64Png) => tauriInvoke("media_save_png", { filename, base64Png }),
-    // The current Rust bridge only accepts filename and base64Png. Until it
-    // exposes scoped cache cleanup, let the reader recheck access and use
-    // its system fallback. Never downgrade a scoped image to an untagged file.
-    async sharePng(filename, base64Png, bookKey, scopeKey) {
-      if (bookKey !== undefined || scopeKey !== undefined) return { shared: false };
-      return tauriInvoke<{ shared: boolean }>("media_share_png", { filename, base64Png });
-    },
-    async copyPng(filename, base64Png, bookKey, scopeKey) {
-      if (bookKey !== undefined || scopeKey !== undefined) return { copied: false };
-      return tauriInvoke<{ copied: boolean }>("media_copy_png", { filename, base64Png });
-    },
+    sharePng: (filename, base64Png, bookKey, scopeKey) =>
+      tauriInvoke("media_share_png", {
+        filename,
+        base64Png,
+        ...(bookKey ? { bookKey } : {}),
+        ...(scopeKey ? { scopeKey } : {}),
+      }),
+    copyPng: (filename, base64Png, bookKey, scopeKey) =>
+      tauriInvoke("media_copy_png", {
+        filename,
+        base64Png,
+        ...(bookKey ? { bookKey } : {}),
+        ...(scopeKey ? { scopeKey } : {}),
+      }),
+    clearShareCacheForBook: (bookKey, scopeKey) =>
+      tauriInvoke<void>("media_clear_share_cache", { bookKey, ...(scopeKey ? { scopeKey } : {}) }),
     listCustomFonts: () => tauriInvoke("fonts_list_custom"),
     importCustomFont: (filename, base64Font) =>
       tauriInvoke("fonts_import_custom", { filename, base64Font }),
     importCustomFontFile: importNativeFontFile,
+    importCustomFontFiles: (files) => importFontFiles(files, importNativeFontFile),
+    importCustomFontsFromPicker: async () =>
+      normalizeFontBatch(await tauriInvoke("fonts_import_picker", {})),
     importCustomFontFromPath: (path) => tauriInvoke("fonts_import_from_path", { path }),
     removeCustomFont: (id) => tauriInvoke("fonts_remove_custom", { id }),
     getApiOrigin: () => tauriInvoke("api_origin_get"),
@@ -2707,10 +2895,22 @@ function createTauriClientAdapter(): ClientPort {
       )) as ClientPort["listLibraryWorks"],
     loadLibraryWork: (workSlug, chapterSlug) =>
       tauriInvoke("powlshaw_load_library_work", { workSlug, chapterSlug }),
+    getAskboxPage: (query = {}) => tauriInvoke<BoxPage>("askbox_get_page", { query }),
+    listAskboxWorks: (scope, eventSlug) =>
+      tauriInvoke<readonly BoxWorkDirectoryItem[]>("askbox_list_works", {
+        scope,
+        ...(eventSlug ? { eventSlug } : {}),
+      }),
+    runAskboxAction: async (action) => {
+      await tauriInvoke("askbox_run_action", { action });
+    },
     listInbox: () => tauriInvoke("inbox_list"),
     markAllInboxRead: () => tauriInvoke("inbox_mark_all_read"),
     getReadingStats: () => tauriInvoke("stats_get_summary"),
     getByosStatus: () => tauriInvoke("byos_get_status"),
+    updateByosPolicy: (policy) => tauriInvoke("byos_update_policy", { policy }),
+    listByosContent: () => tauriInvoke("byos_list_content"),
+    deleteByosCloudBook: (bookId) => tauriInvoke("byos_delete_cloud_book", { bookId }),
     byosGdriveStartAuth,
     startGoogleDriveAuth: byosGdriveStartAuth,
     byosGdriveCancelAuth: (nonce) => tauriInvoke("byos_gdrive_cancel_auth", { nonce }),
@@ -2718,7 +2918,7 @@ function createTauriClientAdapter(): ClientPort {
     finishGoogleDriveAuth: (input) => {
       const code = input.code;
       const nonce = input.nonce;
-      const syncBookFiles = Boolean(input.syncBookFiles);
+      const syncBookFiles = input.syncBookFiles;
       const autoSyncOnLaunch = input.autoSyncOnLaunch ?? true;
       // prettier-ignore
       return tauriInvoke("byos_gdrive_finish_auth", { code, nonce, syncBookFiles, autoSyncOnLaunch });

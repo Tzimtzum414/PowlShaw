@@ -15,6 +15,12 @@ pub trait Cloud {
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()>;
     fn get(&self, key: &str) -> Result<Vec<u8>>;
+    fn delete(&self, _key: &str) -> Result<()> {
+        anyhow::bail!("deletion unsupported")
+    }
+    fn collection(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
 }
 pub trait GoogleDrive: Cloud {
     fn drive_file_root(&self) -> &str;
@@ -37,13 +43,6 @@ impl CloudBackend {
         }
     }
 
-    pub fn collection(&self, path: &str) -> Result<()> {
-        match self {
-            Self::WebDavOrS3(remote) => remote.collection(path),
-            Self::GoogleDrive(remote) => remote.collection(path),
-        }
-    }
-
     /// Keep the legacy sync command's unit result. Its error remains downcastable
     /// to ConnectionTestError for WebDAV and S3.
     pub fn test_connection(&self) -> Result<()> {
@@ -55,6 +54,12 @@ impl CloudBackend {
 }
 
 impl Cloud for CloudBackend {
+    fn collection(&self, path: &str) -> Result<()> {
+        self.cloud().collection(path)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.cloud().delete(key)
+    }
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
         self.cloud().list(prefix)
     }
@@ -399,6 +404,22 @@ fn next_s3_token(
 }
 
 impl Cloud for Remote {
+    fn collection(&self, path: &str) -> Result<()> {
+        Remote::collection(self, path)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        ensure!(!key.is_empty() && !key.ends_with('/'));
+        let response = send_cloud_request(
+            self.request(Method::DELETE, key, "", &[], OffsetDateTime::now_utc())?,
+            false,
+        )?;
+        ensure!(
+            response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND,
+            "delete failed: {}",
+            response.status()
+        );
+        Ok(())
+    }
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
         ensure!(body.len() <= MAX_SEGMENT);
         let response = self
@@ -447,10 +468,14 @@ impl Cloud for Remote {
                 .header("Content-Type", "application/xml")
                 .body("<d:propfind xmlns:d='DAV:'><d:prop><d:getetag/></d:prop></d:propfind>")
             };
-            let raw = String::from_utf8(read_cloud_response(
-                send_cloud_request(req, true)?,
-                4 << 20,
-            )?)?;
+            let response = send_cloud_request(req, true)?;
+            if !s3
+                && prefix.starts_with("vault/books/")
+                && response.status() == reqwest::StatusCode::NOT_FOUND
+            {
+                return Ok(Vec::new());
+            }
+            let raw = String::from_utf8(read_cloud_response(response, 4 << 20)?)?;
             let doc =
                 roxmltree::Document::parse(&raw).context("incomplete listing: invalid XML")?;
             for node in doc

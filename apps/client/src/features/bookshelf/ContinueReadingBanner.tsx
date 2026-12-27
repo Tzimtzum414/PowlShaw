@@ -27,14 +27,14 @@ export function ContinueReadingBanner({
   const chapter = chapterLabel(book);
 
   return (
-    <div className="mb-5">
-      <section className="relative flex min-w-0 items-center gap-3 rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] p-3 shadow-[var(--ps-shadow-card)] before:pointer-events-none before:absolute before:inset-y-3 before:left-0 before:w-[2px] before:bg-[var(--accent-vermilion)] sm:gap-4 sm:px-4">
-        <div className="w-[44px] shrink-0">
+    <div className="mb-6">
+      <section className="relative flex min-w-0 items-center gap-3.5 rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] px-3.5 py-3 shadow-[var(--ps-shadow-card)] sm:gap-4 sm:px-5 sm:py-3.5">
+        <div className="w-[42px] shrink-0 sm:w-[46px]">
           <HardcoverCover book={book} size="thumb" />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="ps-display-title line-clamp-2 min-w-0 text-balance text-[16px] leading-snug text-[var(--ink-primary)]">
+          <div className="flex items-baseline gap-2">
+            <span className="ps-display-title line-clamp-1 min-w-0 text-balance text-[17px] leading-snug text-[var(--ink-primary)]">
               {book.title}
             </span>
             {book.origin === "coreading" ? (
@@ -43,37 +43,44 @@ export function ContinueReadingBanner({
               </Stamp>
             ) : null}
           </div>
-          <div className="ps-ui-label mt-1 flex min-w-0 items-baseline gap-2 text-[var(--ink-secondary)]">
-            {chapter ? <span className="truncate">{chapter}</span> : null}
-            <span className="ps-tabular shrink-0">{percent}%</span>
+          <div className="mt-1 flex min-w-0 items-baseline gap-2.5 text-[13px] text-[var(--ink-secondary)]">
+            {chapter ? <span className="ps-marginalia truncate">{chapter}</span> : null}
+            <span className="ps-tabular shrink-0 text-[12px] text-[var(--ink-muted)]">
+              {percent}%
+            </span>
           </div>
-          <div className="mt-2 h-[1.5px] overflow-hidden bg-[var(--border-hair)]">
-            <div
-              className="h-full bg-[var(--accent-vermilion-ink)]"
-              style={{ width: `${percent}%` }}
-            />
+          <div className="mt-2.5 h-[1.5px] overflow-hidden bg-[var(--border-hair)]">
+            <div className="h-full bg-[var(--accent-vermilion)]" style={{ width: `${percent}%` }} />
           </div>
         </div>
         <button
           type="button"
           onClick={() => onOpenBook(book)}
-          className="ps-focus-inset ps-pressable min-h-[44px] min-w-[44px] shrink-0 cursor-pointer rounded-[5px] border-0 bg-transparent px-1 text-[14px] font-medium text-[var(--accent-vermilion-ink)] hover:bg-[var(--bg-whisper)] sm:px-3"
+          className="ps-focus-inset ps-pressable group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border-0 bg-transparent px-2 text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--accent-vermilion-ink)] sm:px-3"
         >
-          继续阅读
+          <span>继续阅读</span>
+          <span
+            aria-hidden="true"
+            className="text-[var(--accent-vermilion-ink)] motion-safe:transition-transform motion-safe:duration-150 group-hover:translate-x-0.5"
+          >
+            →
+          </span>
         </button>
       </section>
       {quickResume.length > 0 ? (
-        <div className="mt-1 hidden items-center gap-5 px-1 lg:flex">
-          <span className="ps-ui-label shrink-0 text-[var(--ink-secondary)]">最近打开</span>
+        <div className="mt-1.5 hidden items-center gap-5 border-b border-[var(--border-hair)] px-1 pb-1 lg:flex">
+          <span className="ps-ui-label shrink-0 text-[12px] text-[var(--ink-muted)]">最近打开</span>
           {quickResume.map((item) => (
             <button
               type="button"
               key={item.id}
               onClick={() => onOpenBook(item)}
-              className="ps-focus-inset ps-ui-label flex min-h-[44px] min-w-[44px] max-w-[35%] cursor-pointer items-center gap-2 rounded-[5px] border-0 bg-transparent px-1 text-left text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              className="ps-focus-inset ps-ui-label flex min-h-[44px] min-w-[44px] max-w-[35%] cursor-pointer items-center gap-2 rounded-[5px] border-0 bg-transparent px-1 text-left text-[13px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
-              <span className="truncate">{item.title}</span>
-              <span className="ps-tabular shrink-0">{progress(item)}%</span>
+              <span className="ps-display-title truncate">{item.title}</span>
+              <span className="ps-tabular shrink-0 text-[12px] text-[var(--ink-muted)]">
+                {progress(item)}%
+              </span>
             </button>
           ))}
         </div>

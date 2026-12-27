@@ -13,8 +13,8 @@ export const quiet =
   "border-transparent bg-transparent text-[var(--ink-secondary)] hover:border-[var(--border-hair)] hover:bg-[var(--bg-whisper)]";
 
 // Keep these treatments local to co-reading. Other spaces share the controls above.
-export const readingPrimary =
-  "ps-ui-label ps-pressable inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border-0 bg-[var(--ink-primary)] px-4 py-2 text-[14px] text-[var(--bg-page)] disabled:cursor-default disabled:bg-[var(--bg-whisper)] disabled:text-[var(--ink-secondary)]";
+export const readingPrimary = "ps-cta";
+export const readingSecondary = "ps-cta ps-cta--quiet";
 export const readingWish =
   "ps-pressable rounded-[5px]! border-0! bg-transparent! text-[13px]! text-[var(--ink-secondary)]! hover:bg-[var(--bg-whisper)]! aria-pressed:text-[var(--accent-vermilion-ink)]!";
 export const readingTag =

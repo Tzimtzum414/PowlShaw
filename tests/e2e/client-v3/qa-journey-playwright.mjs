@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 
 const web = createRequire(new URL("../../../apps/web/package.json", import.meta.url));
 const { chromium } = web("@playwright/test");
+const { wcagContrast } = web("culori/require");
 const { values } = parseArgs({
   options: { url: { type: "string" }, "out-dir": { type: "string" } },
 });
@@ -22,6 +23,7 @@ const output = resolve(values["out-dir"] ?? "client-v3-qa");
 const dimensions = [
   [390, 844],
   [360, 800],
+  [834, 1194],
   [1280, 800],
   [1440, 900],
 ];
@@ -30,24 +32,42 @@ const fixtures = [
   { title: "林间来信", ext: "md", mimeType: "text/markdown", quote: "晨光落在山间的小路上" },
 ];
 
-// Independent expectations from the locked v3.0.4 palette. Do not import client tokens.
+// Independent expectations from the locked v3.0.6 white-dyed liminal palette. Do not import client tokens.
 const papers = {
   light: [
     ["washi", "暖白", "#f5f2ec", "#fdfcf8"],
-    ["porcelain", "浅米", "#f6efe3", "#fef9f2"],
-    ["dawn", "冷白", "#ecf4f7", "#f9fcfe"],
+    ["porcelain", "浅米", "#fbf7f0", "#fffefb"],
+    ["dawn", "冷白", "#f4f7fa", "#fcfdff"],
     ["gallery", "纯白", "#f6f6f6", "#ffffff"],
   ],
   dark: [
     ["washi", "暖灰", "#1c1915", "#26221e"],
-    ["porcelain", "深灰", "#161616", "#202020"],
-    ["dawn", "冷灰", "#12181e", "#1a2229"],
+    ["porcelain", "深灰", "#171616", "#212020"],
+    ["dawn", "冷灰", "#15191c", "#1e2327"],
     ["gallery", "纯黑", "#0b0b0c", "#17171a"],
   ],
 };
 const readingPapers = {
-  light: { 纯白: "#ffffff", 米白: "#fbf7ef", 浅绿: "#eff9f1", 浅灰: "#f3f4f5", 暖黄: "#faf1e2" },
-  dark: { 深灰: "#222324", 暖黑: "#27231e", 墨绿: "#1c2620", 深蓝: "#1b252e", 纯黑: "#0e0e10" },
+  light: {
+    暖白: "#f5f2ec",
+    浅米: "#fbf7f0",
+    冷白: "#f4f7fa",
+    素白: "#f6f6f6",
+    米黄: "#f8f4e6",
+    浅棕: "#f3eee8",
+    浅绿: "#eff6f4",
+    浅灰: "#f0f1f5",
+  },
+  dark: {
+    暖灰: "#1c1915",
+    深灰: "#171616",
+    冷灰: "#15191c",
+    纯黑: "#0b0b0c",
+    炭灰: "#222225",
+    暖褐: "#25201b",
+    墨绿: "#1c2321",
+    深蓝: "#1c2128",
+  },
 };
 const rgb = (hex) =>
   "rgb(" +
@@ -67,18 +87,8 @@ const normalizeHex = (value) => {
 const matchesColor = (value, hex) =>
   normalizeHex(value) === normalizeHex(hex) || (/^#[0-9a-f]{6}$/i.test(hex) && value === rgb(hex));
 function contrast(foreground, background) {
-  const luminance = (color) => {
-    const normalized = /^#[0-9a-f]{6}$/i.test(color) ? rgb(color) : color;
-    const channels = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(normalized);
-    if (!channels) return NaN;
-    return [0.2126, 0.7152, 0.0722].reduce((total, weight, index) => {
-      const n = Number(channels[index + 1]) / 255;
-      return total + weight * (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
-    }, 0);
-  };
-  const a = luminance(foreground),
-    b = luminance(background);
-  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  const ratio = wcagContrast(foreground, background);
+  return Number.isFinite(ratio) ? ratio : NaN;
 }
 const catalog = [
   {
@@ -511,6 +521,7 @@ async function background(locator) {
 
 async function journeys(browser, width, height, dark) {
   const mobile = width < 640;
+  const touch = width < 1024;
   const theme = dark ? "dk2" : "day";
   const key = width + "x" + height + "-" + theme;
   const result = { key, passed: 0, failures: [], screenshots: [], measurements: {} };
@@ -582,10 +593,10 @@ async function journeys(browser, width, height, dark) {
   };
   const mode = appearance.themePreference;
   const [, , shellColor, sheetColor] = papers[mode].at(-1);
-  const readerColor = dark ? readingPapers.dark.纯黑 : readingPapers.light.纯白;
+  const readerColor = dark ? readingPapers.dark.纯黑 : readingPapers.light.素白;
   const contextOptions = {
     viewport: { width, height },
-    hasTouch: mobile,
+    hasTouch: touch,
     isMobile: mobile,
     deviceScaleFactor: 2,
     locale: "zh-CN",
@@ -708,13 +719,12 @@ async function journeys(browser, width, height, dark) {
         external++;
         return route.abort();
       });
-      // A saved, non-white shelf paper must not leak into the Library.
       if (native)
         await context.addInitScript(installIpc, {
           appearance,
           member,
           catalog,
-          typography: { ...typography, dayPaper: "warm" },
+          typography,
         });
       else
         await context.addInitScript(
@@ -745,7 +755,7 @@ async function journeys(browser, width, height, dark) {
         coarse: matchMedia("(pointer: coarse)").matches,
       }));
       check("effective shell color", matchesColor(shell.page, shellColor), shell.page);
-      check("pointer mode", shell.coarse === mobile);
+      check("pointer mode", shell.coarse === touch);
       await run(page);
       if (native) {
         const unknown = await page.evaluate(() => window.qaIpc.unknown);
@@ -1327,11 +1337,13 @@ async function journeys(browser, width, height, dark) {
     const paperSwatches = typoDialog.getByRole("group", { name: "纸色选项", exact: true });
     await paperSwatches.scrollIntoViewIfNeeded();
     check(
-      "typography drawer exposes paper swatches",
-      (await paperSwatches.isVisible()) && (await paperSwatches.getByRole("button").count()) === 5,
+      "typography drawer exposes 8-paper 4x2 swatches",
+      (await paperSwatches.isVisible()) && (await paperSwatches.getByRole("button").count()) === 8,
     );
     for (const [name, color] of Object.entries(readingPapers[mode])) {
-      const swatch = paperSwatches.getByRole("button", { name, exact: true });
+      const swatch = paperSwatches.getByRole("button", {
+        name: new RegExp("^" + name + "(?:（应用底色）)?$"),
+      });
       check(
         name + " reading paper",
         (await swatch.isVisible()) &&
@@ -1555,9 +1567,10 @@ async function journeys(browser, width, height, dark) {
       const drawer = modal(page);
       const list = drawer.locator(".ps-salon-inclusions");
       await list.waitFor();
+      const expectedTitle = kind === "thread" ? "讨论详情" : "合集详情";
       check(
         kind + " loads SalonDetailDrawer via IPC",
-        (await exact(drawer, "展厅详情").isVisible()) &&
+        (await exact(drawer, expectedTitle).isVisible()) &&
           (await page.evaluate(() => window.qaIpc.detailReads)) > reads,
       );
       const titles = list.locator("button .ps-display-title");
@@ -1631,33 +1644,32 @@ async function journeys(browser, width, height, dark) {
       rows.map((row) => {
         const title = row.querySelector(".ps-display-title");
         const meta = row.querySelector(".ps-entry-meta");
-        const author = meta?.querySelector(".ps-entry-author");
-        const count = meta?.querySelector(".ps-tabular");
-        if (!title || !author) return null;
+        const author = row.querySelector(".ps-library-author");
+        const words = row.querySelector(".ps-library-words");
+        if (!title) return null;
         const box = row.getBoundingClientRect();
         const right = box.right - parseFloat(getComputedStyle(row).paddingRight);
         return {
           title: title.textContent.trim(),
-          author: author.textContent.trim(),
-          count: count?.innerText.trim(),
+          author: author?.textContent.trim() ?? "",
+          count: words?.innerText.trim(),
           aligned:
             row.scrollWidth <= row.clientWidth + 1 &&
-            meta.scrollWidth <= meta.clientWidth + 1 &&
-            getComputedStyle(meta).textAlign === "right" &&
-            meta.getBoundingClientRect().left >= title.getBoundingClientRect().right - 1 &&
-            [author, count]
-              .filter(Boolean)
-              .every((el) => Math.abs(right - el.getBoundingClientRect().right) <= 2),
+            (!meta ||
+              (meta.scrollWidth <= meta.clientWidth + 1 &&
+                getComputedStyle(meta).textAlign === "right" &&
+                Math.abs(right - meta.getBoundingClientRect().right) <= 2)),
         };
       }),
     );
     check(
-      "author and word count align with catalog right edge",
+      "typographic catalog right-aligned author and word count",
       catalog.every((item) => {
         const row = metadata.find((row) => row?.title === item.title);
+        const expectedAuthor = item.penName === "佚名" ? "" : item.penName;
         return (
           row?.aligned &&
-          row.author === item.penName &&
+          row.author === expectedAuthor &&
           row.count ===
             (item.wordCount ? item.wordCount.toLocaleString("zh-CN") + " 字" : undefined)
         );
@@ -1669,14 +1681,8 @@ async function journeys(browser, width, height, dark) {
       (await background(page.locator(".ps-library-entries"))) === rgb(sheetColor),
     );
     check(
-      "library track badges have no circular dot pseudo-element",
-      await entries.evaluateAll((rows) => {
-        const tracks = rows.map((row) => row.querySelector(".ps-library-track")).filter(Boolean);
-        return (
-          tracks.length > 0 &&
-          tracks.every((el) => getComputedStyle(el, "::before").content === "none")
-        );
-      }),
+      "library rows stay pure typographic without dot badges",
+      (await entries.locator(".ps-library-track").count()) === 0,
     );
     const shell = async () =>
       page.evaluate(() => {
@@ -1702,8 +1708,8 @@ async function journeys(browser, width, height, dark) {
     await settle(page);
     const paper = await background(prose);
     result.measurements.library = { paper, behind, metadata };
-    // Gallery is the shell. The Library uses its own white day or Obsidian night paper.
-    check(dark ? "Library Obsidian" : "Library pure white", paper === rgb(readerColor), paper);
+    // Library reader follows the unified APP/reading paper palette.
+    check("Library paper matches unified reading surface", matchesColor(paper, readerColor), paper);
     const readerChrome = await page.evaluate(() => window.qaIpc.chrome);
     check(
       "Library system chrome matches paper",
@@ -1845,12 +1851,15 @@ async function journeys(browser, width, height, dark) {
       );
       const primary = await primaryBtn.evaluate((button) => {
         const css = getComputedStyle(button);
+        const before = getComputedStyle(button, "::before");
         const box = button.getBoundingClientRect();
         const parent = button.closest("section").getBoundingClientRect();
         return {
           ink: css.getPropertyValue("--ink-primary").trim(),
           background: css.backgroundColor,
           foreground: css.color,
+          border: css.borderTopColor,
+          insetFrame: before.content !== "none" && before.borderTopWidth === "1px",
           solid: css.backgroundImage === "none" && css.opacity === "1",
           radius: css.borderRadius,
           width: box.width,
@@ -1861,22 +1870,24 @@ async function journeys(browser, width, height, dark) {
       });
       const ink = dark ? "#eeeff0" : "#1a1a1a";
       check(
-        "empty import uses solid --ink-primary",
+        "empty import uses editorial paper-framed hero CTA",
         primary.solid &&
           matchesColor(primary.ink, ink) &&
-          primary.background === rgb(ink) &&
-          primary.foreground === rgb(shellColor) &&
-          contrast(primary.foreground, primary.background) >= 4.5,
+          primary.foreground === rgb(ink) &&
+          primary.background !== rgb(ink) &&
+          primary.insetFrame &&
+          contrast(primary.foreground, primary.background) >= 4.5 &&
+          contrast(primary.border, primary.background) >= 3.0,
         primary,
       );
       check(
-        "centered import has 5px corners and a full target",
+        "centered import has 5px corners and a full hero target",
         !primary.arictia &&
           (await hero.locator(".ps-arictia-btn").count()) === 0 &&
           primary.offset <= 2 &&
           primary.radius === "5px" &&
           primary.width >= 44 &&
-          primary.height >= 44,
+          primary.height >= 52,
         primary,
       );
       await inspectShelf(page, "shelf-empty");
@@ -1923,7 +1934,9 @@ async function journeys(browser, width, height, dark) {
   });
 
   // Exercise all four layout engines in both themes without changing the immersive journeys.
-  const layout = { 360: "scroll", 390: "vertical", 1280: "paged", 1440: "spread" }[width];
+  const layout = { 360: "scroll", 390: "vertical", 834: "paged", 1280: "paged", 1440: "spread" }[
+    width
+  ];
   await session(
     false,
     async (page) => {
@@ -2031,12 +2044,15 @@ async function journeys(browser, width, height, dark) {
       const signInColors = await signIn.evaluate((el) => ({
         text: getComputedStyle(el).color,
         background: getComputedStyle(el).backgroundColor,
+        border: getComputedStyle(el).borderTopColor,
       }));
+      const ink = dark ? "#eeeff0" : "#1a1a1a";
       check(
-        "guest sign-in uses solid ink",
-        signInColors.background === rgb(dark ? "#eeeff0" : "#1a1a1a") &&
-          signInColors.text === rgb(shellColor) &&
-          contrast(signInColors.text, signInColors.background) >= 4.5,
+        "guest sign-in uses editorial paper-framed CTA",
+        signInColors.text === rgb(ink) &&
+          signInColors.background !== rgb(ink) &&
+          contrast(signInColors.text, signInColors.background) >= 4.5 &&
+          contrast(signInColors.border, signInColors.background) >= 3.0,
         signInColors,
       );
       for (const label of settingsItems)

@@ -207,18 +207,10 @@ function MetadataForm({ book, onClose, onSave }: MetadataProps) {
         />
       </label>
       <div className="flex flex-wrap justify-end gap-2">
-        <button
-          type="button"
-          onClick={onClose}
-          className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] bg-transparent px-4 text-[13px] text-[var(--ink-secondary)]"
-        >
+        <button type="button" onClick={onClose} className="ps-cta ps-cta--quiet ps-cta--compact">
           取消
         </button>
-        <button
-          type="submit"
-          disabled={saving}
-          className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] bg-[var(--ink-primary)] px-4 text-[13px] text-[var(--bg-sheet)]"
-        >
+        <button type="submit" disabled={saving} className="ps-cta ps-cta--compact">
           {saving ? "正在保存…" : "保存修改"}
         </button>
       </div>

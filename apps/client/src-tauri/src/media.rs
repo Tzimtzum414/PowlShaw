@@ -157,6 +157,18 @@ fn register_font(
                     let _ = fs::remove_file(&path);
                 }
             })?;
+        // Keep durable metadata on this device only. Reader tokens expire with the host.
+        if importing
+            && let Err(error) = crate::commands::set(
+                &c.personal,
+                &slot,
+                &json!({"fileName":filename,"bytes":len,"mime":mime}),
+            )
+        {
+            c.host.close(&t);
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
         c.sessions.insert(slot, t.clone());
         t
     };
@@ -165,12 +177,19 @@ fn register_font(
     )
 }
 
-fn copy_font(c: &mut Client, name: &str, ext: &str, input: impl Read, len: u64) -> Result<V> {
+fn copy_font(
+    c: &mut Client,
+    name: &str,
+    ext: &str,
+    input: impl Read,
+    expected: Option<u64>,
+) -> Result<V> {
     let dir = font_dir(c)?;
     let mut tmp = NamedTempFile::new_in(&dir)?;
     let copied = io::copy(&mut input.take(MAX_FONT_BYTES + 1), &mut tmp)?;
+    ensure!(copied <= MAX_FONT_BYTES, "invalid font size");
     ensure!(
-        copied == len && copied <= MAX_FONT_BYTES,
+        expected.is_none_or(|len| copied == len),
         "font size changed"
     );
     tmp.as_file().sync_all()?;
@@ -179,11 +198,18 @@ fn copy_font(c: &mut Client, name: &str, ext: &str, input: impl Read, len: u64) 
         &dir,
         &Uuid::new_v4().simple().to_string(),
         &format!("{name}.{ext}"),
-        Some((tmp.into_temp_path(), len)),
+        Some((tmp.into_temp_path(), copied)),
     )
 }
 
-/// Import an absolute local file selected by the native picker. SAF streams use chunks.
+#[cfg(target_os = "android")]
+pub(crate) fn import_font_stream(c: &mut Client, filename: &str, file: File) -> Result<V> {
+    let (name, ext) = named_file(filename)?;
+    font_format(&ext)?;
+    copy_font(c, &name, &ext, file, None)
+}
+
+/// Import an absolute local file selected by the native picker.
 pub fn fonts_import_from_path(c: &mut Client, path_str: &str) -> Result<V> {
     let path = Path::new(path_str);
     ensure!(path.is_absolute(), "local font path required");
@@ -199,7 +225,7 @@ pub fn fonts_import_from_path(c: &mut Client, path_str: &str) -> Result<V> {
     )?;
     font_format(&ext)?;
     let (file, len, _) = open_font(path, &ext)?;
-    copy_font(c, &name, &ext, file, len)
+    copy_font(c, &name, &ext, file, Some(len))
 }
 
 pub fn fonts(c: &mut Client, command: &str, args: &V) -> Result<V> {
@@ -212,7 +238,7 @@ pub fn fonts(c: &mut Client, command: &str, args: &V) -> Result<V> {
             let bytes = decode(text(args, "base64Font")?, MAX_FONT_BYTES as usize)?;
             ensure!(bytes.len() >= 12, "invalid font size");
             check_font_header(&ext, &bytes)?;
-            return copy_font(c, &name, &ext, bytes.as_slice(), bytes.len() as u64);
+            return copy_font(c, &name, &ext, bytes.as_slice(), Some(bytes.len() as u64));
         }
         "fonts_list_custom" | "fonts_remove_custom" => {}
         _ => anyhow::bail!("unknown font"),
@@ -237,7 +263,10 @@ pub fn fonts(c: &mut Client, command: &str, args: &V) -> Result<V> {
         let slot = format!("font:{id}");
         if command == "fonts_remove_custom" {
             if id == text(args, "id")? {
+                let tx = c.personal.db.transaction()?;
+                tx.execute("DELETE FROM client_settings WHERE key=?", [&slot])?;
                 fs::remove_file(entry.path())?;
+                tx.commit()?;
                 if let Some(token) = c.sessions.remove(&slot) {
                     c.host.close(&token);
                 }
@@ -420,7 +449,7 @@ fn import_chunk(p: &mut ps_db::Partition, file: &V) -> Result<Option<String>> {
 
 /// WebView drops supply bytes, never trusted filesystem paths. Chunks keep
 /// the IPC body bounded even at the importer's full book size limit.
-pub fn import_files(p: &mut ps_db::Partition, files: &V) -> Result<Vec<String>> {
+pub fn import_files(p: &mut ps_db::Partition, files: &V) -> Result<crate::native::Picked> {
     ensure!(p.scope == "device" && !p.dir.is_symlink());
     let files = files.as_array().context("files")?;
     if files
@@ -429,23 +458,19 @@ pub fn import_files(p: &mut ps_db::Partition, files: &V) -> Result<Vec<String>> 
     {
         prune_abandoned_drops(&p.dir);
     }
-    let mut ids = Vec::new();
-    let mut failures = Vec::new();
-    let mut has_pending_chunk = false;
+    let mut batch = crate::native::Picked::default();
     for file in files {
-        match import_chunk(p, file) {
-            Ok(None) => has_pending_chunk = true,
-            Ok(Some(id)) => ids.push(id),
-            Err(error) => failures.push(error),
+        // A pending chunk isn't an imported book. Single-chunk callers expect a rejected
+        // invocation on failure, while a multi-file request needs every individual error.
+        if let Some(result) = import_chunk(p, file).transpose() {
+            batch.record(
+                file["filename"].as_str().unwrap_or(""),
+                result,
+                files.len() == 1,
+            )?;
         }
     }
-    if ids.is_empty()
-        && !has_pending_chunk
-        && let Some(error) = failures.into_iter().next()
-    {
-        return Err(error);
-    }
-    Ok(ids)
+    Ok(batch)
 }
 
 #[cfg(test)]
@@ -476,9 +501,11 @@ mod tests {
 
     #[cfg(desktop)]
     fn font_client(root: &Path) -> Result<Client> {
+        let personal = ps_db::Partition::open(&root.join("personal"), "device")?;
+        crate::commands::prepare(&personal)?;
         Ok(Client {
             root: root.to_owned(),
-            personal: ps_db::Partition::open(&root.join("personal"), "device")?,
+            personal,
             account: None,
             vault: ps_keystore::native::SystemStore,
             host: Default::default(),
@@ -487,6 +514,40 @@ mod tests {
             epoch: Default::default(),
             verified: false,
         })
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn font_picker_isolates_failures_and_persists_each_success() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = font_client(root.path())?;
+        let paths = ["甲.ttf", "坏.otf", "空.ttf", "乙.woff2"].map(|name| root.path().join(name));
+        for (path, bytes) in
+            paths
+                .iter()
+                .zip([&b"true12345678"[..], b"bad!12345678", b"", b"wOF212345678"])
+        {
+            fs::write(path, bytes)?;
+        }
+        let report = crate::native::import_font_paths(&mut c, paths.into_iter().map(Ok));
+        assert_eq!(report["fonts"][0]["name"], "甲");
+        assert_eq!(report["fonts"][1]["name"], "乙");
+        assert_eq!(report["failures"][0]["name"], "坏.otf");
+        assert_eq!(report["failures"][1]["name"], "空.ttf");
+        for font in report["fonts"].as_array().unwrap() {
+            let key = format!("font:{}", font["id"].as_str().unwrap());
+            assert!(c.host.has_session(&c.sessions[&key]));
+            assert_eq!(
+                crate::commands::get(&c.personal, &key, V::Null)?["fileName"],
+                font["fileName"]
+            );
+        }
+        assert_eq!(
+            crate::native::import_font_paths(&mut c, std::iter::empty()),
+            json!({"fonts":[],"failures":[]})
+        );
+        assert_eq!(fs::read_dir(font_dir(&c)?)?.count(), 2);
+        Ok(())
     }
 
     #[cfg(desktop)]
@@ -587,13 +648,13 @@ mod tests {
         let transfer = Uuid::new_v4();
         let stage = p.dir.join(format!("drop-{}", transfer.simple()));
         let mut file = json!({"filename":"../book.txt","total":6,"offset":0,"transferId":transfer.to_string(),"base64":"YWJj"});
-        assert!(import_files(&mut p, &json!([file]))?.is_empty());
+        assert!(import_files(&mut p, &json!([file]))?.ids.is_empty());
         assert!(stage.join("book.txt").is_file());
         assert!(import_files(&mut p, &json!([file])).is_err());
         assert!(stage.join("book.txt").is_file());
         file["offset"] = json!(3);
         file["base64"] = json!("ZGVm");
-        let ids = import_files(&mut p, &json!([file]))?;
+        let ids = import_files(&mut p, &json!([file]))?.ids;
         assert!(!stage.exists());
         assert_eq!(p.books()?[0].id, ids[0]);
         assert_eq!(p.search(None, "abcdef")?.len(), 1);
@@ -606,7 +667,7 @@ mod tests {
         let mut p = ps_db::Partition::open(root.path(), "device")?;
         let transfer = Uuid::new_v4();
         let mut file = json!({"filename":"bad.epub","total":6,"offset":0,"transferId":transfer.to_string(),"base64":"YWJj"});
-        assert!(import_files(&mut p, &json!([file]))?.is_empty());
+        assert!(import_files(&mut p, &json!([file]))?.ids.is_empty());
         file["offset"] = json!(3);
         file["base64"] = json!("!");
         assert!(import_files(&mut p, &json!([file])).is_err());
@@ -615,7 +676,10 @@ mod tests {
             {"filename":"bad.epub","base64":"YmFkAGJpbg=="},
             {"filename":"book.txt","base64":"YWJjZGVm"}
         ]);
-        assert_eq!(import_files(&mut p, &mixed)?.len(), 1);
+        let batch = import_files(&mut p, &mixed)?;
+        assert_eq!(batch.ids.len(), 1);
+        assert_eq!(batch.failures.len(), 1);
+        assert_eq!(batch.failures[0]["name"], "bad.epub");
         assert_eq!(p.books()?.len(), 1);
         for entry in fs::read_dir(&p.dir)? {
             assert!(!entry?.file_name().to_string_lossy().starts_with("drop-"));
@@ -629,7 +693,7 @@ mod tests {
         let mut p = ps_db::Partition::open(root.path(), "device")?;
         let transfer = Uuid::new_v4();
         let file = json!({"filename":"book.txt","total":6,"offset":0,"transferId":transfer.to_string(),"base64":"YWJj"});
-        assert!(import_files(&mut p, &json!([file]))?.is_empty());
+        assert!(import_files(&mut p, &json!([file]))?.ids.is_empty());
         let stage = p.dir.join(format!("drop-{}", transfer.simple()));
         let path = stage.join("book.txt");
         prune_abandoned_drops(&p.dir);

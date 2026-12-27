@@ -164,9 +164,9 @@ export function SalonEntry({
     >
       <div className="ps-salon-kicker ps-ui-label">
         <span className="min-w-0">
-          {[post.pendingSync && "仅保存在本机", post.pinned && "置顶", ...tags]
-            .filter(Boolean)
-            .join(" · ")}
+          {post.pendingSync && <span className="ps-salon-tag">仅保存在本机</span>}
+          {post.pinned && <span className="ps-salon-tag">置顶</span>}
+          <span>{tags.filter(Boolean).join(" · ")}</span>
         </span>
         <time
           className="ps-tabular"
@@ -282,8 +282,12 @@ export function SalonEntry({
           <section className="ps-salon-inclusions">
             <h3 className="ps-ui-label">{collection ? "收录篇目" : "文章清单"}</h3>
             {inclusions.map((item, index) => (
-              <div key={`${item.slug}-${index}`} className="flex flex-wrap items-center gap-x-3">
-                <button type="button" className="flex-[1_1_170px]" onClick={() => onOpenWork(item)}>
+              <div key={`${item.slug}-${index}`} className="ps-salon-index-row">
+                <button
+                  type="button"
+                  className="ps-salon-index-link"
+                  onClick={() => onOpenWork(item)}
+                >
                   <span className="ps-tabular">{String(index + 1).padStart(2, "0")}</span>
                   <span className="ps-display-title">{item.title}</span>
                   <span className="ps-ui-label">
@@ -293,7 +297,7 @@ export function SalonEntry({
                 </button>
                 {!post.pendingSync && <SalonWishAction work={item} />}
                 {item.curatorNote?.trim() && (
-                  <div className="ps-salon-curator-note min-w-0 basis-full">
+                  <div className="ps-salon-curator-note ps-marginalia">
                     {item.curatorNote.includes("[黑幕]") ? (
                       <RichEditorialHtml
                         fallback={item.curatorNote}

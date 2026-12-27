@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
-import { isTauriRuntime } from "@/ports/client-port";
+import { fontImportNotice, importFontFiles, isTauriRuntime } from "@/ports/client-port";
 import {
   DAY_READING_PAPERS,
   ensureOptionalReadingFontsLoaded,
+  isFollowingAppPaper,
   NIGHT_READING_PAPERS,
   resolveReadingPaperPalette,
+  resolveReadingPaperSlot,
   READING_FONT_PRESETS,
   type ReadingFontPreset,
 } from "@/lib/v3-tokens";
@@ -86,10 +88,7 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
 }
 
 type Props = {
-  reader: UnifiedReaderViewProps & {
-    /** Optional file fallback for hosts that expose a separate native path picker. */
-    readonly onImportCustomFontFile?: (file: File) => Promise<void>;
-  };
+  reader: UnifiedReaderViewProps;
   page: TypographyPage;
   setPage: (page: TypographyPage) => void;
   fonts: readonly ReadingFontPreset[];
@@ -275,6 +274,7 @@ function FontList({
 }: Pick<Props, "reader" | "fonts" | "activeFont"> & { local: boolean }) {
   const {
     onImportCustomFont,
+    onImportCustomFontFiles,
     onImportCustomFontFile,
     onRemoveCustomFont,
     onUpdatePrefs,
@@ -282,6 +282,7 @@ function FontList({
     onNotify,
   } = reader;
   const input = useRef<HTMLInputElement>(null);
+  const [importStatus, setImportStatus] = useState("");
   const [pending, setPending] = useState<"import" | "remove" | null>(null);
   const busy = pending !== null;
   // A refreshed list can arrive before or after the picker resolves.
@@ -293,13 +294,15 @@ function FontList({
   const current = prefs.usePublisherStyles ? null : activeFont;
   const trial = comparing ? fonts.find((font) => font.key === trialKey) : undefined;
 
-  async function importFont(run: () => Promise<void>) {
+  async function importFont(run: () => Promise<Parameters<typeof fontImportNotice>[0] | void>) {
     if (busy) return;
     setPending("import");
     try {
       // Both routes refresh the host's customFonts, including the live reader.
-      await run();
+      const result = await run();
+      setImportStatus(result ? fontImportNotice(result) : "");
     } catch {
+      setImportStatus("字体导入失败，请重试");
       onNotify("字体导入失败，请重试", "error");
     } finally {
       setPending(null);
@@ -338,11 +341,12 @@ function FontList({
           trial={trial}
           prefs={prefs}
           isDark={reader.isDark}
+          {...(reader.interfacePaper ? { interfacePaper: reader.interfacePaper } : {})}
           scope={local ? "仅本书" : "全局排版"}
           onApply={applyFont}
         />
       )}
-      {!comparing && (onImportCustomFont || onImportCustomFontFile) && (
+      {!comparing && (onImportCustomFont || onImportCustomFontFiles || onImportCustomFontFile) && (
         <div className="reader-font-import">
           <button
             type="button"
@@ -356,25 +360,26 @@ function FontList({
           >
             {pending === "import" ? "正在导入字体…" : "导入本地字体"}
           </button>
-          {onImportCustomFontFile && (
+          {(onImportCustomFontFiles || onImportCustomFontFile) && (
             <>
               <input
                 ref={input}
                 type="file"
+                multiple
                 hidden
-                accept=".ttf,.otf,.woff,.woff2,.ttc"
+                aria-label="选择字体文件"
+                accept=".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream"
                 onChange={(event) => {
-                  const file = event.currentTarget.files?.[0];
+                  const files = Array.from(event.currentTarget.files ?? []);
                   event.currentTarget.value = "";
-                  if (!file) return;
-                  if (!file.size || !/\.(ttf|otf|woff2?|ttc)$/i.test(file.name)) {
-                    onNotify("请选择有效的字体文件", "error");
-                    return;
-                  }
-                  void importFont(() => onImportCustomFontFile(file));
+                  if (!files.length) return;
+                  if (onImportCustomFontFiles)
+                    void importFont(() => onImportCustomFontFiles(files));
+                  else if (onImportCustomFontFile)
+                    void importFont(() => importFontFiles(files, onImportCustomFontFile));
                 }}
               />
-              {onImportCustomFont && (
+              {onImportCustomFont && isTauriRuntime() && (
                 <button
                   type="button"
                   className="reader-action"
@@ -389,6 +394,8 @@ function FontList({
           <span className="ps-ui-label" role="status">
             {pending === "import" ? (
               <progress aria-label="正在导入字体" />
+            ) : importStatus ? (
+              importStatus
             ) : newFonts.length ? (
               `已导入 ${newFonts.length} 款字体`
             ) : (
@@ -506,7 +513,7 @@ export function ReaderTypographyDrawer(props: Props) {
         ) : (
           <>
             <div className={`${flatRowClass} reader-size`}>
-              <span className="ps-ui-label">字号</span>
+              <span className="ps-ui-label reader-type-label">字号</span>
               <div role="group" aria-label="字号">
                 <button
                   type="button"
@@ -543,7 +550,7 @@ export function ReaderTypographyDrawer(props: Props) {
               </button>
             </div>
             <div className={flatRowClass}>
-              <span className="ps-ui-label">行距</span>
+              <span className="ps-ui-label reader-type-label">行距</span>
               {(
                 [
                   [1.65, "紧凑"],
@@ -563,7 +570,7 @@ export function ReaderTypographyDrawer(props: Props) {
               ))}
             </div>
             <div className={flatRowClass}>
-              <span className="ps-ui-label">边距</span>
+              <span className="ps-ui-label reader-type-label">边距</span>
               {(
                 [
                   ["compact", "窄"],
@@ -582,56 +589,111 @@ export function ReaderTypographyDrawer(props: Props) {
                 </button>
               ))}
             </div>
-            <section aria-label="纸色" className="border-b border-[var(--border-hair)] py-2">
-              <div className="reader-papers" role="group" aria-label="纸色选项">
-                {(isDark ? NIGHT_READING_PAPERS : DAY_READING_PAPERS).map((paper) => {
-                  const selected = (isDark ? prefs.nightPaper : prefs.dayPaper) === paper.key;
-                  const palette = resolveReadingPaperPalette({
-                    isDark,
-                    dayPaper: isDark
-                      ? prefs.dayPaper
-                      : (paper.key as ReaderTypographyPrefs["dayPaper"]),
-                    nightPaper: isDark
-                      ? (paper.key as ReaderTypographyPrefs["nightPaper"])
-                      : prefs.nightPaper,
-                    extraDim: isDark ? prefs.extraDim : 0,
-                  });
-                  return (
-                    <button
-                      type="button"
-                      key={paper.key}
-                      className="reader-paper"
-                      aria-pressed={selected}
-                      style={{
-                        backgroundColor: palette.sheet,
-                        color: palette.ink1,
-                        borderColor: selected ? palette.redDisplay : palette.borderControl,
-                        boxShadow: selected ? `inset 0 0 0 1px ${palette.redDisplay}` : undefined,
-                      }}
-                      onClick={() =>
-                        update(
-                          isDark
-                            ? { nightPaper: paper.key as ReaderTypographyPrefs["nightPaper"] }
-                            : { dayPaper: paper.key as ReaderTypographyPrefs["dayPaper"] },
-                        )
-                      }
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="reader-paper-sample"
-                        style={{ color: selected ? palette.redDisplay : palette.ink1 }}
-                      >
-                        {selected ? <Icon name="check" size={17} /> : "文"}
-                      </span>
-                      {paper.label}
-                    </button>
-                  );
-                })}
-              </div>
+            <section aria-label="纸色" className="border-b border-[var(--border-hair)] py-2.5">
+              {(() => {
+                const appPaper = reader.interfacePaper ?? "washi";
+                const followingApp = isFollowingAppPaper(isDark, prefs.dayPaper, prefs.nightPaper);
+                const activeSlot = resolveReadingPaperSlot(
+                  isDark,
+                  prefs.dayPaper,
+                  prefs.nightPaper,
+                  appPaper,
+                );
+                const papers = isDark ? NIGHT_READING_PAPERS : DAY_READING_PAPERS;
+                return (
+                  <>
+                    <div className="reader-papers-header">
+                      <span className="ps-ui-label text-[var(--ink-secondary)]">阅读底色</span>
+                      {followingApp ? (
+                        <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+                          已同步应用底色
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end border-0 bg-transparent px-1 text-[12px] text-[var(--accent-vermilion-ink)] underline underline-offset-4"
+                          onClick={() =>
+                            update(isDark ? { nightPaper: "app" } : { dayPaper: "app" })
+                          }
+                        >
+                          恢复跟随应用
+                        </button>
+                      )}
+                    </div>
+                    <div className="reader-papers" role="group" aria-label="纸色选项">
+                      {papers.map((paper) => {
+                        const isAppCurrent = paper.key === appPaper;
+                        const selected = activeSlot === paper.key;
+                        const palette = resolveReadingPaperPalette({
+                          isDark,
+                          dayPaper: isDark
+                            ? prefs.dayPaper
+                            : (paper.key as ReaderTypographyPrefs["dayPaper"]),
+                          nightPaper: isDark
+                            ? (paper.key as ReaderTypographyPrefs["nightPaper"])
+                            : prefs.nightPaper,
+                          extraDim: isDark ? prefs.extraDim : 0,
+                          interfacePaper: appPaper,
+                        });
+                        return (
+                          <button
+                            type="button"
+                            key={paper.key}
+                            className="reader-paper"
+                            aria-label={isAppCurrent ? `${paper.label}（应用底色）` : paper.label}
+                            aria-pressed={selected}
+                            style={{
+                              backgroundColor: palette.sheet,
+                              color: palette.ink1,
+                              borderColor: selected ? palette.redDisplay : palette.borderControl,
+                              boxShadow: selected
+                                ? `inset 0 0 0 1px ${palette.redDisplay}`
+                                : undefined,
+                            }}
+                            onClick={() =>
+                              update(
+                                isDark
+                                  ? {
+                                      nightPaper: (isAppCurrent
+                                        ? "app"
+                                        : paper.key) as ReaderTypographyPrefs["nightPaper"],
+                                    }
+                                  : {
+                                      dayPaper: (isAppCurrent
+                                        ? "app"
+                                        : paper.key) as ReaderTypographyPrefs["dayPaper"],
+                                    },
+                              )
+                            }
+                          >
+                            {isAppCurrent ? (
+                              <span
+                                aria-hidden="true"
+                                className="reader-paper-sync-dot"
+                                style={{
+                                  backgroundColor: followingApp ? palette.redDisplay : palette.ink2,
+                                }}
+                              />
+                            ) : null}
+                            <span
+                              aria-hidden="true"
+                              className="reader-paper-sample"
+                              style={{ color: selected ? palette.redDisplay : palette.ink1 }}
+                            >
+                              {selected ? <Icon name="check" size={16} /> : "文"}
+                            </span>
+                            <span>{paper.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()}
             </section>
             {isDark && (
               <div className={flatRowClass}>
-                <span className="ps-ui-label">极暗夜读</span>
+                <span className="ps-ui-label reader-type-label">极暗夜读</span>
                 {([0, 15, 30, 45] as const).map((level) => (
                   <button
                     type="button"

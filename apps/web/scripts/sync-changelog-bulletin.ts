@@ -51,9 +51,15 @@ const SANITIZE_OPTIONS: sanitizeHtml.IOptions = {
   },
 };
 
-const SUMMARY_MD = "破晓站点与客户端近期更新日志（截至 v3.0.5）";
+const SUMMARY_MD = "破晓站点与客户端近期更新日志（截至 v3.0.6）";
 
-const DETAIL_HTML = `<h3>v3.0.5（2026-12-27）</h3>
+const DETAIL_HTML = `<h3>v3.0.6（2026-12-28）</h3>
+<ul>
+<li><strong>书架与阅读</strong>：空书架保留中央导入入口，支持一次选择多本书或多款字体。阅读纸色新增浅棕，调整冷白，统一各页按钮样式。</li>
+<li><strong>共读与破晓</strong>：共读卡片底部可查看进度与长评。文库改用双栏目录，隐藏缺失的作者名。破晓页新增提问箱，首次回答默认私密。</li>
+<li><strong>同步与离线</strong>：修复云盘同步时已删除内容重新出现的问题，完善共读书目下架后的本机清理。</li>
+</ul>
+<h3>v3.0.5（2026-12-27）</h3>
 <ul>
 <li><strong>共读国内无代理极速下载与后台断点续传</strong>：扩展 <code>POST /api/mobile/reading/book</code> <code>bundle</code> 打包与 Gzip 压缩、合并单 SQL 设备鉴权并复用 Rust 全局连接池；重构两阶段下载引擎——2–4 秒文字优先原子落盘解锁秒开读，后台 4 路并发拉取插图与本机 <code>image</code> 封面缩图（0 次服务端缩放），新增 <code>.ps-resume</code> 断点续传（严守 D94 撤书与登出清零）与跨 Tab 全局实时进度条。</li>
 <li><strong>破晓页（展厅 / 文库 / 公告）国内无代理极速秒开</strong>：展厅列表瘦身 96%（314 KB → ~12 KB）并启用 Gzip 同时保持 <code>private, no-store</code> 严守 D94 零秒下架；文库目录单次 <code>compact=1</code> 全量拉取并复用期次缓存；纯公开游客公告与文库路由启用安全 CDN 缓存与 Weak ETag / 304；客户端落地真 SWR 0ms 本地快照、按需加载与切 Tab/分类保活。</li>

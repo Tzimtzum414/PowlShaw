@@ -306,7 +306,7 @@ fn request(api: &ApiClient, method: &str, path: &str, args: V) -> Result<V> {
         }
         return send_get_with_retry(req, response);
     }
-    ensure!(path == "reading/book" || args["operationId"].is_string());
+    ensure!(path == "reading/book" || path == "askbox/action" || args["operationId"].is_string());
     response(
         req.json(&args)
             .send()
@@ -955,6 +955,7 @@ impl Client {
         // Persist the intent before clearing the active partition. A vault
         // failure cannot revive the account or turn local logout into an error.
         let marker = set(&self.personal, &format!("logout:{scope}"), &json!(true));
+        crate::native::revoke_png(app, None, Some(&scope));
         let cleared = self.deactivate();
         let removed = self.remove_logged_out_device(&scope);
         if removed.is_err() {
@@ -1572,6 +1573,9 @@ fn shutdown_sockets(sockets: HashMap<u64, std::net::TcpStream>) {
 }
 
 fn invalidate(app: &AppHandle, ids: &BookIds, reference: &str, status: &str) {
+    if status != "restored" {
+        crate::native::revoke_png(app, Some(reference), None);
+    }
     let (id, slug) = ids
         .get(reference)
         .map(|(id, slug)| (id.as_str(), slug.as_deref()))
@@ -3138,6 +3142,7 @@ impl PublicList {
                         "kind",
                         "title",
                         "summary",
+                        "sanitizedHtml",
                         "author",
                         "authorAvatarUrl",
                         "categoryLabel",
@@ -3535,12 +3540,12 @@ fn salon(origin: &str, v: &V) -> V {
             Some("thread") => "\u{8BA8}\u{8BBA}",
             _ => "",
         });
-    let summary = v["summary"]
-        .as_str()
-        .unwrap_or(body)
-        .chars()
-        .take(120)
-        .collect::<String>();
+    let raw_summary = v["summary"].as_str().unwrap_or(body);
+    let cleaned_summary = match raw_summary.rfind('<') {
+        Some(idx) if !raw_summary[idx..].contains('>') => raw_summary[..idx].trim_end(),
+        _ => raw_summary,
+    };
+    let summary = cleaned_summary.chars().take(120).collect::<String>();
     json!({"id": v["postRef"], "kind": v["kind"], "title": v["title"].as_str().unwrap_or(""), "summary": summary, "body": body, "sanitizedHtml": v["sanitizedHtml"], "authorName": v["author"], "authorAvatarUrl": public_image(origin, &v["authorAvatarUrl"]), "categoryLabel": category, "prefixTag": v["prefixTag"], "folioType": v["folioType"], "workSlug": v["workSlug"], "quoteText": v["quoteText"], "sourceWork": v["sourceWork"], "linkedWorks": v["linkedWorks"], "visibility": v["visibility"], "isPublic": v["isPublic"], "sourceWorkPublic": v["sourceWorkPublic"].as_bool().or_else(|| v["sourceWork"]["isPublic"].as_bool()), "publishedMonth": v["publishedMonth"], "likeCount": v["likeCount"].as_u64().unwrap_or(0), "viewerLiked": v["viewerLiked"].as_bool().unwrap_or(false), "replyCount": v["replyCount"].as_u64().unwrap_or(replies.len() as u64), "pinned": v["pinned"].as_bool().unwrap_or(false), "createdAt": v["createdAt"], "lastReplyAt": v["lastReplyAt"], "replies": replies, "repliesNextCursor": v["replies"]["nextCursor"]})
 }
 fn sanitize_editorial_html(raw: &str) -> String {
@@ -4586,9 +4591,65 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             v["paragraphs"] = V::Array(reader::paragraphs(lines));
             return Ok(v);
         }
+        "askbox_get_page" => {
+            let query = if a["query"].is_object() {
+                a["query"].clone()
+            } else {
+                json!({})
+            };
+            return fetch("askbox/page", query);
+        }
+        "askbox_list_works" => {
+            let scope = text(a, "scope")?;
+            let mut query = json!({"scope": scope});
+            if let Some(ev) = a["eventSlug"].as_str().filter(|s| !s.is_empty()) {
+                query["event"] = json!(ev);
+            }
+            return Ok(fetch("askbox/works", query)?["works"].clone());
+        }
+        "askbox_run_action" => {
+            return request(&api, "POST", "askbox/action", a["action"].clone());
+        }
         "inbox_list" => {
             for item in items("inbox/list", json!({}))? {
-                result.push(json!({"id":item["notificationRef"],"kind":match item["type"].as_str(){Some("bubble_replied")=>"bubble_reply",Some("salon_replied")=>"salon_reply",_=>"system"},"title":item["actorDisplay"],"preview":item["excerpt50"],"read":item["isRead"],"createdAt":item["createdAt"]}))
+                let raw_type = item["type"].as_str().unwrap_or("");
+                let target_type = item["targetType"].as_str().unwrap_or("");
+                let is_askbox = raw_type.starts_with("askbox_") || target_type == "askbox";
+                let kind = if is_askbox {
+                    "askbox"
+                } else {
+                    match raw_type {
+                        "bubble_replied" => "bubble_reply",
+                        "salon_replied" => "salon_reply",
+                        _ => "system",
+                    }
+                };
+                let raw_preview = item["excerpt50"].as_str().unwrap_or("").trim();
+                let preview = if !raw_preview.is_empty() {
+                    raw_preview.to_owned()
+                } else if is_askbox {
+                    match raw_type {
+                        "askbox_question" => "收到了一条新的提问，点击前往提问箱查看并回答",
+                        "askbox_answer" => "你发出的提问收到了新回答，点击前往查看",
+                        "askbox_request" => "对方请求公开展示这条问答，点击前往确认",
+                        "askbox_decision" => "对方已回应你的公开展示请求，点击查看",
+                        "askbox_unpublish" => "这条问答的公开状态已变更，点击查看",
+                        _ => "提问箱有新动态，点击前往提问箱查看",
+                    }
+                    .to_owned()
+                } else {
+                    String::new()
+                };
+                result.push(json!({
+                    "id": item["notificationRef"],
+                    "kind": kind,
+                    "title": item["actorDisplay"],
+                    "preview": preview,
+                    "read": item["isRead"],
+                    "createdAt": item["createdAt"],
+                    "targetUrl": item["targetUrl"],
+                    "notificationType": item["type"],
+                }));
             }
         }
         "inbox_mark_all_read" => {

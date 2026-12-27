@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import type { LibraryWorkContent, ReaderTypographyPrefs } from "@/ports/types";
+import { createWheelTurnState, handleNormalizedWheelTurn } from "@/reader/wheelTurn";
 import { savePlace } from "./libraryHistory";
 
 function clamp(value: number) {
@@ -180,28 +181,22 @@ export function useLibraryPages(
     }
     return true;
   }
-  const wheel = useRef({ lastEvent: -Infinity, lastStep: -Infinity, crossed: false });
-  function onWheel(e: React.WheelEvent, turn: (delta: -1 | 1) => boolean) {
-    if (!paged) return;
-    // Even sub-threshold momentum during a chapter load keeps the gesture alive.
-    const gesture = wheel.current;
-    const pause = 260;
-    if (e.timeStamp - gesture.lastEvent >= pause) gesture.crossed = false;
-    gesture.lastEvent = e.timeStamp;
-    if (
-      gesture.crossed ||
-      e.defaultPrevented ||
-      e.ctrlKey ||
-      e.metaKey ||
-      (window.visualViewport?.scale ?? 1) > 1 ||
-      (e.target instanceof Element && e.target.closest("pre,code,table"))
-    )
-      return;
-    const motion = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-    if (Math.abs(motion) < 4 || e.timeStamp - gesture.lastStep < pause) return;
-    gesture.lastStep = e.timeStamp;
-    gesture.crossed = turn(motion > 0 ? 1 : -1);
-  }
+  const wheel = useRef(createWheelTurnState());
+  const onWheel = useCallback(
+    (e: WheelEvent | React.WheelEvent, turn: (delta: -1 | 1) => boolean) => {
+      if (!paged) return;
+      handleNormalizedWheelTurn(
+        wheel.current,
+        e,
+        frame.current?.clientHeight ?? window.innerHeight,
+        {
+          allowedFrameSelector: ".ps-work-frame",
+          onTurn: (delta) => turn(delta),
+        },
+      );
+    },
+    [paged],
+  );
   return { frame, article, ratio, getRatio, pages, layout, seek, step, onScroll, onWheel, gap };
 }
 

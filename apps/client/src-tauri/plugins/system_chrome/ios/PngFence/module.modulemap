@@ -1,0 +1,4 @@
+module PngFence {
+    header "PngFence.h"
+    export *
+}

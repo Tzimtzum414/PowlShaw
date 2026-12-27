@@ -397,8 +397,106 @@ fn clear_pending(p: &ps_db::Partition) -> Result<()> {
     Ok(())
 }
 
+const POLICY_KEY: &str = "byos_sync_policy";
+#[derive(serde::Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SyncPolicy {
+    sync_reading_data: bool,
+    sync_notes: bool,
+    sync_preferences: bool,
+    sync_book_files: bool,
+    excluded_book_ids: std::collections::BTreeSet<String>,
+}
+
+impl Default for SyncPolicy {
+    fn default() -> Self {
+        Self {
+            sync_reading_data: true,
+            sync_notes: true,
+            sync_preferences: true,
+            sync_book_files: true,
+            excluded_book_ids: Default::default(),
+        }
+    }
+}
+
+impl SyncPolicy {
+    fn load(p: &ps_db::Partition) -> Result<Self> {
+        let stored = get(p, POLICY_KEY, V::Null)?;
+        if stored.is_null() {
+            // Existing connections may have opted out before category controls existed.
+            return Ok(Self {
+                sync_book_files: get(p, "byos", V::Null)?["syncBookFiles"]
+                    .as_bool()
+                    .unwrap_or(true),
+                ..Self::default()
+            });
+        }
+        Ok(serde_json::from_value(stored)?)
+    }
+
+    fn tables(&self) -> Vec<&'static str> {
+        ps_sync_byos::TABLES
+            .iter()
+            .copied()
+            .filter(|table| match *table {
+                "marks" | "bookmarks" | "book_settings" => self.sync_notes,
+                "preferences" => self.sync_preferences,
+                _ => self.sync_reading_data,
+            })
+            .collect()
+    }
+
+    fn project(&self, status: &mut V) {
+        status["syncPolicy"] = json!(self);
+        status["syncBookFiles"] = json!(self.sync_book_files);
+    }
+}
+
+fn update_policy(p: &ps_db::Partition, mut status: V, input: &V) -> Result<V> {
+    let mut policy = json!(SyncPolicy::load(p)?);
+    for (key, value) in input.as_object().context("policy")? {
+        if key == "autoSyncOnLaunch" {
+            status[key] = json!(value.as_bool().context("autoSyncOnLaunch")?);
+        } else if key == "restoreBookId" {
+            ensure!(value.as_str().is_some_and(|id| !id.trim().is_empty()));
+        } else if policy.get(key).is_some() {
+            policy[key] = value.clone();
+        } else {
+            anyhow::bail!("invalid policy field");
+        }
+    }
+    let mut policy: SyncPolicy = serde_json::from_value(policy)?;
+    ensure!(
+        policy
+            .excluded_book_ids
+            .iter()
+            .all(|s| !s.trim().is_empty())
+    );
+    let tx = p.db.unchecked_transaction()?;
+    if input.get("excludedBookIds").is_some() || input.get("restoreBookId").is_some() {
+        deletions::apply_policy(p, &mut policy, input)?;
+    }
+    policy.project(&mut status);
+    if !policy.sync_book_files {
+        Omissions::default().report(&mut status);
+    } else if let Some(items) = status["omittedBooks"].as_array() {
+        let mut omissions = Omissions::default();
+        for item in items {
+            if !policy.excluded_book_ids.contains(text(item, "bookId")?) {
+                omissions.books.push(item.clone());
+            }
+        }
+        omissions.report(&mut status);
+    }
+    set(p, POLICY_KEY, &status["syncPolicy"])?;
+    set(p, "byos", &status)?;
+    tx.commit()?;
+    Ok(status)
+}
+
 fn sync_options(input: &V) -> V {
-    json!({"syncBookFiles":input["syncBookFiles"] == true,
+    json!({"syncBookFiles":input["syncBookFiles"].as_bool().unwrap_or(true),
         "autoSyncOnLaunch":input["autoSyncOnLaunch"].as_bool().unwrap_or(true)})
 }
 
@@ -706,7 +804,7 @@ fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth) -> Result<V> {
     auth.commit(generation, || {
         commit_config(&c.personal, &mut c.vault, Some(config), &status)
     })?;
-    Ok(status)
+    load_status(&c.personal, &c.vault)
 }
 
 fn connected(provider: &str, label: &str, input: &V) -> V {
@@ -714,13 +812,17 @@ fn connected(provider: &str, label: &str, input: &V) -> V {
     status["connected"] = json!(true);
     status["provider"] = json!(provider);
     status["endpointLabel"] = json!(label);
-    status["syncBookFiles"] = json!(input["syncBookFiles"] == true);
+    SyncPolicy {
+        sync_book_files: input["syncBookFiles"].as_bool().unwrap_or(true),
+        ..SyncPolicy::default()
+    }
+    .project(&mut status);
     status["autoSyncOnLaunch"] = json!(input["autoSyncOnLaunch"].as_bool().unwrap_or(true));
     status
 }
 
 fn empty() -> V {
-    json!({"connected":false,"provider":null,"endpointLabel":"","syncBookFiles":false,"autoSyncOnLaunch":true,"lastSyncAt":null,"pendingOps":0,"conflicts":[]})
+    json!({"connected":false,"provider":null,"endpointLabel":"","syncBookFiles":true,"syncPolicy":SyncPolicy::default(),"autoSyncOnLaunch":true,"lastSyncAt":null,"pendingOps":0,"conflicts":[]})
 }
 
 // Status reads run on a different lane. Never recover an intent between its
@@ -746,7 +848,7 @@ fn settle_config(p: &ps_db::Partition, intent: &V, applied: bool) -> Result<()> 
         "configuration changed"
     );
     if applied {
-        let status = if intent["connected"] == true {
+        let mut status = if intent["connected"] == true {
             let mut status = connected(
                 text(intent, "provider")?,
                 text(intent, "endpointLabel")?,
@@ -757,6 +859,16 @@ fn settle_config(p: &ps_db::Partition, intent: &V, applied: bool) -> Result<()> 
         } else {
             empty()
         };
+        tx.execute(
+            "DELETE FROM client_settings WHERE key=?",
+            [ORIGINALS_DESTINATION],
+        )?;
+        let mut policy = SyncPolicy::load(p)?;
+        if status["connected"] == true {
+            policy.sync_book_files = status["syncBookFiles"] == true;
+        }
+        policy.project(&mut status);
+        set(p, POLICY_KEY, &status["syncPolicy"])?;
         set(p, "byos", &status)?;
     }
     tx.commit()?;
@@ -786,7 +898,9 @@ fn load_status(p: &ps_db::Partition, vault: &impl KeyStore) -> Result<V> {
         };
         settle_config(p, &intent, applied)?;
     }
-    get(p, "byos", empty())
+    let mut status = get(p, "byos", empty())?;
+    SyncPolicy::load(p)?.project(&mut status);
+    Ok(status)
 }
 
 fn commit_config(
@@ -977,77 +1091,163 @@ fn original_available(marker: Result<Vec<u8>>, identity: &str) -> Result<bool> {
 }
 
 #[derive(Default)]
-struct Omissions(std::collections::BTreeMap<&'static str, usize>);
+struct Omissions {
+    books: Vec<V>,
+}
 
 impl Omissions {
-    fn add(&mut self, reason: &'static str) {
-        *self.0.entry(reason).or_default() += 1;
+    fn add(&mut self, book: &Original, reason: &str) {
+        self.books
+            .push(json!({"bookId":book.id,"title":book.title,"reason":reason}));
     }
-
     fn report(&self, result: &mut V) {
-        result["omittedBookFiles"] = json!(self.0.values().sum::<usize>());
-        result["omissionReasons"] = json!(self.0);
+        let mut counts = std::collections::BTreeMap::new();
+        for book in &self.books {
+            *counts
+                .entry(book["reason"].as_str().unwrap_or("unreadable"))
+                .or_insert(0usize) += 1;
+        }
+        result["omittedBookFiles"] = json!(self.books.len());
+        result["omissionReasons"] = json!(counts);
+        result["omittedBooks"] = json!(self.books);
     }
 }
 
 struct Original {
+    id: String,
+    title: String,
+    author: String,
+    storage_mode: String,
+    size: i64,
     identity: String,
     format: String,
     source: Source,
 }
 
 enum Source {
-    Copy(String),
+    Copy {
+        asset: Option<String>,
+        binding: Option<String>,
+    },
     Link(String),
-    Omit(&'static str),
+    Unbound,
+    Released,
     Missing,
 }
 
+// Keep this query local and cheap. Only the upload/backup path touches files.
 fn originals(p: &ps_db::Partition) -> Result<Vec<Original>> {
     ensure!(p.scope == "device");
-    let mut stmt = p.db.prepare(
-        "SELECT b.stable_identity,b.format,b.storage_mode,b.availability,
+    let mut stmt=p.db.prepare(
+        "SELECT b.id,coalesce(m.title,b.title),coalesce(m.author,b.author,''),b.stable_identity,b.format,
+            b.storage_mode,b.availability,b.file_size_bytes,
             (SELECT a.relative_path FROM assets a WHERE a.book_id=b.id
              AND a.kind='source_book' AND a.state='ready' AND a.digest=b.stable_identity LIMIT 1),
-            f.uri,f.status,f.fingerprint=b.stable_identity,b.file_size_bytes
+            f.uri,b.local_file_released
          FROM local_books b LEFT JOIN file_bindings f ON f.book_id=b.id
+         LEFT JOIN book_metadata_overrides m ON m.book_id=b.id
          WHERE b.source_kind IN ('local','personal_cloud') AND b.status!='taken_down'
-           AND b.availability!='quarantine' AND b.local_file_released=0
+           AND b.availability!='quarantine'
            AND b.format IN ('EPUB','FIXED_EPUB','TXT','CBZ','ZIP','AZW3','MOBI','MD')
-           AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)",
-    )?;
+           AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
+         ORDER BY b.imported_at DESC,b.id")?;
     let rows = stmt.query_map([], |r| {
-        let identity: String = r.get(0)?;
-        let availability: String = r.get(3)?;
-        let source = if r.get::<_, String>(2)? == "link" {
-            let size: i64 = r.get(8)?;
-            match r.get::<_, Option<String>>(6)?.as_deref() {
-                Some("permission_lost") => Source::Omit("permission_lost"),
-                Some("offline") => Source::Omit("offline"),
-                Some("changed") => Source::Omit("changed"),
-                Some("ready")
-                    if r.get::<_, Option<bool>>(7)? != Some(true)
-                        || (size != 0 && !identity.ends_with(&format!(":{size}"))) =>
-                {
-                    Source::Omit("changed")
-                }
-                Some("ready") if availability == "ready" => Source::Link(r.get(5)?),
-                _ => Source::Omit("missing"),
-            }
+        let storage_mode: String = r.get(5)?;
+        let availability: String = r.get(6)?;
+        let binding: Option<String> = r.get(9)?;
+        let source = if r.get::<_, bool>(10)? {
+            Source::Released
         } else if availability == "missing" {
             Source::Missing
-        } else if let Some(path) = r.get::<_, Option<String>>(4)? {
-            Source::Copy(path)
+        } else if storage_mode == "link" {
+            binding
+                .filter(|s| !s.is_empty())
+                .map_or(Source::Unbound, Source::Link)
         } else {
-            Source::Omit("missing")
+            Source::Copy {
+                asset: r.get(8)?,
+                binding,
+            }
         };
         Ok(Original {
-            identity,
-            format: r.get(1)?,
+            id: r.get(0)?,
+            title: r.get(1)?,
+            author: r.get(2)?,
+            identity: r.get(3)?,
+            format: r.get(4)?,
+            storage_mode,
+            size: r.get(7)?,
             source,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn file_error(e: &anyhow::Error) -> &'static str {
+    match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+        Some(std::io::ErrorKind::NotFound) => "missing",
+        Some(std::io::ErrorKind::PermissionDenied) => "permission_lost",
+        _ => "unreadable",
+    }
+}
+
+fn verified_copy(
+    p: &ps_db::Partition,
+    book: &Original,
+    paths: [Option<&str>; 2],
+    hash: &str,
+    size: usize,
+) -> std::result::Result<Verified, &'static str> {
+    let dir = p.dir.join("originals");
+    let mut reason = "missing";
+    let mut checked = std::collections::HashSet::new();
+    let mut check = |rel: &str| -> Option<Verified> {
+        let path = std::path::Path::new(rel);
+        if path.parent() != Some(std::path::Path::new("originals"))
+            || !checked.insert(path.to_owned())
+        {
+            return None;
+        }
+        let verify = || -> Result<_> {
+            let path = reader::confined(&p.dir, rel)?;
+            ensure!(path.starts_with(&dir));
+            let file = std::fs::File::open(&path)?;
+            let mut digest = Sha256::new();
+            let len = std::io::copy(&mut file.take(size as u64 + 1), &mut digest)?;
+            Ok((
+                path,
+                len == size as u64 && format!("{:x}", digest.finalize()) == hash,
+            ))
+        };
+        match verify() {
+            Ok((path, true)) => return Some(Verified::Private(path)),
+            Ok((_, false)) => reason = "changed",
+            Err(e) if reason == "missing" => reason = file_error(&e),
+            Err(_) => {}
+        }
+        None
+    };
+    for rel in paths.into_iter().flatten() {
+        if let Some(file) = check(rel) {
+            return Ok(file);
+        }
+    }
+    let prefix = format!("{}.", book.id);
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with(&prefix)
+                    && let Some(file) = check(&format!("originals/{name}"))
+                {
+                    return Ok(file);
+                }
+            }
+        }
+        Err(e) if reason == "missing" => return Err(file_error(&e.into())),
+        Err(_) => {}
+    }
+    Err(reason)
 }
 
 fn open_link(_app: &AppHandle, uri: &str) -> Result<std::fs::File> {
@@ -1093,42 +1293,32 @@ fn verified_original(
     omissions: &mut Omissions,
     open: impl FnOnce(&str) -> Result<std::fs::File>,
 ) -> Result<Option<Verified>> {
+    let Some((hash, size)) = book_identity(&book.identity) else {
+        omissions.add(book, "invalid_identity");
+        return Ok(None);
+    };
     let uri = match &book.source {
-        Source::Omit(reason) => {
-            omissions.add(reason);
+        Source::Missing | Source::Released => return Ok(None),
+        Source::Unbound => {
+            omissions.add(book, "missing");
             return Ok(None);
         }
-        Source::Missing => return Ok(None),
-        Source::Copy(rel) => {
-            let path = reader::confined(&p.dir, rel)?;
-            ensure!(path.starts_with(p.dir.join("originals")));
-            let (hash, size) =
-                book_identity(&book.identity).context("invalid original identity")?;
-            let mut digest = Sha256::new();
-            let file = std::fs::File::open(&path)?;
-            ensure!(
-                std::io::copy(&mut file.take(size as u64 + 1), &mut digest)? == size as u64
-                    && format!("{:x}", digest.finalize()) == hash,
-                "original identity mismatch"
-            );
-            return Ok(Some(Verified::Private(path)));
+        Source::Copy { asset, binding } => {
+            return match verified_copy(p, book, [asset.as_deref(), binding.as_deref()], hash, size)
+            {
+                Ok(file) => Ok(Some(file)),
+                Err(reason) => {
+                    omissions.add(book, reason);
+                    Ok(None)
+                }
+            };
         }
         Source::Link(uri) => uri,
-    };
-    let Some((hash, size)) = book_identity(&book.identity) else {
-        omissions.add("changed");
-        return Ok(None);
     };
     let mut input = match open(uri) {
         Ok(file) => file.take(size as u64 + 1),
         Err(e) => {
-            omissions.add(
-                match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
-                    Some(std::io::ErrorKind::NotFound) => "missing",
-                    Some(std::io::ErrorKind::PermissionDenied) => "permission_lost",
-                    _ => "unreadable",
-                },
-            );
+            omissions.add(book, file_error(&e));
             return Ok(None);
         }
     };
@@ -1142,7 +1332,7 @@ fn verified_original(
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
-                omissions.add("unreadable");
+                omissions.add(book, "unreadable");
                 return Ok(None);
             }
         };
@@ -1151,32 +1341,89 @@ fn verified_original(
         read += n;
     }
     if read != size || format!("{:x}", digest.finalize()) != hash {
-        omissions.add("changed");
+        omissions.add(book, "changed");
         return Ok(None);
     }
     stage.flush()?;
     Ok(Some(Verified::Staged(stage.into_temp_path())))
 }
 
+mod deletions;
+use deletions::Deletion;
+
+fn publish_original(
+    remote: &impl Cloud,
+    identity: &str,
+    mut file: impl Read,
+    tokens: &[String],
+) -> Result<bool> {
+    use ps_sync_byos::originals::{begin_restore, discard_stale, restore_original, upload_allowed};
+    let (hash, size) = book_identity(identity).context("invalid original identity")?;
+    let prefix = format!("vault/books/{hash}/");
+    remote.collection(&prefix)?;
+    if !tokens.is_empty() {
+        begin_restore(remote, hash, tokens)?;
+        if !upload_allowed(remote, hash, tokens)? {
+            return Ok(false);
+        }
+    }
+    let mut buf = vec![0; MAX_SEGMENT];
+    for (index, start) in (0..size).step_by(MAX_SEGMENT).enumerate() {
+        let bytes = &mut buf[..(size - start).min(MAX_SEGMENT)];
+        file.read_exact(bytes)?;
+        remote.put_new(&format!("{prefix}{index}"), bytes)?;
+    }
+    // The initial reconciliation can be many chunks (or books) out of date.
+    // A delete can also complete during the PUT itself.
+    if upload_allowed(remote, hash, tokens)? {
+        remote.put_new(&format!("{prefix}complete"), identity.as_bytes())?;
+        if upload_allowed(remote, hash, tokens)? {
+            if tokens.is_empty() {
+                return Ok(true);
+            }
+            restore_original(remote, hash, tokens)?;
+            if upload_allowed(remote, hash, &[])? {
+                return Ok(true);
+            }
+        }
+    }
+    discard_stale(
+        remote,
+        hash,
+        size,
+        tokens,
+        &Uuid::new_v4().simple().to_string(),
+    )?;
+    Ok(false)
+}
+
 fn sync_originals(
     p: &mut ps_db::Partition,
-    app: &AppHandle,
-    remote: &CloudBackend,
+    open: impl Fn(&str) -> Result<std::fs::File>,
+    remote: &impl Cloud,
     device: &str,
     destination: &str,
 ) -> Result<Omissions> {
+    let policy = SyncPolicy::load(p)?;
+    let mut deletions = deletions::reconcile(p, remote, destination)?;
     remote.collection("vault/books/")?;
     let mut omissions = Omissions::default();
-    for book in originals(p)? {
-        if let Source::Omit(reason) = &book.source {
-            omissions.add(reason);
+    'books: for book in originals(p)? {
+        let deletion = book_identity(&book.identity).and_then(|(hash, _)| deletions.get(hash));
+        if deletion.is_some_and(Deletion::pending) {
+            omissions.add(&book, "cleanup_failed");
+            continue;
+        }
+        if !policy.sync_book_files
+            || matches!(deletion, Some(Deletion::Deleted(_)))
+            || policy.excluded_book_ids.contains(&book.id)
+            || matches!(book.source, Source::Released)
+        {
             continue;
         }
         let identity = &book.identity;
         let Some((hash, size)) = book_identity(identity) else {
-            if !matches!(book.source, Source::Missing) {
-                omissions.add("invalid_identity");
-            }
+            omissions.add(&book, "invalid_identity");
             continue;
         };
         let prefix = format!("vault/books/{hash}/");
@@ -1185,25 +1432,52 @@ fn sync_originals(
             if get(p, &completed, V::Null)? == true {
                 continue;
             }
-            let Some(source) =
-                verified_original(p, &book, &mut omissions, |uri| open_link(app, uri))?
-            else {
+            let Some(source) = verified_original(p, &book, &mut omissions, &open)? else {
                 continue;
             };
-            let mut file = std::fs::File::open(source.path())?;
-            remote.collection(&prefix)?;
-            let mut buf = vec![0; MAX_SEGMENT];
-            for (index, start) in (0..size).step_by(MAX_SEGMENT).enumerate() {
-                let bytes = &mut buf[..(size - start).min(MAX_SEGMENT)];
-                file.read_exact(bytes)?;
-                remote.put_new(&format!("{prefix}{index}"), bytes)?;
+            if let (Source::Copy { asset: None, .. }, Verified::Private(path)) =
+                (&book.source, &source)
+            {
+                let rel = path
+                    .strip_prefix(&p.dir)?
+                    .to_str()
+                    .context("original path")?
+                    .replace('\\', "/");
+                p.db.execute("INSERT INTO assets(id,book_id,kind,relative_path,size,digest,mime,state)
+                    SELECT id,id,'source_book',?1,?2,stable_identity,'application/octet-stream','ready'
+                    FROM local_books WHERE id=?3 AND stable_identity=?4 AND storage_mode='copy'
+                    AND local_file_released=0 AND status!='taken_down' ON CONFLICT(id) DO NOTHING",
+                    params![rel,size,book.id,identity])?;
             }
-            remote.put_new(&format!("{prefix}complete"), identity.as_bytes())?;
+            let tokens = match deletion {
+                Some(Deletion::Restoring(tokens)) => tokens.as_slice(),
+                _ => &[],
+            };
+            if !publish_original(
+                remote,
+                identity,
+                std::fs::File::open(source.path())?,
+                tokens,
+            )? {
+                deletions = deletions::reconcile(p, remote, destination)?;
+                if deletions.get(hash).is_some_and(Deletion::pending) {
+                    omissions.add(&book, "cleanup_failed");
+                }
+                continue;
+            }
+            if matches!(deletion, Some(Deletion::Restoring(_))) {
+                deletions::forget(p, destination, hash)?;
+            }
             set(p, &completed, &json!(true))?;
         } else {
             let format = book.format.as_str();
+            let missing = |omissions: &mut Omissions| -> Result<()> {
+                p.db.execute("DELETE FROM client_settings WHERE key=?", [&completed])?;
+                omissions.add(&book, "remote_missing");
+                Ok(())
+            };
             if !original_available(remote.get(&format!("{prefix}complete")), identity)? {
-                omissions.add("missing");
+                missing(&mut omissions)?;
                 continue;
             }
             let ext = if format == "FIXED_EPUB" {
@@ -1216,7 +1490,11 @@ fn sync_originals(
                 .tempfile_in(&p.dir)?;
             let mut digest = Sha256::new();
             for (index, start) in (0..size).step_by(MAX_SEGMENT).enumerate() {
-                let bytes = remote.get(&format!("{prefix}{index}"))?;
+                let Some(bytes) = object_if_present(remote.get(&format!("{prefix}{index}")))?
+                else {
+                    missing(&mut omissions)?;
+                    continue 'books;
+                };
                 ensure!(bytes.len() == (size - start).min(MAX_SEGMENT));
                 digest.update(&bytes);
                 tmp.write_all(&bytes)?;
@@ -1228,6 +1506,116 @@ fn sync_originals(
     }
     Ok(omissions)
 }
+// Inventory uses the active account/folder's last known generation. No
+// credential access, network call, file grant or hashing is needed here.
+const ORIGINALS_DESTINATION: &str = "byos_originals_destination";
+
+fn content_inventory(p: &ps_db::Partition, status: &V) -> Result<V> {
+    let mut policy = SyncPolicy::load(p)?;
+    let mut deletions = std::collections::BTreeMap::new();
+    let mut uploaded = std::collections::HashSet::new();
+    if status["connected"] == true
+        && let Some(destination) = get(p, ORIGINALS_DESTINATION, V::Null)?.as_str()
+    {
+        deletions = deletions::load(p, destination)?;
+        let stream = get(p, &state_key(destination, "streamDevice"), V::Null)?;
+        let device = get(p, "device", V::Null)?;
+        if let Some(generation) = stream
+            .as_str()
+            .filter(|s| repair_parent(s).is_some())
+            .or(device.as_str())
+        {
+            let prefix = format!("uploaded:{destination}:{generation}:");
+            let mut keys =
+                p.db.prepare("SELECT key FROM client_settings WHERE key GLOB ? AND value='true'")?;
+            for key in keys.query_map([format!("{prefix}*")], |r| r.get::<_, String>(0))? {
+                if let Some(hash) = key?.strip_prefix(&prefix) {
+                    uploaded.insert(hash.to_owned());
+                }
+            }
+        }
+    }
+    let errors: std::collections::HashMap<_, _> = status["omittedBooks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| Some((item["bookId"].as_str()?, item["reason"].as_str()?)))
+        .collect();
+    let mut books = Vec::new();
+    let (mut synced, mut pending, mut excluded, mut failed) = (0, 0, 0, 0);
+    for book in originals(p)? {
+        let identity = book_identity(&book.identity);
+        let deletion = identity.and_then(|(hash, _)| deletions.get(hash));
+        let cleanup_failed = deletion.is_some_and(Deletion::pending);
+        if cleanup_failed || matches!(deletion, Some(Deletion::Deleted(_))) {
+            policy.excluded_book_ids.insert(book.id.clone());
+        }
+        let stored = cleanup_failed || identity.is_some_and(|(hash, _)| uploaded.contains(hash));
+        let include = !policy.excluded_book_ids.contains(&book.id);
+        let mut item = json!({"bookId":book.id,"title":book.title,"author":book.author,"format":book.format,
+            "fileSizeBytes":identity.map_or(book.size,|(_,len)|len as i64),"storageMode":book.storage_mode,
+            "includeOriginal":include,"remoteStored":stored,"cloudAvailable":stored});
+        let reason = if identity.is_none() {
+            Some("invalid_identity")
+        } else {
+            errors
+                .get(book.id.as_str())
+                .copied()
+                .filter(|r| *r != "cleanup_failed")
+        };
+        let state = if cleanup_failed {
+            failed += 1;
+            item["reason"] = json!("cleanup_failed");
+            "error"
+        } else if !policy.sync_book_files || !include || matches!(book.source, Source::Released) {
+            excluded += 1;
+            "excluded"
+        } else if let Some(reason) = reason {
+            failed += 1;
+            item["reason"] = json!(reason);
+            "error"
+        } else if matches!(book.source, Source::Missing) {
+            pending += 1;
+            "pending_download"
+        } else if stored {
+            synced += 1;
+            "synced"
+        } else {
+            pending += 1;
+            "pending_upload"
+        };
+        item["state"] = json!(state);
+        books.push(item);
+    }
+    if !deletions.is_empty() {
+        deletions::record_inventory(p, &policy, &deletions)?;
+    }
+    let count = |query: &str| p.db.query_row(query, [], |r| r.get::<_, i64>(0));
+    Ok(
+        json!({"policy":policy,"counts":{"books":books.len(),"syncedOriginals":synced,"pendingOriginals":pending,
+        "excludedOriginals":excluded,"errorOriginals":failed,
+        "marks":count("SELECT count(*) FROM marks WHERE owned=1 AND state='active'")?,
+        "bookmarks":count("SELECT count(*) FROM bookmarks")?,
+        "groups":count("SELECT count(*) FROM shelves WHERE deleted_at IS NULL")?},"books":books}),
+    )
+}
+
+fn delete_cloud_book(
+    p: &ps_db::Partition,
+    remote: &impl Cloud,
+    destination: &str,
+    status: V,
+    book_id: &str,
+) -> Result<V> {
+    ensure!(status["connected"] == true && p.scope == "device");
+    let book = originals(p)?
+        .into_iter()
+        .find(|b| b.id == book_id)
+        .context("unknown book")?;
+    deletions::begin(p, remote, destination, &book.identity)?;
+    content_inventory(p, &status)
+}
+
 // One durable reservation per destination. Never derive bytes for a
 // reserved sequence from the (possibly edited) library a second time.
 fn pending_schema(p: &ps_db::Partition) -> Result<()> {
@@ -1259,7 +1647,7 @@ fn stage_next(
             set(p,&state_key(destination,"lastDigest"),&json!(digest))?;
         }
     }
-    let pending = journal.outgoing_after(destination, *cursor)?;
+    let pending = journal.outgoing_for(destination, *cursor, &SyncPolicy::load(p)?.tables())?;
     if pending.is_empty() {
         tx.commit()?;
         return Ok(false);
@@ -1332,6 +1720,24 @@ fn flush_pending(
     if retry && let Some(bytes) = object_if_present(remote.get(&segment.path))? {
         ensure!(bytes == segment.bytes, "immutable segment mismatch");
     } else {
+        // A confirmed absent reservation can be restaged without disabled rows.
+        if retry {
+            let tables = SyncPolicy::load(p)?.tables();
+            for line in segment
+                .bytes
+                .split(|b| *b == b'\n')
+                .filter(|s| !s.is_empty())
+            {
+                let op: V = serde_json::from_slice(line)?;
+                if !tables.contains(&text(&op, "table")?) {
+                    p.db.execute(
+                        "DELETE FROM byos_pending WHERE destination=? AND path=?",
+                        params![destination, segment.path],
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
         segment.upload(remote)?;
     }
     let tx = p.db.unchecked_transaction()?;
@@ -1465,7 +1871,8 @@ fn transfer_listed(
     let journal = Journal::open(&p.db)?;
     pending_schema(p)?;
     flush_pending(p, remote, stream_device, destination, true)?;
-    journal.capture_local()?;
+    let tables = SyncPolicy::load(p)?.tables();
+    journal.capture_for(&tables)?;
     let mut cursor = 0;
     while stage_next(p, stream_device, destination, &mut cursor)? {
         flush_pending(p, remote, stream_device, destination, false)?;
@@ -1542,7 +1949,7 @@ fn transfer_listed(
                 .push(device.to_owned());
         }
     }
-    journal.apply_cloud()?;
+    journal.apply_for(&tables)?;
     Ok(())
 }
 
@@ -1577,15 +1984,20 @@ fn upload(
         remote.collection(dir)?;
     }
     transfer_listed(p, remote, &stream_device, destination, listing)?;
-    let omissions = if status["syncBookFiles"] == true {
+    set(p, ORIGINALS_DESTINATION, &json!(destination))?;
+    let omissions = {
         let generation = if repair_parent(&stream_device).is_some() {
             stream_device.as_str()
         } else {
             device
         };
-        sync_originals(p, app, remote, generation, destination)?
-    } else {
-        Omissions::default()
+        sync_originals(
+            p,
+            |uri| open_link(app, uri),
+            remote,
+            generation,
+            destination,
+        )?
     };
     omissions.report(status);
     status["lastSyncAt"] = json!(now());
@@ -1846,7 +2258,7 @@ fn write_backup(p: &ps_db::Partition, app: &AppHandle, include_originals: bool) 
                     .context("backup too large")?;
                 files.push(file);
             } else if matches!(book.source, Source::Missing) {
-                omissions.add("missing");
+                omissions.add(&book, "missing");
             }
         }
     }
@@ -1929,15 +2341,13 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 // Changing sync options must never replace Drive credentials with IPC input.
                 let config = stored_config(&c.vault)?;
                 ensure!(config["provider"] == "gdrive" && status["provider"] == "gdrive");
-                status["syncBookFiles"] = json!(input["syncBookFiles"] == true);
-                status["autoSyncOnLaunch"] =
-                    json!(input["autoSyncOnLaunch"].as_bool().unwrap_or(true));
+                return journal_status(p, update_policy(p, status, &sync_options(input))?);
             } else {
                 let _ = cloud(c, app, input)?;
                 let endpoint = reqwest::Url::parse(text(input, "endpointUrl")?)?;
                 status = connected(provider, endpoint.host_str().context("host")?, input);
                 commit_config(p, &mut c.vault, Some(input.clone()), &status)?;
-                return journal_status(p, status);
+                return journal_status(p, load_status(p, &c.vault)?);
             }
         }
         "byos_test_connection" => {
@@ -1974,9 +2384,11 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
         "byos_disconnect" => {
             status = empty();
             commit_config(p, &mut c.vault, None, &status)?;
-            return journal_status(p, status);
+            return journal_status(p, load_status(p, &c.vault)?);
         }
-        "byos_trigger_sync" => {
+        "byos_update_policy" => return journal_status(p, update_policy(p, status, &a["policy"])?),
+        "byos_list_content" => return content_inventory(p, &status),
+        "byos_trigger_sync" | "byos_delete_cloud_book" => {
             let config = stored_config(&c.vault)?;
             let account_key = destination_id(&config)?;
             let remote = cloud(c, app, &config)?;
@@ -1987,6 +2399,9 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 }
                 CloudBackend::WebDavOrS3(_) => account_key,
             };
+            if name == "byos_delete_cloud_book" {
+                return delete_cloud_book(p, &remote, &checkpoint_key, status, text(a, "bookId")?);
+            }
             upload(&mut c.personal, app, &remote, &mut status, &checkpoint_key)?;
         }
         "byos_resolve_conflict" => {
@@ -2650,7 +3065,10 @@ mod tests {
         Ok(())
     }
     #[derive(Default)]
-    struct TestCloud(std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>);
+    struct TestCloud(
+        std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>,
+        std::cell::RefCell<Option<String>>,
+    );
     impl Cloud for TestCloud {
         fn list(&self, _: &str) -> Result<Vec<String>> {
             Ok(self.0.borrow().keys().cloned().collect())
@@ -2662,7 +3080,20 @@ mod tests {
                 .cloned()
                 .context(CloudObjectMissing)
         }
+        fn delete(&self, key: &str) -> Result<()> {
+            ensure!(
+                self.1.borrow().as_deref() != Some(key),
+                "interrupted delete"
+            );
+            self.0.borrow_mut().remove(key);
+            Ok(())
+        }
         fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
+            if (key.starts_with("vault/books/") || key.starts_with("vault/book-deletions/"))
+                && self.0.borrow().get(key).is_some_and(|bytes| bytes == body)
+            {
+                return Ok(());
+            }
             ensure!(
                 self.0
                     .borrow_mut()
@@ -2878,6 +3309,546 @@ mod tests {
     }
 
     #[test]
+    fn policy_defaults_and_connected_edits_preserve_explicit_opt_out() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        let vault = ps_keystore::MemoryStore::default();
+        let status = connected("webdav", "host", &json!({}));
+        assert_eq!(empty()["syncBookFiles"], true);
+        assert_eq!(sync_options(&json!({}))["syncBookFiles"], true);
+        assert_eq!(
+            status["syncPolicy"],
+            json!({"syncReadingData":true,"syncNotes":true,"syncPreferences":true,"syncBookFiles":true,"excludedBookIds":[]})
+        );
+        set(&p, "byos", &json!({"syncBookFiles":false}))?;
+        assert_eq!(
+            load_status(&p, &vault)?["syncPolicy"]["syncBookFiles"],
+            false
+        );
+        let updated = update_policy(
+            &p,
+            status,
+            &json!({"syncNotes":false,"autoSyncOnLaunch":false,"excludedBookIds":["one"]}),
+        )?;
+        assert_eq!(updated["connected"], true);
+        assert_eq!(updated["syncBookFiles"], false);
+        assert_eq!(updated["autoSyncOnLaunch"], false);
+        assert_eq!(load_status(&p, &vault)?, updated);
+        assert!(update_policy(&p, updated.clone(), &json!({"syncBookFiles":"false"})).is_err());
+        let updated = update_policy(&p, updated, &json!({"syncBookFiles":true}))?;
+        assert_eq!(updated["syncPolicy"]["syncNotes"], false);
+        assert_eq!(updated["syncBookFiles"], true);
+        assert_eq!(get(&p, POLICY_KEY, V::Null)?, updated["syncPolicy"]);
+        Ok(())
+    }
+
+    #[test]
+    fn global_typography_round_trips_only_when_preferences_are_enabled() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = ps_db::Partition::open(&root.path().join("a"), "device")?;
+        let b = ps_db::Partition::open(&root.path().join("b"), "device")?;
+        prepare(&a)?;
+        prepare(&b)?;
+        let cloud = TestCloud::default();
+        transfer_metadata(&a, &cloud, "a", "dest")?;
+        let mut prefs = ps_sync_byos::typography_defaults();
+        prefs["fontSizePx"] = json!(22);
+        prefs["fontKey"] = json!("wenkai");
+        prefs["marginPreset"] = json!("wide");
+        prefs["lineHeight"] = json!(2.1);
+        prefs["dayPaper"] = json!("sepia");
+        prefs["nightPaper"] = json!("obsidian");
+        prefs["writingDirection"] = json!("vertical-rl");
+        prefs["pageTurnMode"] = json!("scroll");
+        let mut local = prefs.clone();
+        local["sourcePath"] = json!("secret-path");
+        set(&a, "typography", &local)?;
+        set(&a, "lock", &json!({"pin":"secret-pin"}))?;
+        update_policy(&a, empty(), &json!({"syncPreferences":false}))?;
+        transfer_metadata(&a, &cloud, "a", "dest")?;
+        assert!(Journal::open(&a.db)?.versions()?.is_empty());
+        update_policy(
+            &a,
+            empty(),
+            &json!({"syncPreferences":true,"syncReadingData":false}),
+        )?;
+        transfer_metadata(&a, &cloud, "a", "dest")?;
+        update_policy(&b, empty(), &json!({"syncPreferences":false}))?;
+        transfer_metadata(&b, &cloud, "b", "dest")?;
+        assert!(get(&b, "typography", V::Null)?.is_null());
+        update_policy(&b, empty(), &json!({"syncPreferences":true}))?;
+        transfer_metadata(&b, &cloud, "b", "dest")?;
+        assert_eq!(get(&b, "typography", V::Null)?, prefs);
+        prefs["fontKey"] = json!("secret-local-font/path");
+        prefs["fontSizePx"] = json!(20);
+        set(&b, "typography", &prefs)?;
+        transfer_metadata(&b, &cloud, "b", "dest")?;
+        transfer_metadata(&a, &cloud, "a", "dest")?;
+        prefs["fontKey"] = json!("default");
+        assert_eq!(get(&a, "typography", V::Null)?, prefs);
+        assert!(
+            !cloud
+                .0
+                .borrow()
+                .values()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains("secret-"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_categories_survive_initial_capture_replay_and_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = ps_db::Partition::open(&root.path().join("a"), "device")?;
+        let b = ps_db::Partition::open(&root.path().join("b"), "device")?;
+        prepare(&a)?;
+        prepare(&b)?;
+        let cloud = TestCloud::default();
+        a.db.execute_batch("INSERT INTO marks(id,kind,note,updated_at) VALUES('m','note','private',1);
+            INSERT INTO shelves(id,name,sort_order,created_at) VALUES('s','group',1,1);
+            INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('global','reader','size','16');")?;
+        let status = update_policy(
+            &a,
+            empty(),
+            &json!({"syncNotes":false,"syncPreferences":false}),
+        )?;
+        transfer_metadata(&a, &cloud, "a", "dest")?;
+        assert_eq!(Journal::open(&a.db)?.versions()?.len(), 1);
+        let peer = update_policy(&b, empty(), &json!({"syncReadingData":false}))?;
+        transfer_metadata(&b, &cloud, "b", "dest")?;
+        assert!(b.groups()?.is_empty());
+        update_policy(&b, peer, &json!({"syncReadingData":true}))?;
+        transfer_metadata(&b, &cloud, "b", "dest")?;
+        assert_eq!(b.groups()?.len(), 1);
+        let status = update_policy(
+            &a,
+            status,
+            &json!({"syncNotes":true,"syncPreferences":true}),
+        )?;
+        Journal::open(&a.db)?.capture_local()?;
+        assert!(stage_next(&a, "a", "dest", &mut 0)?);
+        let status = update_policy(&a, status, &json!({"syncNotes":false}))?;
+        transfer_metadata(&a, &cloud, "a", "dest")?;
+        assert!(
+            !cloud
+                .0
+                .borrow()
+                .values()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains("private"))
+        );
+        transfer_metadata(&b, &cloud, "b", "dest")?;
+        assert_eq!(
+            b.db.query_row("SELECT count(*) FROM preferences", [], |r| r
+                .get::<_, usize>(0))?,
+            1
+        );
+        update_policy(&a, status, &json!({"syncNotes":true}))?;
+        transfer_metadata(&a, &cloud, "a", "dest")?;
+        transfer_metadata(&b, &cloud, "b", "dest")?;
+        assert_eq!(
+            b.db.query_row("SELECT note FROM marks", [], |r| r.get::<_, String>(0))?,
+            "private"
+        );
+        Ok(())
+    }
+
+    fn original_fixture(
+        path: &std::path::Path,
+        source: &std::path::Path,
+        device: &str,
+    ) -> Result<(ps_db::Partition, String, V)> {
+        let mut p = ps_db::Partition::open(path, "device")?;
+        prepare(&p)?;
+        let id = ps_importer::import(&mut p, source, ps_importer::Mode::Copy)?;
+        let status = connected("webdav", "host", &json!({}));
+        set(&p, "byos", &status)?;
+        set(&p, "device", &json!(device))?;
+        set(&p, ORIGINALS_DESTINATION, &json!("dest"))?;
+        Ok((p, id, status))
+    }
+
+    #[test]
+    fn unrelated_policy_updates_cannot_authorize_restoration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"private")?;
+        let (p, id, status) = original_fixture(&root.path().join("peer"), &source, "b")?;
+        let cloud = TestCloud::default();
+        deletions::begin(&p, &cloud, "dest", &originals(&p)?[0].identity)?;
+        // No inventory has been loaded yet.
+        update_policy(&p, status.clone(), &json!({"excludedBookIds":[]}))?;
+        assert_eq!(
+            content_inventory(&p, &status)?["policy"]["excludedBookIds"],
+            json!([id])
+        );
+        for patch in [
+            json!({"syncNotes":false}),
+            json!({"syncPreferences":false,"excludedBookIds":[]}),
+        ] {
+            update_policy(&p, status.clone(), &patch)?;
+            assert!(matches!(
+                deletions::load(&p, "dest")?.get(&id),
+                Some(Deletion::Deleted(_))
+            ));
+        }
+        // A fresh deletion invalidates an older displayed list.
+        deletions::begin(&p, &cloud, "dest", &originals(&p)?[0].identity)?;
+        update_policy(&p, status.clone(), &json!({"excludedBookIds":[]}))?;
+        assert!(matches!(
+            deletions::load(&p, "dest")?.get(&id),
+            Some(Deletion::Deleted(_))
+        ));
+        update_policy(&p, status, &json!({"restoreBookId":id}))?;
+        assert!(matches!(
+            deletions::load(&p, "dest")?.get(&id),
+            Some(Deletion::Restoring(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_retry_takes_over_abandoned_peer_deletion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"original")?;
+        let (mut a, id, status) = original_fixture(&root.path().join("a"), &source, "a")?;
+        let (mut b, _, _) = original_fixture(&root.path().join("b"), &source, "b")?;
+        let cloud = TestCloud::default();
+        sync_originals(&mut a, |_| unreachable!(), &cloud, "a", "dest")?;
+        *cloud.1.borrow_mut() = Some(format!("vault/books/{id}/0"));
+        delete_cloud_book(&a, &cloud, "dest", status.clone(), &id)?;
+        drop(a);
+        cloud.1.borrow_mut().take();
+        let other = format!(
+            "vault/book-deletions/{}.{}.pending",
+            "0".repeat(64),
+            "1".repeat(32)
+        );
+        cloud.put_new(&other, b"pending")?;
+        sync_originals(&mut b, |_| unreachable!(), &cloud, "b", "dest")?;
+        assert!(matches!(
+            deletions::load(&b, "dest")?.get(&id),
+            Some(Deletion::PeerPending)
+        ));
+        delete_cloud_book(&b, &cloud, "dest", status.clone(), &id)?;
+        sync_originals(&mut b, |_| unreachable!(), &cloud, "b", "dest")?;
+        let state = ps_sync_byos::originals::book_deletions(&cloud)?;
+        assert!(state[&id].pending.is_empty());
+        assert!(!state[&id].markers.is_empty());
+        assert!(cloud.get(&other).is_ok());
+        assert!(
+            !cloud
+                .list("")?
+                .iter()
+                .any(|k| k.starts_with(&format!("vault/books/{id}/")))
+        );
+        assert_eq!(
+            content_inventory(&b, &status)?["books"][0]["state"],
+            "excluded"
+        );
+        update_policy(&b, status, &json!({"restoreBookId":id}))?;
+        sync_originals(&mut b, |_| unreachable!(), &cloud, "b", "dest")?;
+        let mut returned = ps_db::Partition::open(&root.path().join("a"), "device")?;
+        sync_originals(&mut returned, |_| unreachable!(), &cloud, "a", "dest")?;
+        assert_eq!(cloud.get(&format!("vault/books/{id}/0"))?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_cleanup_preserves_a_newer_authorized_restoration() -> Result<()> {
+        use ps_sync_byos::originals::{
+            begin_restore, discard_stale, finish_delete, reserve_delete, restore_original,
+        };
+        let cloud = TestCloud::default();
+        let hash = "a".repeat(64);
+        let claim = "2".repeat(32);
+        reserve_delete(&cloud, &hash, &"1".repeat(32))?;
+        let tokens = finish_delete(&cloud, &hash, 8, &"1".repeat(32))?;
+        begin_restore(&cloud, &hash, &tokens)?;
+        let prefix = format!("vault/books/{hash}/");
+        cloud.put_new(&format!("{prefix}0"), b"original")?;
+        discard_stale(&cloud, &hash, 8, &[], &claim)?;
+        assert_eq!(cloud.get(&format!("{prefix}0"))?, b"original");
+        cloud.put_new(&format!("{prefix}complete"), b"complete")?;
+        restore_original(&cloud, &hash, &tokens)?;
+        discard_stale(&cloud, &hash, 8, &[], &claim)?;
+        assert_eq!(cloud.get(&format!("{prefix}0"))?, b"original");
+        assert_eq!(cloud.get(&format!("{prefix}complete"))?, b"complete");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_upload_is_swept_on_both_sides_of_complete() -> Result<()> {
+        struct Race {
+            cloud: TestCloud,
+            trigger: &'static str,
+            marker: String,
+        }
+        impl Cloud for Race {
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.cloud.list(prefix)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.cloud.get(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.cloud.delete(key)
+            }
+            fn put_new(&self, key: &str, bytes: &[u8]) -> Result<()> {
+                if key.ends_with(self.trigger) {
+                    self.cloud.put_new(&self.marker, b"deleted")?;
+                }
+                if self.trigger == "/0" && key.ends_with("/complete") {
+                    panic!("published after observing a deletion");
+                }
+                self.cloud.put_new(key, bytes)
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"original")?;
+        for (index, (trigger, suffix)) in [("/0", ""), ("/complete", ""), ("/0", ".pending")]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut p, id, _) =
+                original_fixture(&root.path().join(index.to_string()), &source, "b")?;
+            let race = Race {
+                cloud: TestCloud::default(),
+                trigger,
+                marker: format!("vault/book-deletions/{id}.{}{suffix}", "1".repeat(32)),
+            };
+            sync_originals(&mut p, |_| unreachable!(), &race, "b", "dest")?;
+            assert!(race.get(&race.marker).is_ok());
+            assert!(
+                !race
+                    .list("")?
+                    .iter()
+                    .any(|k| k.starts_with(&format!("vault/books/{id}/")))
+            );
+            assert!(get(&p, &format!("uploaded:dest:b:{id}"), V::Null)?.is_null());
+            assert!(deletions::load(&p, "dest")?.contains_key(&id));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_cleanup_survives_restart_and_retries_before_upload() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.txt");
+        std::fs::write(&source, vec![b'a'; MAX_SEGMENT + 10])?;
+        for (fail_at, manual) in [("complete", true), ("1", false)] {
+            let path = root.path().join(fail_at);
+            let (mut p, id, status) = original_fixture(&path, &source, "a")?;
+            let cloud = TestCloud::default();
+            sync_originals(&mut p, |_| unreachable!(), &cloud, "a", "dest")?;
+            let prefix = format!("vault/books/{id}/");
+            let uploaded = format!("uploaded:dest:a:{id}");
+            *cloud.1.borrow_mut() = Some(format!("{prefix}{fail_at}"));
+            let result = delete_cloud_book(&p, &cloud, "dest", status.clone(), &id)?;
+            assert_eq!(result["books"][0]["state"], "error");
+            assert_eq!(result["books"][0]["reason"], "cleanup_failed");
+            assert_eq!(result["books"][0]["cloudAvailable"], true);
+            assert_eq!(result["books"][0]["remoteStored"], true);
+            assert_eq!(get(&p, &uploaded, V::Null)?, true);
+            assert!(cloud.get(&format!("{prefix}{fail_at}")).is_ok());
+            if !manual {
+                assert!(cloud.get(&format!("{prefix}0")).is_err());
+                assert!(cloud.get(&format!("{prefix}complete")).is_err());
+            }
+            drop(p);
+            let mut p = ps_db::Partition::open(&path, "device")?;
+            assert_eq!(
+                content_inventory(&p, &status)?["books"][0]["reason"],
+                "cleanup_failed"
+            );
+            cloud.1.borrow_mut().take();
+            if manual {
+                delete_cloud_book(&p, &cloud, "dest", status.clone(), &id)?;
+            } else {
+                update_policy(&p, status.clone(), &json!({"syncBookFiles":false}))?;
+                sync_originals(&mut p, |_| unreachable!(), &cloud, "a", "dest")?;
+            }
+            assert!(!cloud.list("")?.iter().any(|k| k.starts_with(&prefix)));
+            assert_eq!(get(&p, &uploaded, V::Null)?, V::Null);
+            let item = &content_inventory(&p, &status)?["books"][0];
+            assert_eq!(item["cloudAvailable"], false);
+            assert_eq!(item["state"], "excluded");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_tombstone_suppresses_stale_upload_until_explicit_restore() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"same original")?;
+        let (mut a, id, status) = original_fixture(&root.path().join("a"), &source, "a")?;
+        let (mut b, other, _) = original_fixture(&root.path().join("b"), &source, "b")?;
+        assert_eq!(id, other);
+        let cloud = TestCloud::default();
+        let open = |_: &str| -> Result<std::fs::File> { unreachable!() };
+        sync_originals(&mut a, open, &cloud, "a", "dest")?;
+        sync_originals(&mut b, open, &cloud, "b", "dest")?;
+        assert_eq!(
+            content_inventory(&b, &status)?["books"][0]["state"],
+            "synced"
+        );
+        delete_cloud_book(&a, &cloud, "dest", status.clone(), &id)?;
+        for _ in 0..2 {
+            sync_originals(&mut b, open, &cloud, "b", "dest")?;
+            let result = content_inventory(&b, &status)?;
+            assert_eq!(result["books"][0]["state"], "excluded");
+            assert_eq!(result["books"][0]["remoteStored"], false);
+            assert_eq!(result["policy"]["excludedBookIds"], json!([id]));
+            assert!(cloud.get(&format!("vault/books/{id}/complete")).is_err());
+        }
+        let other_cloud = TestCloud::default();
+        // Losing the entire remote collection is not user consent to upload again.
+        sync_originals(&mut b, open, &other_cloud, "b", "dest")?;
+        assert!(other_cloud.list("")?.is_empty());
+        assert_eq!(
+            content_inventory(&b, &status)?["books"][0]["state"],
+            "excluded"
+        );
+        set(&b, ORIGINALS_DESTINATION, &json!("another"))?;
+        sync_originals(&mut b, open, &other_cloud, "b", "another")?;
+        assert_eq!(
+            content_inventory(&b, &status)?["books"][0]["state"],
+            "synced"
+        );
+        set(&b, ORIGINALS_DESTINATION, &json!("dest"))?;
+        update_policy(&b, status.clone(), &json!({"excludedBookIds":[]}))?;
+        sync_originals(&mut b, open, &cloud, "b", "dest")?;
+        assert!(ps_sync_byos::originals::book_deletions(&cloud)?.is_empty());
+        sync_originals(&mut a, open, &cloud, "a", "dest")?;
+        assert_eq!(
+            content_inventory(&a, &status)?["books"][0]["state"],
+            "synced"
+        );
+        assert_eq!(cloud.get(&format!("vault/books/{id}/0"))?, b"same original");
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_copy_inventory_and_cloud_deletion_are_scoped() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut p = ps_db::Partition::open(&root.path().join("p"), "device")?;
+        prepare(&p)?;
+        let path = root.path().join("original.txt");
+        std::fs::write(&path, b"original text")?;
+        let id = ps_importer::import(&mut p, &path, ps_importer::Mode::Copy)?;
+        p.db.execute("DELETE FROM assets WHERE kind='source_book'", [])?;
+        let mut omissions = Omissions::default();
+        let open = |_: &str| -> Result<std::fs::File> { panic!("not a link") };
+        let book = originals(&p)?.pop().unwrap();
+        assert!(verified_original(&p, &book, &mut omissions, open)?.is_some());
+        p.db.execute("DELETE FROM file_bindings", [])?;
+        let status = connected("webdav", "host", &json!({}));
+        set(&p, "byos", &status)?;
+        set(&p, "device", &json!("d"))?;
+        set(&p, ORIGINALS_DESTINATION, &json!("dest"))?;
+        assert_eq!(
+            content_inventory(&p, &status)?["books"][0]["state"],
+            "pending_upload"
+        );
+        let cloud = TestCloud::default();
+        assert!(
+            sync_originals(&mut p, open, &cloud, "d", "dest")?
+                .books
+                .is_empty()
+        );
+        assert_eq!(
+            p.db.query_row(
+                "SELECT digest FROM assets WHERE kind='source_book'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            book.identity
+        );
+        let result = content_inventory(&p, &status)?;
+        assert_eq!(result["counts"]["syncedOriginals"], 1);
+        assert_eq!(result["books"][0]["remoteStored"], true);
+        assert_eq!(result["books"][0]["fileSizeBytes"], 13);
+        cloud.put_new(&format!("vault/books/{id}/extra"), b"extra")?;
+        cloud.put_new("vault/books/another/0", b"other")?;
+        set(&p, &format!("uploaded:another:d:{id}"), &json!(true))?;
+        let result = delete_cloud_book(&p, &cloud, "dest", status, &id)?;
+        assert_eq!(result["counts"]["excludedOriginals"], 1);
+        assert_eq!(result["books"][0]["includeOriginal"], false);
+        assert_eq!(result["books"][0]["remoteStored"], false);
+        assert_eq!(get(&p, &format!("uploaded:another:d:{id}"), V::Null)?, true);
+        assert!(
+            sync_originals(&mut p, open, &cloud, "d", "dest")?
+                .books
+                .is_empty()
+        );
+        assert!(
+            cloud
+                .list("")?
+                .contains(&"vault/books/another/0".to_owned())
+        );
+        assert!(
+            !cloud
+                .list("")?
+                .iter()
+                .any(|s| s.starts_with(&format!("vault/books/{id}/")))
+        );
+        assert!(ps_sync_byos::originals::book_deletions(&cloud)?.contains_key(&id));
+        update_policy(
+            &p,
+            get(&p, "byos", V::Null)?,
+            &json!({"excludedBookIds":[]}),
+        )?;
+        assert!(
+            sync_originals(&mut p, open, &cloud, "d", "dest")?
+                .books
+                .is_empty()
+        );
+        assert_eq!(cloud.get(&format!("vault/books/{id}/0"))?, b"original text");
+        assert!(verified_original(&p, &book, &mut omissions, open)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_cloud_original_reports_book_and_exclusion_clears_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        p.db.execute("INSERT INTO local_books(id,source_kind,stable_identity,title,format,availability,created_at)
+            VALUES('one','local',?,'Story','TXT','missing',1)",[format!("sha256:{}:3","a".repeat(64))])?;
+        let mut status = connected("webdav", "host", &json!({}));
+        assert_eq!(
+            content_inventory(&p, &status)?["books"][0]["state"],
+            "pending_download"
+        );
+        let cloud = TestCloud::default();
+        sync_originals(&mut p, |_| unreachable!(), &cloud, "d", "dest")?.report(&mut status);
+        assert_eq!(status["omissionReasons"], json!({"remote_missing":1}));
+        assert_eq!(
+            status["omittedBooks"],
+            json!([{"bookId":"one","title":"Story","reason":"remote_missing"}])
+        );
+        assert_eq!(
+            content_inventory(&p, &status)?["books"][0]["state"],
+            "error"
+        );
+        let status = update_policy(&p, status, &json!({"excludedBookIds":["one"]}))?;
+        assert_eq!(status["omittedBookFiles"], 0);
+        assert_eq!(
+            content_inventory(&p, &status)?["books"][0]["state"],
+            "excluded"
+        );
+        assert!(
+            sync_originals(&mut p, |_| unreachable!(), &cloud, "d", "dest")?
+                .books
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn linked_original_is_frozen_verified_and_never_exports_its_path() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut p = ps_db::Partition::open(&root.path().join("library"), "device")?;
@@ -2898,15 +3869,21 @@ mod tests {
             "UPDATE file_bindings SET status='permission_lost' WHERE book_id=?",
             [&id],
         )?;
+        p.db.execute("UPDATE local_books SET file_size_bytes=0", [])?;
+        std::fs::write(&source, "original text")?;
         let inaccessible = originals(&p)?.pop().unwrap();
+        assert!(verified_original(&p, &inaccessible, &mut omitted, open)?.is_some());
         assert!(
-            verified_original(&p, &inaccessible, &mut omitted, |_| panic!("lost grant"))?.is_none()
+            verified_original(&p, &inaccessible, &mut omitted, |_| Err(
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
+            ))?
+            .is_none()
         );
         let mut report = json!({});
         omitted.report(&mut report);
         assert_eq!(
-            report,
-            json!({"omittedBookFiles":2,"omissionReasons":{"changed":1,"permission_lost":1}})
+            report["omissionReasons"],
+            json!({"changed":1,"permission_lost":1})
         );
         p.db.execute(
             "UPDATE local_books SET status='taken_down' WHERE id=?",

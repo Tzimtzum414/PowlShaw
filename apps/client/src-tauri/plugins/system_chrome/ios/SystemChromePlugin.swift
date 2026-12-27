@@ -1,4 +1,5 @@
 import Foundation
+import PngFence
 import Security
 import Tauri
 import UIKit
@@ -18,12 +19,14 @@ private struct OpenUrlRequest: Decodable {
     let key: String
 }
 private struct PngRequest: Decodable {
+    let generation: UInt64
     let filename: String
     let base64Png: String
     let bookKey: String?
     let scopeKey: String?
 }
 private struct ShareScope: Decodable {
+    let generation: UInt64
     let bookKey: String?
     let scopeKey: String?
 
@@ -56,7 +59,7 @@ private final class PngShareReply: NSObject, UIAdaptivePresentationControllerDel
     }
 
     func cancel(matching target: ShareScope) {
-        guard pending != nil, scope.matches(target) else { return }
+        guard pending != nil, scope.generation < target.generation, scope.matches(target) else { return }
         revoked = true
         finish(false)
         dismissIfRevoked()
@@ -101,6 +104,20 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
     private var openingUrl = false
     private var pendingBackup: Invoke?
     private weak var activeShare: PngShareReply?
+    // Clear can arrive on a plugin thread while UIKit is constructing the sheet.
+    private let shareLock = NSLock()
+    private var shareGeneration: UInt64 = 0
+
+    private func deliver(_ scope: ShareScope, invoke: Invoke, action: () -> Void) {
+        shareLock.lock()
+        defer { shareLock.unlock() }
+        guard scope.generation >= shareGeneration, ps_begin_png(scope.generation) else {
+            invoke.reject("PNG expired")
+            return
+        }
+        defer { ps_end_png() }
+        action()
+    }
 
     override func load(webview: WKWebView) {
         web = webview
@@ -212,7 +229,7 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
 
     private func readPng(_ invoke: Invoke) throws -> (UIImage, ShareScope)? {
         let request = try invoke.parseArgs(PngRequest.self)
-        let scope = ShareScope(bookKey: request.bookKey, scopeKey: request.scopeKey)
+        let scope = ShareScope(generation: request.generation, bookKey: request.bookKey, scopeKey: request.scopeKey)
         guard scope.isValid, request.filename.hasSuffix(".png"), request.base64Png.utf8.count <= 22_369_624,
               let data = Data(base64Encoded: request.base64Png), data.count <= 16_777_216,
               data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
@@ -224,18 +241,20 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
     }
 
     @objc func copyPng(_ invoke: Invoke) throws {
-        guard let (image, _) = try readPng(invoke) else { return }
+        guard let (image, scope) = try readPng(invoke) else { return }
         DispatchQueue.main.async {
-            UIPasteboard.general.image = image
-            invoke.resolve(["copied": true])
+            self.deliver(scope, invoke: invoke) {
+                UIPasteboard.general.image = image
+                invoke.resolve(["copied": true])
+            }
         }
     }
 
     @objc func sharePng(_ invoke: Invoke) throws {
         guard let (image, scope) = try readPng(invoke) else { return }
         DispatchQueue.main.async { [weak self] in
-            guard UIApplication.shared.applicationState == .active,
-                  let presenter = self?.web?.window?.rootViewController,
+            guard let self = self, UIApplication.shared.applicationState == .active,
+                  let presenter = self.web?.window?.rootViewController,
                   !presenter.isBeingDismissed, presenter.presentedViewController == nil,
                   let source = presenter.viewIfLoaded, source.window != nil else {
                 invoke.reject("Share sheet unavailable")
@@ -247,14 +266,16 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
                 popover.sourceRect = CGRect(x: source.bounds.midX, y: source.bounds.midY, width: 1, height: 1)
                 popover.permittedArrowDirections = []
             }
-            let reply = PngShareReply(invoke, sheet: sheet, scope: scope)
-            self?.activeShare = reply
-            sheet.presentationController?.delegate = reply
-            sheet.completionWithItemsHandler = { _, done, _, error in
-                // Serialize activity completion with the presentation delegate's dismissal.
-                DispatchQueue.main.async { reply.finish(done, error: error) }
+            self.deliver(scope, invoke: invoke) {
+                let reply = PngShareReply(invoke, sheet: sheet, scope: scope)
+                sheet.presentationController?.delegate = reply
+                sheet.completionWithItemsHandler = { _, done, _, error in
+                    // Serialize activity completion with the presentation delegate's dismissal.
+                    DispatchQueue.main.async { reply.finish(done, error: error) }
+                }
+                self.activeShare = reply
+                presenter.present(sheet, animated: true) { reply.dismissIfRevoked() }
             }
-            presenter.present(sheet, animated: true) { reply.dismissIfRevoked() }
         }
     }
 
@@ -264,6 +285,9 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
             invoke.reject("Invalid share scope")
             return
         }
+        shareLock.lock()
+        shareGeneration = max(shareGeneration, target.generation)
+        shareLock.unlock()
         DispatchQueue.main.async { [weak self] in
             // PNGs go straight to UIKit in memory. Only the pending sheet is ours to
             // retract. Never remove pasteboard contents, saved photos or other files.

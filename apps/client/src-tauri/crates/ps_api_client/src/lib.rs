@@ -111,6 +111,7 @@ impl HttpFailure {
             .unwrap_or(match status.as_u16() {
                 401 => "unauthorized",
                 403 => "forbidden",
+                404 => "not_found",
                 408 => "timeout",
                 429 => "rate_limited",
                 500..=599 => "internal_error",
@@ -1169,7 +1170,7 @@ mod tests {
 
     #[test]
     fn allowlist() -> Result<()> {
-        assert_eq!(ROUTES.len(), 52);
+        assert_eq!(ROUTES.len(), 55);
         let guest = ApiClient::with_client_version(None, "3.0.1")?;
         assert_eq!(guest.base_url(), "https://powlshaw.com");
         assert!(ApiClient::with_client_version(None, "3.0.1\r\n").is_err());

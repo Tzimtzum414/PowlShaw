@@ -28,6 +28,16 @@ export function LibraryCatalogView({
   );
 }
 
+function visibleLibraryAuthor(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed === "佚名") return "";
+  return trimmed
+    .split(/\s*[、,/·]\s*/u)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && part !== "佚名")
+    .join(" · ");
+}
+
 function LibraryCatalogContent({
   error,
   onRetryEdition,
@@ -160,9 +170,9 @@ function LibraryCatalogContent({
         </div>
       )}
       {recentWorks.length > 0 && !search && (
-        <section className="flex min-w-0 items-center gap-3 border-t border-[var(--border-hair)]">
-          <h2 className="ps-ui-label m-0 flex shrink-0 items-center gap-1.5 text-[13px] text-[var(--ink-secondary)]">
-            <Icon name="history" size={15} />
+        <section className="flex min-w-0 items-center gap-2.5 px-1">
+          <h2 className="ps-ui-label m-0 flex shrink-0 items-center gap-1.5 text-[12.5px] text-[var(--ink-muted)]">
+            <Icon name="history" size={14} />
             最近阅读
           </h2>
           <div className="ps-no-scrollbar flex min-w-0 flex-1 gap-3 overflow-x-auto">
@@ -170,11 +180,11 @@ function LibraryCatalogContent({
               <button
                 type="button"
                 key={work.slug}
-                className="ps-focus-inset inline-flex min-h-11 max-w-[82%] min-w-11 shrink-0 cursor-pointer items-center gap-1.5 border-0 bg-transparent px-1 text-[14px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                className="ps-focus-inset inline-flex min-h-11 max-w-[82%] min-w-11 shrink-0 cursor-pointer items-center gap-1.5 border-0 bg-transparent px-1 text-[13.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                 onClick={() => onRead(work)}
               >
                 <span className="truncate">{work.title}</span>
-                <Icon name="arrow-right" size={14} className="shrink-0" />
+                <Icon name="arrow-right" size={13} className="shrink-0" />
               </button>
             ))}
           </div>
@@ -198,7 +208,11 @@ function LibraryCatalogContent({
           {!hasCatalog ? (
             <ArictiaButton onClick={refresh}>刷新目录</ArictiaButton>
           ) : search ? null : (
-            <button type="button" className="ps-action-btn" onClick={() => choose("all", "")}>
+            <button
+              type="button"
+              className="ps-cta ps-cta--quiet"
+              onClick={() => choose("all", "")}
+            >
               查看全部作品
             </button>
           )}
@@ -206,51 +220,45 @@ function LibraryCatalogContent({
       ) : (
         <section>
           <div className="ps-library-entries">
-            {works.map((work, index) => {
-              const authorName = work.penName.trim();
-              const trackLabel = work.trackLabel?.trim();
+            {works.map((work) => {
+              const authorName = visibleLibraryAuthor(work.penName);
+              const trackLabel = work.trackLabel?.trim() ?? "";
+              const editionMeta = work.editionSlug
+                ? editionBySlug.get(work.editionSlug)
+                : undefined;
               const workKind = !work.editionSlug
                 ? "personal"
-                : editionBySlug.get(work.editionSlug)?.kind === "contest"
+                : editionMeta?.kind === "contest"
                   ? "contest"
                   : "event";
-              const ordinal = work.ordinal || String(index + 1);
+              const editionLabel = !active ? (editionMeta?.title?.trim() ?? "") : "";
+              const sublineText =
+                workKind === "personal"
+                  ? "个人发布"
+                  : [editionLabel, trackLabel].filter(Boolean).join(" · ");
               return (
                 <button
                   type="button"
                   key={work.id}
                   className="ps-library-entry ps-pressable min-h-11 w-full min-w-11 cursor-pointer"
                   data-entry-kind={workKind}
-                  data-track={trackLabel || undefined}
                   onClick={() => onRead(work)}
                 >
-                  {workKind === "personal" ? (
-                    <span
-                      className="ps-tabular ps-library-ordinal max-w-[18cqi] min-w-6 text-[14px] [overflow-wrap:anywhere]"
-                      aria-hidden="true"
-                    >
-                      —
-                    </span>
-                  ) : (
-                    <span className="ps-tabular ps-library-ordinal max-w-[18cqi] min-w-6 text-[14px] [overflow-wrap:anywhere]">
-                      {workKind === "contest" ? ordinal.padStart(2, "0") : ordinal}
-                    </span>
-                  )}
                   <span className="ps-library-entry-main">
                     <span className="ps-display-title">{work.title}</span>
-                    {workKind === "personal" ? (
-                      <span className="ps-library-personal-tag">个人发布</span>
-                    ) : trackLabel ? (
-                      <span className="ps-library-track [overflow-wrap:anywhere]">
-                        {trackLabel}
+                    {sublineText && (
+                      <span className="ps-library-subline ps-ui-label [overflow-wrap:anywhere]">
+                        {sublineText}
                       </span>
-                    ) : null}
+                    )}
                   </span>
                   {(authorName || work.wordCount > 0) && (
-                    <span className="ps-entry-meta ps-ui-label [overflow-wrap:anywhere]">
-                      {authorName && <span className="ps-entry-author">{authorName}</span>}
+                    <span className="ps-entry-meta ps-ui-label">
+                      {authorName && (
+                        <span className="ps-library-author ps-marginalia">{authorName}</span>
+                      )}
                       {work.wordCount > 0 && (
-                        <span className="ps-tabular">
+                        <span className="ps-library-words ps-tabular">
                           {work.wordCount.toLocaleString("zh-CN")} 字
                         </span>
                       )}

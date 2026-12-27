@@ -1,9 +1,32 @@
 export type ExtraDim = 0 | 15 | 30 | 45;
 type Theme = "light" | "dark";
+export type DayPaperKey =
+  | "app"
+  | "washi"
+  | "porcelain"
+  | "dawn"
+  | "gallery"
+  | "warm"
+  | "sepia"
+  | "sage"
+  | "mist"
+  | "default";
+export type NightPaperKey =
+  | "app"
+  | "washi"
+  | "porcelain"
+  | "dawn"
+  | "gallery"
+  | "charcoal"
+  | "warm"
+  | "sage"
+  | "indigo"
+  | "default"
+  | "obsidian";
 export interface ThemePreferences {
   readonly themePreference: Theme | "system";
-  readonly dayPaper: "default" | "warm" | "sage" | "mist" | "sepia";
-  readonly nightPaper: "default" | "warm" | "sage" | "indigo" | "obsidian";
+  readonly dayPaper: DayPaperKey;
+  readonly nightPaper: NightPaperKey;
   readonly extraDim: ExtraDim;
   readonly appearanceRevision: number;
 }

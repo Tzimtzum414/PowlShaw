@@ -53,7 +53,7 @@ export function BookDetailSheet({
       open={Boolean(book)}
       onClose={onClose}
       title="书籍详情"
-      widthClass="w-[min(560px,calc(100vw-24px))]"
+      widthClass="w-[min(640px,calc(100vw-32px))]"
     >
       {book ? (
         <div className="flex flex-col gap-4">
@@ -77,7 +77,7 @@ export function BookDetailSheet({
                 key={label}
                 className={`min-w-0 py-2.5 ${index < 2 ? "border-b border-[var(--border-hair)]" : ""} ${index % 2 === 1 ? "border-l border-[var(--border-hair)] pl-3" : "pr-3"}`}
               >
-                <dt className="ps-ui-label m-0 text-[11px] text-[var(--ink-secondary)]">{label}</dt>
+                <dt className="ps-ui-label m-0 text-[12px] text-[var(--ink-secondary)]">{label}</dt>
                 <dd className="ps-ui-label m-0 mt-1 text-[13px] text-[var(--ink-primary)] [overflow-wrap:anywhere]">
                   {value}
                 </dd>
@@ -85,11 +85,7 @@ export function BookDetailSheet({
             ))}
           </dl>
 
-          <button
-            type="button"
-            onClick={() => onOpenBook(book)}
-            className="ps-ui-label min-h-[44px] min-w-[44px] w-full cursor-pointer rounded-[5px] border border-[var(--border-control)] bg-[var(--ink-primary)] px-4 text-[14px] text-[var(--bg-sheet)]"
-          >
+          <button type="button" onClick={() => onOpenBook(book)} className="ps-cta w-full">
             {started && !book.isFinished ? "继续阅读" : "开始阅读"}
           </button>
 

@@ -647,12 +647,12 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
   requireKeys(
     "day",
     DAY_READING_PAPERS.map((p) => p.key),
-    ["default", "warm", "sage", "mist", "sepia"],
+    ["washi", "porcelain", "dawn", "gallery", "warm", "sepia", "sage", "mist"],
   );
   requireKeys(
     "night",
     NIGHT_READING_PAPERS.map((p) => p.key),
-    ["default", "warm", "sage", "indigo", "obsidian"],
+    ["washi", "porcelain", "dawn", "gallery", "charcoal", "warm", "sage", "indigo"],
   );
   requireKeys(
     "marks",
@@ -734,6 +734,29 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
           surface(tokens, "--ps-cal-tier" + tier),
         );
       }
+      // Audit editorial .ps-cta tokens directly from v3-tokens.css declarations
+      const ctaKey = surface(tokens, "--ps-cta-key");
+      const ctaTokens = {
+        ...tokens,
+        "--ps-cta-key": ctaKey,
+        "--ps-cta-edge": ctaKey,
+        "--ps-cta-text": tokens["--ink-primary"],
+        "--ps-cta-quiet-edge": tokens["--ink-muted"],
+      };
+      const ctaText = surface(ctaTokens, "--ps-cta-text");
+      const ctaEdge = surface(ctaTokens, "--ps-cta-edge");
+      const ctaQuietEdge = surface(ctaTokens, "--ps-cta-quiet-edge");
+      for (const state of ["rest", "hover", "active", "hero-rest", "hero-hover"]) {
+        const fill = surface(ctaTokens, "--ps-cta-" + state);
+        check(`${label} CTA ${state} text`, ctaText, fill, 4.5);
+        check(`${label} CTA ${state} edge`, ctaEdge, fill, 3);
+      }
+      for (const host of ["page", "sheet", "whisper"]) {
+        const bg = tokens["--bg-" + host];
+        check(`${label} CTA edge on ${host}`, ctaEdge, bg, 3);
+        check(`${label} CTA quiet edge on ${host}`, ctaQuietEdge, bg, 3);
+      }
+      check(`${label} CTA disabled text`, tokens["--ink-secondary"], tokens["--bg-whisper"], 4.5);
       const background = (selector, base = tokens["--bg-page"]) =>
         surface({ ...tokens, background: editorial.get(selector)?.background }, "background", base);
       checkSurface(label + " Library", tokens, background(".ps-library-surface"));
@@ -780,8 +803,8 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
         const label = `${isDark ? "night" : "day"} ${key} dim=${extraDim}%`;
         const palette = resolveReadingPaperPalette({
           isDark,
-          dayPaper: isDark ? "default" : key,
-          nightPaper: isDark ? key : "obsidian",
+          dayPaper: isDark ? "app" : key,
+          nightPaper: isDark ? key : "app",
           extraDim,
         });
         if (
@@ -1507,7 +1530,7 @@ export async function verifyTokensContrast() {
   ) {
     issues.push("[contrast] incomplete web or mobile coverage");
   }
-  if (!(v3.readingPalettes === 25 && v3.assertions >= 928 && totalAssertions >= 3852)) {
+  if (!(v3.readingPalettes === 40 && v3.assertions >= 1264 && totalAssertions >= 4188)) {
     issues.push(
       `[contrast] incomplete V3 coverage: ${v3.readingPalettes} reading palettes, ${v3.assertions} V3 assertions, ${totalAssertions} total assertions`,
     );

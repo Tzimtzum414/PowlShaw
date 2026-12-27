@@ -49,6 +49,7 @@ impl Client {
 
 #[derive(Debug, PartialEq)]
 enum Lane {
+    Media,
     Library,
     Sync,
     Personal,
@@ -65,6 +66,7 @@ fn personal_only(name: &str) -> bool {
             | "byos_gdrive_take_pending_callback"
             | "byos_test_connection"
             | "fonts_import_custom"
+            | "fonts_import_picker"
             | "fonts_import_from_path"
             | "fonts_import_chunk"
             | "api_origin_get"
@@ -75,6 +77,7 @@ fn personal_only(name: &str) -> bool {
 
 fn lane(name: &str) -> Lane {
     match name {
+        "media_share_png" | "media_copy_png" | "media_clear_share_cache" => Lane::Media,
         "library_import_picker"
         | "library_import_folder"
         | "library_import_dropped"
@@ -86,6 +89,7 @@ fn lane(name: &str) -> Lane {
         | "notes_export_markdown"
         | "library_import_bytes"
         | "fonts_import_custom"
+        | "fonts_import_picker"
         | "fonts_import_from_path"
         | "fonts_import_chunk"
         | "app_open_external_url" => Lane::Library,
@@ -97,7 +101,7 @@ fn lane(name: &str) -> Lane {
         n if n.starts_with("byos_") => Lane::Sync,
         n if matches!(
             n.split('_').next(),
-            Some("auth" | "profile" | "reading" | "circle" | "powlshaw" | "inbox")
+            Some("auth" | "profile" | "reading" | "circle" | "powlshaw" | "inbox" | "askbox")
         ) =>
         {
             Lane::Remote
@@ -255,6 +259,61 @@ impl State {
         Ok(result)
     }
 
+    pub(crate) fn share_fence(&self) -> &native::ShareFence {
+        #[cfg(mobile)]
+        return &native::SHARE_FENCE;
+        #[cfg(not(mobile))]
+        &self.share_fence
+    }
+
+    pub(crate) fn invalidate_shares(&self) -> u64 {
+        self.share_fence().invalidate()
+    }
+
+    pub(crate) fn run_media(
+        &self,
+        name: &str,
+        args: &Value,
+        deliver: impl FnOnce(&str, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        if name == "media_clear_share_cache" {
+            let (book, scope) = crate::commands::share_keys(args)?;
+            return deliver(
+                "clearShareCache",
+                native::clear_payload(book, scope, self.invalidate_shares()),
+            );
+        }
+        // Decode outside the foreground lock. Reject a clear even during decoding.
+        let generation = self.share_fence().current();
+        let (filename, _) = crate::media::png(
+            crate::commands::text(args, "filename")?,
+            crate::commands::text(args, "base64Png")?,
+        )?;
+        let payload = self.local(|client| {
+            ensure!(generation == self.share_fence().current(), "PNG expired");
+            client.prepare_png(args, &filename, generation)
+        })?;
+        self.present_png(generation, || {
+            deliver(
+                if name == "media_share_png" {
+                    "sharePng"
+                } else {
+                    "copyPng"
+                },
+                payload,
+            )
+        })
+    }
+
+    pub(crate) fn present_png(
+        &self,
+        generation: u64,
+        deliver: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
+        ensure!(self.share_fence().current() == generation, "PNG expired");
+        deliver()
+    }
+
     fn run_command(&self, name: &str, args: &Value, app: &AppHandle) -> Result<Value> {
         if matches!(
             name,
@@ -264,6 +323,9 @@ impl State {
         }
         let generation = self.drive_auth.before_lock(name, args)?;
         match lane_for(name, args) {
+            Lane::Media => self.run_media(name, args, |method, payload| {
+                native::deliver_png(app, method, payload)
+            }),
             Lane::Local => self.local(|c| c.execute(name, args, app)),
             Lane::Personal => {
                 // Drop the client lock before probing. This lane also avoids
@@ -370,6 +432,7 @@ mod tests {
     fn personal_commands_skip_account_restore_and_release_the_client_lock() {
         for (name, expected) in [
             ("fonts_import_custom", Lane::Library),
+            ("fonts_import_picker", Lane::Library),
             ("fonts_import_from_path", Lane::Library),
             ("fonts_import_chunk", Lane::Library),
             ("api_origin_get", Lane::Personal),
@@ -383,6 +446,13 @@ mod tests {
         assert!(!personal_only("auth_get_session"));
         assert!(!personal_only("byos_trigger_sync"));
     }
+    #[test]
+    fn askbox_commands_never_use_the_foreground_lane() {
+        for name in ["askbox_get_page", "askbox_list_works", "askbox_run_action"] {
+            assert_eq!(lane_for(name, &serde_json::json!({})), Lane::Remote);
+        }
+    }
+
     #[test]
     fn blocking_commands_use_separate_lanes() {
         for name in [

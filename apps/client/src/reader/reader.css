@@ -13,6 +13,22 @@ html:has(.ps-reader-root) {
   --reader-rule: color-mix(in oklab, var(--ink-primary) 13%, transparent);
   --reader-wash: color-mix(in oklab, var(--accent-vermilion) 9%, var(--bg-sheet));
 }
+@media (prefers-reduced-motion: no-preference) {
+  .ps-reader-root {
+    transition:
+      background-color 240ms var(--ease-editorial),
+      color 200ms var(--ease-editorial);
+    animation: ps-reader-surface-enter 200ms var(--ease-editorial) both;
+  }
+}
+@keyframes ps-reader-surface-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
 .ps-reader-root[data-pane-pinned] {
   --reader-pane-width: clamp(300px, 30vw, 384px);
 }
@@ -66,15 +82,26 @@ html:has(.ps-reader-root) {
   outline-offset: -2px;
 }
 .reader-pinned-pane > header {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 8px 8px 8px 18px;
+  padding: 9px 10px 10px 18px;
   border-bottom: 1px solid var(--reader-rule);
+}
+.reader-pinned-pane > header::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 2px;
+  block-size: 1px;
+  background: color-mix(in oklab, var(--ink-primary) 7%, transparent);
+  pointer-events: none;
 }
 .reader-pinned-pane h2 {
   margin: 0 auto 0 0;
-  font-size: 16px;
+  font-size: 16.5px;
+  letter-spacing: 0.02em;
 }
 .reader-pane-scroll {
   flex: 1 1 auto;
@@ -114,8 +141,7 @@ html:has(.ps-reader-root) {
   --reader-finis-h: 0px;
   --reader-vertical-bubble-h: 0px;
 }
-.reader-canvas[data-reader-ready="true"] .reader-frame,
-.reader-canvas[data-reader-ready="true"] .reader-gutter {
+.reader-canvas[data-reader-ready="true"] .reader-frame {
   bottom: calc(
     var(--reader-inset-bottom) + var(--reader-finis-h) + var(--reader-vertical-bubble-h)
   );
@@ -164,18 +190,10 @@ html:has(.ps-reader-root) {
 }
 .reader-frame[data-spread] .reader-track {
   column-count: 2;
+  column-rule: 1px solid color-mix(in oklab, var(--ink-primary) 11%, transparent);
 }
 .reader-frame[data-balanced] .reader-track {
   column-fill: balance;
-}
-.reader-gutter {
-  position: absolute;
-  top: var(--reader-inset-top);
-  bottom: var(--reader-inset-bottom);
-  left: calc((100% + var(--reader-left) - var(--reader-right)) / 2);
-  width: 1px;
-  pointer-events: none;
-  background: color-mix(in oklab, var(--ink-primary) 10%, transparent);
 }
 .reader-frame[data-mode="vertical"] {
   direction: rtl;
@@ -440,6 +458,48 @@ html:has(.ps-reader-root) {
   display: block;
   height: 100%;
   object-fit: contain;
+}
+
+/* Quiet desktop fine-pointer edge page-turn affordance (completely hidden on touch) */
+.reader-edge-nav {
+  display: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .reader-edge-nav {
+    position: absolute;
+    top: 50%;
+    z-index: 12;
+    display: flex;
+    width: 44px;
+    height: 88px;
+    transform: translateY(-50%);
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: var(--ps-radius-control);
+    background: transparent;
+    color: var(--ink-secondary);
+    opacity: 0;
+    cursor: pointer;
+    transition:
+      opacity 160ms var(--ease-editorial),
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease;
+  }
+  .reader-edge-nav--prev {
+    left: max(8px, var(--ps-safe-left, 0px));
+  }
+  .reader-edge-nav--next {
+    right: max(8px, var(--ps-safe-right, 0px));
+  }
+  .reader-edge-nav:hover,
+  .reader-edge-nav:focus-visible {
+    opacity: 0.92;
+    border-color: var(--border-hair);
+    background: color-mix(in oklab, var(--bg-sheet) 88%, var(--bg-whisper));
+    color: var(--ink-primary);
+  }
 }
 .reader-spread[data-fit-width] {
   display: block;
@@ -709,6 +769,8 @@ html:has(.ps-reader-root) {
   padding-block: 4px;
 }
 .reader-font-import > span {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
   color: var(--ink-secondary);
   text-wrap: balance;
 }
@@ -716,22 +778,65 @@ html:has(.ps-reader-root) {
   width: min(30vw, 120px);
   accent-color: var(--accent-vermilion);
 }
+.reader-type-label {
+  min-width: 56px;
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+.reader-papers-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
 .reader-papers {
   display: grid;
-  grid-template-columns: repeat(5, minmax(44px, 1fr));
-  gap: clamp(4px, 1.5vw, 8px);
+  grid-template-columns: repeat(4, minmax(44px, 1fr));
+  gap: 8px;
 }
 .reader-paper {
+  position: relative;
   display: grid;
   justify-items: center;
   align-content: center;
-  gap: 2px;
-  min-height: 52px;
-  padding: 3px 0;
+  gap: 3px;
+  min-height: 58px;
+  padding: 7px 4px 6px;
   border: 1px solid;
   border-radius: var(--ps-radius-control);
-  font: 500 12px/1.4 var(--font-ui);
+  font: 500 12px/1.35 var(--font-ui);
+  letter-spacing: 0.02em;
   cursor: pointer;
+}
+.reader-paper::after {
+  content: "";
+  position: absolute;
+  inset-inline: 24%;
+  inset-block-end: 0;
+  block-size: 1.5px;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+}
+.reader-paper[aria-pressed="true"]::after {
+  opacity: 0.6;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .reader-paper {
+    transition:
+      border-color 180ms var(--ease-editorial),
+      box-shadow 180ms var(--ease-editorial);
+  }
+}
+.reader-paper-sync-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  opacity: 0.72;
 }
 .reader-paper-sample {
   display: grid;
@@ -918,7 +1023,7 @@ html:has(.ps-reader-root) {
   .reader-inline-bubble::after {
     content: "";
     position: absolute;
-    inset: -10px;
+    inset: -11px;
   }
 }
 

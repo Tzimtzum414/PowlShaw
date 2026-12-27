@@ -163,10 +163,10 @@ export function BookshelfToolbar({
     <span
       role="status"
       aria-atomic="true"
-      className="ps-ui-label flex min-w-0 max-w-full items-baseline gap-1.5 overflow-hidden whitespace-nowrap text-[12px] text-[var(--ink-secondary)]"
+      className="ps-ui-label flex min-w-0 max-w-full items-baseline gap-1.5 overflow-hidden whitespace-nowrap text-[12.5px] text-[var(--ink-muted)]"
     >
       <span className="hidden truncate sm:block">{activeLabel}</span>
-      <span className="truncate tabular-nums">
+      <span className="ps-tabular truncate">
         {visibleCount < matchCount
           ? `已显示 ${visibleCount} / ${matchCount} 本`
           : `${matchCount} 本`}
@@ -240,8 +240,8 @@ export function BookshelfToolbar({
         style={{ borderBottomWidth: 0 }}
       >
         <div className="min-w-0">
-          <div className="flex items-baseline gap-2">
-            <h1 className="ps-display-title m-0 shrink-0 text-[22px] leading-none text-[var(--ink-primary)]">
+          <div className="flex items-baseline gap-2.5">
+            <h1 className="ps-display-title m-0 shrink-0 text-[25px] leading-none tracking-[0.02em] text-[var(--ink-primary)] lg:text-[28px]">
               书架
             </h1>
             {!empty ? summary : null}
@@ -335,73 +335,73 @@ export function BookshelfToolbar({
                   </div>
                 ) : null}
               </div>
-            </>
-          ) : null}
-          <div ref={importMenu} className="relative">
-            <button
-              type="button"
-              aria-expanded={importMenuOpen}
-              disabled={importing}
-              onClick={onToggleImportMenu}
-              className="ps-shelf-import-btn ps-bracket-btn ps-focus-inset ps-pressable mr-[4px] flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 px-2 text-[14px] font-medium disabled:cursor-wait"
-            >
-              <Icon name="plus" size={15} className="text-[var(--accent-vermilion)]" />
-              <span className="text-[var(--ink-primary)]">导入</span>
-            </button>
-            {importMenuOpen ? (
-              <div className="absolute right-0 top-[calc(100%+8px)] z-40 max-h-[clamp(44px,calc(100dvh-var(--ps-safe-top)-var(--ps-safe-bottom)-var(--ps-bottom-nav-h)-10rem),60dvh)] w-[240px] overflow-y-auto overscroll-contain rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)]">
+              <div ref={importMenu} className="relative">
                 <button
                   type="button"
-                  onClick={onImportCopy}
-                  className="ps-shelf-menu-item ps-focus-inset ps-pressable ps-ui-label flex min-h-[54px] w-full items-center gap-2.5 border-0 bg-transparent px-3 text-left cursor-pointer hover:bg-[var(--bg-whisper)]"
+                  aria-expanded={importMenuOpen}
+                  disabled={importing}
+                  onClick={onToggleImportMenu}
+                  className="ps-cta ps-cta--compact shrink-0 disabled:cursor-wait"
                 >
-                  <Icon name="file-text" size={16} />
-                  <span>
-                    <span className="ps-ui-label block text-[13px] text-[var(--ink-primary)]">
-                      导入本地文件
-                    </span>
-                    <span className="ps-ui-label block text-[12px] text-[var(--ink-muted)]">
-                      复制到本机书库
-                    </span>
-                  </span>
+                  <Icon name="plus" size={15} className="text-[var(--accent-vermilion-ink)]" />
+                  <span>导入</span>
                 </button>
-                {["desktop", "android"].includes(nativePlatform()) && (
-                  <>
+                {importMenuOpen ? (
+                  <div className="absolute right-0 top-[calc(100%+8px)] z-40 max-h-[clamp(44px,calc(100dvh-var(--ps-safe-top)-var(--ps-safe-bottom)-var(--ps-bottom-nav-h)-10rem),60dvh)] w-[240px] overflow-y-auto overscroll-contain rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)]">
                     <button
                       type="button"
-                      onClick={onImportLink}
+                      onClick={onImportCopy}
                       className="ps-shelf-menu-item ps-focus-inset ps-pressable ps-ui-label flex min-h-[54px] w-full items-center gap-2.5 border-0 bg-transparent px-3 text-left cursor-pointer hover:bg-[var(--bg-whisper)]"
                     >
-                      <Icon name="link" size={16} />
+                      <Icon name="file-text" size={16} />
                       <span>
                         <span className="ps-ui-label block text-[13px] text-[var(--ink-primary)]">
-                          关联原文件
+                          导入本地文件
                         </span>
                         <span className="ps-ui-label block text-[12px] text-[var(--ink-muted)]">
-                          不复制大文件
+                          复制到本机书库
                         </span>
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={onImportFolder}
-                      className="ps-shelf-menu-item ps-focus-inset ps-pressable ps-ui-label flex min-h-[54px] w-full items-center gap-2.5 border-0 bg-transparent px-3 text-left cursor-pointer hover:bg-[var(--bg-whisper)]"
-                    >
-                      <Icon name="folder-open" size={16} />
-                      <span>
-                        <span className="ps-ui-label block text-[13px] text-[var(--ink-primary)]">
-                          扫描书库文件夹
-                        </span>
-                        <span className="ps-ui-label block text-[12px] text-[var(--ink-muted)]">
-                          批量识别电子书
-                        </span>
-                      </span>
-                    </button>
-                  </>
-                )}
+                    {["desktop", "android"].includes(nativePlatform()) && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={onImportLink}
+                          className="ps-shelf-menu-item ps-focus-inset ps-pressable ps-ui-label flex min-h-[54px] w-full items-center gap-2.5 border-0 bg-transparent px-3 text-left cursor-pointer hover:bg-[var(--bg-whisper)]"
+                        >
+                          <Icon name="link" size={16} />
+                          <span>
+                            <span className="ps-ui-label block text-[13px] text-[var(--ink-primary)]">
+                              关联原文件
+                            </span>
+                            <span className="ps-ui-label block text-[12px] text-[var(--ink-muted)]">
+                              不复制大文件
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onImportFolder}
+                          className="ps-shelf-menu-item ps-focus-inset ps-pressable ps-ui-label flex min-h-[54px] w-full items-center gap-2.5 border-0 bg-transparent px-3 text-left cursor-pointer hover:bg-[var(--bg-whisper)]"
+                        >
+                          <Icon name="folder-open" size={16} />
+                          <span>
+                            <span className="ps-ui-label block text-[13px] text-[var(--ink-primary)]">
+                              扫描书库文件夹
+                            </span>
+                            <span className="ps-ui-label block text-[12px] text-[var(--ink-muted)]">
+                              批量识别电子书
+                            </span>
+                          </span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ) : null}
               </div>
-            ) : null}
-          </div>
+            </>
+          ) : null}
         </div>
       </header>
 
@@ -413,18 +413,21 @@ export function BookshelfToolbar({
               type="button"
               onClick={() => onFilterChange(key)}
               aria-pressed={filter === key}
-              className={`ps-focus-inset ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 snap-start items-center justify-center whitespace-nowrap border-0 border-b-2 bg-transparent px-1 text-center text-[12.5px] cursor-pointer ${filter === key ? "border-[var(--accent-vermilion)] font-medium text-[var(--ink-primary)]" : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"}`}
+              className={`ps-focus-inset ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 snap-start items-center justify-center whitespace-nowrap border-0 border-b-2 bg-transparent px-1.5 text-center text-[13px] cursor-pointer ${filter === key ? "border-[var(--accent-vermilion)] font-medium text-[var(--ink-primary)]" : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"}`}
             >
               {label}
             </button>
           ))}
+          {groups.length > 0 ? (
+            <span aria-hidden="true" className="mx-1 h-3 w-px shrink-0 bg-[var(--border-hair)]" />
+          ) : null}
           {groups.map((group) => (
             <button
               key={group.id}
               type="button"
               onClick={() => onFilterChange(group.id)}
               aria-pressed={filter === group.id}
-              className={`ps-focus-inset ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 snap-start items-center justify-center whitespace-nowrap border-0 border-b-2 bg-transparent px-1 text-center text-[12.5px] cursor-pointer ${filter === group.id ? "border-[var(--accent-vermilion)] font-medium text-[var(--ink-primary)]" : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"}`}
+              className={`ps-focus-inset ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 snap-start items-center justify-center whitespace-nowrap border-0 border-b-2 bg-transparent px-1.5 text-center text-[13px] cursor-pointer ${filter === group.id ? "border-[var(--accent-vermilion)] font-medium text-[var(--ink-primary)]" : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"}`}
             >
               {group.name}
             </button>

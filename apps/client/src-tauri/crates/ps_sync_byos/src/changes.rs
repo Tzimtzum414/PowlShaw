@@ -98,6 +98,27 @@ pub(super) fn ensure_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// On the first partial scan record keys (never values) of skipped rows so
+// enabling another category later doesn't require a full library rescan.
+pub(super) fn queue_deferred(db: &Connection, tables: &[&str]) -> Result<()> {
+    for &(source, fields) in SOURCES {
+        let table = if source == "mark_tombstones" {
+            "marks"
+        } else {
+            source
+        };
+        if !tables.contains(&table) {
+            db.execute(&format!("INSERT OR IGNORE INTO journal_changes SELECT '{source}',json_array('personal-backup','{source}',{}) FROM {source}",fields.join(",")),[])?;
+        }
+    }
+    if !tables.contains(&"book_settings") {
+        db.execute("INSERT OR IGNORE INTO journal_changes SELECT 'book_settings',
+            json_array('personal-backup','book_settings',substr(key,6),CASE substr(key,1,5) WHEN 'hide:' THEN 'hide_annotations' ELSE 'memo' END)
+            FROM client_settings WHERE key GLOB 'memo:?*' OR key GLOB 'hide:?*'",[])?;
+    }
+    Ok(())
+}
+
 pub(super) fn needs_full_capture(db: &Connection) -> Result<bool> {
     ensure_schema(db)?;
     Ok(db.query_row(

@@ -55,7 +55,7 @@ export function SalonWishAction(target: WishTarget) {
   return (
     <WishAction
       item={item}
-      className="ml-auto w-auto! max-w-none! shrink-0 border-0! text-[var(--zone-salon-ink)]! aria-pressed:underline underline-offset-4"
+      className="ps-salon-wish ml-auto min-h-11 min-w-11 shrink-0 aria-pressed:underline underline-offset-4"
     />
   );
 }
@@ -83,6 +83,8 @@ type QuoteProps = {
   post: QuotePost;
   isLoggedIn: boolean;
   onSavePng: PowlshawSpaceViewProps["onSavePng"];
+  onSharePng?: PowlshawSpaceViewProps["onSharePng"];
+  onCopyPng?: PowlshawSpaceViewProps["onCopyPng"];
 };
 
 function isPublic(item: ShareState, guest: boolean, confirmed?: boolean) {
@@ -118,7 +120,13 @@ export function canShareSalonSource(post: QuotePost, isLoggedIn: boolean) {
   );
 }
 
-export function SalonQuoteActions({ post, isLoggedIn, onSavePng }: QuoteProps) {
+export function SalonQuoteActions({
+  post,
+  isLoggedIn,
+  onSavePng,
+  onSharePng,
+  onCopyPng,
+}: QuoteProps) {
   const isDeniedWork = useContext(SalonWorkGuard);
   const source = post.sourceWork;
   const slug = source?.slug?.trim();
@@ -147,18 +155,20 @@ export function SalonQuoteActions({ post, isLoggedIn, onSavePng }: QuoteProps) {
       bookTitle={bookTitle}
       author={author}
       onSavePng={onSavePng}
+      onSharePng={onSharePng}
+      onCopyPng={onCopyPng}
     />
   );
 }
 
-type QuoteCard = Pick<QuoteProps, "onSavePng"> & {
+type QuoteCard = Pick<QuoteProps, "onSavePng" | "onSharePng" | "onCopyPng"> & {
   slug: string;
   quote: string;
   bookTitle: string;
   author: string;
 };
 
-function QuoteButton({ slug, onSavePng, ...card }: QuoteCard) {
+function QuoteButton({ slug, onSavePng, onSharePng, onCopyPng, ...card }: QuoteCard) {
   const isDeniedWork = useContext(SalonWorkGuard);
   const [open, setOpen] = useState(false);
   const close = () => setOpen(false);
@@ -185,7 +195,7 @@ function QuoteButton({ slug, onSavePng, ...card }: QuoteCard) {
   };
 
   return (
-    <div className="ps-ui-label -mt-3 flex justify-end text-[13px] text-[var(--zone-salon-ink)]">
+    <div className="ps-salon-quote-actions ps-ui-label">
       <button
         type="button"
         onClick={() => {
@@ -204,6 +214,8 @@ function QuoteButton({ slug, onSavePng, ...card }: QuoteCard) {
                 {...card}
                 source={{ visibility: "public", available: true, canShareNote: false }}
                 onSavePng={save}
+                {...(onSharePng ? { onSharePng } : {})}
+                {...(onCopyPng ? { onCopyPng } : {})}
               />
             </Suspense>
           </div>,

@@ -8,7 +8,7 @@ import type { WorkTarget } from "@/features/powlshaw/libraryHistory";
 import { useWishContext } from "@/features/wishlist/WishProvider";
 import type { WishDrawerProps } from "@/features/wishlist/WishDrawer";
 import type { WishSource } from "@/lib/useWishList";
-import { useBackHandler } from "@/ports/client-port";
+import { desktopOs, formatShortcut, useBackHandler } from "@/ports/client-port";
 
 export type PrimaryTab = "shelf" | "coreading" | "powlshaw" | "profile";
 
@@ -42,7 +42,7 @@ export function CoReadingWishSource({
     return <CoReadingDetail book={source.book} view={view} onClose={onClose} />;
   const { entry } = source;
   return (
-    <WarmDrawer open title={entry.listTitle || "书单"} onClose={onClose}>
+    <WarmDrawer open title={entry.listTitle || "书单"} presentation="reading" onClose={onClose}>
       <p className="ps-ui-label text-[13px] text-[var(--ink-secondary)]">{entry.authorName}</p>
       <p className="whitespace-pre-wrap">{entry.commentary}</p>
       <ol className="divide-y divide-[var(--border-hair)]">
@@ -195,6 +195,8 @@ export function AppShell({
 }: AppShellProps) {
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const themeAction = isDark ? "切换到日间模式" : "切换到夜间模式";
+  const isMacDesktop = isDesktopTauri && desktopOs() === "macos";
+  const searchShortcut = formatShortcut("K");
 
   return (
     <div
@@ -221,10 +223,10 @@ export function AppShell({
                 : "flex-col justify-center gap-2"
             }`}
           >
-            <div className="flex items-center gap-2">
-              <BrandMark size={32} />
+            <div className="flex items-center gap-2.5">
+              <BrandMark size={30} />
               {sidebarExpanded ? (
-                <span className="hidden font-[family-name:var(--font-en)] text-[20px] font-medium leading-none text-[var(--ink-primary)] lg:block">
+                <span className="hidden font-[family-name:var(--font-en)] text-[19px] font-medium leading-none tracking-[0.02em] text-[var(--ink-primary)] lg:block">
                   PowlShaw
                 </span>
               ) : null}
@@ -241,7 +243,7 @@ export function AppShell({
           </div>
 
           {/* 4 Primary Navigation Tabs */}
-          <nav className="flex flex-col gap-1.5">
+          <nav className="flex flex-col gap-1">
             {PRIMARY_TABS.map((tab) => {
               const active = activeTab === tab.key;
               const showDot = tab.key === "profile" && unreadInboxCount > 0;
@@ -251,16 +253,24 @@ export function AppShell({
                   type="button"
                   aria-current={active ? "page" : undefined}
                   onClick={() => onSelectTab(tab.key)}
-                  className={`group relative flex min-h-[48px] min-w-[44px] items-center rounded-[2px] border-y-0 border-r-0 border-l-2 cursor-pointer motion-safe:transition-colors ${
+                  className={`ps-pressable group relative flex min-h-[50px] min-w-[44px] items-center rounded-[var(--ps-radius-control)] border-0 cursor-pointer motion-safe:transition-colors ${
                     sidebarExpanded
-                      ? "flex-col justify-center gap-0.5 px-1.5 lg:flex-row lg:justify-start lg:gap-3 lg:px-3"
-                      : "flex-col justify-center gap-0.5 px-1.5"
+                      ? "flex-col justify-center gap-1 px-1.5 lg:min-h-[44px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3"
+                      : "flex-col justify-center gap-1 px-1.5"
                   } ${
                     active
-                      ? "border-l-[var(--accent-vermilion)] bg-[var(--bg-sheet)] text-[var(--ink-primary)]"
-                      : "border-l-transparent bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                      ? "-mr-3 rounded-r-none bg-[var(--bg-sheet)] pr-4 text-[var(--ink-primary)] lg:mr-0 lg:rounded-[var(--ps-radius-control)] lg:pr-3"
+                      : "bg-transparent text-[var(--ink-secondary)] hover:bg-[color-mix(in_oklab,var(--bg-sheet)_52%,transparent)] hover:text-[var(--ink-primary)]"
                   }`}
                 >
+                  {active ? (
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute top-1/2 h-5 w-[2px] -translate-y-1/2 bg-[var(--accent-vermilion)] ${
+                        sidebarExpanded ? "right-0 lg:right-auto lg:left-0" : "right-0"
+                      }`}
+                    />
+                  ) : null}
                   <span className="relative flex items-center justify-center">
                     <Icon
                       name={tab.icon}
@@ -288,23 +298,34 @@ export function AppShell({
         </div>
 
         {/* Bottom Utility Actions on Rail / Sidebar */}
-        <div className="flex shrink-0 flex-col gap-2 px-3">
+        <div className="flex shrink-0 flex-col gap-1 border-t border-[var(--ps-rail-divider)] px-3 pt-3">
+          {onQuickImport ? (
+            <button
+              type="button"
+              onClick={onQuickImport}
+              aria-label="导入书籍"
+              title="导入书籍"
+              className="ps-touch-btn flex items-center justify-center gap-2 rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2 text-[var(--ink-secondary)] cursor-pointer transition-colors hover:bg-[color-mix(in_oklab,var(--bg-sheet)_52%,transparent)] hover:text-[var(--ink-primary)] lg:hidden"
+            >
+              <Icon name="plus" size={17} />
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={onGlobalSearch}
-            className={`ps-touch-btn flex items-center justify-center gap-2 rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer transition-colors hover:text-[var(--ink-primary)] ${
+            className={`ps-touch-btn flex items-center justify-center gap-2 rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer transition-colors hover:bg-[color-mix(in_oklab,var(--bg-sheet)_52%,transparent)] hover:text-[var(--ink-primary)] ${
               sidebarExpanded ? "px-2 lg:hidden" : "px-2"
             }`}
             aria-label="搜索与快捷操作"
             aria-keyshortcuts="Control+k Meta+k"
-            title="搜索与快捷操作 · Ctrl K"
+            title={`搜索与快捷操作 · ${searchShortcut}`}
           >
             <Icon name="search" size={17} />
             {sidebarExpanded ? (
               <span className="ps-ui-label hidden items-center gap-2 text-[13px] lg:flex">
                 搜索
-                <kbd className="ps-tabular rounded-[2px] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
-                  Ctrl K
+                <kbd className="ps-tabular pointer-coarse:hidden rounded-[2px] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
+                  {searchShortcut}
                 </kbd>
               </span>
             ) : null}
@@ -313,7 +334,7 @@ export function AppShell({
             type="button"
             onClick={onToggleDark}
             aria-label={themeAction}
-            className={`ps-touch-btn flex items-center justify-center gap-2 rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer transition-colors hover:text-[var(--ink-primary)] ${
+            className={`ps-touch-btn flex items-center justify-center gap-2 rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer transition-colors hover:bg-[color-mix(in_oklab,var(--bg-sheet)_52%,transparent)] hover:text-[var(--ink-primary)] ${
               sidebarExpanded ? "px-2 lg:justify-start lg:px-3" : "px-2"
             }`}
           >
@@ -334,69 +355,72 @@ export function AppShell({
           style={{ height: "var(--ps-safe-top)" }}
         />
 
-        {/* Integrated Desktop Window Titlebar (`>= 1024px`) */}
+        {/* Integrated Desktop/Pad Utility Bar (`>= 1024px`) — avoids duplicating page H1 */}
         <header
           data-tauri-drag-region=""
-          className="sticky top-0 z-30 hidden h-[calc(var(--ps-desktop-titlebar-h)+var(--ps-safe-top))] min-h-[calc(48px+var(--ps-safe-top))] shrink-0 items-center justify-between border-b border-[var(--ps-rail-divider)] bg-[var(--ps-surface-rail)] px-4 pt-[var(--ps-safe-top)] select-none lg:flex"
+          className="sticky top-0 z-30 hidden h-[calc(var(--ps-desktop-titlebar-h)+var(--ps-safe-top))] shrink-0 items-center justify-between border-b border-[var(--ps-rail-divider)] bg-[var(--ps-surface-rail)] px-4 pt-[var(--ps-safe-top)] select-none lg:flex"
         >
-          <div className="flex items-center gap-3" data-tauri-drag-region="">
-            <span className="ps-ui-label tracking-[0.14em] text-[var(--ink-muted)]">
-              {PRIMARY_TABS.find((t) => t.key === activeTab)?.label ?? "书架"}
-            </span>
-          </div>
+          <div className="flex items-center gap-2" data-tauri-drag-region="" aria-hidden="true" />
           <div className="absolute left-1/2 flex -translate-x-1/2 items-center gap-2">
             <button
               type="button"
               onClick={onGlobalSearch}
               aria-keyshortcuts="Control+k Meta+k"
-              className="ps-touch-btn group flex items-center rounded-[2px] border-0 bg-transparent text-[var(--ink-muted)] cursor-pointer hover:text-[var(--ink-primary)]"
+              className="ps-focus-inset ps-touch-btn group flex items-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-muted)] cursor-pointer hover:text-[var(--ink-primary)]"
             >
-              <span className="ps-ui-label flex h-7 items-center gap-2 border-b border-[var(--border-hair)] px-2.5 group-hover:border-[var(--accent-vermilion)]">
+              <span className="ps-ui-label flex h-8 items-center gap-2.5 rounded-[var(--ps-radius-control)] border border-[var(--ps-border-card)] bg-[var(--bg-sheet)] px-3.5 text-[12.5px] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] group-hover:border-[var(--border-control)]">
                 <Icon name="search" size={13} />
                 搜索与快捷操作
-                <kbd className="ps-tabular rounded-[2px] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
-                  Ctrl K
+                <kbd className="ps-tabular pointer-coarse:hidden rounded-[2px] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[11px] text-[var(--ink-muted)]">
+                  {searchShortcut}
                 </kbd>
               </span>
             </button>
           </div>
-          {isDesktopTauri && onWindowMinimize && onWindowMaximize && onWindowClose ? (
-            <div data-ps-window-controls="" className="ml-auto flex items-center gap-0.5">
-              {onQuickImport && (
+          <div className="ml-auto flex items-center gap-1">
+            {isDesktopTauri && onQuickImport ? (
+              <button
+                type="button"
+                className="ps-touch-btn ps-ui-label inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2.5 text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)]"
+                onClick={onQuickImport}
+              >
+                <Icon name="plus" size={13} />
+                导入书籍
+              </button>
+            ) : null}
+            {isDesktopTauri &&
+            !isMacDesktop &&
+            onWindowMinimize &&
+            onWindowMaximize &&
+            onWindowClose ? (
+              <div data-ps-window-controls="" className="ml-1 flex items-center gap-0.5">
                 <button
                   type="button"
-                  className="ps-touch-btn ps-ui-label mr-3 cursor-pointer rounded-[2px] border-0 bg-transparent px-2 text-[12px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                  onClick={onQuickImport}
+                  aria-label="最小化"
+                  onClick={onWindowMinimize}
+                  className="ps-touch-btn flex items-center justify-center rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)]"
                 >
-                  导入书籍
+                  <Icon name="minus" size={14} />
                 </button>
-              )}
-              <button
-                type="button"
-                aria-label="最小化"
-                onClick={onWindowMinimize}
-                className="ps-touch-btn flex items-center justify-center rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)]"
-              >
-                <Icon name="minus" size={14} />
-              </button>
-              <button
-                type="button"
-                aria-label="最大化"
-                onClick={onWindowMaximize}
-                className="ps-touch-btn flex items-center justify-center rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)]"
-              >
-                <Icon name="square" size={12} />
-              </button>
-              <button
-                type="button"
-                aria-label="关闭窗口"
-                onClick={onWindowClose}
-                className="ps-touch-btn flex items-center justify-center rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)] hover:text-[var(--accent-vermilion-ink)]"
-              >
-                <Icon name="x" size={14} />
-              </button>
-            </div>
-          ) : null}
+                <button
+                  type="button"
+                  aria-label="最大化"
+                  onClick={onWindowMaximize}
+                  className="ps-touch-btn flex items-center justify-center rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)]"
+                >
+                  <Icon name="square" size={12} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭窗口"
+                  onClick={onWindowClose}
+                  className="ps-touch-btn flex items-center justify-center rounded-[2px] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer hover:bg-[var(--bg-whisper)] hover:text-[var(--accent-vermilion-ink)]"
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              </div>
+            ) : null}
+          </div>
         </header>
 
         {/* Main Scrollable Viewport */}

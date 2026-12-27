@@ -26,6 +26,7 @@ import { BookshelfView } from "@/features/bookshelf/BookshelfView";
 import { importFailureNotice } from "@/features/bookshelf/bookshelf-import";
 import type { CoReadingViewProps } from "@/features/coreading/CoReadingView";
 import type { PowlshawSpaceViewProps } from "@/features/powlshaw/PowlshawSpaceView";
+import type { AskboxFocusTarget } from "@/features/powlshaw/AskboxView";
 import type { ProfileDashboardViewProps } from "@/features/profile/ProfileDashboardView";
 import { autoSyncKey, readAutoSyncOnLaunch } from "@/features/profile/cloudPresets";
 import { WishProvider } from "@/features/wishlist/WishProvider";
@@ -36,13 +37,19 @@ import { useBookTypography } from "@/lib/useBookTypography";
 import { useWishList } from "@/lib/useWishList";
 import type { UnifiedReaderViewProps } from "@/reader/UnifiedReaderView";
 import type { TypographyPage } from "@/reader/ReaderTypographyDrawer";
-import { deriveEffectiveTheme, resolveShellSurfaceHex } from "@/lib/v3-tokens";
+import {
+  deriveEffectiveTheme,
+  ensureOptionalReadingFontsLoaded,
+  resolveShellSurfaceHex,
+} from "@/lib/v3-tokens";
 import {
   DEFAULT_APPEARANCE_PREFS,
   DEFAULT_TYPOGRAPHY_PREFS,
   bindNativeBackBridge,
   getClientPort,
   onImportFailures,
+  fontImportNotice,
+  importFontFiles,
   supportsSystemLookup,
   isTauriRuntime,
   useBackHandler,
@@ -57,6 +64,7 @@ import type {
   CoReadingBubbleItem,
   CoReadingDownloadProgress,
   CustomReadingFont,
+  FontBatchImportResult,
   ListCacheNotice,
   DeviceSessionInfo,
   InboxMessage,
@@ -449,6 +457,7 @@ export function App() {
   const appLockSaveRef = useRef({ readGeneration: 0, chain: Promise.resolve() });
 
   const [activeTab, setActiveTab] = useState<PrimaryTab>("shelf");
+  const [openSettingsNonce, setOpenSettingsNonce] = useState(0);
   const [systemTheme, setSystemTheme] = useState<"light" | "dark">(() =>
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches
       ? "dark"
@@ -609,7 +618,7 @@ export function App() {
   const syncInFlight = useRef<{
     account: number;
     connection: number;
-    result: Promise<void>;
+    result: Promise<ByosStatus | void>;
   } | null>(null);
   const [autoSyncDraft, setAutoSyncDraft] = useState<boolean | null>(null);
   const driveAttempt = useRef<{ nonce: string; expiresAtMs: number; finishing: boolean } | null>(
@@ -619,7 +628,7 @@ export function App() {
     connected: false,
     provider: null,
     endpointLabel: "",
-    syncBookFiles: false,
+    syncBookFiles: true,
     autoSyncOnLaunch: true,
     lastSyncAt: null,
     pendingOps: 0,
@@ -753,6 +762,7 @@ export function App() {
     bookAuthor: string;
   } | null>(null);
   const [salonDraftText, setSalonDraftText] = useState<string | null>(null);
+  const [askboxFocus, setAskboxFocus] = useState<AskboxFocusTarget | null>(null);
 
   const isDark =
     deriveEffectiveTheme({
@@ -1789,7 +1799,14 @@ export function App() {
         requests.current.delete("cloudStatus");
         setByos(withSyncPreference(next));
         void refreshAllLocal();
-        notify(next.conflicts.length ? "云盘同步完成，有冲突待处理" : "云盘同步完成", "success");
+        if (next.conflicts.length) {
+          notify("云盘同步完成，有冲突待处理", "neutral");
+        } else if (next.omittedBookFiles && next.omittedBookFiles > 0) {
+          notify(`同步完成，有 ${next.omittedBookFiles} 份原书未同步`, "neutral");
+        } else {
+          notify("云盘同步完成", "success");
+        }
+        return next;
       })
       .catch((error: unknown) => {
         if (current()) throw error;
@@ -2429,30 +2446,59 @@ export function App() {
     setCustomFonts(fonts);
   }
 
-  async function importCustomFontFile(file: File) {
-    const font = await port.importCustomFontFile(file);
-    // ReaderFontFaces in both reader shells follows this list, including the first import.
-    deviceRequests.current.delete("fonts");
-    setCustomFonts((prev) => [...prev.filter((entry) => entry.id !== font.id), font]);
-    notify(`已导入字体「${font.name}」`, "success");
+  function applyFontImport(result: FontBatchImportResult) {
+    if (result.fonts.length) {
+      deviceRequests.current.delete("fonts");
+      setCustomFonts((prev) => {
+        const merged = new Map(prev.map((font) => [font.id, font]));
+        for (const font of result.fonts) merged.set(font.id, font);
+        return [...merged.values()];
+      });
+    }
+    const notice = fontImportNotice(result);
+    // The open drawer keeps the full list of failures available after the toast expires.
+    if (notice) notify(notice.split("\n")[0]!, result.failures.length ? "error" : "success");
+    return result;
   }
 
-  async function importCustomFont() {
+  async function importCustomFontFiles(files: readonly File[]) {
+    const result = port.importCustomFontFiles
+      ? await port.importCustomFontFiles(files)
+      : await importFontFiles(files, (file) => port.importCustomFontFile(file));
+    return applyFontImport(result);
+  }
+
+  async function importCustomFontFile(file: File) {
+    const result = await importCustomFontFiles([file]);
+    if (result.failures.length) throw new Error(result.failures[0]!.reason);
+  }
+
+  async function pickBrowserFiles(accept = "") {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = ".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream";
+    input.multiple = true;
+    input.accept = accept;
     input.hidden = true;
     document.body.append(input);
     try {
-      const file = await new Promise<File | null>((resolve) => {
-        input.onchange = () => resolve(input.files?.[0] ?? null);
-        input.oncancel = () => resolve(null);
+      return await new Promise<File[]>((resolve) => {
+        input.onchange = () => resolve(Array.from(input.files ?? []));
+        input.oncancel = () => resolve([]);
         input.click();
       });
-      if (file) await importCustomFontFile(file);
     } finally {
       input.remove();
     }
+  }
+
+  async function importCustomFont() {
+    if (isTauriRuntime() && port.importCustomFontsFromPicker) {
+      return applyFontImport(await port.importCustomFontsFromPicker());
+    }
+    const files = await pickBrowserFiles(
+      ".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream",
+    );
+    return importCustomFontFiles(files);
   }
 
   async function removeCustomFont(id: string) {
@@ -2477,8 +2523,17 @@ export function App() {
     try {
       const imported = await action();
       if (!imported.length) return;
-      await Promise.all([refreshPartition(), refreshGroups()]);
-      if (!reported) notify(`已导入 ${imported.length} 本书`, "success");
+      const successes = imported.map((book) => `${book.title} · 已导入`).join("\n");
+      if (reported || imported.length > 1) {
+        setImportNotice((notice) =>
+          [notice ?? `已导入 ${imported.length} 本书`, successes].join("\n"),
+        );
+      } else {
+        notify(`已导入《${imported[0]!.title}》`, "success");
+      }
+      await Promise.all([refreshPartition(), refreshGroups()]).catch(() =>
+        notify("书籍已导入，请刷新书架查看", "error"),
+      );
     } catch (error) {
       // A dropped batch may have completed earlier files before the first error.
       void refreshShelf().catch(() => {});
@@ -2491,12 +2546,17 @@ export function App() {
   }
 
   const importPicker = (mode: ShelfBook["storageMode"]) =>
-    importBooks("正在导入书籍并提取封面…", () => port.importFromNativePicker(mode));
+    importBooks("正在导入书籍并提取封面…", async () =>
+      isTauriRuntime()
+        ? port.importFromNativePicker(mode)
+        : port.importBrowserFiles(await pickBrowserFiles(), "copy"),
+    );
 
   const readingTools = {
     customFonts,
     onCustomFontsChange,
     onImportCustomFontFile: importCustomFontFile,
+    onImportCustomFontFiles: importCustomFontFiles,
     onImportCustomFont: importCustomFont,
     onRemoveCustomFont: removeCustomFont,
     onSavePng: savePng,
@@ -2753,7 +2813,25 @@ export function App() {
       if (!activeBook) selectTab("profile");
       setNotesOpen(true);
     },
+    showSettings: () => {
+      selectTab("profile");
+      setOpenSettingsNonce((n) => n + 1);
+    },
   });
+  useEffect(() => {
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(() => ensureOptionalReadingFontsLoaded(), {
+        timeout: 1200,
+      });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(() => ensureOptionalReadingFontsLoaded(), 120);
+    return () => window.clearTimeout(timer);
+  }, []);
   async function refreshAfterMarkWrite() {
     if (!sameView() || changingSession.current) return;
     invalidateStats();
@@ -2872,6 +2950,7 @@ export function App() {
     onRetryEdition: () => requireRefresh(refreshLibrary()),
     isDeniedWork: () => !sameView() || changingSession.current,
     isLoggedIn: Boolean(session?.authenticated),
+    accountScope: session?.authenticated ? session.accountScope : null,
     isOffline,
     isDark,
     interfacePaper: appearance.interfacePaper,
@@ -2972,6 +3051,12 @@ export function App() {
     },
     initialNoteDraft: salonDraftText,
     onClearInitialNoteDraft: () => setSalonDraftText(null),
+    onLoadAskboxPage: (query) => port.getAskboxPage(query),
+    onLoadAskboxWorks: (scope, eventSlug) => port.listAskboxWorks(scope, eventSlug),
+    onRunAskboxAction: (action) => port.runAskboxAction(action),
+    onNotify: notify,
+    initialAskboxFocus: askboxFocus,
+    onClearInitialAskboxFocus: () => setAskboxFocus(null),
   };
 
   const readerProps: UnifiedReaderViewProps | null = activeBook
@@ -3010,6 +3095,7 @@ export function App() {
         bookmarks: openBookmarks,
         coReadingBubbles: openBubbles,
         isDark,
+        interfacePaper: appearance.interfacePaper,
         isLoggedIn: Boolean(session?.authenticated),
         prefs:
           activeBook.format === "CBZ" || activeBook.format === "ZIP" ? typography : bookType.prefs,
@@ -3321,6 +3407,7 @@ export function App() {
               <Activity mode={activeTab === "profile" ? "visible" : "hidden"}>
                 <LazyProfileDashboardView
                   {...apiOriginActions}
+                  openSettingsNonce={openSettingsNonce}
                   session={session}
                   isDark={isDark}
                   appearance={appearance}
@@ -3369,6 +3456,37 @@ export function App() {
                     requests.current.delete("inbox");
                     setInbox((prev) => prev.map((m) => ({ ...m, read: true })));
                   }}
+                  onOpenAskbox={(targetUrl) => {
+                    let focus: AskboxFocusTarget = { tab: "received", filter: "all" };
+                    if (targetUrl) {
+                      try {
+                        const parsed = new URL(targetUrl, "https://powlshaw.com");
+                        const tabParam = parsed.searchParams.get("tab");
+                        const filterParam = parsed.searchParams.get("filter");
+                        const itemParam = parsed.searchParams.get("item") ?? undefined;
+                        const refParam = parsed.searchParams.get("ref") ?? undefined;
+                        focus = {
+                          tab:
+                            tabParam === "sent" || tabParam === "public" || tabParam === "received"
+                              ? tabParam
+                              : "received",
+                          filter:
+                            filterParam === "pending" ||
+                            filterParam === "answered" ||
+                            filterParam === "archived" ||
+                            filterParam === "all"
+                              ? filterParam
+                              : "all",
+                          ...(itemParam ? { itemId: itemParam } : {}),
+                          ...(refParam ? { ref: refParam } : {}),
+                        };
+                      } catch {
+                        // Fall back to received inbox view.
+                      }
+                    }
+                    setAskboxFocus(focus);
+                    selectTab("powlshaw");
+                  }}
                   {...noteActions}
                   onOpenBookAtLocation={openAtLocation}
                   onConfigureByos={async (input) => {
@@ -3395,6 +3513,17 @@ export function App() {
                   }}
                   onTestByosConnection={(input) => port.testByosConnection(input)}
                   onTriggerByosSync={syncCloud}
+                  onUpdateByosPolicy={async (policy) => {
+                    if (!sameView() || changingSession.current) return;
+                    const current = captureByosOwner();
+                    const next = await port.updateByosPolicy(policy);
+                    if (!current()) return;
+                    requests.current.delete("cloudStatus");
+                    setByos(withSyncPreference(next));
+                    return next;
+                  }}
+                  onListByosContent={() => port.listByosContent()}
+                  onDeleteByosCloudBook={(bookId) => port.deleteByosCloudBook(bookId)}
                   onResolveConflict={async (id, res) => {
                     if (!sameView() || changingSession.current) return;
                     const current = captureByosOwner();

@@ -132,8 +132,8 @@ interface InputOptions extends ReaderScope {
   turn: (delta: -1 | 1) => void;
   back: () => void;
   toggle: () => void;
-  search: () => void;
-  bookmark: () => void;
+  search?: () => void;
+  bookmark?: () => void;
   dismissSelection: () => boolean;
 }
 
@@ -238,11 +238,11 @@ export function useReaderInputs(options: InputOptions) {
       )
         return;
       if (e.ctrlKey || e.metaKey) {
-        if (e.key.toLowerCase() === "f") {
+        if (e.key.toLowerCase() === "f" && search) {
           e.preventDefault();
           search();
         }
-        if (e.key.toLowerCase() === "d") {
+        if (e.key.toLowerCase() === "d" && bookmark) {
           e.preventDefault();
           bookmark();
         }

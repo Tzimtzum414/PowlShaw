@@ -257,18 +257,20 @@ export function InlineNote({ note, triggerId, anchor, onOpen, onOpenChange }: In
           onMouseDown={stop}
           onClick={stop}
         >
-          <strong>{note.label}</strong>
-          <p>{note.body}</p>
-          <button
-            type="button"
-            className="reader-action"
-            onClick={(event) => {
-              stop(event);
-              close();
-            }}
-          >
-            收起脚注
-          </button>
+          <div className="inline-note-head">
+            <strong className="ps-display-title">{note.label}</strong>
+            <button
+              type="button"
+              className="reader-action inline-note-dismiss"
+              onClick={(event) => {
+                stop(event);
+                close();
+              }}
+            >
+              收起脚注
+            </button>
+          </div>
+          <p className="ps-marginalia">{note.body}</p>
         </aside>
       )}
     </span>

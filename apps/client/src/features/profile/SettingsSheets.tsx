@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { EmptyPlate, Icon, MoonWindowAvatar, Stamp, WarmDrawer } from "@/components/primitives";
-import { getClientPort, isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
+import {
+  fontImportNotice,
+  importFontFiles,
+  getClientPort,
+  isTauriRuntime,
+  nativePlatform,
+  useBackHandler,
+} from "@/ports/client-port";
 import type {
   ApiConnectionProbeResult,
   ApiOriginInfo,
@@ -827,10 +834,17 @@ function Privacy({ appLock, onSaveAppLock }: Pick<Dashboard, "appLock" | "onSave
   );
 }
 
-function Inbox({ inbox, onMarkAllInboxRead }: Pick<Dashboard, "inbox" | "onMarkAllInboxRead">) {
+function Inbox({
+  inbox,
+  onMarkAllInboxRead,
+  onOpenAskbox,
+  onClose,
+}: Pick<Dashboard, "inbox" | "onMarkAllInboxRead" | "onOpenAskbox"> & { onClose: () => void }) {
   const { run, busy, status } = useProfileAction();
   if (!inbox.length)
-    return <EmptyPlate title="暂无消息" description="这里会显示共读回复、点赞和展厅消息。" />;
+    return (
+      <EmptyPlate title="暂无消息" description="这里会显示共读回复、点赞、展厅与提问箱消息。" />
+    );
   return (
     <div className="profile-stack">
       {inbox.some((item) => !item.read) && (
@@ -846,21 +860,41 @@ function Inbox({ inbox, onMarkAllInboxRead }: Pick<Dashboard, "inbox" | "onMarkA
       )}
       {status}
       <div className="border-y border-[var(--border-hair)]">
-        {inbox.map((item) => (
-          <article
-            key={item.id}
-            className="border-t border-[var(--border-hair)] py-3 first:border-t-0"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="ps-display-title text-[15px]">{item.title}</h3>
-              {!item.read && <Stamp tone="vermilion">未读</Stamp>}
-            </div>
-            <time className="profile-hint" dateTime={item.createdAt}>
-              {formatTime(item.createdAt)}
-            </time>
-            <p className="ps-prose mt-2">{item.preview}</p>
-          </article>
-        ))}
+        {inbox.map((item) => {
+          const isAskbox =
+            item.kind === "askbox" ||
+            item.title.trim() === "提问箱" ||
+            Boolean(item.targetUrl?.startsWith("/askbox"));
+          const preview = item.preview.trim() || (isAskbox ? "提问箱有新动态，点击前往查看" : "");
+          return (
+            <article
+              key={item.id}
+              className="border-t border-[var(--border-hair)] py-3 first:border-t-0"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="ps-display-title text-[15px]">{item.title}</h3>
+                {!item.read && <Stamp tone="vermilion">未读</Stamp>}
+              </div>
+              <time className="profile-hint" dateTime={item.createdAt}>
+                {formatTime(item.createdAt)}
+              </time>
+              {preview && <p className="ps-prose mt-2 mb-0">{preview}</p>}
+              {isAskbox && onOpenAskbox && (
+                <button
+                  type="button"
+                  className="ps-ui-label mt-2 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[13px] text-[var(--accent-vermilion-ink)] underline underline-offset-4"
+                  onClick={() => {
+                    onClose();
+                    onOpenAskbox(item.targetUrl ?? undefined);
+                  }}
+                >
+                  前往提问箱查看
+                  <Icon name="arrow-right" size={14} />
+                </button>
+              )}
+            </article>
+          );
+        })}
       </div>
     </div>
   );
@@ -1075,17 +1109,22 @@ function Account({
   );
 }
 
-type FontActions = {
-  readonly onImportCustomFontFile?: (file: File) => Promise<CustomReadingFont | void>;
-  readonly onCustomFontsChange?: (fonts: readonly CustomReadingFont[]) => void | Promise<void>;
-};
-
 function FontManager({
   customFonts,
+  onImportCustomFont,
+  onImportCustomFontFiles,
   onImportCustomFontFile,
   onCustomFontsChange,
   onRemoveCustomFont,
-}: Pick<Dashboard, "customFonts" | "onRemoveCustomFont"> & FontActions) {
+}: Pick<
+  Dashboard,
+  | "customFonts"
+  | "onRemoveCustomFont"
+  | "onImportCustomFont"
+  | "onImportCustomFontFiles"
+  | "onImportCustomFontFile"
+  | "onCustomFontsChange"
+>) {
   const [local, setLocal] = useState<readonly CustomReadingFont[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [remove, setRemove] = useState<string | null>(null);
@@ -1115,36 +1154,40 @@ function FontManager({
     };
   }, [customFonts]);
 
-  async function refreshFonts(imported?: CustomReadingFont | void) {
-    // The dashboard can supply summaries, but readers need the complete font records.
-    const list =
-      imported &&
-      !failed &&
-      fonts.every((font): font is CustomReadingFont => "url" in font && "fileName" in font)
-        ? [...fonts.filter((font) => font.id !== imported.id), imported]
-        : await getClientPort().listCustomFonts();
+  async function refreshFonts() {
+    const list = await getClientPort().listCustomFonts();
     setLocal(list);
     setFailed(false);
     await onCustomFontsChange?.(list);
   }
 
-  function importFile(input: File) {
-    const valid =
-      /\.(ttf|otf|woff|woff2|ttc)$/i.test(input.name) &&
-      input.size > 0 &&
-      input.size <= 96 * 1024 * 1024;
+  function importFiles(files?: readonly File[]) {
+    const port = getClientPort();
+    const picker = onImportCustomFont ?? port.importCustomFontsFromPicker;
+    if (!files && (!isTauriRuntime() || !picker)) {
+      file.current?.click();
+      return;
+    }
     void run(
       "正在导入字体…",
-      "字体已导入",
-      valid
-        ? "字体导入失败，请检查文件是否完整后重试。"
-        : "请选择有效的字体文件，大小不能超过 96 MiB。",
+      (result) => ({
+        state: result?.failures.length ? "error" : "success",
+        message: result ? fontImportNotice(result) : "",
+      }),
+      "字体导入失败，请检查文件是否完整后重试。",
       async () => {
-        if (!valid) throw new Error();
-        const imported = onImportCustomFontFile
-          ? await onImportCustomFontFile(input)
-          : await getClientPort().importCustomFontFile(input);
-        await refreshFonts(imported);
+        if (!files) {
+          const result = await picker?.();
+          if (!onImportCustomFont && result?.fonts.length) await refreshFonts();
+          return result;
+        }
+        if (onImportCustomFontFiles) return onImportCustomFontFiles(files);
+        const result = onImportCustomFontFile
+          ? await importFontFiles(files, onImportCustomFontFile)
+          : await (port.importCustomFontFiles?.(files) ??
+              importFontFiles(files, (file) => port.importCustomFontFile(file)));
+        if (result?.fonts.length) await refreshFonts();
+        return result;
       },
     );
   }
@@ -1164,13 +1207,14 @@ function FontManager({
       <input
         hidden
         type="file"
+        multiple
         ref={file}
         aria-label="选择字体文件"
         accept=".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream"
         onChange={(e) => {
-          const input = e.target.files?.[0];
+          const files = Array.from(e.target.files ?? []);
           e.target.value = "";
-          if (input) importFile(input);
+          if (files.length) importFiles(files);
         }}
       />
       <button
@@ -1178,7 +1222,7 @@ function FontManager({
         type="button"
         disabled={busy || loading}
         aria-busy={busy}
-        onClick={() => file.current?.click()}
+        onClick={() => importFiles()}
       >
         导入本地字体
       </button>
@@ -1302,13 +1346,12 @@ export function SettingsSheets({
   onOpen = onClose,
   backup,
   ...props
-}: Dashboard &
-  FontActions & {
-    page: SettingsPage;
-    onClose: () => void;
-    onOpen?: (page: SettingsPage) => void;
-    backup: BackupState;
-  }) {
+}: Dashboard & {
+  page: SettingsPage;
+  onClose: () => void;
+  onOpen?: (page: SettingsPage) => void;
+  backup: BackupState;
+}) {
   const isSubpage =
     page === "backup" ||
     page === "restore" ||
@@ -1340,7 +1383,7 @@ export function SettingsSheets({
       {page === "settings" && <SettingsIndex {...props} onOpen={onOpen} />}
       {page === "about" && <About {...props} />}
       {page === "account" && <Account {...props} onClose={onClose} />}
-      {page === "inbox" && <Inbox {...props} />}
+      {page === "inbox" && <Inbox {...props} onClose={onClose} />}
       {page === "privacy" && <Privacy {...props} />}
       {page === "storage" && <Storage {...props} />}
       {page === "backup" && <Backup {...props} {...backup} />}

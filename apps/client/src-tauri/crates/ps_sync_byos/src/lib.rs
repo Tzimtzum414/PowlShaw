@@ -2,6 +2,7 @@ mod changes;
 #[path = "gdrive.rs"]
 pub mod drive;
 mod library;
+pub mod originals;
 mod transport;
 use anyhow::{Context, Result, ensure};
 pub use drive::{DriveAccountInfo, GoogleDriveRemote};
@@ -9,7 +10,9 @@ use library::review::Restoring;
 pub use library::review::{
     BackupReview, NoteUndo, import_notes, preview_library, restore_reviewed,
 };
-pub use library::{RestoreReport, restore_library, restore_library_report};
+pub use library::{
+    RestoreReport, TABLES, restore_library, restore_library_report, typography_defaults,
+};
 use ps_migration::{Candidate, Decision, LegacyDemoFilter};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -524,6 +527,15 @@ INSERT OR IGNORE INTO journal_writer VALUES(1,lower(hex(randomblob(16))));")?;
     /// The row cursor is valid only for one pass, never a durable checkpoint.
     /// Every retry starts at zero and checks the delivered operation ids.
     pub fn outgoing_after(&self, destination: &str, after: i64) -> Result<Vec<Operation>> {
+        self.outgoing_for(destination, after, TABLES)
+    }
+
+    pub fn outgoing_for(
+        &self,
+        destination: &str,
+        after: i64,
+        tables: &[&str],
+    ) -> Result<Vec<Operation>> {
         self.0
             .prepare_cached(
                 "WITH RECURSIVE lineage(hash) AS (
@@ -535,12 +547,12 @@ INSERT OR IGNORE INTO journal_writer VALUES(1,lower(hex(randomblob(16))));")?;
           JOIN json_each(ancestor.data,'$.parents') parent
         )
       SELECT o.data FROM journal_ops o
-      WHERE o.rowid>?2 AND (o.live=1 OR o.id IN (SELECT id FROM journal_outbox)
+      WHERE o.rowid>?2 AND json_extract(o.data,'$.table') IN (SELECT value FROM json_each(?3)) AND (o.live=1 OR o.id IN (SELECT id FROM journal_outbox)
              OR o.hash IN (SELECT hash FROM lineage))
         AND NOT EXISTS(SELECT 1 FROM journal_delivered d WHERE d.destination=?1 AND d.id=o.id)
       ORDER BY o.rowid LIMIT 100",
             )?
-            .query_map(params![destination, after], |r| r.get::<_, String>(0))?
+            .query_map(params![destination, after, serde_json::to_string(tables)?], |r| r.get::<_, String>(0))?
             .map(|data| Ok(serde_json::from_str(&data?)?))
             .collect()
     }

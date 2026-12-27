@@ -766,15 +766,125 @@ pub(crate) struct Picked {
     pub ids: Vec<String>,
     pub root: Option<String>,
     pub failures: Vec<V>,
+    seen: std::collections::HashSet<String>,
 }
-fn failure(name: &str, error: &anyhow::Error) -> V {
+impl Picked {
+    pub(crate) fn record(
+        &mut self,
+        name: &str,
+        result: Result<String>,
+        single: bool,
+    ) -> Result<()> {
+        match result {
+            Ok(id) if self.seen.insert(id.clone()) => self.ids.push(id),
+            // The shelf projection returns only one row for identical content.
+            Ok(_) => self
+                .failures
+                .push(json!({"name":failure_name(name),"reason":"import_duplicate"})),
+            Err(error) if single => return Err(error),
+            Err(error) => self.failures.push(failure(name, &error)),
+        }
+        Ok(())
+    }
+}
+fn failure_name(name: &str) -> String {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let name = leaf
         .chars()
         .filter(|c| !c.is_control())
         .take(180)
         .collect::<String>();
-    json!({"name":if name.is_empty(){"文件"}else{&name},"reason":import_error_code(error)})
+    if name.is_empty() {
+        "文件".into()
+    } else {
+        name
+    }
+}
+fn failure(name: &str, error: &anyhow::Error) -> V {
+    json!({"name":failure_name(name),"reason":import_error_code(error)})
+}
+
+fn font_batch(items: impl Iterator<Item = (String, Result<V>)>) -> V {
+    let mut fonts = Vec::new();
+    let mut failures = Vec::new();
+    for (name, result) in items {
+        match result {
+            Ok(font) => fonts.push(font),
+            Err(error) => {
+                let reason = match error.to_string().as_str() {
+                    "extension" | "font format" => "不支持此字体格式",
+                    "invalid font size" => "字体文件不完整或超过 96 MiB",
+                    "invalid font header" => "字体文件损坏或格式不符",
+                    "import_permission_denied" => "没有读取权限，请重新选择",
+                    _ => "无法导入字体，请检查文件和剩余空间",
+                };
+                failures.push(json!({"name":failure_name(&name),"reason":reason}));
+            }
+        }
+    }
+    json!({"fonts":fonts,"failures":failures})
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn import_font_paths(
+    c: &mut crate::commands::Client,
+    paths: impl Iterator<Item = Result<PathBuf>>,
+) -> V {
+    font_batch(paths.map(|path| {
+        let Ok(path) = path else {
+            return (
+                String::new(),
+                Err(anyhow::anyhow!("import_permission_denied")),
+            );
+        };
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let result = path
+            .to_str()
+            .context("filename")
+            .and_then(|s| crate::media::fonts_import_from_path(c, s));
+        (name, result)
+    }))
+}
+
+pub fn fonts_import_picker(app: &AppHandle, c: &mut crate::commands::Client) -> Result<V> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let dialog = app.dialog().file();
+        #[cfg(desktop)]
+        let dialog = dialog.add_filter("Fonts", &["ttf", "otf", "woff", "woff2", "ttc"]);
+        #[cfg(target_os = "ios")]
+        let dialog = dialog.set_file_access_mode(tauri_plugin_dialog::FileAccessMode::Copy);
+        let files = dialog.blocking_pick_files().unwrap_or_default();
+        Ok(import_font_paths(
+            c,
+            files
+                .into_iter()
+                .map(|file| file.into_path().map_err(Into::into)),
+        ))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let selected = call(
+            app,
+            "pick",
+            json!({"multiple":true,"folder":false,"persist":false}),
+        )?;
+        let items = selected["files"].as_array().context("files")?;
+        Ok(font_batch(items.iter().map(|item| {
+            let name = item["name"].as_str().unwrap_or("文件");
+            let result = item["uri"]
+                .as_str()
+                .filter(|uri| !uri.contains(['\n', '\r', '\0']))
+                .context("import_permission_denied")
+                .and_then(|uri| descriptor(app, uri, "r").context("import_permission_denied"))
+                .and_then(|file| crate::media::import_font_stream(c, name, file));
+            (name.to_owned(), result)
+        })))
+    }
 }
 pub fn pick(
     app: &AppHandle,
@@ -846,11 +956,7 @@ pub fn pick(
                         import_ios_copy(p, &path, relink)
                     }
                 });
-            match result {
-                Ok(id) => batch.ids.push(id),
-                Err(error) if relink.is_some() => return Err(error),
-                Err(error) => batch.failures.push(failure(&name, &error)),
-            }
+            batch.record(&name, result, relink.is_some())?;
         }
         Ok(batch)
     }
@@ -873,7 +979,7 @@ pub fn pick(
         }
         for item in items {
             let result = (|| -> Result<String> {
-                let uri = item["uri"].as_str().context("uri")?;
+                let uri = item["uri"].as_str().context("import_permission_denied")?;
                 ensure!(
                     !uri.contains(['\n', '\r', '\0']),
                     "import_permission_denied"
@@ -886,7 +992,7 @@ pub fn pick(
                     .filter(|name| !name.is_empty())
                     .unwrap_or("book.bin");
                 let name = name.replace(':', "_");
-                let file = descriptor(app, uri, "r")?;
+                let file = descriptor(app, uri, "r").context("import_permission_denied")?;
                 let tmp = tempfile::tempdir_in(&p.dir)?;
                 let path = tmp.path().join(name);
                 ensure!(
@@ -899,13 +1005,11 @@ pub fn pick(
                 let persisted = item["persisted"].as_bool().unwrap_or(false);
                 import_one(p, &path, link && persisted, relink, Some(uri))
             })();
-            match result {
-                Ok(id) => batch.ids.push(id),
-                Err(error) if relink.is_some() => return Err(error),
-                Err(error) => batch
-                    .failures
-                    .push(failure(item["name"].as_str().unwrap_or(""), &error)),
-            }
+            batch.record(
+                item["name"].as_str().unwrap_or(""),
+                result,
+                relink.is_some(),
+            )?;
         }
         batch.root = selected["root"].as_str().map(str::to_owned);
         Ok(batch)
@@ -920,34 +1024,121 @@ pub fn volume_turn(app: &AppHandle, enabled: bool) -> Result<V> {
     Ok(V::Null)
 }
 
-pub fn share_png(app: &AppHandle, filename: &str, base64_png: &str) -> Result<V> {
-    let (name, _) = crate::media::png(filename, base64_png)?;
-    #[cfg(mobile)]
-    return call(
-        app,
-        "sharePng",
-        json!({"filename": name, "base64Png": base64_png}),
-    );
-    #[cfg(desktop)]
-    {
-        let _ = (app, name);
-        Ok(json!({"shared": false}))
+pub(crate) fn png_payload(
+    filename: &str,
+    base64_png: &str,
+    book_key: Option<&str>,
+    scope_key: Option<&str>,
+) -> V {
+    let mut payload = json!({"filename":filename,"base64Png":base64_png});
+    for (key, value) in [("bookKey", book_key), ("scopeKey", scope_key)] {
+        if let Some(value) = value.filter(|s| !s.trim().is_empty()) {
+            payload[key] = json!(value);
+        }
+    }
+    payload
+}
+
+// The queue check is only an optimization. Serialize revocation with the actual
+// OS handoff, never with PNG decoding, file I/O, or the lifetime of a sheet.
+#[derive(Default)]
+pub(crate) struct ShareFence {
+    generation: std::sync::atomic::AtomicU64,
+    handoff: std::sync::Mutex<()>,
+}
+
+impl ShareFence {
+    pub(crate) fn current(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn invalidate(&self) -> u64 {
+        let _guard = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    #[cfg(any(mobile, test))]
+    pub(crate) fn authorize(&self, generation: u64) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.handoff.try_lock().ok()?;
+        (generation == self.current()).then_some(guard)
     }
 }
 
-pub fn copy_png(app: &AppHandle, filename: &str, base64_png: &str) -> Result<V> {
-    let (name, _) = crate::media::png(filename, base64_png)?;
+#[cfg(any(mobile, test))]
+pub(crate) static SHARE_FENCE: ShareFence = ShareFence {
+    generation: std::sync::atomic::AtomicU64::new(0),
+    handoff: std::sync::Mutex::new(()),
+};
+
+#[cfg(any(mobile, test))]
+pub(crate) mod handoff {
+    // Both native plugins enter and leave synchronously on the main thread.
+    // Keep the guard in Rust so it cannot cross threads or be forged by IPC.
+    thread_local! {
+        static ACTIVE: std::cell::Cell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg_attr(target_os = "ios", unsafe(no_mangle))]
+    pub extern "C" fn ps_begin_png(generation: u64) -> bool {
+        let Some(guard) = super::SHARE_FENCE.authorize(generation) else {
+            return false;
+        };
+        ACTIVE.set(Some(guard));
+        true
+    }
+
+    #[cfg_attr(target_os = "ios", unsafe(no_mangle))]
+    pub extern "C" fn ps_end_png() {
+        ACTIVE.set(None);
+    }
+
+    #[cfg(target_os = "android")]
+    #[unsafe(export_name = "Java_com_powlshaw_app_SystemChromePlugin_beginPng")]
+    pub extern "system" fn begin(_: *mut (), _: *mut (), generation: i64) -> u8 {
+        ps_begin_png(generation as u64).into()
+    }
+
+    #[cfg(target_os = "android")]
+    #[unsafe(export_name = "Java_com_powlshaw_app_SystemChromePlugin_endPng")]
+    pub extern "system" fn end(_: *mut (), _: *mut ()) {
+        ps_end_png();
+    }
+}
+
+pub(crate) fn clear_payload(book: Option<&str>, scope: Option<&str>, generation: u64) -> V {
+    json!({"bookKey":book,"scopeKey":scope,"generation":generation})
+}
+
+pub(crate) fn deliver_png(app: &AppHandle, method: &str, payload: V) -> Result<V> {
     #[cfg(mobile)]
-    return call(
-        app,
-        "copyPng",
-        json!({"filename": name, "base64Png": base64_png}),
-    );
+    return call(app, method, payload);
     #[cfg(desktop)]
     {
-        let _ = (app, name);
-        Ok(json!({"copied": false}))
+        let _ = (app, payload);
+        Ok(match method {
+            "sharePng" => json!({"shared":false}),
+            "copyPng" => json!({"copied":false}),
+            _ => json!({"cleared":true}),
+        })
     }
+}
+
+// Invalidate immediately, even if the WebView is suspended. Never wait for
+// the platform queue on the copyright or logout path.
+pub(crate) fn revoke_png(app: &AppHandle, book: Option<&str>, scope: Option<&str>) {
+    let generation = app.state::<crate::State>().invalidate_shares();
+    #[cfg(mobile)]
+    {
+        let payload = clear_payload(book, scope, generation);
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = deliver_png(&app, "clearShareCache", payload);
+        });
+    }
+    #[cfg(desktop)]
+    let _ = (generation, book, scope);
 }
 
 pub fn save_png(app: &AppHandle, filename: &str, base64_png: &str) -> Result<V> {
@@ -1006,6 +1197,28 @@ pub fn save_png(app: &AppHandle, filename: &str, base64_png: &str) -> Result<V> 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn batch_keeps_each_failure_and_reports_duplicate_selections() -> Result<()> {
+        let mut batch = Picked::default();
+        batch.record("one.txt", Ok("first".into()), false)?;
+        batch.record(
+            "denied.txt",
+            Err(anyhow::anyhow!("import_permission_denied")),
+            false,
+        )?;
+        batch.record("copy.txt", Ok("first".into()), false)?;
+        batch.record("two.txt", Ok("second".into()), false)?;
+        assert_eq!(batch.ids, ["first", "second"]);
+        assert_eq!(
+            batch.failures,
+            [
+                json!({"name":"denied.txt","reason":"import_permission_denied"}),
+                json!({"name":"copy.txt","reason":"import_duplicate"}),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn import_errors_survive_picker_wrapping() {

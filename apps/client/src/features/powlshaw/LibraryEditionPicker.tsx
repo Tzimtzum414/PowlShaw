@@ -162,11 +162,7 @@ export function LibraryEditionPicker({
   return (
     <div className="ps-library-picker min-w-0">
       <div className="ps-library-tier-one">
-        <div
-          role="group"
-          aria-label="作品类别"
-          className="ps-library-scope ps-filter-fade-x ps-no-scrollbar overflow-x-auto pr-3"
-        >
+        <div role="group" aria-label="作品类别" className="ps-library-scope ps-no-scrollbar">
           {categories.map(([key, name]) => (
             <button
               type="button"
@@ -199,7 +195,7 @@ export function LibraryEditionPicker({
           aria-expanded={open}
           disabled={busy}
           onClick={() => setOpen(true)}
-          className="ps-library-edition-trigger max-w-[45%]"
+          className="ps-library-edition-trigger"
         >
           <span className="ps-display-title min-w-0 flex-1 text-[15px] leading-snug">
             <span className="block truncate">{selectedText}</span>

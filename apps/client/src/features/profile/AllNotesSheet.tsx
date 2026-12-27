@@ -458,6 +458,7 @@ export function AllNotesSheet({
     <>
       <WarmDrawer
         open
+        presentation="reading"
         title={`全部笔记与划线（${marks.length}）`}
         maxHeightClass="max-h-[92dvh]"
         onClose={guardedClose}

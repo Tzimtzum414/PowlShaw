@@ -1003,7 +1003,7 @@ export const catalogV3 = endpoint("GET powlshaw/library/catalog", async ({ db },
     FROM works w LEFT JOIN candidates slot ON slot.work_id=w.id AND slot.preferred=1 WHERE w.visibility='published' ${filter}`;
   if (input.compact === "1") {
     const { rows } = await db.execute({
-      sql: `${catalogSource} LIMIT 2000`,
+      sql: `${catalogSource} ORDER BY sort_key DESC, ref DESC LIMIT 2000`,
       args,
     });
     const visible = rows.filter((row) => isPublicWorkSlug(String(row.slug)));
@@ -1232,7 +1232,7 @@ function salonSource(user: string | null, sort: "recent" | "reply", detail = fal
       NULL,CASE WHEN w.visibility='published' THEN 'public' ELSE 'members_only' END,
       ${published},NULL,NULL,w.slug,w.version,w.visibility='published',
       ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),w.content_html)" : "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,1800))"} body,
-      ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,2000))" : "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,160))"} summary,
+      ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,2000))" : "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,1800))"} summary,
       ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),w.content_html)" : "substr(w.content_html,1,1800)"} body_markdown,
       ${detail ? "w.content_html" : "substr(w.content_html,1,1800)"} body_html,NULL,NULL,NULL,NULL,
       NULL,NULL,NULL,0,w.folio_pinned,'个人发布' category_label`;
@@ -1427,7 +1427,20 @@ function maskHeimuText(raw: string): string {
 }
 
 function previewText(raw: string, maxLength: number): string {
-  return plainText(maskHeimuText(raw)).slice(0, maxLength);
+  // Drop any trailing half-truncated tag fragment (e.g. "<span" or "attr<") left by SQL substr().
+  const trimmedTag = raw.replace(/<[^>]*$/u, "");
+  // Join block-level boundaries with " / " to match RichEditorialHtml preview compact formatting.
+  const blockSeparated = maskHeimuText(trimmedTag).replace(
+    /<\/(?:p|div|section|article|aside|h[1-6]|pre|blockquote|li|dd|dt|figcaption|tr)\s*>|<br\s*\/?>/gi,
+    "\n",
+  );
+  const clean = plainText(blockSeparated)
+    .replace(/<[^>]*$/u, "")
+    .split(/[\r\n\u2028\u2029]+/)
+    .map((line) => line.trim().replace(/\s+/g, " "))
+    .filter(Boolean)
+    .join(" / ");
+  return clean.slice(0, maxLength);
 }
 
 function previewHtml(raw: string, maxLength = 600): string {
@@ -1588,7 +1601,11 @@ function postCard(
       (!row.source_work_id || rich.sourceWork?.isPublic === true),
     createdAt: row.created_at,
     revision: row.version ?? revision(row),
-    summary: row.summary == null ? "" : previewText(String(row.summary), 160),
+    summary: detail
+      ? row.summary == null
+        ? ""
+        : previewText(String(row.summary), 160)
+      : previewText(previewHtml(rich.sanitizedHtml) || String(row.summary ?? ""), 160),
     bodyMarkdown: detail ? rich.bodyMarkdown : maskHeimuText(rich.bodyMarkdown).slice(0, 400),
     sanitizedHtml: detail ? rich.sanitizedHtml : previewHtml(rich.sanitizedHtml),
     prefixTag: rich.prefixTag,

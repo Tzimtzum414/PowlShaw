@@ -7,6 +7,7 @@
   let pending = false;
   const wide = window.matchMedia("(min-width: 1024px)");
   function needsDecorations() {
+    if (window.__PS_DESKTOP_OS__ === "macos") return true;
     // Both readers overlay the still-mounted navigation shell.
     return (
       !wide.matches ||

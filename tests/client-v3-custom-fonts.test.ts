@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
+import {
+  fontImportNotice,
+  getClientPort,
+  importFontFiles,
+} from "../apps/client/src/ports/client-port";
 import { HardcoverCover } from "../apps/client/src/features/bookshelf/HardcoverCover";
 import { computePaperIndex, READING_FONT_PRESETS } from "../apps/client/src/lib/v3-tokens";
 import type { CustomReadingFont } from "../apps/client/src/ports/types";
@@ -13,6 +18,7 @@ import { ReaderFontFaces, readingFonts } from "../apps/client/src/reader/ReaderT
 
 vi.mock("@/components/primitives", () => ({ Icon: () => null }));
 vi.mock("@/ports/client-port", () => ({}));
+vi.mock("@/reader/mark-ranges", () => import("../apps/client/src/reader/mark-ranges"));
 vi.mock("@/lib/v3-tokens", () => import("../apps/client/src/lib/v3-tokens"));
 
 function customFont(extension: string): CustomReadingFont {
@@ -29,6 +35,133 @@ function customFont(extension: string): CustomReadingFont {
 const escapedFamily = String.raw`"书宋 \"甲\"\\乙\3c /style>"`;
 
 describe("custom reading fonts", () => {
+  it("uses the OS multi-picker and preserves per-file results for fonts and both book modes", async () => {
+    vi.resetModules();
+    const fonts = [customFont("ttf"), customFont("woff2")];
+    const failures = [{ name: "坏.otf", reason: "字体文件损坏或格式不符" }];
+    const books = [{ id: "1" }, { id: "2" }];
+    const bookFailures = [{ name: "坏.epub", reason: "import_unsupported_format" }];
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({ fonts, failures })
+      .mockResolvedValueOnce({ fonts: [], failures: [] })
+      .mockResolvedValueOnce({ books, failures: bookFailures })
+      .mockResolvedValueOnce(books);
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke } });
+    try {
+      const { getClientPort, onImportFailures } =
+        await import("../apps/client/src/ports/client-port");
+      const port = getClientPort();
+      expect(await port.importCustomFontsFromPicker!()).toEqual({ fonts, failures });
+      expect(invoke.mock.calls[0]?.slice(0, 2)).toEqual(["fonts_import_picker", {}]);
+      expect(await port.importCustomFontsFromPicker!()).toEqual({ fonts: [], failures: [] });
+      const report = vi.fn();
+      const stop = onImportFailures(report);
+      try {
+        for (const mode of ["copy", "link"] as const) {
+          expect(await port.importFromNativePicker(mode)).toEqual(books);
+          expect(invoke.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+            "library_import_picker",
+            { mode },
+          ]);
+        }
+        expect(report).toHaveBeenCalledExactlyOnceWith({
+          importedCount: 2,
+          failures: bookFailures,
+        });
+        invoke
+          .mockResolvedValueOnce([books[0]])
+          .mockRejectedValueOnce("import_unsupported_format")
+          .mockResolvedValueOnce([books[1]])
+          .mockResolvedValueOnce([books[0]]);
+        const dropped = ["甲.txt", "坏.epub", "乙.txt", "副本.txt"].map(
+          (name) => new File(["x"], name),
+        );
+        expect(await port.importBrowserFiles(dropped, "copy")).toEqual(books);
+        expect(report).toHaveBeenLastCalledWith({
+          importedCount: 2,
+          failures: [...bookFailures, { name: "副本.txt", reason: "import_duplicate" }],
+        });
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
+  it("imports all five formats and publishes every browser font in selection order", async () => {
+    const port = getClientPort();
+    const files = ["TTF", "otf", "woff", "woff2", "ttc"].map(
+      (ext) => new File(["font"], "书宋." + ext),
+    );
+    const result = await port.importCustomFontFiles!(files);
+    expect(result.failures).toEqual([]);
+    expect(result.fonts.map((font) => font.fileName)).toEqual(files.map((file) => file.name));
+    expect(await port.listCustomFonts()).toEqual(result.fonts);
+    expect(fontImportNotice(result)).toBe("已导入 5 款字体");
+    for (const font of result.fonts) await port.removeCustomFont(font.id);
+    expect(fontImportNotice(await port.importCustomFontFiles!([]))).toBe("");
+  });
+
+  it("continues past unsupported, empty and oversized files and names each failure", async () => {
+    const port = getClientPort();
+    const large = new File(["x"], "过大.ttc");
+    Object.defineProperty(large, "size", { value: 96 * 1024 * 1024 + 1 });
+    const result = await port.importCustomFontFiles!([
+      new File(["a"], "甲.ttf"),
+      new File(["x"], "图片.png"),
+      new File([], "空.otf"),
+      large,
+      new File(["b"], "乙.woff2"),
+    ]);
+    expect(result.fonts.map((font) => font.name)).toEqual(["甲", "乙"]);
+    expect(result.failures.map((failure) => failure.name)).toEqual([
+      "图片.png",
+      "空.otf",
+      "过大.ttc",
+    ]);
+    expect(fontImportNotice(result).split("\n")).toEqual([
+      "已导入 2 款字体，另有 3 个文件未导入：",
+      "图片.png · 请选择 TTF、OTF、WOFF、WOFF2 或 TTC 字体文件",
+      "空.otf · 字体文件为空",
+      "过大.ttc · 字体文件不能超过 96 MiB",
+    ]);
+    for (const font of result.fonts) await port.removeCustomFont(font.id);
+  });
+
+  it("waits for each file and isolates a rejected native transfer", async () => {
+    const steps: string[] = [];
+    const result = await importFontFiles(
+      ["a", "b", "c"].map((n) => new File(["x"], n + ".ttf")),
+      async ({ name }) => {
+        steps.push(name);
+        await Promise.resolve();
+        steps.push("done");
+        if (name === "b.ttf") throw new Error("fonts_import_chunk_failed");
+        return name;
+      },
+    );
+    expect(steps).toEqual(["a.ttf", "done", "b.ttf", "done", "c.ttf", "done"]);
+    expect(result.fonts).toEqual(["a.ttf", "c.ttf"]);
+    expect(result.failures).toEqual([
+      { name: "b.ttf", reason: expect.stringContaining("读取权限") },
+    ]);
+  });
+
+  it.each(["features/profile/SettingsSheets.tsx", "reader/ReaderTypographyDrawer.tsx"])(
+    "%s accepts multiple files, snapshots the selection and resets the input",
+    (path) => {
+      const source = readFileSync("apps/client/src/" + path, "utf8");
+      const input = source.match(/<input\b[^>]*accept="\.ttf[^]*?\/>/)?.[0];
+      expect(input).toContain("multiple");
+      expect(input).toMatch(/Array\.from\(\w+\.(?:currentTarget|target)\.files \?\? \[\]\)/);
+      expect(input).toContain('value = ""');
+      expect(source).toContain("onImportCustomFontFiles(files)");
+    },
+  );
+
   it("keeps the presets and appends escaped families in import order at scale 1", () => {
     const fonts = [customFont("ttf"), customFont("woff2")];
     const choices = readingFonts(fonts);

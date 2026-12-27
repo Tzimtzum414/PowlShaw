@@ -1,7 +1,12 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Icon, PaperCard } from "@/components/primitives";
 import { INTERFACE_PAPERS, type HighlightColor } from "@/lib/v3-tokens";
-import { getClientPort, isTauriRuntime, nativePlatform } from "@/ports/client-port";
+import {
+  getClientPort,
+  getCurrentAppVersion,
+  isTauriRuntime,
+  nativePlatform,
+} from "@/ports/client-port";
 import type {
   ApiConnectionProbeResult,
   ApiOriginInfo,
@@ -12,10 +17,13 @@ import type {
   LocalBackupRequest,
   AppearancePrefs,
   ByosConnectionTestResult,
+  ByosContentInventory,
   ByosProviderKind,
   ByosRestoreResult,
   ByosStatus,
+  ByosSyncPolicy,
   CustomReadingFont,
+  FontBatchImportResult,
   DeviceSessionInfo,
   InboxMessage,
   PngSaveResult,
@@ -81,6 +89,7 @@ export interface ReaderNoteLocation {
 }
 
 export interface ProfileDashboardViewProps {
+  readonly openSettingsNonce?: number;
   readonly session: UserSession | null;
   readonly isDark: boolean;
   readonly appearance: AppearancePrefs;
@@ -111,6 +120,7 @@ export interface ProfileDashboardViewProps {
   readonly onRefreshDevices: () => Promise<void>;
   readonly onRevokeDevice: (sessionId: string) => Promise<void>;
   readonly onMarkAllInboxRead: () => Promise<void>;
+  readonly onOpenAskbox?: (targetUrl?: string) => void;
   readonly onUpdateMark: (
     mark: ReaderHighlightMark,
     patch: {
@@ -154,7 +164,12 @@ export interface ProfileDashboardViewProps {
   readonly onTakePendingOAuthUrl?: () => Promise<string | null>;
   readonly autoSyncOnLaunch?: boolean;
   readonly onToggleAutoSync?: (enabled: boolean) => void | Promise<void>;
-  readonly onTriggerByosSync: () => Promise<void>;
+  readonly onTriggerByosSync: () => Promise<ByosStatus | void>;
+  readonly onUpdateByosPolicy?: (
+    policy: ByosSyncPolicy & { readonly autoSyncOnLaunch?: boolean },
+  ) => Promise<ByosStatus | void>;
+  readonly onListByosContent?: () => Promise<ByosContentInventory>;
+  readonly onDeleteByosCloudBook?: (bookId: string) => Promise<ByosContentInventory>;
   readonly onResolveConflict: (
     conflictId: string,
     resolution: "keep_both" | "keep_local" | "keep_remote",
@@ -179,7 +194,8 @@ export interface ProfileDashboardViewProps {
     base64Png: string,
   ) => Promise<{ readonly copied: boolean }>;
   readonly customFonts?: readonly Pick<CustomReadingFont, "id" | "name" | "family" | "bytes">[];
-  readonly onImportCustomFont?: () => Promise<void>;
+  readonly onImportCustomFont?: () => Promise<FontBatchImportResult | void>;
+  readonly onImportCustomFontFiles?: (files: readonly File[]) => Promise<FontBatchImportResult>;
   readonly onImportCustomFontFile?: (file: File) => Promise<CustomReadingFont | void>;
   readonly onCustomFontsChange?: (fonts?: readonly CustomReadingFont[]) => void | Promise<void>;
   readonly onRemoveCustomFont?: (id: string) => Promise<void>;
@@ -252,14 +268,11 @@ function AppearanceCard({
               style={{
                 backgroundColor: tone.page,
                 color: tone.ink,
-                borderWidth: 1,
-                padding: "8px 4px",
-                boxShadow: selected ? "inset 0 0 0 1px var(--accent-vermilion)" : "none",
               }}
               onClick={() => onUpdateAppearance({ interfacePaper: paper.key })}
             >
               <span
-                className="mx-auto mb-[7px] flex h-[49px] max-w-[95px] flex-col justify-center gap-[5px] rounded-[5px] border px-[15%] py-2"
+                className="relative mx-auto mb-[8px] flex h-[54px] max-w-[92px] flex-col justify-between overflow-hidden rounded-[2px_4px_4px_2px] border py-2 pr-[13%] pl-[20%]"
                 aria-hidden
                 style={{
                   backgroundColor: tone.sheet,
@@ -267,11 +280,15 @@ function AppearanceCard({
                 }}
               >
                 <span
-                  className="h-[3px] w-[58%] border-t"
-                  style={{ borderTopColor: tone.whisper }}
+                  className="pointer-events-none absolute inset-y-0 left-0 w-[4px]"
+                  style={{ backgroundColor: tone.whisper }}
                 />
-                <i className="h-px bg-current opacity-[0.42]" />
-                <i className="h-px w-[73%] bg-current opacity-[0.42]" />
+                <span className="flex flex-col gap-[4.5px]">
+                  <span className="h-[2px] w-[52%] bg-current opacity-[0.62]" />
+                  <i className="block h-px w-full bg-current opacity-[0.34]" />
+                  <i className="block h-px w-[78%] bg-current opacity-[0.34]" />
+                </span>
+                <span className="ml-auto h-px w-[18%] bg-current opacity-[0.28]" />
               </span>
               <span className="flex items-center justify-center gap-1">
                 {isDark ? paper.nightLabel : paper.dayLabel}
@@ -307,7 +324,7 @@ export function version(value: string) {
 }
 
 export function currentVersion(info?: ProfileUpdateInfo | null) {
-  return "PowlShaw · " + version(info?.currentVersion || "3.0.3");
+  return "PowlShaw · " + version(info?.currentVersion || getCurrentAppVersion());
 }
 
 export function newRelease(info?: ProfileUpdateInfo | null, ignored?: string | null) {
@@ -398,6 +415,14 @@ export function ProfileDashboardView(props: ProfileDashboardViewProps) {
 
 function ProfileSession(props: ProfileDashboardViewProps) {
   const [page, setPage] = useState<Page | null>(null);
+  const handledSettingsNonce = useRef(props.openSettingsNonce ?? 0);
+  useEffect(() => {
+    const next = props.openSettingsNonce ?? 0;
+    if (next > handledSettingsNonce.current) {
+      handledSettingsNonce.current = next;
+      setPage("settings");
+    }
+  }, [props.openSettingsNonce]);
   // Each drawer reconnects to its own operation, including results settled while closed.
   const cloudAction = useProfileAction();
   const [driveExchange, setDriveExchange] = useState<DriveExchange | null>(null);
@@ -419,7 +444,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
   const { books, stats, marks, isDark, onNotify, onUpdateMark, onDeleteMark } = props;
 
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-[920px] flex-col gap-4 px-4 pt-3 pb-10 sm:px-7">
+    <div className="profile-desk-container mx-auto flex w-full min-w-0 max-w-[1080px] flex-col gap-5 px-4 pt-3 pb-10 sm:px-7">
       <ProfileIdentityCard
         {...props}
         onAccount={() => setPage("account")}
@@ -427,13 +452,19 @@ function ProfileSession(props: ProfileDashboardViewProps) {
         onSettings={() => setPage("settings")}
         hasUpdate={newRelease(updates.updateInfo, updates.updateIgnoredVersion) !== null}
       />
-      <ReadingCalendarCard
-        {...{ books, stats, onNotify }}
-        onNotes={() => setPage("notes")}
-        savePng={savePng}
-      />
-      <AppearanceCard {...props} onOpen={setPage} />
-      <SyncCard byos={props.byos} onOpen={() => setPage("sync")} />
+      <div className="profile-desk-grid">
+        <div className="profile-desk-primary min-w-0">
+          <ReadingCalendarCard
+            {...{ books, stats, onNotify }}
+            onNotes={() => setPage("notes")}
+            savePng={savePng}
+          />
+        </div>
+        <div className="profile-desk-secondary flex min-w-0 flex-col gap-5">
+          <AppearanceCard {...props} onOpen={setPage} />
+          <SyncCard byos={props.byos} onOpen={() => setPage("sync")} />
+        </div>
+      </div>
       {page === "notes" && (
         <Suspense fallback={null}>
           <AllNotesSheet

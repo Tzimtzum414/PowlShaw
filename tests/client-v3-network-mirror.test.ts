@@ -199,13 +199,19 @@ describe("co-reading download failures", () => {
 });
 
 describe("cached list notices", () => {
-  it("uses the selected salon or library snapshot and falls back to stale bulletins", () => {
+  it("uses the selected salon or library snapshot and falls back to stale bulletins without flashing during online SWR", () => {
     const space = source("features/powlshaw/PowlshawSpaceView.tsx");
     expect(space.includes("view.listCache?.salon ?? view.listCache?.[kind]")).toBe(true);
-    expect(space.includes("listCache?.[channel]?.stale")).toBe(true);
-    expect(space.includes("listCache?.bulletins?.stale")).toBe(true);
+    expect(
+      space.includes('channel === "askbox" ? undefined : salonView.listCache?.[channel]'),
+    ).toBe(true);
+    expect(
+      space.includes(
+        "staleListNotice?.stale && (view.isOffline || Boolean(staleListNotice.reason))",
+      ),
+    ).toBe(true);
     expect(space.includes('staleList ? channelName : staleBulletins ? "公告" : ""')).toBe(true);
-    expect(space.includes("view.isOffline || cachedContent")).toBe(true);
+    expect(space.includes("showCacheBanner")).toBe(true);
     expect(space.includes("正在显示${cachedContent}缓存")).toBe(true);
     expect(space.includes("onClick={reload}")).toBe(true);
   });

@@ -26,20 +26,33 @@ export function neighbours(work: LibraryWorkContent) {
   };
 }
 
+function visibleByline(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed === "佚名") return "";
+  return trimmed
+    .split(/\s*[、,/·]\s*/u)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && part !== "佚名")
+    .join(" · ");
+}
+
 export function BookTitleBlock({ work, authors }: { work: LibraryWorkContent; authors: string }) {
   const chapter = work.currentChapter ?? work.toc.find((item) => item.isCurrent);
+  const edition = [work.editionTitle?.trim(), work.trackLabel?.trim()].filter(Boolean).join(" · ");
+  const stamp = work.updatedStampLabel?.trim();
+  const displayAuthors = visibleByline(authors);
   return (
     <header className="ps-work-masthead">
-      <div className="ps-ui-label">
-        {[work.editionTitle, work.trackLabel].filter(Boolean).join(" · ")}
-      </div>
+      {edition && <div className="ps-ui-label ps-work-edition">{edition}</div>}
       <h1 className="ps-display-title">{work.title}</h1>
-      {work.subtitle && <p className="ps-marginalia">{work.subtitle}</p>}
-      <div className="ps-work-byline">{authors}</div>
-      <div className="ps-ui-label ps-work-stamp">
-        {work.wordCount > 0 && <span>{work.wordCount.toLocaleString("zh-CN")} 字</span>}
-        {work.updatedStampLabel && <span>{work.updatedStampLabel}</span>}
-      </div>
+      {work.subtitle?.trim() && <p className="ps-marginalia">{work.subtitle}</p>}
+      {displayAuthors && <div className="ps-work-byline">{displayAuthors}</div>}
+      {(work.wordCount > 0 || stamp) && (
+        <div className="ps-ui-label ps-work-stamp">
+          {work.wordCount > 0 && <span>{work.wordCount.toLocaleString("zh-CN")} 字</span>}
+          {stamp && <span>{stamp}</span>}
+        </div>
+      )}
       {chapter && chapter.title !== work.title && (
         <h2 className="ps-display-title">{chapter.title}</h2>
       )}
@@ -81,12 +94,13 @@ export function ChapterEnd({
         <div className="ps-adjacent-works">
           {(["prev", "next"] as const).map((key) => {
             const item = adjacent[key];
+            const pen = visibleByline(item?.penName);
             return (
               item && (
                 <button type="button" key={key} data-direction={key} onClick={() => onRead(item)}>
                   <span className="ps-ui-label">{key === "prev" ? "上一篇" : "下一篇"}</span>
                   <span className="ps-display-title">{item.title}</span>
-                  <span className="ps-marginalia">{item.penName}</span>
+                  {pen && <span className="ps-marginalia">{pen}</span>}
                 </button>
               )
             );
@@ -96,9 +110,6 @@ export function ChapterEnd({
     </footer>
   );
 }
-
-const drawerList =
-  "ps-work-list [&>button]:rounded-[var(--ps-radius-control)] [&>:last-child]:border-b-0!";
 
 export function LibraryReaderDrawers({
   panel,
@@ -189,7 +200,7 @@ export function LibraryReaderDrawers({
         </header>
       )}
       {panel === "toc" && (
-        <nav aria-label="作品目录" className={drawerList}>
+        <nav aria-label="作品目录" className="ps-work-list ps-work-toc">
           {work.toc.map((item) => (
             <button
               key={item.slug}
@@ -220,7 +231,7 @@ export function LibraryReaderDrawers({
               onChange={setTab}
             />
           </div>
-          <div className={drawerList}>
+          <div className="ps-work-list ps-work-related">
             {!tabs.find((item) => item.value === tab)?.count && (
               <p className="ps-ui-label py-5 text-center text-[var(--ink-muted)]">
                 暂无{tab === "links" ? "关联内容" : tab === "aside" ? "边注" : "公开评注"}
@@ -230,14 +241,13 @@ export function LibraryReaderDrawers({
               work.sidenotes.map((item, i) => (
                 <section key={item.id}>
                   <div className="ps-ui-label">
-                    {item.label || "边注 " + (i + 1)} {item.authorName}
+                    <span className="ps-tabular">{String(i + 1).padStart(2, "0")}</span>{" "}
+                    {[item.label || "边注", item.authorName].filter(Boolean).join(" · ")}
                   </div>
                   {item.anchorText && (
-                    <blockquote className="ps-marginalia rounded-[var(--ps-radius-card)] bg-[var(--bg-whisper)] px-3 py-2">
-                      {item.anchorText}
-                    </blockquote>
+                    <blockquote className="ps-marginalia">{item.anchorText}</blockquote>
                   )}
-                  <p className="ps-prose">{item.body}</p>
+                  <p className="ps-marginalia">{item.body}</p>
                 </section>
               ))}
             {tab === "links" && external.error && <Feedback error={external.error} />}
@@ -273,7 +283,7 @@ export function LibraryReaderDrawers({
                       <span className="ps-display-title">
                         {item.kind === "event" ? "作品评议" : item.title}
                       </span>
-                      <span className="ps-ui-label mt-1 block">
+                      <span className="ps-marginalia mt-1 block">
                         {label}
                         {item.subtitle ? " · " + item.subtitle : ""}
                       </span>
@@ -296,14 +306,14 @@ export function LibraryReaderDrawers({
                       {item.createdAt.slice(0, 10)}
                     </time>
                   </div>
-                  <p className="ps-prose">{item.body}</p>
+                  <p className="ps-marginalia">{item.body}</p>
                 </section>
               ))}
           </div>
         </>
       )}
       {panel === "more" && (
-        <div className={drawerList}>
+        <div className="ps-work-list ps-work-more">
           <button type="button" className={control} onClick={onExcerpt}>
             <Icon name="image" size={16} />
             生成书摘图

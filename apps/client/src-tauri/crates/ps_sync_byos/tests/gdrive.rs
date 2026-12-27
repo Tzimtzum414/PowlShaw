@@ -539,6 +539,42 @@ fn duplicate_names_require_identical_content() -> Result<()> {
 }
 
 #[test]
+fn deletion_removes_duplicate_names_and_forgets_cached_ids() -> Result<()> {
+    let key = "vault/books/hash/complete";
+    let replies = vec![
+        root(),
+        ok(json!({"files":[{"name":key,"id":"old"}]})),
+        ok(json!({"files":[{"name":key,"id":"old"},{"name":key,"id":"second"}]})),
+        (204, vec![]),
+        (404, vec![]),
+        ok(json!({"files":[]})),
+    ];
+    let requests = exchange(replies, |port| {
+        let drive = GoogleDriveRemote::loopback(port, "test".into(), None)?;
+        assert_eq!(drive.list("vault/books/hash/")?, [key]);
+        drive.delete(key)?;
+        assert!(drive.get(key).unwrap_err().is::<CloudObjectMissing>());
+        Ok(())
+    })?;
+    let query = requests[2]
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "q")
+        .unwrap()
+        .1;
+    assert_eq!(
+        query,
+        format!("'folder_1' in parents and name='{key}' and trashed=false")
+    );
+    for (req, id) in requests[3..5].iter().zip(["old", "second"]) {
+        assert_eq!(req.method, "DELETE");
+        assert_eq!(req.url.path(), format!("/drive/v3/files/{id}"));
+    }
+    assert_eq!(requests[5].url.path(), "/drive/v3/files");
+    Ok(())
+}
+
+#[test]
 fn marked_root_wins_and_a_stale_id_is_searched_again_on_read() -> Result<()> {
     let replies = vec![
         ok(json!({"user":{"emailAddress":"reader@example.test"}})),

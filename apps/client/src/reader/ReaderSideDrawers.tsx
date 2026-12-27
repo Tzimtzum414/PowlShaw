@@ -137,19 +137,21 @@ function Submit({
   children,
   run,
   disabled = false,
+  primary = false,
   label,
 }: {
   reader: UnifiedReaderViewProps;
   children: ReactNode;
   run: () => Promise<unknown>;
   disabled?: boolean;
+  primary?: boolean;
   label?: string;
 }) {
   const [busy, setBusy] = useState(false);
   return (
     <button
       type="button"
-      className="ps-action-btn"
+      className={primary ? "ps-cta ps-cta--compact" : "ps-action-btn"}
       aria-label={label}
       disabled={busy || disabled}
       onClick={async () => {
@@ -747,10 +749,15 @@ function Memo({ reader, close }: Pick<Props, "reader" | "close">) {
         placeholder="记录人物关系、线索或阅读随想…"
       />
       <div className="mt-3 flex justify-end gap-3">
-        <button type="button" className="ps-action-btn" onClick={dismiss} disabled={saving}>
+        <button
+          type="button"
+          className="ps-cta ps-cta--quiet ps-cta--compact"
+          onClick={dismiss}
+          disabled={saving}
+        >
           取消
         </button>
-        <button type="button" className="ps-action-btn" onClick={save} disabled={saving}>
+        <button type="button" className="ps-cta ps-cta--compact" onClick={save} disabled={saving}>
           {saving ? "正在保存…" : "保存备忘"}
         </button>
       </div>
@@ -820,11 +827,12 @@ function PersonalMark({
           />
           {tooLong && <p role="alert">内容超过 {limit} 个字符，请缩短后再保存。</p>}
           <div className="flex justify-end gap-2">
-            <button type="button" className="ps-action-btn" onClick={cancel}>
+            <button type="button" className="ps-cta ps-cta--quiet ps-cta--compact" onClick={cancel}>
               取消
             </button>
             <Submit
               reader={reader}
+              primary
               disabled={tooLong}
               run={async () => {
                 if (tooLong) return;
@@ -948,9 +956,10 @@ function Composer({
       {tooLong && (
         <p role="alert">批注不能超过 {BUBBLE_BODY_MAX_LENGTH} 个字符，请缩短后再发送。</p>
       )}
-      <div className="flex justify-end">
+      <div className="mt-2 flex justify-end">
         <Submit
           reader={reader}
+          primary
           disabled={!body || tooLong}
           run={async () => {
             if (!body || tooLong) return;
@@ -1152,7 +1161,7 @@ function Thread({ reader, chapter, bubble, jump }: Subject & { bubble: Bubble })
         </button>
       </div>
       {bubble.quoteText && (
-        <blockquote className="ps-marginalia m-0 text-[var(--ink-secondary)]">
+        <blockquote className="ps-marginalia my-2 border-l-2 border-[var(--border-control)] pl-2.5 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
           {bubble.quoteText}
         </blockquote>
       )}
@@ -1185,6 +1194,7 @@ function Thread({ reader, chapter, bubble, jump }: Subject & { bubble: Bubble })
           />
           <Submit
             reader={reader}
+            primary
             disabled={!body || tooLong}
             run={async () => {
               if (!body || tooLong) return;

@@ -53,7 +53,7 @@ type SalonProps = {
 const salonTab =
   "ps-ui-label ps-focus-inset min-h-11 min-w-11 shrink-0 cursor-pointer border-b-2 border-transparent bg-transparent px-1.5 whitespace-nowrap text-[var(--ink-secondary)] aria-pressed:border-[var(--zone-salon-accent)] aria-pressed:text-[var(--zone-salon-ink)]";
 
-const salonSelect = "rounded-[5px]! border-b-0! hover:bg-[var(--bg-whisper)]";
+const salonSelect = "appearance-none hover:bg-[var(--bg-whisper)]";
 
 function describeSalonFailure(message: string) {
   if (/离线|offline/i.test(message)) return "当前离线，请检查网络连接";
@@ -93,17 +93,16 @@ export function SalonView({
   const failed = !!error || view.salonErrorByKind?.[kind] != null;
   // Filtering by month and ordering must happen before the server pages the results.
   const cachedRowsByKind = useRef<Partial<Record<Kind, readonly SalonPostItem[]>>>({});
-  const lastRows = useRef<readonly SalonPostItem[]>([]);
-  const liveRows = view.salonByKind[kind] ?? [];
-  if (liveRows.length) {
-    cachedRowsByKind.current[kind] = liveRows;
-    lastRows.current = liveRows;
-  }
-  const rows =
-    liveRows.length || (!loading && !failed)
-      ? liveRows
-      : (cachedRowsByKind.current[kind] ?? lastRows.current ?? liveRows);
-  const posts = rows.filter((post) => !deniedSalonSource(post, view.isDeniedWork));
+  const liveRows = view.salonByKind[kind];
+  const showSnapshot = !liveRows?.length && (loading || failed);
+  useLayoutEffect(() => {
+    // A completed empty response also supersedes this category's old snapshot.
+    if (!showSnapshot) cachedRowsByKind.current[kind] = liveRows ?? [];
+  }, [kind, liveRows, showSnapshot]);
+  const rows = (showSnapshot ? cachedRowsByKind.current[kind] : liveRows) ?? [];
+  const posts = rows.filter(
+    (post) => post.kind === kind && !deniedSalonSource(post, view.isDeniedWork),
+  );
   const showMonths = kind === "note";
   const months = [
     ...new Set(
@@ -207,7 +206,7 @@ export function SalonView({
   return (
     <div className="flex min-w-0 flex-col">
       <TopProgressThread active={loading} />
-      <div className="ps-salon-toolbar flex-col! items-stretch! gap-0!">
+      <div className="ps-salon-toolbar">
         <div className="flex flex-wrap items-center justify-between gap-x-2">
           <div role="group" aria-label="展厅分类" className="ps-salon-sections">
             {sections.map(([key, label]) => (
@@ -479,14 +478,10 @@ function SalonComposer({
           </label>
           <Feedback error={error} />
           <div className="flex justify-end gap-2">
-            <button type="button" className={control} onClick={dismiss}>
+            <button type="button" className="ps-cta ps-cta--quiet" onClick={dismiss}>
               取消
             </button>
-            <button
-              type="submit"
-              className="ps-action-btn border-[var(--zone-salon-accent)]! text-[var(--zone-salon-ink)]!"
-              disabled={pending || !valid}
-            >
+            <button type="submit" className="ps-cta ps-cta--compact" disabled={pending || !valid}>
               {pending
                 ? "发布中…"
                 : view.isOffline

@@ -64,6 +64,7 @@ import {
   LogOut,
   Mail,
   Maximize2,
+  Minimize2,
   MessageCircle,
   MessageSquare,
   Minus,
@@ -158,6 +159,7 @@ const ICON_REGISTRY = {
   "log-out": LogOut,
   mail: Mail,
   maximize: Maximize2,
+  minimize: Minimize2,
   "message-circle": MessageCircle,
   "message-square": MessageSquare,
   minus: Minus,
@@ -224,7 +226,7 @@ export function Icon({
   );
 }
 
-/** PowlShaw signature Moon-Window Bird BrandMark (grounded in public/brand-mark.svg) */
+/** Authentic PowlShaw Crescent Moon & Flying Swallow BrandMark (`apps/web/public/brand-mark.svg`) */
 export function BrandMark({
   size = 28,
   className = "",
@@ -232,34 +234,53 @@ export function BrandMark({
   size?: number;
   className?: string;
 }>) {
+  const maskId = `ps-brand-mask-${useId().replace(/:/g, "")}`;
   return (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 100 100"
+      viewBox="0 0 1000 1000"
       fill="none"
       aria-hidden="true"
       className={`shrink-0 ${className}`}
     >
-      <circle cx="50" cy="50" r="41" stroke="var(--accent-vermilion)" strokeWidth="4.2" />
-      <circle
-        cx="50"
-        cy="50"
-        r="34"
-        stroke="var(--ink-primary)"
-        strokeWidth="1.2"
-        strokeOpacity="0.24"
-      />
-      <path
-        d="M27 59 C36 45, 51 39, 73 35 C63 45, 57 52, 54 63 C48 56, 39 55, 27 59 Z"
-        fill="var(--ink-primary)"
-      />
-      <path
-        d="M47 45 C52 34, 60 28, 69 27 C64 33, 60 39, 57 46"
-        stroke="var(--ink-primary)"
-        strokeWidth="2.8"
-        strokeLinecap="round"
-      />
+      <defs>
+        <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="1000">
+          <rect width="1000" height="1000" fill="white" />
+          <g transform="translate(468 502) scale(0.89) translate(-485 -495)">
+            <path
+              d="M30 208C144 252 256 226 366 244C452 258 512 302 552 358C596 308 636 278 668 262C640 252 612 244 586 234C660 220 720 196 772 198C826 200 874 224 914 252C854 252 812 286 782 356C738 462 688 586 576 666C502 718 420 744 344 770C308 810 264 854 206 878C228 840 254 802 286 770C232 814 178 860 124 878C168 818 222 762 288 716C372 658 450 598 470 548C484 516 472 486 430 470C350 440 248 432 156 426C112 422 84 402 68 368C126 374 184 366 234 350C136 338 66 286 30 208Z"
+              fill="black"
+              stroke="black"
+              strokeWidth="32"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M304 100C428 134 524 208 566 312C518 258 452 224 366 214C348 212 334 212 320 212C300 174 296 136 304 100Z"
+              fill="black"
+              stroke="black"
+              strokeWidth="56"
+              strokeLinejoin="round"
+            />
+          </g>
+        </mask>
+      </defs>
+      <g mask={`url(#${maskId})`}>
+        <path
+          d="M636.5 152.9A370.0 370.0 0 1 1 164.9 624.5A340.0 340.0 0 1 0 636.5 152.9Z"
+          fill="var(--accent-vermilion)"
+        />
+      </g>
+      <g transform="translate(468 502) scale(0.89) translate(-485 -495)">
+        <path
+          fill="var(--ink-primary)"
+          d="M304 100C428 134 524 208 566 312C518 258 452 224 366 214C348 212 334 212 320 212C300 174 296 136 304 100Z"
+        />
+        <path
+          fill="var(--ink-primary)"
+          d="M30 208C144 252 256 226 366 244C452 258 512 302 552 358C596 308 636 278 668 262C640 252 612 244 586 234C660 220 720 196 772 198C826 200 874 224 914 252C854 252 812 286 782 356C738 462 688 586 576 666C502 718 420 744 344 770C308 810 264 854 206 878C228 840 254 802 286 770C232 814 178 860 124 878C168 818 222 762 288 716C372 658 450 598 470 548C484 516 472 486 430 470C350 440 248 432 156 426C112 422 84 402 68 368C126 374 184 366 234 350C136 338 66 286 30 208Z"
+        />
+      </g>
     </svg>
   );
 }
@@ -345,13 +366,24 @@ export function ArictiaButton({
 const ACTION_BUTTON_CLASS_NAME =
   "ps-action-btn ps-pressable inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-2 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] font-[family-name:var(--font-ui)] text-[var(--ink-primary)] hover:bg-[var(--bg-whisper)] active:bg-[var(--bg-whisper)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-60";
 
-/** Everyday actions and empty states share the same quiet outline. */
+/** Everyday actions and empty states share the same quiet outline, with optional editorial CTA tiers. */
 export function ActionButton({
   className = "",
   type = "button",
+  appearance = "default",
   ...rest
-}: ButtonHTMLAttributes<HTMLButtonElement>) {
-  return <button {...rest} type={type} className={`${ACTION_BUTTON_CLASS_NAME} ${className}`} />;
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  appearance?: "default" | "primary" | "compact" | "quiet";
+}) {
+  const base =
+    appearance === "primary"
+      ? "ps-cta"
+      : appearance === "compact"
+        ? "ps-cta ps-cta--compact"
+        : appearance === "quiet"
+          ? "ps-cta ps-cta--quiet"
+          : ACTION_BUTTON_CLASS_NAME;
+  return <button {...rest} type={type} className={`${base} ${className}`} />;
 }
 
 export function SegmentedTabs<T extends string>({
@@ -985,9 +1017,10 @@ export function WarmDialog({
 }
 
 /**
- * Adaptive Sheet / Side Drawer that NEVER hides underlying reader content (`display:none` = 0).
- * - `< 640px`: bottom sheet with 6px top corners.
- * - `>= 640px`: flush right drawer or a floating panel with 2px corners.
+ * Adaptive Sheet / Overlay distinguishing short-lived utility actions vs sustained reading surfaces:
+ * - `< 640px`: swipe-to-dismiss bottom sheet.
+ * - `>= 640px` (`presentation="quick"`, default): right-aligned utility drawer / floating panel (`388px`) for quick controls & menus.
+ * - `>= 640px` (`presentation="reading"`): centered wide editorial reading sheet (`min(760px, 88vw)`) with optional full-width expand toggle.
  */
 export function WarmDrawer({
   open,
@@ -997,6 +1030,7 @@ export function WarmDrawer({
   headerRight,
   maxHeightClass = "max-h-[78dvh]",
   mobileHeight = "browse",
+  presentation = "quick",
   scrimLight = false,
   desktopFloating = false,
   autoHeightDesktop = false,
@@ -1009,11 +1043,14 @@ export function WarmDrawer({
   headerRight?: ReactNode;
   maxHeightClass?: string;
   mobileHeight?: "browse" | "compact";
+  presentation?: "quick" | "reading";
   scrimLight?: boolean;
   desktopFloating?: boolean;
   autoHeightDesktop?: boolean;
   children: ReactNode;
 }>) {
+  const isReading = presentation === "reading";
+  const [expanded, setExpanded] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const scrimRef = useRef<HTMLButtonElement | null>(null);
   const headingId = `ps-drawer-heading-${useId().replace(/:/g, "")}`;
@@ -1025,6 +1062,10 @@ export function WarmDrawer({
     startTime: number;
     lastDy: number;
   } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) setExpanded(false);
+  }, [open]);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -1090,7 +1131,10 @@ export function WarmDrawer({
     <dialog
       ref={dialogRef}
       aria-labelledby={headingId}
-      className="ps-drawer fixed inset-0 mt-auto mb-0 h-full w-full max-w-none flex-col justify-end overflow-visible overscroll-contain border-0 bg-transparent p-0 text-inherit open:flex sm:my-auto sm:items-end sm:justify-center"
+      data-presentation={presentation}
+      className={`ps-drawer fixed inset-0 mt-auto mb-0 h-full w-full max-w-none flex-col justify-end overflow-visible overscroll-contain border-0 bg-transparent p-0 text-inherit open:flex sm:my-auto sm:justify-center ${
+        isReading ? "sm:items-center sm:px-6" : "sm:items-end"
+      }`}
       style={{ paddingBottom: "var(--ps-overlay-bottom)" }}
       onKeyDown={(event) => handleModalEscape(event, onClose)}
       onCancel={(event) => {
@@ -1117,10 +1161,14 @@ export function WarmDrawer({
       <div
         ref={panelRef}
         data-mobile-height={mobileHeight}
-        className={`bg-[var(--bg-sheet)] ps-sheet-panel relative z-10 flex w-full flex-col overflow-hidden rounded-t-[var(--ps-radius-drawer)] border-t border-[var(--border-hair)] shadow-[var(--ps-shadow-float)] sm:w-[388px] sm:max-h-none ${
-          desktopFloating
-            ? "ps-drawer-floating sm:rounded-[var(--ps-radius-modal)]"
-            : "sm:h-full sm:rounded-l-[var(--ps-radius-modal)] sm:rounded-r-none sm:border-t-0 sm:border-l"
+        data-presentation={presentation}
+        data-expanded={isReading && expanded ? "true" : undefined}
+        className={`bg-[var(--bg-sheet)] ps-sheet-panel relative z-10 flex w-full flex-col overflow-hidden rounded-t-[var(--ps-radius-drawer)] border-t border-[var(--border-hair)] shadow-[var(--ps-shadow-float)] sm:max-h-none ${
+          isReading
+            ? "ps-drawer-reading sm:rounded-[var(--ps-radius-modal)] sm:border sm:border-[var(--ps-border-card-strong)]"
+            : desktopFloating
+              ? "ps-drawer-floating sm:w-[388px] sm:rounded-[var(--ps-radius-modal)]"
+              : "sm:h-full sm:w-[388px] sm:rounded-l-[var(--ps-radius-modal)] sm:rounded-r-none sm:border-t-0 sm:border-l"
         } ${autoHeightDesktop ? "ps-drawer-compact" : ""} ${maxHeightClass}`}
         style={{
           paddingBottom: "8px",
@@ -1180,19 +1228,36 @@ export function WarmDrawer({
             <span className="h-1 w-9 rounded-full bg-[var(--border-control)]" />
           </div>
 
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hair)] px-4 py-2.5">
+          <div
+            className={`flex items-center justify-between gap-2 border-b border-[var(--border-hair)] py-2.5 ${
+              isReading ? "px-4 sm:px-6" : "px-4"
+            }`}
+          >
             <div className="flex min-w-0 items-center gap-2">
               {headerLeft}
               <h2
                 id={headingId}
                 tabIndex={-1}
-                className="ps-display-title m-0 truncate text-[16px] text-[var(--ink-primary)]"
+                className={`ps-display-title m-0 truncate text-[var(--ink-primary)] ${
+                  isReading ? "text-[17px] sm:text-[18px]" : "text-[16px]"
+                }`}
               >
                 {title}
               </h2>
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {headerRight}
+              {isReading ? (
+                <button
+                  type="button"
+                  aria-label={expanded ? "还原阅读窗口宽度" : "展开宽幅阅读"}
+                  aria-pressed={expanded}
+                  onClick={() => setExpanded((prev) => !prev)}
+                  className="ps-touch-btn ps-pressable hidden cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)] sm:flex"
+                >
+                  <Icon name={expanded ? "minimize" : "maximize"} size={16} />
+                </button>
+              ) : null}
               <button
                 type="button"
                 aria-label={`关闭${title}`}
@@ -1205,7 +1270,11 @@ export function WarmDrawer({
           </div>
         </div>
 
-        <div className="ps-drawer-scroll flex-1 px-4 py-3.5">{children}</div>
+        <div
+          className={`ps-drawer-scroll flex-1 ${isReading ? "px-4 py-4 sm:px-7 sm:py-5" : "px-4 py-3.5"}`}
+        >
+          {children}
+        </div>
       </div>
     </dialog>
   );

@@ -27,8 +27,10 @@ export function ProfileIdentityCard({
   const accountName = account?.displayName.trim() || account?.username.trim() || "破晓账号";
   return (
     <div>
-      <header className="grid min-h-[56px] grid-cols-[minmax(0,1fr)_repeat(3,auto)] items-center gap-1">
-        <h1 className="ps-display-title min-w-0 truncate text-[22px] leading-none">我的</h1>
+      <header className="mb-3 grid min-h-[56px] grid-cols-[minmax(0,1fr)_repeat(3,auto)] items-center gap-1">
+        <h1 className="ps-display-title min-w-0 truncate text-[25px] leading-none tracking-[0.02em] lg:text-[28px]">
+          我的
+        </h1>
         <button
           type="button"
           className="profile-icon"
@@ -74,18 +76,22 @@ export function ProfileIdentityCard({
           aria-label={account ? `管理账号，${accountName}` : "登录或注册破晓账号"}
         >
           {account ? (
-            <MoonWindowAvatar guest={false} src={account.avatarUrl} name={accountName} size={52} />
+            <MoonWindowAvatar guest={false} src={account.avatarUrl} name={accountName} size={58} />
           ) : (
-            <MoonWindowAvatar guest={true} name="" size={52} />
+            <MoonWindowAvatar guest={true} name="" size={58} />
           )}
           <span className="min-w-0 flex-1">
-            <span className="flex items-baseline gap-2">
-              <span className="ps-display-title min-w-0 truncate text-[18px] leading-tight">
+            <span className="flex items-baseline gap-2.5">
+              <span className="ps-display-title min-w-0 truncate text-[21px] leading-tight tracking-[0.01em] sm:text-[23px]">
                 {account ? accountName : "本机书架"}
               </span>
-              {account && <span className="profile-hint shrink-0">破晓成员</span>}
+              {account && (
+                <span className="profile-hint shrink-0 text-[12px] text-[var(--ink-muted)]">
+                  破晓成员
+                </span>
+              )}
             </span>
-            <span className="profile-hint mt-1 block truncate">
+            <span className="ps-marginalia mt-1 line-clamp-2 block text-[13.5px] leading-snug text-[var(--ink-secondary)]">
               {account
                 ? account.bio || account.primaryPenName || account.username
                 : "登录后可参与共读和讨论"}
@@ -94,12 +100,7 @@ export function ProfileIdentityCard({
           {account ? (
             <Icon name="chevron-right" size={17} className="shrink-0" />
           ) : (
-            <span
-              className="profile-signin-cta"
-              style={{ borderRadius: "var(--ps-radius-control)", color: "var(--bg-page)" }}
-            >
-              登录 / 注册
-            </span>
+            <span className="ps-cta ps-cta--compact profile-signin-cta">登录 / 注册</span>
           )}
         </button>
       </PaperCard>

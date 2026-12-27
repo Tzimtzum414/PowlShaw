@@ -47,7 +47,13 @@ function threadTree(replies: readonly Reply[]) {
   }
   return roots;
 }
-function ReplyBranch({ branch, reply }: { branch: Branch; reply: (r: Reply) => void }) {
+function ReplyBranch({
+  branch,
+  reply,
+}: {
+  branch: Branch;
+  reply: (r: Reply, trigger?: HTMLButtonElement | null) => void;
+}) {
   const { item, children } = branch;
   return (
     <li className="py-3 first:pt-0 last:pb-0">
@@ -57,13 +63,17 @@ function ReplyBranch({ branch, reply }: { branch: Branch; reply: (r: Reply) => v
         <time className="ps-tabular" dateTime={item.createdAt}>
           {item.createdAt.slice(0, 10)}
         </time>
-        <button type="button" className={drawerControl} onClick={() => reply(item)}>
+        <button
+          type="button"
+          className={drawerControl}
+          onClick={(event) => reply(item, event.currentTarget)}
+        >
           回复
         </button>
       </div>
       <p className="ps-prose">{item.body}</p>
       {!!children.length && (
-        <ol className="mt-3 border-l border-[var(--border-hair)] pl-3">
+        <ol className="mt-3">
           {children.map((child) => (
             <ReplyBranch key={child.item.id} branch={child} reply={reply} />
           ))}
@@ -96,6 +106,7 @@ export function SalonDetailDrawer({
   const [olderFailed, setOlderFailed] = useState(false);
   const consumed = useRef(new Set<string>());
   const [parent, setParent] = useState<Reply | null>(null);
+  const replyOrigin = useRef<HTMLButtonElement | null>(null);
   const form = useRef<HTMLDivElement>(null);
   const canLoad = !!view.onLoadSalonDetail;
   const listed = view.salonByKind[target.kind]?.find((item) => item.id === target.id);
@@ -189,16 +200,25 @@ export function SalonDetailDrawer({
   const roots = useMemo(() => threadTree(post?.replies ?? []), [post?.replies]);
   const loading = canLoad && request !== null;
   const cursor = detail?.repliesNextCursor;
+  function clearReplyTarget() {
+    setParent(null);
+    const origin = replyOrigin.current;
+    replyOrigin.current = null;
+    queueMicrotask(() => {
+      if (origin?.isConnected) origin.focus({ preventScroll: true });
+    });
+  }
   function close() {
-    if (parent) setParent(null);
+    if (parent) clearReplyTarget();
     else onClose();
   }
   useBackHandler(true, close);
-  function reply(item: Reply) {
+  function reply(item: Reply, trigger?: HTMLButtonElement | null) {
     if (!view.isLoggedIn) {
       view.onRequireLogin();
       return;
     }
+    replyOrigin.current = trigger ?? null;
     setParent(item);
     const input = form.current?.querySelector("textarea");
     input?.focus({ preventScroll: true });
@@ -220,94 +240,111 @@ export function SalonDetailDrawer({
   return (
     <WarmDrawer
       open
+      presentation="reading"
       mobileHeight="browse"
-      onClose={onClose}
-      title="展厅详情"
-      maxHeightClass="max-h-[90dvh] [--ps-radius-drawer:18px]"
+      onClose={close}
+      title={
+        post?.kind === "thread"
+          ? "讨论详情"
+          : post?.kind === "folio"
+            ? official
+              ? "作品预览"
+              : "合集详情"
+            : "展厅详情"
+      }
+      maxHeightClass="max-h-[92dvh] [--ps-radius-drawer:18px]"
     >
       <TopProgressThread active={loading} />
-      {post && (
-        <SalonEntry
-          post={post}
-          view={view}
-          sort={sort}
-          listed={listed}
-          {...actions}
-          quoteAction={
-            currentDetail && (
-              <SalonQuoteActions
-                post={detail}
-                isLoggedIn={view.isLoggedIn}
-                onSavePng={view.onSavePng}
-              />
-            )
-          }
-        />
-      )}
-      {failed || (!canLoad && !post) ? (
-        <div className="flex items-center justify-between gap-2">
-          <Feedback error={official ? "全文加载失败。" : "全文和回应加载失败。"} />
-          {canLoad && (
-            <button type="button" className={drawerControl} onClick={refresh}>
-              重试
-            </button>
-          )}
-        </div>
-      ) : loading && !post ? (
-        <Feedback>{official ? "正在加载全文…" : "正在加载全文和回应…"}</Feedback>
-      ) : null}
-      {post && !official && !post.pendingSync && (
-        <section className="ps-salon-replies border-t border-[var(--border-hair)] pt-4">
-          <h3 className="ps-display-title">
-            回应 <span className="ps-tabular text-[14px]">{post.replyCount}</span>
-          </h3>
-          <ol className="divide-y divide-[var(--border-hair)]">
-            {roots.map((branch) => (
-              <ReplyBranch key={branch.item.id} branch={branch} reply={reply} />
-            ))}
-          </ol>
-          {cursor != null && (
-            <>
-              {olderFailed && <Feedback error="回应加载失败，请重试。" />}
-              <button
-                type="button"
-                className={drawerControl}
-                disabled={loading}
-                onClick={() => {
-                  setOlderFailed(false);
-                  setRequest({ cursor });
-                }}
-              >
-                {loading ? "正在加载回应…" : "加载更早的回应"}
+      <div className="ps-salon-article">
+        {post && (
+          <SalonEntry
+            post={post}
+            view={view}
+            sort={sort}
+            listed={listed}
+            {...actions}
+            quoteAction={
+              currentDetail && (
+                <SalonQuoteActions
+                  post={detail}
+                  isLoggedIn={view.isLoggedIn}
+                  onSavePng={view.onSavePng}
+                  onSharePng={view.onSharePng}
+                  onCopyPng={view.onCopyPng}
+                />
+              )
+            }
+          />
+        )}
+        {failed || (!canLoad && !post) ? (
+          <div className="flex items-center justify-between gap-2">
+            <Feedback error={official ? "全文加载失败。" : "全文和回应加载失败。"} />
+            {canLoad && (
+              <button type="button" className={drawerControl} onClick={refresh}>
+                重试
               </button>
-            </>
-          )}
-          {view.isLoggedIn ? (
-            <div ref={form} className="ps-reply-form">
-              {parent && (
+            )}
+          </div>
+        ) : loading && !post ? (
+          <Feedback>{official ? "正在加载全文…" : "正在加载全文和回应…"}</Feedback>
+        ) : null}
+        {post && !official && !post.pendingSync && (
+          <section className="ps-salon-replies border-t border-[var(--border-hair)] pt-4">
+            <h3 className="ps-display-title">
+              回应 <span className="ps-tabular text-[14px]">{post.replyCount}</span>
+            </h3>
+            <ol className="divide-y divide-[var(--border-hair)]">
+              {roots.map((branch) => (
+                <ReplyBranch key={branch.item.id} branch={branch} reply={reply} />
+              ))}
+            </ol>
+            {cursor != null && (
+              <>
+                {olderFailed && <Feedback error="回应加载失败，请重试。" />}
                 <button
                   type="button"
                   className={drawerControl}
-                  onClick={() => setParent(null)}
-                  aria-label={"取消回复 @" + parent.authorName}
+                  disabled={loading}
+                  onClick={() => {
+                    setOlderFailed(false);
+                    setRequest({ cursor });
+                  }}
                 >
-                  <span className="truncate">回复 @{parent.authorName}</span>
-                  <Icon name="x" size={15} />
+                  {loading ? "正在加载回应…" : "加载更早的回应"}
                 </button>
-              )}
-              <ReplyForm
-                limit={Infinity}
-                onSend={(body) => view.onReplySalonPost(post.id, body, parent?.id)}
-                onSent={refresh}
-              />
-            </div>
-          ) : (
-            <button type="button" className="ps-action-btn" onClick={view.onRequireLogin}>
-              登录后回应
-            </button>
-          )}
-        </section>
-      )}
+              </>
+            )}
+            {view.isLoggedIn ? (
+              <div ref={form} className="ps-reply-form">
+                {parent && (
+                  <button
+                    type="button"
+                    className={drawerControl}
+                    onClick={clearReplyTarget}
+                    aria-label={"取消回复 @" + parent.authorName}
+                  >
+                    <span className="truncate">回复 @{parent.authorName}</span>
+                    <Icon name="x" size={15} />
+                  </button>
+                )}
+                <ReplyForm
+                  limit={Infinity}
+                  onSend={(body) => view.onReplySalonPost(post.id, body, parent?.id)}
+                  onSent={refresh}
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="ps-cta ps-cta--compact"
+                onClick={view.onRequireLogin}
+              >
+                登录后回应
+              </button>
+            )}
+          </section>
+        )}
+      </div>
     </WarmDrawer>
   );
 }

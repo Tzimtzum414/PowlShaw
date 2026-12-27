@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bookFromRow, readingPredicates } from "../apps/web/src/server/reading/permissions";
 import { changeTheme, solveExtraDim } from "../packages/contracts/src/mobile/extra-dim";
-import { getClientPort } from "../apps/client/src/ports/client-port";
+import { getClientPort, onImportFailures } from "../apps/client/src/ports/client-port";
+import { importFailureNotice } from "../apps/client/src/features/bookshelf/bookshelf-import";
 import type {
   ReaderChapter,
   ReaderHighlightMark,
@@ -118,6 +119,29 @@ function nativeWindow(opening: ReaderWindow = { chapters: [chapter(2)] }) {
 const opening = { mode: "open", chapterIndex: 2 } as const;
 
 describe("从导入到换章", () => {
+  it("keeps both readable books and reports every failed selection, even when all fail", async () => {
+    const port = browserPort();
+    const reports: string[] = [];
+    const stop = onImportFailures((report) => reports.push(importFailureNotice(report)));
+    const empty = new File([], "空.txt");
+    const invalid = new File(["x"], "图片.png");
+    try {
+      const books = await port.importBrowserFiles(
+        [new File(["开篇"], "第一本.txt"), invalid, empty, new File(["结尾"], "第二本.md")],
+        "copy",
+      );
+      expect(books.map((book) => book.title)).toEqual(["第一本", "第二本"]);
+      await expect(port.importBrowserFiles([invalid, empty], "copy")).rejects.toThrow();
+      const details = "\n图片.png · 不支持此文件格式\n空.txt · 文件没有可读内容";
+      expect(reports).toEqual([
+        "已导入 2 本书，另有 2 个文件未导入" + details,
+        "2 个文件未导入" + details,
+      ]);
+    } finally {
+      stop();
+    }
+  });
+
   it("opens both persisted TXT bytes and Markdown chapters and relocates a search hit", async () => {
     const port = browserPort();
     const imported = await port.importBrowserFiles(
@@ -493,40 +517,52 @@ describe("同步冲突与纸色", () => {
       expect(side).not.toMatch(/SELECT|reading_progress|row_id|hidden|[{}]/i);
     }
   });
-  it("uses white for new readers while keeping a saved paper across a Library visit", async () => {
+  it("syncs new readers with the APP interface paper across both Bookshelf and Library readers", async () => {
     const port = browserPort();
     const fresh = await port.getTypographyPrefs();
-    expect(fresh.dayPaper).toBe("default");
+    expect(fresh.dayPaper).toBe("app");
+    expect(fresh.nightPaper).toBe("app");
+    const appDay = resolveReadingPaperPalette({
+      ...fresh,
+      isDark: false,
+      interfacePaper: "porcelain",
+    });
+    expect(appDay.key).toBe("porcelain");
+    expect(appDay.followsApp).toBe(true);
+    expect(appDay.sheet).toBe(resolveShellSurfaceHex("porcelain", false));
     await port.saveTypographyPrefs({ ...fresh, dayPaper: "sage" });
     const saved = await port.getTypographyPrefs();
-    const shell = resolveShellSurfaceHex("gallery", false);
-    const library = resolveReadingPaperPalette({ ...saved, isDark: false, dayPaper: "default" });
-    expect(getReadingSurfaceCssVars(library)["--bg-page"]?.toUpperCase()).toBe("#FFFFFF");
-    expect(resolveShellSurfaceHex("gallery", false)).toBe(shell);
+    expect(saved.dayPaper).toBe("sage");
     expect(resolveShellSurfaceHex("gallery", true)).toBe("#0b0b0c");
-    expect((await port.getTypographyPrefs()).dayPaper).toBe("sage");
-    expect(resolveReadingPaperPalette({ ...saved, isDark: false }).sheet).not.toBe(library.sheet);
+    expect(
+      resolveReadingPaperPalette({ ...saved, isDark: false, interfacePaper: "washi" }).key,
+    ).toBe("sage");
   });
   it("switches effective palettes with the system and clears Extra-Dim on return to day", () => {
     const prefs = {
       themePreference: "system",
-      dayPaper: "default",
-      nightPaper: "obsidian",
+      dayPaper: "app",
+      nightPaper: "app",
       extraDim: 0,
       appearanceRevision: 0,
     } as const;
     const dim = changeTheme(prefs, { type: "dim", value: 45 });
     const day = changeTheme(dim, { type: "theme", value: "light" });
-    for (const [state, systemTheme, expected] of [
-      [prefs, "light", "default"],
-      [prefs, "dark", "obsidian"],
-      [dim, "light", "obsidian"],
-      [day, "dark", "default"],
+    for (const [state, systemTheme, expectedTheme] of [
+      [prefs, "light", "light"],
+      [prefs, "dark", "dark"],
+      [dim, "light", "dark"],
+      [day, "dark", "light"],
     ] as const) {
       const theme = deriveEffectiveTheme({ ...state, systemTheme });
-      expect(theme).toBe(expected === "default" ? "light" : "dark");
-      const palette = resolveReadingPaperPalette({ ...state, isDark: theme === "dark" });
-      expect(palette.key).toBe(expected);
+      expect(theme).toBe(expectedTheme);
+      const palette = resolveReadingPaperPalette({
+        ...state,
+        isDark: theme === "dark",
+        interfacePaper: "gallery",
+      });
+      expect(palette.key).toBe("gallery");
+      expect(palette.followsApp).toBe(true);
       expect(palette.theme).toBe(theme);
       expect(palette.extraDim).toBe(state.extraDim);
       if (state === dim) {
@@ -542,16 +578,16 @@ describe("同步冲突与纸色", () => {
   });
 });
 
-// Locked v3.0.4 values from solved-palette.json, independent of the runtime token tables.
+// Locked v3.0.6 white-dyed liminal paper palette, independent of the runtime token tables.
 // Colors: page, sheet, whisper, rail, primary, secondary, muted, control.
 // prettier-ignore
 const interfacePapers = [
   { key: "washi", isDark: false, label: "暖白", colors: ["#f5f2ec", "#fdfcf8", "#f1ede5", "#f2efe8", "#1e1c19", "#514e4b", "#676461", "#807e7a"] },
   { key: "washi", isDark: true, label: "暖灰", colors: ["#1c1915", "#26221e", "#2c2924", "#151310", "#efece7", "#bcb9b5", "#9a9893", "#7f7d79"] },
-  { key: "porcelain", isDark: false, label: "浅米", colors: ["#f6efe3", "#fef9f2", "#f2eadd", "#f4ece0", "#1f1c17", "#514d48", "#67625d", "#817c77"] },
-  { key: "porcelain", isDark: true, label: "深灰", colors: ["#161616", "#202020", "#272727", "#111111", "#ecebeb", "#b8b7b7", "#969595", "#7b7b7b"] },
-  { key: "dawn", isDark: false, label: "冷白", colors: ["#ecf4f7", "#f9fcfe", "#e5eff3", "#e9f1f5", "#191d1f", "#4a5052", "#606568", "#797f81"] },
-  { key: "dawn", isDark: true, label: "冷灰", colors: ["#12181e", "#1a2229", "#212a31", "#0c1217", "#e8eff3", "#b3babe", "#93999c", "#787e81"] },
+  { key: "porcelain", isDark: false, label: "浅米", colors: ["#fbf7f0", "#fffefb", "#f4efe6", "#f7f2ea", "#201d19", "#524e49", "#67625c", "#817c76"] },
+  { key: "porcelain", isDark: true, label: "深灰", colors: ["#171616", "#212020", "#282727", "#121111", "#edebea", "#bab8b7", "#989695", "#7d7b7a"] },
+  { key: "dawn", isDark: false, label: "冷白", colors: ["#f4f7fa", "#fcfdff", "#ecf1f5", "#f0f4f8", "#1a1e22", "#4d5257", "#63696e", "#7d8388"] },
+  { key: "dawn", isDark: true, label: "冷灰", colors: ["#15191c", "#1e2327", "#252b30", "#0f1316", "#eaf0f3", "#b6bdc1", "#959ca0", "#7a8185"] },
   { key: "gallery", isDark: false, label: "纯白", colors: ["#f6f6f6", "#ffffff", "#eeeeee", "#f2f2f2", "#1a1a1a", "#4f4f4f", "#656565", "#7f7f7f"] },
   { key: "gallery", isDark: true, label: "纯黑", colors: ["#0b0b0c", "#17171a", "#232328", "#080809", "#eeeff0", "#b2b3b4", "#919293", "#767778"] },
 ] as const;
@@ -559,16 +595,22 @@ const interfacePapers = [
 // Colors: sheet, whisper, primary, secondary, muted, control, display red, text red, salon, yellow.
 // prettier-ignore
 const readingPapers = [
-  { key: "default", isDark: false, label: "纯白", colors: ["#ffffff", "#f2f1ee", "#211f1d", "#54524f", "#686663", "#84827f", "#b2342c", "#9e2a22", "#2b665b", "#8c6200"] },
-  { key: "warm", isDark: false, label: "米白", colors: ["#fbf7ef", "#f3ede2", "#201c17", "#56504a", "#69645e", "#858079", "#ad322a", "#992820", "#275e54", "#8c6200"] },
-  { key: "sage", isDark: false, label: "浅绿", colors: ["#eff9f1", "#e3f1e6", "#181e19", "#4b534d", "#5f6760", "#7a837c", "#ad322a", "#992820", "#255b51", "#8c6200"] },
-  { key: "mist", isDark: false, label: "浅灰", colors: ["#f3f4f5", "#e9ebec", "#191a1b", "#4d5050", "#616364", "#7d7f80", "#ad322a", "#992820", "#255b51", "#8c6200"] },
-  { key: "sepia", isDark: false, label: "暖黄", colors: ["#faf1e2", "#f3e8d6", "#1e1710", "#554d44", "#6a6158", "#857c73", "#a82f27", "#94251e", "#24574e", "#8c6200"] },
-  { key: "default", isDark: true, label: "深灰", colors: ["#222324", "#2a2b2c", "#efeeeb", "#bfbebb", "#a4a3a0", "#7c7b78", "#d56e64", "#f4a9a0", "#88c9bc", "#ddb052"] },
-  { key: "warm", isDark: true, label: "暖黑", colors: ["#27231e", "#302b25", "#f4efe9", "#c3bfb9", "#a8a39d", "#807c76", "#d87267", "#f5aca3", "#8ccbc0", "#ddb052"] },
-  { key: "sage", isDark: true, label: "墨绿", colors: ["#1c2620", "#232e28", "#e9f1eb", "#b9c1bb", "#9fa6a1", "#777e79", "#d56f65", "#f4a9a0", "#8acbbf", "#ddb052"] },
-  { key: "indigo", isDark: true, label: "深蓝", colors: ["#1b252e", "#222d37", "#e9f1f7", "#b8c0c6", "#9da5aa", "#767d83", "#d56f65", "#f4a9a0", "#8acbbf", "#ddb052"] },
-  { key: "obsidian", isDark: true, label: "纯黑", colors: ["#0e0e10", "#1b1b1f", "#ebecee", "#abadae", "#939496", "#6d6e70", "#ca6258", "#eea096", "#7fc0b3", "#ddb052"] },
+  { key: "washi", isDark: false, label: "暖白", colors: ["#f5f2ec", "#ede8df", "#1e1c19", "#514e4b", "#64615d", "#7e7b77", "#ad322a", "#972720", "#255b51", "#845c00"] },
+  { key: "porcelain", isDark: false, label: "浅米", colors: ["#fbf7f0", "#f2ece2", "#201d19", "#524e49", "#66615b", "#807b75", "#b0322a", "#982820", "#265c52", "#855d00"] },
+  { key: "dawn", isDark: false, label: "冷白", colors: ["#f4f7fa", "#e9eff4", "#1a1e22", "#4d5257", "#61676c", "#7b8186", "#af322a", "#972720", "#255b52", "#845c00"] },
+  { key: "gallery", isDark: false, label: "素白", colors: ["#f6f6f6", "#ebebeb", "#1a1a1a", "#4f4f4f", "#636363", "#7d7d7d", "#b0322a", "#982820", "#265d53", "#865d00"] },
+  { key: "warm", isDark: false, label: "米黄", colors: ["#f8f4e6", "#f0ebda", "#201c15", "#524e44", "#666156", "#807a6e", "#ad322a", "#962720", "#245a51", "#835b00"] },
+  { key: "sepia", isDark: false, label: "浅棕", colors: ["#f3eee8", "#eae3db", "#201c18", "#514c47", "#635e58", "#7d7771", "#aa3028", "#94251e", "#23574e", "#805800"] },
+  { key: "sage", isDark: false, label: "浅绿", colors: ["#eff6f4", "#e5efec", "#181f1d", "#4a5350", "#5e6764", "#77817e", "#ad322a", "#962720", "#245a51", "#835b00"] },
+  { key: "mist", isDark: false, label: "浅灰", colors: ["#f0f1f5", "#e6e8ee", "#191b20", "#4b4d55", "#5f616a", "#787b84", "#ad322a", "#962720", "#245950", "#835b00"] },
+  { key: "washi", isDark: true, label: "暖灰", colors: ["#1c1915", "#26221d", "#efece7", "#bcb9b5", "#a09d98", "#7f7c77", "#d67066", "#f4aaa1", "#89cabd", "#ddb052"] },
+  { key: "porcelain", isDark: true, label: "深灰", colors: ["#171616", "#222020", "#edebea", "#bab8b7", "#9f9d9c", "#7b7978", "#d46d63", "#f2a79e", "#86c7ba", "#ddb052"] },
+  { key: "dawn", isDark: true, label: "冷灰", colors: ["#15191c", "#1e2428", "#eaf0f3", "#b6bdc1", "#9ca3a8", "#798085", "#d46d63", "#f2a79e", "#86c7ba", "#ddb052"] },
+  { key: "gallery", isDark: true, label: "纯黑", colors: ["#0b0b0c", "#17171a", "#eeeff0", "#b4b5b7", "#98999b", "#727375", "#cc645a", "#eea197", "#80c1b4", "#ddb052"] },
+  { key: "charcoal", isDark: true, label: "炭灰", colors: ["#222225", "#2c2c30", "#edeef1", "#bebfc4", "#a3a4a9", "#818287", "#d9746a", "#f5afa6", "#8ecec1", "#dfb45a"] },
+  { key: "warm", isDark: true, label: "暖褐", colors: ["#25201b", "#302923", "#f0ebe5", "#c2bcb4", "#a7a199", "#857e76", "#da756b", "#f6b0a7", "#8fcfc2", "#e0b55c"] },
+  { key: "sage", isDark: true, label: "墨绿", colors: ["#1c2321", "#252e2b", "#ebf1ef", "#bac2bf", "#9fa7a4", "#7d8582", "#d77268", "#f4aca3", "#8ccdc0", "#deb257"] },
+  { key: "indigo", isDark: true, label: "深蓝", colors: ["#1c2128", "#252c35", "#ebf0f5", "#bac0c8", "#9fa6ae", "#7c848d", "#d77268", "#f4aca3", "#8ccdc0", "#deb257"] },
 ] as const;
 
 function cssRule(css: string, selector: string) {
@@ -721,7 +763,8 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(emptyHero).toContain("去共读室看看");
     expect(emptyHero).toContain("从云盘恢复");
     const importButton = emptyHero.match(/<button\b[^>]*onClick=\{onImport\}[^>]*>/)?.[0];
-    expect(importButton).toContain("bg-[var(--ink-primary)]");
+    expect(importButton).toContain("ps-cta--hero");
+    expect(importButton).not.toContain("bg-[var(--ink-primary)]");
     expect(emptyHero).not.toContain("ArictiaButton");
 
     const toolbar = clientSource("features/bookshelf/BookshelfToolbar.tsx");
@@ -795,11 +838,14 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(entry).toContain("{item.curatorNote}");
   });
 
-  it("right-aligns library authors and word counts and keeps one-sided navigation directional", () => {
+  it("uses pure typographic library rows with right-aligned word counts and keeps one-sided navigation directional", () => {
     const catalog = clientSource("features/powlshaw/LibraryCatalogView.tsx");
     const css = clientSource("features/powlshaw/powlshaw-editorial.css");
     const meta = catalog.match(/className="ps-entry-meta\b([\s\S]*?)<\/button>/)?.[1];
-    expect(meta).toContain('className="ps-entry-author"');
+    expect(catalog).toContain('className="ps-library-subline');
+    expect(catalog).not.toContain("ps-library-track");
+    expect(catalog).toContain('part !== "佚名"');
+    expect(meta).toContain("ps-library-author");
     expect(meta).toContain('work.wordCount.toLocaleString("zh-CN")');
     expect(cssRule(css, ".ps-library-entry .ps-entry-meta")).toMatch(/text-align:\s*(right|end);/);
 

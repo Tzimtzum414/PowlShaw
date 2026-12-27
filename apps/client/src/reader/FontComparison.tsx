@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { resolveReadingPaperPalette, type ReadingFontPreset } from "@/lib/v3-tokens";
+import {
+  resolveReadingPaperPalette,
+  type InterfacePaper,
+  type ReadingFontPreset,
+} from "@/lib/v3-tokens";
 import type { ReaderTypographyPrefs } from "@/ports/types";
 
 const specimen = "雨停了。她问：“第 12 页的那句话，你还记得吗？”\n他翻回去，慢慢读了一遍。";
@@ -13,6 +17,7 @@ type Props = {
     "dayPaper" | "nightPaper" | "extraDim" | "fontSizePx" | "lineHeight" | "writingDirection"
   >;
   isDark: boolean;
+  interfacePaper?: InterfacePaper;
   scope: "仅本书" | "全局排版";
   onApply: (font: ReadingFontPreset) => void;
 };
@@ -31,7 +36,15 @@ async function fontReady(node: HTMLElement, font: ReadingFontPreset | null) {
   return (!custom || faces.length > 0) && document.fonts.check(descriptor, specimen);
 }
 
-export function FontComparison({ current, trial, prefs, isDark, scope, onApply }: Props) {
+export function FontComparison({
+  current,
+  trial,
+  prefs,
+  isDark,
+  interfacePaper,
+  scope,
+  onApply,
+}: Props) {
   const currentText = useRef<HTMLParagraphElement>(null);
   const trialText = useRef<HTMLParagraphElement>(null);
   const submitted = useRef(false);
@@ -41,6 +54,7 @@ export function FontComparison({ current, trial, prefs, isDark, scope, onApply }
     dayPaper: prefs.dayPaper,
     nightPaper: prefs.nightPaper,
     extraDim: isDark ? prefs.extraDim : 0,
+    ...(interfacePaper ? { interfacePaper } : {}),
   });
   const vertical = prefs.writingDirection === "vertical-rl";
   const same =
@@ -92,7 +106,7 @@ export function FontComparison({ current, trial, prefs, isDark, scope, onApply }
             </span>
             <p
               ref={ref}
-              className="m-0 max-h-[32dvh] w-full min-w-0 overflow-auto overscroll-contain whitespace-pre-wrap rounded-[5px] p-3"
+              className="m-0 max-h-[32dvh] w-full min-w-0 overflow-auto overscroll-contain whitespace-pre-wrap rounded-[5px] border border-[var(--border-hair)] p-3.5"
               style={{
                 backgroundColor: paper.sheet,
                 color: paper.ink1,
@@ -113,7 +127,7 @@ export function FontComparison({ current, trial, prefs, isDark, scope, onApply }
         <span className="ps-ui-label">{scope}</span>
         <button
           type="button"
-          className="reader-action min-h-[44px] min-w-[44px]"
+          className="ps-cta ps-cta--compact"
           disabled={same || status !== "ready"}
           onClick={() => {
             if (same || status !== "ready" || submitted.current) return;
