@@ -9,6 +9,92 @@ type BulletinsSheetProps = {
   readonly isOffline?: boolean;
 };
 
+type BulletinBlock =
+  | { kind: "heading"; text: string }
+  | { kind: "list"; items: string[] }
+  | { kind: "paragraph"; text: string };
+
+function parseBulletinBlocks(raw: string): BulletinBlock[] {
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return [];
+  const blocks: BulletinBlock[] = [];
+  let listItems: string[] = [];
+  let paraLines: string[] = [];
+
+  const flushList = () => {
+    if (listItems.length) {
+      blocks.push({ kind: "list", items: listItems });
+      listItems = [];
+    }
+  };
+  const flushPara = () => {
+    if (paraLines.length) {
+      blocks.push({ kind: "paragraph", text: paraLines.join("\n") });
+      paraLines = [];
+    }
+  };
+
+  for (const line of normalized.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushList();
+      flushPara();
+      continue;
+    }
+    const headingMatch = /^#{1,4}\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      flushList();
+      flushPara();
+      blocks.push({ kind: "heading", text: headingMatch[1]!.trim() });
+      continue;
+    }
+    const listMatch = /^(?:[-*•]|(?:\d+\.))\s+(.+)$/.exec(trimmed);
+    if (listMatch) {
+      flushPara();
+      listItems.push(listMatch[1]!.trim());
+      continue;
+    }
+    flushList();
+    paraLines.push(trimmed);
+  }
+  flushList();
+  flushPara();
+  return blocks;
+}
+
+function BulletinBody({ content }: { content: string }) {
+  const blocks = parseBulletinBlocks(content);
+  return (
+    <div className="ps-bulletin-body">
+      {blocks.map((block, index) => {
+        if (block.kind === "heading") {
+          return (
+            <h4 key={index} className="ps-bulletin-subhead ps-display-title">
+              {block.text}
+            </h4>
+          );
+        }
+        if (block.kind === "list") {
+          return (
+            <ul key={index} className="ps-bulletin-list">
+              {block.items.map((entry, itemIndex) => (
+                <li key={itemIndex} className="ps-prose">
+                  {entry}
+                </li>
+              ))}
+            </ul>
+          );
+        }
+        return (
+          <p key={index} className="ps-bulletin-para ps-prose">
+            {block.text}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
 export function BulletinsSheet({ items, loadState = "ready", isOffline }: BulletinsSheetProps) {
   const archive = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -128,9 +214,7 @@ export function BulletinsSheet({ items, loadState = "ready", isOffline }: Bullet
                     {item.title}
                   </h3>
                   {item.title.trim() !== (item.body || item.summary).trim() && (
-                    <p className="ps-prose m-0 text-[15px] leading-[1.8] whitespace-pre-wrap text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
-                      {item.body || item.summary}
-                    </p>
+                    <BulletinBody content={item.body || item.summary} />
                   )}
                 </div>
               </article>

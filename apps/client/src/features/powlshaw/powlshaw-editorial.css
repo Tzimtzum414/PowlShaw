@@ -745,6 +745,39 @@
   align-items: center;
   gap: 10px;
 }
+.ps-bulletin-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--ink-secondary);
+  font-size: 15px;
+  line-height: 1.82;
+  overflow-wrap: anywhere;
+}
+.ps-bulletin-subhead {
+  margin: 8px 0 0;
+  font-size: 15.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  letter-spacing: 0.015em;
+}
+.ps-bulletin-para {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.ps-bulletin-list {
+  margin: 0;
+  padding-inline-start: 1.25em;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ps-bulletin-list li {
+  padding-inline-start: 2px;
+}
+.ps-bulletin-list li::marker {
+  color: var(--accent-vermilion-ink);
+}
 @container chronicle (min-width: 560px) {
   .ps-bulletin-record {
     grid-template-columns: 112px minmax(0, 1fr);
