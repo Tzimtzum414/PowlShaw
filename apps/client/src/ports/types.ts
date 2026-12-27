@@ -226,6 +226,7 @@ export interface BookTypographyOverride {
 
 export type BookTypographyPatch = BookTypographyOverride & {
   readonly resetField?: TypographyField;
+  readonly resetFields?: readonly TypographyField[];
 };
 
 export interface BookJourneySummary {

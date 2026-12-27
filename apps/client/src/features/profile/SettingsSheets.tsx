@@ -1,3 +1,7 @@
+import { LocalFontPicker } from "../../components/reading/LocalFontPicker";
+import { ReaderFontFaces, readingFonts } from "../../components/reading/ReaderFontFaces";
+import { sampleSentence, ensureFace } from "../../lib/local-fonts";
+
 import { useEffect, useRef, useState } from "react";
 import { EmptyPlate, Icon, MoonWindowAvatar, Stamp, WarmDrawer } from "@/components/primitives";
 import {
@@ -1110,6 +1114,8 @@ function Account({
 }
 
 function FontManager({
+  fontPrefs,
+  onChooseFont,
   customFonts,
   onImportCustomFont,
   onImportCustomFontFiles,
@@ -1119,6 +1125,8 @@ function FontManager({
 }: Pick<
   Dashboard,
   | "customFonts"
+  | "fontPrefs"
+  | "onChooseFont"
   | "onRemoveCustomFont"
   | "onImportCustomFont"
   | "onImportCustomFontFiles"
@@ -1132,6 +1140,20 @@ function FontManager({
   const { run, busy, status } = useProfileAction();
   const fonts = local ?? customFonts ?? [];
   const loading = !local && !customFonts && !failed;
+  const active =
+    readingFonts(fonts, fontPrefs?.fontKey).find((f) => f.key === fontPrefs?.fontKey) ?? null;
+  const [previewError, setPreviewError] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    setPreviewError(false);
+    if (active)
+      void ensureFace(active).catch(() => {
+        if (alive) setPreviewError(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [active?.key, active?.cssFamily]);
 
   useEffect(() => {
     if (customFonts) {
@@ -1204,6 +1226,14 @@ function FontManager({
       <p className="profile-hint">
         支持 TTF、OTF、WOFF、WOFF2 和 TTC 字体，每个文件不超过 96 MiB。
       </p>
+      <ReaderFontFaces fonts={fonts} />
+      {onChooseFont && (
+        <LocalFontPicker
+          current={previewError ? null : active}
+          text={sampleSentence()}
+          onSelect={(font, weight) => onChooseFont(font.key, weight)}
+        />
+      )}
       <input
         hidden
         type="file"
@@ -1224,7 +1254,7 @@ function FontManager({
         aria-busy={busy}
         onClick={() => importFiles()}
       >
-        导入本地字体
+        导入字体文件 ＋
       </button>
       {status}
       {loading && <p role="status">正在读取字体列表…</p>}

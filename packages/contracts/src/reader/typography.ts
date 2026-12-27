@@ -35,7 +35,8 @@ const font = z.strictObject({
   publisherMode: z.enum(["preserve", "body", "uniform"]),
 });
 const paragraph = z.strictObject({
-  lineHeight: scale("lineHeight"),
+  // 2.08 was the v1 loose preset. Keep the exact value until the reader adjusts it.
+  lineHeight: z.literal(2.08).or(scale("lineHeight")),
   paragraphBefore: scale("paragraphBefore"),
   paragraphAfter: scale("paragraphAfter"),
   letterSpacing: scale("letterSpacing"),

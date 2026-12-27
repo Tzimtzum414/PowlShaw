@@ -1,14 +1,13 @@
-import { useCallback, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useCallback, useMemo, useRef, useState, type RefObject } from "react";
 import { mergeTypographyOverrides } from "@powlshaw/contracts";
 import type { ClientPort } from "@/ports/client-port";
 import type {
   BookTypographyOverride,
   BookTypographyPatch,
-  CustomReadingFont,
   ReaderTypographyPrefs,
 } from "@/ports/types";
 import { applyBookTypographyPatch } from "./bookTypography";
-import { READING_FONT_PRESETS } from "./v3-tokens";
+import { delayedSave, resolveTypography } from "./typography";
 
 type Override = BookTypographyOverride | null;
 type Session = {
@@ -18,31 +17,7 @@ type Session = {
   pending: (BookTypographyPatch | null)[];
 };
 
-export function mergeTypography(
-  global: ReaderTypographyPrefs,
-  book: Override,
-): ReaderTypographyPrefs {
-  if (!book) return global;
-  const extra = mergeTypographyOverrides(
-    global.typographyV2 ?? { version: 2 },
-    book.typographyV2 ?? { version: 2 },
-  );
-  if (book.spreadColumns !== undefined && !book.typographyV2?.layout?.columns)
-    extra.layout = { ...extra.layout, columns: book.spreadColumns === 2 ? "double" : "single" };
-  return {
-    ...global,
-    typographyV2: extra,
-    fontKey: book.fontFamily ?? global.fontKey,
-    usePublisherStyles: book.usePublisherStyles ?? global.usePublisherStyles,
-    fontSizePx: book.fontSizePx ?? global.fontSizePx,
-    lineHeight: book.lineHeight ?? global.lineHeight,
-    marginPreset: book.marginLevel ?? global.marginPreset,
-    writingDirection: book.layoutMode ?? global.writingDirection,
-    pageTurnMode: book.pageTurnAnimation ?? global.pageTurnMode,
-    twoColumnDesktop:
-      book.spreadColumns === undefined ? global.twoColumnDesktop : book.spreadColumns === 2,
-  };
-}
+export const mergeTypography = resolveTypography;
 
 function preview(session: Session) {
   return session.pending.reduce<Override>(applyBookTypographyPatch, session.confirmed);
@@ -51,7 +26,6 @@ function preview(session: Session) {
 export function useBookTypography(
   port: ClientPort,
   global: ReaderTypographyPrefs,
-  fonts: readonly CustomReadingFont[],
   generation: RefObject<number>,
   denied: RefObject<ReadonlySet<string>>,
   notify: (message: string, tone: "error") => void,
@@ -65,15 +39,20 @@ export function useBookTypography(
     error: string | null;
   } | null>(null);
 
+  const [saver] = useState(delayedSave);
+  useEffect(() => saver.listen(), [saver]);
+  const batch = useRef<{ session: Session; patch: BookTypographyPatch } | null>(null);
   const clearBookTypography = useCallback(() => {
+    saver.flush();
     ++readSequence.current;
     current.current = null;
     setState(null);
-  }, []);
+  }, [saver]);
 
   // Read alongside the chapters. Only the winning open request commits either result.
   const loadBookTypography = useCallback(
     async (bookId: string) => {
+      saver.flush();
       const request = ++readSequence.current;
       const owner = generation.current;
       const pending = writes.current.get(bookId);
@@ -99,23 +78,10 @@ export function useBookTypography(
         if (error) notify(error, "error");
       };
     },
-    [denied, generation, notify, port],
+    [denied, generation, notify, port, saver],
   );
 
-  const bookTypographyOverride = useMemo(() => {
-    const value = state?.value;
-    if (
-      !value?.fontFamily ||
-      READING_FONT_PRESETS.some((font) => font.key === value.fontFamily) ||
-      fonts.some((font) => font.id === value.fontFamily)
-    )
-      return value ?? null;
-    // A removed font must not force the global font into a different publisher mode.
-    const fallback = { ...value };
-    delete fallback.fontFamily;
-    delete fallback.usePublisherStyles;
-    return fallback;
-  }, [fonts, state?.value]);
+  const bookTypographyOverride = state?.value ?? null;
   const prefs = useMemo(
     () => mergeTypography(global, bookTypographyOverride),
     [global, bookTypographyOverride],
@@ -128,10 +94,16 @@ export function useBookTypography(
       const { bookId } = session;
       const valid = () => session.generation === generation.current && !denied.current.has(bookId);
       if (!valid()) return;
-      if (patch?.fontFamily !== undefined || patch?.usePublisherStyles !== undefined) {
-        const base = mergeTypography(global, preview(session));
-        patch = { fontFamily: base.fontKey, usePublisherStyles: base.usePublisherStyles, ...patch };
-      }
+      const canBatch = !!patch?.typographyV2 && !patch.resetField && !patch.resetFields;
+      const last = batch.current;
+      if (canBatch && last?.session === session) {
+        patch = {
+          ...last.patch,
+          ...patch,
+          typographyV2: mergeTypographyOverrides(last.patch.typographyV2!, patch!.typographyV2!),
+        };
+        session.pending.pop();
+      } else saver.flush();
       session.pending.push(patch);
       setState({ session, value: preview(session), error: null });
 
@@ -149,16 +121,23 @@ export function useBookTypography(
         setState({ session, value: preview(session), error });
         if (error) notify(error, "error");
       };
-      const previous = writes.current.get(bookId);
-      const pending = previous ? previous.then(write, write) : write();
-      writes.current.set(bookId, pending);
-      try {
-        await pending;
-      } finally {
-        if (writes.current.get(bookId) === pending) writes.current.delete(bookId);
-      }
+      const commit = async () => {
+        batch.current = null;
+        const previous = writes.current.get(bookId);
+        const pending = previous ? previous.then(write, write) : write();
+        writes.current.set(bookId, pending);
+        try {
+          await pending;
+        } finally {
+          if (writes.current.get(bookId) === pending) writes.current.delete(bookId);
+        }
+      };
+      if (canBatch && patch) {
+        batch.current = { session, patch };
+        saver.schedule(() => void commit());
+      } else await commit();
     },
-    [denied, generation, global, notify, port, session],
+    [denied, generation, saver, notify, port, session],
   );
 
   return {

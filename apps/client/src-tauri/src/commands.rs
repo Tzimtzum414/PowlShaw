@@ -334,6 +334,7 @@ impl Client {
                 }
             }
             "media_save_png" => native::save_png(app, text(a, "filename")?, text(a, "base64Png")?),
+            "fonts_list_system" => crate::system_fonts::list(),
             "fonts_import_picker" => native::fonts_import_picker(app, self),
             "fonts_list_custom" | "fonts_import_custom" | "fonts_remove_custom" => {
                 crate::media::fonts(self, name, a)

@@ -1,0 +1,116 @@
+.precise-type,
+.local-fonts {
+  display: grid;
+  gap: 0.6rem;
+  min-width: 0;
+  font: 500 14px/1.5 var(--font-ui);
+  color: var(--ink-primary);
+}
+.precise-type fieldset {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0.75rem 0;
+  border: 0;
+  border-top: 1px solid var(--border-hair);
+}
+.precise-type legend {
+  padding-inline-end: 0.8rem;
+  font-size: 1rem;
+}
+:is(.precise-type, .local-fonts) :is(button, select, input) {
+  min-height: 44px;
+  min-width: 44px;
+  color: inherit;
+  font: inherit;
+  accent-color: var(--accent-vermilion-ink);
+}
+:is(.precise-type, .local-fonts) :is(button, select) {
+  cursor: pointer;
+}
+:is(.precise-type, .local-fonts) :is(input:not([type="range"]), select) {
+  background: var(--bg-sheet);
+  border: 1px solid var(--border-control);
+  border-radius: var(--ps-radius-control);
+  padding-inline: 0.4rem;
+}
+.type-number {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 44px minmax(60px, 5rem) 44px 44px;
+  font-variant-numeric: tabular-nums;
+}
+.type-number input[type="number"] {
+  text-align: center;
+  appearance: textfield;
+  width: 100%;
+  padding: 0;
+}
+.type-number input::-webkit-inner-spin-button {
+  appearance: none;
+}
+.type-number input[type="range"] {
+  grid-column: 1/-1;
+  width: 100%;
+  cursor: pointer;
+}
+.precise-type button,
+.local-fonts > button {
+  color: var(--accent-vermilion-ink);
+}
+.type-choice,
+.type-choice label,
+.local-fonts label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.type-choice label,
+.local-fonts input {
+  flex: 1;
+}
+.type-choice select {
+  min-width: 7rem;
+}
+.local-fonts {
+  padding-block: 0.5rem;
+}
+.local-results {
+  max-height: 34dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.local-results button {
+  width: 100%;
+  text-align: start;
+  border-top: 1px solid var(--border-hair);
+  padding-block: 0.5rem;
+}
+.local-results span {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  min-height: 1.5em;
+}
+.local-results span + span,
+.local-comparison p {
+  font-size: 17px;
+  font-synthesis-weight: none;
+}
+.local-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  overflow-wrap: anywhere;
+}
+.local-comparison p {
+  max-height: 16dvh;
+  overflow: auto;
+}
+.font-option {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
+}

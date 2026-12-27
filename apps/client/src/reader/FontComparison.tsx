@@ -1,3 +1,4 @@
+import { ensureFace } from "../lib/local-fonts";
 import { useEffect, useRef, useState } from "react";
 import {
   resolveReadingPaperPalette,
@@ -10,6 +11,7 @@ const specimen = "雨停了。她问：“第 12 页的那句话，你还记得�
 const defaultFamily = "var(--font-body-serif)";
 
 type Props = {
+  sample?: string;
   current: ReadingFontPreset | null;
   trial: ReadingFontPreset;
   prefs: Pick<
@@ -22,10 +24,6 @@ type Props = {
   onApply: (font: ReadingFontPreset) => void;
 };
 
-function opticalFontSize(sizePx: number, font: ReadingFontPreset | null) {
-  return sizePx * (font?.opticalScale ?? 1);
-}
-
 async function fontReady(node: HTMLElement, font: ReadingFontPreset | null) {
   const { fontSize, fontFamily } = getComputedStyle(node);
   // A loaded fallback must never stand in for a removed local face.
@@ -37,6 +35,7 @@ async function fontReady(node: HTMLElement, font: ReadingFontPreset | null) {
 }
 
 export function FontComparison({
+  sample = specimen,
   current,
   trial,
   prefs,
@@ -68,6 +67,7 @@ export function FontComparison({
     void Promise.all([
       fontReady(currentText.current, current),
       fontReady(trialText.current, trial),
+      ensureFace(trial),
     ]).then(
       ([currentReady, trialReady]) => {
         if (active) setStatus(currentReady && trialReady ? "ready" : "error");
@@ -87,14 +87,14 @@ export function FontComparison({
         {status === "loading"
           ? "正在载入字体"
           : status === "error"
-            ? "字体载入失败，请重新选择"
+            ? "字体载入失败或缺少常用中文字形，请重新选择"
             : same
               ? "请试用其他字体"
               : null}
       </span>
       <div
         className={status === "error" ? "hidden" : "grid gap-3"}
-        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 15rem), 1fr))" }}
+        style={{ gridTemplateColumns: "repeat(2,minmax(0,1fr))" }}
       >
         {[
           { label: "当前字体", font: current, ref: currentText },
@@ -111,14 +111,14 @@ export function FontComparison({
                 backgroundColor: paper.sheet,
                 color: paper.ink1,
                 fontFamily: font?.cssFamily ?? defaultFamily,
-                fontSize: opticalFontSize(prefs.fontSizePx, font),
+                fontSize: prefs.fontSizePx,
                 lineHeight: prefs.lineHeight,
                 writingMode: vertical ? "vertical-rl" : "horizontal-tb",
                 height: vertical ? prefs.fontSizePx * 15 : undefined,
                 overflowWrap: "anywhere",
               }}
             >
-              <span className={status === "ready" ? undefined : "invisible"}>{specimen}</span>
+              <span className={status === "ready" ? undefined : "invisible"}>{sample}</span>
             </p>
           </div>
         ))}

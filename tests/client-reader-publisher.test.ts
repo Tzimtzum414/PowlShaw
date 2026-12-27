@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ReaderChapter } from "../apps/client/src/ports/types";
-import { publisherPresentation, publisherMode } from "../apps/client/src/reader/publisherStyles";
+import {
+  publisherPresentation,
+  publisherMode,
+  uniformSemantics,
+} from "../apps/client/src/reader/publisherStyles";
 import { inlineGroups } from "../apps/client/src/reader/rich-text";
 
 const token = "a".repeat(32);
@@ -89,6 +93,15 @@ describe("publisher presentation", () => {
     expect(body.paragraphs.get(1)?.line.fontFamily).toContain("cursive");
     expect(body.paragraphs.get(1)?.runs[0]?.css.fontFamily).toContain(token);
     expect(publisherPresentation(ch, "uniform")).toBeNull();
+    const structural = uniformSemantics(ch)!;
+    expect(structural.get(0)).toBeUndefined();
+    expect(structural.get(2)).toMatchObject({
+      special: true,
+      breaks: new Set([1]),
+      line: {},
+      runs: [],
+    });
+    expect(structural.get(3)?.special).toBe(true);
     const initial = { fontKey: "default", usePublisherStyles: false };
     expect(publisherMode(initial)).toBe("preserve");
     expect(publisherMode({ ...initial, fontKey: "wenkai" })).toBe("body");

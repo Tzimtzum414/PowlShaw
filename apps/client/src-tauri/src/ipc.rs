@@ -4,6 +4,7 @@ commands!(
     media_share_png("filename", "base64Png", "bookKey", "scopeKey"),
     media_copy_png("filename", "base64Png", "bookKey", "scopeKey"),
     media_clear_share_cache("bookKey", "scopeKey"),
+    fonts_list_system(),
     fonts_list_custom(),
     fonts_import_picker(),
     fonts_import_custom("filename", "base64Font"),

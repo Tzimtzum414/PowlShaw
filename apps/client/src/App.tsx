@@ -34,6 +34,7 @@ import { WishProvider } from "@/features/wishlist/WishProvider";
 import { ProgressQueue } from "@/reader/reading-progress";
 import { BookWindow } from "@/reader/book-window";
 import { useAppCommands, type OpenTarget } from "@/lib/useAppCommands";
+import { delayedSave, legacySize, resolveTypography } from "@/lib/typography";
 import { useBookTypography } from "@/lib/useBookTypography";
 import { useWishList } from "@/lib/useWishList";
 import type { UnifiedReaderViewProps } from "@/reader/UnifiedReaderView";
@@ -103,7 +104,8 @@ const AllNotesSheet = lazy(() =>
   import("@/features/profile/AllNotesSheet").then((m) => ({ default: m.AllNotesSheet })),
 );
 const PaperSwitcher = lazy(async () => {
-  const { ReaderTypographyDrawer, readingFonts } = await import("@/reader/ReaderTypographyDrawer");
+  const { ReaderTypographyDrawer, readingFonts, ReaderFontFaces } =
+    await import("@/reader/ReaderTypographyDrawer");
   return {
     default: function PaperSwitcher({
       reader,
@@ -113,20 +115,23 @@ const PaperSwitcher = lazy(async () => {
       onClose: () => void;
     }) {
       const [page, setPage] = useState<TypographyPage>("main");
-      const fonts = readingFonts(reader.customFonts);
+      const fonts = readingFonts(reader.customFonts, reader.prefs.fontKey);
       const close = () => (page === "main" ? onClose() : setPage("main"));
       useBackHandler(true, close);
       return (
-        <ReaderTypographyDrawer
-          reader={reader}
-          fonts={fonts}
-          activeFont={fonts.find((font) => font.key === reader.prefs.fontKey) ?? fonts[0]!}
-          page={page}
-          setPage={setPage}
-          direction={null}
-          setDirection={() => {}}
-          close={close}
-        />
+        <>
+          {!!reader.customFonts?.length && <ReaderFontFaces fonts={reader.customFonts} />}
+          <ReaderTypographyDrawer
+            reader={reader}
+            fonts={fonts}
+            activeFont={fonts.find((font) => font.key === reader.prefs.fontKey) ?? fonts[0]!}
+            page={page}
+            setPage={setPage}
+            direction={null}
+            setDirection={() => {}}
+            close={close}
+          />
+        </>
       );
     },
   };
@@ -779,7 +784,6 @@ export function App() {
   const { loadBookTypography, clearBookTypography, ...bookType } = useBookTypography(
     port,
     typography,
-    customFonts,
     accountGeneration,
     deniedLocalIds,
     notify,
@@ -1117,8 +1121,8 @@ export function App() {
           typographySaveRef.current,
           () => port.getTypographyPrefs(),
           (value) => {
-            savedTypography.current = value;
-            setTypography(value);
+            savedTypography.current = resolveTypography(value);
+            setTypography(savedTypography.current);
           },
         ),
         Promise.all([
@@ -2227,26 +2231,30 @@ export function App() {
     }
   }
 
+  const [typeSaver] = useState(delayedSave);
+  useEffect(() => typeSaver.listen(), [typeSaver]);
   const queueTypographySave = useCallback(
     (next: ReaderTypographyPrefs) => {
       ++typographySaveRef.current.readGeneration;
       const sequence = ++typographySaveRef.current.sequence;
-      typographySaveRef.current.chain = typographySaveRef.current.chain
-        .catch(() => {})
-        .then(async () => {
-          if (sequence !== typographySaveRef.current.sequence) return;
-          try {
-            await port.saveTypographyPrefs(next);
-            savedTypography.current = next;
-          } catch {
-            if (sequence === typographySaveRef.current.sequence) {
-              setTypography(savedTypography.current);
-              notify("阅读设置保存失败，请重试", "error");
+      typeSaver.schedule(() => {
+        typographySaveRef.current.chain = typographySaveRef.current.chain
+          .catch(() => {})
+          .then(async () => {
+            if (sequence !== typographySaveRef.current.sequence) return;
+            try {
+              await port.saveTypographyPrefs({ ...next, fontSizePx: legacySize(next.fontSizePx) });
+              savedTypography.current = next;
+            } catch {
+              if (sequence === typographySaveRef.current.sequence) {
+                setTypography(savedTypography.current);
+                notify("阅读设置保存失败，请重试", "error");
+              }
             }
-          }
-        });
+          });
+      });
     },
-    [notify, port],
+    [notify, port, typeSaver],
   );
 
   const queueAppearanceSave = useCallback(
@@ -2270,7 +2278,7 @@ export function App() {
   );
 
   const updateReaderPrefs = (patch: Partial<ReaderTypographyPrefs>) => {
-    const next = { ...typography, ...patch };
+    const next = resolveTypography({ ...typography, ...patch });
     setTypography(next);
     queueTypographySave(next);
   };
@@ -2473,7 +2481,7 @@ export function App() {
     await port.removeCustomFont(id);
     deviceRequests.current.delete("fonts");
     setCustomFonts((prev) => prev.filter((font) => font.id !== id));
-    if (typography.fontKey === id) updateReaderPrefs({ fontKey: DEFAULT_TYPOGRAPHY_PREFS.fontKey });
+    // Keep the selected ID so restoring a missing face can recover the preference.
     notify("字体已移除", "success");
   }
 
@@ -3407,6 +3415,23 @@ export function App() {
               <Activity mode={activeTab === "profile" ? "visible" : "hidden"}>
                 <LazyProfileDashboardView
                   {...apiOriginActions}
+                  fontPrefs={typography}
+                  onChooseFont={(fontKey, weight) => {
+                    const current = resolveTypography(typography).typographyV2!;
+                    updateReaderPrefs({
+                      usePublisherStyles: false,
+                      typographyV2: {
+                        ...current,
+                        font: {
+                          ...current.font,
+                          family: fontKey,
+                          weight: Math.max(300, Math.min(700, weight)),
+                          publisherMode:
+                            current.font?.publisherMode === "uniform" ? "uniform" : "body",
+                        },
+                      },
+                    });
+                  }}
                   openSettingsNonce={openSettingsNonce}
                   session={session}
                   isDark={isDark}

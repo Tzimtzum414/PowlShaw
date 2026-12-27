@@ -25,7 +25,8 @@ export function useMarkShift(track: RefObject<HTMLElement | null>, fontFamily: s
     let live = true;
     const measure = () => {
       if (!live) return;
-      const { fontWeight, fontFamily: family } = getComputedStyle(el);
+      const body = el.querySelector(".reader-paragraph:not([data-special]) > p");
+      const { fontWeight, fontFamily: family } = getComputedStyle(body ?? el);
       canvas.font = `${fontWeight} 100px ${family}`;
       const shift = markShift(canvas.measureText("国"), 100);
       el.style.setProperty("--mark-shift", `${shift.toFixed(3)}em`);

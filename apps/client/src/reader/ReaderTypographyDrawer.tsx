@@ -1,5 +1,9 @@
+import { LocalFontPicker } from "../components/reading/LocalFontPicker";
+import { ensureFace, sampleSentence } from "../lib/local-fonts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { mergeTypographyOverrides } from "@powlshaw/contracts";
+import { PreciseTypography, defaultFields } from "./PreciseTypography";
+import { legacySize, marginWidths, typographyValue } from "../lib/typography";
+import { mergeTypographyOverrides, type TypographyOverride } from "@powlshaw/contracts";
 import { publisherMode, type PublisherMode } from "./publisherStyles";
 import { readerColumns } from "./readerAnchor";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
@@ -11,54 +15,58 @@ import {
   NIGHT_READING_PAPERS,
   resolveReadingPaperPalette,
   resolveReadingPaperSlot,
-  READING_FONT_PRESETS,
   type ReadingFontPreset,
 } from "@/lib/v3-tokens";
-import type {
-  BookTypographyOverride,
-  CustomReadingFont,
-  ReaderTypographyPrefs,
-} from "@/ports/types";
+import type { BookTypographyOverride, ReaderTypographyPrefs } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import type { ComicDirection, ComicDisplay } from "./ReaderComicView";
 import { FontComparison } from "./FontComparison";
 
-const fontString = (s: string) => JSON.stringify(s).replaceAll("<", "\\3c ");
-export function readingFonts(
-  custom: readonly CustomReadingFont[] = [],
-): readonly ReadingFontPreset[] {
-  return [
-    ...READING_FONT_PRESETS,
-    ...custom.map((f) => ({
-      key: f.id,
-      label: f.name,
-      cssFamily: `${fontString(f.family)}, var(--font-body-serif)`,
-      sample: "",
-      opticalScale: 1,
-      source: "custom" as const,
-    })),
-  ];
-}
-export function ReaderFontFaces({ fonts }: { fonts: readonly CustomReadingFont[] }) {
-  return (
-    <style>
-      {fonts
-        .map(
-          (f) =>
-            `@font-face{font-family:${fontString(f.family)};src:url(${fontString(f.url)});font-display:swap}`,
-        )
-        .join("\n")}
-    </style>
-  );
-}
+export { ReaderFontFaces, readingFonts } from "../components/reading/ReaderFontFaces";
 
-export type TypographyPage = "main" | "fonts" | "layout";
+export type TypographyPage = "main" | "fonts" | "layout" | "precision";
 
 // Only these fields have a per-book representation. Paper, dimming and device
 // controls always go through the original global writer, even in a mixed patch.
 function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderTypographyPrefs>) {
-  if (reader.bookTypographyOverride == null || !reader.onUpdateBookTypography) {
-    reader.onUpdatePrefs(patch);
+  const local = reader.bookTypographyOverride != null && reader.onUpdateBookTypography;
+  const extra: TypographyOverride = { version: 2 };
+  if (patch.fontKey)
+    extra.font = {
+      family: patch.fontKey,
+      publisherMode: publisherMode(reader.prefs) === "uniform" ? "uniform" : "body",
+    };
+  if (patch.fontSizePx !== undefined) extra.font = { ...extra.font, size: patch.fontSizePx };
+  if (patch.lineHeight !== undefined) extra.paragraph = { lineHeight: patch.lineHeight };
+  if (patch.marginPreset) {
+    const width = marginWidths[patch.marginPreset];
+    extra.layout = { margins: { left: width, right: width } };
+  }
+  if (patch.writingDirection)
+    extra.layout = { ...extra.layout, writingDirection: patch.writingDirection };
+  if (patch.pageTurnMode) extra.navigation = { turnMode: patch.pageTurnMode };
+  const edits = mergeTypographyOverrides(extra, patch.typographyV2 ?? { version: 2 });
+  if (Object.keys(edits).length > 1) {
+    patch = {
+      ...patch,
+      typographyV2: edits,
+      ...(edits.font?.size !== undefined && { fontSizePx: edits.font.size }),
+      ...(edits.font?.family && { fontKey: edits.font.family, usePublisherStyles: false }),
+      ...(edits.paragraph?.lineHeight && { lineHeight: edits.paragraph.lineHeight }),
+      ...(edits.layout?.columns && { twoColumnDesktop: edits.layout.columns !== "single" }),
+      ...(edits.layout?.writingDirection && {
+        writingDirection:
+          edits.layout.writingDirection === "vertical-rl" ? "vertical-rl" : "horizontal",
+      }),
+      ...(edits.navigation?.turnMode && { pageTurnMode: edits.navigation.turnMode }),
+    };
+  }
+  if (!local) {
+    reader.onUpdatePrefs(
+      patch.typographyV2
+        ? { ...patch, typographyV2: mergeTypographyOverrides(typographyValue(reader.prefs), edits) }
+        : patch,
+    );
     return;
   }
   const {
@@ -75,20 +83,16 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
   } = patch;
   const book: BookTypographyOverride = {
     ...(typographyV2 && { typographyV2 }),
-    ...(fontKey !== undefined || usePublisherStyles !== undefined
-      ? {
-          fontFamily: fontKey ?? reader.prefs.fontKey,
-          usePublisherStyles: usePublisherStyles ?? reader.prefs.usePublisherStyles,
-        }
-      : {}),
-    ...(fontSizePx !== undefined && { fontSizePx }),
+    ...(fontKey !== undefined && { fontFamily: fontKey }),
+    ...(usePublisherStyles !== undefined && { usePublisherStyles }),
+    ...(fontSizePx !== undefined && { fontSizePx: legacySize(fontSizePx) }),
     ...(lineHeight !== undefined && { lineHeight }),
     ...(marginPreset !== undefined && { marginLevel: marginPreset }),
     ...(writingDirection !== undefined && { layoutMode: writingDirection }),
     ...(pageTurnMode !== undefined && { pageTurnAnimation: pageTurnMode }),
     ...(twoColumnDesktop !== undefined && { spreadColumns: twoColumnDesktop ? 2 : 1 }),
   };
-  if (Object.keys(book).length) void reader.onUpdateBookTypography(book);
+  if (Object.keys(book).length) void local(book);
   if (Object.keys(global).length) reader.onUpdatePrefs(global);
 }
 
@@ -98,6 +102,7 @@ type Props = {
   setPage: (page: TypographyPage) => void;
   fonts: readonly ReadingFontPreset[];
   activeFont: ReadingFontPreset;
+  sample?: string;
   direction: ComicDirection | null;
   setDirection: (value: ComicDirection) => void;
   comicDisplay?: ComicDisplay;
@@ -246,12 +251,7 @@ function LayoutOptions({
                       onClick={() =>
                         update({
                           twoColumnDesktop: columns !== "single",
-                          typographyV2: mergeTypographyOverrides(
-                            reader.bookTypographyOverride != null
-                              ? { version: 2 }
-                              : (prefs.typographyV2 ?? { version: 2 }),
-                            { version: 2, layout: { columns } },
-                          ),
+                          typographyV2: { version: 2, layout: { columns } },
                         })
                       }
                     >
@@ -312,15 +312,10 @@ function LayoutOptions({
 function isEpub(reader: UnifiedReaderViewProps) {
   return reader.book.format === "EPUB" || reader.book.format === "FIXED_EPUB";
 }
-function modePatch(reader: UnifiedReaderViewProps, mode: PublisherMode) {
+function modePatch(mode: PublisherMode) {
   return {
     usePublisherStyles: mode === "preserve",
-    typographyV2: mergeTypographyOverrides(
-      reader.bookTypographyOverride != null
-        ? { version: 2 }
-        : (reader.prefs.typographyV2 ?? { version: 2 }),
-      { version: 2, font: { publisherMode: mode } },
-    ),
+    typographyV2: { version: 2 as const, font: { publisherMode: mode } },
   };
 }
 
@@ -338,9 +333,7 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
           id="reader-publisher-mode"
           className="reader-action"
           value={mode}
-          onChange={(e) =>
-            reader.onUpdatePrefs(modePatch(reader, e.currentTarget.value as PublisherMode))
-          }
+          onChange={(e) => reader.onUpdatePrefs(modePatch(e.currentTarget.value as PublisherMode))}
         >
           <option value="preserve">保留原书样式</option>
           <option value="body">只替换正文字体</option>
@@ -372,7 +365,8 @@ function FontList({
   fonts,
   activeFont,
   local,
-}: Pick<Props, "reader" | "fonts" | "activeFont"> & { local: boolean }) {
+  sample = sampleSentence(),
+}: Pick<Props, "reader" | "fonts" | "activeFont" | "sample"> & { local: boolean }) {
   const {
     onImportCustomFont,
     onImportCustomFontFiles,
@@ -412,13 +406,36 @@ function FontList({
     }
   }
 
-  function applyFont(font: ReadingFontPreset) {
+  const revision = useRef(0);
+  useEffect(
+    () => () => {
+      revision.current++;
+    },
+    [],
+  );
+  async function applyFont(font: ReadingFontPreset, weight?: number) {
+    const id = ++revision.current;
+    setImportStatus("");
+    try {
+      if (weight === undefined) await ensureFace(font);
+    } catch {
+      if (id === revision.current) setImportStatus("字体不可用或缺少常用中文字形，请换一款。");
+      return;
+    }
+    if (id !== revision.current) return;
     setTrialKey(null);
+    setImportStatus("");
     onUpdatePrefs({
       fontKey: font.key,
-      ...(isEpub(reader)
-        ? modePatch(reader, publisherMode(prefs) === "uniform" ? "uniform" : "body")
-        : { usePublisherStyles: false }),
+      usePublisherStyles: false,
+      typographyV2: {
+        version: 2,
+        font: {
+          family: font.key,
+          publisherMode: publisherMode(prefs) === "uniform" ? "uniform" : "body",
+          ...(weight && { weight: Math.max(300, Math.min(700, weight)) }),
+        },
+      },
     });
   }
 
@@ -451,7 +468,19 @@ function FontList({
           isDark={reader.isDark}
           {...(reader.interfacePaper ? { interfacePaper: reader.interfacePaper } : {})}
           scope={local ? "仅本书" : "全局排版"}
+          sample={sample}
           onApply={applyFont}
+        />
+      )}
+      {!comparing && (
+        <LocalFontPicker
+          onStart={() => {
+            const id = ++revision.current;
+            return () => id === revision.current;
+          }}
+          text={sample}
+          current={current}
+          onSelect={(font, weight) => void applyFont(font, weight)}
         />
       )}
       {!comparing && (onImportCustomFont || onImportCustomFontFiles || onImportCustomFontFile) && (
@@ -466,7 +495,7 @@ function FontList({
               else input.current?.click();
             }}
           >
-            {pending === "import" ? "正在导入字体…" : "导入本地字体"}
+            {pending === "import" ? "正在导入字体…" : "导入字体文件 ＋"}
           </button>
           {(onImportCustomFontFiles || onImportCustomFontFile) && (
             <>
@@ -513,7 +542,7 @@ function FontList({
         </div>
       )}
       {listed.map((font) => (
-        <div key={font.key} className={flatRowClass}>
+        <div key={font.key} className={flatRowClass + " font-option"}>
           <button
             type="button"
             className="reader-font"
@@ -522,7 +551,7 @@ function FontList({
           >
             <span className="ps-ui-label">{font.label}</span>
             <span style={{ fontFamily: font.cssFamily }} className="block truncate text-[17px]">
-              {reader.book.title} · {reader.book.author}
+              {sample}
             </span>
           </button>
           {!comparing && font.source === "custom" && onRemoveCustomFont && (
@@ -559,6 +588,12 @@ export function ReaderTypographyDrawer(props: Props) {
 
   const { reader, page, setPage, direction, close, activeFont } = props;
   const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(
+    () => () => {
+      window.dispatchEvent(new Event("ps-typography-flush"));
+    },
+    [page],
+  );
   useLayoutEffect(() => {
     // WarmDrawer keeps its scroll container across drill-downs.
     const scroll = panel.current?.closest(".ps-drawer-scroll");
@@ -574,9 +609,11 @@ export function ReaderTypographyDrawer(props: Props) {
     ? "漫画显示设置"
     : page === "fonts"
       ? "选择阅读字体"
-      : page === "layout"
-        ? "翻页与布局"
-        : "排版与纸色";
+      : page === "precision"
+        ? "详细排版"
+        : page === "layout"
+          ? "翻页与布局"
+          : "排版与纸色";
   return (
     <WarmDrawer
       open
@@ -617,6 +654,16 @@ export function ReaderTypographyDrawer(props: Props) {
         {!direction && bookTypographyError && <p role="alert">{bookTypographyError}</p>}
         {direction || page === "layout" ? (
           <LayoutOptions {...props} reader={controls} />
+        ) : page === "precision" ? (
+          <PreciseTypography
+            value={typographyValue(prefs)}
+            local={local}
+            apply={(typographyV2) => update({ typographyV2 })}
+            reset={(fields) => {
+              if (local) void onUpdateBookTypography({ resetFields: fields });
+              else update({ typographyV2: defaultFields(fields) });
+            }}
+          />
         ) : page === "fonts" ? (
           <FontList {...props} reader={controls} local={local} />
         ) : (
@@ -629,8 +676,8 @@ export function ReaderTypographyDrawer(props: Props) {
                   type="button"
                   className="reader-action"
                   aria-label="减小字号"
-                  disabled={prefs.fontSizePx <= 13}
-                  onClick={() => update({ fontSizePx: prefs.fontSizePx - 1 })}
+                  disabled={prefs.fontSizePx <= 12}
+                  onClick={() => update({ fontSizePx: prefs.fontSizePx - 0.5 })}
                 >
                   A−
                 </button>
@@ -639,8 +686,8 @@ export function ReaderTypographyDrawer(props: Props) {
                   type="button"
                   className="reader-action"
                   aria-label="增大字号"
-                  disabled={prefs.fontSizePx >= 28}
-                  onClick={() => update({ fontSizePx: prefs.fontSizePx + 1 })}
+                  disabled={prefs.fontSizePx >= 48}
+                  onClick={() => update({ fontSizePx: prefs.fontSizePx + 0.5 })}
                 >
                   A+
                 </button>
@@ -665,7 +712,7 @@ export function ReaderTypographyDrawer(props: Props) {
                 [
                   [1.65, "紧凑"],
                   [1.85, "标准"],
-                  [2.08, "宽松"],
+                  [prefs.lineHeight === 2.08 ? 2.08 : 2.1, "宽松"],
                 ] as const
               ).map(([lineHeight, label]) => (
                 <button
@@ -692,13 +739,25 @@ export function ReaderTypographyDrawer(props: Props) {
                   type="button"
                   key={marginPreset}
                   className={flatChoiceButton}
-                  aria-pressed={prefs.marginPreset === marginPreset}
+                  aria-pressed={["left", "right"].every(
+                    (side) =>
+                      typographyValue(prefs).layout.margins[side as "left" | "right"] ===
+                      marginWidths[marginPreset],
+                  )}
                   onClick={() => update({ marginPreset })}
                 >
                   {label}
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              className="reader-action reader-drill"
+              onClick={() => setPage("precision")}
+            >
+              详细排版
+              <Icon name="chevron-right" size={16} />
+            </button>
             <section aria-label="纸色" className="border-b border-[var(--border-hair)] py-2.5">
               {(() => {
                 const appPaper = reader.interfacePaper ?? "washi";

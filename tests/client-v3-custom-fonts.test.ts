@@ -182,7 +182,7 @@ describe("custom reading fonts", () => {
     const url = String.raw`"asset://localhost/\"甲\"\\乙\3c /style>/sample.${ext}"`;
     expect(style.type).toBe("style");
     expect(style.props.children).toBe(
-      `@font-face{font-family:${escapedFamily};src:url(${url});font-display:swap}`,
+      `@font-face{font-family:${escapedFamily};src:url(${url});font-weight:300 700;font-display:swap}`,
     );
   });
 });

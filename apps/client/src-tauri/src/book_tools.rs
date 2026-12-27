@@ -103,6 +103,26 @@ fn reset_field(p: &Partition, book: &str, key: &str) -> Result<()> {
             params![path, book, version],
         )
     };
+    if matches!(key, "left" | "right") {
+        let old = legacy_typography(p, book, None)?;
+        let other = if key == "left" { "right" } else { "left" };
+        if let Some(level) = old["marginLevel"].as_str() {
+            if stored["layout"]["margins"][other].is_null() {
+                let width = match level {
+                    "compact" => 18,
+                    "wide" => 40,
+                    _ => 26,
+                };
+                typography_v2(
+                    p,
+                    "book",
+                    book,
+                    Some(&json!({"version":2,"layout":{"margins":{(other):width}}})),
+                )?;
+            }
+            remove("typography.v1", "$.marginLevel".into())?;
+        }
+    }
     remove("typography.v2", format!("$.{section}.{key}"))?;
     if let Some(field) = legacy {
         remove("typography.v1", format!("$.{field}"))?;
@@ -112,6 +132,18 @@ fn reset_field(p: &Partition, book: &str, key: &str) -> Result<()> {
 
 fn typography(p: &Partition, book: &str, patch: Option<&V>) -> Result<V> {
     let mut legacy = patch.cloned();
+    if let Some(fields) = legacy
+        .as_mut()
+        .and_then(V::as_object_mut)
+        .and_then(|o| o.remove("resetFields"))
+    {
+        let keys = fields.as_array().context("typography fields")?;
+        // A full reset includes all 14 numeric and 7 categorical fields.
+        ensure!(keys.len() <= 21, "invalid group");
+        for key in keys {
+            reset_field(p, book, key.as_str().context("typography field")?)?;
+        }
+    }
     if let Some(field) = legacy
         .as_mut()
         .and_then(V::as_object_mut)
@@ -186,21 +218,7 @@ impl Client {
     pub(super) fn book_typography(&self, book: &str, patch: Option<&V>) -> Result<V> {
         let p = self.part(book)?;
         let tx = patch.map(|_| p.db.unchecked_transaction()).transpose()?;
-        let mut prefs = typography(p, book, patch)?;
-        // A removed local font must not keep overriding the global font choice.
-        if let Some(key) = prefs["fontFamily"].as_str().filter(|key| custom_font(key)) {
-            let prefix = format!("{key}_");
-            let present = std::fs::read_dir(self.personal.dir.join("fonts")).is_ok_and(|files| {
-                files.flatten().any(|file| {
-                    file.file_name().to_string_lossy().starts_with(&prefix)
-                        && file.file_type().is_ok_and(|kind| kind.is_file())
-                })
-            });
-            if !present && let Some(fields) = prefs.as_object_mut() {
-                fields.remove("fontFamily");
-                fields.remove("usePublisherStyles");
-            }
-        }
+        let prefs = typography(p, book, patch)?;
         if let Some(tx) = tx {
             let reference = Self::readable_book_ref(p, book)?.context("book unavailable")?;
             // A frame can precede its durable tombstone. Serialize the final
@@ -603,6 +621,22 @@ mod tests {
         assert!(reset.get("spreadColumns").is_none());
         assert!(reset["typographyV2"]["layout"].get("columns").is_none());
         assert_eq!(reset["typographyV2"]["layout"]["margins"]["right"], 12);
+        c.book_typography("b",Some(&json!({"marginLevel":"wide","typographyV2":{"version":2,"font":{"size":47.5,"weight":550},"paragraph":{"letterSpacing":-0.05}}})))?;
+        let partial = c.book_typography(
+            "b",
+            Some(&json!({"resetFields":["size","left","letterSpacing"]})),
+        )?;
+        assert!(partial.get("fontSizePx").is_none() && partial.get("marginLevel").is_none());
+        assert_eq!(partial["typographyV2"]["font"], json!({"weight":550}));
+        assert_eq!(
+            partial["typographyV2"]["layout"]["margins"],
+            json!({"right":12})
+        );
+        assert!(
+            partial["typographyV2"]["paragraph"]
+                .get("letterSpacing")
+                .is_none()
+        );
         // Simulate a denial after each SQL mutation but before the final check.
         let original = c.book_typography("b", None)?;
         for (key, patch) in [
@@ -621,6 +655,15 @@ mod tests {
             p.db.execute_batch("DROP TRIGGER deny_patch")?;
             assert_eq!(c.book_typography("b", None)?, original);
         }
+        let all = json!({"resetFields":[
+            "family","publisherMode","size","weight","lineHeight","paragraphBefore",
+            "paragraphAfter","letterSpacing","wordSpacing","firstLineIndent","textAlign",
+            "left","right","top","bottom","columnGap","maxLineWidth","columns",
+            "writingDirection","turnMode","motionSpeed"
+        ]});
+        let cleared = c.book_typography("b", Some(&all))?;
+        assert!(cleared["typographyV2"]["font"]["weight"].is_null());
+        assert!(cleared["typographyV2"]["layout"]["margins"]["right"].is_null());
         assert!(c.book_typography("b", Some(&V::Null))?.is_null());
         assert!(c.book_typography("b", None)?.is_null());
 

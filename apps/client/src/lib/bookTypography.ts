@@ -21,12 +21,20 @@ export function applyBookTypographyPatch(
   patch: BookTypographyPatch | null,
 ): BookTypographyOverride | null {
   if (!patch) return null;
-  const { resetField, typographyV2, ...changes } = patch;
+  const { resetField, resetFields = [], typographyV2, ...changes } = patch;
   const next = { ...current };
-  if (resetField) {
-    const field = legacyFields[resetField];
+  for (const key of resetField ? [resetField, ...resetFields] : resetFields) {
+    if ((key === "left" || key === "right") && next.marginLevel) {
+      const width = { compact: 18, standard: 26, wide: 40 }[next.marginLevel];
+      next.typographyV2 = mergeTypographyOverrides(
+        { version: 2, layout: { margins: { left: width, right: width } } },
+        next.typographyV2 ?? { version: 2 },
+      );
+      delete next.marginLevel;
+    }
+    const field = legacyFields[key];
     if (field) delete next[field];
-    if (next.typographyV2) next.typographyV2 = resetTypographyField(next.typographyV2, resetField);
+    if (next.typographyV2) next.typographyV2 = resetTypographyField(next.typographyV2, key);
   }
   Object.assign(next, changes);
   if (typographyV2)

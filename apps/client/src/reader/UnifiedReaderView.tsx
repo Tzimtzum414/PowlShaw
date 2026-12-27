@@ -1,3 +1,4 @@
+import { sampleSentence, useReaderFont } from "../lib/local-fonts";
 import { useReaderChrome, type ReaderChrome, type ReaderChromeController } from "./useReaderChrome";
 import { useLocalChoice } from "@/lib/use-local-choice";
 import {
@@ -392,7 +393,7 @@ function BubbleDraftSession({
 
 function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   // The shell supplies the effective preferences, including pending book edits.
-  const { book, prefs, isDark } = reader;
+  const { book, isDark } = reader;
   const comic = book.format === "CBZ" || book.format === "ZIP";
   const sourceChapters = useMemo(
     () => (comic ? reader.chapters : reader.chapters.map(withDisplayParagraphs)),
@@ -436,12 +437,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     );
     return promise;
   });
-  const custom = reader.customFonts?.length ? use(loadTypography()) : null;
+  const custom =
+    reader.customFonts?.length || reader.prefs.fontKey.length === 32 ? use(loadTypography()) : null;
   const fonts = useMemo(
-    () => custom?.readingFonts(reader.customFonts) ?? READING_FONT_PRESETS,
-    [custom, reader.customFonts],
+    () => custom?.readingFonts(reader.customFonts, reader.prefs.fontKey) ?? READING_FONT_PRESETS,
+    [custom, reader.customFonts, reader.prefs.fontKey],
   );
-  const activeFont = fonts.find((font) => font.key === prefs.fontKey) ?? fonts[0]!;
+  const activeFont = useReaderFont(reader.prefs.fontKey, fonts, reader.onNotify);
   const sessionActiveSince = useRef<number | null>(
     typeof document !== "undefined" && !document.hidden ? performance.now() : null,
   );
@@ -468,16 +470,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     durationSeconds: number;
     completedAt: string;
   } | null>(null);
-  const customFontSignature = (reader.customFonts ?? [])
-    .map((font) => `${font.id}\u0000${font.family}\u0000${font.url}`)
-    .join("\u0001");
-  useEffect(() => {
-    const customFonts = reader.customFonts;
-    if (!customFonts?.length || typeof document === "undefined" || !document.fonts) return;
-    void Promise.all(
-      customFonts.map((font) => document.fonts.load(`1em ${JSON.stringify(font.family)}`)),
-    ).catch(() => undefined);
-  }, [customFontSignature]);
+
   // The opening target belongs to this session. Progress refreshes must not undo a manual jump.
   const [opening] = useState(() => {
     const location = reader.initialLocation ?? {
@@ -510,6 +503,23 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     chapters.findIndex((ch) => ch.index === position.chapterIndex),
   );
   const chapter = chapters[ordinal]!;
+  const prefs = useMemo(() => {
+    const p = reader.prefs;
+    if (p.typographyV2?.layout?.writingDirection !== "publisher") return p;
+    const publisher = chapter.publisher;
+    const first =
+      publisher &&
+      Object.values(publisher.layout.paragraphs).find(
+        (row) => row.styleId && publisher.manifest.styles[row.styleId]?.writingMode,
+      );
+    return {
+      ...p,
+      writingDirection:
+        first?.styleId && publisher?.manifest.styles[first.styleId]?.writingMode === "vertical-rl"
+          ? ("vertical-rl" as const)
+          : ("horizontal" as const),
+    };
+  }, [reader.prefs, chapter.publisher]);
   const [chapterLoad, setChapterLoad] = useState<{
     key: string;
     status: "idle" | "loading" | "failed" | "ready";
@@ -639,6 +649,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   );
   const controls = {
     ...reader,
+    prefs,
     chrome,
     chapters,
     ...(reader.onUpdateBookTypography && {
@@ -1397,6 +1408,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             reader={controls}
             page={typePage}
             setPage={setTypePage}
+            sample={sampleSentence(chapter.paragraphs)}
             fonts={fonts}
             activeFont={activeFont}
             readingFocusEnabled={readingFocusEnabled}

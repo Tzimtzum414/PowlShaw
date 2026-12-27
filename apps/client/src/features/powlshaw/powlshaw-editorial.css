@@ -293,9 +293,16 @@
 }
 .ps-work-frame {
   position: absolute;
-  inset: calc(var(--ps-safe-top) + 32px) calc(var(--ps-safe-right) + var(--leaf-margin))
-    calc(var(--ps-safe-bottom) + 28px) calc(var(--ps-safe-left) + var(--leaf-margin));
-  max-width: min(42em, 760px);
+  inset: calc(
+      var(--ps-safe-top) + min(max(var(--meta-top, 0px), var(--type-top)), max(0px, 50% - 72px))
+    )
+    calc(var(--ps-safe-right) + min(var(--type-right), max(0px, 50% - 80px)))
+    calc(
+      var(--ps-safe-bottom) +
+        min(max(var(--meta-bottom, 0px), var(--type-bottom)), max(0px, 50% - 72px))
+    )
+    calc(var(--ps-safe-left) + min(var(--type-left), max(0px, 50% - 80px)));
+  max-width: var(--type-width);
   margin-inline: auto;
   font-size: var(--leaf-size);
   overflow: auto;
@@ -303,8 +310,19 @@
   overscroll-behavior: contain;
   overflow-anchor: none;
 }
-.ps-work-canvas[data-meta-visible="false"] .ps-work-frame {
-  inset-block: calc(var(--ps-safe-top) + 10px) calc(var(--ps-safe-bottom) + 10px);
+.ps-work-leaf .ps-editorial-html p:not([data-verse], blockquote p, pre p, table p, [data-verse] p) {
+  font-weight: var(--type-weight);
+  font-synthesis-weight: none;
+  letter-spacing: var(--type-letter);
+  word-spacing: var(--type-word);
+  margin-block: 0 var(--type-after);
+  padding-block-start: var(--type-before);
+  text-indent: var(--type-indent);
+}
+.ps-work-leaf
+  .ps-editorial-html
+  p:not([data-align], [data-verse], blockquote p, pre p, table p, [data-verse] p) {
+  text-align: var(--type-align);
 }
 .ps-work-frame::-webkit-scrollbar {
   display: none;
@@ -319,8 +337,6 @@
   overflow-wrap: anywhere;
 }
 .ps-work-canvas[data-mode="scroll"] .ps-work-frame {
-  top: calc(var(--ps-safe-top) + 28px);
-  bottom: calc(var(--ps-safe-bottom) + 24px);
   overflow-x: hidden;
 }
 .ps-work-canvas[data-mode="scroll"] .ps-work-leaf {
@@ -1788,10 +1804,10 @@
       visibility 180ms;
   }
   .ps-work-canvas[data-motion="slide"]:not([data-dragging]) .ps-work-leaf {
-    transition: transform 220ms cubic-bezier(0.2, 0.7, 0.2, 1);
+    transition: transform calc(220ms * var(--type-speed, 1)) cubic-bezier(0.2, 0.7, 0.2, 1);
   }
   .ps-work-canvas[data-motion="cover"]:not([data-dragging]) .ps-work-leaf {
-    transition: transform 145ms cubic-bezier(0.25, 0.85, 0.25, 1);
+    transition: transform calc(145ms * var(--type-speed, 1)) cubic-bezier(0.25, 0.85, 0.25, 1);
   }
   .ps-salon-like[aria-pressed="true"] svg {
     animation: ps-salon-heart 370ms ease-out;

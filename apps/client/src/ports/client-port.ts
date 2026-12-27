@@ -1,3 +1,5 @@
+import { browserFonts } from "../lib/browserFonts";
+import type { LocalFace } from "../lib/local-fonts";
 import { applyBookTypographyPatch } from "../lib/bookTypography";
 import {
   isTypographyField,
@@ -247,6 +249,7 @@ export interface ClientPort {
     scopeKey?: string,
   ): Promise<{ readonly copied: boolean }>;
   clearShareCacheForBook(bookKey: string, scopeKey?: string): Promise<void>;
+  listSystemFonts?: () => Promise<LocalFace[]>;
   listCustomFonts(): Promise<readonly CustomReadingFont[]>;
   importCustomFont(filename: string, base64Font: string): Promise<CustomReadingFont>;
   importCustomFontFile(file: File): Promise<CustomReadingFont>;
@@ -997,9 +1000,10 @@ function previewTypography(
   const validators: Record<keyof BookTypographyPatch, (v: unknown) => boolean> = {
     typographyV2: (v) => typographyOverrideSchema.safeParse(v).success,
     resetField: isTypographyField,
+    resetFields: (v) => Array.isArray(v) && v.length <= 21 && v.every(isTypographyField),
     fontFamily: (v) =>
       typeof v === "string" &&
-      /^(default|genryumin|fangsong|wenkai|system_sans|system_serif)$/.test(v),
+      /^(default|genryumin|fangsong|wenkai|system_sans|system_serif|[a-f0-9]{32})$/.test(v),
     fontSizePx: (v) => typeof v === "number" && Number.isInteger(v) && v >= 13 && v <= 28,
     lineHeight: (v) => typeof v === "number" && v >= 1 && v <= 3,
     marginLevel: (v) => v === "compact" || v === "standard" || v === "wide",
@@ -1012,11 +1016,15 @@ function previewTypography(
     if (!Object.hasOwn(validators, field) || !validators[field as keyof BookTypographyPatch](value))
       throw new Error("本书排版设置无效");
   }
-  if ((patch.typographyV2 || patch.resetField) && raw !== null && !parsed.success)
+  if (
+    (patch.typographyV2 || patch.resetField || patch.resetFields) &&
+    raw !== null &&
+    !parsed.success
+  )
     throw new Error("本书排版版本不受支持");
   const next = applyBookTypographyPatch(stored, patch)!;
   const { typographyV2, ...legacyNext } = next;
-  if (typographyV2 && (patch.typographyV2 || patch.resetField))
+  if (typographyV2 && (patch.typographyV2 || patch.resetField || patch.resetFields))
     lsSetPairStrict(key, legacyNext, v2Key, typographyV2);
   else lsSetStrict(key, legacyNext);
   return next;
@@ -1268,20 +1276,10 @@ function previewOrigin(input: string | null): ApiOriginInfo {
 
 function createZeroDemoWebAdapter(): ClientPort {
   let apiOrigin = previewOrigin(null);
-  const fonts = new Map<string, CustomReadingFont>();
-  async function importCustomFontFile(file: File): Promise<CustomReadingFont> {
+  const fonts = browserFonts();
+  async function importCustomFontFile(file: File) {
     validateFontFile(file.name, file.size);
-    const id = crypto.randomUUID();
-    const font = {
-      id,
-      name: file.name.replace(FONT_EXTENSION, ""),
-      family: "PowlShawCustom_" + id,
-      fileName: file.name,
-      url: URL.createObjectURL(file),
-      bytes: file.size,
-    };
-    fonts.set(id, font);
-    return font;
+    return fonts.add(file);
   }
 
   let hiddenAt: number | null = null;
@@ -1379,7 +1377,7 @@ function createZeroDemoWebAdapter(): ClientPort {
       return { copied: false };
     },
     async listCustomFonts() {
-      return [...fonts.values()];
+      return fonts.list();
     },
     async importCustomFont(filename, base64Font) {
       validateFontFile(filename, Math.floor((base64Font.length * 3) / 4));
@@ -1394,9 +1392,7 @@ function createZeroDemoWebAdapter(): ClientPort {
       throw new Error("请在浏览器中选择字体文件");
     },
     async removeCustomFont(id) {
-      const font = fonts.get(id);
-      if (font) URL.revokeObjectURL(font.url);
-      fonts.delete(id);
+      await fonts.remove(id);
     },
     async getApiOrigin() {
       return apiOrigin;
@@ -2768,6 +2764,7 @@ function createTauriClientAdapter(): ClientPort {
       }),
     clearShareCacheForBook: (bookKey, scopeKey) =>
       tauriInvoke<void>("media_clear_share_cache", { bookKey, ...(scopeKey ? { scopeKey } : {}) }),
+    listSystemFonts: () => tauriInvoke("fonts_list_system"),
     listCustomFonts: () => tauriInvoke("fonts_list_custom"),
     importCustomFont: (filename, base64Font) =>
       tauriInvoke("fonts_import_custom", { filename, base64Font }),

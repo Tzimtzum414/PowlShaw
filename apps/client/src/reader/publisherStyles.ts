@@ -24,6 +24,8 @@ export interface PublisherRun {
   css: CSSProperties;
 }
 export interface PublisherParagraph {
+  semanticOnly?: boolean;
+  special?: boolean;
   line: CSSProperties;
   container: CSSProperties;
   runs: PublisherRun[];
@@ -41,6 +43,36 @@ const fallbacks = {
 };
 const resource =
   /^(?:https?:\/\/psreader\.localhost|psreader:\/\/localhost)\/v3\/([a-f0-9]{32})\/publisher_(f\d{1,2})$/;
+
+// Keep structural line breaks without loading the publisher's fonts or CSS in uniform mode.
+export function uniformSemantics(chapter: ReaderChapter) {
+  if (!chapter.publisher) return;
+  const parsed = publisherChapterSchema.safeParse(chapter.publisher);
+  if (!parsed.success) return;
+  const { layout, manifest } = parsed.data;
+  const blocks = new Map<number, PublisherParagraph>();
+  for (const p of chapter.paragraphs) {
+    const row = layout.paragraphs[p.index];
+    if (!row) continue;
+    const role = row.styleId && manifest.styles[row.styleId]?.semanticRole;
+    const special = !!role && role !== "body";
+    const breaks = new Set(
+      (row.breaks ?? []).filter(
+        (at) => at > 0 && at < p.text.length && !/[\uDC00-\uDFFF]/u.test(p.text.charAt(at)),
+      ),
+    );
+    if (special || breaks.size)
+      blocks.set(p.index, {
+        semanticOnly: true,
+        special,
+        breaks,
+        line: {},
+        container: {},
+        runs: [],
+      });
+  }
+  return blocks;
+}
 
 export function publisherPresentation(chapter: ReaderChapter, mode: PublisherMode) {
   if (!chapter.publisher || mode === "uniform") return null;
@@ -134,7 +166,13 @@ export function publisherPresentation(chapter: ReaderChapter, mode: PublisherMod
       runs.push({ start, end, css: css(s, style) });
     }
     const breaks = new Set((row.breaks ?? []).filter((at) => at > 0 && valid(at)));
-    paragraphs.set(p.index, { line, container, runs, breaks });
+    paragraphs.set(p.index, {
+      line,
+      container,
+      runs,
+      breaks,
+      special: !!style.semanticRole && style.semanticRole !== "body",
+    });
   }
   const cursive = Object.values(manifest.styles).some((s) => s.fallbackFamily === "cursive");
   return { paragraphs, fonts: Array.from(faces.values()), canvas, cursive };

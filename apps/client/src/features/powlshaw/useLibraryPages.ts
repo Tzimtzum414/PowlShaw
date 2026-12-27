@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import type { LibraryWorkContent, ReaderTypographyPrefs } from "@/ports/types";
 import { createWheelTurnState, handleNormalizedWheelTurn } from "@/reader/wheelTurn";
-import { measureReaderSpread, readerColumns } from "@/reader/readerAnchor";
+import {
+  captureReadingAnchor,
+  placeReaderPosition,
+  type ReadingAnchor,
+  measureReaderSpread,
+  readerColumns,
+} from "@/reader/readerAnchor";
 import { savePlace } from "./libraryHistory";
 
 function clamp(value: number) {
@@ -31,11 +37,24 @@ export function useLibraryPages(
   const layout = { vertical, paged };
   const timer = useRef<number | undefined>(undefined);
   const columns = readerColumns(prefs);
+  const signature = JSON.stringify(prefs.typographyV2);
+  const anchor = useRef<ReadingAnchor | null>(null);
+  const retain = useCallback(() => {
+    const el = frame.current;
+    if (el && work && !anchor.current)
+      anchor.current = captureReadingAnchor(el, { chapterKey: work.slug, chapterIndex: 0 });
+  }, [work]);
   const gap = prefs.typographyV2?.layout?.columnGap ?? 56;
 
   useLayoutEffect(() => {
     if (!work) return;
     position.current = initialRatio;
+    anchor.current = null;
+    article.current
+      ?.querySelectorAll<HTMLElement>(".ps-work-masthead, .ps-editorial-html > *")
+      .forEach((node, index) => {
+        node.dataset.paraIndex = String(index);
+      });
     pageRatio.current = null;
     pendingPosition.current = true;
     setRatio(initialRatio);
@@ -74,10 +93,28 @@ export function useLibraryPages(
       pageRatio.current = null;
       if (paged) {
         restoredOffset.current = null;
-        const page = Math.round(position.current * (count - 1));
+        const page = Math.max(
+          0,
+          Math.min(
+            count - 1,
+            anchor.current
+              ? (placeReaderPosition(viewport, anchor.current, {
+                  track: content,
+                  stride: content.clientWidth + gap,
+                }) ?? 0)
+              : Math.round(position.current * (count - 1)),
+          ),
+        );
+        content.style.transition = "none";
         content.style.setProperty("--leaf-offset", -page * (content.clientWidth + gap) + "px");
+        void content.offsetWidth;
+        content.style.removeProperty("transition");
         pageRatio.current = count > 1 ? page / (count - 1) : 0;
         setRatio(pageRatio.current);
+      } else if (anchor.current) {
+        placeReaderPosition(viewport, anchor.current);
+        restoredOffset.current = vertical ? -viewport.scrollLeft : viewport.scrollTop;
+        setRatio(position.current);
       } else if (vertical) {
         viewport.scrollLeft = -Math.round(
           position.current * (viewport.scrollWidth - viewport.clientWidth),
@@ -89,6 +126,7 @@ export function useLibraryPages(
         );
         restoredOffset.current = viewport.scrollTop;
       }
+      retain();
       // A zero-sized frame can defer the first placement until ResizeObserver runs.
       if (pendingPosition.current) {
         pendingPosition.current = false;
@@ -134,6 +172,8 @@ export function useLibraryPages(
     paged,
     columns,
     gap,
+    signature,
+    retain,
     prefs.lineHeight,
     prefs.marginPreset,
     prefs.fontSizePx,
@@ -142,6 +182,7 @@ export function useLibraryPages(
   ]);
 
   function record(fraction: number) {
+    anchor.current = null;
     position.current = clamp(fraction);
     pageRatio.current = paged ? position.current : null;
     setRatio(position.current);
@@ -179,7 +220,7 @@ export function useLibraryPages(
     const el = frame.current;
     if (!el) return false;
     if (paged) {
-      const next = Math.round(position.current * (pages - 1)) + delta;
+      const next = Math.round(getRatio() * (pages - 1)) + delta;
       if (next < 0 || next >= pages) return false;
       seek(next / (pages - 1));
     } else {
@@ -207,7 +248,20 @@ export function useLibraryPages(
     },
     [paged],
   );
-  return { frame, article, ratio, getRatio, pages, layout, seek, step, onScroll, onWheel, gap };
+  return {
+    retain,
+    frame,
+    article,
+    ratio,
+    getRatio,
+    pages,
+    layout,
+    seek,
+    step,
+    onScroll,
+    onWheel,
+    gap,
+  };
 }
 
 type Passage = { text: string; anchor: { range: Range; backward: boolean } };

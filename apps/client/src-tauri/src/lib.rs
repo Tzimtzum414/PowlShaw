@@ -7,6 +7,7 @@ mod reading_sync;
 mod remote;
 mod runtime;
 mod sync;
+mod system_fonts;
 use ps_reader_host::ReaderHost;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};

@@ -52,6 +52,7 @@ export function useReaderLayout({
   const prefetch = useEffectEvent(onPrefetch);
   const frame = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLElement>(null);
+  const typeSignature = JSON.stringify(prefs.typographyV2);
   const columns = readerColumns(prefs);
   const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
   const vertical = prefs.writingDirection === "vertical-rl";
@@ -374,6 +375,7 @@ export function useReaderLayout({
     prefs.pageTurnMode,
     prefs.lineHeight,
     prefs.marginPreset,
+    typeSignature,
     typography,
     onPositionChange,
   ]);

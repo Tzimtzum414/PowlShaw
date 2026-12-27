@@ -1,0 +1,213 @@
+// Real browser layout + local persistence. No native account or remote calls.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const root = fileURLToPath(new URL("../../../apps/client/", import.meta.url));
+const web = createRequire(new URL("../../../apps/web/package.json", import.meta.url));
+const { chromium } = web("@playwright/test");
+const { preview } = await import(
+  pathToFileURL(createRequire(join(root, "package.json")).resolve("vite")).href
+);
+const server = await preview({ root, configFile: false, preview: { host: "127.0.0.1", port: 0 } });
+let browser;
+try {
+  browser = await chromium.launch({
+    headless: true,
+    executablePath: [
+      process.env.CHROME_PATH,
+      "C:/Program Files/Google/Chrome/Application/chrome.exe",
+      "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    ].find((p) => p && existsSync(p)),
+  });
+  for (const width of [360, 768, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, hasTouch: width < 640 });
+    page.setDefaultTimeout(5500);
+    const errors = [];
+    page.on("pageerror", (e) => {
+      errors.push(e.message);
+      console.error(e.message);
+    });
+    await page.addInitScript((width) => {
+      window.queryLocalFonts = async () => [
+        { family: "SimSun", fullName: "SimSun", style: "Regular", postscriptName: "SimSun" },
+        { family: "Arial", fullName: "Arial", style: "Regular", postscriptName: "Arial" },
+      ];
+      const put = (k, v) => localStorage.setItem("ps_v3_" + k, JSON.stringify(v));
+      if (localStorage.ps_v3_books) return;
+      put("appearance", {
+        themePreference: width === 360 ? "dark" : "light",
+        interfacePaper: "gallery",
+      });
+      put("typography", { nightPaper: "obsidian", fontSizePx: 18, pageTurnMode: "none" });
+      put("books", [
+        {
+          id: "precise",
+          title: "排版测试",
+          origin: "local",
+          format: "TXT",
+          author: "测试",
+          stableIdentity: "precise",
+          storageMode: "copy",
+          bindingStatus: "ready",
+          groupIds: [],
+          currentChapterIndex: 0,
+          currentLocator: { chapterIndex: 0, chapterKey: "c0", paragraphIndex: 52, offsetUtf16: 0 },
+          currentChapterTitle: "第一章",
+          totalChapters: 1,
+          completedChapterKeys: [],
+          progressPercent: 0,
+          isFinished: false,
+          importedAt: "2026-01-01T00:00:00Z",
+          offlineReady: true,
+          fileSizeBytes: 1000,
+        },
+      ]);
+      put("chapters_precise", [
+        {
+          key: "c0",
+          index: 0,
+          title: "第一章",
+          html: "",
+          wordCount: 5000,
+          paragraphs: Array.from({ length: 100 }, (_, index) => ({
+            id: String(index),
+            index,
+            text: "这是第一句话。" + "新的一页，继续阅读。Text and spaces. ".repeat(4),
+          })),
+        },
+      ]);
+    }, width);
+    await page.goto(server.resolvedUrls.local[0]);
+    const open = async () => {
+      await page.locator("[data-shelf-book]").first().click();
+      await page.locator(".reader-track").waitFor();
+    };
+    await open();
+    const button = (name) => page.getByRole("button", { name, exact: true });
+    const input = (name) => page.getByRole("spinbutton", { name, exact: true });
+    const edit = async (name, value) => {
+      const el = input(name);
+      await el.fill(value);
+      await el.press("Enter");
+    };
+    const visible = () =>
+      page.waitForFunction(() =>
+        Array.from(document.querySelector('[data-para-index="52"]').getClientRects()).some(
+          (r) => r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight,
+        ),
+      );
+    await visible();
+    await page.mouse.click(width / 2, 420);
+    await button("排版").click();
+    await button("详细排版").click();
+    await page.getByRole("switch", { name: "左右联动" }).click();
+    await edit("左页边距 px", "160");
+    assert.equal(await input("右页边距 px").inputValue(), "160");
+    await button("重置页边距组").click();
+    assert.equal(await input("右页边距 px").inputValue(), "26");
+    await page.getByRole("switch", { name: "左右联动" }).click();
+    await edit("字号 px", "28.5");
+    await input("字号 px").press("ArrowUp");
+    await input("字号 px").press("Enter");
+    await edit("段后距 em", "1.35");
+    await edit("字距 em", "-0.03");
+    await edit("左页边距 px", "74");
+    await page.waitForFunction(
+      () => getComputedStyle(document.querySelector(".reader-track")).fontSize === "29px",
+    );
+    await visible();
+    const layout = await page
+      .locator(".precise-type")
+      .evaluate((el) => [el.clientWidth, el.scrollWidth]);
+    assert.ok(layout[0] >= layout[1] - 1, JSON.stringify(layout));
+    await page.screenshot({ path: join(tmpdir(), "wp04-" + width + ".png") });
+    await button("返回排版与纸色").click();
+    await page.getByRole("switch", { name: "只对本书生效" }).click();
+    await button("详细排版").click();
+    await edit("右页边距 px", "109");
+    await edit("行高", "2.15");
+    await button("重置行高").click();
+    assert.equal(await input("行高").inputValue(), "1.85");
+    await button("返回排版与纸色").click();
+    const saved = await page.evaluate(() =>
+      Object.entries(localStorage)
+        .filter(([key]) => key.startsWith("ps_v3_typography.v2:"))
+        .map(([, v]) => JSON.parse(v)),
+    );
+    assert.deepEqual(saved, [{ version: 2, layout: { margins: { right: 109 } } }]);
+    await button("详细排版").click();
+    await button("恢复全局排版").click();
+    await page.waitForFunction(() =>
+      Object.entries(localStorage).some(
+        ([key, value]) =>
+          key.startsWith("ps_v3_typography.v2:") && value === JSON.stringify({ version: 2 }),
+      ),
+    );
+    assert.equal(await input("左页边距 px").inputValue(), "74");
+    assert.equal(await input("右页边距 px").inputValue(), "26");
+    await button("返回排版与纸色").click();
+    await page.getByRole("button", { name: /^字体 / }).click();
+    await page.locator(".reader-font").filter({ hasText: "系统黑体" }).click();
+    await page.waitForFunction(() =>
+      document.querySelector(".reader-font[aria-pressed=true]")?.textContent.includes("系统黑体"),
+    );
+    assert.equal(
+      await page
+        .locator(".reader-paragraph > p")
+        .first()
+        .evaluate((el) => getComputedStyle(el).fontSize),
+      "29px",
+    );
+    await button("浏览已安装字体 ›").click();
+    if (existsSync("C:/Windows/Fonts/arial.ttf")) {
+      await page.getByRole("searchbox").fill("Arial");
+      await page.locator(".local-results button").first().click();
+      await button("使用这款本机字体").click();
+      await page
+        .locator(".local-fonts [role=status]")
+        .filter({ hasText: "缺少常用中文字形" })
+        .waitFor();
+    }
+    await page.getByRole("searchbox").fill("simsun");
+    await page.locator(".local-results button").first().click();
+    assert.equal(await page.locator(".local-comparison p").first().textContent(), "这是第一句话。");
+    if (existsSync("C:/Windows/Fonts/simsun.ttc")) {
+      await button("使用这款本机字体").click();
+      await page.waitForFunction(() =>
+        getComputedStyle(document.querySelector(".reader-track")).fontFamily.includes("PSLocal_"),
+      );
+      if (width === 1280) {
+        const chooser = page.waitForEvent("filechooser");
+        await button("导入字体文件 ＋").click();
+        await (await chooser).setFiles("C:/Windows/Fonts/simsun.ttc");
+        await page
+          .locator(".reader-font")
+          .filter({ hasText: /^simsun/ })
+          .last()
+          .click();
+        await page.waitForFunction(() =>
+          getComputedStyle(document.querySelector(".reader-track")).fontFamily.includes(
+            "PowlShawCustom_",
+          ),
+        );
+      }
+      await page.keyboard.press("Escape");
+      await page.reload();
+      await open();
+      await page.waitForFunction(
+        (prefix) =>
+          getComputedStyle(document.querySelector(".reader-track")).fontFamily.includes(prefix),
+        width === 1280 ? "PowlShawCustom_" : "PSLocal_",
+      );
+    }
+    assert.deepEqual(errors, []);
+    console.log(width, "precision, anchor, sparse reset, font preview and persistence passed");
+    await page.close();
+  }
+} finally {
+  await browser?.close();
+  await server.close();
+}

@@ -998,7 +998,7 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
       "测试连接",
       "保存",
       "恢复默认",
-      "导入本地字体",
+      "导入字体文件 ＋",
     ]) {
       expect(settings).toContain(label);
     }
@@ -1008,6 +1008,7 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(settings).toContain(
       'accept=".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream"',
     );
+    expect(settings).toContain("<LocalFontPicker");
     expect(settings).toContain("支持 TTF、OTF、WOFF、WOFF2 和 TTC 字体");
     expect(settings).toContain("每个文件不超过 96 MiB");
     expect(settings).toContain("[--ps-radius-drawer:18px]");

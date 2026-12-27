@@ -193,7 +193,9 @@ export interface ProfileDashboardViewProps {
     filename: string,
     base64Png: string,
   ) => Promise<{ readonly copied: boolean }>;
-  readonly customFonts?: readonly Pick<CustomReadingFont, "id" | "name" | "family" | "bytes">[];
+  readonly fontPrefs?: import("@/ports/types").ReaderTypographyPrefs;
+  readonly onChooseFont?: (key: string, weight: number) => void;
+  readonly customFonts?: readonly CustomReadingFont[];
   readonly onImportCustomFont?: () => Promise<FontBatchImportResult | void>;
   readonly onImportCustomFontFiles?: (files: readonly File[]) => Promise<FontBatchImportResult>;
   readonly onImportCustomFontFile?: (file: File) => Promise<CustomReadingFont | void>;

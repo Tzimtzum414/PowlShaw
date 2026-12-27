@@ -31,7 +31,9 @@ fn valid_group(group: &str, data: &Value) -> bool {
                 ("font", "publisherMode") => {
                     matches!(value.as_str(), Some("preserve" | "body" | "uniform"))
                 }
-                ("paragraph", "lineHeight") => on_scale(value, 1.00, 3.00, 0.05),
+                ("paragraph", "lineHeight") => {
+                    value.as_f64() == Some(2.08) || on_scale(value, 1.00, 3.00, 0.05)
+                }
                 ("paragraph", "paragraphBefore") => on_scale(value, 0.00, 2.00, 0.05),
                 ("paragraph", "paragraphAfter") => on_scale(value, 0.00, 3.00, 0.05),
                 ("paragraph", "letterSpacing") => on_scale(value, -0.05, 0.30, 0.01),
@@ -83,25 +85,14 @@ pub fn valid_typography_v2(data: &Value) -> bool {
 }
 
 pub(super) fn portable(row: &mut Value) -> bool {
-    let Some(mut data) = row["value_json"]
+    let Some(data) = row["value_json"]
         .as_str()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
     else {
         return false;
     };
-    if !valid_typography_v2(&data) {
-        return false;
-    }
-    if data["font"]["family"]
-        .as_str()
-        .is_some_and(|s| s.len() == 32)
-    {
-        let font = data["font"].as_object_mut().unwrap();
-        font.remove("family");
-        font.remove("publisherMode");
-        row["value_json"] = Value::String(data.to_string());
-    }
-    true
+    // Only the selected opaque reference is portable, never a name, path or file.
+    valid_typography_v2(&data)
 }
 #[cfg(test)]
 mod tests {
@@ -120,6 +111,6 @@ mod tests {
         let mut row = json!({"value_json":json!({"version":2,"font":{"family":"a".repeat(32),"size":18.5},"paragraph":{"letterSpacing":-0.03},"layout":{"columns":"double","columnGap":54}}).to_string()});
         assert!(portable(&mut row));
         let data: Value = serde_json::from_str(row["value_json"].as_str().unwrap()).unwrap();
-        assert_eq!(data["font"], json!({"size":18.5}));
+        assert_eq!(data["font"], json!({"size":18.5,"family":"a".repeat(32)}));
     }
 }

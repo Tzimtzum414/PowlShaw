@@ -1,3 +1,4 @@
+import { typographyVars } from "../lib/typography";
 import { readingPercent } from "./reading-progress";
 import {
   Fragment,
@@ -11,7 +12,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { opticalFontSize, type ReadingFontPreset } from "@/lib/v3-tokens";
+import type { ReadingFontPreset } from "@/lib/v3-tokens";
 import { Icon } from "@/components/primitives";
 import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
@@ -41,7 +42,12 @@ import {
   type RichParagraph,
   type TextRange,
 } from "./rich-text";
-import { publisherMode, publisherPresentation, type PublisherParagraph } from "./publisherStyles";
+import {
+  publisherMode,
+  publisherPresentation,
+  uniformSemantics,
+  type PublisherParagraph,
+} from "./publisherStyles";
 import { PublisherFontFaces, PublisherCanvas } from "./PublisherFontFaces";
 import "./inline-reading.css";
 
@@ -277,7 +283,8 @@ const Paragraph = memo(function Paragraph({
     <section
       className="reader-paragraph"
       style={publisher?.container}
-      data-publisher={publisher ? "true" : undefined}
+      data-special={publisher?.special || undefined}
+      data-publisher={publisher && !publisher.semanticOnly ? "true" : undefined}
       data-publisher-vertical={publisher?.line.writingMode === "vertical-rl" || undefined}
       data-jump-focus={jumpFocused || undefined}
       data-no-indent={noIndent || undefined}
@@ -530,12 +537,9 @@ function RunningHeader({
 }
 
 export function ReaderCanvas(props: CanvasProps) {
-  const { reader, activeFont, chapterState = "ready", ordinal, onRetryChapter, onNext } = props;
+  const { reader, chapterState = "ready", ordinal, onRetryChapter, onNext } = props;
   const { prefs, chapters } = reader;
-  const preserve = props.chapter.publisher
-    ? publisherMode(prefs) === "preserve"
-    : prefs.usePublisherStyles;
-  const fontSize = opticalFontSize(prefs.fontSizePx, preserve ? 1 : activeFont.opticalScale);
+  const fontSize = prefs.fontSizePx;
   // Mount frame observers and the viewport handle only when the chapter has a track.
   if (chapterState === "ready") return <ReadyReaderCanvas {...props} fontSize={fontSize} />;
 
@@ -600,6 +604,10 @@ function ReadyReaderCanvas({
   const nextTitle = next?.title?.trim();
   const mode = publisherMode(prefs);
   const presentation = useMemo(() => publisherPresentation(chapter, mode), [chapter, mode]);
+  const blocks = useMemo(
+    () => (mode === "uniform" ? uniformSemantics(chapter) : presentation?.paragraphs),
+    [chapter, mode, presentation],
+  );
   const canvas = presentation?.canvas;
   const bodyFont = (chapter.publisher ? mode === "preserve" : prefs.usePublisherStyles)
     ? "var(--font-body-serif)"
@@ -616,7 +624,10 @@ function ReadyReaderCanvas({
     typography: `${mode}:${book.hideAnnotations}:${reader.coReadingBubbles.length}:${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
   });
   const showFinis = readable && atChapterEnd && !hudVisible && !obstructed;
-  useMarkShift(track, fontFamily);
+  useMarkShift(
+    track,
+    fontFamily + ":" + prefs.typographyV2?.font?.weight + ":" + chapter.key + ":" + mode,
+  );
   const marks = useMemo(() => projectMarks(chapter, reader.marks), [chapter, reader.marks]);
   const grouped = useMemo(() => {
     const map = new Map<number, ReaderHighlightMark[]>();
@@ -673,7 +684,7 @@ function ReadyReaderCanvas({
         <Paragraph
           key={para.id}
           para={para}
-          publisher={presentation?.paragraphs.get(para.index)}
+          publisher={blocks?.get(para.index)}
           heading={para === heading}
           rich={rich?.get(para.index)}
           cue={cue?.index === para.index ? cue.range : undefined}
@@ -688,7 +699,7 @@ function ReadyReaderCanvas({
       )),
     [
       chapter.paragraphs,
-      presentation,
+      blocks,
       heading,
       rich,
       cue,
@@ -749,6 +760,7 @@ function ReadyReaderCanvas({
   const margin = { compact: 18, standard: 26, wide: 40 }[prefs.marginPreset];
   const tx = Number.isFinite(layout.page * layout.stride) ? -layout.page * layout.stride : 0;
   const style = {
+    ...typographyVars(prefs),
     "--reader-margin": `${margin}px`,
     "--reader-edge": "0px",
     "--reader-gap": `${columnGap}px`,

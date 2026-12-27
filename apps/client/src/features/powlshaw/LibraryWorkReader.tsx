@@ -1,3 +1,5 @@
+import { sampleSentence, useReaderFont } from "../../lib/local-fonts";
+import { typographyVars, resolveTypography, typographyValue } from "../../lib/typography";
 import { ReaderOverlayHost } from "@/reader/ReaderOverlayHost";
 import { useReaderChrome } from "@/reader/useReaderChrome";
 import {
@@ -11,11 +13,7 @@ import {
   type ComponentProps,
 } from "react";
 import { Icon, TopProgressThread } from "@/components/primitives";
-import {
-  getReadingSurfaceCssVars,
-  opticalFontSize,
-  resolveReadingPaperPalette,
-} from "@/lib/v3-tokens";
+import { getReadingSurfaceCssVars, resolveReadingPaperPalette } from "@/lib/v3-tokens";
 import { getClientPort, useBackHandler } from "@/ports/client-port";
 import type { LibraryWorkContent, ReaderTypographyPrefs } from "@/ports/types";
 import { ExcerptCardModal } from "@/reader/ExcerptAndLightbox";
@@ -247,7 +245,7 @@ function LibraryReaderSession(props: Props) {
     ...view.readerPrefs,
   }));
   const [localDark, setLocalDark] = useState(view.isDark);
-  const prefs = view.onUpdateReaderPrefs ? view.readerPrefs : localPrefs;
+  const prefs = resolveTypography(view.onUpdateReaderPrefs ? view.readerPrefs : localPrefs);
   const dark = view.onToggleDark ? view.isDark : localDark;
   const [panel, setPanel] = useState<LibraryPanel | null>(null);
   const [origin, setOrigin] = useState<TocOrigin | null>(null);
@@ -257,8 +255,11 @@ function LibraryReaderSession(props: Props) {
   const [notice, notify] = useState("");
   const [hud, setHud] = useState(true);
   const blocked = !!(panel || media || excerpt);
-  const fonts = useMemo(() => readingFonts(view.customFonts), [view.customFonts]);
-  const font = fonts.find((item) => item.key === prefs.fontKey) ?? fonts[0]!;
+  const fonts = useMemo(
+    () => readingFonts(view.customFonts, prefs.fontKey),
+    [view.customFonts, prefs.fontKey],
+  );
+  const font = useReaderFont(prefs.fontKey, fonts, notify);
   const proseFamily = prefs.usePublisherStyles ? "var(--font-body-serif)" : font.cssFamily;
   const palette = resolveReadingPaperPalette({
     isDark: dark,
@@ -269,9 +270,9 @@ function LibraryReaderSession(props: Props) {
   });
   const vars = {
     ...getReadingSurfaceCssVars(palette),
+    ...typographyVars(prefs),
     "--ps-reader-font": proseFamily,
-    "--leaf-size":
-      opticalFontSize(prefs.fontSizePx, prefs.usePublisherStyles ? 1 : font.opticalScale) + "px",
+    "--leaf-size": prefs.fontSizePx + "px",
     "--leaf-leading": prefs.lineHeight,
     "--leaf-margin": { compact: 16, standard: 26, wide: 40 }[prefs.marginPreset] + "px",
     colorScheme: dark ? "dark" : "light",
@@ -313,6 +314,7 @@ function LibraryReaderSession(props: Props) {
     notify,
   );
   function update(patch: Partial<ReaderTypographyPrefs>) {
+    pages.retain();
     setLocalPrefs((old) => ({ ...old, ...patch }));
     if (Object.keys(patch).length) view.onUpdateReaderPrefs?.(patch);
   }
@@ -435,7 +437,13 @@ function LibraryReaderSession(props: Props) {
     if (blocked || event.ctrlKey || event.metaKey || event.altKey) return;
     event.preventDefault();
     update({
-      fontSizePx: Math.min(28, Math.max(13, prefs.fontSizePx + (event.key === "-" ? -1 : 1))),
+      typographyV2: {
+        ...typographyValue(prefs),
+        font: {
+          ...typographyValue(prefs).font,
+          size: Math.min(48, Math.max(12, prefs.fontSizePx + (event.key === "-" ? -0.5 : 0.5))),
+        },
+      },
     });
   });
   useEffect(() => {
@@ -542,6 +550,7 @@ function LibraryReaderSession(props: Props) {
             >
               <div
                 className="ps-work-frame"
+                data-mode={layout.vertical ? "vertical" : layout.paged ? "paged" : "scroll"}
                 ref={frame}
                 onScroll={pages.onScroll}
                 tabIndex={0}
@@ -734,6 +743,7 @@ function LibraryReaderSession(props: Props) {
             page={typePage}
             setPage={setTypePage}
             fonts={fonts}
+            sample={sampleSentence(work.paragraphs)}
             activeFont={font}
             direction={null}
             setDirection={() => {}}

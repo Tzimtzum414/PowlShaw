@@ -3364,7 +3364,7 @@ mod tests {
         let mut local = prefs.clone();
         local["sourcePath"] = json!("secret-path");
         set(&a, "typography", &local)?;
-        let v2 = json!({"version":2,"layout":{"columns":"auto","margins":{"left":0}},"font":{"weight":450}});
+        let v2 = json!({"version":2,"layout":{"columns":"auto","margins":{"left":0,"right":160,"top":120,"bottom":0},"maxLineWidth":"unlimited","columnGap":118,"writingDirection":"publisher"},"font":{"weight":450,"size":47.5,"publisherMode":"body","family":"a".repeat(32)},"paragraph":{"lineHeight":2.35,"paragraphAfter":2.95,"paragraphBefore":1.55,"firstLineIndent":3.75,"letterSpacing":-0.04,"wordSpacing":0.55,"textAlign":"center"},"navigation":{"turnMode":"slide","motionSpeed":"slow"}});
         a.db.execute("INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('global','reader','typography.v2',?)",[v2.to_string()])?;
         set(&a, "lock", &json!({"pin":"secret-pin"}))?;
         update_policy(&a, empty(), &json!({"syncPreferences":false}))?;

@@ -11,6 +11,7 @@
     "allow-media-share-png",
     "allow-media-copy-png",
     "allow-media-clear-share-cache",
+    "allow-fonts-list-system",
     "allow-fonts-list-custom",
     "allow-fonts-import-picker",
     "allow-fonts-import-custom",
