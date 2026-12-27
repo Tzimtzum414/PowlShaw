@@ -5691,6 +5691,7 @@ mod mapping_tests {
     fn cache_only_lobby_hits_snapshot_and_filters_taken_down_books() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let personal = Partition::open(&temp.path().join("personal"), "device")?;
+        crate::commands::prepare(&personal)?;
         let account = Partition::open(&temp.path().join("account"), "acct:reader")?;
         let snapshot =
             ListSnapshot::new(&personal.dir, PublicList::Lobby, DEFAULT_BASE_URL, &V::Null);
