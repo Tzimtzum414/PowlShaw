@@ -755,11 +755,18 @@
   overflow-wrap: anywhere;
 }
 .ps-bulletin-subhead {
-  margin: 8px 0 0;
-  font-size: 15.5px;
+  margin: 12px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hair);
+  font-size: 16px;
   font-weight: 500;
   color: var(--ink-primary);
   letter-spacing: 0.015em;
+}
+.ps-bulletin-subhead:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 .ps-bulletin-para {
   margin: 0;
@@ -770,10 +777,14 @@
   padding-inline-start: 1.25em;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .ps-bulletin-list li {
   padding-inline-start: 2px;
+}
+.ps-bulletin-lead {
+  font-weight: 600;
+  color: var(--ink-primary);
 }
 .ps-bulletin-list li::marker {
   color: var(--accent-vermilion-ink);

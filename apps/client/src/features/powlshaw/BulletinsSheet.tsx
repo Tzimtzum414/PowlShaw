@@ -62,6 +62,18 @@ function parseBulletinBlocks(raw: string): BulletinBlock[] {
   return blocks;
 }
 
+function BulletinListEntry({ text }: { text: string }) {
+  // Bold short editorial lead-ins like "书架与阅读：..." without requiring raw markdown syntax.
+  const lead = /^([^：:]{1,28}[：:])(\s*[\s\S]+)$/.exec(text);
+  if (!lead) return <li className="ps-prose">{text}</li>;
+  return (
+    <li className="ps-prose">
+      <strong className="ps-bulletin-lead">{lead[1]}</strong>
+      {lead[2]}
+    </li>
+  );
+}
+
 function BulletinBody({ content }: { content: string }) {
   const blocks = parseBulletinBlocks(content);
   return (
@@ -78,9 +90,7 @@ function BulletinBody({ content }: { content: string }) {
           return (
             <ul key={index} className="ps-bulletin-list">
               {block.items.map((entry, itemIndex) => (
-                <li key={itemIndex} className="ps-prose">
-                  {entry}
-                </li>
+                <BulletinListEntry key={itemIndex} text={entry} />
               ))}
             </ul>
           );

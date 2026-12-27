@@ -40,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: client-v3-release-${{ github.ref }}
+  group: client-v3-release-${{ github.ref }}-${{ github.event.inputs.platform || 'all' }}
   cancel-in-progress: false
 
 jobs:

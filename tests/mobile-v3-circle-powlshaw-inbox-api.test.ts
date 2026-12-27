@@ -611,11 +611,23 @@ it("paginates published bulletins starting with the pinned changelog", async () 
     await db.execute({
       sql: `INSERT INTO bulletins(id,body_md,body_html,detail_html,author_user_id,is_pinned,published_at,created_at)
       VALUES(?,?,?,?,'alice',?,?,'now')`,
-      args: [id, id, "<p>" + id + "</p>", "<h3>版本变更</h3>", pin, time + "-01-01T00:00:00Z"],
+      args: [
+        id,
+        id,
+        "<p>" + id + "</p>",
+        "<h3>版本变更</h3><ul><li><strong>书架</strong>：支持多选导入。</li><li><strong>文库</strong>：双栏目录。</li></ul>",
+        pin,
+        time + "-01-01T00:00:00Z",
+      ],
     });
   const first = await ok("GET powlshaw/bulletins", { limit: 1 }, "");
   expect(first.items).toMatchObject([
-    { pinned: true, bodyMarkdown: expect.stringContaining("版本变更") },
+    {
+      pinned: true,
+      bodyMarkdown: expect.stringContaining(
+        "### 版本变更\n\n- 书架：支持多选导入。\n- 文库：双栏目录。",
+      ),
+    },
   ]);
   const tail = await ok("GET powlshaw/bulletins", { cursor: first.nextCursor }, "");
   expect(tail.items).toMatchObject([{ pinned: false, title: "ordinary" }]);

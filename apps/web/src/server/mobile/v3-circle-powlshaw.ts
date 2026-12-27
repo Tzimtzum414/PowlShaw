@@ -883,6 +883,46 @@ export const feedV3 = device("GET circle/feed", async ({ db, user }, input) => {
   return { items, nextCursor };
 });
 
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isInteger(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : _;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const n = Number.parseInt(hex, 16);
+      return Number.isInteger(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : _;
+    })
+    .replace(/&amp;/gi, "&");
+}
+
+function bulletinHtmlToMarkdown(html: string): string {
+  if (!html) return "";
+  const structured = html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<hr\s*\/?>/gi, "\n\n")
+    .replace(/<h[1-6]\b[^>]*>/gi, "\n\n### ")
+    .replace(/<\/h[1-6]\s*>/gi, "\n")
+    .replace(/<li\b[^>]*>/gi, "\n- ")
+    .replace(/<\/li\s*>/gi, "")
+    .replace(/<\/?(?:ul|ol|p|div|blockquote|pre)\b[^>]*>/gi, "\n\n")
+    .replace(/<[^>]*>/gu, "");
+  return decodeHtmlEntities(structured)
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^- \n+/gm, "- ")
+    .replace(/(\n- [^\n]+)\n+(?=- )/g, "$1\n")
+    .trim();
+}
+
 export const bulletinsV3 = endpoint(
   "GET powlshaw/bulletins",
   async ({ db }, { cursor, limit = 30 }) => {
@@ -897,10 +937,11 @@ export const bulletinsV3 = endpoint(
     return {
       items: slice.map((item) => {
         const headline = plainText(item.bodyHtml);
+        const detail = bulletinHtmlToMarkdown(item.detailHtml ?? "");
         return {
           bulletinRef: item.anchorId,
           title: item.isChangelog ? "更新日志" : headline.slice(0, 160) || "站务公告",
-          bodyMarkdown: [headline, plainText(item.detailHtml ?? "")].filter(Boolean).join("\n\n"),
+          bodyMarkdown: [headline, detail].filter(Boolean).join("\n\n"),
           pinned: item.isPinned,
           publishedAt: item.publishedAt,
         };
