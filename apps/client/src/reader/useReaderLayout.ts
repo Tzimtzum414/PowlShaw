@@ -12,12 +12,11 @@ import type { CoReadingBubbleItem, ReaderChapter, ReaderTypographyPrefs } from "
 import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
 import {
   bindReaderFrame,
-  canUseReaderSpread,
+  measureReaderSpread,
+  readerColumns,
   captureReadingAnchor,
   placeReaderPosition,
 } from "./readerAnchor";
-
-export const columnGap = 56;
 
 function isTurning(article: HTMLElement) {
   return article
@@ -53,6 +52,8 @@ export function useReaderLayout({
   const prefetch = useEffectEvent(onPrefetch);
   const frame = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLElement>(null);
+  const columns = readerColumns(prefs);
+  const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
   const vertical = prefs.writingDirection === "vertical-rl";
   const paged = !vertical && prefs.pageTurnMode !== "scroll";
   const [layout, setLayout] = useState({
@@ -226,18 +227,7 @@ export function useReaderLayout({
         syncChapterEnd();
         return;
       }
-      // Measure at the final single-column width before opting into a spread.
-      delete el.dataset.spread;
-      delete el.dataset.balanced;
-      const overflow = paged
-        ? article.scrollWidth > article.clientWidth + 2
-        : article.scrollHeight > el.clientHeight + 2;
-      // The frame already excludes the pinned pane, margins and safe area.
-      const spread =
-        paged &&
-        !vertical &&
-        canUseReaderSpread(el.clientWidth, prefs.twoColumnDesktop, vertical, overflow);
-      if (spread) el.dataset.spread = "true";
+      const spread = measureReaderSpread(el, article, columns, paged, columnGap);
       const { width } = article.getBoundingClientRect();
       const stride = (Number.isFinite(width) && width > 0 ? width : el.clientWidth) + columnGap;
       const total = paged
@@ -371,7 +361,8 @@ export function useReaderLayout({
     position,
     paged,
     vertical,
-    prefs.twoColumnDesktop,
+    columns,
+    columnGap,
     prefs.usePublisherStyles,
     prefs.fontKey,
     prefs.pageTurnMode,

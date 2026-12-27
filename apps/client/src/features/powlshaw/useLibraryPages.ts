@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import type { LibraryWorkContent, ReaderTypographyPrefs } from "@/ports/types";
 import { createWheelTurnState, handleNormalizedWheelTurn } from "@/reader/wheelTurn";
+import { measureReaderSpread, readerColumns } from "@/reader/readerAnchor";
 import { savePlace } from "./libraryHistory";
 
 function clamp(value: number) {
@@ -29,7 +30,8 @@ export function useLibraryPages(
   const paged = !vertical && prefs.pageTurnMode !== "scroll";
   const layout = { vertical, paged };
   const timer = useRef<number | undefined>(undefined);
-  const gap = 36;
+  const columns = readerColumns(prefs);
+  const gap = prefs.typographyV2?.layout?.columnGap ?? 56;
 
   useLayoutEffect(() => {
     if (!work) return;
@@ -59,9 +61,15 @@ export function useLibraryPages(
       if (disposed) return;
       if (!viewport || !content || !viewport.clientWidth || !viewport.clientHeight) return;
       viewport.style.setProperty("--leaf-height", viewport.clientHeight + "px");
+      // The single-column max-width must not cap the width used to choose columns.
+      const style = getComputedStyle(viewport);
+      const available =
+        viewport.parentElement!.clientWidth - parseFloat(style.left) - parseFloat(style.right);
+      const spread = measureReaderSpread(viewport, content, columns, paged, gap, available);
       const count = paged
         ? Math.max(1, Math.ceil((content.scrollWidth + gap - 2) / (content.clientWidth + gap)))
         : 1;
+      if (spread && count === 1) viewport.dataset.balanced = "true";
       setPages(count);
       pageRatio.current = null;
       if (paged) {
@@ -90,6 +98,7 @@ export function useLibraryPages(
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(viewport);
+    if (viewport.parentElement) observer.observe(viewport.parentElement);
     observer.observe(content);
     // The closing links share labels with HUD controls. Keep them out of the
     // tab order until their column is visible.
@@ -123,7 +132,8 @@ export function useLibraryPages(
     initialRatio,
     vertical,
     paged,
-    prefs.twoColumnDesktop,
+    columns,
+    gap,
     prefs.lineHeight,
     prefs.marginPreset,
     prefs.fontSizePx,

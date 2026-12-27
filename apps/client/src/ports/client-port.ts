@@ -1,3 +1,9 @@
+import { applyBookTypographyPatch } from "../lib/bookTypography";
+import {
+  isTypographyField,
+  normalizeCustomMarkColor,
+  typographyOverrideSchema,
+} from "@powlshaw/contracts";
 import type { BoxAction, BoxPage, BoxQuery, BoxWorkDirectoryItem } from "@powlshaw/contracts";
 import { verifiedSpans } from "@/reader/mark-ranges";
 import { useEffect, useRef } from "react";
@@ -20,6 +26,7 @@ import type {
   AppearancePrefs,
   BookJourneySummary,
   BookTypographyOverride,
+  BookTypographyPatch,
   ByosGdriveAuthStart,
   ByosSyncPolicy,
   ByosContentInventory,
@@ -74,6 +81,7 @@ export const DEFAULT_APPEARANCE_PREFS: AppearancePrefs = {
 };
 
 export const DEFAULT_TYPOGRAPHY_PREFS: ReaderTypographyPrefs = {
+  typographyV2: { version: 2, layout: { columns: "auto" } },
   fontSizePx: 18,
   lineHeight: 1.85,
   marginPreset: "standard",
@@ -267,7 +275,7 @@ export interface ClientPort {
   getBookTypography(bookId: string): Promise<BookTypographyOverride | null>;
   patchBookTypography(
     bookId: string,
-    patch: BookTypographyOverride | null,
+    patch: BookTypographyPatch | null,
   ): Promise<BookTypographyOverride | null>;
   getBookJourney(bookId: string, cursor?: number): Promise<BookJourneySummary>;
   listWishes(): Promise<readonly WishItem[]>;
@@ -968,19 +976,26 @@ function previewBookKey(book: ShelfBook): string {
 
 function previewTypography(
   bookId: string,
-  patch?: BookTypographyOverride | null,
+  patch?: BookTypographyPatch | null,
 ): BookTypographyOverride | null {
   const book = lsGet<ShelfBook[]>("books", []).find((b) => b.id === bookId);
   if (!book) return null;
   const key = `typography.v1:${previewBookKey(book)}`;
+  const v2Key = `typography.v2:${previewBookKey(book)}`;
+  const raw = lsGet<unknown>(v2Key, null);
+  const parsed = typographyOverrideSchema.safeParse(raw);
   if (patch === null) {
     window.localStorage.removeItem(LS_PREFIX + key);
+    if (parsed.success) window.localStorage.removeItem(LS_PREFIX + v2Key);
     return null;
   }
-  const stored = lsGet<BookTypographyOverride | null>(key, null);
+  const legacy = lsGet<BookTypographyOverride | null>(key, null);
+  const stored = parsed.success ? { ...legacy, typographyV2: parsed.data } : legacy;
   if (patch === undefined) return stored;
   if (typeof patch !== "object" || Array.isArray(patch)) throw new Error("本书排版设置无效");
-  const validators: Record<keyof BookTypographyOverride, (v: unknown) => boolean> = {
+  const validators: Record<keyof BookTypographyPatch, (v: unknown) => boolean> = {
+    typographyV2: (v) => typographyOverrideSchema.safeParse(v).success,
+    resetField: isTypographyField,
     fontFamily: (v) =>
       typeof v === "string" &&
       /^(default|genryumin|fangsong|wenkai|system_sans|system_serif)$/.test(v),
@@ -993,14 +1008,16 @@ function previewTypography(
     usePublisherStyles: (v) => typeof v === "boolean",
   };
   for (const [field, value] of Object.entries(patch)) {
-    if (
-      !Object.hasOwn(validators, field) ||
-      !validators[field as keyof BookTypographyOverride](value)
-    )
+    if (!Object.hasOwn(validators, field) || !validators[field as keyof BookTypographyPatch](value))
       throw new Error("本书排版设置无效");
   }
-  const next = { ...stored, ...patch };
-  lsSetStrict(key, next);
+  if ((patch.typographyV2 || patch.resetField) && raw !== null && !parsed.success)
+    throw new Error("本书排版版本不受支持");
+  const next = applyBookTypographyPatch(stored, patch)!;
+  const { typographyV2, ...legacyNext } = next;
+  if (typographyV2 && (patch.typographyV2 || patch.resetField))
+    lsSetPairStrict(key, legacyNext, v2Key, typographyV2);
+  else lsSetStrict(key, legacyNext);
   return next;
 }
 
@@ -1433,13 +1450,24 @@ function createZeroDemoWebAdapter(): ClientPort {
       }
     },
     async getTypographyPrefs() {
-      return {
-        ...DEFAULT_TYPOGRAPHY_PREFS,
-        ...lsGet<Partial<ReaderTypographyPrefs>>("typography", {}),
-      };
+      const saved = lsGet<Partial<ReaderTypographyPrefs> | null>("typography", null);
+      const prefs = { ...DEFAULT_TYPOGRAPHY_PREFS, ...saved };
+      const raw = lsGet<unknown>("typography.v2", null);
+      const extra = typographyOverrideSchema.safeParse(raw);
+      if (extra.success) prefs.typographyV2 = extra.data;
+      else if (saved || raw !== null) delete prefs.typographyV2;
+      return prefs;
     },
-    async saveTypographyPrefs(prefs) {
-      lsSetStrict("typography", prefs);
+    async saveTypographyPrefs({ typographyV2, ...prefs }) {
+      if (!typographyV2) return lsSetStrict("typography", prefs);
+      const previous = lsGet<unknown>("typography.v2", null);
+      if (previous !== null) typographyOverrideSchema.parse(previous);
+      lsSetPairStrict(
+        "typography",
+        prefs,
+        "typography.v2",
+        typographyOverrideSchema.parse(typographyV2),
+      );
     },
     async getBookTypography(bookId) {
       return previewTypography(bookId);
@@ -1569,7 +1597,7 @@ function createZeroDemoWebAdapter(): ClientPort {
         chaptersStore.delete(book.id);
         window.localStorage.removeItem(LS_PREFIX + `chapters_${book.id}`);
         if (book.origin === "local") {
-          for (const prefix of ["typography.v1", "headings", "journey"])
+          for (const prefix of ["typography.v1", "typography.v2", "headings", "journey"])
             window.localStorage.removeItem(LS_PREFIX + prefix + ":" + previewBookKey(book));
         }
         if (book.txtEncoding) await txtSource(book.id, null);
@@ -1809,7 +1837,16 @@ function createZeroDemoWebAdapter(): ClientPort {
       }
       return marks.map((m) => {
         const chapters = m.bookId && views.get(m.bookId);
-        return chapters ? txtMark(m, chapters) : m;
+        const mark = chapters ? txtMark(m, chapters) : m;
+        if (mark.customColor === undefined) return mark;
+        try {
+          return { ...mark, customColor: normalizeCustomMarkColor(mark.customColor) };
+        } catch {
+          // A malformed extension must not make the legacy annotation unreadable.
+          const fallback = { ...mark };
+          delete fallback.customColor;
+          return fallback;
+        }
       });
     },
     async upsertMark(input) {
@@ -1820,6 +1857,9 @@ function createZeroDemoWebAdapter(): ClientPort {
       );
       const saved: ReaderHighlightMark = {
         ...input,
+        ...(input.customColor !== undefined && {
+          customColor: normalizeCustomMarkColor(input.customColor),
+        }),
         createdAt: input.createdAt ?? (idx >= 0 ? all[idx]!.createdAt : now),
         updatedAt: now,
       };
@@ -2591,6 +2631,8 @@ function createTauriClientAdapter(): ClientPort {
     const owner = account;
     const write = (): Promise<BookTypographyOverride | null> => {
       if (owner !== account) throw new Error("账号已切换");
+      if (patch?.typographyV2)
+        patch = { ...patch, typographyV2: typographyOverrideSchema.parse(patch.typographyV2) };
       return tauriInvoke("prefs_patch_book_typography", { bookId, patch });
     };
     const previous = typographyWrites.get(bookId);
@@ -2757,7 +2799,11 @@ function createTauriClientAdapter(): ClientPort {
     getAppearancePrefs: () => tauriInvoke("prefs_get_appearance"),
     saveAppearancePrefs: (prefs) => tauriInvoke("prefs_save_appearance", { prefs }),
     getTypographyPrefs: () => tauriInvoke("prefs_get_typography"),
-    saveTypographyPrefs: (prefs) => tauriInvoke("prefs_save_typography", { prefs }),
+    saveTypographyPrefs: (prefs) => {
+      if (prefs.typographyV2)
+        prefs = { ...prefs, typographyV2: typographyOverrideSchema.parse(prefs.typographyV2) };
+      return tauriInvoke("prefs_save_typography", { prefs });
+    },
     async getBookTypography(bookId) {
       const pending = typographyWrites.get(bookId);
       if (pending) await pending.catch(() => null);
@@ -2804,7 +2850,13 @@ function createTauriClientAdapter(): ClientPort {
     saveReadingProgress: (params) => tauriInvoke("reader_save_progress", { params }),
     searchFullText: (query, bookId) => tauriInvoke("reader_search_fts", { query, bookId }),
     listMarks: (bookId) => tauriInvoke("reader_list_marks", { bookId }),
-    upsertMark: (mark) => tauriInvoke("reader_upsert_mark", { mark }),
+    upsertMark: (input) => {
+      const mark =
+        input.customColor === undefined
+          ? input
+          : { ...input, customColor: normalizeCustomMarkColor(input.customColor) };
+      return tauriInvoke("reader_upsert_mark", { mark });
+    },
     deleteMark: (markId, partition) => tauriInvoke("reader_delete_mark", { markId, partition }),
     listBookmarks: async (bookId) =>
       (await tauriInvoke<ReaderBookmark[]>("reader_list_bookmarks", { bookId })).map(

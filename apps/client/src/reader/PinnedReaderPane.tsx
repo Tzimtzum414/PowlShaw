@@ -16,8 +16,8 @@ export function useCanPinReaderPane(surface: RefObject<HTMLElement | null>) {
     const root = surface.current;
     if (!root) return;
     const measure = () => {
-      const width = window.innerWidth;
-      const pane = Math.min(384, Math.max(300, width * 0.3));
+      const width = root.clientWidth;
+      const pane = Math.min(384, Math.max(300, window.innerWidth * 0.3));
       setAllowed(width >= 1024 && root.clientWidth - pane >= 600);
     };
     measure();

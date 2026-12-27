@@ -1,10 +1,13 @@
 import { useCallback, useMemo, useRef, useState, type RefObject } from "react";
+import { mergeTypographyOverrides } from "@powlshaw/contracts";
 import type { ClientPort } from "@/ports/client-port";
 import type {
   BookTypographyOverride,
+  BookTypographyPatch,
   CustomReadingFont,
   ReaderTypographyPrefs,
 } from "@/ports/types";
+import { applyBookTypographyPatch } from "./bookTypography";
 import { READING_FONT_PRESETS } from "./v3-tokens";
 
 type Override = BookTypographyOverride | null;
@@ -12,13 +15,23 @@ type Session = {
   bookId: string;
   generation: number;
   confirmed: Override;
-  pending: Override[];
+  pending: (BookTypographyPatch | null)[];
 };
 
-function mergeTypography(global: ReaderTypographyPrefs, book: Override): ReaderTypographyPrefs {
+export function mergeTypography(
+  global: ReaderTypographyPrefs,
+  book: Override,
+): ReaderTypographyPrefs {
   if (!book) return global;
+  const extra = mergeTypographyOverrides(
+    global.typographyV2 ?? { version: 2 },
+    book.typographyV2 ?? { version: 2 },
+  );
+  if (book.spreadColumns !== undefined && !book.typographyV2?.layout?.columns)
+    extra.layout = { ...extra.layout, columns: book.spreadColumns === 2 ? "double" : "single" };
   return {
     ...global,
+    typographyV2: extra,
     fontKey: book.fontFamily ?? global.fontKey,
     usePublisherStyles: book.usePublisherStyles ?? global.usePublisherStyles,
     fontSizePx: book.fontSizePx ?? global.fontSizePx,
@@ -32,10 +45,7 @@ function mergeTypography(global: ReaderTypographyPrefs, book: Override): ReaderT
 }
 
 function preview(session: Session) {
-  return session.pending.reduce<Override>(
-    (current, patch) => (patch === null ? null : { ...current, ...patch }),
-    session.confirmed,
-  );
+  return session.pending.reduce<Override>(applyBookTypographyPatch, session.confirmed);
 }
 
 export function useBookTypography(
@@ -113,7 +123,7 @@ export function useBookTypography(
 
   const session = state?.session;
   const patchBookTypography = useCallback(
-    async (patch: Override) => {
+    async (patch: BookTypographyPatch | null) => {
       if (!session || session !== current.current) return;
       const { bookId } = session;
       const valid = () => session.generation === generation.current && !denied.current.has(bookId);

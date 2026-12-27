@@ -252,6 +252,7 @@ function ComicPageImage({
         key={`${page.key}-${attempt}`}
         src={src}
         alt={page.title || `第 ${index + 1} 页`}
+        data-reader-image={strip ? undefined : "comic"}
         draggable={false}
         decoding="async"
         loading={strip && !eager ? "lazy" : "eager"}

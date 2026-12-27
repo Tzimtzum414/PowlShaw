@@ -12,6 +12,7 @@ pub use library::review::{
 };
 pub use library::{
     RestoreReport, TABLES, restore_library, restore_library_report, typography_defaults,
+    valid_typography_v2,
 };
 use ps_migration::{Candidate, Decision, LegacyDemoFilter};
 use rusqlite::{Connection, OptionalExtension, params};

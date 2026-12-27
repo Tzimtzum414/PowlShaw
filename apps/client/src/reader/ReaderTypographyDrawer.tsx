@@ -1,4 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { mergeTypographyOverrides } from "@powlshaw/contracts";
+import { readerColumns } from "./readerAnchor";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
 import { fontImportNotice, importFontFiles, isTauriRuntime } from "@/ports/client-port";
 import {
@@ -67,9 +69,11 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
     writingDirection,
     pageTurnMode,
     twoColumnDesktop,
+    typographyV2,
     ...global
   } = patch;
   const book: BookTypographyOverride = {
+    ...(typographyV2 && { typographyV2 }),
     ...(fontKey !== undefined || usePublisherStyles !== undefined
       ? {
           fontFamily: fontKey ?? reader.prefs.fontKey,
@@ -120,6 +124,17 @@ function LayoutOptions({
   comicDisplay,
 }: Pick<Props, "reader" | "direction" | "setDirection" | "comicDisplay">) {
   const { prefs, onUpdatePrefs: update } = reader;
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    if (direction) return;
+    const frame = document.querySelector(".ps-work-frame, .reader-frame");
+    if (!frame) return;
+    const read = () => setNarrow(frame.hasAttribute("data-columns-narrow"));
+    read();
+    const observer = new MutationObserver(read);
+    observer.observe(frame, { attributes: true, attributeFilter: ["data-columns-narrow"] });
+    return () => observer.disconnect();
+  }, [direction]);
   const vertical = !direction && prefs.writingDirection === "vertical-rl";
   return (
     <>
@@ -213,12 +228,38 @@ function LayoutOptions({
               }
             />
             {!vertical && prefs.pageTurnMode !== "scroll" && (
-              <WarmSwitch
-                className={flatRowClass}
-                label="宽屏双栏"
-                checked={prefs.twoColumnDesktop}
-                onCheckedChange={(twoColumnDesktop) => update({ twoColumnDesktop })}
-              />
+              <>
+                <div className={flatRowClass} role="group" aria-label="宽屏双栏">
+                  {(
+                    [
+                      ["auto", "自动"],
+                      ["single", "单栏"],
+                      ["double", "双栏"],
+                    ] as const
+                  ).map(([columns, label]) => (
+                    <button
+                      type="button"
+                      key={columns}
+                      className={flatChoiceButton}
+                      aria-pressed={readerColumns(prefs) === columns}
+                      onClick={() =>
+                        update({
+                          twoColumnDesktop: columns !== "single",
+                          typographyV2: mergeTypographyOverrides(
+                            reader.bookTypographyOverride != null
+                              ? { version: 2 }
+                              : (prefs.typographyV2 ?? { version: 2 }),
+                            { version: 2, layout: { columns } },
+                          ),
+                        })
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {narrow && <p className="ps-ui-label">当前可用宽度不足，暂时使用单栏。</p>}
+              </>
             )}
             {reader.onUpdateBookTypography && <p className="ps-ui-label">所有书共用</p>}
             <WarmSwitch

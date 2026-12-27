@@ -1111,9 +1111,12 @@ function FinisBookplate(props: FinisBookplateModalProps) {
 export function ImageLightbox({
   src,
   alt,
+  initialScale = 1,
   onClose,
-}: Readonly<{ src: string | null; alt?: string; onClose: () => void }>) {
-  const [scale, setScale] = useState(1);
+}: Readonly<{ src: string | null; alt?: string; initialScale?: number; onClose: () => void }>) {
+  const [scale, setScale] = useState(initialScale);
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const pinch = useRef<{ distance: number; scale: number } | null>(null);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{
     pointerId: number;
@@ -1146,6 +1149,8 @@ export function ImageLightbox({
   }, [src]);
   useLayoutEffect(() => {
     if (!src) {
+      pointers.current.clear();
+      pinch.current = null;
       setScale(1);
       setOffset({ x: 0, y: 0 });
       dragRef.current = null;
@@ -1179,9 +1184,20 @@ export function ImageLightbox({
     event.preventDefault();
     updateScale(scale - event.deltaY * 0.002);
   };
-  const onPointerDown = (event: ReactPointerEvent<HTMLImageElement>) => {
-    if (!event.isPrimary || scale <= 1 || dragRef.current) return;
+  function distance() {
+    const [a, b] = pointers.current.values();
+    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  }
+  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || pointers.current.size >= 2) return;
     event.currentTarget.setPointerCapture(event.pointerId);
+    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.current.size === 2) {
+      dragRef.current = null;
+      pinch.current = { distance: Math.max(1, distance()), scale };
+      return;
+    }
+    if (scale <= 1) return;
     dragRef.current = {
       pointerId: event.pointerId,
       x: event.clientX,
@@ -1190,7 +1206,13 @@ export function ImageLightbox({
       oy: offset.y,
     };
   };
-  const onPointerMove = (event: ReactPointerEvent<HTMLImageElement>) => {
+  const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!pointers.current.has(event.pointerId)) return;
+    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pinch.current) {
+      updateScale((pinch.current.scale * distance()) / pinch.current.distance);
+      return;
+    }
     const start = dragRef.current;
     if (!start || start.pointerId !== event.pointerId) return;
     setOffset(
@@ -1200,7 +1222,9 @@ export function ImageLightbox({
       ),
     );
   };
-  const onPointerUp = (event: ReactPointerEvent<HTMLImageElement>) => {
+  const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    pointers.current.delete(event.pointerId);
+    if (pointers.current.size < 2) pinch.current = null;
     if (dragRef.current?.pointerId !== event.pointerId) return;
     dragRef.current = null;
   };
@@ -1261,7 +1285,12 @@ export function ImageLightbox({
       </div>
       <div
         ref={viewportRef}
-        className="flex flex-1 items-center justify-center overflow-hidden p-4"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+        onLostPointerCapture={onPointerUp}
+        className="flex flex-1 touch-none items-center justify-center overflow-hidden p-4"
         onWheel={onWheel}
         onDoubleClick={() => {
           updateScale(scale > 1 ? 1 : 2);
@@ -1272,16 +1301,10 @@ export function ImageLightbox({
           src={src}
           alt={alt || "插图"}
           draggable={false}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
-          onLostPointerCapture={onPointerUp}
           onLoad={() => setOffset((value) => clampOffset(value, scale))}
           className="max-h-full max-w-full select-none object-contain"
           style={{
             transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
-            touchAction: scale > 1 ? "none" : "auto",
           }}
         />
       </div>

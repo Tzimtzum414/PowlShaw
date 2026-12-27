@@ -604,6 +604,12 @@ fn normalize_publication(mark: &mut V) {
     }
 }
 
+fn custom_color(value: &V) -> Option<String> {
+    let hex = value.as_str()?.strip_prefix('#')?;
+    (hex.len() == 6 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("#{}", hex.to_ascii_uppercase()))
+}
+
 fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
     let mut items = Vec::new();
     let mut st=p.db.prepare("SELECT m.id,m.book_id,coalesce(b.title,''),coalesce(b.author,''),m.locator_json,m.quote,m.note,m.color,m.style,m.visibility,m.anchor_state,m.origin_label,strftime('%Y-%m-%dT%H:%M:%fZ',m.updated_at/1000.0,'unixepoch') FROM marks m LEFT JOIN local_books b ON b.id=m.book_id WHERE m.owned=1 AND m.state='active' AND (?1 IS NULL OR m.book_id=?1) ORDER BY m.updated_at DESC")?;
@@ -612,6 +618,9 @@ fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
         let s = |i| r.get::<_, String>(i).unwrap_or_default();
         let loc = serde_json::from_str::<V>(&s(4)).unwrap_or_default();
         let mut v = json!({"id":s(0),"bookId":r.get::<_,Option<String>>(1)?,"bookTitle":s(2),"bookAuthor":s(3),"chapterIndex":0,"chapterKey":"","chapterTitle":"","paragraphIndex":0,"startUtf16":0,"endUtf16":0,"exact":s(5),"prefix":"","suffix":"","note":s(6),"color":s(7),"style":s(8),"visibility":s(9),"anchorState":if s(10)=="anchored"{"attached".into()}else{s(10)},"originLabel":s(11),"createdAt":s(12),"updatedAt":s(12)});
+        if let Some(color) = custom_color(&loc["customColor"]) {
+            v["customColor"] = json!(color);
+        }
         for k in [
             "chapterIndex",
             "chapterKey",
@@ -769,6 +778,9 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
             };
             if !m["createdAt"].is_string() {
                 m["createdAt"] = json!(now())
+            }
+            if let Some(color) = m.get("customColor") {
+                m["customColor"] = json!(custom_color(color).context("invalid mark color")?);
             }
             normalize_publication(&mut m);
             let state = match m["anchorState"].as_str() {
@@ -1008,7 +1020,11 @@ mod tests {
         assert_eq!(mark["visibility"], "public");
         assert!(mark.get("publicationStatus").is_none());
         mark["exact"] = json!(format!("{}\u{20000}", "x".repeat(999)));
+        mark["customColor"] = json!("url(x)");
+        assert!(execute(&c, "reader_upsert_mark", &json!({"mark":mark})).is_err());
+        mark["customColor"] = json!("#aa01b2");
         let saved = execute(&c, "reader_upsert_mark", &json!({"mark":mark}))?;
+        assert_eq!(saved["customColor"], "#AA01B2");
         assert_eq!(saved["visibility"], "private_self");
         assert_eq!(saved["publicationStatus"], "unpublished");
         let persisted: bool = p.db.query_row(

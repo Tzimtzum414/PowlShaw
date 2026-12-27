@@ -10,6 +10,7 @@ use tauri::AppHandle;
 
 #[path = "book_tools.rs"]
 mod book_tools;
+use book_tools::typography_v2;
 
 pub struct Client {
     pub personal: Partition,
@@ -347,11 +348,29 @@ impl Client {
             }
             "prefs_get_appearance" | "prefs_get_typography" => {
                 let key = &name[10..];
-                get(p, key, defaults(key))
+                let mut fallback = defaults(key);
+                if key == "typography" {
+                    fallback["typographyV2"] = json!({"version":2,"layout":{"columns":"auto"}});
+                }
+                let mut prefs = get(p, key, fallback)?;
+                if key == "typography" {
+                    let extra = typography_v2(p, "global", "reader", None)?;
+                    if ps_sync_byos::valid_typography_v2(&extra) {
+                        prefs["typographyV2"] = extra;
+                    }
+                }
+                Ok(prefs)
             }
             "prefs_save_appearance" | "prefs_save_typography" => {
                 let key = &name[11..];
+                let tx = p.db.unchecked_transaction()?;
+                if key == "typography"
+                    && let Some(extra) = a["prefs"].get("typographyV2")
+                {
+                    typography_v2(p, "global", "reader", Some(extra))?;
+                }
                 set(p, key, &settings(key, &a["prefs"]))?;
+                tx.commit()?;
                 Ok(null)
             }
             "prefs_get_book_typography" => self.book_typography(book, None),

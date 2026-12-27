@@ -1,4 +1,6 @@
 import { verifiedSpans } from "./mark-ranges";
+import type { ReaderColumns } from "@powlshaw/contracts";
+import type { ReaderTypographyPrefs, ReaderChapter } from "@/ports/types";
 import type { MarkSpan } from "@/ports/types";
 export interface ReaderPosition {
   chapterIndex: number;
@@ -65,13 +67,60 @@ type Mark = Required<
   endUtf16?: number;
 };
 
+export function readerColumns(prefs: ReaderTypographyPrefs): ReaderColumns {
+  return prefs.typographyV2?.layout?.columns ?? (prefs.twoColumnDesktop ? "double" : "single");
+}
+
+export function isStandaloneImage(chapter: Pick<ReaderChapter, "paragraphs">) {
+  const [first] = chapter.paragraphs;
+  return (
+    chapter.paragraphs.length === 1 &&
+    !!first?.imageUrl &&
+    !first.text.trim() &&
+    !first.footnotes?.length
+  );
+}
+
+// Width is the frame content box after safe areas, page margins and any pinned pane.
 export function canUseReaderSpread(
   width: number,
-  enabled: boolean,
-  vertical: boolean,
-  overflow: boolean,
+  columns: ReaderColumns,
+  fontSize: number,
+  gap: number,
+  annotationWidth = 0,
 ) {
-  return enabled && !vertical && overflow && width >= 760;
+  if (columns === "single" || !(fontSize > 0)) return false;
+  const minimum =
+    columns === "double" ? Math.max(260, 15 * fontSize) : Math.max(320, 18 * fontSize);
+  return (width - gap) / 2 - annotationWidth >= minimum;
+}
+
+export function measureReaderSpread(
+  frame: HTMLElement,
+  content: HTMLElement,
+  mode: ReaderColumns,
+  paged: boolean,
+  gap: number,
+  width = frame.clientWidth,
+) {
+  const fontSize = parseFloat(getComputedStyle(content).fontSize);
+  const bubble = content.querySelector<HTMLElement>(".reader-inline-bubble");
+  const reserved = bubble
+    ? bubble.offsetWidth + (parseFloat(getComputedStyle(bubble).marginInlineStart) || 0)
+    : 0;
+  const eligible = paged && !frame.hasAttribute("data-full-image");
+  let fits = canUseReaderSpread(width, mode, fontSize, gap, reserved);
+  if (eligible && fits) {
+    frame.dataset.spread = "true";
+    // A library frame can still be capped by its spread max-width.
+    if (frame.clientWidth < width)
+      fits = canUseReaderSpread(frame.clientWidth, mode, fontSize, gap, reserved);
+  }
+  const spread = eligible && fits;
+  if (!spread) delete frame.dataset.spread;
+  frame.toggleAttribute("data-columns-narrow", eligible && mode === "double" && !fits);
+  delete frame.dataset.balanced;
+  return spread;
 }
 
 export type NoteJumpTarget =

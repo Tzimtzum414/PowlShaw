@@ -285,6 +285,9 @@ fn snapshot_row(
     Ok(())
 }
 
+mod typography;
+pub use typography::valid_typography_v2;
+
 pub fn typography_defaults() -> Value {
     json!({
         "fontSizePx":18,"lineHeight":1.85,"marginPreset":"standard","fontKey":"default",
@@ -387,6 +390,7 @@ fn typography_row(db: &Connection) -> Result<Option<Value>> {
 fn normalize(table: &str, row: &mut Value) -> bool {
     match table {
         "marks" => row["owned"] == 1,
+        "preferences" if row["key"] == "typography.v2" => typography::portable(row),
         "preferences" => row["key"] != "golden_metadata" && !is_typography(row),
         "local_books" => {
             if row["availability"] == "quarantine" || row["status"] == "taken_down" {
@@ -610,6 +614,13 @@ fn current(db: &Connection, op: &Operation, cols: &[String]) -> Result<Option<Va
 
 fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Result<()> {
     let table = &op.table;
+    if table == "preferences" && op.row["key"] == "typography.v2" {
+        let mut row = op.row.clone();
+        ensure!(
+            typography::portable(&mut row) && row == op.row,
+            "invalid portable typography v2"
+        );
+    }
     if table == "preferences" && is_typography(&op.row) {
         ensure!(!op.deleted());
         let input = serde_json::from_str(op.row["value_json"].as_str().context("typography")?)?;

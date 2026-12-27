@@ -24,7 +24,8 @@ import {
 } from "./ReaderSelection";
 import { useMarkShift } from "./mark-shift";
 import { projectMarks, sliceParagraphWithMarks } from "./mark-ranges";
-import { columnGap, useReaderLayout } from "./useReaderLayout";
+import { isStandaloneImage } from "./readerAnchor";
+import { useReaderLayout } from "./useReaderLayout";
 import {
   InlineNote,
   type InlineFootnote,
@@ -274,13 +275,14 @@ const Paragraph = memo(function Paragraph({
         <button
           type="button"
           className="reader-figure"
+          data-reader-image="illustration"
           aria-label={para.imageAlt || "查看插图"}
           onClick={(event) => {
             event.currentTarget.focus({ preventScroll: true });
             onImage(image, para.imageAlt ?? "");
           }}
         >
-          <img src={image} alt={para.imageAlt ?? ""} />
+          <img draggable={false} src={image} alt={para.imageAlt ?? ""} />
         </button>
       )}
       <Line
@@ -593,7 +595,7 @@ function ReadyReaderCanvas({
     viewport,
     onPositionChange,
     onPrefetch,
-    typography: `${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
+    typography: `${book.hideAnnotations}:${reader.coReadingBubbles.length}:${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
   });
   const showFinis = readable && atChapterEnd && !hudVisible && !obstructed;
   useMarkShift(track, fontFamily);
@@ -721,6 +723,9 @@ function ReadyReaderCanvas({
     return () => observer.disconnect();
   }, [chapter.key, onSelectionInvalidated, track]);
 
+  // Decide per chapter, including FIXED_EPUB. Mixed pages retain text and anchors.
+  const fullImage = paged && isStandaloneImage(chapter) && !bubbles.length;
+  const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
   const margin = { compact: 18, standard: 26, wide: 40 }[prefs.marginPreset];
   const tx = Number.isFinite(layout.page * layout.stride) ? -layout.page * layout.stride : 0;
   const style = {
@@ -767,6 +772,7 @@ function ReadyReaderCanvas({
       <div
         ref={frame}
         className="reader-frame ps-no-scrollbar"
+        data-full-image={fullImage || undefined}
         data-mode={paged ? "paged" : vertical ? "vertical" : "scroll"}
       >
         <div className="reader-measure">
@@ -785,7 +791,7 @@ function ReadyReaderCanvas({
                 : {}),
             }}
           >
-            {!heading && (
+            {!heading && !fullImage && (
               <h1 className="reader-chapter-title" style={readerTextStyle}>
                 {chapter.title || book.title}
               </h1>

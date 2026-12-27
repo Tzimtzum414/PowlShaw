@@ -77,6 +77,12 @@ export interface NightPaper {
   readonly salonText: string;
 }
 
+export type CustomMarkColor = `#${string}`;
+export function normalizeCustomMarkColor(value: unknown): CustomMarkColor {
+  if (typeof value !== "string" || !/^#[0-9a-fA-F]{6}$/.test(value))
+    throw new Error("标注颜色无效");
+  return value.toUpperCase() as CustomMarkColor;
+}
 export type MarkColor = "red" | "green" | "yellow" | "gray";
 
 // Reproduce the web verifier's sRGB → OKLab → quantized sRGB pipeline.

@@ -494,6 +494,7 @@ function LibraryReaderSession(props: Props) {
   }, [frame, layout.paged, blocked, work]);
 
   const inputs = useReaderInputs({
+    zoomImage: (src, alt) => setMedia({ src, alt, initialScale: 2 }),
     ownerDialog: dialog,
     rtl: layout.vertical,
     blocked: blocked || busy,
@@ -581,7 +582,6 @@ function LibraryReaderSession(props: Props) {
               inert={blocked}
               data-mode={layout.vertical ? "vertical" : layout.paged ? "paged" : "scroll"}
               data-meta-visible={prefs.showHeaderFooterMeta ? "true" : "false"}
-              data-spread={(layout.paged && prefs.twoColumnDesktop) || undefined}
               data-motion={prefs.pageTurnMode}
               style={{ "--leaf-gap": pages.gap + "px" } as CSSProperties}
             >

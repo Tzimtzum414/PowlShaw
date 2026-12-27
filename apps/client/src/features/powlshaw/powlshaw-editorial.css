@@ -1508,14 +1508,15 @@
     box-shadow: var(--ps-shadow-float);
   }
 }
-@media (min-width: 1024px) {
-  .ps-work-canvas[data-spread] .ps-work-frame {
-    max-width: min(84em, 1380px);
-  }
-  .ps-work-canvas[data-spread] .ps-work-leaf {
-    column-count: 2;
-    column-rule: 1px solid var(--border-hair);
-  }
+.ps-work-canvas .ps-work-frame[data-spread] {
+  max-width: max(min(84em, 1380px), calc(36em + var(--leaf-gap)));
+}
+.ps-work-canvas .ps-work-frame[data-spread] .ps-work-leaf {
+  column-count: 2;
+  column-rule: 1px solid var(--border-hair);
+}
+.ps-work-canvas .ps-work-frame[data-balanced] .ps-work-leaf {
+  column-fill: balance;
 }
 @media (pointer: coarse) {
   .ps-editorial-chip {

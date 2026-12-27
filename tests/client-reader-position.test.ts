@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   canUseReaderSpread,
+  isStandaloneImage,
+  measureReaderSpread,
+  readerColumns,
   captureReadingAnchor,
   jumpToReaderLocation,
   placeReaderPosition,
@@ -65,14 +68,63 @@ describe("reader note destinations", () => {
 });
 
 describe("reader frame geometry", () => {
-  it("uses the remaining width after pinning the pane", () => {
-    expect(canUseReaderSpread(1024, true, false, true)).toBe(true);
-    expect(canUseReaderSpread(1024 - 340, true, false, true)).toBe(false);
-    expect(canUseReaderSpread(759, true, false, true)).toBe(false);
-    expect(canUseReaderSpread(1100 - 340, true, false, true)).toBe(true);
-    expect(canUseReaderSpread(1280, true, true, true)).toBe(false);
-    expect(canUseReaderSpread(1280, true, false, false)).toBe(false);
-    expect(canUseReaderSpread(1280, false, false, true)).toBe(false);
+  it("uses the measured font, gap and remaining width even in a short chapter", () => {
+    expect(canUseReaderSpread(1280, "single", 18, 56)).toBe(false);
+    expect(canUseReaderSpread(595, "double", 18, 56)).toBe(false);
+    expect(canUseReaderSpread(596, "double", 18, 56)).toBe(true);
+    expect(canUseReaderSpread(759, "double", 18, 56)).toBe(true);
+    expect(canUseReaderSpread(759, "auto", 22, 40)).toBe(false);
+    expect(canUseReaderSpread(760, "auto", 20, 40)).toBe(true);
+    expect(canUseReaderSpread(760, "auto", 20, 40, 22)).toBe(false);
+    expect(canUseReaderSpread(576, "double", 12, 56)).toBe(true);
+    expect(canUseReaderSpread(695, "auto", 12, 56)).toBe(false);
+  });
+  it("switches both library and main frames back when the pinned pane closes", () => {
+    vi.stubGlobal("getComputedStyle", () => ({ fontSize: "20px", marginInlineStart: "5px" }));
+    const flags = new Set<string>();
+    const frame = {
+      clientWidth: 1024,
+      dataset: {},
+      hasAttribute: (name: string) => flags.has(name),
+      toggleAttribute: (name: string, add: boolean) => (add ? flags.add(name) : flags.delete(name)),
+    } as unknown as HTMLElement;
+    const content = { querySelector: () => null } as unknown as HTMLElement;
+    const prefs = { twoColumnDesktop: true } as Parameters<typeof readerColumns>[0];
+    expect(readerColumns(prefs)).toBe("double");
+    expect(readerColumns({ ...prefs, twoColumnDesktop: false })).toBe("single");
+    for (const width of [1024, 1024 - 340 - 52, 1024]) {
+      expect(measureReaderSpread(frame, content, readerColumns(prefs), true, 56, width)).toBe(
+        width === 1024,
+      );
+      expect(flags.has("data-columns-narrow")).toBe(width !== 1024);
+    }
+    expect(measureReaderSpread(frame, content, "double", false, 56, 1024)).toBe(false);
+    flags.add("data-full-image");
+    expect(measureReaderSpread(frame, content, "double", true, 56, 1024)).toBe(false);
+  });
+  it("measures the library before its single-column cap, then checks the actual spread width", () => {
+    vi.stubGlobal("getComputedStyle", () => ({ fontSize: "22px", marginInlineStart: "6px" }));
+    const dataset: Record<string, string> = {};
+    const frame = {
+      dataset,
+      get clientWidth() {
+        return dataset.spread ? 900 : 760;
+      },
+      hasAttribute: () => false,
+      toggleAttribute: () => {},
+    } as unknown as HTMLElement;
+    const content = { querySelector: () => null } as unknown as HTMLElement;
+    expect(measureReaderSpread(frame, content, "auto", true, 56, 950)).toBe(true);
+    expect(dataset.spread).toBe("true");
+    const annotated = { querySelector: () => ({ offsetWidth: 22 }) } as unknown as HTMLElement;
+    expect(measureReaderSpread(frame, annotated, "auto", true, 56, 950)).toBe(false);
+    expect(dataset.spread).toBeUndefined();
+  });
+  it("isolates covers without converting mixed fixed-layout pages to comics", () => {
+    const cover = { index: 0, id: "cover", text: "", imageUrl: "book:cover" };
+    expect(isStandaloneImage({ paragraphs: [cover] })).toBe(true);
+    expect(isStandaloneImage({ paragraphs: [cover, cover] })).toBe(false);
+    expect(isStandaloneImage({ paragraphs: [{ ...cover, text: "caption" }] })).toBe(false);
   });
 
   it("restores a visible character across text nodes, then maps it to a translated page", () => {

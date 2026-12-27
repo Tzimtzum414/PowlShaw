@@ -452,6 +452,7 @@ export function App() {
     hideStatusBar: false,
   });
   const volumeTurnBlockedRef = useRef(false);
+  const savedTypography = useRef(DEFAULT_TYPOGRAPHY_PREFS);
   const typographySaveRef = useRef({ sequence: 0, readGeneration: 0, chain: Promise.resolve() });
   const appearanceSaveRef = useRef({ sequence: 0, readGeneration: 0, chain: Promise.resolve() });
   const appLockSaveRef = useRef({ readGeneration: 0, chain: Promise.resolve() });
@@ -1143,7 +1144,14 @@ export function App() {
       // Local preferences and the lock must not wait for session verification.
       const results = await Promise.allSettled([
         readSetting(appearanceSaveRef.current, () => port.getAppearancePrefs(), setAppearance),
-        readSetting(typographySaveRef.current, () => port.getTypographyPrefs(), setTypography),
+        readSetting(
+          typographySaveRef.current,
+          () => port.getTypographyPrefs(),
+          (value) => {
+            savedTypography.current = value;
+            setTypography(value);
+          },
+        ),
         Promise.all([
           refreshWatchRoots(),
           launch ? undefined : refreshPartition(),
@@ -2269,8 +2277,10 @@ export function App() {
           if (sequence !== typographySaveRef.current.sequence) return;
           try {
             await port.saveTypographyPrefs(next);
+            savedTypography.current = next;
           } catch {
             if (sequence === typographySaveRef.current.sequence) {
+              setTypography(savedTypography.current);
               notify("阅读设置保存失败，请重试", "error");
             }
           }

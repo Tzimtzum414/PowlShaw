@@ -40,7 +40,110 @@ fn validate_typography(patch: &V) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn typography_v2(p: &Partition, kind: &str, id: &str, patch: Option<&V>) -> Result<V> {
+    let raw = p.db.query_row(
+        "SELECT value_json FROM preferences WHERE target_kind=? AND target_id=? AND key='typography.v2'",
+        params![kind,id], |r|r.get::<_,String>(0)
+    ).optional()?;
+    let stored: V = raw
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()?
+        .unwrap_or_default();
+    let Some(patch) = patch else {
+        return Ok(stored);
+    };
+    ensure!(
+        stored.is_null() || ps_sync_byos::valid_typography_v2(&stored),
+        "unsupported typography version"
+    );
+    ensure!(
+        ps_sync_byos::valid_typography_v2(patch),
+        "invalid typography v2"
+    );
+    let data: String = p.db.query_row(
+        "INSERT INTO preferences(target_kind,target_id,key,value_json)
+         VALUES(?,?,'typography.v2',?)
+         ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET
+         value_json=CASE WHEN excluded.target_kind='global' THEN excluded.value_json
+                         ELSE json_patch(preferences.value_json,excluded.value_json) END,
+         revision=preferences.revision+1 RETURNING value_json",
+        params![kind, id, patch.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&data)?)
+}
+
+// Only known leaves can be reset. Never interpolate incoming keys into SQL.
+fn reset_field(p: &Partition, book: &str, key: &str) -> Result<()> {
+    let (section, legacy) = match key {
+        "family" => ("font", Some("fontFamily")),
+        "publisherMode" => ("font", Some("usePublisherStyles")),
+        "size" => ("font", Some("fontSizePx")),
+        "weight" => ("font", None),
+        "lineHeight" => ("paragraph", Some("lineHeight")),
+        "paragraphBefore" | "paragraphAfter" | "letterSpacing" | "wordSpacing"
+        | "firstLineIndent" | "textAlign" => ("paragraph", None),
+        "columns" => ("layout", Some("spreadColumns")),
+        "writingDirection" => ("layout", Some("layoutMode")),
+        "maxLineWidth" | "columnGap" => ("layout", None),
+        "left" | "right" | "top" | "bottom" => ("layout.margins", None),
+        "turnMode" => ("navigation", Some("pageTurnAnimation")),
+        "motionSpeed" => ("navigation", None),
+        _ => anyhow::bail!("unknown typography field"),
+    };
+    let stored = typography_v2(p, "book", book, None)?;
+    ensure!(
+        stored.is_null() || ps_sync_byos::valid_typography_v2(&stored),
+        "unsupported typography version"
+    );
+    let remove = |version: &str, path: String| {
+        p.db.execute(
+            "UPDATE preferences SET value_json=json_remove(value_json,?), revision=revision+1
+  WHERE target_kind='book' AND target_id=? AND key=?",
+            params![path, book, version],
+        )
+    };
+    remove("typography.v2", format!("$.{section}.{key}"))?;
+    if let Some(field) = legacy {
+        remove("typography.v1", format!("$.{field}"))?;
+    }
+    Ok(())
+}
+
 fn typography(p: &Partition, book: &str, patch: Option<&V>) -> Result<V> {
+    let mut legacy = patch.cloned();
+    if let Some(field) = legacy
+        .as_mut()
+        .and_then(V::as_object_mut)
+        .and_then(|o| o.remove("resetField"))
+    {
+        reset_field(p, book, field.as_str().context("typography field")?)?;
+    }
+    let edits = legacy
+        .as_mut()
+        .and_then(V::as_object_mut)
+        .and_then(|o| o.remove("typographyV2"));
+    if patch.is_some_and(V::is_null) {
+        // Preferences sync puts, not deletes. Publish an empty sparse override
+        // so peers also forget v2 fields without changing unrelated keys.
+        let stored = typography_v2(p, "book", book, None)?;
+        if ps_sync_byos::valid_typography_v2(&stored) {
+            p.db.execute(
+                "UPDATE preferences SET value_json=?,revision=revision+1
+               WHERE target_kind='book' AND target_id=? AND key='typography.v2'",
+                params![json!({"version":2}).to_string(), book],
+            )?;
+        }
+    }
+    let mut prefs = legacy_typography(p, book, legacy.as_ref())?;
+    let extra = typography_v2(p, "book", book, edits.as_ref())?;
+    if ps_sync_byos::valid_typography_v2(&extra) && extra != json!({"version":2}) {
+        prefs["typographyV2"] = extra;
+    }
+    Ok(prefs)
+}
+
+fn legacy_typography(p: &Partition, book: &str, patch: Option<&V>) -> Result<V> {
     let Some(patch) = patch else {
         let stored: Option<String> =
             p.db.query_row(
@@ -57,7 +160,9 @@ fn typography(p: &Partition, book: &str, patch: Option<&V>) -> Result<V> {
     };
     if patch.is_null() {
         p.db.execute(
-            "DELETE FROM preferences WHERE target_kind='book' AND target_id=? AND key='typography.v1'",
+            // A JSON null is a portable opt-out, distinct from the enabled empty object.
+            "UPDATE preferences SET value_json='null',revision=revision+1
+             WHERE target_kind='book' AND target_id=? AND key='typography.v1'",
             [book],
         )?;
         return Ok(V::Null);
@@ -397,6 +502,44 @@ mod tests {
     }
 
     #[test]
+    fn book_typography_reset_and_reenable_survive_cloud_replay() -> Result<()> {
+        use ps_sync_byos::{Journal, Segment};
+        let root = tempfile::tempdir()?;
+        let a = Partition::open(&root.path().join("a"), "device")?;
+        let b = Partition::open(&root.path().join("b"), "device")?;
+        super::super::prepare(&a)?;
+        super::super::prepare(&b)?;
+        let local = Journal::open(&a.db)?;
+        let peer = Journal::open(&b.db)?;
+        a.db.execute_batch(
+            "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+            VALUES('b','local','book','test','TXT',1)",
+        )?;
+        let initial = json!({"fontSizePx":21,"spreadColumns":2,"typographyV2":{"version":2,"layout":{"columns":"double"}}});
+        let mut previous = None;
+        for (i, patch) in [initial, V::Null, json!({}), json!({"lineHeight":1.7})]
+            .into_iter()
+            .enumerate()
+        {
+            let saved = typography(&a, "b", Some(&patch))?;
+            assert_eq!(saved, patch);
+            local.capture_local()?;
+            let segment = Segment::new(
+                "a",
+                1,
+                (i + 1) as u64,
+                previous.as_deref(),
+                &local.versions()?,
+            )?;
+            previous = Some(segment.digest());
+            peer.replay(&segment.path, &segment.bytes)?;
+            peer.apply_cloud()?;
+            assert_eq!(typography(&b, "b", None)?, patch);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn account_settings_and_wishes_obey_reading_access() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().to_owned();
@@ -435,11 +578,40 @@ mod tests {
             c.book_typography("b", None)?,
             json!({"fontSizePx":20,"layoutMode":"vertical-rl"})
         );
+        c.book_typography(
+            "b",
+            Some(&json!({"typographyV2":{"version":2,"layout":{"margins":{"right":12}}}})),
+        )?;
+        c.book_typography(
+            "b",
+            Some(&json!({"typographyV2":{"version":2,"layout":{"columns":"auto"}}})),
+        )?;
+        let saved = c.book_typography("b", Some(&json!({"lineHeight":1.8})))?;
+        assert_eq!(
+            saved["typographyV2"],
+            json!({"version":2,"layout":{"columns":"auto","margins":{"right":12}}})
+        );
+        assert!(
+            c.book_typography(
+                "b",
+                Some(&json!({"typographyV2":{"version":2,"layout":{"columns":"triple"}}}))
+            )
+            .is_err()
+        );
+        c.book_typography("b", Some(&json!({"spreadColumns":2})))?;
+        let reset = c.book_typography("b", Some(&json!({"resetField":"columns"})))?;
+        assert!(reset.get("spreadColumns").is_none());
+        assert!(reset["typographyV2"]["layout"].get("columns").is_none());
+        assert_eq!(reset["typographyV2"]["layout"]["margins"]["right"], 12);
         // Simulate a denial after each SQL mutation but before the final check.
         let original = c.book_typography("b", None)?;
-        for (event, patch) in [("UPDATE", json!({"fontSizePx":21})), ("DELETE", V::Null)] {
+        for (key, patch) in [
+            ("typography.v1", json!({"fontSizePx":21})),
+            ("typography.v1", V::Null),
+            ("typography.v2", V::Null),
+        ] {
             p.db.execute_batch(&format!(
-                "CREATE TEMP TRIGGER deny_patch AFTER {event} ON preferences BEGIN
+                "CREATE TEMP TRIGGER deny_patch AFTER UPDATE ON preferences WHEN NEW.key='{key}' BEGIN
                     INSERT INTO denied_books(account_scope,book_ref,reason)
                     SELECT scope_key,remote_ref,'taken_down' FROM local_books WHERE id='b';
                  END;"

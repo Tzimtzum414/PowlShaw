@@ -17,7 +17,7 @@ import { ImageLightbox } from "@/reader/ExcerptAndLightbox";
 import type { WorkTarget } from "./libraryHistory";
 
 export type EditorialMedia =
-  | { src: string; alt: string }
+  | { src: string; alt: string; initialScale?: number }
   | {
       label: string;
       body: string;
@@ -183,11 +183,13 @@ function renderHtml({ html = "", preview, sidenotes, onMedia, onRead }: Props) {
             key={key}
             type="button"
             className="ps-editorial-image"
+            data-reader-image="illustration"
             aria-label={"查看" + alt}
             onClick={() => onMedia({ src, alt })}
           >
             <img
               src={src}
+              draggable={false}
               alt={alt}
               decoding="async"
               referrerPolicy="no-referrer"
@@ -539,7 +541,7 @@ export function EditorialMediaOverlay({
       viewport?.removeEventListener("scroll", schedule);
     };
   }, [close, media]);
-  if ("src" in media) return <ImageLightbox src={media.src} alt={media.alt} onClose={close} />;
+  if ("src" in media) return <ImageLightbox {...media} onClose={close} />;
   const { anchor } = media;
   const libraryPopover = media.scope === "library";
   return (

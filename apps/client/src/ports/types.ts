@@ -1,3 +1,4 @@
+import type { CustomMarkColor, TypographyField, TypographyOverride } from "@powlshaw/contracts";
 import type {
   DayReadingPaper,
   ExtraDimLevel,
@@ -163,6 +164,7 @@ export interface ReaderHighlightMark {
   readonly prefix: string;
   readonly suffix: string;
   readonly color: HighlightColor;
+  readonly customColor?: CustomMarkColor;
   readonly style: HighlightStyle;
   readonly note: string;
   readonly visibility: "private_self" | "public";
@@ -188,6 +190,7 @@ export interface ReaderBookmark {
 }
 
 export interface ReaderTypographyPrefs {
+  readonly typographyV2?: TypographyOverride;
   readonly fontSizePx: number;
   readonly lineHeight: number;
   readonly marginPreset: "compact" | "standard" | "wide";
@@ -208,6 +211,7 @@ export interface ReaderTypographyPrefs {
 
 /** Only explicitly changed fields shadow the global reader preferences. */
 export interface BookTypographyOverride {
+  readonly typographyV2?: TypographyOverride;
   readonly fontFamily?: ReaderTypographyPrefs["fontKey"];
   readonly fontSizePx?: number;
   readonly lineHeight?: number;
@@ -217,6 +221,10 @@ export interface BookTypographyOverride {
   readonly spreadColumns?: 1 | 2;
   readonly usePublisherStyles?: boolean;
 }
+
+export type BookTypographyPatch = BookTypographyOverride & {
+  readonly resetField?: TypographyField;
+};
 
 export interface BookJourneySummary {
   readonly bookId: string;

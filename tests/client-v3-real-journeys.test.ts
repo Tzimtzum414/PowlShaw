@@ -266,6 +266,22 @@ function markedPassage() {
 }
 
 describe("选区、原文与书摘", () => {
+  it("retains the legacy color and anchors when a custom color is unavailable", async () => {
+    const port = browserPort();
+    const { mark } = markedPassage();
+    window.localStorage.setItem("ps_v3_marks", JSON.stringify([mark]));
+    expect(await port.listMarks("book")).toEqual([mark]);
+    await port.upsertMark({ ...mark, customColor: "#f1ac08" });
+    expect(await port.listMarks("book")).toMatchObject([
+      { color: "red", customColor: "#F1AC08", spans: mark.spans },
+    ]);
+    await expect(port.upsertMark({ ...mark, customColor: "#123;" })).rejects.toThrow();
+    window.localStorage.setItem(
+      "ps_v3_marks",
+      JSON.stringify([{ ...mark, customColor: "url(x)" }]),
+    );
+    expect(await port.listMarks("book")).toEqual([mark]);
+  });
   it("keeps sibling bookmarks when adding twice or removing an exact ID", async () => {
     const port = browserPort();
     const [book] = await port.importBrowserFiles(
@@ -516,6 +532,38 @@ describe("同步冲突与纸色", () => {
       expect(side).toMatch(/\p{Script=Han}/u);
       expect(side).not.toMatch(/SELECT|reading_progress|row_id|hidden|[{}]/i);
     }
+  });
+  it("preserves sparse v2 preferences across legacy saves, per-field resets and old clients", async () => {
+    const port = browserPort();
+    const ls = window.localStorage;
+    ls.setItem("ps_v3_books", JSON.stringify([{ id: "illustrated", origin: "local" }]));
+    ls.setItem("ps_v3_typography", JSON.stringify({ twoColumnDesktop: false, fontSizePx: 21 }));
+    const old = await port.getTypographyPrefs();
+    expect(old.typographyV2).toBeUndefined();
+    await port.saveTypographyPrefs({
+      ...old,
+      typographyV2: { version: 2, font: { weight: 550 }, layout: { columns: "auto" } },
+    });
+    await port.saveTypographyPrefs({ ...old, dayPaper: "sage" });
+    expect((await port.getTypographyPrefs()).typographyV2?.font?.weight).toBe(550);
+    await port.patchBookTypography("illustrated", {
+      spreadColumns: 2,
+      typographyV2: { version: 2, layout: { columns: "double", margins: { left: 0 } } },
+    });
+    await port.patchBookTypography("illustrated", {
+      typographyV2: { version: 2, layout: { margins: { right: 15 } } },
+    });
+    await port.patchBookTypography("illustrated", { fontSizePx: 20 });
+    expect(await port.patchBookTypography("illustrated", { resetField: "columns" })).toEqual({
+      fontSizePx: 20,
+      typographyV2: { version: 2, layout: { margins: { left: 0, right: 15 } } },
+    });
+    expect(await port.patchBookTypography("illustrated", null)).toBeNull();
+    expect(await port.getBookTypography("illustrated")).toBeNull();
+    const future = JSON.stringify({ version: 3, unknown: true });
+    ls.setItem("ps_v3_typography.v2", future);
+    await port.saveTypographyPrefs(await port.getTypographyPrefs());
+    expect(ls.getItem("ps_v3_typography.v2")).toBe(future);
   });
   it("syncs new readers with the APP interface paper across both Bookshelf and Library readers", async () => {
     const port = browserPort();

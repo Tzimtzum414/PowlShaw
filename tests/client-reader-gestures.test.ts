@@ -1,0 +1,29 @@
+import { it, expect } from "vitest";
+import { gestureStart, moveGesture, tapTurn } from "../apps/client/src/reader/readerGestures";
+
+it("measures edge zones relative to the stage with a pinned pane", () => {
+  const stage = { left: 100, width: 1000 };
+  expect([379, 380, 820, 821].map((x) => tapTurn(x, stage, false, false))).toEqual([-1, 0, 0, 1]);
+  expect(tapTurn(379, stage, true, false)).toBe(1);
+  expect(tapTurn(379, stage, false, true)).toBe(1);
+});
+it("locks an image drag only beyond 12px and keeps native scroll vertical", () => {
+  const tap = gestureStart(false, false, false);
+  expect(moveGesture(tap, 12, 0, false)).toBe(tap);
+  expect(moveGesture(tap, -13, 12, false)).toBe(tap);
+  expect(moveGesture(tap, 9, 14, false)).toBe("NativeScroll");
+  const drag = moveGesture(tap, -13, 1, false);
+  expect(drag).toBe("PageDrag");
+  expect(moveGesture(drag, 0, 60, false)).toBe("PageDrag");
+  expect(moveGesture(drag, 30, 0, true)).toBe("TextSelection");
+});
+it("leaves active selections, zoom, controls and long scrolls alone", () => {
+  const states = [
+    gestureStart(true, false, false),
+    gestureStart(false, true, false),
+    gestureStart(false, false, true),
+    moveGesture("TapCandidate", 0, 20, false),
+  ];
+  expect(states).toEqual(["TextSelection", "InteractiveControl", "ImageZoom", "NativeScroll"]);
+  for (const state of states) expect(moveGesture(state, 100, 0, false)).toBe(state);
+});

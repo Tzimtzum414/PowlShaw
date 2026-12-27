@@ -36,6 +36,7 @@ import type {
 } from "@/ports/types";
 import type {
   BookTypographyOverride,
+  BookTypographyPatch,
   CoReadingBubbleInput,
   CoReadingBubbleItem,
   ReaderBookmark,
@@ -158,7 +159,7 @@ export interface UnifiedReaderViewProps {
   readonly initialLocation?: ReaderLocation | null;
   readonly jumpRequest?: (ReaderLocation & { readonly nonce: number }) | null;
   readonly bookTypographyOverride?: BookTypographyOverride | null;
-  readonly onUpdateBookTypography?: (patch: BookTypographyOverride | null) => Promise<void> | void;
+  readonly onUpdateBookTypography?: (patch: BookTypographyPatch | null) => Promise<void> | void;
   readonly bookTypographyError?: string | null;
   readonly onActiveBookId?: (bookId: string) => void;
   readonly onDrawerBlockingChange?: (blocked: boolean) => void;
@@ -287,7 +288,7 @@ type Overlay =
   | SidePanel
   | "typography"
   | "finis"
-  | { src: string; alt: string }
+  | { src: string; alt: string; initialScale?: number }
   | { excerpt: ReaderExcerptTarget };
 const emptyPages: readonly ReaderChapter[] = [];
 
@@ -617,7 +618,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     ...reader,
     chapters,
     ...(reader.onUpdateBookTypography && {
-      async onUpdateBookTypography(patch: BookTypographyOverride | null) {
+      async onUpdateBookTypography(patch: BookTypographyPatch | null) {
         if (!patch || Object.keys(patch).length) beforeReflow();
         try {
           await reader.onUpdateBookTypography?.(patch);
@@ -633,6 +634,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         "fontSizePx" in patch ||
         "lineHeight" in patch ||
         "marginPreset" in patch ||
+        "typographyV2" in patch ||
         "twoColumnDesktop" in patch ||
         "pageTurnMode" in patch ||
         "writingDirection" in patch
@@ -1181,6 +1183,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   }
   const image = panel && typeof panel === "object" && "src" in panel ? panel : null;
   const inputs = useReaderInputs({
+    zoomImage: (src, alt) => open({ src, alt, initialScale: 2 }),
     rtl: comic ? direction === "rtl" : prefs.writingDirection === "vertical-rl",
     blocked,
     swipe: comic
@@ -1235,20 +1238,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
               .closest(".inline-note-host")
               ?.querySelector('[aria-expanded="true"]')
           )
-            return;
+            return inputs.onClickCapture(event);
           event.preventDefault();
           event.stopPropagation();
           closeFootnote();
-        }}
-        onClick={(event) => {
-          // ReaderInputs uses viewport fractions. With a pane, the edge zones
-          // must instead end at the right edge of the reading stage.
-          if (!pinned) return inputs.onClick(event);
-          const box = event.currentTarget.getBoundingClientRect();
-          inputs.onClick({
-            ...event,
-            clientX: ((event.clientX - box.left) / Math.max(1, box.width)) * window.innerWidth,
-          });
         }}
       >
         {comic ? (

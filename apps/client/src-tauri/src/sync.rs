@@ -3364,6 +3364,8 @@ mod tests {
         let mut local = prefs.clone();
         local["sourcePath"] = json!("secret-path");
         set(&a, "typography", &local)?;
+        let v2 = json!({"version":2,"layout":{"columns":"auto","margins":{"left":0}},"font":{"weight":450}});
+        a.db.execute("INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('global','reader','typography.v2',?)",[v2.to_string()])?;
         set(&a, "lock", &json!({"pin":"secret-pin"}))?;
         update_policy(&a, empty(), &json!({"syncPreferences":false}))?;
         transfer_metadata(&a, &cloud, "a", "dest")?;
@@ -3380,6 +3382,12 @@ mod tests {
         update_policy(&b, empty(), &json!({"syncPreferences":true}))?;
         transfer_metadata(&b, &cloud, "b", "dest")?;
         assert_eq!(get(&b, "typography", V::Null)?, prefs);
+        let raw: String = b.db.query_row(
+            "SELECT value_json FROM preferences WHERE key='typography.v2'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(serde_json::from_str::<V>(&raw)?, v2);
         prefs["fontKey"] = json!("secret-local-font/path");
         prefs["fontSizePx"] = json!(20);
         set(&b, "typography", &prefs)?;

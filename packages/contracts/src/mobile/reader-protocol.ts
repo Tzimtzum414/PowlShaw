@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ComicLocator } from "./comic-layout.ts";
-import type { MarkColor } from "./extra-dim.ts";
+import type { CustomMarkColor, MarkColor } from "./extra-dim.ts";
 import type { TextLocator } from "./text-locator.ts";
 
 export interface ReaderEnvelope<T> {
@@ -35,6 +35,7 @@ export type ReaderCommand =
         id: string;
         locator: TextLocator;
         color: MarkColor;
+        customColor?: CustomMarkColor;
         style: "highlight" | "underline" | "wavy";
       }[];
     }
