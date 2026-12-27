@@ -111,11 +111,7 @@ export interface PowlshawSpaceViewProps {
   ) => Promise<LibraryWorkContent | null>;
   readonly onUpdateReaderPrefs?: (patch: Partial<ReaderTypographyPrefs>) => void;
   readonly onToggleDark?: () => void;
-  readonly onChromeSync?: (
-    surfaceHex: string,
-    isDarkIcons: boolean,
-    hideStatusBar: boolean,
-  ) => void;
+  readonly chromeController?: import("@/reader/useReaderChrome").ReaderChromeController;
   readonly onSavePng?: (filename: string, base64Png: string) => Promise<boolean | PngSaveResult>;
   readonly onSharePng?: (
     filename: string,

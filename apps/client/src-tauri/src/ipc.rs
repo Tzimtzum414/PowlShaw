@@ -17,6 +17,7 @@ commands!(
     reading_withdraw_bubble("bubbleId"),
     reading_get_essay_detail("essayId"),
     chrome_apply("state"),
+    chrome_status(),
     back_intercept_set("enabled"),
     prefs_get_appearance(),
     prefs_save_appearance("prefs"),

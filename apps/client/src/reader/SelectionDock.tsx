@@ -3,15 +3,7 @@ import { Icon } from "@/components/primitives";
 import { HIGHLIGHT_SWATCHES, type HighlightColor, type HighlightStyle } from "@/lib/v3-tokens";
 import type { ReaderHighlightMark } from "@/ports/types";
 
-export interface SelectionDockPosition {
-  readonly x: number;
-  readonly y: number;
-  readonly placement: "top" | "bottom";
-  readonly arrowOffsetX: number;
-}
-
 export interface SelectionDockProps {
-  readonly position: SelectionDockPosition;
   readonly isDark: boolean;
   readonly isCoReading: boolean;
   readonly canPublish?: boolean;
@@ -47,7 +39,6 @@ const lineStyles = [
 ] as const;
 
 export function SelectionDock({
-  position,
   isCoReading,
   canPublish = isCoReading,
   published = false,
@@ -324,7 +315,7 @@ export function SelectionDock({
             </button>
           </div>
         )}
-        <div className="flex flex-wrap border-t border-solid border-[var(--reader-rule)] *:flex-1">
+        <div className="ps-dock-actions flex flex-wrap border-t border-solid border-[var(--reader-rule)] *:flex-1">
           <button type="button" onClick={onCopy} className={dockButton}>
             复制
           </button>
@@ -352,22 +343,11 @@ export function SelectionDock({
   }
 
   return (
-    <div
-      role="toolbar"
-      aria-label="选区操作"
-      className="reader-selection relative w-full"
-      ref={dockRef}
-      onMouseDown={(event) => event.preventDefault()}
-      onPointerDown={(e) => e.stopPropagation()}
-    >
+    <div aria-label="选区操作" className="reader-selection relative w-full" ref={dockRef}>
       <span
         aria-hidden="true"
-        className={`ps-dock-caret pointer-events-none absolute z-10 h-2.5 w-2.5 -translate-x-1/2 rotate-45 border-[var(--border-control)] bg-[var(--bg-sheet)] ${
-          position.placement === "top"
-            ? "-bottom-[6px] border-r border-b"
-            : "-top-[6px] border-t border-l"
-        }`}
-        style={{ left: position.arrowOffsetX }}
+        className="ps-dock-caret pointer-events-none absolute z-10 h-2.5 w-2.5 -translate-x-1/2 rotate-45 border-[var(--border-control)] bg-[var(--bg-sheet)]"
+        style={{ left: "var(--arrow-x)" }}
       />
       <div className="ps-dock-capsule relative rounded-[var(--ps-radius-float)] border border-solid border-[var(--border-control)] bg-[var(--bg-sheet)] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)]">
         {renderControls()}

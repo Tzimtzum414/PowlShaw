@@ -833,6 +833,9 @@ export interface AppLockConfig {
 }
 
 export interface SystemChromeState {
+  readonly fullscreen: boolean;
+  readonly reader: boolean;
+  readonly reconcile: boolean;
   readonly volumeTurnBlocked?: boolean;
   readonly surfaceHex: string;
   readonly isDarkIcons: boolean;

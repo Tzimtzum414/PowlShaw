@@ -285,15 +285,8 @@ export function ReaderHud(props: HudProps) {
     leave,
     bookmark,
   } = props;
-  const {
-    book,
-    chapters,
-    prefs,
-    onUpdatePrefs,
-    onToggleHideAnnotations,
-    onShareExcerptToCircle,
-    onSendExcerptToSalon,
-  } = reader;
+  const { book, chapters, onToggleHideAnnotations, onShareExcerptToCircle, onSendExcerptToSalon } =
+    reader;
   const chapter = chapters[ordinal]!;
   const isCoReading = book.origin === "coreading";
   const showChapterSubtitle = chapter.title.trim() !== book.title.trim();
@@ -327,10 +320,23 @@ export function ReaderHud(props: HudProps) {
         run: () => onSendExcerptToSalon(quote),
       });
   }
-  actions.push({
-    label: prefs.immersiveHideStatusBar ? "显示状态栏" : "隐藏状态栏",
-    run: () => onUpdatePrefs({ immersiveHideStatusBar: !prefs.immersiveHideStatusBar }),
-  });
+  const chrome = reader.chrome;
+  if (chrome) {
+    actions.push({
+      label: chrome.fullscreen
+        ? chrome.preferred
+          ? chrome.effective
+            ? "退出全屏"
+            : "关闭全屏偏好"
+          : "全屏阅读"
+        : chrome.preferred
+          ? "显示状态栏"
+          : "隐藏状态栏",
+      run: () => chrome.setPreferred(!chrome.preferred),
+    });
+    if (chrome.retry && chrome.available)
+      actions.push({ label: chrome.retryLabel, run: () => void chrome.request(chrome.preferred) });
+  }
   return (
     <>
       {menuOpen && (

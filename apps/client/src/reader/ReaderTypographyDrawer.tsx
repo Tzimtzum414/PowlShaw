@@ -264,18 +264,6 @@ function LayoutOptions({
             {reader.onUpdateBookTypography && <p className="ps-ui-label">所有书共用</p>}
             <WarmSwitch
               className={flatRowClass}
-              label="全屏沉浸阅读"
-              checked={!prefs.showHeaderFooterMeta && prefs.immersiveHideStatusBar}
-              onCheckedChange={(immersive) =>
-                update(
-                  immersive
-                    ? { showHeaderFooterMeta: false, immersiveHideStatusBar: true }
-                    : { showHeaderFooterMeta: true, immersiveHideStatusBar: false },
-                )
-              }
-            />
-            <WarmSwitch
-              className={flatRowClass}
               label="显示章名和页码"
               checked={prefs.showHeaderFooterMeta}
               onCheckedChange={(showHeaderFooterMeta) => update({ showHeaderFooterMeta })}
@@ -290,10 +278,23 @@ function LayoutOptions({
         />
         <WarmSwitch
           className={flatRowClass}
-          label="隐藏状态栏"
-          checked={prefs.immersiveHideStatusBar}
-          onCheckedChange={(immersiveHideStatusBar) => update({ immersiveHideStatusBar })}
+          label={reader.chrome?.fullscreen ? "全屏阅读" : "隐藏状态栏"}
+          checked={reader.chrome?.preferred ?? prefs.immersiveHideStatusBar}
+          onCheckedChange={
+            reader.chrome?.setPreferred ??
+            ((immersiveHideStatusBar) => update({ immersiveHideStatusBar }))
+          }
         />
+        {reader.chrome?.retry && (
+          <button
+            type="button"
+            className={flatRowClass}
+            disabled={!reader.chrome.available}
+            onClick={() => void reader.chrome?.request(reader.chrome.preferred)}
+          >
+            {reader.chrome.retryLabel}
+          </button>
+        )}
         {isTauriRuntime() && /\bAndroid\b/i.test(navigator.userAgent) && (
           <WarmSwitch
             className={flatRowClass}

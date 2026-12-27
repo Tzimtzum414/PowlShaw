@@ -226,6 +226,7 @@ type ListCacheEvent = { kind: string } & ListCacheNotice;
 export interface ClientPort {
   // System chrome, predictive back & window
   applySystemChrome(state: SystemChromeState): Promise<void>;
+  readSystemChrome(): Promise<boolean | null>;
   setSelectionMenuSuppressed(enabled: boolean): Promise<void>;
   savePng(filename: string, base64Png: string): Promise<PngSaveResult>;
   sharePng(
@@ -1420,6 +1421,9 @@ function createZeroDemoWebAdapter(): ClientPort {
     resetPassword: nativeOnly,
     withdrawCoReadingBubble: nativeOnly,
     getCoReadingEssayDetail: nativeOnly,
+    async readSystemChrome() {
+      return !!document.fullscreenElement;
+    },
     async applySystemChrome(state) {
       if (typeof document !== "undefined") {
         let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
@@ -2794,6 +2798,7 @@ function createTauriClientAdapter(): ClientPort {
     withdrawCoReadingBubble: (bubbleId) => tauriInvoke("reading_withdraw_bubble", { bubbleId }),
     getCoReadingEssayDetail: (essayId) => tauriInvoke("reading_get_essay_detail", { essayId }),
     importBrowserFiles: importDroppedFiles,
+    readSystemChrome: () => tauriInvoke("chrome_status", {}),
     applySystemChrome: (state) => tauriInvoke("chrome_apply", { state }),
     setBackIntercept: (enabled) => tauriInvoke("back_intercept_set", { enabled }),
     getAppearancePrefs: () => tauriInvoke("prefs_get_appearance"),

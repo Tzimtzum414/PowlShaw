@@ -96,6 +96,7 @@ class ChromeArgs {
     lateinit var surfaceHex: String
     var isDarkIcons = true
     var hideStatusBar = false
+    var reconcile = true
     var volumeTurnBlocked: Boolean? = null
     var revision = 0L
 }
@@ -120,6 +121,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
     private var webRef = WeakReference<WebView>(null)
     private var webViewType: Class<out WebView>? = null
     private var lastChrome: ChromeArgs? = null
+    private var rotation: Int? = null
     private var selectionSequence = -1L
     @Volatile private var desiredSelection: SelectionMenuArgs? = null
     private var volumeEnabled = false
@@ -222,6 +224,9 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             plugin.trackHost(activity)
             val decor = activity.window.decorView
             decor.post {
+                if (plugin.activeHost() === activity && plugin.view != null) {
+                    plugin.restoreReader(activity)
+                }
                 if (plugin.activeHost() !== activity || plugin.view != null || plugin.webViewType == null) {
                     return@post
                 }
@@ -288,8 +293,19 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         (hostRef.get() as? MainActivity)?.setSelectionMenuSuppressed(null)
     }
 
+    private fun restoreReader(activity: Activity) {
+        val web = view ?: return
+        if (!web.isAttachedToWindow || web.rootView !== activity.window.decorView) return
+        lastChrome?.let { applyChrome(activity, it, rebind = true) }
+        // Pause/detach clears ActionMode ownership. Ask the active document
+        // to re-evaluate focus instead of reinstating a stale editor flag.
+        web.evaluateJavascript("window.dispatchEvent(new Event('ps-reader-rebind'))", null)
+    }
+
     private val selectionLifecycle = object : View.OnAttachStateChangeListener {
-        override fun onViewAttachedToWindow(v: View) {}
+        override fun onViewAttachedToWindow(v: View) {
+            v.post { if (view === v) activeHost()?.let(::restoreReader) }
+        }
         override fun onViewDetachedFromWindow(v: View) {
             if (webRef.get() === v) resetSelection()
         }
@@ -298,6 +314,12 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
     private val webLocation = IntArray(2)
     private val insetLayoutListener =
         View.OnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (view === v && v.display?.rotation != rotation) {
+                rotation = v.display?.rotation
+                activeHost()?.let { host ->
+                    lastChrome?.let { applyChrome(host, it, rebind = true) }
+                }
+            }
             if ((top != oldTop || bottom != oldBottom) && view === v) {
                 ViewCompat.getRootWindowInsets(v)?.let(::publish)
             }
@@ -357,6 +379,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                 applyChrome(activity, state, rebind = true)
             }
             (activity as? MainActivity)?.setVolumeTurn(webView, volumeEnabled, volumeBlocked)
+            rotation = webView.display?.rotation
             webView.addOnLayoutChangeListener(insetLayoutListener)
             ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
                 if (view === webView) publish(insets)
@@ -727,6 +750,19 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }
     }
 
+    private fun statusHidden(activity: Activity): Boolean? =
+        ViewCompat.getRootWindowInsets(activity.window.decorView)?.let {
+            !it.isVisible(WindowInsetsCompat.Type.statusBars())
+        }
+
+    @Command
+    fun chromeStatus(invoke: Invoke) {
+        mainHandler.post {
+            val hidden = activeHost()?.let(::statusHidden)
+            invoke.resolve(JSObject().apply { put("hidden", hidden ?: JSONObject.NULL) })
+        }
+    }
+
     private fun applyChrome(activity: Activity, args: ChromeArgs, rebind: Boolean = false) {
         val color = Color.parseColor(args.surfaceHex)
         val window = activity.window
@@ -735,7 +771,9 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         view?.setBackgroundColor(color)
         controller.isAppearanceLightStatusBars = args.isDarkIcons
         controller.isAppearanceLightNavigationBars = args.isDarkIcons
-        if (rebind || lastChrome?.hideStatusBar != args.hideStatusBar) {
+        // Never fight a transient swipe in the insets/animation callback.
+        val changed = lastChrome?.hideStatusBar != args.hideStatusBar
+        if (changed || ((rebind || args.reconcile) && statusHidden(activity) != args.hideStatusBar)) {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             if (args.hideStatusBar) controller.hide(WindowInsetsCompat.Type.statusBars())
             else controller.show(WindowInsetsCompat.Type.statusBars())

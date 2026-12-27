@@ -1171,11 +1171,72 @@ html:has(.ps-reader-root) {
   }
 }
 
+.ps-selection-anchor {
+  position: fixed;
+  pointer-events: none;
+  width: 0;
+  height: 0;
+  anchor-name: --ps-selection;
+}
+.ps-selection-overlay {
+  position: fixed;
+  inset: var(--dock-y, 0px) auto auto var(--dock-x, 0px);
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  width: min(332px, 100%);
+  height: auto;
+  overflow: visible;
+  user-select: none;
+  z-index: 50;
+}
+@supports (position-anchor: --ps-selection) and (left: anchor(left)) {
+  .ps-selection-overlay {
+    position-anchor: --ps-selection;
+    left: anchor(left, var(--dock-x));
+    top: anchor(top, var(--dock-y));
+  }
+}
+.ps-selection-overlay[data-placement="top"] .ps-dock-caret {
+  bottom: -6px;
+  border-right-width: 1px;
+  border-bottom-width: 1px;
+}
+.ps-selection-overlay[data-placement="bottom"] .ps-dock-caret {
+  top: -6px;
+  border-top-width: 1px;
+  border-left-width: 1px;
+}
+.ps-selection-overlay[data-placement="side"] .ps-dock-caret {
+  display: none;
+}
+.ps-selection-overlay[data-edge-dock] .ps-dock-capsule {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+[data-edge-dock] .ps-dock-capsule > * {
+  flex: none;
+  flex-wrap: nowrap;
+  margin: 0;
+}
+[data-edge-dock] .ps-dock-actions {
+  order: -1;
+  border: 0;
+  min-width: 100%;
+}
 .reader-selection {
   container-type: inline-size;
 }
 .ps-dock-capsule {
-  padding: 4px 8px;
+  padding: 2px 8px;
 }
 .ps-dock-capsule button {
   border: 0;

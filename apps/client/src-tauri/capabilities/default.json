@@ -24,6 +24,7 @@
     "allow-reading-withdraw-bubble",
     "allow-reading-get-essay-detail",
     "allow-chrome-apply",
+    "allow-chrome-status",
     "allow-back-intercept-set",
     "allow-prefs-get-appearance",
     "allow-prefs-save-appearance",

@@ -9,6 +9,7 @@ private struct ChromeState: Decodable {
     let surfaceHex: String
     let isDarkIcons: Bool
     let hideStatusBar: Bool
+    let reconcile: Bool
     let revision: Int64
 }
 private struct VaultRequest: Decodable {
@@ -100,6 +101,7 @@ private final class PngShareReply: NSObject, UIAdaptivePresentationControllerDel
 final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
     private weak var web: WKWebView?
     private var revision: Int64 = -1
+    private var lastChrome: ChromeState?
     private var keyboard: CGRect = .null
     private var openingUrl = false
     private var pendingBackup: Invoke?
@@ -123,8 +125,10 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
         web = webview
         webview.scrollView.contentInsetAdjustmentBehavior = .never
         let center = NotificationCenter.default
+        center.removeObserver(self)
         for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification,
-                     UIDevice.orientationDidChangeNotification, UIApplication.didBecomeActiveNotification] {
+                     UIDevice.orientationDidChangeNotification, UIApplication.didBecomeActiveNotification,
+                     UIScene.didActivateNotification, UIWindow.didBecomeKeyNotification] {
             center.addObserver(self, selector: #selector(refresh(_:)), name: name, object: nil)
         }
     }
@@ -137,7 +141,13 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
         } else if let rect = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
             keyboard = rect
         }
-        DispatchQueue.main.async { self.publish() }
+        if let scene = notification.object as? UIScene, scene !== web?.window?.windowScene { return }
+        let lifecycle = notification.name != UIResponder.keyboardWillChangeFrameNotification &&
+            notification.name != UIResponder.keyboardWillHideNotification
+        DispatchQueue.main.async {
+            if lifecycle, let state = self.lastChrome { self.reconcileStatus(state) }
+            self.publish()
+        }
     }
 
     private func publish() {
@@ -158,6 +168,25 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
         """, completionHandler: nil)
     }
 
+    private var statusHidden: Bool? {
+        web?.window?.windowScene?.statusBarManager?.isStatusBarHidden
+    }
+
+    @objc func chromeStatus(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            if let hidden = self.statusHidden { invoke.resolve(["hidden": hidden]) }
+            else { invoke.resolve() }
+        }
+    }
+
+    private func reconcileStatus(_ state: ChromeState) {
+        guard web?.window?.windowScene?.activationState == .foregroundActive else { return }
+        UIApplication.shared.setStatusBarStyle(state.isDarkIcons ? .darkContent : .lightContent, animated: false)
+        if statusHidden != state.hideStatusBar || lastChrome?.hideStatusBar != state.hideStatusBar {
+            UIApplication.shared.setStatusBarHidden(state.hideStatusBar, with: .none)
+        }
+    }
+
     @objc func chrome(_ invoke: Invoke) throws {
         let state = try invoke.parseArgs(ChromeState.self)
         guard let rgb = UInt32(state.surfaceHex.dropFirst(), radix: 16) else {
@@ -174,8 +203,11 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
                     self.web?.backgroundColor = color
                     self.web?.scrollView.backgroundColor = color
                     self.web?.window?.backgroundColor = color
-                    UIApplication.shared.setStatusBarStyle(state.isDarkIcons ? .darkContent : .lightContent, animated: false)
-                    UIApplication.shared.setStatusBarHidden(state.hideStatusBar, with: .none)
+                    if state.reconcile || self.lastChrome?.hideStatusBar != state.hideStatusBar ||
+                        self.lastChrome?.isDarkIcons != state.isDarkIcons {
+                        self.reconcileStatus(state)
+                    }
+                    self.lastChrome = state
                 }
                 self.publish()
             }

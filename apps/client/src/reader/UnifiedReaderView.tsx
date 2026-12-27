@@ -1,3 +1,4 @@
+import { useReaderChrome, type ReaderChrome, type ReaderChromeController } from "./useReaderChrome";
 import { useLocalChoice } from "@/lib/use-local-choice";
 import {
   Component,
@@ -207,7 +208,8 @@ export interface UnifiedReaderViewProps {
   readonly onToggleBubbleLike: (bubbleId: string) => Promise<void>;
   readonly onShareExcerptToCircle: (quote: string, chapterTitle: string) => void;
   readonly onSendExcerptToSalon?: (quote: string) => void;
-  readonly onChromeSync: (surfaceHex: string, isDarkIcons: boolean, hideStatusBar: boolean) => void;
+  readonly chromeController: ReaderChromeController;
+  readonly chrome?: ReaderChrome;
   readonly onNotify: (message: string, tone?: "neutral" | "success" | "error") => void;
   readonly onClose: () => void;
 }
@@ -389,7 +391,7 @@ function BubbleDraftSession({
 
 function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   // The shell supplies the effective preferences, including pending book edits.
-  const { book, prefs, isDark, onChromeSync } = reader;
+  const { book, prefs, isDark } = reader;
   const comic = book.format === "CBZ" || book.format === "ZIP";
   const sourceChapters = useMemo(
     () => (comic ? reader.chapters : reader.chapters.map(withDisplayParagraphs)),
@@ -614,8 +616,29 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     announceOpening();
   }, []);
   // The native status bar follows preferences. Browser fullscreen also needs a user gesture.
+  const palette = useMemo(
+    () =>
+      resolveReadingPaperPalette({
+        isDark,
+        dayPaper: prefs.dayPaper,
+        nightPaper: prefs.nightPaper,
+        extraDim: isDark ? prefs.extraDim : 0,
+        ...(reader.interfacePaper ? { interfacePaper: reader.interfacePaper } : {}),
+      }),
+    [isDark, prefs.dayPaper, prefs.nightPaper, prefs.extraDim, reader.interfacePaper],
+  );
+  const chrome = useReaderChrome(
+    surface,
+    reader.chromeController,
+    palette.sheet,
+    !isDark,
+    prefs.immersiveHideStatusBar,
+    (immersiveHideStatusBar) => reader.onUpdatePrefs({ immersiveHideStatusBar }),
+    reader.onNotify,
+  );
   const controls = {
     ...reader,
+    chrome,
     chapters,
     ...(reader.onUpdateBookTypography && {
       async onUpdateBookTypography(patch: BookTypographyPatch | null) {
@@ -640,26 +663,9 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         "writingDirection" in patch
       )
         beforeReflow();
-      const root = surface.current;
-      if (root && document.fullscreenEnabled && patch.immersiveHideStatusBar !== undefined) {
-        if (patch.immersiveHideStatusBar && !document.fullscreenElement) {
-          void root.requestFullscreen().catch(() => reader.onNotify("无法进入全屏"));
-        } else if (!patch.immersiveHideStatusBar && document.fullscreenElement === root) {
-          void document.exitFullscreen().catch(() => reader.onNotify("无法退出全屏"));
-        }
-      }
       reader.onUpdatePrefs(patch);
     },
   };
-  useEffect(() => {
-    const root = surface.current;
-    const exit = () => {
-      if (!document.fullscreenElement && prefs.immersiveHideStatusBar)
-        reader.onUpdatePrefs({ immersiveHideStatusBar: false });
-    };
-    root?.addEventListener("fullscreenchange", exit);
-    return () => root?.removeEventListener("fullscreenchange", exit);
-  }, [reader.onUpdatePrefs, prefs.immersiveHideStatusBar]);
   const [direction, setDirection] = useLocalChoice<ComicDirection>(
     `ps_v3_comic_direction_${book.id}`,
     COMIC_DIRECTIONS,
@@ -745,20 +751,6 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     reportBlocking();
   }, [blocked]);
   useLayoutEffect(() => () => clearBlocking(), []);
-  const palette = useMemo(
-    () =>
-      resolveReadingPaperPalette({
-        isDark,
-        dayPaper: prefs.dayPaper,
-        nightPaper: prefs.nightPaper,
-        extraDim: isDark ? prefs.extraDim : 0,
-        ...(reader.interfacePaper ? { interfacePaper: reader.interfacePaper } : {}),
-      }),
-    [isDark, prefs.dayPaper, prefs.nightPaper, prefs.extraDim, reader.interfacePaper],
-  );
-  useEffect(() => {
-    onChromeSync(palette.sheet, !isDark, prefs.immersiveHideStatusBar);
-  }, [palette.sheet, isDark, prefs.immersiveHideStatusBar, onChromeSync]);
 
   const { commit, checkpoint } = useReadingProgress(controls, ordinal, { viewport });
   const hideHud = useCallback(() => {

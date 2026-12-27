@@ -19,14 +19,16 @@ import {
 } from "./mark-ranges";
 import { isGraphemeRange } from "@powlshaw/reader-core";
 import type { ReaderChapter, ReaderHighlightMark, MarkSpan, ReaderParagraph } from "@/ports/types";
-import { getClientPort, isTauriRuntime, nativePlatform } from "@/ports/client-port";
+import { getClientPort, desktopOs, isTauriRuntime, nativePlatform } from "@/ports/client-port";
 import { segmentInlineFootnotes, verifiedFootnotes } from "./InlineNote";
 import type { ExcerptSourceAccess } from "./ExcerptAndLightbox";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
-import { SelectionDock, type SelectionDockPosition } from "./SelectionDock";
+import { ReaderOverlayHost } from "./ReaderOverlayHost";
+import { hasHandles } from "./selectionGeometry";
+import { SelectionDock } from "./SelectionDock";
 import { BUBBLE_BODY_MAX_LENGTH, NoteQuickEditor, noteCapabilities } from "./NoteQuickEditor";
 
-// Android exposes one switch for the whole WebView. Only its current owner
+// Each native reader exposes one switch for the whole WebView. Only its current owner
 // may restore ActionMode, even if a previous reader unmounts after a handoff.
 let selectionMenuOwner: HTMLElement | null = null;
 type MenuReporter = NonNullable<UnifiedReaderViewProps["onSelectionMenuSuppressed"]>;
@@ -51,13 +53,7 @@ async function syncSelectionMenu() {
       desiredMenu = null;
       if (confirmedSuppression === request.suppressed) continue;
       try {
-        // App's callback returns void. Await the Android bridge directly so a
-        // late suppression cannot overtake a release for a text field.
-        if (nativePlatform() === "android") {
-          await getClientPort().setSelectionMenuSuppressed(request.suppressed);
-        } else {
-          await request.notify(request.suppressed);
-        }
+        await request.notify(request.suppressed);
         confirmedSuppression = request.sequence === menuSequence ? request.suppressed : undefined;
       } catch {
         confirmedSuppression = undefined;
@@ -83,6 +79,15 @@ export function useReaderSelectionMenu(
     if (!reader || !enabled || !notify) return;
     let foreground = !document.hidden && document.hasFocus();
     let disposed = false;
+    const windows = nativePlatform() === "desktop" && desktopOs() === "windows";
+    const prose = ".reader-track, .ps-work-leaf";
+    const touchSelection = () => {
+      const selection = window.getSelection();
+      if (!hasHandles(reader.dataset.selectionPointer ?? "") || !selection || selection.isCollapsed)
+        return false;
+      const source = selection.anchorNode?.parentElement?.closest(prose);
+      return !!source && reader.contains(source) && source.contains(selection.focusNode);
+    };
     const release = (force = false) => {
       if (selectionMenuOwner && selectionMenuOwner !== reader) return;
       if (!selectionMenuOwner && !force && confirmedSuppression !== undefined) return;
@@ -102,7 +107,8 @@ export function useReaderSelectionMenu(
       const ownsReader = reader.matches("dialog")
         ? library === reader && (!focusedModal || focusedModal === reader)
         : !library && !document.querySelector(modal);
-      const suppressSelectionMenu = foreground && ownsReader && !editableFocused;
+      const suppressSelectionMenu =
+        foreground && ownsReader && !editableFocused && (!windows || touchSelection());
       if (!suppressSelectionMenu) release(force);
       else {
         selectionMenuOwner = reader;
@@ -110,6 +116,35 @@ export function useReaderSelectionMenu(
       }
     };
     const onFocusChange = () => sync();
+    const pointer = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element) || target.closest(".ps-selection-overlay")) return;
+      reader.dataset.selectionPointer =
+        target.closest(prose) && event.button === 0 ? event.pointerType : "mouse";
+      if (windows) sync();
+    };
+    const keyboard = (event: KeyboardEvent) => {
+      if (event.key === "ContextMenu" || event.key === "F10" || event.key.startsWith("Arrow")) {
+        reader.dataset.selectionPointer = "keyboard";
+        if (windows) sync();
+      }
+    };
+    const context = (event: MouseEvent) => {
+      if (
+        windows &&
+        event.target instanceof Element &&
+        event.target.closest(prose) &&
+        !event.target.closest("input,textarea,[contenteditable]") &&
+        touchSelection() &&
+        "pointerType" in event &&
+        hasHandles(String(event.pointerType))
+      )
+        event.preventDefault();
+    };
+    reader.addEventListener("pointerdown", pointer, true);
+    reader.addEventListener("contextmenu", context);
+    document.addEventListener("keydown", keyboard, true);
+    if (windows) document.addEventListener("selectionchange", onFocusChange);
     const suspend = () => {
       foreground = false;
       release();
@@ -129,8 +164,13 @@ export function useReaderSelectionMenu(
     window.addEventListener("pagehide", suspend);
     window.addEventListener("focus", resume);
     window.addEventListener("pageshow", resume);
+    window.addEventListener("ps-reader-rebind", resume);
     return () => {
       disposed = true;
+      reader.removeEventListener("pointerdown", pointer, true);
+      reader.removeEventListener("contextmenu", context);
+      document.removeEventListener("keydown", keyboard, true);
+      document.removeEventListener("selectionchange", onFocusChange);
       document.removeEventListener("focusin", onFocusChange, true);
       document.removeEventListener("focusout", afterFocusOut, true);
       document.removeEventListener("visibilitychange", resume);
@@ -140,6 +180,7 @@ export function useReaderSelectionMenu(
       window.removeEventListener("pagehide", suspend);
       window.removeEventListener("focus", resume);
       window.removeEventListener("pageshow", resume);
+      window.removeEventListener("ps-reader-rebind", resume);
       release();
     };
   }, [root, enabled]);
@@ -328,142 +369,14 @@ export function selectionClipboardText(
     .join("");
 }
 
-// The shared reference solver only accepts an 84px toolbar. This dock wraps
-// and expands, so keep one width for both placements and measure its real rows.
-function computeDockPosition(
-  anchor: PendingSelectionState["dockAnchor"],
-  safe: DOMRect,
-  host: HTMLElement,
-  toolbar: Element,
-  coarse: boolean,
-) {
-  // The keyboard can affect both the native inset and the visual viewport.
-  const visual = window.visualViewport;
-  const left = Math.max(safe.left, visual?.offsetLeft ?? 0);
-  const top = Math.max(safe.top, visual?.offsetTop ?? 0);
-  const right = Math.min(safe.right, visual ? visual.offsetLeft + visual.width : window.innerWidth);
-  const bottom = Math.min(
-    safe.bottom,
-    visual ? visual.offsetTop + visual.height : window.innerHeight,
-  );
-  const width = Math.max(0, right - left);
-  const available = Math.max(0, bottom - top);
-  const dockWidth = Math.max(0, Math.min(332, width - 16));
-  const cssWidth = `${dockWidth}px`;
-  if (host.style.width !== cssWidth) host.style.width = cssWidth;
-  const height = toolbar.getBoundingClientRect().height;
-  const native = "range" in anchor;
-  const rects = native
-    ? Array.from(anchor.range.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
-    : [anchor];
-  const focus = native
-    ? (rects.at(anchor.backward ? 0 : -1) ?? anchor.range.getBoundingClientRect())
-    : anchor;
-  const center = focus.left + focus.width / 2;
-  const first = Math.min(
-    bottom,
-    rects.reduce((y, r) => Math.min(y, r.top), focus.top),
-  );
-  const last = Math.max(
-    top,
-    rects.reduce((y, r) => Math.max(y, r.bottom), focus.bottom),
-  );
-  // Native handle bounds aren't exposed by the WebView. Reserve a touch
-  // handle beyond both endpoints in addition to the caret clearance.
-  const gap = 10 + (coarse && native ? 24 : 0);
-  const above = first - gap - top - 8;
-  const below = bottom - 8 - last - gap;
-  const strip = height > Math.max(above, below);
-  const upper = strip ? above > below : height <= above;
-  const x = strip
-    ? left + (width - dockWidth) / 2
-    : Math.max(left + 8, Math.min(center - dockWidth / 2, right - dockWidth - 8));
-  const maxHeight = Math.max(0, available - 16);
-  const y = strip
-    ? upper
-      ? top + 8
-      : bottom - 8 - Math.min(height, maxHeight)
-    : upper
-      ? first - gap - height
-      : last + gap;
-  const position: SelectionDockPosition = {
-    x,
-    y,
-    placement: upper ? "top" : "bottom",
-    arrowOffsetX: Math.max(14, Math.min(center - x, dockWidth - 14)),
-  };
-  return { position, strip, narrow: dockWidth < 266, style: { left: x, top: y, maxHeight } };
-}
-
-const initialPosition: SelectionDockPosition = { x: 0, y: 0, placement: "bottom", arrowOffsetX: 0 };
-
 function PositionedSelectionDock({
   anchor,
   ...props
-}: Omit<ComponentProps<typeof SelectionDock>, "position"> & {
-  anchor: PendingSelectionState["dockAnchor"];
-}) {
-  const bounds = useRef<HTMLDivElement>(null);
-  const host = useRef<HTMLDivElement>(null);
-  const [layout, setLayout] = useState<ReturnType<typeof computeDockPosition>>();
-  useLayoutEffect(() => {
-    const safe = bounds.current!;
-    const container = host.current!;
-    const toolbar = container.firstElementChild!;
-    const visual = window.visualViewport;
-    const coarse = window.matchMedia?.("(pointer: coarse)");
-    const measure = () => {
-      setLayout(
-        computeDockPosition(
-          anchor,
-          safe.getBoundingClientRect(),
-          container,
-          toolbar,
-          !!coarse?.matches,
-        ),
-      );
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(safe);
-    observer.observe(toolbar, { box: "border-box" });
-    coarse?.addEventListener?.("change", measure);
-    window.addEventListener("resize", measure);
-    visual?.addEventListener("resize", measure);
-    visual?.addEventListener("scroll", measure);
-    return () => {
-      observer.disconnect();
-      coarse?.removeEventListener?.("change", measure);
-      window.removeEventListener("resize", measure);
-      visual?.removeEventListener("resize", measure);
-      visual?.removeEventListener("scroll", measure);
-    };
-  }, [anchor]);
+}: ComponentProps<typeof SelectionDock> & { anchor: PendingSelectionState["dockAnchor"] }) {
   return (
-    <>
-      <div
-        ref={bounds}
-        aria-hidden="true"
-        className="pointer-events-none invisible fixed"
-        style={{
-          top: "var(--ps-safe-top)",
-          right: "var(--ps-safe-right)",
-          bottom: "max(var(--ps-safe-bottom), var(--ps-ime-bottom))",
-          left: "var(--ps-safe-left)",
-        }}
-      />
-      <div
-        ref={host}
-        data-coreading-selection={props.isCoReading || undefined}
-        data-selection-bottom={(layout && layout.position.y > window.innerHeight / 2) || undefined}
-        data-edge-dock={layout?.strip || undefined}
-        data-narrow-dock={layout?.narrow || undefined}
-        className="fixed z-50 [&>.reader-selection]:min-w-[266px]"
-        style={layout?.style ?? { visibility: "hidden" }}
-      >
-        <SelectionDock {...props} position={layout?.position ?? initialPosition} />
-      </div>
-    </>
+    <ReaderOverlayHost label="选区操作" anchor={anchor} coReading={!!props.isCoReading}>
+      <SelectionDock {...props} />
+    </ReaderOverlayHost>
   );
 }
 

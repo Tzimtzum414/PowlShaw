@@ -13,7 +13,11 @@ const web = createRequire(new URL("../../../apps/web/package.json", import.meta.
 const { chromium } = web("@playwright/test");
 const { wcagContrast } = web("culori/require");
 const { values } = parseArgs({
-  options: { url: { type: "string" }, "out-dir": { type: "string" } },
+  options: {
+    url: { type: "string" },
+    "out-dir": { type: "string" },
+    "library-only": { type: "boolean" },
+  },
 });
 const target = new URL(values.url ?? process.env.CLIENT_URL ?? "about:blank");
 if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) {
@@ -392,6 +396,8 @@ function installIpc({ appearance, typography, catalog, member }) {
         case "selection_menu_set":
         case "volume_turn_set":
           return;
+        case "chrome_status":
+          return false;
         case "chrome_apply":
           audit.chrome = args.state.surfaceHex.toLowerCase();
           return;
@@ -1718,6 +1724,32 @@ async function journeys(browser, width, height, dark) {
     );
     check("work loaded via IPC", await page.evaluate(() => window.qaIpc.workReads > 0));
     await capture(page, "library-reading");
+    await prose.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+    const toolbar = dialog.getByRole("toolbar", { name: "选中文字操作" });
+    await toolbar.waitFor();
+    check(
+      "selection toolbar belongs to the active library modal and enters the top layer",
+      await toolbar.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return (
+          el.matches(":popover-open") &&
+          el.closest("dialog")?.matches(":modal") &&
+          box.left >= 0 &&
+          box.right <= innerWidth &&
+          box.top >= 0 &&
+          box.bottom <= innerHeight
+        );
+      }),
+    );
+    await capture(page, "library-selection");
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+    await toolbar.waitFor({ state: "hidden" });
     const adjacent = dialog.locator(".ps-adjacent-works");
     async function neighbours(index, prev, next) {
       await dialog
@@ -1806,6 +1838,13 @@ async function journeys(browser, width, height, dark) {
     await capture(page, "library-return");
   }
 
+  if (values["library-only"]) {
+    await session(true, (page) => step(page, "library", () => library(page)));
+    check("page errors", pageErrors === 0, pageErrors);
+    check("console errors", consoleErrors === 0, consoleErrors);
+    check("external requests", external === 0, external);
+    return result;
+  }
   await session(false, async (page) => {
     await step(page, "shelf-empty", async () => {
       await exact(page, "书架还是空的").waitFor();
@@ -2297,34 +2336,36 @@ async function journeys(browser, width, height, dark) {
 
 await mkdir(output, { recursive: true });
 const report = {
-  sources: {
-    browser: [
-      "shelf",
-      "txt",
-      "md",
-      "circle",
-      "reader-toc",
-      "reader-search-ime",
-      "reader-search-viewport",
-      "scroll",
-      "vertical",
-      "paged",
-      "spread",
-    ],
-    fixtureIpc: [
-      "salon",
-      "library",
-      "profile",
-      "interface-papers",
-      "sync",
-      "notes",
-      "report",
-      "about",
-      "backup",
-      "member-profile",
-      "offline-download",
-    ],
-  },
+  sources: values["library-only"]
+    ? { fixtureIpc: ["library"] }
+    : {
+        browser: [
+          "shelf",
+          "txt",
+          "md",
+          "circle",
+          "reader-toc",
+          "reader-search-ime",
+          "reader-search-viewport",
+          "scroll",
+          "vertical",
+          "paged",
+          "spread",
+        ],
+        fixtureIpc: [
+          "salon",
+          "library",
+          "profile",
+          "interface-papers",
+          "sync",
+          "notes",
+          "report",
+          "about",
+          "backup",
+          "member-profile",
+          "offline-download",
+        ],
+      },
   runs: [],
   complete: false,
 };

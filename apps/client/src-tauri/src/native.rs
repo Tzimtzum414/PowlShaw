@@ -181,7 +181,11 @@ pub fn back_intercept(app: &AppHandle, enabled: bool) -> Result<V> {
 pub fn selection_menu(app: &AppHandle, enabled: bool) -> Result<V> {
     #[cfg(target_os = "android")]
     call(app, "selectionMenu", json!({"enabled": enabled}))?;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "windows")]
+    app.state::<DesktopChrome>()
+        .selection
+        .store(enabled, std::sync::atomic::Ordering::Release);
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     let _ = (app, enabled);
     Ok(V::Null)
 }
@@ -278,6 +282,146 @@ pub fn open_external_url(app: &AppHandle, url: &str) -> Result<V> {
     Ok(V::Null)
 }
 
+#[cfg(desktop)]
+#[derive(Default)]
+pub struct DesktopChrome {
+    window: std::sync::Mutex<(u64, Option<WindowSnapshot>)>,
+    #[cfg(target_os = "windows")]
+    selection: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(desktop)]
+struct WindowSnapshot {
+    fullscreen: bool,
+    maximized: bool,
+    size: tauri::PhysicalSize<u32>,
+    position: Option<tauri::PhysicalPosition<i32>>,
+    changed: bool,
+}
+
+#[cfg(desktop)]
+impl DesktopChrome {
+    fn apply(&self, w: &tauri::WebviewWindow, state: &V) -> Result<()> {
+        let mut guard = self.window.lock().map_err(|_| anyhow::anyhow!("window"))?;
+        let (revision, restore) = &mut *guard;
+        let next = state["revision"].as_u64().context("revision")?;
+        if next < *revision {
+            return Ok(());
+        }
+        *revision = next;
+        if state["reader"] == true {
+            if state["reconcile"] != true {
+                return Ok(());
+            }
+            let current = w.is_fullscreen()?;
+            if restore.is_none() {
+                *restore = Some(WindowSnapshot {
+                    fullscreen: current,
+                    maximized: w.is_maximized()?,
+                    size: w.inner_size()?,
+                    // Some compositors do not expose global window coordinates.
+                    position: w.outer_position().ok(),
+                    changed: false,
+                });
+            }
+            let desired = state["fullscreen"].as_bool().context("fullscreen")?;
+            if desired != current {
+                w.set_fullscreen(desired)?;
+                if let Some(saved) = restore {
+                    saved.changed = true;
+                }
+            }
+        } else if let Some(saved) = restore.as_ref() {
+            if w.is_fullscreen()? != saved.fullscreen {
+                w.set_fullscreen(saved.fullscreen)?;
+            }
+            // Tauri restores the normal frame on exit. Repair only divergences,
+            // never resize an ordinary window that stayed windowed throughout.
+            if saved.changed && !saved.fullscreen && !w.is_fullscreen()? {
+                if saved.maximized {
+                    if !w.is_maximized()? {
+                        w.maximize()?;
+                    }
+                } else {
+                    if w.is_maximized()? {
+                        w.unmaximize()?;
+                    }
+                    if w.inner_size()? != saved.size {
+                        w.set_size(saved.size)?;
+                    }
+                    if let Some(position) = saved.position
+                        && w.outer_position().is_ok_and(|current| current != position)
+                    {
+                        w.set_position(position)?;
+                    }
+                }
+            }
+            *restore = None;
+        }
+        Ok(())
+    }
+}
+
+pub fn chrome_status(app: &AppHandle) -> Result<V> {
+    #[cfg(mobile)]
+    {
+        Ok(call(app, "chromeStatus", json!({}))?["hidden"].clone())
+    }
+    #[cfg(desktop)]
+    {
+        Ok(json!(
+            app.get_webview_window("main")
+                .context("window")?
+                .is_fullscreen()?
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_selection_menu(app: &AppHandle) {
+    use webview2_com::{
+        ContextMenuRequestedEventHandler,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT, ICoreWebView2_11,
+        },
+    };
+    use windows_core::{BOOL, Interface};
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    let active = app.state::<DesktopChrome>().selection.clone();
+    // SAFETY: WebView2 COM interfaces stay on the WebView UI thread. The
+    // event source retains the handler, which owns only the atomic flag.
+    let _ = w.with_webview(move |web| unsafe {
+        let Ok(core) = web
+            .controller()
+            .CoreWebView2()
+            .and_then(|core| core.cast::<ICoreWebView2_11>())
+        else {
+            return;
+        };
+        let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            if active.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(args) = args
+            {
+                let target = args.ContextMenuTarget()?;
+                let mut editable = BOOL::default();
+                let mut kind = Default::default();
+                target.IsEditable(&mut editable)?;
+                target.Kind(&mut kind)?;
+                if !editable.as_bool()
+                    && kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT
+                {
+                    args.SetHandled(true)?;
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        let _ = core.add_ContextMenuRequested(&handler, &mut token);
+    });
+}
+
 pub fn chrome(app: &AppHandle, state: &V) -> Result<V> {
     let hex = state["surfaceHex"].as_str().context("surface")?;
     ensure!(
@@ -287,6 +431,7 @@ pub fn chrome(app: &AppHandle, state: &V) -> Result<V> {
     call(app, "chrome", state.clone())?;
     #[cfg(desktop)]
     if let Some(w) = app.get_webview_window("main") {
+        app.state::<DesktopChrome>().apply(&w, state)?;
         let n = u32::from_str_radix(&hex[1..], 16)?;
         w.set_background_color(Some(tauri::window::Color(
             (n >> 16) as u8,

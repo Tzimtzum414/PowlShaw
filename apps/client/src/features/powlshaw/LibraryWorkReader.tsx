@@ -1,3 +1,5 @@
+import { ReaderOverlayHost } from "@/reader/ReaderOverlayHost";
+import { useReaderChrome } from "@/reader/useReaderChrome";
 import {
   useEffect,
   useEffectEvent,
@@ -13,7 +15,6 @@ import {
   getReadingSurfaceCssVars,
   opticalFontSize,
   resolveReadingPaperPalette,
-  resolveShellSurfaceHex,
 } from "@/lib/v3-tokens";
 import { getClientPort, useBackHandler } from "@/ports/client-port";
 import type { LibraryWorkContent, ReaderTypographyPrefs } from "@/ports/types";
@@ -255,7 +256,6 @@ function LibraryReaderSession(props: Props) {
   const [excerpt, setExcerpt] = useState<{ quote: string; work: LibraryWorkContent } | null>(null);
   const [notice, notify] = useState("");
   const [hud, setHud] = useState(true);
-  const [fullscreen, setFullscreen] = useState(false);
   const blocked = !!(panel || media || excerpt);
   const fonts = useMemo(() => readingFonts(view.customFonts), [view.customFonts]);
   const font = fonts.find((item) => item.key === prefs.fontKey) ?? fonts[0]!;
@@ -297,6 +297,21 @@ function LibraryReaderSession(props: Props) {
   const count = work ? work.sidenotes.length + work.backlinks.length + work.comments.length : 0;
   const multi = (work?.toc.length ?? 0) > 1;
 
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    el.focus({ preventScroll: true });
+    return () => el.close();
+  }, []);
+  const chrome = useReaderChrome(
+    surface,
+    view.chromeController,
+    palette.sheet,
+    !dark,
+    prefs.immersiveHideStatusBar,
+    (immersiveHideStatusBar) => update({ immersiveHideStatusBar }),
+    notify,
+  );
   function update(patch: Partial<ReaderTypographyPrefs>) {
     setLocalPrefs((old) => ({ ...old, ...patch }));
     if (Object.keys(patch).length) view.onUpdateReaderPrefs?.(patch);
@@ -304,6 +319,7 @@ function LibraryReaderSession(props: Props) {
   const controls = {
     book: { title: work?.title ?? target.title, author: authors },
     prefs,
+    chrome,
     isDark: dark,
     ...(view.interfacePaper ? { interfacePaper: view.interfacePaper } : {}),
     onUpdatePrefs: update,
@@ -318,6 +334,7 @@ function LibraryReaderSession(props: Props) {
   } satisfies Pick<
     TypographyReader,
     | "prefs"
+    | "chrome"
     | "isDark"
     | "interfacePaper"
     | "onUpdatePrefs"
@@ -329,59 +346,7 @@ function LibraryReaderSession(props: Props) {
     | "onNotify"
   > & { book: Pick<TypographyReader["book"], "title" | "author"> };
 
-  const syncChrome = useEffectEvent((hex: string, icons: boolean, hide: boolean) =>
-    view.onChromeSync?.(hex, icons, hide),
-  );
-  const restoreChrome = useEffectEvent(() => {
-    let shell = resolveShellSurfaceHex(view.interfacePaper ?? "washi", view.isDark);
-    const validHex = /^#[0-9a-f]{6}$/i;
-    if (!view.interfacePaper || !validHex.test(shell)) {
-      const page = getComputedStyle(document.documentElement).getPropertyValue("--bg-page").trim();
-      if (validHex.test(page)) shell = page;
-    }
-    if (validHex.test(shell)) syncChrome(shell, !view.isDark, false);
-  });
-  useLayoutEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
-    el.focus({ preventScroll: true });
-    const changed = () => setFullscreen(document.fullscreenElement === surface.current);
-    document.addEventListener("fullscreenchange", changed);
-    return () => {
-      document.removeEventListener("fullscreenchange", changed);
-      el.close();
-      restoreChrome();
-    };
-  }, []);
-  useLayoutEffect(() => {
-    // Apply the paper after a simultaneous shell theme update has settled.
-    const frameId = requestAnimationFrame(() => {
-      if (dialog.current?.open) syncChrome(palette.sheet, !dark, prefs.immersiveHideStatusBar);
-    });
-    // Escape, Android back and work replacement all disconnect this layout effect.
-    return () => cancelAnimationFrame(frameId);
-  }, [palette.sheet, dark, prefs.immersiveHideStatusBar, view.interfacePaper]);
   useReaderSelectionMenu(dialog, view.onSelectionMenuSuppressed, blocked || !work);
-  const dock = useRef<HTMLDivElement>(null);
-  const bottomDock = passage?.dock === "bottom" && !blocked;
-  useLayoutEffect(() => {
-    const el = dock.current;
-    const visual = window.visualViewport;
-    if (!bottomDock || !el || !visual) return;
-    const measure = () => {
-      const occlusion = Math.max(0, window.innerHeight - visual.height - visual.offsetTop);
-      el.style.setProperty("--ps-viewport-occlusion", `${occlusion}px`);
-    };
-    measure();
-    visual.addEventListener("resize", measure);
-    visual.addEventListener("scroll", measure);
-    window.addEventListener("resize", measure);
-    return () => {
-      visual.removeEventListener("resize", measure);
-      visual.removeEventListener("scroll", measure);
-      window.removeEventListener("resize", measure);
-    };
-  }, [bottomDock]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => notify(""), 2600);
@@ -532,16 +497,6 @@ function LibraryReaderSession(props: Props) {
       }
     } catch {
       notify(lookup ? "暂时无法查词" : "复制失败，请重试");
-    }
-  }
-  async function toggleFullscreen() {
-    openPanel(null);
-    try {
-      if (fullscreen) await document.exitFullscreen();
-      else await surface.current!.requestFullscreen();
-      setHud(false);
-    } catch {
-      notify("当前设备不支持全屏");
     }
   }
   const pct = Math.round(ratio * 100);
@@ -756,37 +711,21 @@ function LibraryReaderSession(props: Props) {
           </div>
         )}
         {passage && !blocked && (
-          <div
-            ref={dock}
-            role="group"
-            aria-label="选中文字操作"
-            data-dock={passage.dock}
-            className="ps-passage ps-ui-label touch-manipulation data-[dock=bottom]:inset-x-3 data-[dock=bottom]:w-auto! data-[dock=bottom]:transform-none!"
-            style={
-              passage.dock === "float"
-                ? {
-                    top: passage.y,
-                    left: "clamp(min(140px, 50%), " + passage.x + "px, max(50%, 100% - 140px))",
-                  }
-                : {
-                    bottom:
-                      "calc(max(var(--ps-safe-bottom, 0px), var(--ps-ime-bottom, 0px), var(--ps-viewport-occlusion, 0px)) + 12px)",
-                  }
-            }
-            onMouseDown={(event) => event.preventDefault()}
-          >
-            <button type="button" onClick={() => void copyOrLookup(passage.text, false)}>
-              复制
-            </button>
-            <button type="button" onClick={generate}>
-              生成书摘图
-            </button>
-            {view.onOpenSystemLookup && (
-              <button type="button" onClick={() => void copyOrLookup(passage.text, true)}>
-                查词
+          <ReaderOverlayHost label="选中文字操作" anchor={passage.anchor} library>
+            <div className="ps-passage ps-ui-label touch-manipulation">
+              <button type="button" onClick={() => void copyOrLookup(passage.text, false)}>
+                复制
               </button>
-            )}
-          </div>
+              <button type="button" onClick={generate}>
+                生成书摘图
+              </button>
+              {view.onOpenSystemLookup && (
+                <button type="button" onClick={() => void copyOrLookup(passage.text, true)}>
+                  查词
+                </button>
+              )}
+            </div>
+          </ReaderOverlayHost>
         )}
         {/* The shared drawer only reads title and author from its book preview. */}
         {work && panel === "type" && (
@@ -821,12 +760,7 @@ function LibraryReaderSession(props: Props) {
             }
             onFollow={onFollow}
             onExcerpt={generate}
-            immersive={prefs.immersiveHideStatusBar}
-            toggleImmersive={() =>
-              update({ immersiveHideStatusBar: !prefs.immersiveHideStatusBar })
-            }
-            fullscreen={fullscreen}
-            toggleFullscreen={() => void toggleFullscreen()}
+            chrome={chrome}
           />
         )}
         {media && <EditorialMediaOverlay media={media} onClose={() => setMedia(null)} />}

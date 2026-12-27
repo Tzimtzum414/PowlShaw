@@ -196,6 +196,56 @@ try {
       await page.setViewportSize({ width, height: 844 });
       await page.locator(".reader-frame[data-spread][data-balanced]").waitFor();
     } else assert.equal(await frame.getAttribute("data-spread"), null);
+    if (width === 1280) {
+      const more = page.getByRole("button", { name: "更多阅读选项" });
+      if (!(await more.isVisible())) await page.mouse.click(x, 600);
+      await more.click();
+      await page.getByRole("button", { name: "全屏阅读", exact: true }).click();
+      await page.waitForFunction(() => document.fullscreenElement?.matches(".ps-reader-root"));
+      await page.evaluate(() => document.exitFullscreen());
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem("ps_v3_reader_fullscreen")),
+        "on",
+      );
+      if (!(await more.isVisible())) await page.mouse.click(x, 600);
+      await more.click();
+      await page.getByRole("button", { name: "尚未全屏，点此重试" }).click();
+      await page.waitForFunction(() => document.fullscreenElement?.matches(".ps-reader-root"));
+    }
+    const text = frame.locator('[data-para-index="1"]').first();
+    await text.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+    const toolbar = page.getByRole("toolbar", { name: "选区操作" });
+    await toolbar.waitFor();
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".ps-selection-overlay");
+      if (!el?.matches(":popover-open")) return false;
+      const rect = el.getBoundingClientRect();
+      const source = window.getSelection().getRangeAt(0).getBoundingClientRect();
+      return (
+        rect.left >= 0 &&
+        rect.right <= innerWidth &&
+        rect.top >= 0 &&
+        rect.bottom <= innerHeight &&
+        (rect.top >= source.bottom ||
+          rect.bottom <= source.top ||
+          rect.left >= source.right ||
+          rect.right <= source.left)
+      );
+    });
+    if (width === 1280)
+      assert.equal(await toolbar.evaluate((el) => document.fullscreenElement?.contains(el)), true);
+    const styleButton = toolbar.locator(".ps-dock-swatches button:not(.ps-ink-button)").first();
+    await styleButton.click();
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), "这是一段短章正文。");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await toolbar.waitFor({ state: "hidden" });
     await page.screenshot({ path: join(tmpdir(), "ps2a-" + width + ".png") });
     assert.deepEqual(errors, []);
     console.log(width, "20 image turns, reverse, lightbox, keyboard and mixed page passed");

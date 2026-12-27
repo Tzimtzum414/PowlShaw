@@ -2986,6 +2986,8 @@ dependencies = [
  "time",
  "tungstenite",
  "uuid",
+ "webview2-com",
+ "windows-core",
  "zip",
 ]
 

@@ -119,10 +119,7 @@ export function LibraryReaderDrawers({
   returnPoint,
   onFollow,
   onExcerpt,
-  immersive,
-  toggleImmersive,
-  fullscreen,
-  toggleFullscreen,
+  chrome,
 }: {
   panel: Exclude<LibraryPanel, "type">;
   work: LibraryWorkContent;
@@ -137,10 +134,7 @@ export function LibraryReaderDrawers({
   } | null;
   onFollow: FollowLink;
   onExcerpt: () => void;
-  immersive: boolean;
-  toggleImmersive: () => void;
-  fullscreen: boolean;
-  toggleFullscreen: () => void;
+  chrome: import("@/reader/useReaderChrome").ReaderChrome;
 }) {
   const tabs = [
     { value: "aside", label: "边注", count: work.sidenotes.length },
@@ -320,14 +314,20 @@ export function LibraryReaderDrawers({
           </button>
           <WarmSwitch
             className="border-b border-[var(--border-hair)] px-1 py-1"
-            label="隐藏状态栏"
-            checked={immersive}
-            onCheckedChange={toggleImmersive}
+            label={chrome.fullscreen ? "全屏阅读" : "隐藏状态栏"}
+            checked={chrome.preferred}
+            onCheckedChange={chrome.setPreferred}
           />
-          <button type="button" className={control} onClick={toggleFullscreen}>
-            <Icon name="maximize" size={16} />
-            {fullscreen ? "退出全屏" : "全屏阅读"}
-          </button>
+          {chrome.retry && (
+            <button
+              type="button"
+              className={control}
+              disabled={!chrome.available}
+              onClick={() => void chrome.request(chrome.preferred)}
+            >
+              {chrome.retryLabel}
+            </button>
+          )}
         </div>
       )}
     </WarmDrawer>

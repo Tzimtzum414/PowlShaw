@@ -1,3 +1,4 @@
+import { createReaderChrome } from "./reader/useReaderChrome";
 import {
   Activity,
   Component,
@@ -52,6 +53,7 @@ import {
   importFontFiles,
   supportsSystemLookup,
   isTauriRuntime,
+  nativePlatform,
   useBackHandler,
 } from "@/ports/client-port";
 import type {
@@ -445,12 +447,6 @@ async function readSetting<T>(
 export function App() {
   useOverlayViewport();
   const port = useMemo(() => getClientPort(), []);
-  const chromeRevRef = useRef(0);
-  const chromeStateRef = useRef({
-    surfaceHex: "",
-    isDarkIcons: true,
-    hideStatusBar: false,
-  });
   const volumeTurnBlockedRef = useRef(false);
   const savedTypography = useRef(DEFAULT_TYPOGRAPHY_PREFS);
   const typographySaveRef = useRef({ sequence: 0, readGeneration: 0, chain: Promise.resolve() });
@@ -857,37 +853,13 @@ export function App() {
     [offerRetry],
   );
 
-  const syncSystemChrome = useCallback(
-    (
-      surfaceHex: string,
-      isDarkIcons: boolean,
-      hideStatusBar: boolean,
-      volumeTurnBlocked = volumeTurnBlockedRef.current,
-    ) => {
-      chromeRevRef.current += 1;
-      chromeStateRef.current = { surfaceHex, isDarkIcons, hideStatusBar };
-      volumeTurnBlockedRef.current = volumeTurnBlocked;
-      const state = {
-        ...chromeStateRef.current,
-        volumeTurnBlocked,
-        revision: chromeRevRef.current,
-      };
-      void port.applySystemChrome(state).catch(() => {});
-    },
-    [port],
-  );
-
+  const chromeController = useMemo(() => createReaderChrome(port, nativePlatform()), [port]);
   const setReaderDrawerBlocking = useCallback(
     (blocked: boolean) => {
-      const current = chromeStateRef.current;
-      syncSystemChrome(
-        current.surfaceHex || resolveShellSurfaceHex(appearance.interfacePaper, isDark),
-        current.surfaceHex ? current.isDarkIcons : !isDark,
-        current.hideStatusBar,
-        blocked,
-      );
+      volumeTurnBlockedRef.current = blocked;
+      void chromeController.block(blocked);
     },
-    [appearance.interfacePaper, isDark, syncSystemChrome],
+    [chromeController],
   );
 
   // Bind Android 16 predictive-back bridge & root tab/modal unwind handlers
@@ -913,11 +885,8 @@ export function App() {
       root.setAttribute("data-theme", appearance.themePreference);
       if (meta) meta.content = appearance.themePreference;
     }
-    if (!openBookId) {
-      const hex = resolveShellSurfaceHex(appearance.interfacePaper, isDark);
-      syncSystemChrome(hex, !isDark, false);
-    }
-  }, [appearance, isDark, openBookId, syncSystemChrome]);
+    chromeController.shell(resolveShellSurfaceHex(appearance.interfacePaper, isDark), !isDark);
+  }, [appearance, isDark, chromeController]);
 
   // Listen for OS theme and background privacy changes.
   useEffect(() => {
@@ -1552,8 +1521,6 @@ export function App() {
   const closeReader = useCallback(
     (keepPendingOpen = false) => {
       if (!keepPendingOpen) cancelPendingOpen();
-      syncSystemChrome(resolveShellSurfaceHex(appearance.interfacePaper, isDark), !isDark, false);
-      void port.setSelectionMenuSuppressed(false).catch(() => {});
       ++txtReloadSequence.current;
       requests.current.delete("bubbles");
       requests.current.delete("bookmarks");
@@ -1569,14 +1536,7 @@ export function App() {
       setOpenBookmarks([]);
       setOpenBubbles([]);
     },
-    [
-      appearance.interfacePaper,
-      cancelPendingOpen,
-      clearBookTypography,
-      isDark,
-      port,
-      syncSystemChrome,
-    ],
+    [cancelPendingOpen, clearBookTypography],
   );
 
   const resetOverlays = useCallback(() => {
@@ -2333,9 +2293,7 @@ export function App() {
     [port],
   );
   const setSelectionMenuSuppressed = useCallback(
-    (suppressed: boolean) => {
-      void port.setSelectionMenuSuppressed(suppressed).catch(() => {});
-    },
+    (suppressed: boolean) => port.setSelectionMenuSuppressed(suppressed),
     [port],
   );
   const commitByosConnection = useCallback(
@@ -3050,7 +3008,7 @@ export function App() {
     },
     onUpdateReaderPrefs: updateReaderPrefs,
     onToggleDark: toggleDarkQuick,
-    onChromeSync: syncSystemChrome,
+    chromeController,
     ...(supportsSystemLookup()
       ? { onOpenSystemLookup: (term: string) => port.openSystemDictionary(term) }
       : {}),
@@ -3224,7 +3182,7 @@ export function App() {
           closeReader();
           visitTab("powlshaw");
         },
-        onChromeSync: syncSystemChrome,
+        chromeController,
         onDrawerBlockingChange: setReaderDrawerBlocking,
         onNotify: notify,
         onClose: () => {

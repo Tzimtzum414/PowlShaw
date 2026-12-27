@@ -217,11 +217,10 @@
   min-height: 44px;
 }
 .ps-passage {
-  position: fixed;
-  width: min(260px, calc(100% - 20px));
+  position: relative;
+  width: 100%;
   display: flex;
   justify-content: space-evenly;
-  transform: translateX(-50%);
   border: 1px solid var(--border-control);
   user-select: none;
 }
@@ -1527,17 +1526,6 @@
   .ps-salon-entry[data-preview] :is(button, a) {
     min-width: 44px;
     min-height: 44px;
-  }
-  .ps-passage[data-dock="bottom"] {
-    position: fixed;
-    left: 12px;
-    right: 12px;
-    bottom: calc(var(--ps-safe-bottom, 0px) + 12px);
-    top: auto;
-    width: auto;
-    max-width: 420px;
-    margin-inline: auto;
-    transform: none;
   }
   .ps-editorial-link::before,
   .ps-editorial-ref::before,

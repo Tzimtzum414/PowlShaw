@@ -210,14 +210,12 @@ export function useLibraryPages(
   return { frame, article, ratio, getRatio, pages, layout, seek, step, onScroll, onWheel, gap };
 }
 
-type Passage =
-  { text: string; dock: "bottom" } | { text: string; dock: "float"; x: number; y: number };
+type Passage = { text: string; anchor: { range: Range; backward: boolean } };
 
 export function usePassage(frame: React.RefObject<HTMLElement | null>, blocked: boolean) {
   const [passage, setPassage] = useState<Passage | null>(null);
   useEffect(() => {
     if (blocked) return;
-    const coarse = typeof window !== "undefined" ? window.matchMedia?.("(pointer: coarse)") : null;
     const update = () => {
       const selection = window.getSelection();
       const text = selection?.toString().trim();
@@ -233,30 +231,13 @@ export function usePassage(frame: React.RefObject<HTMLElement | null>, blocked: 
         return;
       }
       const range = selection.getRangeAt(0);
-      const rect = range.getBoundingClientRect();
-      const top = el.getBoundingClientRect().top;
-      if (rect.bottom < top || rect.top > window.innerHeight) {
-        setPassage(null);
-        return;
-      }
-      if (coarse?.matches) {
-        setPassage({ text, dock: "bottom" });
-        return;
-      }
-      const y =
-        rect.top > top + 60 ? rect.top - 56 : Math.min(window.innerHeight - 72, rect.bottom + 8);
-      setPassage({ text, dock: "float", x: rect.left + rect.width / 2, y });
+      const backward =
+        selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+      setPassage({ text, anchor: { range: range.cloneRange(), backward } });
     };
-    const el = frame.current;
     document.addEventListener("selectionchange", update);
-    coarse?.addEventListener?.("change", update);
-    el?.addEventListener("scroll", update);
-    window.addEventListener("resize", update);
     return () => {
       document.removeEventListener("selectionchange", update);
-      coarse?.removeEventListener?.("change", update);
-      el?.removeEventListener("scroll", update);
-      window.removeEventListener("resize", update);
     };
   }, [frame, blocked]);
   function dismiss() {

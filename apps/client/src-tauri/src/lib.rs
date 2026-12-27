@@ -123,6 +123,9 @@ async fn dispatch(
     let app = webview.app_handle().clone();
     let args = args.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if name == "chrome_status" {
+            return native::chrome_status(&app);
+        }
         if name == "chrome_apply" {
             return native::chrome(&app, &args["state"]);
         }
@@ -181,7 +184,7 @@ pub fn run() {
     #[cfg(mobile)]
     let builder = builder.plugin(native::plugin());
     #[cfg(desktop)]
-    let builder = builder.plugin(
+    let builder = builder.manage(native::DesktopChrome::default()).plugin(
         tauri::plugin::Builder::<tauri::Wry>::new("desktop-chrome")
             .js_init_script(format!(
                 "Object.defineProperty(window,'__PS_DESKTOP_OS__',{{value:'{}'}});\n{}",
@@ -225,6 +228,8 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            native::install_selection_menu(app.handle());
             runtime::foreground(app.handle());
             Ok(())
         })
