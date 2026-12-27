@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { gzipSync } from "node:zlib";
 import { z, type EventRow } from "@powlshaw/contracts";
 import { hashSessionToken } from "../auth/session";
 import { getDatabase, type LibsqlClient } from "../db";
@@ -56,13 +55,12 @@ function privateJsonHeaders(request?: Request): Headers {
   return headers;
 }
 
+// Leave transport compression to Next.js / Vercel / Cloudflare so Route Handlers
+// never emit double-gzipped bodies behind edge proxies.
 export function mobileGzipPrivateJson(data: unknown, request?: Request, status = 200): Response {
   const raw = jsonBytes(data);
-  const gzip = acceptsGzip(request) && raw.byteLength >= 1024;
-  const body = gzip ? gzipSync(raw) : raw;
   const headers = privateJsonHeaders(request);
-  if (gzip) headers.set("Content-Encoding", "gzip");
-  return new Response(body as unknown as BodyInit, { status, headers });
+  return new Response(raw as unknown as BodyInit, { status, headers });
 }
 
 function matchesWeakEtag(header: string | null, etag: string): boolean {
@@ -80,10 +78,8 @@ export function mobilePublicJson(
   request?: Request,
 ): Response {
   const raw = jsonBytes(data);
-  const gzip = acceptsGzip(request) && raw.byteLength >= 1024;
-  const encodingSuffix = gzip ? "-gz" : "";
   const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
-  const etag = `W/"${digest}${encodingSuffix}"`;
+  const etag = `W/"${digest}"`;
   const headers = new Headers({
     "Cache-Control": `public, max-age=0, s-maxage=${maxAgeSec}, stale-while-revalidate=${swrSec}`,
     Vary: "Authorization, Cookie, Accept-Encoding",
@@ -91,10 +87,9 @@ export function mobilePublicJson(
     "X-Content-Type-Options": "nosniff",
     "Content-Type": "application/json; charset=utf-8",
   });
-  if (gzip) headers.set("Content-Encoding", "gzip");
   if (matchesWeakEtag(request?.headers.get("if-none-match") ?? null, etag))
     return new Response(null, { status: 304, headers });
-  return new Response((gzip ? gzipSync(raw) : raw) as unknown as BodyInit, {
+  return new Response(raw as unknown as BodyInit, {
     status: 200,
     headers,
   });

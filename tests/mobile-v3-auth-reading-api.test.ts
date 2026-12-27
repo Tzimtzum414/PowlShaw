@@ -1,4 +1,3 @@
-import { gunzipSync } from "node:zlib";
 import sharp from "../apps/web/node_modules/sharp";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cacheTag, MOBILE_V3_ENDPOINTS, readingOverviewOutput } from "@powlshaw/contracts";
@@ -1165,37 +1164,23 @@ it.each([
   },
 );
 
-it("negotiates gzip explicitly for book JSON at 1024 UTF-8 bytes and varies both representations", async () => {
+it("leaves book JSON uncompressed for edge compression and varies representations", async () => {
   await enroll();
   const read = (encoding: string) =>
     invoke("POST reading/book", bundle, token, { "Accept-Encoding": encoding });
   const setBody = (body: string) =>
     db.execute({ sql: "UPDATE reading_chapters SET sanitized_html=?", args: [body] });
-  await setBody("");
-  const overhead = (await (await read("gzip")).arrayBuffer()).byteLength;
-  const small = "晓".repeat(100) + "x".repeat(1023 - overhead - 300);
-  await setBody(small);
-  const below = await read("gzip");
-  expect(below.headers.has("content-encoding")).toBe(false);
-  expect((await below.arrayBuffer()).byteLength).toBe(1023);
-  await setBody(small + "x");
-  const plain = await read("br, gzip;q=0");
-  expect(plain.headers.has("content-encoding")).toBe(false);
-  expect(plain.headers.get("vary")).toBe("Authorization, Cookie, Accept-Encoding");
-  const json = await plain.text();
-  expect(Buffer.byteLength(json)).toBe(1024);
-  for (const encoding of ["gzip", "br, GZip; q=0.8"]) {
+  await setBody("晓".repeat(400));
+  for (const encoding of ["gzip", "br, GZip; q=0.8", "br, gzip;q=0"]) {
     const response = await read(encoding);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
-    expect(response.headers.get("content-encoding")).toBe("gzip");
+    expect(response.headers.has("content-encoding")).toBe(false);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("vary")).toBe("Authorization, Cookie, Accept-Encoding");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(gunzipSync(await response.arrayBuffer()).toString("utf8")).toBe(json);
+    expect((await response.json()).ok).toBe(true);
   }
-  for (const encoding of ["*", "x-gzip", "gzip;q=0.000, *;q=1", "gzip;q=invalid"])
-    expect((await read(encoding)).headers.has("content-encoding")).toBe(false);
 });
 
 it("signs scoped tickets and committed revisions, streams media privately and blocks instantly on takedown", async () => {

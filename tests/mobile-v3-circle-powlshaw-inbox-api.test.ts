@@ -622,22 +622,23 @@ it("paginates published bulletins starting with the pinned changelog", async () 
   expect(tail.nextCursor).toBeNull();
 });
 
-it("uses public validators only for credential-free bulletins and honors gzip negotiation", async () => {
+it("uses public validators only for credential-free bulletins and delegates compression to edge", async () => {
   await db.execute({
     sql: `INSERT INTO bulletins(id,body_md,body_html,detail_html,author_user_id,is_pinned,published_at,created_at)
       VALUES(?,?,?,?,'alice',0,?,'now')`,
     args: ["large", "large", "<p>" + "x".repeat(1600) + "</p>", "", "2026-01-01T00:00:00Z"],
   });
-  const compressed = await rawCall("GET powlshaw/bulletins", {}, "", false, {
+  const response = await rawCall("GET powlshaw/bulletins", {}, "", false, {
     "accept-encoding": "gzip",
   });
-  expect(compressed.status).toBe(200);
-  expect(compressed.headers.get("content-encoding")).toBe("gzip");
-  expect(compressed.headers.get("cache-control")).toBe(
+  expect(response.status).toBe(200);
+  expect(response.headers.has("content-encoding")).toBe(false);
+  expect(response.headers.get("cache-control")).toBe(
     "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
   );
-  const etag = compressed.headers.get("etag");
-  expect(etag).toMatch(/^W\/"[0-9a-f]{16}-gz"$/);
+  expect(response.headers.get("vary")).toBe("Authorization, Cookie, Accept-Encoding");
+  const etag = response.headers.get("etag");
+  expect(etag).toMatch(/^W\/"[0-9a-f]{16}"$/);
 
   const revalidated = await rawCall("GET powlshaw/bulletins", {}, "", false, {
     "accept-encoding": "gzip",
@@ -646,11 +647,6 @@ it("uses public validators only for credential-free bulletins and honors gzip ne
   expect(revalidated.status).toBe(304);
   expect(new Uint8Array(await revalidated.arrayBuffer())).toHaveLength(0);
   expect(revalidated.headers.get("etag")).toBe(etag);
-
-  const qZero = await rawCall("GET powlshaw/bulletins", {}, "", false, {
-    "accept-encoding": "gzip;q=0, *;q=1",
-  });
-  expect(qZero.headers.has("content-encoding")).toBe(false);
 
   for (const [token, cookie] of [
     ["", true],
@@ -700,12 +696,13 @@ it("supports guest browsing, member-only posts, folios and atomic outbox note an
   expect(preview.bodyMarkdown).not.toContain("markdown secret");
   expect(preview.bodyMarkdown.length).toBeLessThanOrEqual(400);
   expect(preview.sanitizedHtml.length).toBeLessThanOrEqual(600);
-  const compressedSalon = await rawCall("GET powlshaw/salon/list", {}, "", false, {
+  const salonResponse = await rawCall("GET powlshaw/salon/list", {}, "", false, {
     "accept-encoding": "gzip",
   });
-  expect(compressedSalon.status).toBe(200);
-  expect(compressedSalon.headers.get("cache-control")).toBe("private, no-store");
-  expect(compressedSalon.headers.get("content-encoding")).toBe("gzip");
+  expect(salonResponse.status).toBe(200);
+  expect(salonResponse.headers.get("cache-control")).toBe("private, no-store");
+  expect(salonResponse.headers.has("content-encoding")).toBe(false);
+  expect(salonResponse.headers.get("vary")).toBe("Authorization, Cookie, Accept-Encoding");
   const fullPreview = await ok("GET powlshaw/salon/detail", { postRef: spoilerId }, "");
   expect(fullPreview.bodyMarkdown).toContain("markdown secret");
   expect(fullPreview.sanitizedHtml).toContain("HTML secret");

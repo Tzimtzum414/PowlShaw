@@ -1,5 +1,4 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { gzipSync } from "node:zlib";
 import { unstable_rethrow } from "next/navigation";
 import { connection } from "next/server";
 import { decodeHtmlEntities } from "../../lib/server/epub-splitter";
@@ -81,24 +80,9 @@ const bookHeaders = {
   "Content-Type": "application/json; charset=utf-8",
 };
 
-function acceptsGzip(encoding: string | null) {
-  let accepted = false;
-  for (const entry of encoding?.split(",") ?? []) {
-    const match = /^gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i.exec(entry.trim());
-    if (!match) continue;
-    if (Number(match[1] ?? 1) === 0) return false;
-    accepted = true;
-  }
-  return accepted;
-}
-
-function bookResponse(request: Request, output: unknown) {
-  const json = Buffer.from(JSON.stringify(output));
-  if (json.length >= 1024 && acceptsGzip(request.headers.get("Accept-Encoding")))
-    return new Response(gzipSync(json), {
-      headers: { ...bookHeaders, "Content-Encoding": "gzip" },
-    });
-  return new Response(json, { headers: bookHeaders });
+// Leave transport compression to Next.js / Vercel / Cloudflare so edge proxies never double-gzip.
+function bookResponse(_request: Request, output: unknown) {
+  return new Response(Buffer.from(JSON.stringify(output)), { headers: bookHeaders });
 }
 
 class Failure extends Error {
