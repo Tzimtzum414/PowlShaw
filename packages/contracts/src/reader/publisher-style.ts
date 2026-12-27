@@ -28,6 +28,7 @@ export const publisherStyleSchema = z
       "verse",
       "epigraph",
       "letter",
+      "monologue",
       "quote",
       "code",
       "table",
@@ -50,3 +51,30 @@ export const publisherStyleManifestSchema = z
       Object.values(styles).every((style) => !style.fontRef || fontRefs.includes(style.fontRef)),
   );
 export type PublisherStyleManifest = z.infer<typeof publisherStyleManifestSchema>;
+
+const offset = z.number().int().nonnegative();
+const coord = offset.max(8192);
+const box = z.strictObject({
+  x: coord,
+  y: coord,
+  width: coord.nullish(),
+  height: coord.nullish(),
+});
+const paragraph = z.strictObject({
+  styleId: id.nullish(),
+  runs: z
+    .array(z.strictObject({ start: offset, end: offset, styleId: id }))
+    .max(2048)
+    .optional(),
+  breaks: z.array(offset).max(32768).optional(),
+  box: box.optional(),
+});
+export const publisherChapterSchema = z.strictObject({
+  manifest: publisherStyleManifestSchema,
+  fonts: z.record(id, z.string().max(160)),
+  layout: z.strictObject({
+    paragraphs: z.record(z.string().regex(/^\d{1,5}$/), paragraph),
+    canvas: z.strictObject({ width: coord.min(64), height: coord.min(64) }).nullish(),
+  }),
+});
+export type PublisherChapter = z.infer<typeof publisherChapterSchema>;

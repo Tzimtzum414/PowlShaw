@@ -410,7 +410,7 @@ impl ReaderHost {
         // The Tauri protocol adapter adds Access-Control-Allow-Origin: * once
         // for font/* responses. Duplicate CORS headers fail in WebViews.
         // Font URLs have a fresh session UUID. Revocable book content never caches.
-        let cache = if is_font(&body.mime) {
+        let cache = if is_font(&body.mime) && !key.starts_with("publisher_") {
             "private, max-age=31536000, immutable"
         } else {
             "no-store"

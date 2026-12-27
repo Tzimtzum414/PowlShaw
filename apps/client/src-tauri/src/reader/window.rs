@@ -76,6 +76,14 @@ impl Client {
             "chapter" => Some(request["chapterIndex"].as_u64().context("chapter index")?),
             _ => anyhow::bail!("invalid reader window"),
         };
+        if request["mode"] == "open" {
+            let _ = publisher::prepare(
+                self.part(book)?,
+                book,
+                #[cfg(target_os = "android")]
+                app,
+            );
+        }
         let (chapters, token) = self.load_spine(
             book,
             #[cfg(target_os = "android")]
@@ -102,6 +110,14 @@ impl Client {
         #[cfg(target_os = "android")] app: &AppHandle,
         index: Option<u64>,
     ) -> Result<V> {
+        if index.is_none() {
+            let _ = publisher::prepare(
+                self.part(book)?,
+                book,
+                #[cfg(target_os = "android")]
+                app,
+            );
+        }
         let (chapters, token) = self.load_spine(
             book,
             #[cfg(target_os = "android")]

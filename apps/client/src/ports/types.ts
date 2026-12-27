@@ -104,6 +104,8 @@ export interface ReaderChapterWindow {
 export type ReaderWindow = ReaderChapterWindow;
 
 export interface ReaderChapter {
+  readonly publisher?: import("@powlshaw/contracts").PublisherChapter;
+  readonly publisherUnavailable?: boolean;
   /** Directory entry. Resolve its body before navigating to it. */
   readonly deferred?: true;
   readonly index: number;

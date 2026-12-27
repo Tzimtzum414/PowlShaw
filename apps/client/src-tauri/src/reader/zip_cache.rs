@@ -103,7 +103,14 @@ impl Archive {
         Box::new(move || archive.page(&name))
     }
 
+    pub(super) fn font(self: &Arc<Self>, name: String, digest: String) -> Loader {
+        let archive = Arc::clone(self);
+        Box::new(move || ps_importer::publisher_font(archive.bytes(&name, 24 << 20)?, &digest))
+    }
     fn page(&self, name: &str) -> Result<Resource> {
+        checked_image(self.bytes(name, MAX_PAGE_BYTES)?)
+    }
+    fn bytes(&self, name: &str, limit: u64) -> Result<Vec<u8>> {
         let mut slot = self
             .zip
             .lock()
@@ -115,7 +122,7 @@ impl Archive {
         }
         let mut entry = slot.as_mut().expect("archive opened").by_name(name)?;
         let size = entry.size();
-        ensure!(size <= MAX_PAGE_BYTES, "image too large");
+        ensure!(size <= limit, "resource too large");
         // Don't grow a full page buffer to probe for EOF. The extra read also
         // lets the ZIP reader check its CRC before releasing the shared cursor.
         let mut bytes = vec![0; size as usize];
@@ -123,7 +130,7 @@ impl Archive {
         ensure!(entry.read(&mut [0])? == 0, "incorrect image size");
         drop(entry);
         drop(slot);
-        checked_image(bytes)
+        Ok(bytes)
     }
 }
 

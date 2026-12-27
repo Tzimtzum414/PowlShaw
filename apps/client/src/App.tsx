@@ -3034,6 +3034,36 @@ export function App() {
         bookTypographyOverride: bookType.bookTypographyOverride,
         onUpdateBookTypography: bookType.patchBookTypography,
         bookTypographyError: bookType.bookTypographyError,
+        onReselectOriginal: async () => {
+          const current = reader.current;
+          if (!current || current.book.id !== activeBook.id || activeBook.origin !== "local")
+            return;
+          const replacement = new BookWindow(port, activeBook.id);
+          try {
+            const bound = await port.relinkBookFile(activeBook.id);
+            if (!bound || current !== reader.current) return;
+            if (bound.id !== activeBook.id) throw new Error("Book identity changed");
+            const index = current.chapterIndex;
+            if (
+              !(await replacement.open({ mode: "open", chapterIndex: index })) ||
+              current !== reader.current ||
+              current.chapterIndex !== index
+            )
+              return;
+            if (!replacement.chapters.some((ch) => ch.index === index && ch.publisher)) {
+              notify("未能核对原书排版，已保留现有正文", "error");
+              return;
+            }
+            current.window.close();
+            current.window = replacement;
+            setOpenChapters(replacement.chapters);
+            notify("已恢复原书排版");
+          } catch {
+            if (current === reader.current) notify("无法恢复排版，请选择导入时的原书文件", "error");
+          } finally {
+            if (current.window !== replacement) replacement.close();
+          }
+        },
         onActiveBookId: (id) => {
           if (reader.current?.book.id === id) mountedReaderId.current = id;
         },
@@ -3050,6 +3080,8 @@ export function App() {
           return chapter;
         },
         onChapterChange: (index) => {
+          if (activeBook.origin === "local" && reader.current?.book.id === activeBook.id)
+            reader.current.chapterIndex = index;
           reader.current?.window.activate(index);
           void refreshBubbles(activeBook, index);
         },

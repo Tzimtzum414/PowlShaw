@@ -1,5 +1,10 @@
 mod archive;
+mod publisher_fonts;
+mod publisher_layout;
+mod publisher_styles;
 pub use archive::repair_epub_images;
+pub use archive::repair_publisher_styles;
+pub use publisher_fonts::publisher_font;
 mod epub_notes;
 mod mobi;
 mod plain;

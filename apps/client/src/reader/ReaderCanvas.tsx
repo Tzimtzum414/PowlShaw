@@ -41,6 +41,8 @@ import {
   type RichParagraph,
   type TextRange,
 } from "./rich-text";
+import { publisherMode, publisherPresentation, type PublisherParagraph } from "./publisherStyles";
+import { PublisherFontFaces, PublisherCanvas } from "./PublisherFontFaces";
 import "./inline-reading.css";
 
 const readerTextStyle = { fontFamily: "var(--ps-reader-font)" } as const;
@@ -86,18 +88,24 @@ function renderInlineText(
       ]
         .join(" ")
         .trim();
-      const styled = className ? (
-        <span key={piece.start} className={className} style={readerTextStyle}>
-          {content}
-        </span>
-      ) : (
-        content
-      );
+      const styled =
+        className || piece.publisher || piece.breakBefore ? (
+          <span
+            key={piece.start}
+            className={className}
+            style={piece.publisher?.css}
+            data-publisher-break={piece.breakBefore}
+          >
+            {content}
+          </span>
+        ) : (
+          content
+        );
       return renderSlice(piece.start, piece.end, styled);
     });
     const key = group.pieces[0]!.start;
     return group.ruby ? (
-      <ruby key={key}>
+      <ruby key={key} style={{ rubyPosition: group.pieces[0]?.publisher?.css.rubyPosition }}>
         {pieces}
         <rt data-rt={group.ruby} />
       </ruby>
@@ -161,6 +169,7 @@ function extractParagraphs(chapter: ReaderChapter): readonly ReaderParagraph[] {
 
 const Paragraph = memo(function Paragraph({
   para,
+  publisher,
   heading,
   rich,
   cue,
@@ -173,6 +182,7 @@ const Paragraph = memo(function Paragraph({
   onDiscuss,
 }: Pick<CanvasProps, "onSelect" | "onImage"> & {
   para: ReaderParagraph;
+  publisher: PublisherParagraph | undefined;
   heading: boolean;
   rich: RichParagraph | undefined;
   cue: TextRange | undefined;
@@ -234,11 +244,11 @@ const Paragraph = memo(function Paragraph({
     ? para.text
     : segments.map(({ start, end, notes }) => {
         const parts =
-          !rich && !cue && slices.length === 1
+          !rich && !cue && !publisher && slices.length === 1
             ? renderSliceText(start, end, para.text.slice(start, end))
             : renderInlineText(
                 para.text,
-                inlineGroups(start, end, rich, cue, slices),
+                inlineGroups(start, end, rich, cue, slices, publisher),
                 renderSliceText,
               );
         const note = notes[0];
@@ -266,6 +276,9 @@ const Paragraph = memo(function Paragraph({
   return (
     <section
       className="reader-paragraph"
+      style={publisher?.container}
+      data-publisher={publisher ? "true" : undefined}
+      data-publisher-vertical={publisher?.line.writingMode === "vertical-rl" || undefined}
       data-jump-focus={jumpFocused || undefined}
       data-no-indent={noIndent || undefined}
       data-poetry={noIndent || undefined}
@@ -286,7 +299,7 @@ const Paragraph = memo(function Paragraph({
         </button>
       )}
       <Line
-        style={readerTextStyle}
+        style={publisher?.line ?? readerTextStyle}
         className={
           heading ? "reader-chapter-title" : level ? "reader-subhead ps-prose" : "ps-prose"
         }
@@ -519,10 +532,10 @@ function RunningHeader({
 export function ReaderCanvas(props: CanvasProps) {
   const { reader, activeFont, chapterState = "ready", ordinal, onRetryChapter, onNext } = props;
   const { prefs, chapters } = reader;
-  const fontSize = opticalFontSize(
-    prefs.fontSizePx,
-    prefs.usePublisherStyles ? 1 : activeFont.opticalScale,
-  );
+  const preserve = props.chapter.publisher
+    ? publisherMode(prefs) === "preserve"
+    : prefs.usePublisherStyles;
+  const fontSize = opticalFontSize(prefs.fontSizePx, preserve ? 1 : activeFont.opticalScale);
   // Mount frame observers and the viewport handle only when the chapter has a track.
   if (chapterState === "ready") return <ReadyReaderCanvas {...props} fontSize={fontSize} />;
 
@@ -585,7 +598,12 @@ function ReadyReaderCanvas({
   const next = chapters[ordinal + 1];
   const isLastChapter = !next;
   const nextTitle = next?.title?.trim();
-  const bodyFont = prefs.usePublisherStyles ? "var(--font-body-serif)" : activeFont.cssFamily;
+  const mode = publisherMode(prefs);
+  const presentation = useMemo(() => publisherPresentation(chapter, mode), [chapter, mode]);
+  const canvas = presentation?.canvas;
+  const bodyFont = (chapter.publisher ? mode === "preserve" : prefs.usePublisherStyles)
+    ? "var(--font-body-serif)"
+    : activeFont.cssFamily;
   const fontFamily =
     prefs.writingDirection === "vertical-rl" ? `"PS Vertical Punct", ${bodyFont}` : bodyFont;
   const { frame, track, paged, vertical, layout, jumpFocus, atChapterEnd } = useReaderLayout({
@@ -595,7 +613,7 @@ function ReadyReaderCanvas({
     viewport,
     onPositionChange,
     onPrefetch,
-    typography: `${book.hideAnnotations}:${reader.coReadingBubbles.length}:${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
+    typography: `${mode}:${book.hideAnnotations}:${reader.coReadingBubbles.length}:${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
   });
   const showFinis = readable && atChapterEnd && !hudVisible && !obstructed;
   useMarkShift(track, fontFamily);
@@ -655,6 +673,7 @@ function ReadyReaderCanvas({
         <Paragraph
           key={para.id}
           para={para}
+          publisher={presentation?.paragraphs.get(para.index)}
           heading={para === heading}
           rich={rich?.get(para.index)}
           cue={cue?.index === para.index ? cue.range : undefined}
@@ -669,6 +688,7 @@ function ReadyReaderCanvas({
       )),
     [
       chapter.paragraphs,
+      presentation,
       heading,
       rich,
       cue,
@@ -758,6 +778,13 @@ function ReadyReaderCanvas({
         event.clipboardData.setData("text/plain", sanitized ?? text ?? "");
       }}
     >
+      {presentation && (
+        <PublisherFontFaces
+          fonts={presentation.fonts}
+          cursive={presentation.cursive}
+          track={track}
+        />
+      )}
       <RunningHeader
         frame={frame}
         paged={paged}
@@ -791,13 +818,17 @@ function ReadyReaderCanvas({
                 : {}),
             }}
           >
-            {!heading && !fullImage && (
+            {!heading && !fullImage && !canvas && (
               <h1 className="reader-chapter-title" style={readerTextStyle}>
                 {chapter.title || book.title}
               </h1>
             )}
             {readable ? (
-              paragraphs
+              canvas ? (
+                <PublisherCanvas {...canvas}>{paragraphs}</PublisherCanvas>
+              ) : (
+                paragraphs
+              )
             ) : (
               <div className="reader-chapter-status">
                 <p role="status">本章无正文内容</p>

@@ -1,3 +1,4 @@
+import type { PublisherParagraph, PublisherRun } from "./publisherStyles";
 import type { ReaderChapter, ReaderParagraph } from "@/ports/types";
 
 /**
@@ -189,6 +190,8 @@ export function richChapter(
 }
 
 export interface InlinePiece extends TextRange {
+  readonly publisher?: PublisherRun;
+  readonly breakBefore?: true;
   readonly styles: readonly InlineStyle[];
   readonly cue: boolean;
 }
@@ -205,12 +208,14 @@ export function inlineGroups(
   rich: RichParagraph | undefined,
   cue: TextRange | undefined,
   slices: readonly TextRange[] = [],
+  publisher?: PublisherParagraph,
 ): readonly InlineGroup[] {
   const ranges = [
     ...(rich?.styles ?? []),
     ...(rich?.rubies ?? []),
     ...(cue ? [cue] : []),
     ...slices,
+    ...(publisher?.runs ?? []),
   ];
   const cuts = new Set([start, end]);
   for (const r of ranges) {
@@ -218,6 +223,9 @@ export function inlineGroups(
     if (r.start > start) cuts.add(r.start);
     if (r.end < end) cuts.add(r.end);
   }
+  if (publisher)
+    for (const offset of publisher.breaks) if (offset > start && offset < end) cuts.add(offset);
+  let runIndex = 0;
   const points = [...cuts].sort((a, b) => a - b);
   const rubies = rich?.rubies.filter((r) => r.start < end && r.end > start) ?? [];
   const groups: { pieces: InlinePiece[]; ruby?: string; until: number }[] = [];
@@ -225,7 +233,12 @@ export function inlineGroups(
   for (let i = 0; i + 1 < points.length; i++) {
     const from = points[i]!;
     const to = points[i + 1]!;
+    const runs = publisher?.runs;
+    while (runs?.[runIndex] && runs[runIndex]!.end <= from) runIndex++;
+    const run = runs?.[runIndex];
     const piece: InlinePiece = {
+      ...(run && run.start <= from && run.end >= to ? { publisher: run } : {}),
+      ...(publisher?.breaks.has(from) ? { breakBefore: true } : {}),
       start: from,
       end: to,
       styles: rich?.styles.filter((s) => s.start <= from && s.end >= to).map((s) => s.style) ?? [],

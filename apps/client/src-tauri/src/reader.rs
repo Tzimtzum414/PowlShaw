@@ -16,6 +16,7 @@ use std::{
 #[cfg(target_os = "android")]
 use tauri::AppHandle;
 mod positions;
+mod publisher;
 mod window;
 
 pub fn confined(dir: &Path, rel: &str) -> Result<PathBuf> {
@@ -406,8 +407,21 @@ impl Client {
                     Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?))
                 })? {
                     let (n, name) = item?;
-                    assets.insert(n);
-                    pages.insert(format!("image{index}_{n}"), archive_image(name)?);
+                    match archive_image(name) {
+                        Ok(loader) => {
+                            assets.insert(n);
+                            pages.insert(format!("image{index}_{n}"), loader);
+                        }
+                        // Keep stored image slots in paragraphs_json so cached
+                        // text remains readable when the original is offline.
+                        Err(_)
+                            if p.scope == "device"
+                                && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 let mut images = p.db.prepare_cached(
                     "SELECT relative_path,CAST(origin AS INTEGER) FROM assets
@@ -490,6 +504,16 @@ impl Client {
             for (position, n) in images {
                 chapter["paragraphs"][position]["imageUrl"] = json!(format!("image{index}_{n}"));
             }
+            if p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") {
+                let _ = publisher::attach(
+                    p,
+                    book,
+                    &mut chapter,
+                    &mut pages,
+                    #[cfg(target_os = "android")]
+                    app,
+                );
+            }
             out.push(chapter);
         }
         drop(rows);
@@ -500,6 +524,16 @@ impl Client {
         if !pages.is_empty() {
             let token = self.host.open_pages(&reference, pages)?;
             for ch in &mut out {
+                if let Some(fonts) = ch
+                    .get_mut("publisher")
+                    .and_then(|p| p["fonts"].as_object_mut())
+                {
+                    for key in fonts.values_mut() {
+                        if let Some(name) = key.as_str() {
+                            *key = json!(url(&token, name));
+                        }
+                    }
+                }
                 for para in ch["paragraphs"].as_array_mut().unwrap() {
                     if let Some(key) = para["imageUrl"].as_str() {
                         para["imageUrl"] = json!(url(&token, key))

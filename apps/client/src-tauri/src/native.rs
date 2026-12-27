@@ -815,6 +815,45 @@ fn import_one(
             [id, &fingerprint],
             |row| row.get(0),
         )?;
+        if !ready_link {
+            use rusqlite::OptionalExtension;
+            // A missing managed original can be restored without replacing its
+            // spine or importing another book. Never clobber an existing file.
+            let managed: Option<String> =
+                p.db.query_row(
+                    "SELECT a.relative_path FROM local_books b JOIN assets a ON a.book_id=b.id
+                 JOIN file_bindings f ON f.book_id=b.id AND f.uri=a.relative_path
+                 WHERE b.id=? AND b.availability='ready' AND b.storage_mode='copy'
+                 AND b.format IN ('EPUB','FIXED_EPUB') AND a.kind='source_book' AND a.digest=?",
+                    rusqlite::params![id, fingerprint],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(rel) = managed {
+                let dest = p.dir.join(&rel);
+                ensure!(
+                    dest.parent() == Some(p.dir.join("originals").as_path())
+                        && !p.dir.join("originals").is_symlink()
+                );
+                if !dest.try_exists()? {
+                    let mut tmp = tempfile::NamedTempFile::new_in(&p.dir)?;
+                    std::io::copy(&mut File::open(path)?.take(size + 1), &mut tmp)?;
+                    use std::io::Seek;
+                    tmp.rewind()?;
+                    let mut check = Sha256::new();
+                    ensure!(
+                        std::io::copy(&mut tmp, &mut check)? == size
+                            && format!("sha256:{:x}:{size}", check.finalize()) == fingerprint
+                    );
+                    tmp.persist_noclobber(dest)?;
+                }
+                p.db.execute(
+                    "UPDATE file_bindings SET status='ready' WHERE book_id=?",
+                    [id],
+                )?;
+                return Ok(id.into());
+            }
+        }
         if ready_link {
             if link {
                 let uri = mobile_uri
@@ -1452,6 +1491,40 @@ mod tests {
             assert!(uri.starts_with("originals/"));
             assert_eq!(fs::read_to_string(p.dir.join(uri))?, name);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reselect_missing_managed_epub_checks_identity_and_never_overwrites() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut p = ps_db::Partition::open(root.path(), "device")?;
+        let path = root.path().join("test.epub");
+        let mut z = zip::ZipWriter::new(File::create(&path)?);
+        for (key, data) in [
+            ("mimetype", "application/epub+zip"),
+            (
+                "book.opf",
+                r#"<package><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#,
+            ),
+            ("a.xhtml", "<html><body><p>original</p></body></html>"),
+        ] {
+            z.start_file(key, zip::write::SimpleFileOptions::default())?;
+            z.write_all(data.as_bytes())?;
+        }
+        z.finish()?;
+        let id = ps_importer::import(&mut p, &path, ps_importer::Mode::Copy)?;
+        let orig = p.dir.join(format!("originals/{id}.EPUB"));
+        let detached = root.path().join("detached");
+        fs::rename(&orig, &detached)?;
+        let different = root.path().join("other.epub");
+        fs::write(&different, b"other")?;
+        assert!(import_one(&mut p, &different, true, Some(&id), None).is_err());
+        assert!(!orig.exists());
+        assert_eq!(import_one(&mut p, &path, true, Some(&id), None)?, id);
+        assert_eq!(fs::read(&orig)?, fs::read(&detached)?);
+        fs::write(&orig, b"never replace")?;
+        let _ = import_one(&mut p, &path, true, Some(&id), None);
+        assert_eq!(fs::read(&orig)?, b"never replace");
         Ok(())
     }
 

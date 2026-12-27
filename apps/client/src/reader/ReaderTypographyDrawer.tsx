@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { mergeTypographyOverrides } from "@powlshaw/contracts";
+import { publisherMode, type PublisherMode } from "./publisherStyles";
 import { readerColumns } from "./readerAnchor";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
 import { fontImportNotice, importFontFiles, isTauriRuntime } from "@/ports/client-port";
@@ -308,6 +309,64 @@ function LayoutOptions({
   );
 }
 
+function isEpub(reader: UnifiedReaderViewProps) {
+  return reader.book.format === "EPUB" || reader.book.format === "FIXED_EPUB";
+}
+function modePatch(reader: UnifiedReaderViewProps, mode: PublisherMode) {
+  return {
+    usePublisherStyles: mode === "preserve",
+    typographyV2: mergeTypographyOverrides(
+      reader.bookTypographyOverride != null
+        ? { version: 2 }
+        : (reader.prefs.typographyV2 ?? { version: 2 }),
+      { version: 2, font: { publisherMode: mode } },
+    ),
+  };
+}
+
+function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
+  const [pending, setPending] = useState(false);
+  const mode = publisherMode(reader.prefs);
+  const reselect = reader.onReselectOriginal;
+  return (
+    <>
+      <div className={flatRowClass}>
+        <label className="ps-ui-label" htmlFor="reader-publisher-mode">
+          原书排版
+        </label>
+        <select
+          id="reader-publisher-mode"
+          className="reader-action"
+          value={mode}
+          onChange={(e) =>
+            reader.onUpdatePrefs(modePatch(reader, e.currentTarget.value as PublisherMode))
+          }
+        >
+          <option value="preserve">保留原书样式</option>
+          <option value="body">只替换正文字体</option>
+          <option value="uniform">统一排版</option>
+        </select>
+      </div>
+      {reader.chapters.some((ch) => ch.publisherUnavailable) && reselect && (
+        <div className={flatRowClass}>
+          <span role="status">原书排版暂不可用</span>
+          <button
+            className="reader-action"
+            type="button"
+            disabled={pending}
+            onClick={() => {
+              setPending(true);
+              void reselect().finally(() => setPending(false));
+            }}
+          >
+            {pending ? "正在核对原书…" : "重新选择原书文件"}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
 function FontList({
   reader,
   fonts,
@@ -333,7 +392,9 @@ function FontList({
   const listed = [...newFonts, ...fonts.filter((font) => initialKeys.has(font.key))];
   const [trialKey, setTrialKey] = useState<string | null>(null);
   const comparing = trialKey !== null;
-  const current = prefs.usePublisherStyles ? null : activeFont;
+  const current = (isEpub(reader) ? publisherMode(prefs) === "preserve" : prefs.usePublisherStyles)
+    ? null
+    : activeFont;
   const trial = comparing ? fonts.find((font) => font.key === trialKey) : undefined;
 
   async function importFont(run: () => Promise<Parameters<typeof fontImportNotice>[0] | void>) {
@@ -353,7 +414,12 @@ function FontList({
 
   function applyFont(font: ReadingFontPreset) {
     setTrialKey(null);
-    onUpdatePrefs({ fontKey: font.key, usePublisherStyles: false });
+    onUpdatePrefs({
+      fontKey: font.key,
+      ...(isEpub(reader)
+        ? modePatch(reader, publisherMode(prefs) === "uniform" ? "uniform" : "body")
+        : { usePublisherStyles: false }),
+    });
   }
 
   return (
@@ -534,7 +600,8 @@ export function ReaderTypographyDrawer(props: Props) {
         )
       }
       headerRight={
-        main && (
+        main &&
+        !isEpub(reader) && (
           <button
             type="button"
             className="reader-action"
@@ -554,6 +621,7 @@ export function ReaderTypographyDrawer(props: Props) {
           <FontList {...props} reader={controls} local={local} />
         ) : (
           <>
+            {isEpub(reader) && <PublisherOptions reader={controls} />}
             <div className={`${flatRowClass} reader-size`}>
               <span className="ps-ui-label reader-type-label">字号</span>
               <div role="group" aria-label="字号">
@@ -757,7 +825,13 @@ export function ReaderTypographyDrawer(props: Props) {
             >
               字体
               <span className="ps-ui-label min-w-0 truncate">
-                {prefs.usePublisherStyles ? "默认衬线字体" : activeFont.label}
+                {isEpub(reader)
+                  ? publisherMode(prefs) === "preserve"
+                    ? "原书字体"
+                    : activeFont.label
+                  : prefs.usePublisherStyles
+                    ? "默认衬线字体"
+                    : activeFont.label}
               </span>
               <Icon name="chevron-right" size={16} />
             </button>

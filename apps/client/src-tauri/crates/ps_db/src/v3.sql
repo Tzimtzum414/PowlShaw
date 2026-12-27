@@ -114,6 +114,21 @@ CREATE TABLE IF NOT EXISTS spine_images(
  ordinal INTEGER NOT NULL, href TEXT NOT NULL, PRIMARY KEY(spine_id,ordinal)
 ) STRICT;
 
+-- Local, rebuildable EPUB metadata. Never part of personal sync payloads.
+CREATE TABLE IF NOT EXISTS publisher_books(
+ book_id TEXT PRIMARY KEY REFERENCES local_books ON DELETE CASCADE,
+ version INTEGER NOT NULL, manifest TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS publisher_fonts(
+ book_id TEXT NOT NULL REFERENCES local_books ON DELETE CASCADE,
+ font_ref TEXT NOT NULL, href TEXT NOT NULL, digest TEXT NOT NULL,
+ PRIMARY KEY(book_id,font_ref)
+) STRICT;
+CREATE TABLE IF NOT EXISTS publisher_chapters(
+ spine_id TEXT PRIMARY KEY REFERENCES spine_items ON DELETE CASCADE,
+ digest TEXT NOT NULL, presentation TEXT NOT NULL
+) STRICT;
+
 -- Derived from the local EPUB. The owning spine is the source of the reference.
 CREATE TABLE IF NOT EXISTS epub_notes(
  spine_id TEXT NOT NULL REFERENCES spine_items(id) ON DELETE CASCADE,

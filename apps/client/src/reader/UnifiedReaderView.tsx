@@ -162,6 +162,7 @@ export interface UnifiedReaderViewProps {
   readonly bookTypographyOverride?: BookTypographyOverride | null;
   readonly onUpdateBookTypography?: (patch: BookTypographyPatch | null) => Promise<void> | void;
   readonly bookTypographyError?: string | null;
+  readonly onReselectOriginal?: () => Promise<void>;
   readonly onActiveBookId?: (bookId: string) => void;
   readonly onDrawerBlockingChange?: (blocked: boolean) => void;
   readonly onSelectionMenuSuppressed?: (suppressed: boolean) => void;

@@ -328,6 +328,11 @@ export function useReaderLayout({
     const observer = new ResizeObserver(queueMeasure);
     observer.observe(el);
     if (!paged && el.firstElementChild) observer.observe(el.firstElementChild);
+    const publisherReady = () => {
+      remember();
+      queueMeasure();
+    };
+    article.addEventListener("ps-publisher-ready", publisherReady);
     article.addEventListener("load", queueMeasure, true);
     article.addEventListener("transitionrun", onTransition);
     article.addEventListener("transitionend", onTransition);
@@ -346,6 +351,7 @@ export function useReaderLayout({
       cancelAnimationFrame(endFrame);
       cancelAnimationFrame(measureFrame);
       observer.disconnect();
+      article.removeEventListener("ps-publisher-ready", publisherReady);
       article.removeEventListener("load", queueMeasure, true);
       article.removeEventListener("transitionrun", onTransition);
       article.removeEventListener("transitionend", onTransition);

@@ -434,6 +434,7 @@ pub(super) enum Import {
     Pages,
     Epub,
     NotesOnly,
+    StylesOnly,
 }
 
 fn checked_names(z: &mut ZipArchive<&mut File>) -> Result<Vec<String>> {
@@ -689,6 +690,8 @@ fn parse_package<'a>(
     let mut seen = HashSet::new();
     let mut titles: HashSet<String> = HashSet::new();
     let mut notes = epub_notes::Notes::default();
+    let mut publisher = publisher_layout::Publisher::new(doc, opf, entries);
+    let repair = mode == Import::StylesOnly;
     // Only open the auxiliary spine if the main spine yielded no usable
     // chapters. Notes-only repair follows the stored layout from either pass.
     for auxiliary in [false, true] {
@@ -712,7 +715,7 @@ fn parse_package<'a>(
             if rasters.candidate(key) {
                 candidates.push(key);
                 if mode != Import::NotesOnly && rasters.readable(z, key) {
-                    sink.chapter(key, key, "", &[], true)?;
+                    save_epub_page(sink, repair, key, key, "", &[], true)?;
                 }
                 continue;
             }
@@ -788,14 +791,26 @@ fn parse_package<'a>(
                     && seen.insert(name)
                     && rasters.readable(z, name)
                 {
-                    sink.chapter(name, &title, "", &[], true)?;
+                    save_epub_page(sink, repair, name, &title, "", &[], true)?;
                 }
                 continue;
             }
-            let spine = format!("{}-{}", sink.id, sink.n);
-            notes.collect(sink.n, body, links, &lines);
-            // Persist exactly the mapped HTML used for paragraph and footnote offsets.
-            sink.insert_clean(key, &title, &html, &lines, false)?;
+            if !repair {
+                notes.collect(sink.n, body, links, &lines);
+            }
+            let spine = save_epub_page(sink, repair, key, &title, &html, &lines, false)?;
+            let layout = n.attribute("properties").unwrap_or_default();
+            let fixed = layout.contains("layout-pre-paginated")
+                || meta.fixed && !layout.contains("layout-reflowable");
+            if let Some(data) = publisher.chapter(z, entries, body, key, &lines, fixed) {
+                sink.db.execute(
+                    "INSERT OR REPLACE INTO publisher_chapters VALUES(?,?,?)",
+                    params![spine, format!("{:x}", Sha256::digest(&html)), data],
+                )?;
+            }
+            if repair {
+                continue;
+            }
             for (index, name) in paths.iter().enumerate() {
                 if !rasters.readable(z, name) {
                     continue;
@@ -809,6 +824,12 @@ fn parse_package<'a>(
     }
     if seen.is_empty() || mode != Import::NotesOnly && sink.n == 0 {
         return Ok(None);
+    }
+    if mode != Import::NotesOnly {
+        publisher.save(sink)?;
+    }
+    if repair {
+        return Ok(Some(meta));
     }
     notes.insert(z, entries, sink)?;
     if mode == Import::NotesOnly {
@@ -833,6 +854,61 @@ fn parse_package<'a>(
             ),
     );
     Ok(Some(meta))
+}
+
+fn save_epub_page(
+    sink: &mut Sink,
+    repair: bool,
+    key: &str,
+    title: &str,
+    html: &str,
+    lines: &[String],
+    comic: bool,
+) -> Result<String> {
+    if !repair {
+        let id = format!("{}-{}", sink.id, sink.n);
+        sink.insert_clean(key, title, html, lines, comic)?;
+        return Ok(id);
+    }
+    let id=sink.db.query_row(
+        "SELECT id FROM spine_items WHERE book_id=?1 AND ordinal=?2 AND href=?3 AND coalesce(stable_chapter_key,href)=?3
+         AND html=?4 AND paragraphs_json=?5 AND kind=?6 AND content_digest=?7",
+        params![sink.id,sink.n,key,html,serde_json::to_string(lines)?,if comic{"comic_page"}else{"chapter"},format!("{:x}",Sha256::digest(html))],|r|r.get(0)).context("EPUB anchors changed")?;
+    sink.n += 1;
+    Ok(id)
+}
+
+/// Replay exactly the importer's spine selection in a write-isolated mode.
+pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Result<()> {
+    ensure!(p.scope == "device" && file.metadata()?.len() <= MAX);
+    let stamp = file.metadata()?.modified().ok();
+    let tx = p.db.unchecked_transaction()?;
+    let (identity, count): (String, usize) = tx.query_row(
+        "SELECT stable_identity,(SELECT count(*) FROM spine_items WHERE book_id=?1)
+         FROM local_books WHERE id=?1 AND source_kind='local' AND format IN ('EPUB','FIXED_EPUB')
+         AND status!='taken_down' AND availability='ready'",
+        [book],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    let size = std::io::copy(&mut file.take(MAX + 1), &mut hash)?;
+    ensure!(
+        size <= MAX && format!("sha256:{:x}:{size}", hash.finalize()) == identity,
+        "source changed"
+    );
+    file.rewind()?;
+    tx.execute("DELETE FROM publisher_chapters WHERE spine_id IN(SELECT id FROM spine_items WHERE book_id=?)",[book])?;
+    let mut sink = Sink::new(&tx, book)?;
+    parse(file, &mut sink, Import::StylesOnly)?;
+    ensure!(sink.n == count, "EPUB spine changed");
+    ensure!(
+        file.metadata()?.len() == size && file.metadata()?.modified().ok() == stamp,
+        "source changed during extraction"
+    );
+    drop(sink);
+    tx.commit()?;
+    Ok(())
 }
 
 fn image_sources<'a>(
