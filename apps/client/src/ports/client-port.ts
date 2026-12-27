@@ -26,6 +26,7 @@ import type {
   Timeline,
   TimelineCursor,
   CoReadingBookSummary,
+  CoReadingDownloadProgress,
   CoReadingBubbleInput,
   CoReadingBubbleItem,
   CoReadingEssayItem,
@@ -35,6 +36,7 @@ import type {
   LibraryEventEdition,
   LibraryWorkContent,
   LibraryWorkSummary,
+  ListReadOptions,
   PowlshawBulletinItem,
   ReaderBookmark,
   ReaderChapterWindow,
@@ -222,6 +224,8 @@ export interface ClientPort {
   probeApiOrigin(origin?: string | null): Promise<ApiConnectionProbeResult>;
   subscribeListCache?(listener: (ev: ListCacheEvent) => void): () => void;
   setVolumeTurn(enabled: boolean): Promise<void>;
+  onCoReadingDownloadProgress?(listener: (progress: CoReadingDownloadProgress) => void): () => void;
+  getCoReadingDownloadStates?(): Promise<Readonly<Record<string, CoReadingDownloadProgress>>>;
   resetPassword(input: {
     username: string;
     resetToken: string;
@@ -313,7 +317,13 @@ export interface ClientPort {
   }): Promise<UserSession>;
 
   // Co-reading room
-  listCoReadingLobby(): Promise<readonly CoReadingBookSummary[]>;
+  listCoReadingLobby(options: {
+    readonly cacheOnly: true;
+  }): Promise<readonly CoReadingBookSummary[] | null>;
+  listCoReadingLobby(options?: {
+    readonly cacheOnly?: false;
+  }): Promise<readonly CoReadingBookSummary[]>;
+  listCoReadingLobby(options?: ListReadOptions): Promise<readonly CoReadingBookSummary[] | null>;
   enrollCoReadingBook(bookId: string): Promise<void>;
   downloadCoReadingOffline(bookId: string): Promise<void>;
   listCoReadingMatrix(bookId: string): Promise<readonly CoReadingMatrixRow[]>;
@@ -350,13 +360,34 @@ export interface ClientPort {
   replyCircleEntry(entryId: string, body: string): Promise<void>;
 
   // PowlShaw independent space (Bulletins + Salon + Read-only Library — NEVER added to bookshelf)
-  listBulletins(): Promise<readonly PowlshawBulletinItem[]>;
+  listBulletins(options: {
+    readonly cacheOnly: true;
+  }): Promise<readonly PowlshawBulletinItem[] | null>;
+  listBulletins(options?: { readonly cacheOnly?: false }): Promise<readonly PowlshawBulletinItem[]>;
+  listBulletins(options?: ListReadOptions): Promise<readonly PowlshawBulletinItem[] | null>;
+  listSalonPosts(
+    kind: "folio" | "note" | "thread",
+    month: string | undefined,
+    pages: number | undefined,
+    sort: SalonSortOption | undefined,
+    cursor: TimelineCursor | null | undefined,
+    options: { readonly cacheOnly: true },
+  ): Promise<Timeline<SalonPostItem> | null>;
   listSalonPosts(
     kind: "folio" | "note" | "thread",
     month?: string,
     pages?: number,
     sort?: SalonSortOption,
     cursor?: TimelineCursor | null,
+    options?: { readonly cacheOnly?: false },
+  ): Promise<Timeline<SalonPostItem>>;
+  listSalonPosts(
+    kind: "folio" | "note" | "thread",
+    month?: string,
+    pages?: number,
+    sort?: SalonSortOption,
+    cursor?: TimelineCursor | null,
+    options?: ListReadOptions,
   ): Promise<Timeline<SalonPostItem>>;
   publishSalonNote(input: {
     title: string;
@@ -367,7 +398,21 @@ export interface ClientPort {
   getSalonPostDetail(postId: string, cursor?: string | TimelineCursor): Promise<SalonPostItem>;
   replySalonPost(postId: string, body: string, parentReplyId?: string): Promise<void>;
   listLibraryEditions(): Promise<readonly LibraryEventEdition[]>;
-  listLibraryWorks(editionSlug?: string, query?: string): Promise<readonly LibraryWorkSummary[]>;
+  listLibraryWorks(
+    editionSlug: string | undefined,
+    query: string | undefined,
+    options: { readonly cacheOnly: true },
+  ): Promise<readonly LibraryWorkSummary[] | null>;
+  listLibraryWorks(
+    editionSlug?: string,
+    query?: string,
+    options?: { readonly cacheOnly?: false },
+  ): Promise<readonly LibraryWorkSummary[]>;
+  listLibraryWorks(
+    editionSlug?: string,
+    query?: string,
+    options?: ListReadOptions,
+  ): Promise<readonly LibraryWorkSummary[] | null>;
   loadLibraryWork(workSlug: string, chapterSlug?: string): Promise<LibraryWorkContent | null>;
   toggleSalonLike(postId: string): Promise<void>;
 
@@ -414,7 +459,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.0.4";
+const CURRENT_APP_VERSION = "3.0.5";
 
 function browserPlatform(): string {
   if (typeof navigator === "undefined") return "windows";
@@ -1196,6 +1241,8 @@ function createZeroDemoWebAdapter(): ClientPort {
       };
     },
     subscribeListCache: () => () => undefined,
+    onCoReadingDownloadProgress: () => () => undefined,
+    getCoReadingDownloadStates: async () => ({}),
     async setVolumeTurn() {},
     resetPassword: nativeOnly,
     withdrawCoReadingBubble: nativeOnly,
@@ -1716,9 +1763,9 @@ function createZeroDemoWebAdapter(): ClientPort {
       throw new Error("请先登录破晓账号");
     },
 
-    async listCoReadingLobby() {
-      return [];
-    },
+    listCoReadingLobby: (async (options?: ListReadOptions) => {
+      return options?.cacheOnly ? null : [];
+    }) as ClientPort["listCoReadingLobby"],
     async enrollCoReadingBook() {
       throw new Error("请先登录破晓账号以加入共读");
     },
@@ -1823,10 +1870,17 @@ function createZeroDemoWebAdapter(): ClientPort {
       lsSet("circle_local", list);
     },
 
-    async listBulletins() {
-      return [];
-    },
-    async listSalonPosts(kind, month, _pages, sort = "recent") {
+    listBulletins: (async (options?: ListReadOptions) => {
+      return options?.cacheOnly ? null : [];
+    }) as ClientPort["listBulletins"],
+    listSalonPosts: (async (
+      kind: SalonPostItem["kind"],
+      month?: string,
+      _pages?: number,
+      sort: SalonSortOption = "recent",
+      _cursor?: TimelineCursor | null,
+      options?: ListReadOptions,
+    ) => {
       const items = lsGet<SalonPostItem[]>("salon_outbox", [])
         .filter((p) => p.kind === kind && (!month || p.publishedMonth === month))
         .sort((a, b) => {
@@ -1834,8 +1888,10 @@ function createZeroDemoWebAdapter(): ClientPort {
           const bAt = sort === "reply" ? (b.lastReplyAt ?? b.createdAt) : b.createdAt;
           return Date.parse(bAt) - Date.parse(aAt);
         });
-      return { items, hasMore: false, nextCursor: null };
-    },
+      return options?.cacheOnly && items.length === 0
+        ? null
+        : { items, hasMore: false, nextCursor: null };
+    }) as ClientPort["listSalonPosts"],
     async getSalonPostDetail(postId) {
       const post = lsGet<SalonPostItem[]>("salon_outbox", []).find((item) => item.id === postId);
       if (!post) throw new Error("讨论不存在");
@@ -1890,9 +1946,13 @@ function createZeroDemoWebAdapter(): ClientPort {
     async listLibraryEditions() {
       return [];
     },
-    async listLibraryWorks() {
-      return [];
-    },
+    listLibraryWorks: (async (
+      _editionSlug?: string,
+      _query?: string,
+      options?: ListReadOptions,
+    ) => {
+      return options?.cacheOnly ? null : [];
+    }) as ClientPort["listLibraryWorks"],
     async loadLibraryWork() {
       return null;
     },
@@ -2242,6 +2302,53 @@ function subscribeListCache(listener: (ev: ListCacheEvent) => void) {
   };
 }
 
+function isCacheMiss(value: unknown): boolean {
+  const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  return [
+    record.code,
+    record.errorCode,
+    record.status,
+    record.reason,
+    record.error,
+    record.message,
+    value instanceof Error ? value.message : value,
+  ]
+    .filter((item) => typeof item === "string")
+    .some((item) => /(?:^|[_ -])cache[_ -]?miss(?:$|[_ -])/i.test(String(item)));
+}
+
+async function readCacheAware<T>(
+  command: string,
+  args: Record<string, unknown> | undefined,
+  options?: ListReadOptions,
+): Promise<T | null> {
+  try {
+    const value = await tauriInvoke<T>(command, args);
+    return options?.cacheOnly === true && isCacheMiss(value) ? null : value;
+  } catch (error) {
+    if (options?.cacheOnly === true && isCacheMiss(error)) return null;
+    throw error;
+  }
+}
+
+function subscribeCoReadingDownloadProgress(
+  listener: (progress: CoReadingDownloadProgress) => void,
+) {
+  let active = true;
+  const subscription = import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<CoReadingDownloadProgress>("ps-coreading-download-progress", ({ payload }) => {
+        if (active) listener(payload);
+      }),
+    )
+    .catch(() => undefined);
+  return () => {
+    if (!active) return;
+    active = false;
+    void subscription.then((unlisten) => unlisten?.());
+  };
+}
+
 async function importDroppedFiles(input: readonly File[]): Promise<readonly ShelfBook[]> {
   const chunk = 3 * 1024 * 1024;
   return importIndividually(input, async (file) => {
@@ -2440,6 +2547,17 @@ function createTauriClientAdapter(): ClientPort {
     setApiOrigin: (origin) => tauriInvoke("api_origin_set", { origin }),
     probeApiOrigin: (origin) => tauriInvoke("api_origin_probe", { origin: origin ?? null }),
     subscribeListCache,
+    onCoReadingDownloadProgress: subscribeCoReadingDownloadProgress,
+    getCoReadingDownloadStates: async () => {
+      try {
+        return await tauriInvoke<Readonly<Record<string, CoReadingDownloadProgress>>>(
+          "reading_get_download_states",
+        );
+      } catch {
+        // Older native binaries do not expose the registry command.
+        return {};
+      }
+    },
     setVolumeTurn: (enabled) => tauriInvoke("volume_turn_set", { enabled }),
     resetPassword: (input) =>
       queueSessionMutation(() => tauriInvoke("auth_reset_password", { input })),
@@ -2516,7 +2634,12 @@ function createTauriClientAdapter(): ClientPort {
     listDevices: () => tauriInvoke("auth_list_devices"),
     revokeDevice: (sessionId) => tauriInvoke("auth_revoke_device", { sessionId }),
     updateProfile: (patch) => tauriInvoke("profile_update", { patch }),
-    listCoReadingLobby: () => tauriInvoke("reading_list_lobby"),
+    listCoReadingLobby: (async (options?: ListReadOptions) =>
+      readCacheAware<readonly CoReadingBookSummary[]>(
+        "reading_list_lobby",
+        options?.cacheOnly === true ? { cacheOnly: true } : undefined,
+        options,
+      )) as ClientPort["listCoReadingLobby"],
     enrollCoReadingBook: (bookId) => tauriInvoke("reading_enroll", { bookId }),
     downloadCoReadingOffline: (bookId) => tauriInvoke("reading_download_offline", { bookId }),
     listCoReadingMatrix: (bookId) => tauriInvoke("reading_list_matrix", { bookId }),
@@ -2539,9 +2662,32 @@ function createTauriClientAdapter(): ClientPort {
     publishCircleBookList: (input) => submit("circle_publish_book_list", { input }),
     toggleCircleLike: (entryId) => submit("circle_toggle_like", { entryId }),
     replyCircleEntry: (entryId, body) => submit("circle_reply_entry", { entryId, body }),
-    listBulletins: () => tauriInvoke("powlshaw_list_bulletins"),
-    listSalonPosts: (kind, month, pages, sort, cursor) =>
-      tauriInvoke("powlshaw_list_salon", { kind, month, pages, sort, cursor }),
+    listBulletins: (async (options?: ListReadOptions) =>
+      readCacheAware<readonly PowlshawBulletinItem[]>(
+        "powlshaw_list_bulletins",
+        options?.cacheOnly === true ? { cacheOnly: true } : undefined,
+        options,
+      )) as ClientPort["listBulletins"],
+    listSalonPosts: (async (
+      kind: SalonPostItem["kind"],
+      month?: string,
+      pages?: number,
+      sort?: SalonSortOption,
+      cursor?: TimelineCursor | null,
+      options?: ListReadOptions,
+    ) =>
+      readCacheAware<Timeline<SalonPostItem>>(
+        "powlshaw_list_salon",
+        {
+          kind,
+          month,
+          pages,
+          sort,
+          cursor,
+          ...(options?.cacheOnly === true ? { cacheOnly: true } : {}),
+        },
+        options,
+      )) as ClientPort["listSalonPosts"],
     getSalonPostDetail: (postId, cursor) =>
       tauriInvoke("powlshaw_get_salon_detail", { postId, cursor }),
     publishSalonNote: (input) => submit("powlshaw_publish_salon_note", { input }),
@@ -2549,8 +2695,16 @@ function createTauriClientAdapter(): ClientPort {
       submit("powlshaw_reply_salon_post", { postId, body, parentReplyId }),
     toggleSalonLike: (postId) => submit("powlshaw_toggle_salon_like", { postId }),
     listLibraryEditions: () => tauriInvoke("powlshaw_list_library_editions"),
-    listLibraryWorks: (editionSlug, query) =>
-      tauriInvoke("powlshaw_list_library_works", { editionSlug, query }),
+    listLibraryWorks: (async (editionSlug?: string, query?: string, options?: ListReadOptions) =>
+      readCacheAware<readonly LibraryWorkSummary[]>(
+        "powlshaw_list_library_works",
+        {
+          editionSlug,
+          query,
+          ...(options?.cacheOnly === true ? { cacheOnly: true } : {}),
+        },
+        options,
+      )) as ClientPort["listLibraryWorks"],
     loadLibraryWork: (workSlug, chapterSlug) =>
       tauriInvoke("powlshaw_load_library_work", { workSlug, chapterSlug }),
     listInbox: () => tauriInvoke("inbox_list"),

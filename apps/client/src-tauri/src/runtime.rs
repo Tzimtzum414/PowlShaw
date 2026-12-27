@@ -90,7 +90,7 @@ fn lane(name: &str) -> Lane {
         | "fonts_import_chunk"
         | "app_open_external_url" => Lane::Library,
         "api_origin_get" | "api_origin_set" | "api_origin_probe" => Lane::Personal,
-        "auth_logout" | "auth_get_cached_session" => Lane::Local,
+        "auth_logout" | "auth_get_cached_session" | "reading_get_download_states" => Lane::Local,
         "app_check_update" => Lane::Remote,
         "backup_export_local" | "backup_import_local" => Lane::Sync,
         "byos_get_status" => Lane::Local,
@@ -103,6 +103,23 @@ fn lane(name: &str) -> Lane {
             Lane::Remote
         }
         _ => Lane::Local,
+    }
+}
+
+fn lane_for(name: &str, args: &Value) -> Lane {
+    if name == "reading_get_download_states"
+        || (args["cacheOnly"] == true
+            && matches!(
+                name,
+                "reading_list_lobby"
+                    | "powlshaw_list_bulletins"
+                    | "powlshaw_list_salon"
+                    | "powlshaw_list_library_works"
+            ))
+    {
+        Lane::Local
+    } else {
+        lane(name)
     }
 }
 
@@ -246,7 +263,7 @@ impl State {
             return self.oauth_command(name, args, app);
         }
         let generation = self.drive_auth.before_lock(name, args)?;
-        match lane(name) {
+        match lane_for(name, args) {
             Lane::Local => self.local(|c| c.execute(name, args, app)),
             Lane::Personal => {
                 // Drop the client lock before probing. This lane also avoids
@@ -392,8 +409,21 @@ mod tests {
             "reader_save_progress",
             "reader_list_marks",
             "byos_get_status",
+            "reading_get_download_states",
         ] {
             assert_eq!(lane(name), Lane::Local);
+        }
+        for name in [
+            "reading_list_lobby",
+            "powlshaw_list_bulletins",
+            "powlshaw_list_salon",
+            "powlshaw_list_library_works",
+        ] {
+            assert_eq!(
+                lane_for(name, &serde_json::json!({"cacheOnly":true})),
+                Lane::Local
+            );
+            assert_eq!(lane_for(name, &serde_json::json!({}),), Lane::Remote);
         }
     }
 }

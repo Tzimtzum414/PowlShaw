@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { gunzipSync } from "node:zlib";
 import { MOBILE_V3_ENDPOINTS, type MobileV3Response } from "@powlshaw/contracts";
 import {
   createP2Database,
@@ -71,6 +72,43 @@ const handlers = {
   "POST inbox/read": markRead,
 };
 type Id = keyof typeof handlers;
+const publicIds = new Set<Id>([
+  "GET powlshaw/bulletins",
+  "GET powlshaw/library/catalog",
+  "GET powlshaw/library/work",
+]);
+function requestFor<I extends Id>(
+  id: I,
+  input: Record<string, unknown>,
+  token: string,
+  cookie: boolean,
+  extraHeaders: Record<string, string>,
+) {
+  const spec = MOBILE_V3_ENDPOINTS.find((s) => s.id === id)!;
+  const url = new URL(spec.path, "https://powlshaw.com");
+  if (spec.method === "GET")
+    for (const [key, value] of Object.entries(input))
+      url.searchParams.set(key, typeof value === "string" ? value : JSON.stringify(value));
+  return new Request(url, {
+    method: spec.method,
+    headers: {
+      "X-PowlShaw-Client-Api": "v3",
+      ...(token ? { authorization: "Bearer " + token } : {}),
+      ...(cookie ? { cookie: "ps_session=web" } : {}),
+      ...extraHeaders,
+    },
+    ...(spec.method === "POST" ? { body: JSON.stringify(input) } : {}),
+  });
+}
+async function rawCall<I extends Id>(
+  id: I,
+  input: Record<string, unknown> = {},
+  token = "",
+  cookie = false,
+  extraHeaders: Record<string, string> = {},
+) {
+  return handlers[id](requestFor(id, input, token, cookie, extraHeaders));
+}
 beforeEach(async () => {
   db = (await createP2Database()).client;
   for (const userId of ["alice", "bob"]) {
@@ -94,26 +132,27 @@ async function call<I extends Id>(
   token = "alice",
   status = 200,
   cookie = false,
+  extraHeaders: Record<string, string> = {},
 ) {
   const spec = MOBILE_V3_ENDPOINTS.find((s) => s.id === id)!;
-  const url = new URL(spec.path, "https://powlshaw.com");
-  if (spec.method === "GET")
-    for (const [key, value] of Object.entries(input))
-      url.searchParams.set(key, typeof value === "string" ? value : JSON.stringify(value));
-  const response = await handlers[id](
-    new Request(url, {
-      method: spec.method,
-      headers: {
-        "X-PowlShaw-Client-Api": "v3",
-        ...(token ? { authorization: "Bearer " + token } : {}),
-        ...(cookie ? { cookie: "ps_session=web" } : {}),
-      },
-      ...(spec.method === "POST" ? { body: JSON.stringify(input) } : {}),
-    }),
+  const response = await rawCall(id, input, token, cookie, extraHeaders);
+  const payload = new Uint8Array(await response.arrayBuffer());
+  const raw = JSON.parse(
+    new TextDecoder().decode(
+      response.headers.get("content-encoding") === "gzip" ? gunzipSync(payload) : payload,
+    ),
   );
-  const raw = await response.json();
   expect(response.status, id + " " + JSON.stringify(raw)).toBe(status);
-  expect(response.headers.get("cache-control")).toContain("private, no-store");
+  const publicGuest = publicIds.has(id) && token === "" && !cookie && status === 200;
+  if (publicGuest) {
+    expect(response.headers.get("cache-control")).toBe(
+      "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
+    );
+    expect(response.headers.get("etag")).toMatch(/^W\/"[0-9a-f]{16}(?:-gz)?"$/);
+  } else {
+    expect(response.headers.get("cache-control")).toContain("private, no-store");
+    expect(response.headers.has("etag")).toBe(false);
+  }
   expect(JSON.stringify(raw)).not.toContain("reviewer_user_id");
   const result = spec.output.parse(raw) as MobileV3Response<Id>;
   expect(result.ok).toBe(status === 200);
@@ -583,7 +622,58 @@ it("paginates published bulletins starting with the pinned changelog", async () 
   expect(tail.nextCursor).toBeNull();
 });
 
+it("uses public validators only for credential-free bulletins and honors gzip negotiation", async () => {
+  await db.execute({
+    sql: `INSERT INTO bulletins(id,body_md,body_html,detail_html,author_user_id,is_pinned,published_at,created_at)
+      VALUES(?,?,?,?,'alice',0,?,'now')`,
+    args: ["large", "large", "<p>" + "x".repeat(1600) + "</p>", "", "2026-01-01T00:00:00Z"],
+  });
+  const compressed = await rawCall("GET powlshaw/bulletins", {}, "", false, {
+    "accept-encoding": "gzip",
+  });
+  expect(compressed.status).toBe(200);
+  expect(compressed.headers.get("content-encoding")).toBe("gzip");
+  expect(compressed.headers.get("cache-control")).toBe(
+    "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
+  );
+  const etag = compressed.headers.get("etag");
+  expect(etag).toMatch(/^W\/"[0-9a-f]{16}-gz"$/);
+
+  const revalidated = await rawCall("GET powlshaw/bulletins", {}, "", false, {
+    "accept-encoding": "gzip",
+    "if-none-match": `W/"stale", ${etag}`,
+  });
+  expect(revalidated.status).toBe(304);
+  expect(new Uint8Array(await revalidated.arrayBuffer())).toHaveLength(0);
+  expect(revalidated.headers.get("etag")).toBe(etag);
+
+  const qZero = await rawCall("GET powlshaw/bulletins", {}, "", false, {
+    "accept-encoding": "gzip;q=0, *;q=1",
+  });
+  expect(qZero.headers.has("content-encoding")).toBe(false);
+
+  for (const [token, cookie] of [
+    ["", true],
+    ["invalid", false],
+  ] as const) {
+    const privateResponse = await rawCall("GET powlshaw/bulletins", {}, token, cookie);
+    expect(privateResponse.headers.get("cache-control")).toBe("private, no-store");
+    expect(privateResponse.headers.has("etag")).toBe(false);
+  }
+});
+
 it("supports guest browsing, member-only posts, folios and atomic outbox note and reply replay", async () => {
+  const spoilerId = await seedSalonPost(db, {
+    id: "spoiler-preview",
+    userId: "alice",
+    channel: "threads",
+    title: "Rich preview",
+    bodyMarkdown: "<h3>Heading</h3>" + "public ".repeat(250) + "[黑幕]markdown secret[/黑幕] tail",
+    bodyHtml:
+      "<h3>Heading</h3><p>" +
+      "public ".repeat(250) +
+      ' <span class="ps-block-heimu">HTML secret</span> tail</p>',
+  });
   await seedSalonPost(db, {
     id: "thread",
     userId: "alice",
@@ -602,15 +692,33 @@ it("supports guest browsing, member-only posts, folios and atomic outbox note an
   expect(await ok("POST powlshaw/salon/notes", note)).toEqual(receipt);
   await call("POST powlshaw/salon/notes", { ...note, title: "修改" }, "alice", 409);
   const guest = await ok("GET powlshaw/salon/list", {}, "");
-  expect(guest.items.map((r) => r.kind).sort()).toEqual(["folio", "note"]);
+  expect(guest.items.map((r) => r.kind).sort()).toEqual(["folio", "note", "thread"]);
+  const preview = guest.items.find((r) => r.postRef === spoilerId)!;
+  expect(preview.sanitizedHtml).toContain("<h3>Heading</h3>");
+  expect(preview.sanitizedHtml).toContain("ps-block-heimu");
+  expect(preview.sanitizedHtml).not.toContain("HTML secret");
+  expect(preview.bodyMarkdown).not.toContain("markdown secret");
+  expect(preview.bodyMarkdown.length).toBeLessThanOrEqual(400);
+  expect(preview.sanitizedHtml.length).toBeLessThanOrEqual(600);
+  const compressedSalon = await rawCall("GET powlshaw/salon/list", {}, "", false, {
+    "accept-encoding": "gzip",
+  });
+  expect(compressedSalon.status).toBe(200);
+  expect(compressedSalon.headers.get("cache-control")).toBe("private, no-store");
+  expect(compressedSalon.headers.get("content-encoding")).toBe("gzip");
+  const fullPreview = await ok("GET powlshaw/salon/detail", { postRef: spoilerId }, "");
+  expect(fullPreview.bodyMarkdown).toContain("markdown secret");
+  expect(fullPreview.sanitizedHtml).toContain("HTML secret");
   const folio = guest.items.find((r) => r.kind === "folio")!;
   expect(await ok("GET powlshaw/salon/detail", { postRef: folio.postRef }, "")).toMatchObject({
     kind: "folio",
     title: "folio",
   });
-  expect((await ok("GET powlshaw/salon/list", { kind: "thread" })).items).toMatchObject([
-    { postRef: "thread" },
-  ]);
+  expect(
+    (await ok("GET powlshaw/salon/list", { kind: "thread" })).items.find(
+      (item) => item.postRef === "thread",
+    ),
+  ).toMatchObject({ postRef: "thread" });
   await call("GET powlshaw/salon/detail", { postRef: "thread" }, "", 404);
   expect(await ok("GET powlshaw/salon/detail", { postRef: "thread" })).toMatchObject({
     visibility: "members_only",
@@ -834,6 +942,16 @@ it("keeps the library public-only for all viewers, including requested chapters"
     { id: eventId, slug: "event", workCount: 1, kind: expect.stringMatching(/^(contest|event)$/) },
   ]);
   expect((await ok("GET powlshaw/library/catalog")).items).toEqual(listed.items);
+  const compact = await ok("GET powlshaw/library/catalog", { compact: "1" }, "");
+  expect(compact.items).toEqual(listed.items);
+  expect(compact.nextCursor).toBeNull();
+  expect(compact.editions).toEqual(listed.editions);
+  await call(
+    "GET powlshaw/library/catalog",
+    { compact: "1", cursor: { sortKey: "x", id: "x" } },
+    "",
+    400,
+  );
   const body = await ok("GET powlshaw/library/work", { slug: "published" }, "");
   expect(body.allowBookshelf).toBe(false);
   expect(body.sanitizedHtml).toContain("公开正文");

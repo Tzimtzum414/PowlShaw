@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { unstable_rethrow } from "next/navigation";
 import { connection } from "next/server";
 import { decodeHtmlEntities } from "../../lib/server/epub-splitter";
@@ -74,6 +75,31 @@ const headers = {
   Vary: "Authorization, Cookie",
   "X-Content-Type-Options": "nosniff",
 };
+const bookHeaders = {
+  ...headers,
+  Vary: "Authorization, Cookie, Accept-Encoding",
+  "Content-Type": "application/json; charset=utf-8",
+};
+
+function acceptsGzip(encoding: string | null) {
+  let accepted = false;
+  for (const entry of encoding?.split(",") ?? []) {
+    const match = /^gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i.exec(entry.trim());
+    if (!match) continue;
+    if (Number(match[1] ?? 1) === 0) return false;
+    accepted = true;
+  }
+  return accepted;
+}
+
+function bookResponse(request: Request, output: unknown) {
+  const json = Buffer.from(JSON.stringify(output));
+  if (json.length >= 1024 && acceptsGzip(request.headers.get("Accept-Encoding")))
+    return new Response(gzipSync(json), {
+      headers: { ...bookHeaders, "Content-Encoding": "gzip" },
+    });
+  return new Response(json, { headers: bookHeaders });
+}
 
 class Failure extends Error {
   constructor(
@@ -234,7 +260,10 @@ export function routeV3(id: RouteId) {
         (id.includes(" profile/") || id.startsWith("POST reading/"))
       )
         schedulePendingTagDrain();
-      return output instanceof Response ? output : Response.json(output, { headers });
+      if (output instanceof Response) return output;
+      return id === "POST reading/book"
+        ? bookResponse(request, output)
+        : Response.json(output, { headers });
     } catch (error) {
       unstable_rethrow(error);
       const e =
@@ -262,7 +291,7 @@ export function routeV3(id: RouteId) {
         {
           status: e.status,
           headers: {
-            ...headers,
+            ...(id === "POST reading/book" ? bookHeaders : headers),
             ...(e.retryAfterSec ? { "Retry-After": String(e.retryAfterSec) } : {}),
           },
         },
@@ -707,6 +736,75 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
       )),
     };
   if (input.kind === "manifest") return overview(db, uid, input, true);
+  if (input.kind === "bundle") {
+    const { fromChapterIndex = 1, maxChapters = 100, maxBytes = 1_572_864 } = input;
+    const row = await one(
+      db,
+      `SELECT b.id, b.content_revision, b.total_chapters FROM reading_books b ${viewerJoin}
+       WHERE b.slug = ? AND ${readingBodySql()}`,
+      [uid, input.bookSlug],
+    );
+    if (!row) missing();
+    const contentRevision = Number(row["content_revision"]);
+    revision(contentRevision, input.contentRevision);
+    const bookRef = String(row["id"]);
+    // Recheck access in the same statement as the bodies. A left join distinguishes
+    // an empty range from a takedown or a revision change between the two reads.
+    const { rows } = await db.execute({
+      sql: `WITH chapter_range AS (
+              SELECT c.chapter_index, c.title, c.sanitized_html FROM reading_chapters c
+              WHERE c.book_id = ? AND c.chapter_index >= ?
+              ORDER BY c.chapter_index ASC LIMIT ?
+            )
+            SELECT b.content_revision, r.chapter_index, r.title, r.sanitized_html
+            FROM reading_books b ${viewerJoin}
+            LEFT JOIN chapter_range r ON b.content_revision = ?
+            WHERE b.id = ? AND ${readingBodySql()}
+            ORDER BY r.chapter_index ASC`,
+      args: [
+        bookRef,
+        fromChapterIndex,
+        Math.min(maxChapters + 1, 101),
+        uid,
+        contentRevision,
+        bookRef,
+      ],
+    });
+    if (!rows[0]) missing();
+    revision(Number(rows[0]["content_revision"]), contentRevision);
+    const chapters = [];
+    let remaining = maxBytes;
+    let nextChapterIndex: number | null = null;
+    for (const source of rows) {
+      if (source["chapter_index"] === null) break;
+      const chapterIndex = Number(source["chapter_index"]);
+      if (chapters.length === maxChapters) {
+        nextChapterIndex = chapterIndex;
+        break;
+      }
+      const item = {
+        chapterIndex,
+        title: String(source["title"]),
+        ...chapterBody(bookRef, input.bookSlug, String(source["sanitized_html"])),
+      };
+      // Budget the rewritten chapter JSON. Even an oversized first chapter must advance the cursor.
+      remaining -= Buffer.byteLength(JSON.stringify(item));
+      if (remaining < 0 && chapters.length) {
+        nextChapterIndex = chapterIndex;
+        break;
+      }
+      chapters.push(item);
+    }
+    return {
+      kind: "bundle",
+      bookRef,
+      contentRevision,
+      coverMediaRef: null,
+      totalChapters: Number(row["total_chapters"]),
+      chapters,
+      nextChapterIndex,
+    };
+  }
   const row = await one(
     db,
     `SELECT ${chapterColumns},b.id,b.content_revision,c.sanitized_html FROM reading_chapters c JOIN reading_books b ON b.id=c.book_id ${viewerJoin} WHERE b.slug=? AND c.chapter_index=? AND ${readingBodySql()}`,
@@ -714,30 +812,33 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
   );
   if (!row) missing();
   revision(Number(row["content_revision"]), input.contentRevision);
-  const refs = new Set<string>();
-  const sanitizedHtml = String(row["sanitized_html"]).replace(
-    /\/api\/private\/media\/books\/([^/\s"']+)\/([^?"'\s<>]+)/g,
-    (_path, id, file) => {
-      if (decodeURIComponent(id) !== row["id"]) return "";
-      const ref = decodeURIComponent(file);
-      refs.add(ref);
-      return (
-        "/api/mobile/reading/media?bookSlug=" +
-        encodeURIComponent(input.bookSlug) +
-        "&amp;mediaRef=" +
-        encodeURIComponent(ref)
-      );
-    },
-  );
   return {
     ...chapter(row),
     kind: "chapter",
     coverMediaRef: null,
     bookRef: row["id"],
     contentRevision: row["content_revision"],
-    sanitizedHtml,
-    mediaRefs: [...refs],
+    ...chapterBody(String(row["id"]), input.bookSlug, String(row["sanitized_html"])),
   };
+}
+
+function chapterBody(bookRef: string, bookSlug: string, html: string) {
+  const refs = new Set<string>();
+  const sanitizedHtml = html.replace(
+    /\/api\/private\/media\/books\/([^/\s"']+)\/([^?"'\s<>]+)/g,
+    (_path, id, file) => {
+      if (decodeURIComponent(id) !== bookRef) return "";
+      const ref = decodeURIComponent(file);
+      refs.add(ref);
+      return (
+        "/api/mobile/reading/media?bookSlug=" +
+        encodeURIComponent(bookSlug) +
+        "&amp;mediaRef=" +
+        encodeURIComponent(ref)
+      );
+    },
+  );
+  return { sanitizedHtml, mediaRefs: [...refs] };
 }
 
 async function status(db: Db, device: Device, input: MobileV3Request<"POST reading/status">) {

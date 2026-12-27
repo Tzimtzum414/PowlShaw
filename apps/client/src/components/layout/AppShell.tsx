@@ -401,7 +401,6 @@ export function AppShell({
 
         {/* Main Scrollable Viewport */}
         <main
-          key={activeTab}
           className="ps-tab-content ps-tab-stage-enter min-w-0 flex-1 pt-[var(--ps-safe-top)] pr-[var(--ps-safe-right)] pb-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+18px)] pl-[var(--ps-safe-left)] sm:pb-8 sm:pl-0 lg:pt-0"
           style={{ animationDuration: "160ms", animationFillMode: "backwards" }}
         >

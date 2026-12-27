@@ -116,21 +116,44 @@ export async function persistSession(
 }
 
 export async function getLiveDevice(client: LibsqlClient, token: string, now = new Date()) {
-  const actor = await getSessionActor(client, token, now, "device");
-  if (!actor) return null;
+  if (!token) return null;
   const hash = hashSessionToken(token, "device");
-  const device = (
+  const timestamp = now.toISOString();
+  const row = (
     await client.execute({
-      sql: "SELECT id,expires_at,device_label,device_platform,app_version,last_seen_at FROM sessions WHERE token_hash=? AND session_kind='device' AND user_id=? AND expires_at>?",
-      args: [hash, actor.id, now.toISOString()],
+      sql: `SELECT u.id AS user_id, u.username, u.role,
+                   s.id, s.expires_at, s.device_label, s.device_platform, s.app_version, s.last_seen_at
+              FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ? AND s.session_kind = 'device' AND s.expires_at > ?
+               AND u.status = 'active' AND u.is_active = 1
+               AND (s.parent_session_id IS NULL OR EXISTS (
+                 SELECT 1 FROM sessions parent
+                  WHERE parent.id = s.parent_session_id AND parent.user_id = s.user_id
+                    AND parent.session_kind = 'device' AND parent.expires_at > ?
+               ))`,
+      args: [hash, timestamp, timestamp],
     })
   ).rows[0];
-  if (!device) return null;
+  if (!row) return null;
+  const actor: SessionActor = {
+    id: String(row["user_id"]),
+    username: String(row["username"]),
+    role: String(row["role"]) as SessionActor["role"],
+    status: "active",
+  };
+  const device = {
+    id: row["id"],
+    expires_at: row["expires_at"],
+    device_label: row["device_label"],
+    device_platform: row["device_platform"],
+    app_version: row["app_version"],
+    last_seen_at: row["last_seen_at"],
+  };
   const cutoff = new Date(now.getTime() - SESSION_RENEW_AFTER_MS).toISOString();
   if (!device["last_seen_at"] || String(device["last_seen_at"]) <= cutoff)
     await client.execute({
       sql: "UPDATE sessions SET last_seen_at=? WHERE token_hash=? AND session_kind='device' AND (last_seen_at IS NULL OR last_seen_at<=?)",
-      args: [now.toISOString(), hash, cutoff],
+      args: [timestamp, hash, cutoff],
     });
   return { actor, device, token };
 }

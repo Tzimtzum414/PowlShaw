@@ -68,6 +68,13 @@ export const readingBookInput = z.discriminatedUnion("kind", [
   page.extend({ kind: z.literal("shelf") }),
   pageOfBook.extend({ kind: z.literal("manifest") }),
   book.extend({ kind: z.literal("chapter"), chapterIndex, contentRevision: revision }),
+  book.extend({
+    kind: z.literal("bundle"),
+    contentRevision: revision,
+    fromChapterIndex: chapterIndex.optional(),
+    maxChapters: z.int().min(1).max(100).optional(),
+    maxBytes: z.int().min(65536).max(2_097_152).optional(),
+  }),
 ]);
 export const readingBookOutput = z.discriminatedUnion("kind", [
   paged(summary).extend({ kind: z.literal("shelf") }),
@@ -84,6 +91,24 @@ export const readingBookOutput = z.discriminatedUnion("kind", [
     coverMediaRef: ref.nullish(),
     sanitizedHtml: z.string(),
     mediaRefs: z.array(ref),
+  }),
+  z.strictObject({
+    kind: z.literal("bundle"),
+    bookRef: ref,
+    contentRevision: revision,
+    coverMediaRef: ref.nullish(),
+    totalChapters: count,
+    chapters: z
+      .array(
+        z.strictObject({
+          chapterIndex,
+          title: z.string(),
+          sanitizedHtml: z.string(),
+          mediaRefs: z.array(ref),
+        }),
+      )
+      .max(100),
+    nextChapterIndex: chapterIndex.nullable(),
   }),
 ]);
 export const readingMediaInput = book

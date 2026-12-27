@@ -92,9 +92,18 @@ export function SalonView({
   const loading = busy || !!view.salonLoadingByKind?.[kind];
   const failed = !!error || view.salonErrorByKind?.[kind] != null;
   // Filtering by month and ordering must happen before the server pages the results.
-  const posts = (view.salonByKind[kind] ?? []).filter(
-    (post) => !deniedSalonSource(post, view.isDeniedWork),
-  );
+  const cachedRowsByKind = useRef<Partial<Record<Kind, readonly SalonPostItem[]>>>({});
+  const lastRows = useRef<readonly SalonPostItem[]>([]);
+  const liveRows = view.salonByKind[kind] ?? [];
+  if (liveRows.length) {
+    cachedRowsByKind.current[kind] = liveRows;
+    lastRows.current = liveRows;
+  }
+  const rows =
+    liveRows.length || (!loading && !failed)
+      ? liveRows
+      : (cachedRowsByKind.current[kind] ?? lastRows.current ?? liveRows);
+  const posts = rows.filter((post) => !deniedSalonSource(post, view.isDeniedWork));
   const showMonths = kind === "note";
   const months = [
     ...new Set(

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  compositeCursorSchema,
   cursorPageRequestSchema as page,
   cursorPageResponseSchema as paged,
 } from "./pagination.ts";
@@ -135,10 +136,16 @@ const work = z.strictObject({
   visibility: z.enum(["published", "members_only"]),
   revision,
 });
-export const powlshawLibraryCatalogInput = page.extend({
-  eventSlug: ref.optional(),
-  query: ref.optional(),
-});
+export const powlshawLibraryCatalogInput = page
+  .extend({
+    eventSlug: ref.optional(),
+    query: ref.optional(),
+    compact: z.literal("1").optional(),
+  })
+  .refine((input) => input.compact !== "1" || input.cursor == null, {
+    path: ["cursor"],
+    message: "Compact catalog requests must not include a cursor",
+  });
 const edition = z.strictObject({
   id: ref,
   slug: ref,
@@ -148,9 +155,20 @@ const edition = z.strictObject({
   theme: z.string(),
   workCount: z.int().nonnegative(),
 });
-export const powlshawLibraryCatalogOutput = paged(work).extend({
-  editions: z.array(edition).optional(),
-});
+export const powlshawLibraryCatalogOutput = z
+  .strictObject({
+    items: z.array(work).max(2000),
+    nextCursor: compositeCursorSchema.nullable(),
+    editions: z.array(edition).optional(),
+  })
+  .refine(
+    (output) =>
+      output.items.length <= 100 || (output.nextCursor === null && output.editions !== undefined),
+    {
+      path: ["items"],
+      message: "Catalog responses above 100 items must be compact single-shot payloads",
+    },
+  );
 export const powlshawLibraryWorkInput = z.strictObject({ slug: ref, chapterSlug: ref.optional() });
 export const powlshawLibraryWorkOutput = work.extend({
   allowBookshelf: z.literal(false),

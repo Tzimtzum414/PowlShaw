@@ -43,32 +43,43 @@ function LibraryCatalogContent({
   const { libraryWorks, libraryEditions } = view;
   const busy = loading;
   const hasCatalog = !!(libraryWorks.length || libraryEditions.length);
+  const hasPersonal = libraryWorks.some((work) => !work.editionSlug);
   const [requestedCategory, setCategory] = useState<LibraryCategory>("all");
   const [track, setTrack] = useState("");
   const [lastTotal, setLastTotal] = useState<number>();
   const editions = useMemo(() => orderEditions(libraryEditions), [libraryEditions]);
-  const active = editions.find((ed) => ed.slug === edition);
+  const selectedEdition = editions.find((ed) => ed.slug === edition);
   const category =
-    (!active || active.kind === requestedCategory) &&
-    editions.some((ed) => ed.kind === requestedCategory)
-      ? requestedCategory
-      : "all";
+    requestedCategory === "personal"
+      ? hasPersonal
+        ? "personal"
+        : "all"
+      : (!selectedEdition || selectedEdition.kind === requestedCategory) &&
+          editions.some((ed) => ed.kind === requestedCategory)
+        ? requestedCategory
+        : "all";
+  const active = category === "personal" ? undefined : selectedEdition;
+  const editionBySlug = useMemo(() => new Map(editions.map((ed) => [ed.slug, ed])), [editions]);
   const { scopedWorks, total } = useMemo(() => {
     const slugs = new Set(editions.filter((ed) => ed.kind === category).map((ed) => ed.slug));
     const rows =
       category === "all"
         ? libraryWorks
-        : libraryWorks.filter((work) => slugs.has(work.editionSlug));
+        : category === "personal"
+          ? libraryWorks.filter((work) => !work.editionSlug)
+          : libraryWorks.filter((work) => slugs.has(work.editionSlug));
     // Filter before deduplication so a work can still appear in each of its editions.
     const scoped = active ? rows.filter((work) => work.editionSlug === active.slug) : rows;
     const scopedWorks = [...new Map(scoped.map((work) => [work.slug, work])).values()];
     // A single-edition response cannot tell us how many distinct works are in the catalog.
     const total =
-      edition === ""
+      category === "personal"
         ? scopedWorks.length
-        : scoped.length === rows.length
-          ? lastTotal
-          : new Set(rows.map((work) => work.slug)).size;
+        : edition === ""
+          ? scopedWorks.length
+          : scoped.length === rows.length
+            ? lastTotal
+            : new Set(rows.map((work) => work.slug)).size;
     return { scopedWorks, total };
   }, [active, category, edition, editions, libraryWorks, lastTotal]);
   const tracks = useMemo(() => {
@@ -107,12 +118,13 @@ function LibraryCatalogContent({
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <TopProgressThread active={busy} />
-      {(editions.length > 0 || tracks.size > 1) && (
+      {(editions.length > 0 || hasPersonal || tracks.size > 1) && (
         <div className="flex min-w-0 flex-col">
-          {editions.length ? (
+          {editions.length || hasPersonal ? (
             <LibraryEditionPicker
               editions={editions}
               category={category}
+              hasPersonal={hasPersonal}
               current={edition}
               total={total}
               busy={busy}
@@ -197,24 +209,42 @@ function LibraryCatalogContent({
             {works.map((work, index) => {
               const authorName = work.penName.trim();
               const trackLabel = work.trackLabel?.trim();
+              const workKind = !work.editionSlug
+                ? "personal"
+                : editionBySlug.get(work.editionSlug)?.kind === "contest"
+                  ? "contest"
+                  : "event";
+              const ordinal = work.ordinal || String(index + 1);
               return (
                 <button
                   type="button"
                   key={work.id}
                   className="ps-library-entry ps-pressable min-h-11 w-full min-w-11 cursor-pointer"
+                  data-entry-kind={workKind}
                   data-track={trackLabel || undefined}
                   onClick={() => onRead(work)}
                 >
-                  <span className="ps-tabular max-w-[18cqi] min-w-6 text-[14px] text-[var(--accent-vermilion-ink)] [overflow-wrap:anywhere]">
-                    {(work.ordinal || String(index + 1)).padStart(2, "0")}
-                  </span>
+                  {workKind === "personal" ? (
+                    <span
+                      className="ps-tabular ps-library-ordinal max-w-[18cqi] min-w-6 text-[14px] [overflow-wrap:anywhere]"
+                      aria-hidden="true"
+                    >
+                      —
+                    </span>
+                  ) : (
+                    <span className="ps-tabular ps-library-ordinal max-w-[18cqi] min-w-6 text-[14px] [overflow-wrap:anywhere]">
+                      {workKind === "contest" ? ordinal.padStart(2, "0") : ordinal}
+                    </span>
+                  )}
                   <span className="ps-library-entry-main">
                     <span className="ps-display-title">{work.title}</span>
-                    {trackLabel && (
+                    {workKind === "personal" ? (
+                      <span className="ps-library-personal-tag">个人发布</span>
+                    ) : trackLabel ? (
                       <span className="ps-library-track [overflow-wrap:anywhere]">
                         {trackLabel}
                       </span>
-                    )}
+                    ) : null}
                   </span>
                   {(authorName || work.wordCount > 0) && (
                     <span className="ps-entry-meta ps-ui-label [overflow-wrap:anywhere]">

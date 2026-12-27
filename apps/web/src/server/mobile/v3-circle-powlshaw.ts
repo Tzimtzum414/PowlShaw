@@ -42,7 +42,7 @@ import { createSalonReply } from "../salon/write";
 import { plainText } from "../works/adjacent";
 import { isPublicWorkSlug } from "../works/ids";
 import { loadWorkReadingView } from "../works/reading";
-import { mobileJson } from "./anthology";
+import { mobileGzipPrivateJson, mobileJson, mobilePublicJson } from "./anthology";
 import { validateCircle } from "./circle";
 import { postSalonNote } from "./salon-notes";
 import { withDevice } from "./session";
@@ -159,7 +159,16 @@ function endpoint<I extends MobileV3EndpointId>(
       const parsed = spec.input.safeParse(raw);
       if (!parsed.success) fail(400, "invalid_input");
       const data = await run(ctx, parsed.data as MobileV3Request<I>, request);
-      return mobileJson(spec.output.parse({ version: "v3", ok: true, data }));
+      const output = spec.output.parse({ version: "v3", ok: true, data });
+      if (id === "GET powlshaw/salon/list") return mobileGzipPrivateJson(output, request);
+      const publicRoute =
+        id === "GET powlshaw/bulletins" ||
+        id === "GET powlshaw/library/catalog" ||
+        id === "GET powlshaw/library/work";
+      if (publicRoute && !request.headers.has("authorization") && !request.headers.has("cookie"))
+        return mobilePublicJson(output, 60, 600, request);
+      if (publicRoute) return mobileGzipPrivateJson(output, request);
+      return mobileJson(output);
     }
     try {
       if (spec.auth === "optional" && !request.headers.has("authorization")) {
@@ -986,17 +995,29 @@ export const catalogV3 = endpoint("GET powlshaw/library/catalog", async ({ db },
       WHERE wa.work_id=w.id AND instr(lower(a.display_name),lower(?))>0))`;
     args.push(input.query, input.query);
   }
-  const { rows, nextCursor } = await page(
-    db,
-    input,
-    `${catalogSlots}, candidates AS (
+  const catalogSource = `${catalogSlots}, candidates AS (
         SELECT *,row_number() OVER(PARTITION BY work_id ORDER BY submitted_at DESC,edition_id) preferred
         FROM numbered ${slotFilter}
     ) SELECT COALESCE(w.initial_published_at,w.created_at) sort_key,w.slug ref,
     w.slug,w.title,w.word_count,w.version,w.visibility,slot.edition_slug,slot.ordinal,slot.track_label
-    FROM works w LEFT JOIN candidates slot ON slot.work_id=w.id AND slot.preferred=1 WHERE w.visibility='published' ${filter}`,
-    args,
-  );
+    FROM works w LEFT JOIN candidates slot ON slot.work_id=w.id AND slot.preferred=1 WHERE w.visibility='published' ${filter}`;
+  if (input.compact === "1") {
+    const { rows } = await db.execute({
+      sql: `${catalogSource} LIMIT 2000`,
+      args,
+    });
+    const visible = rows.filter((row) => isPublicWorkSlug(String(row.slug)));
+    const names = await penNames(
+      db,
+      visible.map((row) => String(row.slug)),
+    );
+    return {
+      items: visible.map((row) => workCard(row, names)),
+      nextCursor: null,
+      editions: await editions(db),
+    };
+  }
+  const { rows, nextCursor } = await page(db, input, catalogSource, args);
   const visible = rows.filter((row) => isPublicWorkSlug(String(row.slug)));
   const names = await penNames(
     db,
@@ -1184,9 +1205,11 @@ function salonSource(user: string | null, sort: "recent" | "reply", detail = fal
            SELECT 1 FROM work_chapters c WHERE c.work_id=p.source_work_id
              AND c.slug=${field("chapterSlug")} AND c.visibility='published')
          ELSE 1 END AS public_source,
-    ${detail ? "p.body_markdown" : "NULL"} body,
+    ${detail ? "p.body_markdown" : "substr(p.body_markdown,1,900)"} body,
     ${detail ? "p.body_markdown" : "substr(p.body_markdown,1,160)"} summary,
-    p.body_markdown,p.body_html,p.source_ref_json,p.source_work_id,p.referenced_work_ids_json,p.collection_notes_json,
+    ${detail ? "p.body_markdown" : "substr(p.body_markdown,1,900)"} body_markdown,
+    ${detail ? "p.body_html" : "substr(p.body_html,1,1800)"} body_html,
+    p.source_ref_json,p.source_work_id,p.referenced_work_ids_json,p.collection_notes_json,
     p.user_id,p.prefix_tag,p.channel,p.replies_count reply_count,p.is_pinned pinned,
     CASE WHEN ${collectionPost} THEN '${PERSONAL_COLLECTION_TAG}'
          WHEN p.channel='threads' THEN '讨论' ELSE '随笔' END category_label`;
@@ -1208,9 +1231,10 @@ function salonSource(user: string | null, sort: "recent" | "reply", detail = fal
   const workFields = `'work:'||w.slug ref,${workKey} sort_key,'folio' kind,w.title,
       NULL,CASE WHEN w.visibility='published' THEN 'public' ELSE 'members_only' END,
       ${published},NULL,NULL,w.slug,w.version,w.visibility='published',
-      ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),w.content_html)" : "NULL"} body,
+      ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),w.content_html)" : "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,1800))"} body,
       ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,2000))" : "COALESCE(NULLIF(w.subtitle_hook,''),substr(w.content_html,1,160))"} summary,
-      COALESCE(NULLIF(w.subtitle_hook,''),w.content_html),w.content_html,NULL,NULL,NULL,NULL,
+      ${detail ? "COALESCE(NULLIF(w.subtitle_hook,''),w.content_html)" : "substr(w.content_html,1,1800)"} body_markdown,
+      ${detail ? "w.content_html" : "substr(w.content_html,1,1800)"} body_html,NULL,NULL,NULL,NULL,
       NULL,NULL,NULL,0,w.folio_pinned,'个人发布' category_label`;
   const workGate = `w.folio_listed=1 AND w.visibility ${works}`;
   return { postFields, postGate, postKey, workFields, workGate, workKey, published };
@@ -1357,10 +1381,84 @@ function sanitizeSalonHtml(raw: string): string {
   });
 }
 
+const HEIMU_PREVIEW = "[黑幕已隐藏]";
+
+function maskHeimuHtml(raw: string): string {
+  let output = "";
+  let cursor = 0;
+  const openingTags = /<span\b[^>]*>/gi;
+  for (let match = openingTags.exec(raw); match; match = openingTags.exec(raw)) {
+    const tag = match[0];
+    if (!/ps-block-heimu|data-heimu\s*=\s*["']true["']/i.test(tag)) continue;
+    output += raw.slice(cursor, match.index);
+    let depth = 1;
+    let end = raw.length;
+    const spanTags = /<\/?span\b[^>]*>/gi;
+    spanTags.lastIndex = match.index + tag.length;
+    for (let nested = spanTags.exec(raw); nested; nested = spanTags.exec(raw)) {
+      if (nested[0].startsWith("</")) depth -= 1;
+      else depth += 1;
+      if (depth === 0) {
+        end = nested.index + nested[0].length;
+        break;
+      }
+    }
+    output += `<span class="ps-block-heimu">${HEIMU_PREVIEW}</span>`;
+    cursor = end;
+    openingTags.lastIndex = end;
+  }
+  const remainder = raw.slice(cursor);
+  const incomplete = /<span\b[^>]*(?:ps-block-heimu|data-heimu\s*=\s*["']true["'])/i.exec(
+    remainder,
+  );
+  return (
+    output +
+    (incomplete
+      ? remainder.slice(0, incomplete.index) +
+        `<span class="ps-block-heimu">${HEIMU_PREVIEW}</span>`
+      : remainder)
+  );
+}
+
+function maskHeimuText(raw: string): string {
+  return maskHeimuHtml(raw)
+    .replace(/\[黑幕\][\s\S]*?(?:\[\/黑幕\]|$)/gi, HEIMU_PREVIEW)
+    .replace(/%%[\s\S]*?(?:%%|$)/g, HEIMU_PREVIEW);
+}
+
+function previewText(raw: string, maxLength: number): string {
+  return plainText(maskHeimuText(raw)).slice(0, maxLength);
+}
+
+function previewHtml(raw: string, maxLength = 600): string {
+  const blocks = [
+    ...raw.matchAll(/<(h[1-6]|p|blockquote|ul|ol|pre|figure)\b[^>]*>[\s\S]*?<\/\1>/gi),
+  ];
+  const selected = (
+    blocks.length
+      ? blocks
+          .slice(0, 2)
+          .map((match) => match[0])
+          .join("")
+      : raw
+  ).slice(0, maxLength);
+  let result = selected;
+  if (result.lastIndexOf("<") > result.lastIndexOf(">"))
+    result = result.slice(0, result.lastIndexOf("<"));
+  result = result.replace(/&[#\w]*$/, "");
+  result = maskHeimuHtml(result).slice(0, maxLength);
+  if (raw.includes("ps-block-heimu") && !result.includes("ps-block-heimu")) {
+    const marker = `<span class="ps-block-heimu">${HEIMU_PREVIEW}</span>`;
+    result = result.slice(0, Math.max(0, maxLength - marker.length)) + marker;
+  }
+  return result.slice(0, maxLength);
+}
+
 async function salonRichRows(
   db: DB,
   rows: readonly Row[],
   user: string | null,
+  detail = false,
 ): Promise<Map<string, SalonRich>> {
   const works = user ? "IN ('published','members_only')" : "='published'";
   const sourceIds = rows.map((row) => String(row.source_work_id ?? "")).filter(Boolean);
@@ -1444,12 +1542,14 @@ async function salonRichRows(
       : null;
     const bodyMarkdown = String(row.body_markdown ?? row.body ?? "");
     const bodyHtml = String(row.body_html ?? row.body ?? "");
+    const safeBodyMarkdown = detail ? bodyMarkdown : maskHeimuText(bodyMarkdown);
+    const safeBodyHtml = detail ? bodyHtml : maskHeimuHtml(bodyHtml);
     const kind = String(row.kind);
     const folioType =
       kind === "folio" ? (row.slug ? "official_work" : "personal_collection") : undefined;
     rich.set(String(row.ref), {
-      sanitizedHtml: sanitizeSalonHtml(bodyHtml),
-      bodyMarkdown,
+      sanitizedHtml: sanitizeSalonHtml(safeBodyHtml),
+      bodyMarkdown: safeBodyMarkdown,
       prefixTag,
       ...(folioType ? { folioType } : {}),
       ...(kind === "folio" && row.slug ? { workSlug: String(row.slug) } : {}),
@@ -1471,6 +1571,7 @@ function postCard(
   names: Map<string, string[]>,
   rich: SalonRich,
   badge?: { avatarUrl: string | null },
+  detail = false,
 ) {
   return {
     postRef: row.ref,
@@ -1487,9 +1588,9 @@ function postCard(
       (!row.source_work_id || rich.sourceWork?.isPublic === true),
     createdAt: row.created_at,
     revision: row.version ?? revision(row),
-    summary: row.summary == null ? "" : plainText(String(row.summary)).slice(0, 160),
-    bodyMarkdown: rich.bodyMarkdown,
-    sanitizedHtml: rich.sanitizedHtml,
+    summary: row.summary == null ? "" : previewText(String(row.summary), 160),
+    bodyMarkdown: detail ? rich.bodyMarkdown : maskHeimuText(rich.bodyMarkdown).slice(0, 400),
+    sanitizedHtml: detail ? rich.sanitizedHtml : previewHtml(rich.sanitizedHtml),
     prefixTag: rich.prefixTag,
     ...(rich.folioType ? { folioType: rich.folioType } : {}),
     ...(rich.workSlug ? { workSlug: rich.workSlug } : {}),
@@ -1511,14 +1612,20 @@ export const salonListV3 = endpoint("GET powlshaw/salon/list", async ({ db, user
     db,
     rows.filter((r) => r.slug).map((r) => String(r.slug)),
   );
-  const rich = await salonRichRows(db, rows, user);
+  const rich = await salonRichRows(db, rows, user, false);
   const badges = await loadPublicAccountBadges(
     db,
     rows.map((row) => String(row.user_id ?? "")),
   );
   return {
     items: rows.map((row) =>
-      postCard(row, names, rich.get(String(row.ref))!, badges.get(String(row.user_id ?? ""))),
+      postCard(
+        row,
+        names,
+        rich.get(String(row.ref))!,
+        badges.get(String(row.user_id ?? "")),
+        false,
+      ),
     ),
     nextCursor,
   };
@@ -1533,10 +1640,10 @@ export const salonDetailV3 = endpoint("GET powlshaw/salon/detail", async (ctx, i
   const row = (await db.execute(salonByRef(user, input.postRef, true))).rows[0] ?? missing();
   if (row.slug) {
     const names = await penNames(db, [String(row.slug)]);
-    const rich = (await salonRichRows(db, [row], user)).get(String(row.ref))!;
+    const rich = (await salonRichRows(db, [row], user, true)).get(String(row.ref))!;
     const badge = await loadPublicAccountBadges(db, [String(row.user_id ?? "")]);
     return {
-      ...postCard(row, names, rich, badge.get(String(row.user_id ?? ""))),
+      ...postCard(row, names, rich, badge.get(String(row.user_id ?? "")), true),
       replies: { items: [], nextCursor: null },
     };
   }
@@ -1549,14 +1656,14 @@ export const salonDetailV3 = endpoint("GET powlshaw/salon/detail", async (ctx, i
     FROM salon_replies r WHERE r.post_id=?`,
     [input.postRef],
   );
-  const rich = (await salonRichRows(db, [row], user)).get(String(row.ref))!;
+  const rich = (await salonRichRows(db, [row], user, true)).get(String(row.ref))!;
   const badges = await loadPublicAccountBadges(
     db,
     rows.map((r) => String(r.user_id ?? "")),
   );
   const postBadge = await loadPublicAccountBadges(db, [String(row.user_id ?? "")]);
   return {
-    ...postCard(row, new Map(), rich, postBadge.get(String(row.user_id ?? ""))),
+    ...postCard(row, new Map(), rich, postBadge.get(String(row.user_id ?? "")), true),
     author: view.item.post.displayName,
     bodyMarkdown: rich.bodyMarkdown || (view.item.post.quote?.quoteText ?? ""),
     replies: {

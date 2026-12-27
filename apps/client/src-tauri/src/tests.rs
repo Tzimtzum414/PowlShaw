@@ -11,6 +11,9 @@ fn port_argument_keys(tail: &str) -> Vec<&str> {
     if args.starts_with(')') {
         return Vec::new();
     }
+    if args.starts_with("options?.cacheOnly") {
+        return vec!["cacheOnly"];
+    }
     let (properties, _) = args
         .strip_prefix('{')
         .and_then(|args| args.split_once('}'))
@@ -29,7 +32,17 @@ fn port_argument_keys(tail: &str) -> Vec<&str> {
             ',' => depth == 0,
             _ => false,
         })
-        .map(|field| field.split_once(':').map_or(field, |(key, _)| key).trim())
+        .map(|field| {
+            let trimmed = field.trim();
+            if trimmed.starts_with("...(options?.cacheOnly") {
+                "cacheOnly"
+            } else {
+                trimmed
+                    .split_once(':')
+                    .map_or(trimmed, |(key, _)| key)
+                    .trim()
+            }
+        })
         .filter(|key| !key.is_empty())
         .collect()
 }
@@ -39,7 +52,7 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
     let port = include_str!("../../src/ports/client-port.ts");
     let mut found = BTreeSet::new();
     // Only literal command names count. Skip generic declarations and dynamic forwarding.
-    let adapters = ["tauriInvoke", "trackSession", "submit"];
+    let adapters = ["tauriInvoke", "trackSession", "submit", "readCacheAware"];
     let calls = adapters.into_iter().flat_map(|adapter| {
         port.split(adapter).skip(1).filter_map(move |rest| {
             let rest = rest.trim_start();
@@ -123,7 +136,10 @@ fn paginated_ipc_allowlists_accept_supported_salon_sorts() {
     assert!(!circle.contains(&"unknown"));
 
     let salon = fields("powlshaw_list_salon").unwrap();
-    assert_eq!(salon, &["kind", "month", "pages", "sort", "cursor"]);
+    assert_eq!(
+        salon,
+        &["kind", "month", "pages", "sort", "cursor", "cacheOnly"]
+    );
     assert!(!salon.contains(&"verifier"));
     for sort in [None, Some("recent"), Some("reply")] {
         let mut args = json!({
@@ -148,6 +164,21 @@ fn paginated_ipc_allowlists_accept_supported_salon_sorts() {
     let notes = fields("notes_export_markdown").unwrap();
     assert_eq!(notes, &["markdown", "bookId", "scopeKey"]);
     assert!(!notes.contains(&"token"));
+}
+
+#[test]
+fn coreading_download_and_cache_only_ipc_arguments_are_registered() {
+    assert_eq!(fields("reading_get_download_states"), Some(&[][..]));
+    assert_eq!(fields("reading_list_lobby"), Some(&["cacheOnly"][..]));
+    assert_eq!(fields("powlshaw_list_bulletins"), Some(&["cacheOnly"][..]));
+    assert_eq!(
+        fields("powlshaw_list_salon"),
+        Some(&["kind", "month", "pages", "sort", "cursor", "cacheOnly"][..])
+    );
+    assert_eq!(
+        fields("powlshaw_list_library_works"),
+        Some(&["editionSlug", "query", "cacheOnly"][..])
+    );
 }
 
 #[test]

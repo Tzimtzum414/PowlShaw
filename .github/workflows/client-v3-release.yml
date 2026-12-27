@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 3.0.4)"
+        description: "Release version without leading v (e.g. 3.0.5)"
         required: false
-        default: "3.0.4"
+        default: "3.0.5"
       platform:
         description: "Target platform(s)"
         type: choice

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { z, type EventRow } from "@powlshaw/contracts";
 import { hashSessionToken } from "../auth/session";
 import { getDatabase, type LibsqlClient } from "../db";
@@ -13,8 +15,91 @@ import { parseSalonReferenceIds } from "../salon/references";
 import { isPublicWorkSlug } from "../works/ids";
 
 export function mobileJson(value: unknown, status = 200) {
-  return Response.json(value, { status, headers: { "Cache-Control": "private, no-store" } });
+  return Response.json(value, {
+    status,
+    headers: {
+      "Cache-Control": "private, no-store",
+      Vary: "Authorization, Cookie",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
 }
+
+function jsonBytes(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
+}
+
+export function acceptsGzip(request?: Request): boolean {
+  const header = request?.headers.get("accept-encoding");
+  if (!header) return false;
+  let gzipQ: number | undefined;
+  let wildcardQ: number | undefined;
+  for (const part of header.split(",")) {
+    const [encoding, ...parameters] = part.trim().toLowerCase().split(";");
+    if (!encoding) continue;
+    const qParameter = parameters.find((parameter) => parameter.trim().startsWith("q="));
+    const parsedQ = qParameter ? Number(qParameter.trim().slice(2)) : 1;
+    const q = Number.isFinite(parsedQ) ? Math.max(0, Math.min(1, parsedQ)) : 0;
+    if (encoding === "gzip") gzipQ = q;
+    else if (encoding === "*") wildcardQ = q;
+  }
+  return (gzipQ ?? wildcardQ ?? 0) > 0;
+}
+
+function privateJsonHeaders(request?: Request): Headers {
+  const headers = new Headers({
+    "Cache-Control": "private, no-store",
+    Vary: request ? "Authorization, Cookie, Accept-Encoding" : "Authorization, Cookie",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Type": "application/json; charset=utf-8",
+  });
+  return headers;
+}
+
+export function mobileGzipPrivateJson(data: unknown, request?: Request, status = 200): Response {
+  const raw = jsonBytes(data);
+  const gzip = acceptsGzip(request) && raw.byteLength >= 1024;
+  const body = gzip ? gzipSync(raw) : raw;
+  const headers = privateJsonHeaders(request);
+  if (gzip) headers.set("Content-Encoding", "gzip");
+  return new Response(body as unknown as BodyInit, { status, headers });
+}
+
+function matchesWeakEtag(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  return header
+    .split(",")
+    .map((value) => value.trim())
+    .some((value) => value === "*" || value.replace(/^W\//i, "") === etag.replace(/^W\//i, ""));
+}
+
+export function mobilePublicJson(
+  data: unknown,
+  maxAgeSec: number,
+  swrSec: number,
+  request?: Request,
+): Response {
+  const raw = jsonBytes(data);
+  const gzip = acceptsGzip(request) && raw.byteLength >= 1024;
+  const encodingSuffix = gzip ? "-gz" : "";
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  const etag = `W/"${digest}${encodingSuffix}"`;
+  const headers = new Headers({
+    "Cache-Control": `public, max-age=0, s-maxage=${maxAgeSec}, stale-while-revalidate=${swrSec}`,
+    Vary: "Authorization, Cookie, Accept-Encoding",
+    ETag: etag,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Type": "application/json; charset=utf-8",
+  });
+  if (gzip) headers.set("Content-Encoding", "gzip");
+  if (matchesWeakEtag(request?.headers.get("if-none-match") ?? null, etag))
+    return new Response(null, { status: 304, headers });
+  return new Response((gzip ? gzipSync(raw) : raw) as unknown as BodyInit, {
+    status: 200,
+    headers,
+  });
+}
+
 export function failure(status: number, error: string) {
   return mobileJson({ error }, status);
 }

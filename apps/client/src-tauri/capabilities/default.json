@@ -70,6 +70,7 @@
     "allow-auth-revoke-device",
     "allow-profile-update",
     "allow-reading-list-lobby",
+    "allow-reading-get-download-states",
     "allow-reading-enroll",
     "allow-reading-download-offline",
     "allow-reading-list-matrix",

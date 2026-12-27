@@ -287,8 +287,8 @@
 }
 .ps-work-frame {
   position: absolute;
-  inset: calc(var(--ps-safe-top) + 60px) calc(var(--ps-safe-right) + var(--leaf-margin))
-    calc(var(--ps-safe-bottom) + 38px) calc(var(--ps-safe-left) + var(--leaf-margin));
+  inset: calc(var(--ps-safe-top) + 32px) calc(var(--ps-safe-right) + var(--leaf-margin))
+    calc(var(--ps-safe-bottom) + 28px) calc(var(--ps-safe-left) + var(--leaf-margin));
   max-width: min(42em, 760px);
   margin-inline: auto;
   font-size: var(--leaf-size);
@@ -310,12 +310,12 @@
   overflow-wrap: anywhere;
 }
 .ps-work-canvas[data-mode="scroll"] .ps-work-frame {
-  top: calc(var(--ps-safe-top) + 36px);
-  bottom: calc(var(--ps-safe-bottom) + 34px);
+  top: calc(var(--ps-safe-top) + 28px);
+  bottom: calc(var(--ps-safe-bottom) + 24px);
   overflow-x: hidden;
 }
 .ps-work-canvas[data-mode="scroll"] .ps-work-leaf {
-  padding-block: 32px 100px;
+  padding-block: 12px 48px;
 }
 .ps-work-canvas[data-mode="paged"] .ps-work-frame {
   overflow: clip;
@@ -513,7 +513,7 @@
   flex-direction: column;
   justify-content: space-between;
   color: var(--ink-muted);
-  padding-block: 9px;
+  padding-block: 4px;
 }
 .ps-leaf-meta .ps-tabular {
   align-self: flex-end;
@@ -717,6 +717,24 @@
 .ps-library-entry:focus-visible {
   outline-offset: -3px;
 }
+.ps-library-entry[data-entry-kind="contest"] {
+  border-inline-start: 2px solid color-mix(in oklab, var(--accent-vermilion) 55%, transparent);
+}
+.ps-library-entry[data-entry-kind="event"] {
+  border-inline-start: 1px solid var(--border-hair);
+}
+.ps-library-entry[data-entry-kind="personal"] {
+  background: color-mix(in oklab, var(--bg-whisper) 36%, var(--bg-sheet));
+}
+.ps-library-entry[data-entry-kind="contest"] .ps-library-ordinal {
+  color: var(--accent-vermilion-ink);
+}
+.ps-library-entry[data-entry-kind="event"] .ps-library-ordinal {
+  color: var(--ink-secondary);
+}
+.ps-library-entry[data-entry-kind="personal"] .ps-library-ordinal {
+  color: var(--ink-muted);
+}
 .ps-library-entry-main {
   min-width: 0;
 }
@@ -756,27 +774,44 @@
 .ps-library-track {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   margin-top: 3px;
   max-width: 100%;
+  padding: 1px 6px;
+  border: 1px solid var(--border-hair);
+  border-inline-start: 2px solid
+    color-mix(in oklab, var(--ps-track-accent, var(--accent-vermilion)) 55%, transparent);
+  border-radius: 2px;
+  background: color-mix(
+    in oklab,
+    var(--ps-track-accent, var(--accent-vermilion)) 8%,
+    var(--bg-sheet)
+  );
+  color: var(--ink-secondary);
+  font: 500 12px/1.45 var(--font-ui);
+}
+.ps-library-entry[data-track*="文学"] .ps-library-track {
+  --ps-track-accent: var(--accent-vermilion);
+}
+.ps-library-entry[data-track*="科幻"] .ps-library-track {
+  --ps-track-accent: #264663;
+}
+.ps-library-entry[data-track*="奇幻"] .ps-library-track {
+  --ps-track-accent: #6f4c73;
+}
+.ps-library-entry[data-track*="外场"] .ps-library-track {
+  --ps-track-accent: #69645c;
+}
+.ps-library-entry[data-track*="活动文集"] .ps-library-track {
+  --ps-track-accent: var(--accent-vermilion);
+}
+.ps-library-entry[data-track*="新月"] .ps-library-track {
+  --ps-track-accent: #6b6878;
+}
+.ps-library-personal-tag {
+  display: block;
+  margin-top: 3px;
   color: var(--ink-muted);
-  font: 500 12px/1.4 var(--font-ui);
-}
-.ps-library-track::before {
-  content: "";
-  flex: 0 0 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--track-special);
-}
-.ps-library-entry[data-track*="文学"] .ps-library-track::before {
-  background: var(--track-literary);
-}
-.ps-library-entry[data-track*="科幻"] .ps-library-track::before {
-  background: var(--track-scifi);
-}
-.ps-library-entry[data-track*="外场"] .ps-library-track::before {
-  background: var(--track-out-of-comp);
+  font: 500 12px/1.45 var(--font-ui);
 }
 
 /* Salon */

@@ -1,3 +1,4 @@
+import { gunzipSync } from "node:zlib";
 import sharp from "../apps/web/node_modules/sharp";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cacheTag, MOBILE_V3_ENDPOINTS, readingOverviewOutput } from "@powlshaw/contracts";
@@ -10,7 +11,7 @@ import {
   seedUser,
 } from "./helpers/p2-db";
 import { issuePasswordResetCode } from "../apps/web/src/server/auth/identity";
-import { createSession } from "../apps/web/src/server/auth/session-store";
+import { createSession, getLiveDevice } from "../apps/web/src/server/auth/session-store";
 import { resolveReadingBookCover } from "../apps/web/src/server/reading/covers";
 import { searchReadingBook } from "../apps/web/src/server/reading/search";
 import {
@@ -1021,6 +1022,182 @@ it("merges position and 5-minute spans, preserves bookmarks and legacy transport
     "第一章",
   );
 });
+const bundle = { ...book, kind: "bundle", contentRevision: 1 };
+const statementSql = (stmt: string | { sql: string }) =>
+  typeof stmt === "string" ? stmt : stmt.sql;
+
+async function seedBundle() {
+  await enroll();
+  await db.execute("UPDATE reading_books SET total_chapters=3");
+  await db.execute(
+    `INSERT INTO reading_chapters(id,book_id,chapter_index,title,sanitized_html)
+     VALUES('ch3','bk',3,'Three','third'),('ch5','bk',5,'Five','fifth')`,
+  );
+}
+
+it("routes bundles without a version header and uses one bounded range without bubble counts", async () => {
+  await seedBundle();
+  const queries = vi.spyOn(db, "execute");
+  try {
+    const first = await api("POST reading/book", { ...bundle, maxChapters: 2 });
+    expect(first).toMatchObject({
+      kind: "bundle",
+      bookRef: "bk",
+      contentRevision: 1,
+      coverMediaRef: null,
+      totalChapters: 3,
+      chapters: [{ chapterIndex: 1 }, { chapterIndex: 3 }],
+      nextChapterIndex: 5,
+    });
+    const statements = queries.mock.calls.map(([stmt]) => statementSql(stmt));
+    expect(statements).toHaveLength(3);
+    expect(statements[0]).toMatch(/FROM sessions s JOIN users u/i);
+    expect(statements[1]).toMatch(/b\.total_chapters/i);
+    expect(statements[2]).toMatch(
+      /c\.chapter_index >= \?\s+ORDER BY c\.chapter_index ASC LIMIT \?/i,
+    );
+    expect(statements.join(" ")).not.toMatch(/margin_bubbles|COUNT\s*\(/i);
+    expect(queries.mock.calls[2]?.[0]).toMatchObject({
+      args: ["bk", 1, 3, expect.any(String), 1, "bk"],
+    });
+    queries.mockClear();
+    const last = await api("POST reading/book", {
+      ...bundle,
+      fromChapterIndex: first.nextChapterIndex,
+    });
+    expect(queries.mock.calls[2]?.[0]).toMatchObject({
+      args: ["bk", 5, 101, expect.any(String), 1, "bk"],
+    });
+    expect(last.chapters).toEqual([
+      { chapterIndex: 5, title: "Five", sanitizedHtml: "fifth", mediaRefs: [] },
+    ]);
+    expect(last.nextChapterIndex).toBeNull();
+  } finally {
+    queries.mockRestore();
+  }
+  expect(await api("POST reading/book", { ...bundle, fromChapterIndex: 6 })).toMatchObject({
+    chapters: [],
+    nextChapterIndex: null,
+  });
+});
+
+it("rewrites and deduplicates authorized media per chapter exactly as single-chapter reads do", async () => {
+  await seedBundle();
+  const image = "/api/private/media/books/bk/pic%201.png";
+  await db.execute({
+    sql: "UPDATE reading_chapters SET sanitized_html=? WHERE chapter_index=1",
+    args: [image + " " + image + " /api/private/media/books/other/foreign.png"],
+  });
+  const single = await api("POST reading/book", {
+    ...book,
+    kind: "chapter",
+    chapterIndex: 1,
+    contentRevision: 1,
+  });
+  const { chapters } = await api("POST reading/book", bundle);
+  const rewritten = "/api/mobile/reading/media?bookSlug=dawn&amp;mediaRef=pic%201.png";
+  expect(chapters[0].sanitizedHtml).toBe(rewritten + " " + rewritten + " ");
+  expect(chapters[0].sanitizedHtml).toBe(single.sanitizedHtml);
+  expect(chapters[0].mediaRefs).toEqual(["pic 1.png"]);
+  expect(chapters[1].mediaRefs).toEqual([]);
+});
+
+it("budgets UTF-8 bytes, resumes at the first excluded index and advances past an oversized chapter", async () => {
+  await seedBundle();
+  await db.execute({
+    sql: "UPDATE reading_chapters SET sanitized_html=? WHERE chapter_index IN (1,3)",
+    args: ["晓".repeat(12_000)],
+  });
+  const request = { ...bundle, maxBytes: 65_536 };
+  const first = await api("POST reading/book", request);
+  expect(first.chapters).toHaveLength(1);
+  expect(first.nextChapterIndex).toBe(3);
+  await db.execute({
+    sql: "UPDATE reading_chapters SET sanitized_html=? WHERE chapter_index=3",
+    args: ["晓".repeat(23_000)],
+  });
+  const second = await api("POST reading/book", {
+    ...request,
+    fromChapterIndex: first.nextChapterIndex,
+  });
+  expect(second.chapters).toHaveLength(1);
+  expect(second.chapters[0].chapterIndex).toBe(3);
+  expect(second.nextChapterIndex).toBe(5);
+  expect((await api("POST reading/book", bundle)).nextChapterIndex).toBeNull();
+});
+
+it("gates each bundle before reading chapters and immediately blocks D94 takedowns", async () => {
+  await api("POST reading/book", bundle, token, 404);
+  await enroll();
+  const queries = vi.spyOn(db, "execute");
+  try {
+    const error = await api("POST reading/book", { ...bundle, contentRevision: 0 }, token, 409);
+    expect(error).toMatchObject({ code: "revision_conflict", details: { currentRevision: 1 } });
+    expect(queries.mock.calls).toHaveLength(2);
+  } finally {
+    queries.mockRestore();
+  }
+  await db.execute("UPDATE reading_books SET deleted_at='now'");
+  expect((await api("POST reading/book", bundle)).chapters).toHaveLength(1);
+  await db.execute("UPDATE reading_books SET status='taken_down',content_revision=2");
+  expect((await api("POST reading/book", bundle, token, 404)).code).toBe("not_found");
+});
+
+it.each([
+  ["status='taken_down',content_revision=2", 404, "not_found"],
+  ["content_revision=2", 409, "revision_conflict"],
+] as const)(
+  "rechecks a mid-bundle change to %s during the range read",
+  async (change, status, code) => {
+    await enroll();
+    const execute = db.execute.bind(db);
+    const queries = vi.spyOn(db, "execute").mockImplementation(async (stmt) => {
+      if (statementSql(stmt).includes("FROM reading_chapters c"))
+        await execute("UPDATE reading_books SET " + change);
+      return execute(stmt);
+    });
+    try {
+      expect((await api("POST reading/book", bundle, token, status)).code).toBe(code);
+      expect(queries.mock.calls).toHaveLength(3);
+    } finally {
+      queries.mockRestore();
+    }
+  },
+);
+
+it("negotiates gzip explicitly for book JSON at 1024 UTF-8 bytes and varies both representations", async () => {
+  await enroll();
+  const read = (encoding: string) =>
+    invoke("POST reading/book", bundle, token, { "Accept-Encoding": encoding });
+  const setBody = (body: string) =>
+    db.execute({ sql: "UPDATE reading_chapters SET sanitized_html=?", args: [body] });
+  await setBody("");
+  const overhead = (await (await read("gzip")).arrayBuffer()).byteLength;
+  const small = "晓".repeat(100) + "x".repeat(1023 - overhead - 300);
+  await setBody(small);
+  const below = await read("gzip");
+  expect(below.headers.has("content-encoding")).toBe(false);
+  expect((await below.arrayBuffer()).byteLength).toBe(1023);
+  await setBody(small + "x");
+  const plain = await read("br, gzip;q=0");
+  expect(plain.headers.has("content-encoding")).toBe(false);
+  expect(plain.headers.get("vary")).toBe("Authorization, Cookie, Accept-Encoding");
+  const json = await plain.text();
+  expect(Buffer.byteLength(json)).toBe(1024);
+  for (const encoding of ["gzip", "br, GZip; q=0.8"]) {
+    const response = await read(encoding);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(response.headers.get("content-encoding")).toBe("gzip");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("vary")).toBe("Authorization, Cookie, Accept-Encoding");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(gunzipSync(await response.arrayBuffer()).toString("utf8")).toBe(json);
+  }
+  for (const encoding of ["*", "x-gzip", "gzip;q=0.000, *;q=1", "gzip;q=invalid"])
+    expect((await read(encoding)).headers.has("content-encoding")).toBe(false);
+});
+
 it("signs scoped tickets and committed revisions, streams media privately and blocks instantly on takedown", async () => {
   await enroll();
   const books = [{ bookRef: "bk", revision: 0 }];
@@ -1106,6 +1283,85 @@ it("keeps drafts private until the owner publishes the same revision", async () 
   expect((await api("GET reading/essays", book, "")).items[0].essayRef).toEqual(published.id);
   await api("GET reading/essays/detail", ref, token, 404);
 });
+it("reads the device and actor in one SQL statement and touches only at the 24-hour boundary", async () => {
+  const now = new Date("2026-01-01T00:00:00.000Z");
+  const issued = await createSession(db, "admin", now, undefined, { kind: "device", ...device });
+  const queries = vi.spyOn(db, "execute");
+  try {
+    expect(await getLiveDevice(db, "", now)).toBeNull();
+    expect(queries.mock.calls).toHaveLength(0);
+    const live = await getLiveDevice(db, issued.token, new Date("2026-01-01T23:59:59.999Z"));
+    expect(queries.mock.calls).toHaveLength(1);
+    expect(live?.token === issued.token).toBe(true);
+    expect(live?.actor).toEqual({
+      id: "admin",
+      username: "user-admin",
+      role: "admin",
+      status: "active",
+    });
+    expect(live?.device).toEqual({
+      id: issued.sessionId,
+      expires_at: issued.expiresAt.toISOString(),
+      device_label: device.deviceLabel,
+      device_platform: device.devicePlatform,
+      app_version: device.appVersion,
+      last_seen_at: now.toISOString(),
+    });
+    const cutoff = new Date("2026-01-02T00:00:00.000Z");
+    queries.mockClear();
+    expect((await getLiveDevice(db, issued.token, cutoff))?.device.last_seen_at).toBe(
+      now.toISOString(),
+    );
+    expect(queries.mock.calls).toHaveLength(2);
+    queries.mockClear();
+    expect((await getLiveDevice(db, issued.token, cutoff))?.device.last_seen_at).toBe(
+      cutoff.toISOString(),
+    );
+    expect(queries.mock.calls).toHaveLength(1);
+  } finally {
+    queries.mockRestore();
+  }
+});
+
+it("rejects inactive accounts, wrong session kinds and expired or mismatched parents", async () => {
+  const now = new Date("2026-01-01T00:00:00.000Z");
+  const options = { kind: "device", ...device } as const;
+  const child = await createSession(db, "admin", now, 2000, options);
+  const parent = await createSession(db, "admin", now, 1000, options);
+  const web = await createSession(db, "admin", now);
+  const read = () => getLiveDevice(db, child.token, now);
+  const setParent = (id: string) =>
+    db.execute({
+      sql: "UPDATE sessions SET parent_session_id=? WHERE id=?",
+      args: [id, child.sessionId],
+    });
+  expect(await getLiveDevice(db, child.token, child.expiresAt)).toBeNull();
+  await db.execute("UPDATE users SET is_active=0 WHERE id='admin'");
+  expect(await read()).toBeNull();
+  await db.execute("UPDATE users SET is_active=1,status='suspended' WHERE id='admin'");
+  expect(await read()).toBeNull();
+  await db.execute("UPDATE users SET status='active' WHERE id='admin'");
+  await db.execute({
+    sql: "UPDATE sessions SET session_kind='web' WHERE id=?",
+    args: [child.sessionId],
+  });
+  expect(await read()).toBeNull();
+  await db.execute({
+    sql: "UPDATE sessions SET session_kind='device' WHERE id=?",
+    args: [child.sessionId],
+  });
+  await setParent(web.sessionId);
+  expect(await read()).toBeNull();
+  await setParent(parent.sessionId);
+  expect((await read())?.actor.id).toBe("admin");
+  expect(await getLiveDevice(db, child.token, parent.expiresAt)).toBeNull();
+  await db.execute({
+    sql: "UPDATE sessions SET user_id=(SELECT id FROM users WHERE id<>'admin' LIMIT 1) WHERE id=?",
+    args: [parent.sessionId],
+  });
+  expect(await read()).toBeNull();
+});
+
 it("limits device touches to one day and validates a multipart avatar with profile CAS", async () => {
   const me = await api("GET session/me");
   const seen = async () =>

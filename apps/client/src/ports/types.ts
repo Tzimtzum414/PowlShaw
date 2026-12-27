@@ -400,6 +400,25 @@ export interface ListCacheNotice {
   readonly reason?: string;
 }
 
+export interface ListReadOptions {
+  readonly cacheOnly?: boolean;
+}
+
+export type CoReadingDownloadPhase =
+  "checking" | "chapters" | "media" | "committing" | "ready" | "error";
+
+export interface CoReadingDownloadProgress {
+  readonly bookId: string;
+  readonly slug?: string | null;
+  readonly phase: CoReadingDownloadPhase;
+  readonly completedChapters: number;
+  readonly totalChapters: number;
+  readonly completedMedia: number;
+  readonly totalMedia: number;
+  readonly textReady: boolean;
+  readonly errorCode?: string | null;
+}
+
 export interface Timeline<T> {
   readonly nextCursor?: TimelineCursor | null;
   readonly items: readonly T[];

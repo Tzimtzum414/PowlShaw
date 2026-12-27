@@ -23,7 +23,7 @@ import {
 } from "./ReaderSelection";
 import { useMarkShift } from "./mark-shift";
 import { projectMarks, sliceParagraphWithMarks } from "./mark-ranges";
-import { columnGap, useMarginBubbles, useReaderLayout } from "./useReaderLayout";
+import { columnGap, useReaderLayout } from "./useReaderLayout";
 import {
   InlineNote,
   type InlineFootnote,
@@ -166,6 +166,8 @@ const Paragraph = memo(function Paragraph({
   onSelect,
   onImage,
   onOpenFootnote,
+  bubbleCount,
+  onDiscuss,
 }: Pick<CanvasProps, "onSelect" | "onImage"> & {
   para: ReaderParagraph;
   heading: boolean;
@@ -174,6 +176,8 @@ const Paragraph = memo(function Paragraph({
   marks: readonly ReaderHighlightMark[];
   jumpFocused: boolean;
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
+  bubbleCount: number;
+  onDiscuss: (paragraphs: number[]) => void;
 }) {
   const [revealed, setRevealed] = useState(false);
   const noteId = useId();
@@ -315,6 +319,22 @@ const Paragraph = memo(function Paragraph({
               onOpen={onOpenFootnote}
             />
           ))}
+        {bubbleCount > 0 && (
+          <button
+            type="button"
+            className="reader-inline-bubble"
+            data-reader-interactive="true"
+            data-count={bubbleCount > 99 ? "99+" : String(bubbleCount)}
+            aria-label={`查看 ${bubbleCount} 条段落批注`}
+            onPointerDown={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              onDiscuss([para.index]);
+            }}
+          />
+        )}
       </Line>
     </section>
   );
@@ -509,7 +529,11 @@ export function ReaderCanvas(props: CanvasProps) {
         ? "章节加载失败"
         : "本章无正文内容";
   return (
-    <div className="reader-canvas grid place-items-center" style={{ fontSize }}>
+    <div
+      className="reader-canvas grid place-items-center"
+      data-meta-visible={prefs.showHeaderFooterMeta ? "true" : "false"}
+      style={{ fontSize }}
+    >
       <div className="reader-chapter-status" role={chapterState === "failed" ? "alert" : "status"}>
         <p>{message}</p>
         {chapterState === "failed" && onRetryChapter && (
@@ -599,6 +623,26 @@ function ReadyReaderCanvas({
     const range = para && !para.hasHeimu ? sentenceFrom(para.text, startUtf16) : null;
     return range && para ? { index: para.index, range } : undefined;
   }, [chapter, position, resumeCue]);
+  const bubbles = useMemo(
+    () =>
+      book.origin === "coreading" && !book.hideAnnotations
+        ? reader.coReadingBubbles.filter(
+            (b) =>
+              b.chapterIndex === chapter.index &&
+              b.visibility === "public" &&
+              b.paragraphIndex >= 0,
+          )
+        : [],
+    [reader.coReadingBubbles, book.hideAnnotations, book.origin, chapter.index],
+  );
+  const bubbleCountsByParagraph = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const bubble of bubbles) {
+      counts.set(bubble.paragraphIndex, (counts.get(bubble.paragraphIndex) ?? 0) + 1);
+    }
+    return counts;
+  }, [bubbles]);
+
   // A progress update should not rebuild every paragraph in a long chapter.
   const paragraphs = useMemo(
     () =>
@@ -613,25 +657,25 @@ function ReadyReaderCanvas({
           jumpFocused={jumpFocus === para.index}
           onSelect={onSelect}
           onImage={onImage}
+          onDiscuss={onDiscuss}
+          bubbleCount={bubbleCountsByParagraph.get(para.index) ?? 0}
           onOpenFootnote={onOpenFootnote}
         />
       )),
-    [chapter.paragraphs, heading, rich, cue, grouped, jumpFocus, onSelect, onImage, onOpenFootnote],
+    [
+      chapter.paragraphs,
+      heading,
+      rich,
+      cue,
+      grouped,
+      jumpFocus,
+      onSelect,
+      onImage,
+      onDiscuss,
+      bubbleCountsByParagraph,
+      onOpenFootnote,
+    ],
   );
-
-  const bubbles = useMemo(
-    () =>
-      book.origin === "coreading" && !book.hideAnnotations
-        ? reader.coReadingBubbles.filter(
-            (b) =>
-              b.chapterIndex === chapter.index &&
-              b.visibility === "public" &&
-              b.paragraphIndex >= 0,
-          )
-        : [],
-    [reader.coReadingBubbles, book.hideAnnotations, book.origin, chapter.index],
-  );
-  const clusters = useMarginBubbles(frame, bubbles, layout, vertical, paged);
 
   useEffect(() => {
     let timer = 0;
@@ -678,7 +722,7 @@ function ReadyReaderCanvas({
   const tx = Number.isFinite(layout.page * layout.stride) ? -layout.page * layout.stride : 0;
   const style = {
     "--reader-margin": `${margin}px`,
-    "--reader-edge": bubbles.length && !vertical ? "44px" : "0px",
+    "--reader-edge": "0px",
     "--reader-gap": `${columnGap}px`,
     "--ps-reader-font": fontFamily,
     fontSize,
@@ -687,7 +731,7 @@ function ReadyReaderCanvas({
     <div
       className="reader-canvas"
       data-reader-ready="true"
-      data-vertical-bubbles={vertical && bubbles.length > 0 ? "true" : undefined}
+      data-meta-visible={prefs.showHeaderFooterMeta ? "true" : "false"}
       data-reader-book={book.id}
       data-reader-chapter={chapter.index}
       style={style}
@@ -759,18 +803,6 @@ function ReadyReaderCanvas({
         </div>
       </div>
       {layout.spread && <div className="reader-gutter" aria-hidden="true" />}
-      {clusters.map((cluster) => (
-        <button
-          key={cluster.dots.map((d) => d.paragraphIndex).join("-")}
-          type="button"
-          className="reader-bubble"
-          style={{ left: cluster.x - 22, top: cluster.y - 22 }}
-          aria-label={`查看 ${cluster.count} 条段落批注`}
-          onClick={() => onDiscuss(cluster.dots.map((dot) => dot.paragraphIndex))}
-        >
-          <span>{cluster.label}</span>
-        </button>
-      ))}
       <footer
         className="reader-finis"
         data-visible={showFinis ? "true" : "false"}

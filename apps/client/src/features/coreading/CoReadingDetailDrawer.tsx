@@ -266,7 +266,7 @@ function BookDetail({
                 <div className="@container">
                   <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2 [overflow-wrap:anywhere]">
                     <div className="@min-[336px]:row-span-2">
-                      <CoReadingCover book={book} eager />
+                      <CoReadingCover book={book} {...(shelf ? { shelf } : {})} eager />
                     </div>
                     <div className="min-w-0">
                       <p className="ps-ui-label my-1 text-[13px] text-[var(--ink-secondary)]">

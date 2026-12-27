@@ -341,15 +341,16 @@ function installIpc({ appearance, typography, catalog, member }) {
       conflicts: [],
     },
     circle_list_feed: { items: [], hasMore: false },
+    reading_get_download_states: {},
     powlshaw_list_library_editions: [edition],
     // Keep one duplicate slug in the response to verify catalog deduplication.
     powlshaw_list_library_works: [...works, { ...work, id: "work-duplicate" }],
     app_check_update: {
       status: "current",
       hasUpdate: false,
-      currentVersion: "3.0.4",
-      latestVersion: "3.0.4",
-      tagName: "app-v3.0.4",
+      currentVersion: "3.0.5",
+      latestVersion: "3.0.5",
+      tagName: "app-v3.0.5",
       title: "破晓",
       notesSummary: [],
       publishedAt: null,
@@ -428,6 +429,8 @@ function installIpc({ appearance, typography, catalog, member }) {
                   title: lobbyBook.title,
                   author: lobbyBook.author,
                   format: "COREADING",
+                  coverUrl:
+                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
                   groupIds: [],
                   storageMode: "copy",
                   bindingStatus: "ready",
@@ -986,7 +989,9 @@ async function journeys(browser, width, height, dark) {
         right: button.right,
         bottom: button.bottom,
         top: button.top,
+        frameTop: frame.top,
         frameBottom: frame.bottom,
+        frameRatio: frame.height / innerHeight,
         markerTop: box.top,
         markerBottom: box.bottom,
         footerTop: running?.top,
@@ -1010,15 +1015,16 @@ async function journeys(browser, width, height, dark) {
       metrics,
     );
     check(
-      "bottom-right marker clears text and running footer",
+      "bottom-right marker clears running footer and preserves maximized reading area",
       metrics.aligned &&
         metrics.right > width * 0.65 &&
         metrics.right <= width &&
         metrics.bottom > height * 0.8 &&
         metrics.bottom <= height &&
-        metrics.frameBottom <= metrics.markerTop + 0.5 &&
+        metrics.frameRatio >= 0.88 &&
         metrics.markerTop <= metrics.top &&
         metrics.bottom <= metrics.markerBottom + 0.5 &&
+        metrics.markerBottom <= metrics.frameBottom + 0.5 &&
         metrics.running === withFooter &&
         (!withFooter || metrics.markerBottom <= metrics.footerTop + 0.5),
       metrics,
@@ -1662,6 +1668,16 @@ async function journeys(browser, width, height, dark) {
       "grouped Library sheet",
       (await background(page.locator(".ps-library-entries"))) === rgb(sheetColor),
     );
+    check(
+      "library track badges have no circular dot pseudo-element",
+      await entries.evaluateAll((rows) => {
+        const tracks = rows.map((row) => row.querySelector(".ps-library-track")).filter(Boolean);
+        return (
+          tracks.length > 0 &&
+          tracks.every((el) => getComputedStyle(el, "::before").content === "none")
+        );
+      }),
+    );
     const shell = async () =>
       page.evaluate(() => {
         const root = document.documentElement;
@@ -2231,6 +2247,19 @@ async function journeys(browser, width, height, dark) {
         check(
           "one retry refreshes the local shelf",
           await page.evaluate(() => window.qaIpc.downloads === 2),
+        );
+        check(
+          "co-reading lobby displays local shelf cover fallback after download",
+          await page
+            .locator(".ps-book-cover img")
+            .first()
+            .evaluate((img) => {
+              return (
+                img.complete &&
+                img.naturalWidth > 0 &&
+                img.getAttribute("src")?.startsWith("data:image/png")
+              );
+            }),
         );
         await capture(page, "room-offline-ready");
       });

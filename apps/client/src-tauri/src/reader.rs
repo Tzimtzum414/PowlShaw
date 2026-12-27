@@ -437,6 +437,12 @@ impl Client {
             }
             let stored = row.get_ref(4)?.as_str()?;
             let mut images = Vec::new();
+            if !comic && assets.is_empty() && html.contains("psimg:") {
+                // Text-first co-reading commits may expose a chapter before its
+                // media queue finishes. Remove unresolved image sources so the
+                // reader keeps the chapter text and never opens a dead loader.
+                html = ps_reader_host::sanitize_images(&html, |_| None);
+            }
             let mut lines = if assets.is_empty() {
                 text_lines(stored, &html)
             } else {

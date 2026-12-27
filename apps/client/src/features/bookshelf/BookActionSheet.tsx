@@ -1,6 +1,6 @@
 import { AsyncActionButton, WarmDrawer } from "@/components/primitives";
 import { readingDownloadFailure } from "@/features/coreading/readingDownloadFailure";
-import type { ShelfBook } from "@/ports/types";
+import type { CoReadingDownloadProgress, ShelfBook } from "@/ports/types";
 
 export type BookActionHandlers = Readonly<{
   onEditMetadata: () => void;
@@ -43,6 +43,39 @@ function ActionRow({
   );
 }
 
+function downloadStateFor(
+  book: ShelfBook,
+  downloadStates: Readonly<Record<string, CoReadingDownloadProgress>> | undefined,
+) {
+  return (
+    downloadStates?.[book.coReadingBookId ?? book.id] ??
+    downloadStates?.[book.id] ??
+    (book.coReadingSlug ? downloadStates?.[book.coReadingSlug] : undefined)
+  );
+}
+
+function downloadLabel(state: CoReadingDownloadProgress | undefined) {
+  if (!state) return;
+  switch (state.phase) {
+    case "checking":
+      return "正在校验…";
+    case "chapters":
+      return state.totalChapters > 0
+        ? `下载正文 ${state.completedChapters}/${state.totalChapters} 章`
+        : "正在下载正文…";
+    case "media":
+      return state.totalMedia > 0
+        ? `正在同步插图 ${state.completedMedia}/${state.totalMedia}…`
+        : "正在同步封面与插图…";
+    case "committing":
+      return "正在写入书架…";
+    case "error":
+      return "重新下载";
+    case "ready":
+      return;
+  }
+}
+
 export function BookActions({
   book,
   onOpenDetail,
@@ -54,8 +87,21 @@ export function BookActions({
   onResetProgress,
   onRemove,
   removeBusy,
-}: BookActionHandlers & Readonly<{ book: ShelfBook; onOpenDetail?: () => void }>) {
+  downloadStates,
+}: BookActionHandlers &
+  Readonly<{
+    book: ShelfBook;
+    onOpenDetail?: () => void;
+    downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
+  }>) {
   const coreading = book.origin === "coreading";
+  const downloadState = coreading ? downloadStateFor(book, downloadStates) : undefined;
+  const progressLabel = downloadLabel(downloadState);
+  const downloadActive =
+    downloadState?.phase === "checking" ||
+    downloadState?.phase === "chapters" ||
+    downloadState?.phase === "media" ||
+    downloadState?.phase === "committing";
   return (
     <fieldset
       disabled={removeBusy}
@@ -71,9 +117,10 @@ export function BookActions({
           pendingLabel="下载中…"
           doneLabel="已下载"
           errorLabel={readingDownloadFailure}
+          disabled={downloadActive}
           {...rowProps}
         >
-          更新离线内容
+          {progressLabel ?? "更新离线内容"}
         </AsyncActionButton>
       )}
       {book.storageMode === "link" && book.bindingStatus !== "ready" && (
@@ -108,6 +155,7 @@ export function BookActionSheet({
     open: boolean;
     onClose: () => void;
     onOpenDetail: () => void;
+    downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
   }>) {
   return (
     <WarmDrawer

@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Read,
     net::IpAddr,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -326,6 +327,31 @@ pub fn read_json(response: Response, limit: usize) -> Result<serde_json::Value> 
     Ok(body)
 }
 const MAX_DENIAL_WRITE_ATTEMPTS: usize = 3;
+
+fn shared_http_client(user_agent: &str) -> Result<Client> {
+    static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.get(user_agent) {
+        return Ok(existing.clone());
+    }
+    // Never bind credentials or cookies to the shared client pool.
+    let client = Client::builder()
+        .user_agent(user_agent)
+        .redirect(Policy::none())
+        .https_only(true)
+        .gzip(true)
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        // The blocking client applies this timeout to reads as well.
+        .timeout(Duration::from_secs(25))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(45))
+        .build()?;
+    guard.insert(user_agent.to_owned(), client.clone());
+    Ok(client)
+}
+
 pub struct ApiClient {
     client: Client,
     bearer: Option<String>,
@@ -351,18 +377,9 @@ impl ApiClient {
                     .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)),
             "invalid client version"
         );
+        let user_agent = format!("PowlShawClient/{version}");
         Ok(Self {
-            client: Client::builder()
-                .user_agent(format!("PowlShawClient/{version}"))
-                .redirect(Policy::none())
-                .https_only(true)
-                .retry(reqwest::retry::never())
-                .connect_timeout(Duration::from_secs(10))
-                // The blocking client applies this timeout to reads as well.
-                .timeout(Duration::from_secs(25))
-                .tcp_keepalive(Duration::from_secs(30))
-                .pool_idle_timeout(Duration::from_secs(45))
-                .build()?,
+            client: shared_http_client(&user_agent)?,
             bearer: token,
             base_url,
         })
@@ -377,19 +394,26 @@ impl ApiClient {
             .iter()
             .find(|(m, p, _)| *m == method && *p == path)
             .context("unregistered operation")?;
-        let mut req = self
-            .client
-            .request(
-                Method::from_bytes(method.as_bytes())?,
-                format!("{}{path}", self.base_url()),
-            )
-            .header("Cache-Control", "no-store");
+        let mut req = self.client.request(
+            Method::from_bytes(method.as_bytes())?,
+            format!("{}{path}", self.base_url()),
+        );
+        let mut has_bearer = false;
         if *auth != "none" {
             if let Some(token) = self.bearer.as_ref().filter(|t| !t.is_empty()) {
                 req = req.bearer_auth(token);
+                has_bearer = true;
             } else {
                 ensure!(*auth == "optional", "authentication required");
             }
+        }
+        // Only attach Cache-Control: no-store on credentialed, BYOS, or non-GET requests so
+        // pure guest public GETs can hit shared CDN caches cleanly.
+        let public_cacheable_get = method.eq_ignore_ascii_case("GET")
+            && !has_bearer
+            && !path.starts_with("/api/mobile/byos/");
+        if !public_cacheable_get {
+            req = req.header("Cache-Control", "no-store");
         }
         Ok(req)
     }
@@ -1173,6 +1197,65 @@ mod tests {
         );
         assert!(c.request("GET", "/api/mobile/reading/status").is_err());
         assert!(c.request("POST", "/api/mobile/../admin").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pool_isolates_bearers_and_allows_guest_public_get_caching() -> Result<()> {
+        let guest = ApiClient::with_client_version(None, "3.0.5")?;
+        let acct_a = ApiClient::with_client_version(Some("tok-alpha".into()), "3.0.5")?;
+        let acct_b = ApiClient::with_client_version(Some("tok-beta".into()), "3.0.5")?;
+
+        // Two distinct accounts sharing the same user-agent never cross-contaminate bearer headers.
+        let req_a = acct_a
+            .request("GET", "/api/mobile/powlshaw/bulletins")?
+            .build()?;
+        let req_b = acct_b
+            .request("GET", "/api/mobile/powlshaw/bulletins")?
+            .build()?;
+        let req_guest = guest
+            .request("GET", "/api/mobile/powlshaw/bulletins")?
+            .build()?;
+        assert_eq!(
+            req_a.headers().get("authorization").unwrap(),
+            "Bearer tok-alpha"
+        );
+        assert_eq!(
+            req_b.headers().get("authorization").unwrap(),
+            "Bearer tok-beta"
+        );
+        assert!(!req_guest.headers().contains_key("authorization"));
+
+        // Guest public GET omits Cache-Control: no-store so CDN caches can hit.
+        assert!(!req_guest.headers().contains_key("cache-control"));
+        assert!(
+            !guest
+                .request("GET", "/api/mobile/powlshaw/library/catalog")?
+                .build()?
+                .headers()
+                .contains_key("cache-control")
+        );
+
+        // Authenticated GET, BYOS GET, and any POST retain Cache-Control: no-store.
+        assert_eq!(req_a.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(
+            guest
+                .request("GET", "/api/mobile/byos/gdrive/start")?
+                .build()?
+                .headers()
+                .get("cache-control")
+                .unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            acct_a
+                .request("POST", "/api/mobile/reading/book")?
+                .build()?
+                .headers()
+                .get("cache-control")
+                .unwrap(),
+            "no-store"
+        );
         Ok(())
     }
     #[test]

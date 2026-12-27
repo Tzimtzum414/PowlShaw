@@ -36,6 +36,12 @@
   content: attr(data-rt);
 }
 
+/* The count is generated outside the DOM text stream so selection and copy
+   retain the paragraph's original UTF-16 offsets. */
+.reader-inline-bubble::before {
+  content: attr(data-count);
+}
+
 /* 汉字、假名没有真正的斜体，强调改用楷体；西文仍用斜体 */
 .reader-em {
   font-style: italic;
@@ -169,6 +175,9 @@
 }
 .reader-canvas[data-gesture-hint] .reader-folio {
   visibility: hidden;
+}
+.reader-canvas[data-gesture-hint] .reader-finis {
+  bottom: calc(var(--reader-inset-bottom) + 34px);
 }
 .reader-canvas[data-hint-fading]::after {
   opacity: 0;

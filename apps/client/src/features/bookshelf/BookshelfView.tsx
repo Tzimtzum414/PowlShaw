@@ -13,7 +13,13 @@ import {
 import { EmptyPlate, Icon, OfflineBanner } from "@/components/primitives";
 import { isTauriRuntime, useBackHandler } from "@/ports/client-port";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
-import type { BookJourneySummary, ShelfBook, ShelfGroup, StorageMode } from "@/ports/types";
+import type {
+  BookJourneySummary,
+  CoReadingDownloadProgress,
+  ShelfBook,
+  ShelfGroup,
+  StorageMode,
+} from "@/ports/types";
 import { BookGridTile, BookListRow } from "./BookshelfCardItems";
 import type { BookshelfCardItemProps } from "./BookshelfCardItems";
 import { BookshelfEmptyHero } from "./BookshelfEmptyHero";
@@ -39,6 +45,7 @@ const BOOK_BUTTON = "button[data-shelf-book]";
 
 export interface BookshelfViewProps {
   readonly books: readonly ShelfBook[];
+  readonly downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
   // The shell owns the account-filtered read. A native shelf read also scans watched folders.
   readonly shelfLoadState?: "loading" | "error" | "ready";
   readonly onRetryShelf?: () => void | Promise<boolean | void>;
@@ -73,6 +80,7 @@ export interface BookshelfViewProps {
 
 export function BookshelfView({
   books: shelfBooks,
+  downloadStates,
   shelfLoadState = "ready",
   onRetryShelf,
   groups,
@@ -737,6 +745,7 @@ export function BookshelfView({
       {liveBook || groupDialogOpen ? (
         <Suspense fallback={null}>
           <BookshelfOverlays
+            {...(downloadStates ? { downloadStates } : {})}
             activeMenuBook={bookSheet?.kind === "actions" ? liveBook : null}
             detailBook={bookSheet?.kind === "detail" ? liveBook : null}
             editBook={editBook && liveBook}

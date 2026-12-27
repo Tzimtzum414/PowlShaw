@@ -10,6 +10,7 @@ import type {
   CircleExcerptInput,
   CircleFeedEntry,
   CoReadingBookSummary,
+  CoReadingDownloadProgress,
   CoReadingEssayItem,
   CoReadingMatrixRow,
   PngSaveResult,
@@ -31,6 +32,7 @@ export interface CoReadingViewProps {
   readonly listIssues?: Readonly<Partial<Record<Section, keyof typeof listReasons>>>;
   readonly lobbyBooks: readonly CoReadingBookSummary[];
   readonly shelfBooks: readonly ShelfBook[];
+  readonly downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
   readonly circleFeed: readonly CircleFeedEntry[];
   readonly circleHasMore?: boolean;
   readonly onLoadOlderCircle?: () => Promise<void>;

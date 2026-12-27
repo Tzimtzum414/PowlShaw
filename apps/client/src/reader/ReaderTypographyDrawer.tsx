@@ -224,6 +224,18 @@ function LayoutOptions({
             {reader.onUpdateBookTypography && <p className="ps-ui-label">所有书共用</p>}
             <WarmSwitch
               className={flatRowClass}
+              label="全屏沉浸阅读"
+              checked={!prefs.showHeaderFooterMeta && prefs.immersiveHideStatusBar}
+              onCheckedChange={(immersive) =>
+                update(
+                  immersive
+                    ? { showHeaderFooterMeta: false, immersiveHideStatusBar: true }
+                    : { showHeaderFooterMeta: true, immersiveHideStatusBar: false },
+                )
+              }
+            />
+            <WarmSwitch
+              className={flatRowClass}
               label="显示章名和页码"
               checked={prefs.showHeaderFooterMeta}
               onCheckedChange={(showHeaderFooterMeta) => update({ showHeaderFooterMeta })}

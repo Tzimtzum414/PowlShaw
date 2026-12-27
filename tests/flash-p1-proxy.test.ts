@@ -460,3 +460,20 @@ it("rejects mixed credentials before cookie resolution and ignores device rows w
     await evaluateGate({ client, pathname: "/desk", sessionToken: "wrong-kind", nowSeconds: NOW }),
   ).toMatchObject({ kind: "redirect", clearCookies: true });
 });
+
+it("lets the credential-free public mobile API pass without a forced private header", async () => {
+  const guest = await proxy(new NextRequest("https://powlshaw.com/api/mobile/powlshaw/bulletins"));
+  expect(guest.status).toBe(200);
+  expect(guest.headers.has("cache-control")).toBe(false);
+
+  await run("UPDATE sessions SET expires_at=? WHERE id='s-member'", [
+    new Date(Date.now() + 3_600_000).toISOString(),
+  ]);
+  const cookieDecision = await evaluateGate({
+    client,
+    pathname: "/api/mobile/powlshaw/bulletins",
+    sessionToken: TOKENS.member ?? null,
+    nowSeconds: Math.floor(Date.now() / 1000),
+  });
+  expect(cookieDecision).toMatchObject({ kind: "pass", privateNoStore: true });
+});

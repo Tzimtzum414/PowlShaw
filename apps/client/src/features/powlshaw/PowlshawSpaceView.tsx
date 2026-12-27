@@ -75,6 +75,7 @@ export interface PowlshawSpaceViewProps {
   ) => Promise<SalonPostItem | null>;
   readonly libraryEditions: readonly LibraryEventEdition[];
   readonly libraryWorks: readonly LibraryWorkSummary[];
+  readonly onEnsureLibrary?: () => void | Promise<void>;
   readonly onRequireLogin: () => void;
   readonly onSelectSalonKind: (
     kind: SalonKind,
@@ -169,10 +170,13 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
       const nextSection = next === "library" ? "library" : nextKind;
       if (nextSection === current.current) return;
       positions.current[current.current] = window.scrollY;
+      if (next === "library" && view.libraryWorks.length === 0 && !view.editionLoading) {
+        void view.onEnsureLibrary?.();
+      }
       setChannel(next);
       setKind(nextKind);
     },
-    [kind],
+    [kind, view.editionLoading, view.libraryWorks.length, view.onEnsureLibrary],
   );
   useLayoutEffect(() => {
     if (current.current === section) return;

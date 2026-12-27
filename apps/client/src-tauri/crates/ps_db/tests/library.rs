@@ -600,3 +600,27 @@ fn enrollment_advances_remote_revision_only_until_new_content_is_installed() -> 
     }
     Ok(())
 }
+
+#[test]
+fn resume_directories_are_safely_named_and_purged_on_takedown_and_logout() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut account = Partition::open(root.path(), "acct:reader")?;
+    let safe_dir = account.resume_book_dir("book-123");
+    assert_eq!(safe_dir, account.resume_root().join("book-123"));
+    let unsafe_dir = account.resume_book_dir("../escape/dir");
+    assert!(unsafe_dir.starts_with(account.resume_root()));
+    assert_ne!(unsafe_dir, account.resume_root().join("../escape/dir"));
+
+    std::fs::create_dir_all(&safe_dir)?;
+    std::fs::write(safe_dir.join("meta.json"), b"{}")?;
+    std::fs::create_dir_all(&unsafe_dir)?;
+    std::fs::write(unsafe_dir.join("ch-1.json"), b"{}")?;
+
+    account.purge_taken_down_book("book-123")?;
+    assert!(!safe_dir.exists());
+    assert!(unsafe_dir.exists());
+
+    account.purge_all_resumes()?;
+    assert!(!account.resume_root().exists());
+    Ok(())
+}

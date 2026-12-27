@@ -1,7 +1,7 @@
 import { lazy } from "react";
 import type { BookJourneyActions } from "./BookJourney";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
-import type { ShelfBook, ShelfGroup } from "@/ports/types";
+import type { CoReadingDownloadProgress, ShelfBook, ShelfGroup } from "@/ports/types";
 
 const BookActionSheet = lazy(() =>
   import("./BookActionSheet").then((module) => ({ default: module.BookActionSheet })),
@@ -43,8 +43,10 @@ export function BookshelfOverlays({
   onCreateGroup,
   onDeleteGroup,
   onAssignGroup,
+  downloadStates,
 }: BookJourneyActions &
   Readonly<{
+    downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
     activeMenuBook: ShelfBook | null;
     detailBook: ShelfBook | null;
     editBook: ShelfBook | null;
@@ -86,6 +88,7 @@ export function BookshelfOverlays({
     return (
       <BookActionSheet
         {...actionsFor(activeMenuBook)}
+        {...(downloadStates ? { downloadStates } : {})}
         open
         onClose={onCloseActions}
         onOpenDetail={onOpenDetail}

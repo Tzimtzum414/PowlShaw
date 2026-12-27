@@ -493,6 +493,25 @@ it("keeps live mobile reads and unavailable covers out of shared caches", async 
     expect(response.status, path).toBe(status);
     expect(response.headers.get("cache-control"), path).toBe("private, no-store");
   }
+
+  for (const [path, read] of [
+    ["powlshaw/bulletins", bulletins],
+    ["powlshaw/library/catalog", catalog],
+  ] as const) {
+    const guest = await read(new Request("https://example.test/api/mobile/" + path));
+    expect(guest.status, path).toBe(200);
+    expect(guest.headers.get("cache-control"), path).toBe(
+      "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
+    );
+    expect(guest.headers.has("etag"), path).toBe(true);
+
+    const cookie = await read(
+      new Request("https://example.test/api/mobile/" + path, { headers: { cookie: "" } }),
+    );
+    expect(cookie.status, path).toBe(200);
+    expect(cookie.headers.get("cache-control"), path).toBe("private, no-store");
+    expect(cookie.headers.has("etag"), path).toBe(false);
+  }
 });
 
 it("immediately revalidates the same public mark tags registered in the transaction", async () => {

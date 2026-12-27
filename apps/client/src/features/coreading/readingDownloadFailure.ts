@@ -59,3 +59,20 @@ export function readingDownloadFailure(error: unknown): string {
 export function isDownloadAuthError(error: unknown): boolean {
   return downloadCode(error) === "unauthorized";
 }
+
+const nonResumableCodes = new Set([
+  "taken_down",
+  "forbidden",
+  "revision_conflict",
+  "unauthorized",
+  "session_expired",
+  "session_revoked",
+  "http_401",
+  "http_403",
+  "not_enrolled",
+]);
+
+export function isResumableDownloadError(error: unknown): boolean {
+  const code = downloadCode(error);
+  return !nonResumableCodes.has(code ?? "");
+}

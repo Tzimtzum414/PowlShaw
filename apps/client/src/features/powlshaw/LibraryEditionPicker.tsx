@@ -3,12 +3,17 @@ import { Icon, WarmDrawer } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { LibraryEventEdition } from "@/ports/types";
 
-export type LibraryCategory = "all" | LibraryEventEdition["kind"];
+export type LibraryCategory = "all" | LibraryEventEdition["kind"] | "personal";
 const groups = [
   ["contest", "破晓杯正赛"],
   ["event", "常规活动"],
 ] as const;
-const categories = [["all", "全部"], ...groups] as const;
+const categories = [
+  ["all", "全部"],
+  ["contest", "正赛"],
+  ["event", "活动"],
+  ["personal", "个人"],
+] as const;
 
 export function editionNumber(item: LibraryEventEdition) {
   const number = String(item.editionNumber || "")
@@ -48,6 +53,7 @@ export function orderEditions(editions: readonly LibraryEventEdition[]) {
 type PickerProps = {
   editions: readonly LibraryEventEdition[];
   category: LibraryCategory;
+  hasPersonal: boolean;
   current: string | undefined;
   total: number | undefined;
   busy: boolean;
@@ -57,6 +63,7 @@ type PickerProps = {
 export function LibraryEditionPicker({
   editions,
   category,
+  hasPersonal,
   current,
   total,
   busy,
@@ -66,16 +73,30 @@ export function LibraryEditionPicker({
   const activeOption = useRef<HTMLButtonElement>(null);
   const close = () => setOpen(false);
   useBackHandler(open, close);
-  const choices = editions.filter((item) => category === "all" || item.kind === category);
+  const choices = editions.filter(
+    (item) => category !== "personal" && (category === "all" || item.kind === category),
+  );
   const active = choices.find((item) => item.slug === current);
-  const allSelected = !current;
+  const allSelected = category === "personal" || !current;
   const allLabel =
-    category === "event" ? "全部活动" : category === "contest" ? "全部正赛" : "全部作品";
+    category === "event"
+      ? "全部活动"
+      : category === "contest"
+        ? "全部正赛"
+        : category === "personal"
+          ? "个人作品"
+          : "全部作品";
   const allText = total == null ? allLabel : `${allLabel} · ${total}`;
   const selectedText = active?.title ?? allText;
   const selectedCount = active?.workCount;
   const label =
-    category === "event" ? "选择活动" : category === "contest" ? "选择届次" : "选择届次或活动";
+    category === "event"
+      ? "选择活动"
+      : category === "contest"
+        ? "选择届次"
+        : category === "personal"
+          ? "选择个人作品"
+          : "选择届次或活动";
   useEffect(() => {
     if (!open) return;
     const frame = requestAnimationFrame(() => {
@@ -144,14 +165,19 @@ export function LibraryEditionPicker({
         <div
           role="group"
           aria-label="作品类别"
-          className="ps-library-scope ps-no-scrollbar overflow-x-auto"
+          className="ps-library-scope ps-filter-fade-x ps-no-scrollbar overflow-x-auto pr-3"
         >
           {categories.map(([key, name]) => (
             <button
               type="button"
               key={key}
               aria-pressed={key === category}
-              disabled={busy || (key !== "all" && !editions.some((ed) => ed.kind === key))}
+              disabled={
+                busy ||
+                (key === "personal"
+                  ? !hasPersonal
+                  : key !== "all" && !editions.some((ed) => ed.kind === key))
+              }
               className={
                 "ps-ui-label inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center " +
                 "justify-center gap-1 rounded-none border-0 border-b-2 border-transparent bg-transparent " +

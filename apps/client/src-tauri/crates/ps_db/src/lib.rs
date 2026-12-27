@@ -627,7 +627,56 @@ impl Partition {
         Ok(SearchPage::from_hits(hits))
     }
 
+    pub fn resume_root(&self) -> PathBuf {
+        self.dir.join(".ps-resume")
+    }
+
+    pub fn resume_book_dir(&self, book_ref: &str) -> PathBuf {
+        let name = if safe_key(book_ref) && book_ref.len() <= 64 {
+            book_ref.to_owned()
+        } else {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in book_ref.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            format!("ref-{:016x}-{}", h, book_ref.len())
+        };
+        self.resume_root().join(name)
+    }
+
+    pub fn purge_resume(&self, book_ref: &str) -> Result<()> {
+        if book_ref.is_empty() {
+            return Ok(());
+        }
+        let dir = self.resume_book_dir(book_ref);
+        if let Err(err) = fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    pub fn purge_all_resumes(&self) -> Result<()> {
+        let dir = self.resume_root();
+        if let Err(err) = fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     pub fn delete_book(&mut self, id: &str) -> Result<()> {
+        let resume_keys: Option<(Option<String>, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT remote_ref, slug FROM local_books WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         let tx = self.db.unchecked_transaction()?;
         // Quarantined imports can have incomplete fingerprints. Keep the fast
         // personal cleanup path, but never sync a removal for that identity.
@@ -669,6 +718,15 @@ impl Partition {
             return Err(error);
         }
         deletion?;
+        let _ = self.purge_resume(id);
+        if let Some((remote_ref, slug)) = resume_keys {
+            if let Some(r) = remote_ref.as_deref() {
+                let _ = self.purge_resume(r);
+            }
+            if let Some(s) = slug.as_deref() {
+                let _ = self.purge_resume(s);
+            }
+        }
         if !personal {
             return self.finish_cleanup();
         }
@@ -749,23 +807,44 @@ impl Partition {
     // The denial survives a crash even when a locked file prevents unlinking.
     pub fn purge_taken_down_book(&mut self, reference: &str) -> Result<()> {
         self.record_denied_book(reference, None, "taken_down")?;
+        let _ = self.purge_resume(reference);
         self.db.execute("UPDATE local_books SET status='taken_down' WHERE source_kind='reading_book' AND coalesce(remote_ref,id)=?",[reference])?;
         self.finish_cleanup()?;
         self.clear_denied_book(reference)
     }
     pub fn finish_cleanup(&self) -> Result<()> {
+        let mut resume_keys_to_purge: Vec<String> = Vec::new();
+        for denied in self.list_denied_books()? {
+            if matches!(denied.reason.as_str(), "taken_down" | "purged") {
+                resume_keys_to_purge.push(denied.book_ref);
+                if let Some(slug) = denied.slug {
+                    resume_keys_to_purge.push(slug);
+                }
+            }
+        }
         let mut committed = false;
         for attempt in 0..3 {
             let phase = (|| -> Result<()> {
                 let tx = self.db.unchecked_transaction()?;
                 let denied = tx
                     .prepare(
-                        "SELECT id,coalesce(remote_ref,id) FROM local_books WHERE status='taken_down'
+                        "SELECT id,coalesce(remote_ref,id),slug FROM local_books WHERE status='taken_down'
                          OR id IN (SELECT id FROM denied_local_books WHERE reason='taken_down')",
                     )?
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                for (id, reference) in denied {
+                for (id, reference, slug) in denied {
+                    resume_keys_to_purge.push(id.clone());
+                    resume_keys_to_purge.push(reference.clone());
+                    if let Some(s) = slug {
+                        resume_keys_to_purge.push(s);
+                    }
                     for sql in [
                         "DELETE FROM remote_cache WHERE root_ref=?1 OR remote_ref=?1",
                         "DELETE FROM sync_outbox WHERE root_ref=?1",
@@ -790,6 +869,9 @@ impl Partition {
             }
         }
         ensure!(committed, "cleanup transaction did not commit");
+        for key in resume_keys_to_purge {
+            self.purge_resume(&key)?;
+        }
         self.unlink_pending(None)?;
         let busy: i64 = self
             .db

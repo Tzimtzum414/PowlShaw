@@ -343,7 +343,7 @@ button.ps-ui-label[aria-pressed],
 
 /* Reader overlays also appear outside the shared dialog and drawer primitives. */
 :root :is(.ps-editorial-popover, .ps-passage, .ps-work-message),
-:root :is(.reader-paragraph, .reader-bubble span, .ps-work-bottom),
+:root :is(.reader-paragraph, .ps-work-bottom),
 .ps-dialog canvas {
   border-radius: var(--ps-radius-card);
 }

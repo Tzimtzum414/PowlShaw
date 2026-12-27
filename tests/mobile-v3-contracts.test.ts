@@ -25,8 +25,12 @@ import {
   readingStatusInput,
   profileAvatarInput,
   revocationEventSchema,
+  readingBookInput,
+  readingBookOutput,
   readingBookStateSchema,
   readingOverviewOutput,
+  powlshawLibraryCatalogInput,
+  powlshawLibraryCatalogOutput,
   powlshawLibraryWorkOutput,
   powlshawSalonDetailOutput,
   powlshawSalonListOutput,
@@ -403,6 +407,87 @@ describe("legacy-demo-v1", () => {
 });
 
 describe("V3 invariants", () => {
+  it("bounds bundle requests and rejects fields from other book modes", () => {
+    const input = { ...book, kind: "bundle", contentRevision: 0 };
+    expect(readingBookInput.parse(input)).toEqual(input);
+    for (const limits of [
+      { fromChapterIndex: 1, maxChapters: 1, maxBytes: 65_536 },
+      { fromChapterIndex: 2, maxChapters: 100, maxBytes: 2_097_152 },
+    ]) {
+      const request = { ...input, ...limits };
+      expect(readingBookInput.parse(request)).toEqual(request);
+    }
+    for (const invalid of [
+      { contentRevision: undefined },
+      { contentRevision: -1 },
+      { fromChapterIndex: 0 },
+      { fromChapterIndex: 1.5 },
+      { maxChapters: 0 },
+      { maxChapters: 101 },
+      { maxBytes: 65_535 },
+      { maxBytes: 2_097_153 },
+      { chapterIndex: 1 },
+    ])
+      expect(readingBookInput.safeParse({ ...input, ...invalid }).success).toBe(false);
+  });
+
+  it("requires a positive or null bundle continuation and strict chapters without counts", () => {
+    const chapter = { chapterIndex: 1, title: "One", sanitizedHtml: "正文", mediaRefs: ["p.png"] };
+    const output = {
+      kind: "bundle",
+      bookRef: "bk",
+      contentRevision: 3,
+      coverMediaRef: null,
+      totalChapters: 101,
+      chapters: Array.from({ length: 100 }, (_, i) => ({ ...chapter, chapterIndex: i + 1 })),
+      nextChapterIndex: 101,
+    };
+    expect(readingBookOutput.parse(output)).toEqual(output);
+    const end = { ...output, chapters: [], nextChapterIndex: null };
+    expect(readingBookOutput.parse(end)).toEqual(end);
+    for (const invalid of [
+      { nextChapterIndex: undefined },
+      { nextChapterIndex: 0 },
+      { totalChapters: -1 },
+      { extra: true },
+      { chapters: [...output.chapters, { ...chapter, chapterIndex: 101 }] },
+      { chapters: [{ ...chapter, chapterIndex: 0 }] },
+      { chapters: [{ ...chapter, bubbleCount: 1 }] },
+    ])
+      expect(readingBookOutput.safeParse({ ...end, ...invalid }).success).toBe(false);
+  });
+
+  it("accepts only compact=1 without a cursor and keeps ordinary catalog pagination", () => {
+    const cursor = { sortKey: "a", id: "one" };
+    const compact = { compact: "1" };
+    expect(powlshawLibraryCatalogInput.parse(compact)).toEqual(compact);
+    expect(powlshawLibraryCatalogInput.parse({ cursor })).toEqual({ cursor });
+    for (const invalid of [{ ...compact, cursor }, { compact: 1 }, { compact: "0" }, { extra: 1 }])
+      expect(powlshawLibraryCatalogInput.safeParse(invalid).success).toBe(false);
+  });
+
+  it("limits compact catalogs to 2000 works and enforces editions, termination and D85", () => {
+    const items = Array.from({ length: 2000 }, (_, i) => ({
+      slug: String(i),
+      title: "Story",
+      penNames: ["A"],
+      visibility: "published",
+      revision: 1,
+    }));
+    const cursor = { sortKey: "a", id: "one" };
+    const output = { items, editions: [], nextCursor: null };
+    const valid = (data: unknown) => powlshawLibraryCatalogOutput.safeParse(data).success;
+    expect(valid({ items: items.slice(0, 100), nextCursor: cursor })).toBe(true);
+    expect(valid(output)).toBe(true);
+    expect(valid({ ...output, items: [...items, items[0]] })).toBe(false);
+    const large = items.slice(0, 101);
+    expect(valid({ items: large, nextCursor: null })).toBe(false);
+    expect(valid({ ...output, items: large, nextCursor: cursor })).toBe(false);
+    expect(
+      valid({ ...output, items: [...large, { ...items[0], reviewer_user_id: "private" }] }),
+    ).toBe(false);
+  });
+
   it("parses exclusive success/error branches and rejects private error details", () => {
     const schema = mobileResultV3Schema(z.string());
     const ok: MobileResultV3<string> = { version: "v3", ok: true, data: "ready" };

@@ -495,7 +495,8 @@ export function selectMark(
 
 function sourceForBoundary(root: HTMLElement, node: Node) {
   const element = node instanceof Element ? node : node.parentElement;
-  if (element?.closest(".inline-note-trigger, .inline-note-popover")) return null;
+  if (element?.closest(".inline-note-trigger, .inline-note-popover, .reader-inline-bubble"))
+    return null;
   const direct = element?.closest<HTMLElement>("[data-para-index]");
   if (direct && root.contains(direct)) return direct;
   const paragraph = element?.closest<HTMLElement>(".reader-paragraph");

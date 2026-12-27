@@ -132,7 +132,7 @@ function BookCard({
       }
     >
       <div className="flex flex-1 items-start gap-4 sm:gap-5">
-        <CoReadingCover book={book} eager={eager} />
+        <CoReadingCover book={book} {...(shelf ? { shelf } : {})} eager={eager} />
         <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
           <div className="mb-1.5 flex flex-wrap items-center gap-2">
             {book.editionNo && (
