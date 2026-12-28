@@ -1,9 +1,4 @@
-import {
-  useReaderDisplay,
-  useReaderIdle,
-  useReadingMinutes,
-  HudStats,
-} from "@/reader/ReaderDisplay";
+import { useReaderDisplay, useReaderIdle } from "@/reader/ReaderDisplay";
 import { ReaderFilament } from "@/reader/ReaderHud";
 import { useCallback } from "react";
 import { useLocalChoice } from "@/lib/use-local-choice";
@@ -300,7 +295,7 @@ function LibraryReaderSession(props: Props) {
   });
   const { frame, article, layout, ratio } = pages;
   const { passage, dismiss } = usePassage(frame, blocked || !work);
-  const [readingFocus, setReadingFocus] = useLocalChoice("ps_v3_reading_focus", focusModes, "hint");
+  const [readingFocus, setReadingFocus] = useLocalChoice("ps_v3_reading_focus", focusModes, "off");
   useReadingFocus(
     frame,
     readingFocus,
@@ -313,20 +308,23 @@ function LibraryReaderSession(props: Props) {
   const [colorRange, setColorRange] = useState<Range | null>(null);
   const [custom, setCustom] = useState("#a5adba");
   if (!passage && colorRange) setColorRange(null);
+  const strength = markStrength(palette);
+  const { sheet, ink1, ink2 } = palette;
   useLayoutEffect(() => {
     const root = article.current?.querySelector<HTMLElement>(".ps-editorial-html");
     if (!root || !work || (view.isLoggedIn && !view.accountScope)) return;
     const store = attachLocalMarks(
       root,
       JSON.stringify(["library", view.accountScope ?? "guest", work.slug, chapterOf(work)]),
+      () => ({ sheet, ink1, ink2, dark, strength }),
     );
     marks.current = store;
     return () => {
       store?.dispose();
       marks.current = undefined;
     };
-  }, [article, work, view.accountScope, view.isLoggedIn]);
-  function mark(color: string | null) {
+  }, [article, work, view.accountScope, view.isLoggedIn, sheet, ink1, ink2, dark, strength]);
+  function mark(color: Parameters<NonNullable<ReturnType<typeof attachLocalMarks>>["save"]>[1]) {
     if (!passage || !marks.current?.save(passage.anchor.range, color)) {
       notify("无法在本机保存标注");
       return;
@@ -358,11 +356,9 @@ function LibraryReaderSession(props: Props) {
     palette.sheet,
     !dark,
     prefs.immersiveHideStatusBar,
-    (immersiveHideStatusBar) => update({ immersiveHideStatusBar }),
     notify,
   );
-  const display = useReaderDisplay(chrome, prefs.showHeaderFooterMeta);
-  const minutes = useReadingMinutes();
+  const display = useReaderDisplay(chrome);
   const hideHud = useCallback(() => setHud(false), []);
   useReaderIdle(surface, hud && !!work, blocked || !!passage || busy || !!failure, hideHud);
   const [atEnd, setAtEnd] = useState(false);
@@ -546,7 +542,8 @@ function LibraryReaderSession(props: Props) {
   }, [frame, layout.paged, blocked, work]);
 
   const inputs = useReaderInputs({
-    zoomImage: (src, alt) => setMedia({ src, alt, initialScale: 2 }),
+    zoomImage: (src, alt, gesture) =>
+      setMedia({ src, alt, ...(gesture ? { gesture } : { initialScale: 2 }) }),
     ownerDialog: dialog,
     rtl: layout.vertical,
     blocked: blocked || busy,
@@ -589,8 +586,8 @@ function LibraryReaderSession(props: Props) {
       notify(lookup ? "暂时无法查词" : "复制失败，请重试");
     }
   }
-  const pct = Math.round(ratio * 100);
   const scrubValue = Math.round(ratio * 1000);
+  const pct = scrubValue / 10;
   const lastPage = layout.paged ? pages.pages === 1 || ratio >= 1 : atEnd;
   const shown = (hud || !work) && !passage && !blocked;
   const actions = [
@@ -730,14 +727,7 @@ function LibraryReaderSession(props: Props) {
             <button type="button" className={control} onClick={onClose} aria-label="返回">
               <Icon name="arrow-left" size={20} />
             </button>
-            <span className="ps-ui-label min-w-0 flex-1 truncate text-center">
-              {title}
-              {display.showTime && (
-                <small className="ps-ui-label block truncate">
-                  <HudStats minutes={minutes} />
-                </small>
-              )}
-            </span>
+            <span className="ps-ui-label min-w-0 flex-1 truncate text-center">{title}</span>
             {work && (
               <button
                 type="button"
@@ -840,7 +830,7 @@ function LibraryReaderSession(props: Props) {
                       key={item.color}
                       type="button"
                       aria-label={item.label}
-                      onClick={() => mark(dark ? item.nightHex : item.dayHex)}
+                      onClick={() => mark({ color: item.color === "gray" ? "blue" : item.color })}
                     >
                       <span
                         className="size-5 rounded-full border border-[var(--border-control)]"
@@ -848,14 +838,18 @@ function LibraryReaderSession(props: Props) {
                       />
                     </button>
                   ))}
-                  <input
-                    type="color"
-                    aria-label="自选颜色"
-                    value={custom}
-                    className="h-11 w-11"
-                    onChange={(e) => setCustom(e.currentTarget.value)}
-                  />
-                  <button type="button" onClick={() => mark(custom)}>
+                  <label className="ps-custom-dot">
+                    <span style={{ backgroundColor: custom }} aria-hidden="true">
+                      +
+                    </span>
+                    <input
+                      type="color"
+                      aria-label="自选颜色"
+                      value={custom}
+                      onChange={(e) => setCustom(e.currentTarget.value)}
+                    />
+                  </label>
+                  <button type="button" onClick={() => mark({ customColor: custom })}>
                     应用
                   </button>
                   <button type="button" onClick={() => mark(null)}>

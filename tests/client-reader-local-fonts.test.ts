@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  fontCoverage,
+  glyphSample,
   browseFonts,
   filterFaces,
   sampleSentence,
@@ -51,4 +53,31 @@ it("rejects path-like metadata, preserves opaque IDs, and never previews conceal
       { index: 1, id: "1", text: "试读第一句。第二句。" },
     ]),
   ).toBe("试读第一句。");
+});
+
+it("grades the actual script and reuses the probe for the same family and glyphs", async () => {
+  const load = vi.fn(async () => []);
+  const ctx = {
+    font: "",
+    clearRect() {},
+    fillText(_ch: string) {
+      this.char = _ch;
+    },
+    char: "",
+    getImageData() {
+      const supported = this.font.includes("Trial") && this.char !== "あ";
+      return { data: [supported ? 2 : this.font.includes("GenRyuMin") ? 1 : 0] };
+    },
+  };
+  const doc = {
+    fonts: { load },
+    createElement: () => ({ getContext: () => ctx }),
+  } as unknown as Document;
+  expect(glyphSample("燈燈，あA1")).toBe("燈あA");
+  const mixed = fontCoverage(doc, "Trial", "燈あ");
+  expect(fontCoverage(doc, "Trial", "燈，あ！")).toBe(mixed);
+  await expect(mixed).resolves.toBe("partial");
+  expect(load).toHaveBeenCalledTimes(2);
+  await expect(fontCoverage(doc, "Trial", "Books")).resolves.toBe("full");
+  await expect(fontCoverage(doc, "Trial", "あ")).resolves.toBe("missing");
 });

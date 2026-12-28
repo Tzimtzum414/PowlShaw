@@ -1,3 +1,4 @@
+import { quickMargins, storedTypography, publisherEdits } from "../apps/client/src/lib/typography";
 vi.mock("@/reader/mark-ranges", () => import("../apps/client/src/reader/mark-ranges"));
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -103,4 +104,15 @@ it("flushes only the latest preview after 300 ms or immediately at exit", () => 
   saver.flush();
   vi.advanceTimersByTime(300);
   expect(save.mock.calls).toEqual([[2], [3]]);
+});
+
+it("retains paused local values and only shadows explicit publisher fields", () => {
+  const global = storedTypography(base);
+  const saved = { enabled: false, typographyV2: { version: 2 as const, font: { size: 33 } } };
+  expect(resolveTypography(global, saved).fontSizePx).toBe(base.fontSizePx);
+  expect(publisherEdits(global, saved).font?.size).toBeUndefined();
+  expect(resolveTypography(global, { ...saved, enabled: true }).fontSizePx).toBe(33);
+  const asym = { left: 18, right: 32, top: 20, bottom: 24 };
+  expect(quickMargins(asym, 20, false)).toEqual({ left: 20, right: 34 });
+  expect(quickMargins(asym, 20, true)).toEqual({ left: 20, right: 20 });
 });

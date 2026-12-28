@@ -103,11 +103,9 @@ export function useComicLayout(
   const [pan, setPan] = useState({ up: false, down: false });
   const sizes = useRef(new Map<ReaderChapter, ComicSize>());
   const [spreadSizes, setSpreadSizes] = useState(() => new WeakMap<ReaderChapter, ComicSize>());
-  const [consumed, setConsumed] = useState<ReadonlySet<number>>(() => new Set());
   const publish = useRef(0);
   useLayoutEffect(() => {
     sizes.current.clear();
-    setConsumed(new Set());
   }, [pages]);
   useLayoutEffect(() => {
     // Reuse dimensions learned in strip/single mode before painting the first spread.
@@ -135,18 +133,10 @@ export function useComicLayout(
     () => (pages[ordinal] ? groupFor(ordinal) : []),
     [pages, ordinal, groupFor],
   );
-  const consume = useCallback((indexes: readonly number[]) => {
-    setConsumed((current) => {
-      const next = new Set(current);
-      for (const index of indexes) if (index >= 0) next.add(index);
-      return next.size === current.size ? current : next;
-    });
-  }, []);
-  useLayoutEffect(() => consume(visible), [consume, visible]);
   // A late wide image may split the adjacent pair. Keep the nearest original page.
   const prev = Math.min(...visible) - 1;
   const next = Math.max(...visible) + 1;
-  const completionPercent = !pages.length ? 0 : Math.min(100, (consumed.size * 100) / pages.length);
+  const completionPercent = pages.length ? (next * 100) / pages.length : 0;
   return {
     display: { mode, setMode, fit, setFit, single },
     fitWidth,
@@ -154,8 +144,6 @@ export function useComicLayout(
     setPan,
     groupFor,
     visible,
-    consumed,
-    consume,
     completionPercent,
     prev: pages[prev] ? prev : undefined,
     next: pages[next] ? next : undefined,
@@ -254,7 +242,7 @@ function ComicPageImage({
         key={`${page.key}-${attempt}`}
         src={src}
         alt={page.title || `第 ${index + 1} 页`}
-        data-reader-image={strip ? undefined : "comic"}
+        data-reader-image="comic"
         draggable={false}
         decoding="async"
         loading={strip && !eager ? "lazy" : "eager"}

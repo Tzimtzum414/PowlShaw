@@ -118,3 +118,75 @@ describe("Reader windows", () => {
     expect(resolveLocation({ ...base, status: "detached" }, [chapter(2)]).kind).toBe("detached");
   });
 });
+
+it("reloads the second chapter with a new image token after ten successive turns", async () => {
+  const toc = Array.from({ length: 12 }, (_, i) => chapter(i));
+  const live = new Map<string, AbortController>();
+  let generation = 0;
+  const view = new BookWindow(
+    {
+      loadBookChapters: async () => {
+        throw Error("unexpected full read");
+      },
+      async loadBookWindow(_, request) {
+        if (request.mode === "contents") return { toc };
+        const token = "token" + ++generation;
+        const signal = new AbortController();
+        live.set(token, signal);
+        const body = {
+          ...chapter(request.chapterIndex),
+          imageUrl: "psreader://" + token + "/page",
+          windowInvalidated: signal.signal,
+        };
+        return { toc, windowId: token, windowGeneration: token, chapters: [body] };
+      },
+      async releaseBookWindow(_, id) {
+        live.get(id)?.abort();
+        live.delete(id);
+      },
+    },
+    "book",
+  );
+  await view.open({ mode: "open", chapterIndex: 0 });
+  const second = (await view.load(1))!;
+  view.activate(1);
+  for (let i = 2; i <= 11; i++) {
+    const ready = await view.load(i);
+    expect(ready?.index).toBe(i);
+    view.activate(i);
+    expect(live.size).toBeLessThanOrEqual(3);
+  }
+  expect(second.windowInvalidated?.aborted).toBe(true);
+  expect(view.chapters[1]?.deferred).toBe(true);
+  const rebound = (await view.load(1))!;
+  expect(rebound.imageUrl).not.toBe(second.imageUrl);
+  expect(rebound.windowGeneration).not.toBe(second.windowGeneration);
+  expect(rebound.windowInvalidated?.aborted).toBe(false);
+  expect(live.has(rebound.windowGeneration!)).toBe(true);
+  view.close();
+  expect(rebound.windowInvalidated?.aborted).toBe(true);
+  expect(live.size).toBe(0);
+});
+
+it("rejects a response carrying a stale generation and releases its token", async () => {
+  const released: string[] = [];
+  const view = new BookWindow(
+    {
+      loadBookChapters: async () => [],
+      loadBookWindow: async () => ({
+        windowId: "new",
+        windowGeneration: "generation-2",
+        chapters: [{ ...chapter(0), windowGeneration: "generation-1" }],
+      }),
+      releaseBookWindow: async (_, id) => {
+        released.push(id);
+      },
+    },
+    "book",
+  );
+  await expect(view.open({ mode: "open", chapterIndex: 0 })).rejects.toThrow(
+    "Chapter window expired",
+  );
+  expect(view.chapters).toEqual([]);
+  expect(released).toEqual(["new"]);
+});

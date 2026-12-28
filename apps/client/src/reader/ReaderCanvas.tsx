@@ -448,9 +448,13 @@ function RunningHeader({
   chapter,
   reader,
   hudVisible,
+  atChapterEnd,
   onProgress,
 }: Pick<CanvasProps, "display" | "reader" | "ordinal" | "chapter" | "hudVisible" | "onProgress"> &
-  Pick<ReturnType<typeof useReaderLayout>, "frame" | "paged" | "vertical" | "layout">) {
+  Pick<
+    ReturnType<typeof useReaderLayout>,
+    "frame" | "paged" | "vertical" | "layout" | "atChapterEnd"
+  >) {
   const [scrolled, setScrolled] = useState(0);
   // The frame is a later sibling, so attach after its ref and initial scroll
   // position are committed, including when the layout never changes again.
@@ -486,7 +490,7 @@ function RunningHeader({
     ordinal,
     reader.chapters.length,
     fraction,
-    reader.book.isFinished,
+    reader.book.isFinished && atChapterEnd && ordinal === reader.chapters.length - 1,
   );
   useLayoutEffect(() => {
     if (hudVisible) onProgress?.(overallPercent);
@@ -495,6 +499,14 @@ function RunningHeader({
     <>
       {display.line.enabled && !hudVisible && (
         <ReaderFilament overallPercent={overallPercent} quiet />
+      )}
+      {display.folio.enabled && !atChapterEnd && (
+        <div
+          className="reader-running reader-folio ps-ui-label ps-tabular"
+          aria-hidden={hudVisible}
+        >
+          {paged ? `${layout.page + 1} / ${layout.total}` : `${overallPercent}%`}
+        </div>
       )}
       {display.showHeader && (
         <div className="reader-running ps-ui-label" aria-hidden={hudVisible}>
@@ -574,7 +586,10 @@ function ReadyReaderCanvas({
   const isLastChapter = !next;
   const nextTitle = next?.title?.trim();
   const mode = publisherMode(prefs);
-  const presentation = useMemo(() => publisherPresentation(chapter, mode), [chapter, mode]);
+  const presentation = useMemo(
+    () => publisherPresentation(chapter, mode, reader.publisherEdits),
+    [chapter, mode, reader.publisherEdits],
+  );
   const blocks = useMemo(
     () => (mode === "uniform" ? uniformSemantics(chapter) : presentation?.paragraphs),
     [chapter, mode, presentation],
@@ -775,6 +790,7 @@ function ReadyReaderCanvas({
         paged={paged}
         vertical={vertical}
         layout={layout}
+        atChapterEnd={atChapterEnd}
         ordinal={ordinal}
         chapter={chapter}
         reader={reader}
@@ -810,7 +826,13 @@ function ReadyReaderCanvas({
             )}
             {readable ? (
               canvas ? (
-                <PublisherCanvas {...canvas}>{paragraphs}</PublisherCanvas>
+                <PublisherCanvas key={chapter.windowGeneration ?? chapter.key} {...canvas}>
+                  {presentation?.containers?.map(({ start, endExclusive, style }) => (
+                    <div key={start} className="publisher-flow" style={style}>
+                      {paragraphs.slice(start, endExclusive)}
+                    </div>
+                  )) ?? paragraphs}
+                </PublisherCanvas>
               ) : (
                 paragraphs
               )
@@ -831,16 +853,16 @@ function ReadyReaderCanvas({
         <>
           <button
             type="button"
-            aria-label="上一页"
+            aria-label={prefs.oneHandNextOnly ? "下一页" : "上一页"}
             data-reader-interactive="true"
             className="reader-edge-nav reader-edge-nav--prev"
             onClick={(event) => {
               event.stopPropagation();
               if (event.detail > 0) event.currentTarget.blur();
-              onTurn(-1);
+              onTurn(prefs.oneHandNextOnly ? 1 : -1);
             }}
           >
-            <Icon name="chevron-left" size={20} />
+            <Icon name={prefs.oneHandNextOnly ? "chevron-right" : "chevron-left"} size={20} />
           </button>
           <button
             type="button"
@@ -888,14 +910,6 @@ function ReadyReaderCanvas({
           <Icon name={isLastChapter ? "check" : "arrow-right"} size={20} />
         </button>
       </footer>
-      {display.folio.enabled && !atChapterEnd && paged && (
-        <div
-          className="reader-running reader-folio ps-ui-label ps-tabular"
-          aria-hidden={hudVisible}
-        >
-          {layout.page + 1} / {layout.total}
-        </div>
-      )}
     </div>
   );
 }

@@ -53,19 +53,18 @@ export function handleNormalizedWheelTurn(
   if (!delta) return false;
   event.preventDefault();
 
-  const pauseMs = 180;
+  const pauseMs = 220;
   // Discrete wheel ticks can arrive much closer together than the tail
   // of a precision trackpad fling. Never retrigger on a decaying tail.
   const magnitude = Math.abs(delta);
   const tick =
-    event.deltaMode !== 0 ||
-    (magnitude >= 48 && Number.isInteger(magnitude) && magnitude === state.magnitude);
+    event.deltaMode !== 0 || ([100, 120].includes(magnitude) && magnitude === state.magnitude);
   const renewed =
-    magnitude >= 48 && state.magnitude < 12 && event.timeStamp - state.lastEvent >= 32;
+    magnitude >= 48 && state.magnitude < 12 && event.timeStamp - state.lastEvent >= 60;
   state.magnitude = magnitude;
   if (
     event.timeStamp - state.lastEvent >= pauseMs ||
-    state.distance * delta < 0 ||
+    (state.distance * delta < 0 && (!state.locked || magnitude >= 8)) ||
     (state.locked && (tick || renewed))
   ) {
     state.distance = 0;

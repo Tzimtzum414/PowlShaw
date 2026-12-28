@@ -188,21 +188,21 @@ button,
   border-radius: var(--ps-radius-thumb);
   background: linear-gradient(
     to right,
-    var(--accent-vermilion) 0 var(--range-pct, 0%),
-    var(--border-control) var(--range-pct, 0%) 100%
+    var(--range-fill, var(--accent-vermilion)) 0 var(--range-pct, 0%),
+    var(--range-track, var(--border-control)) var(--range-pct, 0%) 100%
   );
 }
 
 .ps-range::-moz-range-track {
   height: 4px;
   border-radius: var(--ps-radius-thumb);
-  background: var(--border-control);
+  background: var(--range-track, var(--border-control));
 }
 
 .ps-range::-moz-range-progress {
   height: 4px;
   border-radius: var(--ps-radius-thumb);
-  background: var(--accent-vermilion);
+  background: var(--range-fill, var(--accent-vermilion));
 }
 
 .ps-range::-webkit-slider-thumb {
@@ -213,7 +213,7 @@ button,
   margin-top: -6px;
   border: 3px solid var(--bg-sheet);
   border-radius: var(--ps-radius-thumb);
-  background: var(--accent-vermilion);
+  background: var(--range-fill, var(--accent-vermilion));
   box-shadow: 0 1px 5px color-mix(in oklab, var(--ink-primary) 26%, transparent);
 }
 
@@ -222,7 +222,7 @@ button,
   height: 16px;
   border: 3px solid var(--bg-sheet);
   border-radius: var(--ps-radius-thumb);
-  background: var(--accent-vermilion);
+  background: var(--range-fill, var(--accent-vermilion));
   box-shadow: 0 1px 5px color-mix(in oklab, var(--ink-primary) 26%, transparent);
 }
 
@@ -385,7 +385,6 @@ button.ps-ui-label[aria-pressed],
 .ps-sheet-panel,
 .ps-anchored-popover,
 .reader-float,
-.reader-finis button,
 .ps-passage,
 .ps-editorial-popover,
 .ps-work-message {
@@ -395,10 +394,14 @@ button.ps-ui-label[aria-pressed],
 }
 .ps-sheet-panel.reader-type-sheet {
   background-color: var(--ps-surface-type);
+  border: 1px solid var(--border-hair);
+  box-shadow: var(--ps-shadow-float);
 }
 .reader-hud,
 .ps-work-top,
 .ps-work-bottom {
+  --range-track: var(--ink-muted);
+  --range-fill: var(--accent-vermilion-ink);
   background-color: var(--ps-surface-hud);
   -webkit-backdrop-filter: var(--ps-hud-filter, none);
   backdrop-filter: var(--ps-hud-filter, none);
@@ -1338,4 +1341,39 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   height: 100%;
   box-sizing: border-box;
   column-fill: auto;
+}
+
+.ps-search-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  min-height: 44px;
+  border-bottom: 1px solid var(--border-hair);
+  color: var(--ink-muted);
+}
+.ps-search-field:focus-within {
+  border-color: var(--ink-primary);
+}
+.ps-search-field > input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--ink-primary);
+  font: 500 16px/1.5 var(--font-ui);
+}
+.ps-search-field > input:focus-visible {
+  outline: none;
+}
+.ps-search-field > input::-webkit-search-cancel-button {
+  display: none;
+}
+.ps-search-field > button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
 }

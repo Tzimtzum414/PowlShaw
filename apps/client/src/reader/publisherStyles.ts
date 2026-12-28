@@ -1,3 +1,12 @@
+import type { TypographyOverride } from "@powlshaw/contracts";
+import type { PublisherStatus } from "@/ports/types";
+export const publisherMessages: Record<PublisherStatus, string> = {
+  restored: "已恢复原书排版",
+  no_styles: "原书无特殊排版",
+  partial_unavailable: "部分原书排版不可用",
+  reselect_required: "请重新选择原书文件",
+  parse_failed: "原书排版解析失败",
+};
 import {
   publisherChapterSchema,
   type PublisherStyle,
@@ -74,7 +83,11 @@ export function uniformSemantics(chapter: ReaderChapter) {
   return blocks;
 }
 
-export function publisherPresentation(chapter: ReaderChapter, mode: PublisherMode) {
+export function publisherPresentation(
+  chapter: ReaderChapter,
+  mode: PublisherMode,
+  edits?: TypographyOverride,
+) {
   if (!chapter.publisher || mode === "uniform") return null;
   const parsed = publisherChapterSchema.safeParse(chapter.publisher);
   if (!parsed.success) return null;
@@ -133,10 +146,31 @@ export function publisherPresentation(chapter: ReaderChapter, mode: PublisherMod
       result.textEmphasisStyle = s.emphasis;
       result.WebkitTextEmphasisStyle = s.emphasis;
     }
+    const { font, paragraph, layout } = edits ?? {};
+    if (font?.size !== undefined) delete result.fontSize;
+    if (font?.weight !== undefined) delete result.fontWeight;
+    if (paragraph?.lineHeight !== undefined) delete result.lineHeight;
+    if (paragraph?.letterSpacing !== undefined) delete result.letterSpacing;
+    if (paragraph?.textAlign && paragraph.textAlign !== "publisher") delete result.textAlign;
+    if (paragraph?.firstLineIndent !== undefined) delete result.textIndent;
+    if (layout?.writingDirection && layout.writingDirection !== "publisher")
+      delete result.writingMode;
     return result;
   }
   const paragraphs = new Map<number, PublisherParagraph>();
-  const canvas = layout.canvas;
+  const flow = layout.fixedFlow;
+  const canvas = flow?.canvas ?? layout.canvas;
+  if (flow && flow.containers.at(-1)?.endExclusive !== chapter.paragraphs.length) return null;
+  const containers = flow?.containers.map(({ start, endExclusive, box }) => ({
+    start,
+    endExclusive,
+    style: {
+      left: box.x,
+      top: box.y,
+      width: Math.min(box.width || flow.canvas.width, flow.canvas.width - box.x),
+      ...(box.height && { height: Math.min(box.height, flow.canvas.height - box.y) }),
+    },
+  }));
   for (const p of chapter.paragraphs) {
     const row = layout.paragraphs[p.index];
     if (!row) continue;
@@ -144,10 +178,12 @@ export function publisherPresentation(chapter: ReaderChapter, mode: PublisherMod
     const container: CSSProperties = {};
     const spacing = style.blockSpacing;
     if (spacing) {
-      container.marginBlockStart = spacing.before + "em";
-      container.marginBlockEnd = spacing.after + "em";
+      if (edits?.paragraph?.paragraphBefore === undefined)
+        container.marginBlockStart = spacing.before + "em";
+      if (edits?.paragraph?.paragraphAfter === undefined)
+        container.marginBlockEnd = spacing.after + "em";
     }
-    const box = row.box;
+    const box = flow ? undefined : row.box;
     if (canvas && box && box.x < canvas.width && box.y < canvas.height) {
       container.position = "absolute";
       container.left = box.x;
@@ -156,6 +192,14 @@ export function publisherPresentation(chapter: ReaderChapter, mode: PublisherMod
       if (box.height) container.height = Math.min(box.height, canvas.height - box.y);
     }
     const line = css(style);
+    // Special paragraphs opt out of the normal body rules. Apply explicit
+    // values on the block and leave its inline runs free to inherit them.
+    if (edits?.font?.weight !== undefined) line.fontWeight = "var(--type-weight)";
+    const paragraph = edits?.paragraph;
+    if (paragraph?.letterSpacing !== undefined) line.letterSpacing = "var(--type-letter)";
+    if (paragraph?.textAlign && paragraph.textAlign !== "publisher")
+      line.textAlign = paragraph.textAlign;
+    if (paragraph?.firstLineIndent !== undefined) line.textIndent = "var(--type-indent)";
     const valid = (at: number) =>
       at <= p.text.length && !/[\uDC00-\uDFFF]/u.test(p.text.charAt(at));
     const runs: PublisherRun[] = [];
@@ -175,5 +219,5 @@ export function publisherPresentation(chapter: ReaderChapter, mode: PublisherMod
     });
   }
   const cursive = Object.values(manifest.styles).some((s) => s.fallbackFamily === "cursive");
-  return { paragraphs, fonts: Array.from(faces.values()), canvas, cursive };
+  return { paragraphs, containers, fonts: Array.from(faces.values()), canvas, cursive };
 }

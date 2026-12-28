@@ -134,8 +134,7 @@ html:has(.ps-reader-root) {
   position: absolute;
   inset: 0;
   --reader-inset-top: calc(
-    var(--ps-safe-top, 0px) +
-      min(max(var(--meta-top, 0px), var(--type-top, 32px)), max(0px, 50% - 72px))
+    var(--ps-safe-top, 0px) + max(60px, var(--meta-top, 0px), var(--type-top, 32px))
   );
   --reader-inset-bottom: calc(
     var(--reader-bottom) +
@@ -181,6 +180,9 @@ html:has(.ps-reader-root) {
 }
 .reader-frame[data-spread] .reader-measure {
   width: min(100%, calc(1360px + var(--reader-gap)));
+}
+.reader-frame[data-manual-spread][data-spread] .reader-measure {
+  width: 100%;
 }
 .reader-frame[data-mode="paged"] {
   overflow: clip;
@@ -246,9 +248,9 @@ html:has(.ps-reader-root) {
   pointer-events: none;
   left: var(--guide-x);
   top: var(--guide-y);
-  width: 2px;
+  width: 1px;
   height: var(--guide-length);
-  background: var(--ink-secondary);
+  background: color-mix(in oklab, var(--ink-secondary) 42%, transparent);
   border-radius: 2px;
   @media (forced-colors: active) {
     background: CanvasText;
@@ -257,15 +259,7 @@ html:has(.ps-reader-root) {
 }
 :is(.reader-canvas, .ps-work-canvas)[data-guide-axis="vertical"]::before {
   width: var(--guide-length);
-  height: 2px;
-}
-.ps-work-leaf[data-reading-focus="hint"] p[data-guide-short],
-.reader-track[data-reading-focus="hint"] .reader-paragraph[data-guide-short] {
-  --guide-wash: color-mix(
-    in oklab,
-    var(--ink-primary) var(--reader-guide-strength),
-    var(--bg-sheet)
-  );
+  height: 1px;
 }
 .ps-work-leaf[data-reading-focus="soft"] p[data-focused],
 .reader-track[data-reading-focus="soft"] .reader-paragraph[data-focused] {
@@ -333,8 +327,16 @@ html:has(.ps-reader-root) {
   max-block-size: 100%;
   overflow: auto;
 }
-.reader-track .reader-paragraph :is(.reader-em, .reader-code) {
-  font-family: inherit;
+.publisher-flow {
+  position: absolute;
+  display: flow-root;
+}
+.publisher-flow > .reader-paragraph {
+  position: relative;
+  break-inside: auto;
+}
+.publisher-flow > .reader-paragraph:not(:only-child):has(.reader-figure) {
+  height: auto;
 }
 .reader-paragraph [data-publisher-break]::before {
   content: "\A";
@@ -518,7 +520,9 @@ html:has(.ps-reader-root) {
   min-height: 44px;
   max-width: 55%;
   padding: 0;
-  background: transparent;
+  background-color: var(--ps-surface-mist);
+  -webkit-backdrop-filter: var(--ps-mist-filter, none);
+  backdrop-filter: var(--ps-mist-filter, none);
   border: 0;
   cursor: pointer;
   color: var(--ink-primary);
@@ -563,6 +567,7 @@ html:has(.ps-reader-root) {
   visibility: hidden;
 }
 .reader-folio {
+  color: var(--ink-muted);
   justify-content: flex-end;
   top: auto;
   bottom: var(--reader-bottom);
@@ -624,6 +629,7 @@ html:has(.ps-reader-root) {
     background: transparent;
     color: var(--ink-secondary);
     opacity: 0;
+    pointer-events: none;
     cursor: pointer;
     transition:
       opacity 160ms var(--ease-editorial),
@@ -641,6 +647,7 @@ html:has(.ps-reader-root) {
   [data-edge="next"] .reader-edge-nav--next,
   .reader-edge-nav:focus-visible {
     opacity: 0.92;
+    pointer-events: auto;
     border-color: var(--border-hair);
     background: color-mix(in oklab, var(--bg-sheet) 88%, var(--bg-whisper));
     color: var(--ink-primary);
@@ -796,7 +803,7 @@ html:has(.ps-reader-root) {
   min-height: 48px;
 }
 .reader-scrubber-percent {
-  width: 3em;
+  width: 3.5em;
   flex-shrink: 0;
   font: 500 13px/1.4 var(--font-ui);
   text-align: end;
@@ -940,19 +947,6 @@ html:has(.ps-reader-root) {
   letter-spacing: 0.02em;
   cursor: pointer;
 }
-.reader-paper::after {
-  content: "";
-  position: absolute;
-  inset-inline: 24%;
-  inset-block-end: 0;
-  block-size: 1.5px;
-  background: currentColor;
-  opacity: 0;
-  pointer-events: none;
-}
-.reader-paper[aria-pressed="true"]::after {
-  opacity: 0.6;
-}
 @media (prefers-reduced-motion: no-preference) {
   .reader-paper {
     transition:
@@ -960,14 +954,18 @@ html:has(.ps-reader-root) {
       box-shadow 180ms var(--ease-editorial);
   }
 }
-.reader-paper-sync-dot {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 5px;
-  height: 5px;
-  border-radius: 9999px;
-  opacity: 0.72;
+.reader-layout-note {
+  padding-block: 12px;
+  line-height: 1.6;
+}
+.reader-book-settings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--reader-rule);
+  padding-block: 4px;
 }
 .reader-font[aria-pressed="true"],
 .reader-action[aria-pressed="true"],
@@ -1237,24 +1235,6 @@ html:has(.ps-reader-root) {
   flex-direction: column;
   overflow-wrap: anywhere;
 }
-/* The search field names this surface. Keep the dialog heading and close
-   control in the focus order without a second permanent title row. */
-.reader-search-sheet .ps-drawer-heading:not(:focus-within) {
-  position: absolute;
-  inline-size: 1px;
-  block-size: 1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-.reader-search-sticky .reader-field {
-  border: 0;
-  padding-inline: 4px;
-  background: transparent;
-}
-.reader-search-sticky .reader-field:focus-visible {
-  outline-offset: -2px;
-}
 .reader-search-sticky {
   position: sticky;
   top: 0;
@@ -1399,6 +1379,7 @@ html:has(.ps-reader-root) {
   top: var(--ps-safe-top, 0px);
   bottom: auto;
   height: 1px;
+  opacity: 0.5;
 }
 @media (prefers-reduced-motion: no-preference) {
   .reader-filament {
@@ -1812,4 +1793,28 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
     background: Mark;
     color: MarkText;
   }
+}
+
+[data-no-arrow] .ps-dock-caret {
+  display: none;
+}
+[data-toast-viewport][data-reading-toast] {
+  inset: calc(var(--ps-safe-top, 0px) + 60px) 0 auto;
+  padding-inline: 12px;
+  align-items: center;
+  max-height: min(30dvh, calc(100dvh - 180px));
+  overflow: auto;
+}
+[data-reading-toast] > div {
+  border-radius: var(--ps-radius-control);
+  box-shadow: var(--ps-shadow-float);
+}
+
+[data-reader-image] {
+  touch-action: pan-y;
+  user-select: none;
+}
+.reader-frame[data-mode="paged"] [data-reader-image],
+.reader-spread:not([data-fit-width]) [data-reader-image] {
+  touch-action: none;
 }

@@ -577,8 +577,8 @@ describe("同步冲突与纸色", () => {
     });
     expect(appDay.key).toBe("porcelain");
     expect(appDay.followsApp).toBe(true);
-    expect(appDay.sheet).toBe("#fff8e9");
-    expect(resolveShellSurfaceHex("porcelain", false)).toBe("#fbf7f0");
+    expect(appDay.sheet).toBe("#fbf3e7");
+    expect(resolveShellSurfaceHex("porcelain", false)).toBe("#f8f0e5");
     const fixed = { ...fresh, dayPaper: "porcelain" as const, isDark: false };
     expect(resolveReadingPaperPalette({ ...fixed, interfacePaper: "porcelain" }).followsApp).toBe(
       false,
@@ -638,27 +638,27 @@ describe("同步冲突与纸色", () => {
 // Colors: page, sheet, whisper, rail, primary, secondary, muted, control.
 // prettier-ignore
 const interfacePapers = [
-  { key: "washi", isDark: false, label: "暖白", colors: ["#f5f2ec", "#fdfcf8", "#f1ede5", "#f2efe8", "#1e1c19", "#514e4b", "#676461", "#807e7a"] },
+  { key: "washi", isDark: false, label: "暖白", colors: ["#faf7f1", "#fdf9f2", "#f3efe8", "#f4f0e9", "#1e1c19", "#514e4b", "#676461", "#807e7a"] },
   { key: "washi", isDark: true, label: "暖灰", colors: ["#1c1915", "#26221e", "#2c2924", "#151310", "#efece7", "#bcb9b5", "#9a9893", "#7f7d79"] },
-  { key: "porcelain", isDark: false, label: "浅米", colors: ["#fbf7f0", "#fffefb", "#f4efe6", "#f7f2ea", "#201d19", "#524e49", "#67625c", "#817c76"] },
+  { key: "porcelain", isDark: false, label: "浅米", colors: ["#f8f0e5", "#fbf3e7", "#f2e9dc", "#f3ebdf", "#201d19", "#524e49", "#67625c", "#817c76"] },
   { key: "porcelain", isDark: true, label: "深灰", colors: ["#171616", "#212020", "#282727", "#121111", "#edebea", "#bab8b7", "#989695", "#7d7b7a"] },
-  { key: "dawn", isDark: false, label: "冷白", colors: ["#f4f7fa", "#fcfdff", "#ecf1f5", "#f0f4f8", "#1a1e22", "#4d5257", "#63696e", "#7d8388"] },
+  { key: "dawn", isDark: false, label: "冷白", colors: ["#eff4f9", "#f4f8fc", "#ecf1f5", "#f0f4f8", "#1a1e22", "#4d5257", "#63696e", "#7d8388"] },
   { key: "dawn", isDark: true, label: "冷灰", colors: ["#15191c", "#1e2327", "#252b30", "#0f1316", "#eaf0f3", "#b6bdc1", "#959ca0", "#7a8185"] },
-  { key: "gallery", isDark: false, label: "纯白", colors: ["#f6f6f6", "#ffffff", "#eeeeee", "#f2f2f2", "#1a1a1a", "#4f4f4f", "#656565", "#7f7f7f"] },
+  { key: "gallery", isDark: false, label: "纯白", colors: ["#fcfcfc", "#ffffff", "#f4f4f4", "#f2f2f2", "#1a1a1a", "#4f4f4f", "#656565", "#7f7f7f"] },
   { key: "gallery", isDark: true, label: "纯黑", colors: ["#0b0b0c", "#17171a", "#232328", "#080809", "#eeeff0", "#b2b3b4", "#919293", "#767778"] },
 ] as const;
 
 // Colors: sheet, whisper, primary, secondary, muted, control, display red, text red, salon, yellow.
 // prettier-ignore
 const readingPapers = [
-  { key: "washi", isDark: false, label: "暖白", colors: ["#fffefb", "#f5f2eb", "#1e1c19", "#514e4b", "#64615d", "#7e7b77", "#ad322a", "#972720", "#255b51", "#845c00"] },
-  { key: "porcelain", isDark: false, label: "浅米", colors: ["#fff8e9", "#f6eddb", "#201d19", "#524e49", "#66615b", "#807b75", "#b0322a", "#982820", "#265c52", "#855d00"] },
-  { key: "dawn", isDark: false, label: "冷白", colors: ["#f4f7fa", "#e9eff4", "#1a1e22", "#4d5257", "#61676c", "#7b8186", "#af322a", "#972720", "#255b52", "#845c00"] },
-  { key: "gallery", isDark: false, label: "素白", colors: ["#f6f6f6", "#ebebeb", "#1a1a1a", "#4f4f4f", "#636363", "#7d7d7d", "#b0322a", "#982820", "#265d53", "#865d00"] },
-  { key: "warm", isDark: false, label: "米黄", colors: ["#f8f4e6", "#f0ebda", "#201c15", "#524e44", "#666156", "#807a6e", "#ad322a", "#962720", "#245a51", "#835b00"] },
-  { key: "sepia", isDark: false, label: "浅棕", colors: ["#f1e4d6", "#eadecf", "#201c18", "#514c47", "#635e58", "#7d7771", "#aa3028", "#94251e", "#23574e", "#805800"] },
-  { key: "sage", isDark: false, label: "浅绿", colors: ["#eff6f4", "#e5efec", "#181f1d", "#4a5350", "#5e6764", "#77817e", "#ad322a", "#962720", "#245a51", "#835b00"] },
-  { key: "mist", isDark: false, label: "浅灰", colors: ["#f0f1f5", "#e6e8ee", "#191b20", "#4b4d55", "#5f616a", "#787b84", "#ad322a", "#962720", "#245950", "#835b00"] },
+  { key: "washi", isDark: false, label: "暖白", colors: ["#fdf9f2", "#f4efe9", "#1e1c19", "#514e4b", "#64615d", "#7e7b77", "#ad322a", "#972720", "#255b51", "#845c00"] },
+  { key: "porcelain", isDark: false, label: "浅米", colors: ["#fbf3e7", "#f3ebdf", "#201d19", "#524e49", "#66615b", "#807b75", "#b0322a", "#982820", "#265c52", "#855d00"] },
+  { key: "dawn", isDark: false, label: "冷白", colors: ["#f0f6fc", "#e9eff6", "#1a1e22", "#4d5257", "#61676c", "#7b8186", "#af322a", "#972720", "#255b52", "#845c00"] },
+  { key: "gallery", isDark: false, label: "素白", colors: ["#ffffff", "#f4f4f4", "#1a1a1a", "#4f4f4f", "#636363", "#7d7d7d", "#b0322a", "#982820", "#265d53", "#865d00"] },
+  { key: "warm", isDark: false, label: "米黄", colors: ["#faf0d7", "#f2e8d1", "#201c15", "#524e44", "#666156", "#807a6e", "#ad322a", "#962720", "#245a51", "#835b00"] },
+  { key: "sepia", isDark: false, label: "浅棕", colors: ["#f4e7db", "#ecdfd4", "#201c18", "#514c47", "#635e58", "#7d7771", "#aa3028", "#94251e", "#23574e", "#805800"] },
+  { key: "sage", isDark: false, label: "浅绿", colors: ["#ebf5ee", "#e4eee7", "#181f1d", "#4a5350", "#5e6764", "#77817e", "#ad322a", "#962720", "#245a51", "#835b00"] },
+  { key: "mist", isDark: false, label: "浅灰", colors: ["#ebedf2", "#e3e5eb", "#191b20", "#4b4d55", "#5f616a", "#787b84", "#ad322a", "#962720", "#245950", "#835b00"] },
   { key: "washi", isDark: true, label: "暖灰", colors: ["#1c1915", "#26221d", "#efece7", "#bcb9b5", "#a09d98", "#7f7c77", "#d67066", "#f4aaa1", "#89cabd", "#ddb052"] },
   { key: "porcelain", isDark: true, label: "深灰", colors: ["#171616", "#222020", "#edebea", "#bab8b7", "#9f9d9c", "#7b7978", "#d46d63", "#f2a79e", "#86c7ba", "#ddb052"] },
   { key: "dawn", isDark: true, label: "冷灰", colors: ["#15191c", "#1e2428", "#eaf0f3", "#b6bdc1", "#9ca3a8", "#798085", "#d46d63", "#f2a79e", "#86c7ba", "#ddb052"] },

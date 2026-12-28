@@ -9,19 +9,19 @@ function useFlag(key: string, initial: boolean) {
   const [value, choose] = useLocalChoice("ps_v3_reader_" + key, options, initial ? "on" : "off");
   return { enabled: value === "on", set: (on: boolean) => choose(on ? "on" : "off") };
 }
-export function useReaderDisplay(chrome: ReaderChrome, legacyMeta: boolean) {
+export function useReaderDisplay(chrome: ReaderChrome) {
   const focus = useFlag("focus", false);
-  const header = useFlag("header", legacyMeta);
-  const folio = useFlag("folio", legacyMeta);
-  const time = useFlag("time", true);
-  const line = useFlag("line", true);
+  const header = useFlag("header", false);
+  const folio = useFlag("folio", true);
+  const time = useFlag("time", false);
+  const line = useFlag("line", false);
   const [zone, setZone] = useLocalChoice(
     "ps_v3_reader_zone",
     ["narrow", "normal", "wide"] as const,
     "normal",
   );
-  const focused = focus.enabled || (chrome.fullscreen && chrome.preferred);
-  const mode = focused ? (chrome.preferred ? "全屏" : "专注") : "标准";
+  const focused = focus.enabled;
+  const mode = focused ? "专注" : "标准";
   return {
     mode,
     header,
@@ -33,10 +33,8 @@ export function useReaderDisplay(chrome: ReaderChrome, legacyMeta: boolean) {
     chrome,
     showHeader: header.enabled && !focused,
     showTime: time.enabled && !focused,
-    select(next: "标准" | "专注" | "全屏") {
-      focus.set(next !== "标准");
-      if (chrome.preferred !== (next === "全屏")) chrome.setPreferred(next === "全屏");
-      else if (next === "全屏" && chrome.retry) void chrome.request(true);
+    select(next: "标准" | "专注") {
+      focus.set(next === "专注");
     },
   };
 }
@@ -47,7 +45,7 @@ export function DisplayOptions({ display }: { display: ReaderDisplay }) {
   return (
     <div className="reader-display">
       <div role="group" aria-label="阅读模式" className="flex">
-        {(["标准", "专注", "全屏"] as const).map((mode) => (
+        {(["标准", "专注"] as const).map((mode) => (
           <button
             type="button"
             key={mode}
@@ -80,12 +78,16 @@ export function DisplayOptions({ display }: { display: ReaderDisplay }) {
       />
       <WarmSwitch
         label={chrome.fullscreen ? "全屏阅读" : "隐藏状态栏"}
-        checked={chrome.preferred}
-        onCheckedChange={
-          chrome.fullscreen
-            ? (value) => display.select(value ? "全屏" : "标准")
-            : chrome.setPreferred
+        checked={chrome.effective === true}
+        disabled={chrome.pending || !chrome.available}
+        description={
+          chrome.pending
+            ? "正在切换…"
+            : chrome.effective === null
+              ? "暂时无法确认当前状态"
+              : undefined
         }
+        onCheckedChange={chrome.setPreferred}
       />
       {chrome.retry && (
         <button
@@ -193,15 +195,13 @@ export function useReaderIdle(
     const root = surface.current;
     if (!root || !visible || paused) return;
     let timer = 0,
-      keyboard = false,
       pressed = false;
     const events = new AbortController();
     const options = { capture: true, signal: events.signal };
     const busy = () =>
-      keyboard ||
       pressed ||
       !!root.querySelector(
-        ".reader-hud :focus, .ps-work-hud :focus, dialog[open], [aria-modal=true]",
+        ".reader-hud :focus, .ps-work-hud :focus, [role=toolbar] :focus, input:focus,select:focus,textarea:focus,dialog[open],[aria-modal=true]",
       ) ||
       !!document.activeElement?.closest("dialog[open]:not(.ps-library-dialog)") ||
       document.getSelection()?.isCollapsed === false;
@@ -227,7 +227,6 @@ export function useReaderIdle(
     root.addEventListener(
       "keydown",
       () => {
-        keyboard = true;
         arm();
       },
       options,
@@ -235,7 +234,6 @@ export function useReaderIdle(
     root.addEventListener(
       "pointerdown",
       (e) => {
-        keyboard = false;
         pressed = e.target instanceof Element && !!e.target.closest(".reader-hud, .ps-work-hud");
         arm();
       },
@@ -247,7 +245,19 @@ export function useReaderIdle(
     };
     window.addEventListener("pointercancel", end, options);
     window.addEventListener("pointerup", end, options);
-    root.addEventListener("pointermove", arm, options);
+    root.addEventListener(
+      "pointermove",
+      (event) => {
+        if (
+          pressed ||
+          (event.target instanceof Element && event.target.closest(".reader-hud,.ps-work-hud"))
+        )
+          arm();
+      },
+      options,
+    );
+    root.addEventListener("focusin", arm, options);
+    window.addEventListener("blur", end, options);
     root.addEventListener("focusout", arm, options);
     document.addEventListener("selectionchange", arm, options);
     arm();

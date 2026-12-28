@@ -1380,7 +1380,11 @@ function useToastHost() {
         if (!layers.includes(layer)) layers.push(layer);
       }
       const focused = document.activeElement?.closest<HTMLElement>(modalSelector);
-      const top = focused && open.includes(focused) ? focused : (layers.at(-1) ?? document.body);
+      const top =
+        (focused && open.includes(focused) ? focused : layers.at(-1)) ??
+        (document.fullscreenElement instanceof HTMLElement
+          ? document.fullscreenElement
+          : document.body);
       const blocked =
         document.hidden ||
         layers.some((layer) => layer.matches(privacyCurtain)) ||
@@ -1413,11 +1417,13 @@ function useToastHost() {
       childList: true,
       attributeFilter: ["open", "aria-modal", "data-closing", "hidden", "inert", "aria-hidden"],
     });
+    document.addEventListener("fullscreenchange", sync);
     document.addEventListener("focusin", sync);
     document.addEventListener("visibilitychange", sync);
     sync();
     return () => {
       observer.disconnect();
+      document.removeEventListener("fullscreenchange", sync);
       document.removeEventListener("focusin", sync);
       document.removeEventListener("visibilitychange", sync);
     };
@@ -1454,19 +1460,54 @@ function useToastTimers(
 }
 
 export function ToastViewport({
+  reading = false,
   toasts,
   onDismiss,
 }: Readonly<{
+  reading?: boolean;
   toasts: readonly ToastItem[];
   onDismiss: (id: string) => void;
 }>) {
   const host = useToastHost();
+  const viewport = useRef<HTMLDivElement>(null);
+  const insideReader = reading || !!host?.closest("[data-ps-library-reader]");
+  useLayoutEffect(() => {
+    const node = viewport.current;
+    if (!node || !insideReader) return;
+    const stage = document.querySelector<HTMLElement>(".reader-stage, .ps-work-canvas");
+    if (!stage) return;
+    const place = () => {
+      const box = stage.getBoundingClientRect();
+      node.style.left = box.left + "px";
+      node.style.width = box.width + "px";
+      node.style.removeProperty("top");
+      const dock = document.querySelector<HTMLElement>(".ps-selection-overlay");
+      if (!dock || dock.style.visibility === "hidden") return;
+      const toolbar = dock.getBoundingClientRect();
+      const area = node.getBoundingClientRect();
+      if (toolbar.bottom > area.top && toolbar.top < area.bottom + 8) {
+        node.style.top = Math.min(toolbar.bottom + 8, box.bottom - area.height - 112) + "px";
+      }
+    };
+    const observer = new ResizeObserver(place);
+    observer.observe(stage);
+    observer.observe(node);
+    window.addEventListener("ps-selection-position", place);
+    place();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("ps-selection-position", place);
+    };
+  }, [insideReader, host, toasts]);
   useToastTimers(toasts, !host, onDismiss);
   if (!host) return null;
   return createPortal(
     <div
       role="region"
       aria-label="通知提示"
+      ref={viewport}
+      data-reading-toast={insideReader ? "" : undefined}
+      key={String(insideReader)}
       data-toast-viewport=""
       aria-live="polite"
       className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+14px)] z-[60] flex flex-col items-center gap-2 px-4 sm:right-6 sm:bottom-6 sm:left-auto sm:items-end sm:px-0"
@@ -1474,6 +1515,7 @@ export function ToastViewport({
       {toasts.map((toast) => (
         <div
           key={toast.id}
+          role={toast.tone === "error" ? "alert" : "status"}
           className={`pointer-events-auto flex max-w-[min(100%,420px)] items-center gap-3 rounded-[2px] border border-[var(--border-control)] border-l-2 bg-[var(--bg-sheet)] py-1 pr-1 pl-4 text-[13px] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)] ${
             toast.tone === "error"
               ? "border-l-[var(--accent-vermilion)]"
@@ -1509,5 +1551,86 @@ export function ToastViewport({
       ))}
     </div>,
     host,
+  );
+}
+
+type SearchProps = Omit<
+  React.InputHTMLAttributes<HTMLInputElement>,
+  "value" | "onChange" | "type"
+> & {
+  value: string;
+  onValueChange: (value: string) => void;
+  inputRef?: RefObject<HTMLInputElement | null>;
+  onExit?: () => void;
+};
+export function SearchField({
+  inputRef,
+  value,
+  onValueChange,
+  onKeyDown,
+  onCompositionStart,
+  onCompositionEnd,
+  onExit,
+  ...props
+}: SearchProps) {
+  const fallback = useRef<HTMLInputElement>(null);
+  const input = inputRef ?? fallback;
+  const [composition, setComposition] = useState<string | null>(null);
+  const composing = useRef(false);
+  return (
+    <div className="ps-search-field">
+      <Icon name="search" size={18} />
+      <input
+        {...props}
+        ref={input}
+        type="search"
+        value={composition ?? value}
+        onCompositionStart={(e) => {
+          composing.current = true;
+          onCompositionStart?.(e);
+        }}
+        onCompositionEnd={(e) => {
+          composing.current = false;
+          setComposition(null);
+          onValueChange(e.currentTarget.value);
+          onCompositionEnd?.(e);
+        }}
+        onChange={(e) => {
+          if (composing.current) setComposition(e.currentTarget.value);
+          else onValueChange(e.currentTarget.value);
+        }}
+        onKeyDown={(e) => {
+          if (
+            composing.current ||
+            e.nativeEvent.isComposing ||
+            e.keyCode === 229 ||
+            e.key === "Process"
+          ) {
+            e.stopPropagation();
+            return;
+          }
+          if (e.key === "Escape" && onExit) {
+            e.preventDefault();
+            e.stopPropagation();
+            onExit();
+            return;
+          }
+          onKeyDown?.(e);
+        }}
+      />
+      {value && composition === null && (
+        <button
+          type="button"
+          aria-label="清空搜索"
+          className="ps-touch-btn"
+          onClick={() => {
+            onValueChange("");
+            input.current?.focus({ preventScroll: true });
+          }}
+        >
+          <Icon name="x" size={18} />
+        </button>
+      )}
+    </div>
   );
 }

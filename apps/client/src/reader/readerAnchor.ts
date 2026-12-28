@@ -4,6 +4,7 @@ import type { ReaderTypographyPrefs, ReaderChapter } from "@/ports/types";
 import type { MarkSpan } from "@/ports/types";
 export interface ReaderPosition {
   chapterIndex: number;
+  chapterFraction?: number;
   chapterKey?: string;
   paragraphIndex?: number;
   startUtf16?: number;
@@ -109,6 +110,7 @@ export function measureReaderSpread(
     ? bubble.offsetWidth + (parseFloat(getComputedStyle(bubble).marginInlineStart) || 0)
     : 0;
   const eligible = paged && !frame.hasAttribute("data-full-image");
+  frame.toggleAttribute("data-manual-spread", mode === "double");
   let fits = canUseReaderSpread(width, mode, fontSize, gap, reserved);
   if (eligible && fits) {
     frame.dataset.spread = "true";

@@ -89,12 +89,12 @@ export function useBookTypography(
 
   const session = state?.session;
   const patchBookTypography = useCallback(
-    async (patch: BookTypographyPatch | null) => {
+    async (patch: BookTypographyPatch | null, onSaved?: () => void) => {
       if (!session || session !== current.current) return;
       const { bookId } = session;
       const valid = () => session.generation === generation.current && !denied.current.has(bookId);
       if (!valid()) return;
-      const canBatch = !!patch?.typographyV2 && !patch.resetField && !patch.resetFields;
+      const canBatch = !onSaved && !!patch?.typographyV2 && !patch.resetField && !patch.resetFields;
       const last = batch.current;
       if (canBatch && last?.session === session) {
         patch = {
@@ -120,6 +120,7 @@ export function useBookTypography(
         if (current.current !== session || !valid()) return;
         setState({ session, value: preview(session), error });
         if (error) notify(error, "error");
+        else if (!session.pending.length) onSaved?.();
       };
       const commit = async () => {
         batch.current = null;

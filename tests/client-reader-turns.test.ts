@@ -137,3 +137,15 @@ describe("page turns", () => {
     }
   });
 });
+
+it("bounds pending turns and cancels a queued turn on reversal", () => {
+  const turns: number[] = [];
+  const queue = createTurnQueue((delta) => {
+    turns.push(delta);
+    return "chapter";
+  });
+  for (let i = 0; i < 100; i++) queue.push(1);
+  queue.push(-1);
+  for (let i = 0; i < 100; i++) queue.mounted();
+  expect(turns).toEqual([1, 1]);
+});

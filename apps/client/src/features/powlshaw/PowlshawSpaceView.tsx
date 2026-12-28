@@ -1,3 +1,4 @@
+import { SearchField } from "@/components/primitives";
 import React, {
   Activity,
   Suspense,
@@ -121,7 +122,7 @@ export interface PowlshawSpaceViewProps {
     filename: string,
     base64Png: string,
   ) => Promise<{ readonly copied: boolean }>;
-  readonly onSelectionMenuSuppressed?: (suppressed: boolean) => void;
+  readonly onSelectionMenuSuppressed?: import("@/ports/client-port").ClientPort["setSelectionMenuSuppressed"];
   readonly isDeniedWork?: (slug: string) => boolean;
   readonly customFonts?: readonly CustomReadingFont[];
   readonly onImportCustomFont?: () => Promise<FontBatchImportResult | void>;
@@ -394,41 +395,22 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
           </div>
         </header>
         {searchOpen && channel !== "askbox" && (
-          <div className="ps-space-search focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--border-control)]">
-            <Icon name="search" size={16} className="shrink-0 text-[var(--ink-muted)]" />
+          <div className="ps-space-search">
             <label className="sr-only" htmlFor="powlshaw-space-search">
               搜索破晓内容
             </label>
-            <input
-              ref={searchInput}
+            <SearchField
+              inputRef={searchInput}
               id="powlshaw-space-search"
-              type="search"
               value={search[channel] ?? ""}
-              onChange={(event) => setChannelSearch(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-                event.preventDefault();
-                event.stopPropagation();
+              onValueChange={setChannelSearch}
+              onExit={() => {
                 setChannelSearch(null);
                 searchButton.current?.focus();
               }}
               placeholder={channel === "library" ? "搜索篇名或笔名" : "搜索展厅内容"}
-              className="min-h-11 min-w-0 flex-1 border-0 bg-transparent text-[15px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus-visible:outline-none!"
               autoFocus
             />
-            {search[channel] && (
-              <button
-                type="button"
-                aria-label="清除搜索"
-                className="ps-pressable grid min-h-11 min-w-11 shrink-0 place-items-center rounded-[5px] text-[var(--ink-muted)] hover:bg-[var(--bg-whisper)]"
-                onClick={() => {
-                  setChannelSearch("");
-                  searchInput.current?.focus();
-                }}
-              >
-                <Icon name="x" size={16} />
-              </button>
-            )}
           </div>
         )}
         {channel === "salon" && (

@@ -25,6 +25,7 @@ type Props = {
 };
 
 async function fontReady(node: HTMLElement, font: ReadingFontPreset | null) {
+  if (font) await ensureFace(font);
   const { fontSize, fontFamily } = getComputedStyle(node);
   // A loaded fallback must never stand in for a removed local face.
   const custom = font?.source === "custom";
@@ -67,7 +68,6 @@ export function FontComparison({
     void Promise.all([
       fontReady(currentText.current, current),
       fontReady(trialText.current, trial),
-      ensureFace(trial),
     ]).then(
       ([currentReady, trialReady]) => {
         if (active) setStatus(currentReady && trialReady ? "ready" : "error");
@@ -87,7 +87,7 @@ export function FontComparison({
         {status === "loading"
           ? "正在载入字体"
           : status === "error"
-            ? "字体载入失败或缺少常用中文字形，请重新选择"
+            ? "字体载入失败，请重新选择"
             : same
               ? "请试用其他字体"
               : null}
@@ -97,7 +97,7 @@ export function FontComparison({
         style={{ gridTemplateColumns: "repeat(2,minmax(0,1fr))" }}
       >
         {[
-          { label: "当前字体", font: current, ref: currentText },
+          { label: current ? "当前字体" : "默认字体示例", font: current, ref: currentText },
           { label: "试用字体", font: trial, ref: trialText },
         ].map(({ label, font, ref }) => (
           <div key={label} className="grid min-w-0 grid-rows-[auto_1fr] gap-1">

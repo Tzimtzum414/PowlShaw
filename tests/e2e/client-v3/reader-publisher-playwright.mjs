@@ -91,15 +91,22 @@ try {
             key: "c1",
             title: "固定页",
             wordCount: 3,
-            paragraphs: [{ index: 0, id: "page", text: "固定页" }],
+            paragraphs: ["容器内的首段", "同一容器的下一段"].map((text, index) => ({
+              text,
+              index,
+              id: "page" + index,
+            })),
             html: "",
             publisher: {
               ...publisher,
               layout: {
-                canvas: { width: 800, height: 1000 },
-                paragraphs: {
-                  0: { styleId: "s1", box: { x: 80, y: 150, width: 600, height: 200 } },
+                fixedFlow: {
+                  canvas: { width: 800, height: 1000 },
+                  containers: [
+                    { start: 0, endExclusive: 2, box: { x: 80, y: 150, width: 600, height: 200 } },
+                  ],
                 },
+                paragraphs: { 0: { styleId: "s1" }, 1: { styleId: "s1" } },
               },
             },
           },
@@ -231,6 +238,14 @@ try {
       rect.width <= width &&
         rect.height <= height &&
         Math.abs(rect.width / rect.height - 0.8) < 0.01,
+    );
+    const lines = await page
+      .locator(".publisher-flow .reader-paragraph p")
+      .evaluateAll((nodes) => nodes.map((el) => el.getBoundingClientRect().toJSON()));
+    assert.equal(lines.length, 2);
+    assert.ok(
+      lines[0].height > 0 && lines[1].top >= lines[0].bottom - 0.5,
+      "fixed page paragraphs must flow inside the same box",
     );
     await page.keyboard.press("ArrowLeft");
     await installed(1);

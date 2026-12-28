@@ -95,11 +95,13 @@ function Overlay({
       toolbar.dataset.placement = placement;
       toolbar.style.width = width + "px";
       toolbar.style.maxHeight = (compact ? Math.min(52, maxHeight) : maxHeight) + "px";
+      toolbar.toggleAttribute("data-no-arrow", compact || placement === "side");
       toolbar.style.setProperty("--arrow-x", arrowOffsetX + "px");
       origin.style.left = x + "px";
       origin.style.top = y + "px";
       toolbar.style.setProperty("--dock-x", x + "px");
       toolbar.style.setProperty("--dock-y", y + "px");
+      window.dispatchEvent(new Event("ps-selection-position"));
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(measure);

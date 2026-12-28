@@ -103,6 +103,12 @@ try {
     };
     const [x, y] = await coords();
     await click(x, y);
+    await page.locator(".reader-top").waitFor();
+    assert.equal(await page.locator("dialog[open]").count(), 0);
+    await click(x, y);
+    await page.locator(".reader-top").waitFor({ state: "hidden" });
+    await click(x, y);
+    await click(x, y);
     const lightbox = page.getByRole("dialog", { name: "插图灯箱" });
     await lightbox.waitFor();
     await lightbox.getByRole("button", { name: "放大" }).click();
@@ -128,10 +134,8 @@ try {
             : [],
         });
       await pinch("touchStart", 40);
-      await pinch("touchEnd", 0);
       await lightbox.waitFor();
-      await pinch("touchStart", 40);
-      await pinch("touchMove", 75);
+      await pinch("touchMove", 92);
       await pinch("touchEnd", 0);
       await page.waitForFunction(
         () =>

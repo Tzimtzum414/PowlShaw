@@ -10,7 +10,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
-import { EmptyPlate, Icon, OfflineBanner } from "@/components/primitives";
+import { EmptyPlate, SearchField, OfflineBanner } from "@/components/primitives";
 import { isTauriRuntime, useBackHandler } from "@/ports/client-port";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
 import type {
@@ -641,36 +641,21 @@ export function BookshelfView({
         <>
           {searchOpen ? (
             <div className="mb-3">
-              <div className="flex min-h-[44px] items-center gap-2 border-b border-[var(--border-hair)] bg-transparent px-1">
+              <div>
                 <label className="sr-only" htmlFor="shelf-search">
                   搜索书架
                 </label>
-                <Icon name="search" size={20} className="text-[var(--ink-muted)]" />
-                <input
-                  ref={searchRef}
+                <SearchField
+                  inputRef={searchRef}
+                  onExit={closeSearch}
                   id="shelf-search"
                   aria-keyshortcuts="/"
-                  type="search"
                   aria-label="筛选书名、作者或简介"
                   value={query}
-                  onChange={(event) => changeSearch({ ...search, query: event.target.value })}
+                  onValueChange={(query) => changeSearch({ ...search, query })}
                   placeholder="搜索书架…"
-                  className="ps-ui-label [&::-webkit-search-cancel-button]:hidden min-h-[44px] min-w-[44px] flex-1 rounded-[5px] border-0 bg-transparent px-1 text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-primary)]"
                   autoFocus
                 />
-                {query && (
-                  <button
-                    type="button"
-                    className="ps-touch-btn"
-                    aria-label="清空搜索"
-                    onClick={() => {
-                      changeSearch({ ...search, query: "" });
-                      searchRef.current?.focus();
-                    }}
-                  >
-                    <Icon name="x" size={20} />
-                  </button>
-                )}
               </div>
               <div className="-mx-1 flex min-w-0 flex-nowrap gap-x-3 overflow-x-auto overscroll-x-contain p-1 empty:hidden [&>select]:shrink-0 [&>select]:basis-auto">
                 <button

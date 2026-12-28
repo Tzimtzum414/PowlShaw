@@ -24,7 +24,7 @@ import { segmentInlineFootnotes, verifiedFootnotes } from "./InlineNote";
 import type { ExcerptSourceAccess } from "./ExcerptAndLightbox";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { ReaderOverlayHost } from "./ReaderOverlayHost";
-import { hasHandles } from "./selectionGeometry";
+import type { SelectionMenuStatus } from "@/ports/client-port";
 import { MarkColorPicker } from "./MarkColorPicker";
 import { SelectionDock } from "./SelectionDock";
 import { BUBBLE_BODY_MAX_LENGTH, NoteQuickEditor, noteCapabilities } from "./NoteQuickEditor";
@@ -54,8 +54,17 @@ async function syncSelectionMenu() {
       desiredMenu = null;
       if (confirmedSuppression === request.suppressed) continue;
       try {
-        await request.notify(request.suppressed);
-        confirmedSuppression = request.sequence === menuSequence ? request.suppressed : undefined;
+        let installed = true;
+        const diagnose = (status: SelectionMenuStatus) => {
+          installed =
+            status.installed &&
+            !status.pending &&
+            !status.error &&
+            status.enabled === request.suppressed;
+        };
+        await request.notify(request.suppressed, diagnose);
+        confirmedSuppression =
+          installed && request.sequence === menuSequence ? request.suppressed : undefined;
       } catch {
         confirmedSuppression = undefined;
       }
@@ -82,9 +91,17 @@ export function useReaderSelectionMenu(
     let disposed = false;
     const windows = nativePlatform() === "desktop" && desktopOs() === "windows";
     const prose = ".reader-track, .ps-work-leaf";
-    const touchSelection = () => {
+    const editable =
+      'input,textarea,select,[role="textbox"],[contenteditable]:not([contenteditable="false"])';
+    let inProse = false;
+    const textSelection = () => {
       const selection = window.getSelection();
-      if (!hasHandles(reader.dataset.selectionPointer ?? "") || !selection || selection.isCollapsed)
+      if (
+        !selection ||
+        selection.isCollapsed ||
+        selection.anchorNode?.parentElement?.closest(editable) ||
+        selection.focusNode?.parentElement?.closest(editable)
+      )
         return false;
       const source = selection.anchorNode?.parentElement?.closest(prose);
       return !!source && reader.contains(source) && source.contains(selection.focusNode);
@@ -109,17 +126,32 @@ export function useReaderSelectionMenu(
         ? library === reader && (!focusedModal || focusedModal === reader)
         : !library && !document.querySelector(modal);
       const suppressSelectionMenu =
-        foreground && ownsReader && !editableFocused && (!windows || touchSelection());
+        foreground && ownsReader && !editableFocused && (!windows || inProse || textSelection());
       if (!suppressSelectionMenu) release(force);
       else {
         selectionMenuOwner = reader;
         requestSuppression(true, notify, force);
       }
     };
-    const onFocusChange = () => sync();
+    const onFocusChange = (event?: Event) => {
+      const target = event?.type === "focusin" ? event.target : null;
+      if (
+        windows &&
+        target instanceof Element &&
+        !target.closest(prose) &&
+        !target.closest(".ps-selection-overlay")
+      )
+        inProse = false;
+      sync();
+    };
     const pointer = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Element) || target.closest(".ps-selection-overlay")) return;
+      inProse = reader.contains(target) && !!target.closest(prose) && !target.closest(editable);
+      if (windows && !inProse) {
+        release();
+        return;
+      }
       reader.dataset.selectionPointer =
         target.closest(prose) && event.button === 0 ? event.pointerType : "mouse";
       if (windows) sync();
@@ -135,14 +167,12 @@ export function useReaderSelectionMenu(
         windows &&
         event.target instanceof Element &&
         event.target.closest(prose) &&
-        !event.target.closest("input,textarea,[contenteditable]") &&
-        touchSelection() &&
-        "pointerType" in event &&
-        hasHandles(String(event.pointerType))
+        !event.target.closest(editable) &&
+        textSelection()
       )
         event.preventDefault();
     };
-    reader.addEventListener("pointerdown", pointer, true);
+    document.addEventListener("pointerdown", pointer, true);
     reader.addEventListener("contextmenu", context);
     document.addEventListener("keydown", keyboard, true);
     if (windows) document.addEventListener("selectionchange", onFocusChange);
@@ -168,7 +198,7 @@ export function useReaderSelectionMenu(
     window.addEventListener("ps-reader-rebind", resume);
     return () => {
       disposed = true;
-      reader.removeEventListener("pointerdown", pointer, true);
+      document.removeEventListener("pointerdown", pointer, true);
       reader.removeEventListener("contextmenu", context);
       document.removeEventListener("keydown", keyboard, true);
       document.removeEventListener("selectionchange", onFocusChange);

@@ -104,6 +104,7 @@ export function useLibraryPages(
         : 1;
       if (spread && count === 1) viewport.dataset.balanced = "true";
       total = count;
+      content.dispatchEvent(new Event("ps-reader-layout"));
       setPages(count);
       pageRatio.current = null;
       if (paged) {

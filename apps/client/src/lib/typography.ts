@@ -1,4 +1,6 @@
 import {
+  activeBookTypography,
+  typographyScales,
   DEFAULT_READER_TYPOGRAPHY_V2,
   mergeReaderTypography,
   mergeTypographyOverrides,
@@ -55,6 +57,7 @@ export function projectTypography(p: Prefs, v: ReaderTypographyV2): Prefs {
   };
 }
 export function resolveTypography(global: Prefs, book?: BookTypographyOverride | null) {
+  book = activeBookTypography(book ?? null);
   const v = typographyValue(global);
   return projectTypography(
     book
@@ -135,5 +138,32 @@ export function delayedSave() {
         flush();
       };
     },
+  };
+}
+
+export function storedTypography(input: Prefs): Prefs {
+  // Keep sparse fields for the publisher cascade. Project legacy mirrors only.
+  return { ...resolveTypography(input), typographyV2: input.typographyV2 ?? { version: 2 } };
+}
+export function publisherEdits(global: Prefs, stored?: BookTypographyOverride | null) {
+  const active = activeBookTypography(stored ?? null);
+  const edits = global.typographyV2 ?? { version: 2 as const };
+  const legacy: TypographyOverride = { version: 2 };
+  if (global.fontSizePx !== typographyScales.size[3]) legacy.font = { size: global.fontSizePx };
+  if (global.lineHeight !== typographyScales.lineHeight[3])
+    legacy.paragraph = { lineHeight: global.lineHeight };
+  if (global.writingDirection === "vertical-rl")
+    legacy.layout = { writingDirection: "vertical-rl" };
+  const fields = mergeTypographyOverrides(legacy, edits);
+  return active ? mergeTypographyOverrides(fields, bookFields(active)) : fields;
+}
+export function quickMargins(
+  margins: ReaderTypographyV2["layout"]["margins"],
+  left: number,
+  linked: boolean,
+) {
+  return {
+    left,
+    right: linked ? left : Math.max(0, Math.min(160, margins.right + left - margins.left)),
   };
 }

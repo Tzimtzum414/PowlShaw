@@ -30,7 +30,7 @@ import {
   type InterfacePaper,
 } from "@/lib/v3-tokens";
 import { readingPoint } from "./reading-progress";
-import type { ChapterRequest } from "./book-window";
+import { validChapter, type ChapterRequest } from "./book-window";
 import type {
   CustomReadingFont,
   FontBatchImportResult,
@@ -164,13 +164,17 @@ export interface UnifiedReaderViewProps {
   readonly initialChapterIndex?: number;
   readonly initialLocation?: ReaderLocation | null;
   readonly jumpRequest?: (ReaderLocation & { readonly nonce: number }) | null;
+  readonly publisherEdits?: ReaderTypographyPrefs["typographyV2"];
+  readonly globalPrefs?: ReaderTypographyPrefs;
+  readonly publisherStatus?: ReaderChapter["publisherStatus"];
+  readonly onResetBookTypography?: () => void;
   readonly bookTypographyOverride?: BookTypographyOverride | null;
   readonly onUpdateBookTypography?: (patch: BookTypographyPatch | null) => Promise<void> | void;
   readonly bookTypographyError?: string | null;
   readonly onReselectOriginal?: () => Promise<void>;
   readonly onActiveBookId?: (bookId: string) => void;
   readonly onDrawerBlockingChange?: (blocked: boolean) => void;
-  readonly onSelectionMenuSuppressed?: (suppressed: boolean) => void;
+  readonly onSelectionMenuSuppressed?: import("@/ports/client-port").ClientPort["setSelectionMenuSuppressed"];
   readonly initialParagraphIndex?: number;
   readonly onLoadChapter?: (request: ChapterRequest) => Promise<ReaderChapter | undefined>;
   readonly onChapterChange?: (chapterIndex: number) => void;
@@ -296,7 +300,12 @@ type Overlay =
   | SidePanel
   | "typography"
   | "finis"
-  | { src: string; alt: string; initialScale?: number }
+  | {
+      src: string;
+      alt: string;
+      initialScale?: number;
+      gesture?: import("./ReaderNavigation").ImagePinch;
+    }
   | { excerpt: ReaderExcerptTarget };
 const emptyPages: readonly ReaderChapter[] = [];
 
@@ -317,47 +326,19 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   // The shell supplies the effective preferences, including pending book edits.
   const { book, isDark } = reader;
   const comic = book.format === "CBZ" || book.format === "ZIP";
-  const sourceChapters = useMemo(
-    () => (comic ? reader.chapters : reader.chapters.map(withDisplayParagraphs)),
-    [comic, reader.chapters],
-  );
-  const [hydratedChapters, setHydratedChapters] = useState<ReadonlyMap<string, ReaderChapter>>(
-    () => new Map(),
-  );
+  // BookWindow publishes a new snapshot after every load, including eviction.
   const chapters = useMemo(
     () =>
-      sourceChapters.map((entry) =>
-        entry.deferred ? (hydratedChapters.get(entry.key) ?? entry) : entry,
-      ),
-    [hydratedChapters, sourceChapters],
+      reader.chapters.map((entry) => {
+        const live = validChapter(entry);
+        return comic ? live : withDisplayParagraphs(live);
+      }),
+    [comic, reader.chapters],
   );
-  const pendingHydration = useRef(new Map<number, Promise<ReaderChapter | undefined>>());
   const hydrateChapter = useEffectEvent(async (index: number) => {
-    const existing = pendingHydration.current.get(index);
-    if (existing) return existing;
-    const promise = (async () => {
-      const ready = await reader.onLoadChapter?.(index);
-      if (ready) {
-        const display = comic ? ready : withDisplayParagraphs(ready);
-        setHydratedChapters((current) => {
-          const next = new Map(current);
-          next.set(display.key, display);
-          return next;
-        });
-        return display;
-      }
-      return undefined;
-    })();
-    pendingHydration.current.set(index, promise);
-    void promise.then(
-      () => {
-        if (pendingHydration.current.get(index) === promise) pendingHydration.current.delete(index);
-      },
-      () => {
-        if (pendingHydration.current.get(index) === promise) pendingHydration.current.delete(index);
-      },
-    );
-    return promise;
+    const ready = await reader.onLoadChapter?.(index);
+    if (!ready || ready.windowInvalidated?.aborted) return;
+    return comic ? ready : withDisplayParagraphs(ready);
   });
   const custom =
     reader.customFonts?.length || reader.prefs.fontKey.length === 32 ? use(loadTypography()) : null;
@@ -427,7 +408,12 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const chapter = chapters[ordinal]!;
   const prefs = useMemo(() => {
     const p = reader.prefs;
-    if (p.typographyV2?.layout?.writingDirection !== "publisher") return p;
+    const direction = reader.publisherEdits?.layout?.writingDirection;
+    if (
+      (direction && direction !== "publisher") ||
+      p.typographyV2?.font?.publisherMode === "uniform"
+    )
+      return p;
     const publisher = chapter.publisher;
     const first =
       publisher &&
@@ -441,7 +427,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           ? ("vertical-rl" as const)
           : ("horizontal" as const),
     };
-  }, [reader.prefs, chapter.publisher]);
+  }, [reader.prefs, reader.publisherEdits, chapter.publisher]);
   const [chapterLoad, setChapterLoad] = useState<{
     key: string;
     status: "idle" | "loading" | "failed" | "ready";
@@ -566,10 +552,9 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     palette.sheet,
     !isDark,
     prefs.immersiveHideStatusBar,
-    (immersiveHideStatusBar) => reader.onUpdatePrefs({ immersiveHideStatusBar }),
     reader.onNotify,
   );
-  const display = useReaderDisplay(chrome, prefs.showHeaderFooterMeta);
+  const display = useReaderDisplay(chrome);
   const minutes = useReadingMinutes();
   const controls = {
     ...reader,
@@ -618,7 +603,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const [pinRequested, setPinRequested] = useState(false);
   const canPin = useCanPinReaderPane(surface) && !comic;
   const pinned = !!side && pinRequested && canPin;
-  const [readingFocus, setReadingFocus] = useLocalChoice("ps_v3_reading_focus", focusModes, "hint");
+  const [readingFocus, setReadingFocus] = useLocalChoice("ps_v3_reading_focus", focusModes, "off");
   const [restMinutes, setRestMinutes] = useState<ReadingRestMinutes>(0);
   const [footnoteOpen, setFootnoteOpen] = useState(false);
   const [typePage, setTypePage] = useState<TypographyPage>("main");
@@ -934,15 +919,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     if (!adjacent?.deferred) return false;
     try {
       const ready = await reader.onLoadChapter({ from: chapter.index, prefetch: delta });
-      if (ready) {
-        const display = comic ? ready : withDisplayParagraphs(ready);
-        setHydratedChapters((current) => {
-          const next = new Map(current);
-          next.set(display.key, display);
-          return next;
-        });
-      }
-      return !!ready;
+      return !!ready && !ready.windowInvalidated?.aborted;
     } catch {
       return false;
     }
@@ -998,12 +975,12 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       if (!comic && (next === ordinal || target.landing === "chapter-end" || target.atEnd))
         checkpoint();
     }
-    if (!entry.deferred) return display(entry);
+    if (!entry.deferred && !entry.windowInvalidated?.aborted) return display(entry);
     if (!reader.onLoadChapter) return;
     loadingChapter.current = ticket;
     void hydrateChapter(entry.index)
       .then((ready) => {
-        if (ready && surface.current) display(ready);
+        if (ready && !ready.windowInvalidated?.aborted && surface.current) display(ready);
         else if (navigation.current === ticket) queue.reset();
       })
       .catch(() => {
@@ -1133,7 +1110,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   }
   const image = panel && typeof panel === "object" && "src" in panel ? panel : null;
   const inputs = useReaderInputs({
-    zoomImage: (src, alt) => open({ src, alt, initialScale: 2 }),
+    zoomImage: (src, alt, gesture) =>
+      open({ src, alt, ...(gesture ? { gesture } : { initialScale: 2 }) }),
     rtl: comic ? direction === "rtl" : prefs.writingDirection === "vertical-rl",
     blocked,
     swipe: comic
@@ -1300,7 +1278,9 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           goBack={() => {
             if (previous) navigate(previous, "back");
           }}
-          jump={(chapterIndex) => jump({ chapterIndex })}
+          jump={(chapterIndex, chapterFraction) =>
+            navigate({ chapterIndex, chapterFraction }, "jump")
+          }
           step={(delta) => (layout.fitWidth ? turn(delta) : step(delta, true))}
           canStep={[
             (layout.fitWidth && layout.pan.up) || (before !== undefined && before >= 0),

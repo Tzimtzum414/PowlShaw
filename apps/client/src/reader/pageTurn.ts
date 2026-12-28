@@ -46,6 +46,10 @@ export function createTurnQueue(perform: (delta: TurnDirection) => TurnResult) {
   }
   return {
     push(delta: TurnDirection) {
+      if (pending.length >= 2) {
+        if (pending.at(-1) !== delta) pending.pop();
+        return;
+      }
       pending.push(delta);
       if (active && active !== "chapter") active.playbackRate = 3;
       drain();

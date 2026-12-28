@@ -1112,9 +1112,19 @@ export function ImageLightbox({
   src,
   alt,
   initialScale = 1,
+  gesture,
   onClose,
-}: Readonly<{ src: string | null; alt?: string; initialScale?: number; onClose: () => void }>) {
+}: Readonly<{
+  src: string | null;
+  alt?: string;
+  initialScale?: number;
+  gesture?: import("./ReaderNavigation").ImagePinch;
+  onClose: () => void;
+}>) {
   const [scale, setScale] = useState(initialScale);
+  useLayoutEffect(() => gesture?.subscribe(setScale), [gesture]);
+  const tap = useRef<{ x: number; y: number; time: number } | null>(null);
+  const down = useRef<{ x: number; y: number } | null>(null);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const pinch = useRef<{ distance: number; scale: number } | null>(null);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
@@ -1191,6 +1201,8 @@ export function ImageLightbox({
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || pointers.current.size >= 2) return;
     event.currentTarget.setPointerCapture(event.pointerId);
+    down.current = pointers.current.size ? null : { x: event.clientX, y: event.clientY };
+    if (!down.current) tap.current = null;
     pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.current.size === 2) {
       dragRef.current = null;
@@ -1223,6 +1235,23 @@ export function ImageLightbox({
     );
   };
   const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (
+      down.current &&
+      event.type === "pointerup" &&
+      event.pointerType !== "mouse" &&
+      Math.hypot(event.clientX - down.current.x, event.clientY - down.current.y) < 12
+    ) {
+      const last = tap.current;
+      if (
+        last &&
+        event.timeStamp - last.time < 300 &&
+        Math.hypot(last.x - event.clientX, last.y - event.clientY) < 24
+      ) {
+        tap.current = null;
+        onClose();
+      } else tap.current = { x: event.clientX, y: event.clientY, time: event.timeStamp };
+    }
+    down.current = null;
     pointers.current.delete(event.pointerId);
     if (pointers.current.size < 2) pinch.current = null;
     if (dragRef.current?.pointerId !== event.pointerId) return;
@@ -1292,9 +1321,7 @@ export function ImageLightbox({
         onLostPointerCapture={onPointerUp}
         className="flex flex-1 touch-none items-center justify-center overflow-hidden p-4"
         onWheel={onWheel}
-        onDoubleClick={() => {
-          updateScale(scale > 1 ? 1 : 2);
-        }}
+        onDoubleClick={onClose}
       >
         <img
           ref={imageRef}

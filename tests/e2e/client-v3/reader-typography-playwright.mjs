@@ -123,8 +123,13 @@ try {
     }
     await open();
     const button = (name) => page.getByRole("button", { name, exact: true });
-    const input = (name) => page.getByRole("spinbutton", { name, exact: true });
+    const nameOnly = (name) => name.split(" ")[0];
+    const numeric = (name) =>
+      page.getByRole("button", { name: new RegExp("^" + nameOnly(name) + "，当前值") });
+    const input = (name) =>
+      page.getByRole("spinbutton", { name: nameOnly(name) + "精确值", exact: true });
     const edit = async (name, value) => {
+      await numeric(name).click();
       const el = input(name);
       await el.fill(value);
       await el.press("Enter");
@@ -141,9 +146,8 @@ try {
       features: [{ name: "prefers-reduced-transparency", value: "no-preference" }],
     });
     const guide = page.locator(".reader-canvas[data-guide-axis]");
-    await guide.waitFor();
-    await page.screenshot({ path: join(tmpdir(), "ps2e-guide-" + width + ".png") });
-    assert.equal(await guide.evaluate((el) => getComputedStyle(el, "::before").width), "2px");
+    assert.equal(await guide.count(), 0);
+    await page.locator('.reader-track[data-reading-focus="off"]').waitFor();
     await page.mouse.click(width / 2, 420);
     const filter = (locator) =>
       page
@@ -161,9 +165,9 @@ try {
     if (width !== 360) await button("浅米").click();
     if (width === 1280) {
       for (const [name, rgb] of [
-        ["暖白", "rgb(255, 254, 251)"],
-        ["浅米", "rgb(255, 248, 233)"],
-        ["浅棕", "rgb(241, 228, 214)"],
+        ["暖白", "rgb(253, 249, 242)"],
+        ["浅米", "rgb(251, 243, 231)"],
+        ["浅棕", "rgb(244, 231, 219)"],
       ]) {
         const paper = drawer.locator(".reader-paper").filter({ hasText: name });
         assert.equal(await paper.evaluate((el) => getComputedStyle(el).backgroundColor), rgb);
@@ -176,9 +180,18 @@ try {
     await button("阅读显示与操作").click();
     const focus = page.getByRole("group", { name: "当前段引导" });
     assert.equal(
-      await focus.getByRole("button", { name: "轻提示" }).getAttribute("aria-pressed"),
+      await focus.getByRole("button", { name: "关闭" }).getAttribute("aria-pressed"),
       "true",
     );
+    await focus.getByRole("button", { name: "轻提示" }).click();
+    await button("返回排版与纸色").click();
+    await button("关闭排版与纸色").click();
+    await guide.waitFor();
+    assert.equal(await guide.evaluate((el) => getComputedStyle(el, "::before").width), "1px");
+    await page.screenshot({ path: join(tmpdir(), "ps2e-guide-" + width + ".png") });
+    await page.mouse.click(width / 2, 420);
+    await button("排版").click();
+    await button("阅读显示与操作").click();
     await focus.getByRole("button", { name: "关闭" }).click();
     await guide.waitFor({ state: "detached" });
     await focus.getByRole("button", { name: "柔和高亮" }).click();
@@ -193,9 +206,9 @@ try {
     await button(width < 640 ? "详细排版" : "页边距与栏距").click();
     await page.getByRole("switch", { name: "左右联动" }).click();
     await edit("左页边距 px", "160");
-    assert.equal(await input("右页边距 px").inputValue(), "160");
+    assert.equal(await numeric("右页边距").textContent(), "160");
     await button("重置页边距组").click();
-    assert.equal(await input("右页边距 px").inputValue(), "26");
+    assert.equal(await numeric("右页边距").textContent(), "26");
     await page.getByRole("switch", { name: "左右联动" }).click();
     const chooseGroup = async (name) => {
       if (width >= 640) {
@@ -205,6 +218,7 @@ try {
     };
     await chooseGroup("字体与段落");
     await edit("字号 px", "28.5");
+    await numeric("字号").click();
     await input("字号 px").press("ArrowUp");
     await input("字号 px").press("Enter");
     await edit("段后距 em", "1.35");
@@ -221,13 +235,16 @@ try {
     assert.ok(layout[0] >= layout[1] - 1, JSON.stringify(layout));
     await page.screenshot({ path: join(tmpdir(), "wp04-" + width + ".png") });
     await button("返回排版与纸色").click();
-    await page.getByRole("switch", { name: "只对本书生效" }).click();
+    const scope = page.locator(".reader-scope");
+    await scope.click();
+    const enable = page.getByRole("switch", { name: "启用本书独立排版" });
+    await enable.click();
     await button(width < 640 ? "详细排版" : "页边距与栏距").click();
     await edit("右页边距 px", "109");
     await chooseGroup("字体与段落");
     await edit("行高", "2.15");
-    await button("重置行高").click();
-    assert.equal(await input("行高").inputValue(), "1.85");
+    await button("重置段落组").click();
+    assert.equal(await numeric("行高").textContent(), "1.85");
     await button("返回排版与纸色").click();
     const saved = await page.evaluate(() =>
       Object.entries(localStorage)
@@ -235,16 +252,27 @@ try {
         .map(([, v]) => JSON.parse(v)),
     );
     assert.deepEqual(saved, [{ version: 2, layout: { margins: { right: 109 } } }]);
-    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
+    const margin = () =>
+      page
+        .locator(".reader-canvas")
+        .evaluate((el) => getComputedStyle(el).getPropertyValue("--type-right").trim());
+    await scope.click();
+    assert.equal(await margin(), "109px");
+    await enable.click();
+    assert.equal(await margin(), "26px");
+    await enable.click();
+    assert.equal(await margin(), "109px");
     await button("恢复全局排版").click();
-    await page.waitForFunction(() =>
-      Object.entries(localStorage).some(
-        ([key, value]) =>
-          key.startsWith("ps_v3_typography.v2:") && value === JSON.stringify({ version: 2 }),
-      ),
+    await page.waitForFunction(
+      () => !Object.keys(localStorage).some((key) => key.startsWith("ps_v3_typography.v2:")),
     );
-    assert.equal(await input("左页边距 px").inputValue(), "74");
-    assert.equal(await input("右页边距 px").inputValue(), "26");
+    assert.equal(await margin(), "26px");
+    await button("撤销").click();
+    assert.equal(await margin(), "109px");
+    await button("恢复全局排版").click();
+    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
+    assert.equal(await numeric("左页边距").textContent(), "74");
+    assert.equal(await numeric("右页边距").textContent(), "26");
     await button("返回排版与纸色").click();
     await page.getByRole("button", { name: /^字体 / }).click();
     await page.locator(".reader-font").filter({ hasText: "系统黑体" }).click();
@@ -263,10 +291,7 @@ try {
       await page.getByRole("searchbox").fill("Arial");
       await page.locator(".local-results button").first().click();
       await button("使用这款本机字体").click();
-      await page
-        .locator(".local-fonts [role=status]")
-        .filter({ hasText: "缺少常用中文字形" })
-        .waitFor();
+      await button("仍然使用").waitFor();
     }
     await page.getByRole("searchbox").fill("simsun");
     await page.locator(".local-results button").first().click();

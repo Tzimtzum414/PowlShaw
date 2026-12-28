@@ -16,6 +16,20 @@ type QueuedForeground = {
   resolve: (chapter: ReaderChapter | undefined) => void;
 };
 
+export function validChapter(entry: ReaderChapter): ReaderChapter {
+  return entry.windowInvalidated?.aborted ? placeholder(entry) : entry;
+}
+function boundChapter(view: ReaderWindow, chapter: ReaderChapter): ReaderChapter {
+  const generation = view.windowGeneration;
+  if (
+    chapter.windowInvalidated?.aborted ||
+    (generation && chapter.windowGeneration && generation !== chapter.windowGeneration)
+  )
+    throw new Error("Chapter window expired");
+  return generation && !chapter.windowGeneration
+    ? { ...chapter, windowGeneration: generation }
+    : chapter;
+}
 function placeholder(entry: Pick<ReaderChapter, "index" | "title" | "key">): ReaderChapter {
   return {
     index: entry.index,
@@ -45,6 +59,7 @@ export class BookWindow {
     private readonly port: Port,
     private readonly bookId: string,
   ) {}
+  publisherStatus: ReaderWindow["publisherStatus"];
   get chapters() {
     return this.entries;
   }
@@ -74,7 +89,14 @@ export class BookWindow {
       this.release(result.windowId);
       return false;
     }
-    const bodies = result.chapters;
+    let bodies;
+    try {
+      bodies = result.chapters?.map((ch) => boundChapter(result, ch));
+    } catch (error) {
+      this.release(result.windowId);
+      throw error;
+    }
+    this.publisherStatus = result.publisherStatus ?? bodies?.[0]?.publisherStatus;
     const opening = bodies?.[0];
     if (!opening) {
       if (!result.toc?.length) {
@@ -97,7 +119,7 @@ export class BookWindow {
         throw new Error("Chapter directory changed");
       }
     } else {
-      this.entries = bodies;
+      this.entries = bodies ?? [];
     }
     return true;
   }
@@ -117,6 +139,8 @@ export class BookWindow {
 
   load(request: ChapterRequest): Promise<ReaderChapter | undefined> {
     if (this.closed) return Promise.resolve(undefined);
+    if (this.entries.some((ch) => ch.windowInvalidated?.aborted))
+      this.entries = this.entries.map(validChapter);
     if (typeof request !== "number") {
       if (request.from !== this.activeIndex) return Promise.resolve(undefined);
       const ordinal = this.entries.findIndex((entry) => entry.index === request.from);
@@ -200,7 +224,14 @@ export class BookWindow {
       this.release(result.windowId);
       return;
     }
-    const body = result.chapters?.[0];
+    const raw = result.chapters?.[0];
+    let body;
+    try {
+      body = raw && boundChapter(result, raw);
+    } catch (error) {
+      this.release(result.windowId);
+      throw error;
+    }
     if (!body || body.index !== index || body.key !== entry.key) {
       this.release(result.windowId);
       throw new Error("Chapter directory changed");

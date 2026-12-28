@@ -98,8 +98,13 @@ export function createReaderChrome(port: Bridge, platform: ReturnType<typeof nat
       sessions.delete(root);
       if (active) return sync(true);
     },
-    resume(root: HTMLElement) {
-      if (owner() === root) return sync(true);
+    resume(root: HTMLElement, explicit = false) {
+      if (owner() === root) return sync(explicit || platform === "android" || platform === "ios");
+    },
+    async inspect(root: HTMLElement) {
+      const id = current;
+      const actual = await read();
+      if (owner() === root && id === current) sessions.get(root)?.report(actual);
     },
     owns: (root: HTMLElement) => root === owner(),
   };
@@ -112,7 +117,6 @@ export function useReaderChrome(
   surfaceHex: string,
   isDarkIcons: boolean,
   hideStatusBar: boolean,
-  saveStatusBar: (hidden: boolean) => void,
   notify: (message: string) => void,
 ) {
   const browser = (controller?.platform ?? "browser") === "browser";
@@ -120,30 +124,50 @@ export function useReaderChrome(
   // Older desktop builds used the mobile switch. Keep its value as a
   // migration default, but never sync window preferences to phones.
   const [windowMode, chooseMode] = useLocalChoice(
-    "ps_v3_reader_fullscreen",
+    fullscreen ? "ps_v3_reader_fullscreen" : "ps_v3_reader_hide_status",
     ["on", "off", "legacy"] as const,
     "legacy",
   );
-  const preferred = fullscreen && windowMode !== "legacy" ? windowMode === "on" : hideStatusBar;
+  const preferred = windowMode === "legacy" ? hideStatusBar : windowMode === "on";
+  // Migrate once. Later BYOS refreshes cannot change this device's window state.
+  useLayoutEffect(() => {
+    if (windowMode === "legacy") chooseMode(preferred ? "on" : "off");
+  }, [windowMode, chooseMode, preferred]);
   const available = !browser || !!document.fullscreenEnabled;
   const [effective, report] = useState<boolean | null>(null);
+  const [pending, setPending] = useState(!browser);
   useLayoutEffect(() => {
     const root = surface.current!;
     const changed = () => {
       if (browser) report(document.fullscreenElement === root);
     };
+    let timer = 0;
+    let background = false;
     const resume = () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        background = true;
+        return;
+      }
       changed();
-      void controller?.resume(root);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!controller?.owns(root) || document.hidden || browser) return;
+        if (background) {
+          background = false;
+          void controller.resume(root);
+        } else void controller.inspect(root);
+      }, 150);
     };
     changed();
     document.addEventListener("fullscreenchange", changed);
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("pageshow", resume);
     window.addEventListener("focus", resume);
+    window.addEventListener("resize", resume);
     window.screen.orientation?.addEventListener?.("change", resume);
     return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("resize", resume);
       document.removeEventListener("fullscreenchange", changed);
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("pageshow", resume);
@@ -155,7 +179,20 @@ export function useReaderChrome(
     };
   }, [browser, controller, surface]);
   useLayoutEffect(() => {
-    void controller?.acquire(surface.current!, { surfaceHex, isDarkIcons, preferred, report });
+    let alive = true;
+    const acquired = controller?.acquire(surface.current!, {
+      surfaceHex,
+      isDarkIcons,
+      preferred,
+      report,
+    });
+    if (!browser && acquired)
+      void acquired.finally(() => {
+        if (alive) setPending(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [surface, controller, surfaceHex, isDarkIcons, preferred]);
 
   // This function is only called directly from a user activation. A system
@@ -164,28 +201,38 @@ export function useReaderChrome(
     const root = surface.current;
     if (!root || (controller && !controller.owns(root))) return;
     if (!browser) {
-      void controller?.resume(root);
+      setPending(true);
+      try {
+        await controller?.resume(root, true);
+      } finally {
+        setPending(false);
+      }
       return;
     }
+    setPending(true);
     try {
       if (enable && document.fullscreenElement !== root) await root.requestFullscreen();
       if (!enable && document.fullscreenElement === root) await document.exitFullscreen();
     } catch {
       if (root.isConnected) notify(enable ? "无法进入全屏，请重试" : "无法退出全屏，请重试");
     } finally {
+      setPending(false);
       if (root === surface.current) report(document.fullscreenElement === root);
     }
   }
   return {
     preferred,
     effective,
+    pending,
     available,
     fullscreen,
     setPreferred(enable: boolean) {
-      if (!fullscreen) {
-        saveStatusBar(enable);
+      if (pending || !available) return;
+      if (enable === preferred) {
+        void request(enable);
         return;
       }
+      setPending(true);
       chooseMode(enable ? "on" : "off");
       if (browser) void request(enable);
     },
@@ -197,7 +244,7 @@ export function useReaderChrome(
           ? "尚未全屏，点此重试"
           : "仍在全屏，点此退出"
         : "重新应用状态栏设置",
-    retry: preferred !== effective && (preferred || effective === true),
+    retry: !pending && preferred !== effective && (preferred || effective === true),
   };
 }
 

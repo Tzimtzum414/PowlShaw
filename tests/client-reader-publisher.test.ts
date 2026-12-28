@@ -150,3 +150,35 @@ describe("publisher presentation", () => {
     });
   });
 });
+
+it("positions a fixed container once and leaves all child paragraphs in normal flow", () => {
+  const ch = fixture();
+  const layout = ch.publisher!.layout;
+  layout.canvas = { width: 720, height: 960 };
+  const box = { x: 30, y: 55, width: 540 };
+  layout.fixedFlow = { canvas: layout.canvas, containers: [{ start: 0, endExclusive: 4, box }] };
+  for (const row of Object.values(layout.paragraphs)) row.box = box;
+  const shown = publisherPresentation(ch, "preserve")!;
+  expect(shown.containers).toEqual([
+    { start: 0, endExclusive: 4, style: { left: 30, top: 55, width: 540 } },
+  ]);
+  for (const row of shown.paragraphs.values()) expect(row.container.position).toBeUndefined();
+});
+it("applies explicit fields to paragraphs and runs while retaining publisher emphasis", () => {
+  const shown = publisherPresentation(fixture(), "preserve", {
+    version: 2,
+    font: { size: 18 },
+    layout: { writingDirection: "horizontal" },
+    paragraph: { textAlign: "left", firstLineIndent: 1, letterSpacing: 0.1 },
+  })!;
+  const letter = shown.paragraphs.get(1)!;
+  expect(letter.line.fontSize).toBeUndefined();
+  expect(letter.runs[0]?.css.fontSize).toBeUndefined();
+  expect(letter.runs[0]?.css.textEmphasisStyle).toBe("dot");
+  expect(shown.paragraphs.get(2)?.line.writingMode).toBeUndefined();
+  expect(shown.paragraphs.get(3)?.line).toMatchObject({
+    textAlign: "left",
+    textIndent: "var(--type-indent)",
+    letterSpacing: "var(--type-letter)",
+  });
+});

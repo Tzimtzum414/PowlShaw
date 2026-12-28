@@ -168,7 +168,7 @@ interface InputOptions extends ReaderScope {
   motion: () => ReaderViewport["motion"];
   back: () => void;
   toggle: () => void;
-  zoomImage: (src: string, alt: string) => void;
+  zoomImage: (src: string, alt: string, gesture?: ImagePinch) => void;
   search?: () => void;
   bookmark?: () => void;
   dismissSelection: () => boolean;
@@ -201,6 +201,54 @@ function ownsScroll(target: Element | null) {
   return false;
 }
 
+export type ImagePinch = { subscribe: (setScale: (value: number) => void) => () => void };
+// Capture on the window during the hand-off. Both pointers still belong to
+// the original page, even if the lazy lightbox mounts several frames later.
+export function beginImagePinch(
+  first: { id: number; x: number; y: number },
+  second: ReactPointerEvent,
+): ImagePinch {
+  const points = new Map([
+    [first.id, { x: first.x, y: first.y }],
+    [second.pointerId, { x: second.clientX, y: second.clientY }],
+  ]);
+  const distance = () => {
+    const [a, b] = points.values();
+    return Math.hypot(a!.x - b!.x, a!.y - b!.y);
+  };
+  const start = Math.max(1, distance());
+  let scale = 1;
+  let publish: ((value: number) => void) | undefined;
+  const controller = new AbortController();
+  const options = { capture: true, signal: controller.signal };
+  const stop = () => controller.abort();
+  const end = (e: PointerEvent) => {
+    if (points.has(e.pointerId)) stop();
+  };
+  window.addEventListener(
+    "pointermove",
+    (event) => {
+      if (!points.has(event.pointerId)) return;
+      points.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      scale = Math.max(1, Math.min(5, distance() / start));
+      publish?.(scale);
+    },
+    options,
+  );
+  window.addEventListener("pointerup", end, options);
+  window.addEventListener("pointercancel", end, options);
+  window.addEventListener("blur", stop, { signal: controller.signal });
+  window.addEventListener("pagehide", stop, options);
+  return {
+    subscribe(listener) {
+      publish = listener;
+      listener(scale);
+      return () => {
+        publish = undefined;
+      };
+    },
+  };
+}
 function imageTarget(target: Element) {
   return target.closest<HTMLElement>("[data-reader-image]");
 }
@@ -288,9 +336,9 @@ export function useReaderInputs(options: InputOptions) {
       clear();
     };
   }, [active, blocked, swipe, rtl, cancelTap]);
-  function zoom(image: HTMLElement) {
+  function zoom(image: HTMLElement, gesture?: ImagePinch) {
     const img = image instanceof HTMLImageElement ? image : image.querySelector("img");
-    if (img && img.isConnected) options.zoomImage(img.currentSrc || img.src, img.alt);
+    if (img && img.isConnected) options.zoomImage(img.currentSrc || img.src, img.alt, gesture);
   }
   function tapImage(image: HTMLElement, stage: HTMLElement, x: number, y: number) {
     const previous = pendingTap.current;
@@ -305,9 +353,8 @@ export function useReaderInputs(options: InputOptions) {
       pendingTap.current = null;
       if (!image.isConnected || window.getSelection()?.isCollapsed === false) return;
       if (delta) turn(delta);
-      else if (image.dataset.readerImage === "comic") toggle();
-      else image.click();
-    }, 220);
+      else toggle();
+    }, 280);
     pendingTap.current = { timer, image, x, y };
   }
   useEffect(() => {
@@ -434,17 +481,20 @@ export function useReaderInputs(options: InputOptions) {
           if (drag.state === "TextSelection" || drag.state === "ImageZoom") return;
           drag.state = "ImageZoom";
           drag.preview?.reset();
-          if (drag.image && window.getSelection()?.isCollapsed !== false) zoom(drag.image);
+          if (drag.image && window.getSelection()?.isCollapsed !== false) {
+            suppressClick.current = performance.now() + 500;
+            zoom(drag.image, beginImagePinch(drag, e));
+          }
         }
         return;
       }
       suppressClick.current = 0;
       pointer.current = null;
-      if (!swipe || (e.pointerType === "mouse" && !image)) return;
+      if (!image && (!swipe || e.pointerType === "mouse")) return;
       const control = target.closest(interactive);
       const state = gestureStart(
         window.getSelection()?.isCollapsed === false,
-        (!!control && control !== image) || ownsScroll(target),
+        (!!control && control !== image) || (!image && ownsScroll(target)),
         false,
       );
       if (state === "InteractiveControl") return;
@@ -474,6 +524,7 @@ export function useReaderInputs(options: InputOptions) {
         e.clientY - drag.y,
         window.getSelection()?.isCollapsed === false,
       );
+      if (!swipe && drag.state === "PageDrag") drag.state = "NativeScroll";
       if (drag.state !== "TapCandidate") cancelTap();
       if (drag.state !== "PageDrag") {
         if (previous === "PageDrag") drag.preview?.reset();
@@ -520,7 +571,6 @@ export function useReaderInputs(options: InputOptions) {
         consume();
         return;
       }
-      if (!swipe || ownsScroll(target)) return;
       consume();
       tapImage(image, e.currentTarget, e.clientX, e.clientY);
     },

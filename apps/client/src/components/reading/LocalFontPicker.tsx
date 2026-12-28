@@ -2,14 +2,53 @@ import "../../styles/reader-controls.css";
 import { useEffect, useRef, useState } from "react";
 import {
   browseFonts,
-  chooseFace,
+  previewFace,
+  fontCoverage,
+  faceFamily,
   filterFaces,
   weightOf,
   type LocalFace,
 } from "../../lib/local-fonts";
-import { getClientPort } from "@/ports/client-port";
+import { getClientPort, nativePlatform } from "@/ports/client-port";
 import type { ReadingFontPreset } from "../../lib/v3-tokens";
 
+function usePreview(face?: LocalFace) {
+  const [preview, setPreview] = useState<{
+    face: LocalFace;
+    value?: Awaited<ReturnType<typeof previewFace>>;
+  }>();
+  useEffect(() => {
+    if (!face) return;
+    let active = true;
+    let release: (() => void) | undefined;
+    void previewFace(face).then(
+      (value) => {
+        if (!active) {
+          value.release();
+          return;
+        }
+        release = value.release;
+        setPreview({ face, value });
+      },
+      () => {
+        if (active) setPreview({ face });
+      },
+    );
+    return () => {
+      active = false;
+      release?.();
+    };
+  }, [face]);
+  return preview?.face === face ? preview : undefined;
+}
+function PreviewText({ face, text }: { face: LocalFace; text: string }) {
+  const preview = usePreview(face);
+  return (
+    <span style={{ fontFamily: preview?.value?.font.cssFamily, fontWeight: weightOf(face) }}>
+      {preview?.value ? text : preview ? "字体无法载入" : "正在载入…"}
+    </span>
+  );
+}
 function FaceRow({
   face,
   text,
@@ -35,19 +74,7 @@ function FaceRow({
       <span className="ps-ui-label">
         {face.fullName} · {weightOf(face)}
       </span>
-      <span
-        style={
-          visible
-            ? {
-                fontFamily: JSON.stringify(face.family),
-                fontWeight: weightOf(face),
-                fontStyle: /italic|oblique/i.test(face.style) ? "italic" : "normal",
-              }
-            : undefined
-        }
-      >
-        {visible ? text : ""}
-      </span>
+      {visible && <PreviewText face={face} text={text} />}
     </button>
   );
 }
@@ -68,6 +95,8 @@ export function LocalFontPicker({
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [trial, setTrial] = useState<LocalFace>();
+  const preview = usePreview(trial);
+  const [warning, setWarning] = useState<LocalFace>();
   const generation = useRef(0);
   useEffect(
     () => () => {
@@ -79,16 +108,31 @@ export function LocalFontPicker({
   async function run(face?: LocalFace) {
     const id = ++generation.current;
     setBusy(true);
-    setStatus(face ? "正在检查中文字形…" : "正在读取字体列表…");
+    setStatus(face ? "正在检查样句字形…" : "正在读取字体列表…");
     try {
       if (face) {
         const valid = onStart?.();
-        const font = await chooseFace(face);
+        if (!preview?.value || preview.face !== face) throw new Error("字体无法载入");
+        const { font, save } = preview.value;
+        const grade = await fontCoverage(document, faceFamily(font), text);
+        if (generation.current !== id) return;
+        if (grade !== "full" && warning !== face) {
+          setWarning(face);
+          setStatus(
+            grade === "unknown"
+              ? "无法确认样句字形是否完整。"
+              : grade === "missing"
+                ? "样句中的文字可能需要其他字体补齐。"
+                : "部分字形将由其他字体补齐。",
+          );
+          return;
+        }
         if (valid && !valid()) {
           setStatus("");
           return;
         }
         if (generation.current !== id) return;
+        save();
         onSelect(font, weightOf(face));
         setStatus("已选择 " + font.label);
         setTrial(undefined);
@@ -110,6 +154,11 @@ export function LocalFontPicker({
       if (generation.current === id) setBusy(false);
     }
   }
+  if (
+    ["android", "ios"].includes(nativePlatform()) ||
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  )
+    return null;
   return (
     <section className="local-fonts" aria-label="本机字体">
       <button type="button" disabled={busy} onClick={() => void run()}>
@@ -141,7 +190,7 @@ export function LocalFontPicker({
             <>
               <div className="local-comparison">
                 <div>
-                  <span className="ps-ui-label">当前字体</span>
+                  <span className="ps-ui-label">{current ? "当前字体" : "默认字体示例"}</span>
                   <p style={{ fontFamily: current?.cssFamily ?? "var(--font-body-serif)" }}>
                     {text}
                   </p>
@@ -150,17 +199,20 @@ export function LocalFontPicker({
                   <span className="ps-ui-label">{trial.fullName}</span>
                   <p
                     style={{
-                      fontFamily: JSON.stringify(trial.family),
+                      fontFamily: preview?.value?.font.cssFamily,
                       fontWeight: weightOf(trial),
-                      fontStyle: /italic|oblique/i.test(trial.style) ? "italic" : "normal",
                     }}
                   >
-                    {text}
+                    {preview?.value ? text : preview ? "字体无法载入" : "正在载入…"}
                   </p>
                 </div>
               </div>
-              <button type="button" disabled={busy} onClick={() => void run(trial)}>
-                使用这款本机字体
+              <button
+                type="button"
+                disabled={busy || !preview?.value}
+                onClick={() => void run(trial)}
+              >
+                {warning === trial ? "仍然使用" : "使用这款本机字体"}
               </button>
             </>
           )}
@@ -173,6 +225,7 @@ export function LocalFontPicker({
                 text={text}
                 disabled={busy}
                 choose={() => {
+                  setWarning(undefined);
                   setTrial(face);
                   setStatus("");
                 }}

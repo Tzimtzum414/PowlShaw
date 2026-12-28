@@ -88,7 +88,6 @@ export function useReadingFocus(
     let timer = 0;
     function clear() {
       current?.removeAttribute("data-focused");
-      current?.removeAttribute("data-guide-short");
       current = null;
       canvas?.removeAttribute("data-guide-axis");
     }
@@ -137,15 +136,13 @@ export function useReadingFocus(
       canvas.style.setProperty("--guide-length", length + "px");
       canvas.dataset.guideAxis = vertical ? "vertical" : "horizontal";
       node.dataset.focused = "true";
-      if (node.getClientRects().length === 1 && (vertical ? rect.width : rect.height) <= height * 5)
-        node.dataset.guideShort = "true";
     };
     const queue = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(locate, 180);
+      cancelAnimationFrame(timer);
+      timer = requestAnimationFrame(locate);
     };
     const move = () => {
-      if (!paused()) canvas.removeAttribute("data-guide-axis");
+      if (track.dataset.turning && !paused()) canvas.removeAttribute("data-guide-axis");
       picked = null;
       queue();
     };
@@ -169,11 +166,13 @@ export function useReadingFocus(
     changes.observe(track, { attributes: true, attributeFilter: ["style", "data-turning"] });
     viewport.addEventListener("scroll", move, { passive: true });
     track.addEventListener("pointerdown", choose);
+    track.addEventListener("ps-reader-layout", queue);
     track.addEventListener(turnSettled, queue);
     document.addEventListener("selectionchange", queue);
     queue();
     return () => {
-      window.clearTimeout(timer);
+      cancelAnimationFrame(timer);
+      track.removeEventListener("ps-reader-layout", queue);
       resume.current = () => {};
       paragraphs.disconnect();
       resize.disconnect();

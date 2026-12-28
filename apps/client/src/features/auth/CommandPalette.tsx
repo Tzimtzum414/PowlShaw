@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Icon, WarmDialog } from "@/components/primitives";
+import { SearchField, WarmDialog } from "@/components/primitives";
 import { formatShortcut } from "@/ports/client-port";
 import type { ReaderHighlightMark, SearchHit, ShelfBook } from "@/ports/types";
 import {
@@ -46,9 +46,6 @@ export interface CommandPaletteProps {
     readonly status: ReaderHighlightMark["anchorState"];
   }) => void;
 }
-
-const fieldClass =
-  "ps-ui-label min-h-11 min-w-0 flex-1 border-0 bg-transparent px-2 text-[15px] [&::-webkit-search-cancel-button]:hidden";
 
 function HighlightedText({ text, term }: Readonly<{ text: string; term: string }>) {
   const cleanTerm = term.trim();
@@ -361,39 +358,25 @@ export function CommandPalette({
           activate(activeResult);
         }}
       >
-        <Icon name="search" size={20} />
         <label className="sr-only" htmlFor="powlshaw-command-query">
           全局搜索
         </label>
-        <input
+        <SearchField
+          onExit={onClose}
           aria-keyshortcuts="Control+k Meta+k"
           id="powlshaw-command-query"
-          ref={inputRef}
-          type="search"
+          inputRef={inputRef}
           value={query}
-          onChange={(event) => {
-            if (composing.current) setQuery(event.target.value);
-            else updateQuery(event.target.value);
-          }}
+          onValueChange={updateQuery}
           onCompositionStart={() => {
             composing.current = true;
             setIme(true);
           }}
-          onCompositionEnd={(event) => {
+          onCompositionEnd={() => {
             composing.current = false;
             setIme(false);
-            updateQuery(event.currentTarget.value);
           }}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || composing.current || event.key === "Process") {
-              event.stopPropagation();
-              return;
-            }
-            if (event.key === "Escape") {
-              event.preventDefault();
-              onClose();
-              return;
-            }
             if (event.key === "ArrowDown" && flatResults.length) {
               event.preventDefault();
               move(1);
@@ -411,22 +394,8 @@ export function CommandPalette({
           aria-expanded={flatResults.length > 0}
           role="combobox"
           placeholder="搜索书籍、正文或笔记…"
-          className={fieldClass}
           autoFocus
         />
-        {query && (
-          <button
-            className="ps-touch-btn"
-            type="button"
-            aria-label="清空搜索"
-            onClick={() => {
-              updateQuery("");
-              inputRef.current?.focus();
-            }}
-          >
-            <Icon name="x" size={20} />
-          </button>
-        )}
         <button type="button" className="sr-only focus:not-sr-only" onClick={onClose}>
           关闭搜索
         </button>

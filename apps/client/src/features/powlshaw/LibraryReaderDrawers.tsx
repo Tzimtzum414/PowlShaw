@@ -1,3 +1,4 @@
+import { SearchField } from "@/components/primitives";
 import { DisplayOptions, type ReaderDisplay } from "@/reader/ReaderDisplay";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -95,9 +96,11 @@ export function ChapterEnd({
 }
 
 function ChapterSearch({
+  onExit,
   article,
   onMatch,
 }: {
+  onExit: () => void;
   article: React.RefObject<HTMLElement | null>;
   onMatch: (range: Range) => void;
 }) {
@@ -151,14 +154,13 @@ function ChapterSearch({
   }, [article, query]);
   return (
     <div className="ps-work-list">
-      <input
-        type="search"
-        className="w-full min-h-11 border-b border-[var(--border-control)] bg-transparent"
+      <SearchField
+        onExit={onExit}
         aria-label="搜索本章"
         placeholder="搜索本章"
         value={query}
-        onChange={(e) => {
-          setQuery(e.currentTarget.value);
+        onValueChange={(value) => {
+          setQuery(value);
           setMatches([]);
           setPending(true);
         }}
@@ -236,7 +238,7 @@ export function LibraryReaderDrawers({
       scrimLight
       maxHeightClass={panel === "related" ? "reader-preview-sheet" : "max-h-[85dvh]"}
     >
-      {panel === "search" && <ChapterSearch article={article} onMatch={onMatch} />}
+      {panel === "search" && <ChapterSearch article={article} onMatch={onMatch} onExit={onClose} />}
       {panel === "toc" && returnPoint && (
         <header className="flex flex-wrap items-center gap-x-3 border-b border-[var(--border-hair)] pb-2">
           <p className="ps-ui-label min-w-0 flex-[1_1_12rem] whitespace-normal [overflow-wrap:anywhere]">

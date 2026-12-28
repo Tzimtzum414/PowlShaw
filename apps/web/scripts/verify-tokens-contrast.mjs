@@ -607,7 +607,7 @@ function readClientRules(css, systemDark) {
   return rules;
 }
 
-function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
+function auditV3Contrast({ shellCss, readerCss, editorialCss, clientCss }, web, issues) {
   const systemDark = new Map();
   const shell = readClientRules(shellCss, systemDark);
   const reader = readClientRules(readerCss);
@@ -623,6 +623,44 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
     if (ratio < min)
       issues.push(`[v3] ${label}: ${ratio.toFixed(3)}:1 < ${min}:1 (${color} on ${bg})`);
   };
+  const hud = readClientRules(clientCss).get(".reader-hud");
+  const track = hud?.["--range-track"]?.match(/^var\((--[\w-]+)\)$/)?.[1];
+  if (
+    !track ||
+    !clientCss.includes("var(--range-track, var(--border-control))") ||
+    !shellCss.includes("var(--bg-sheet) 92%, transparent")
+  )
+    issues.push("[v3] Missing HUD track or mist binding");
+  const day = DAY_READING_PAPERS;
+  for (const [i, p] of day.entries()) {
+    const a = toOklab(p.sheet);
+    for (const other of day.slice(i + 1)) {
+      const b = toOklab(other.sheet);
+      const delta = Math.hypot(a.l - b.l, a.a - b.a, a.b - b.b);
+      assertions++;
+      if (delta < 0.016)
+        issues.push(`[v3] ${p.key}/${other.key} OKLab distance ${delta.toFixed(5)} < 0.016`);
+    }
+  }
+  for (const keys of [
+    ["gallery", "washi", "porcelain", "warm", "sepia"],
+    ["dawn", "sage", "mist"],
+  ]) {
+    for (const [index, key] of keys.slice(1).entries()) {
+      const brighter = keys[index];
+      const light = (k) => toOklab(day.find((p) => p.key === k).sheet).l;
+      assertions++;
+      if (light(brighter) <= light(key)) issues.push("[v3] Reading paper order " + key);
+      if (key === "washi" || key === "porcelain")
+        for (const surface of ["sheet", "page", "whisper"]) {
+          const shellLight = (k) =>
+            toOklab(INTERFACE_PAPERS.find((p) => p.key === k).day[surface]).l;
+          assertions++;
+          if (shellLight(brighter) <= shellLight(key))
+            issues.push("[v3] Shell paper order " + key + " " + surface);
+        }
+    }
+  }
   function checkSurface(label, tokens, bg) {
     for (const role of [
       "--ink-primary",
@@ -877,6 +915,13 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
         );
         for (const opacity of [0.92, 0.94, 0.96]) {
           const composed = formatHex(alphaOver(sheet, opacity, isDark ? "#ffffff" : "#000000"));
+          if (opacity === 0.92 && track) {
+            check(label + " HUD unfilled track", tokens[track], composed, 3);
+            const fill = hud?.["--range-fill"]?.match(/^var\((--[\w-]+)\)$/)?.[1];
+            if (!fill || !clientCss.includes("var(--range-fill, var(--accent-vermilion))"))
+              issues.push("[v3] Missing HUD fill");
+            else check(label + " HUD filled track", tokens[fill], composed, 3);
+          }
           check(label + " " + opacity + " panel", palette.ink1, composed);
           check(label + " " + opacity + " ring", palette.ink1, composed, 3);
         }
@@ -888,8 +933,11 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
           "#0000FF",
           "#95B7C9",
           sheet,
+          ...HIGHLIGHT_SWATCHES.map((p) => (isDark ? p.nightHex : p.dayHex)),
         ]) {
-          const { hue, stroke, check: tick } = customMarkPaint(color, palette);
+          const { hue, stroke, check: tick, fill } = customMarkPaint(color, palette);
+          check(label + " library " + color + " body", palette.ink1, fill);
+          check(label + " library " + color + " quote", palette.ink2, fill);
           const bg = mixOklabOnBackdrop(hue, parseFloat(actual), sheet);
           check(label + " " + color + " custom fill", palette.ink1, bg);
           check(label + " " + color + " custom line", stroke, sheet, 3);
@@ -1580,7 +1628,16 @@ export async function verifyTokensContrast() {
   const running = mobile.running.summary();
   const totalContrast = contrastChecks + matrixAssertions + running.assertions;
   const legacyAssertions = totalContrast + mobile.paletteChecks;
-  const v3 = auditV3Contrast({ shellCss, readerCss, editorialCss }, rules, issues);
+  const v3 = auditV3Contrast(
+    {
+      shellCss,
+      readerCss,
+      editorialCss,
+      clientCss: await preload(join(clientRoot, "styles/v3-client.css")),
+    },
+    rules,
+    issues,
+  );
   const totalAssertions = legacyAssertions + v3.assertions;
   if (
     contrastChecks < 1118 ||

@@ -22,7 +22,7 @@ try {
       "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
     ].find((p) => p && existsSync(p)),
   });
-  for (const width of [360, 390, 768, 1280]) {
+  for (const width of [1920, 360, 390, 768, 1280]) {
     const page = await browser.newPage({
       viewport: { width, height: width === 360 ? 800 : 844 },
       hasTouch: width < 640,
@@ -38,7 +38,13 @@ try {
         interfacePaper: "washi",
         paperMist: true,
       });
-      put("typography", { fontSizePx: 18, pageTurnMode: "none", showHeaderFooterMeta: true });
+      put("typography", {
+        fontSizePx: 18,
+        pageTurnMode: "none",
+        showHeaderFooterMeta: true,
+      });
+      if (width === 1920)
+        put("typography.v2", { version: 2, font: { size: 48 }, layout: { columns: "double" } });
       const chapters = [
         "第一章  清晨的渡口",
         "第二章  " + "潮声从海堤那边传来".repeat(10),
@@ -116,8 +122,37 @@ try {
     };
     await frame.waitFor();
     await page.locator(".reader-folio").waitFor();
+    if (width === 1920) {
+      await page.locator(".reader-frame[data-manual-spread][data-spread]").waitFor();
+      const metrics = await page
+        .locator(".reader-track")
+        .evaluate((el) => ({ width: el.clientWidth, size: getComputedStyle(el).fontSize }));
+      assert.equal(metrics.size, "48px");
+      assert.ok(metrics.width > 1440);
+      await page.setViewportSize({ width: 1280, height: 844 });
+      await page.locator(".reader-frame[data-columns-narrow]").waitFor();
+      assert.deepEqual(errors, []);
+      console.log(width, "48px manual double column and narrow fallback", metrics);
+      await page.close();
+      continue;
+    }
     await shot("reading");
+    const beforeHud = await frame.boundingBox();
     await center();
+    assert.deepEqual(await frame.boundingBox(), beforeHud);
+    const heading = await page.locator(".reader-chapter-title").first().boundingBox();
+    const header = await hud.boundingBox();
+    assert.ok(heading.y >= header.y + header.height);
+    assert.equal(await hud.locator(".ps-tabular").count(), 0);
+    const progress = page.getByRole("slider", { name: "全书进度" });
+    assert.equal(
+      await progress.evaluate((el) => el.style.getPropertyValue("--range-pct")),
+      (await progress.inputValue()) + "%",
+    );
+    assert.equal(
+      await page.locator(".reader-scrubber-percent").textContent(),
+      (await progress.inputValue()) + "%",
+    );
     await shot("hud");
     for (const [selector, height] of [
       [".reader-top", 52],
@@ -133,6 +168,10 @@ try {
       await button("添加书签").focus();
       await page.waitForTimeout(3200);
       assert.ok(await hud.isVisible());
+      await page.keyboard.press("ArrowUp");
+      await page.locator(".reader-stage").focus();
+      await hud.waitFor({ state: "hidden", timeout: 4300 });
+      await center();
       await button("搜索").click();
       const search = page.getByPlaceholder("搜索本书…");
       await search.waitFor();

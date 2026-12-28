@@ -85,9 +85,10 @@ export function selectedLocalFont(key: string) {
   }
 }
 export function sampleSentence(paragraphs?: readonly ReaderParagraph[]) {
-  const first = paragraphs
-    ?.find((p) => !p.hasHeimu && !p.text.includes("[黑幕]") && p.text.trim())
-    ?.text.trim();
+  const visible = paragraphs?.filter(
+    (p) => !p.hasHeimu && !p.text.includes("[黑幕]") && p.text.trim(),
+  );
+  const first = (visible?.find((p) => p.text.length >= 12) ?? visible?.[0])?.text.trim();
   return (
     first?.split(/(?<=[。！？!?])|\n/u)[0]?.slice(0, 96) ||
     "雨停了。她问：“第 12 页的那句话，你还记得吗？”"
@@ -122,16 +123,39 @@ function register(doc: Document, key: string, face: LocalFace) {
 
 // FontFaceSet.check also succeeds when the OS silently supplies missing glyphs.
 // Use two different bundled CJK fallbacks. A covered glyph is independent of the fallback.
-export async function coversChinese(doc: Document, family: string) {
-  const sample = "中文阅读的书人国";
-  const a = '"Source Han Serif SC"',
-    b = '"GenRyuMin"';
+export function glyphSample(text: string) {
+  return [...new Set(Array.from(text).filter((ch) => /\p{L}/u.test(ch)))].slice(0, 24).join("");
+}
+export type FontCoverage = "full" | "partial" | "missing" | "unknown";
+const coverageCache = new WeakMap<Document, Map<string, Promise<FontCoverage>>>();
+export function fontCoverage(doc: Document, family: string, text: string) {
+  const sample = glyphSample(text) || "漢字かな繁體阅读Aa";
+  const cache = coverageCache.get(doc) ?? new Map<string, Promise<FontCoverage>>();
+  coverageCache.set(doc, cache);
+  const key = JSON.stringify([family, sample]);
+  const prior = cache.get(key);
+  if (prior) return prior;
+  if (cache.size >= 128) cache.delete(cache.keys().next().value!);
+  const pending = measureCoverage(doc, family, sample).catch(() => {
+    cache.delete(key);
+    return "unknown" as const;
+  });
+  cache.set(key, pending);
+  return pending;
+}
+async function measureCoverage(
+  doc: Document,
+  family: string,
+  sample: string,
+): Promise<FontCoverage> {
+  const a = '"Source Han Serif SC",serif',
+    b = '"GenRyuMin",monospace';
   await Promise.all([a, b].map((name) => doc.fonts.load("36px " + name, sample)));
   const canvas = doc.createElement("canvas");
   canvas.width = 48;
   canvas.height = 48;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return false;
+  if (!ctx) return "unknown";
   function pixels(font: string, ch: string) {
     ctx!.clearRect(0, 0, 48, 48);
     ctx!.font = "36px " + font;
@@ -150,19 +174,25 @@ export async function coversChinese(doc: Document, family: string) {
     checked++;
     if (same(family + "," + a, family + "," + b, ch)) covered++;
   }
-  return checked >= 2 && covered / checked >= 0.75;
+  return !checked ? "unknown" : covered === checked ? "full" : covered ? "partial" : "missing";
 }
 
-export const missingFont = "字体不可用或缺少常用中文字形，已使用默认字体。原选择已保留。";
+export const missingFont = "字体不可用，已使用默认字体。原选择已保留。";
 export async function ensureFace(font: ReadingFontPreset, doc = document) {
   const item = selectedLocalFont(font.key);
-  if (item) await register(doc, font.key, item.face);
-  else if (font.source !== "custom") return;
-  const family = font.cssFamily.replace(/,\s*var\(--font-body-serif\)$/, "");
-  const result = await doc.fonts.load("18px " + family, "中文");
-  if (!result.length || !(await coversChinese(doc, family))) throw new Error(missingFont);
+  if (item) {
+    await register(doc, font.key, item.face);
+    return;
+  }
+  if (font.source !== "custom") return;
+  const faces = await doc.fonts.load("18px " + faceFamily(font));
+  if (!faces.length) throw new Error(missingFont);
 }
-export async function chooseFace(f: LocalFace) {
+export function faceFamily(font: ReadingFontPreset) {
+  return font.cssFamily.replace(/,\s*var\(--font-body-serif\)$/, "");
+}
+const previews = new Map<string, number>();
+export async function previewFace(f: LocalFace) {
   if (!validFace(f)) throw new Error("字体名称无效");
   const { family, fullName, style, postscriptName } = f;
   const data = {
@@ -179,12 +209,30 @@ export async function chooseFace(f: LocalFace) {
   const key = Array.from(new Uint8Array(digest, 0, 16), (n) =>
     n.toString(16).padStart(2, "0"),
   ).join("");
-  await register(document, key, data);
+  const loaded = await register(document, key, data);
   const font = preset(key, data);
-  if (!(await coversChinese(document, '"PSLocal_' + key + '"')))
-    throw new Error("缺少常用中文字形，请选择其他字体。");
-  localStorage.setItem(prefix + key, JSON.stringify(data));
-  return font;
+  previews.set(key, (previews.get(key) ?? 0) + 1);
+  let released = false;
+  return {
+    font,
+    save() {
+      localStorage.setItem(prefix + key, JSON.stringify(data));
+    },
+    release() {
+      if (released) return;
+      released = true;
+      const remaining = (previews.get(key) ?? 1) - 1;
+      if (remaining) {
+        previews.set(key, remaining);
+        return;
+      }
+      previews.delete(key);
+      if (!selectedLocalFont(key)) {
+        document.fonts.delete(loaded);
+        registered.get(document)?.delete(key);
+      }
+    },
+  };
 }
 
 export function useReaderFont(

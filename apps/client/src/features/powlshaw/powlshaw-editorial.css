@@ -258,7 +258,6 @@
   --border-hair: color-mix(in oklab, var(--ink-primary) 14%, transparent);
   --ps-border-card: var(--border-hair);
   --ps-border-card-strong: color-mix(in oklab, var(--ink-primary) 25%, transparent);
-  --ps-reader-scrim: color-mix(in oklab, var(--ink-primary) 10%, transparent);
   --ps-shadow-float: 0 8px 30px color-mix(in oklab, var(--ink-primary) 10%, transparent);
 }
 .ps-library-dialog {
@@ -292,9 +291,7 @@
 }
 .ps-work-frame {
   position: absolute;
-  inset: calc(
-      var(--ps-safe-top) + min(max(var(--meta-top, 0px), var(--type-top)), max(0px, 50% - 72px))
-    )
+  inset: calc(var(--ps-safe-top) + max(52px, var(--meta-top, 0px), var(--type-top)))
     calc(var(--ps-safe-right) + min(var(--type-right), max(0px, 50% - 80px)))
     calc(var(--ps-safe-bottom) + min(max(44px, var(--type-bottom)), max(0px, 50% - 72px)))
     calc(var(--ps-safe-left) + min(var(--type-left), max(0px, 50% - 80px)));
@@ -1513,6 +1510,47 @@
 }
 .ps-work-canvas .ps-work-frame[data-spread] {
   max-width: max(min(84em, 1380px), calc(36em + var(--leaf-gap)));
+}
+.ps-work-canvas .ps-work-frame[data-spread][data-manual-spread] {
+  max-width: none;
+}
+.ps-custom-dot {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+}
+.ps-custom-dot span {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--border-control);
+  color: #fff;
+  text-shadow:
+    0 0 2px #000,
+    0 0 3px #000;
+  font: 600 16px/1 var(--font-ui);
+}
+.ps-custom-dot input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.ps-custom-dot:focus-within span {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 3px;
+}
+.ps-selection-overlay[data-edge-dock] .ps-passage {
+  flex-wrap: nowrap;
+  justify-content: start;
+  overflow: auto;
 }
 .ps-work-canvas .ps-work-frame[data-spread] .ps-work-leaf {
   column-count: 2;

@@ -63,12 +63,10 @@ function Numeric({
   name,
   value,
   change,
-  reset,
 }: {
   name: Scale;
   value: number;
   change: (n: number) => void;
-  reset: () => void;
 }) {
   const id = useId();
   const [min, max, step] = typographyScales[name];
@@ -80,11 +78,7 @@ function Numeric({
   const label = labels[name];
   const [draft, setDraft] = useState<string | null>(null);
   const frame = useRef(0),
-    repeat = useRef(0),
     next = useRef(value);
-  function stop() {
-    window.clearTimeout(repeat.current);
-  }
   function flush() {
     if (frame.current) {
       cancelAnimationFrame(frame.current);
@@ -94,7 +88,6 @@ function Numeric({
   }
   useEffect(
     () => () => {
-      stop();
       cancelAnimationFrame(frame.current);
     },
     [],
@@ -112,67 +105,49 @@ function Numeric({
     flush();
     setDraft(null);
   }
-  function button(delta: 1 | -1) {
-    return (
-      <button
-        type="button"
-        aria-label={(delta === 1 ? "增加" : "减少") + label}
-        disabled={delta === 1 ? value >= max : value <= min}
-        onPointerDown={(e) => {
-          if (e.button !== 0) return;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          next.current = value;
-          const tick = () => {
-            schedule(next.current + step * delta);
-            repeat.current = window.setTimeout(tick, 85);
-          };
-          repeat.current = window.setTimeout(tick, 430);
-        }}
-        onLostPointerCapture={stop}
-        onPointerCancel={stop}
-        onPointerUp={() => {
-          stop();
-          flush();
-        }}
-        onClick={() => {
-          stop();
-          schedule(value + delta * step);
-          flush();
-        }}
-      >
-        {delta === 1 ? "＋" : "−"}
-      </button>
-    );
-  }
   return (
     <div className="type-number">
       <label htmlFor={id}>
         {label} {unit}
       </label>
-      {button(-1)}
+      {draft === null ? (
+        <button
+          type="button"
+          aria-label={label + "，当前值 " + value + "，点击输入"}
+          onClick={() => setDraft(String(value))}
+        >
+          {value}
+        </button>
+      ) : (
+        <input
+          ref={(node) => {
+            if (node && document.activeElement !== node) {
+              node.focus();
+              node.select();
+            }
+          }}
+          aria-label={label + "精确值"}
+          type="number"
+          step={step}
+          min={min}
+          max={max}
+          value={draft ?? value}
+          onChange={(e) => {
+            setDraft(e.target.value);
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") e.currentTarget.blur();
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              setDraft(null);
+            }
+          }}
+          onBlur={commit}
+        />
+      )}
       <input
         id={id}
-        type="number"
-        step={step}
-        min={min}
-        max={max}
-        value={draft ?? value}
-        onFocus={(e) => e.currentTarget.select()}
-        onChange={(e) => {
-          setDraft(e.target.value);
-          const n = e.target.valueAsNumber;
-          if (n >= min && n <= max) schedule(n);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") e.currentTarget.blur();
-        }}
-        onBlur={commit}
-      />
-      {button(1)}
-      <button type="button" aria-label={"重置" + label} onClick={reset}>
-        重置
-      </button>
-      <input
         aria-label={label + "滑杆"}
         type="range"
         min={min}
@@ -194,14 +169,17 @@ export function PreciseTypography({
   apply,
   reset,
   local,
+  linked,
+  setLinked,
 }: {
   section: "precision" | "paragraph" | "margins";
   value: ReaderTypographyV2;
   apply: (patch: TypographyOverride) => void;
   reset: (keys: TypographyField[]) => void;
   local: boolean;
+  linked: boolean;
+  setLinked: (next: boolean) => void;
 }) {
-  const [linked, setLinked] = useState(false);
   function adjust(field: TypographyField, v: unknown) {
     if (linked && (field === "left" || field === "right"))
       apply({ version: 2, layout: { margins: { left: Number(v), right: Number(v) } } });
@@ -224,9 +202,7 @@ export function PreciseTypography({
           <fieldset key={title}>
             <legend>{title}</legend>
             {title === "字体" && (
-              <p className="ps-ui-label">
-                按字体支持的字重显示，不模拟粗体。保留原书样式时优先使用书中指定的排版。
-              </p>
+              <p className="ps-ui-label">字重取决于字体支持。手动调整的项目优先于原书设置。</p>
             )}
             {title === "页边距" && (
               <>
@@ -238,13 +214,7 @@ export function PreciseTypography({
             )}
             {fields.map((field) => {
               const v = fieldValue(value, field);
-              const clear = () => reset([field]);
-              if (field === "family" || field === "publisherMode")
-                return (
-                  <button type="button" key={field} onClick={clear}>
-                    {field === "family" ? "重置字体选择" : "重置原书排版"}
-                  </button>
-                );
+              if (field === "family" || field === "publisherMode") return null;
               if (field in choices) {
                 const [label, options] = choices[field as keyof typeof choices];
                 return (
@@ -259,9 +229,6 @@ export function PreciseTypography({
                         ))}
                       </select>
                     </label>
-                    <button type="button" aria-label={"重置" + label} onClick={clear}>
-                      重置
-                    </button>
                   </div>
                 );
               }
@@ -282,18 +249,10 @@ export function PreciseTypography({
                           <option value="unlimited">不限</option>
                         </select>
                       </label>
-                      <button type="button" aria-label="重置行宽模式" onClick={clear}>
-                        重置
-                      </button>
                     </div>
                   )}
                   {typeof v === "number" && (
-                    <Numeric
-                      name={field as Scale}
-                      value={v}
-                      change={(n) => adjust(field, n)}
-                      reset={clear}
-                    />
+                    <Numeric name={field as Scale} value={v} change={(n) => adjust(field, n)} />
                   )}
                 </div>
               );
@@ -304,7 +263,7 @@ export function PreciseTypography({
           </fieldset>
         ))}
       <button type="button" onClick={() => reset(groups.flatMap(([, fields]) => fields))}>
-        {local ? "恢复全局排版" : "恢复初始排版"}
+        全部重置
       </button>
     </div>
   );

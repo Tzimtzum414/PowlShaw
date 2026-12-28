@@ -129,7 +129,7 @@ interface HudProps {
   goBack: () => void;
   leave: () => void;
   bookmark: () => void;
-  jump: (chapterIndex: number) => void;
+  jump: (chapterIndex: number, fraction: number) => void;
   step: (delta: -1 | 1) => void;
   canStep: [boolean, boolean];
 }
@@ -151,14 +151,12 @@ function ReaderScrubber({
   const pointer = useRef<number | null>(null);
   const { chapters } = reader;
   const last = chapters.length - 1;
-  const value = Math.min(last, preview ?? ordinal);
-  const pct =
-    preview === null && overallPercent !== undefined
-      ? overallPercent
-      : last > 0
-        ? (100 * value) / last
-        : (overallPercent ?? 0);
-  const progress = `${Math.round(pct)}%`;
+  const current = Number(Math.max(0, Math.min(100, overallPercent ?? 0)).toFixed(1));
+  const pct = preview ?? current;
+  const offset = (pct * chapters.length) / 100;
+  const target = comic ? Math.max(0, Math.ceil(offset) - 1) : Math.floor(offset);
+  const value = preview === null || pct === current ? ordinal : Math.min(last, target);
+  const progress = `${pct}%`;
   const chapter = chapters[value]!;
   const group = comic && comicGroup ? comicGroup(value) : [value];
   const pageLabel =
@@ -170,7 +168,7 @@ function ReaderScrubber({
     setPreview(null);
   };
   const commit = () => {
-    if (preview !== null && value !== ordinal) jump(chapter.index);
+    if (preview !== null && pct !== current) jump(chapter.index, comic ? 0 : offset - value);
     cancel();
   };
   return (
@@ -205,10 +203,11 @@ function ReaderScrubber({
         type="range"
         className="ps-range min-w-[44px] flex-1"
         min={0}
-        max={last}
-        value={value}
-        disabled={!last}
-        aria-label={comic ? "漫画进度" : "章节进度"}
+        max={100}
+        step={0.1}
+        value={pct}
+        disabled={comic && !last}
+        aria-label="全书进度"
         aria-valuetext={`${comic ? pageLabel : chapter.title} · ${progress}`}
         style={{ "--range-pct": `${pct}%` } as CSSProperties}
         onChange={(event) => setPreview(event.currentTarget.valueAsNumber)}
@@ -216,7 +215,7 @@ function ReaderScrubber({
           if (!event.isPrimary || event.button !== 0) return;
           pointer.current = event.pointerId;
           event.currentTarget.setPointerCapture(event.pointerId);
-          setPreview(ordinal);
+          setPreview(pct);
         }}
         onPointerUp={(event) => {
           if (pointer.current === event.pointerId) commit();
@@ -337,15 +336,6 @@ export function ReaderHud(props: HudProps) {
           <div className="truncate text-[15px]" title={chapter.title || book.title}>
             {chapter.title || book.title}
           </div>
-          <div className="ps-ui-label truncate text-[var(--ink-secondary)]">
-            {ordinal + 1} / {chapters.length}
-            {display.showTime && (
-              <>
-                {" "}
-                · <HudStats minutes={props.minutes} compact />
-              </>
-            )}
-          </div>
         </div>
         <button
           type="button"
@@ -393,7 +383,7 @@ export function ReaderHud(props: HudProps) {
             }}
           >
             {display.showTime && (
-              <div className="ps-ui-label pt-3 sm:hidden">
+              <div className="ps-ui-label pt-3">
                 <HudStats minutes={props.minutes} />
               </div>
             )}

@@ -32,6 +32,7 @@ try {
     page.setDefaultTimeout(6000);
     await page.addInitScript((width) => {
       const put = (key, v) => localStorage.setItem("ps_v3_" + key, JSON.stringify(v));
+      localStorage.setItem("ps_v3_reading_focus", "hint");
       localStorage.setItem("powlshaw:reader-gesture-hint-seen", "1");
       put("appearance", {
         themePreference: width === 390 ? "dark" : "light",
@@ -96,6 +97,8 @@ try {
     const shot = (name) =>
       page.screenshot({ path: join(tmpdir(), "ps2g-" + width + "-" + name + ".png") });
     await track.waitFor();
+    // Exercise the clone path with short intact paragraphs. A split block uses slide instead.
+    await page.addStyleTag({ content: ".reader-paragraph {break-inside:avoid-column}" });
     await page.evaluate(() => document.fonts.ready);
     await page.locator(".reader-canvas[data-guide-axis]").waitFor();
     const stride = await track.evaluate(
@@ -155,7 +158,7 @@ try {
             getComputedStyle(el).pointerEvents === "none" &&
             getComputedStyle(el).userSelect === "none" &&
             el.querySelectorAll(".reader-paragraph").length < 20 &&
-            !el.querySelector("[data-para-index]"),
+            !!el.querySelector("[data-para-index]"),
         ),
       );
       await touch("touchEnd");
@@ -223,6 +226,28 @@ try {
       await track.locator("#pending").evaluate((el) => el.remove());
       await key("PageUp");
       await at(1);
+      // A single paragraph split across columns must never be cloned for cover.
+      await track.evaluate((el) => {
+        const block = Array.from(el.children).find(
+          (node) => node.getBoundingClientRect().left >= innerWidth,
+        );
+        const long = document.createElement("div");
+        long.id = "split-paragraph";
+        long.className = "reader-paragraph";
+        long.style.breakInside = "auto";
+        long.textContent = "跨栏长段".repeat(600);
+        block.before(long);
+      });
+      assert.ok(
+        await track.locator("#split-paragraph").evaluate((el) => el.getClientRects().length > 1),
+      );
+      await pauseTurn("slide", 230);
+      assert.equal(await sheet.count(), 0);
+      await finish();
+      await at(2);
+      await key("PageUp");
+      await at(1);
+      await track.locator("#split-paragraph").evaluate((el) => el.remove());
     }
     await mode("平移");
     await at(1);

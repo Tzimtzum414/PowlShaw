@@ -8,10 +8,24 @@ type Geometry = { page: number; total: number; stride: number };
 export const turnSettled = "ps-turn-settled";
 export const offset = (x: number) => `translate3d(${x}px, 0, 0)`;
 
+const decoded = new WeakMap<HTMLImageElement, string>();
+function imageReady(image: HTMLImageElement) {
+  const src = image.currentSrc || image.src;
+  if (!src || !image.complete || !image.naturalWidth) return false;
+  if (!image.decode || decoded.get(image) === src) return true;
+  void image.decode().then(
+    () => {
+      if ((image.currentSrc || image.src) === src) decoded.set(image, src);
+    },
+    () => {},
+  );
+  return false;
+}
 function ready(blocks: Element[]) {
   return blocks.every((block) => {
+    if (block.getClientRects().length > 1) return false;
     const images = block instanceof HTMLImageElement ? [block] : block.getElementsByTagName("img");
-    for (const image of images) if (!image.complete || !image.naturalWidth) return false;
+    for (const image of images) if (!imageReady(image)) return false;
     return true;
   });
 }
@@ -19,6 +33,11 @@ function ready(blocks: Element[]) {
 // Reproduce only this spread, starting at the first visible block's original
 // column and line. A paragraph may have begun in the preceding column.
 function coverSheet(track: HTMLElement, shift: number) {
+  if (
+    track.querySelector(".publisher-canvas") ||
+    (track.classList.contains("ps-work-leaf") && globalThis.CSS?.highlights?.size)
+  )
+    return;
   const host = track.parentElement!;
   const box = host.getBoundingClientRect();
   const prose = track.classList.contains("ps-work-leaf")
@@ -68,11 +87,8 @@ function coverSheet(track: HTMLElement, shift: number) {
     } else copy.append(node.cloneNode(true));
   }
   sheet.append(copy);
-  for (const node of sheet.querySelectorAll(
-    "[id],[data-para-index],[data-ps-visible],[data-reader-image]",
-  )) {
+  for (const node of sheet.querySelectorAll("[id],[data-ps-visible],[data-reader-image]")) {
     node.removeAttribute("id");
-    node.removeAttribute("data-para-index");
     node.removeAttribute("data-ps-visible");
     node.removeAttribute("data-reader-image");
   }

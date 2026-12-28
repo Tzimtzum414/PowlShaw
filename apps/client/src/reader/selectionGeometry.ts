@@ -40,7 +40,13 @@ export function selectionGeometry(
   const first = column.reduce((a, r) => Math.min(a, r.top), focus.top);
   const last = column.reduce((a, r) => Math.max(a, r.bottom), focus.bottom);
   const touch = hasHandles(pointerType);
-  const gap = touch ? 96 : 10;
+  const gap = touch ? 16 : 10;
+  // A selection handle protrudes below the endpoint, never above both lines.
+  const below =
+    gap +
+    (touch && rects.some((r) => r.bottom === last && (r === rects[0] || r === rects.at(-1)))
+      ? 8
+      : 0);
   function place(x: number, y: number, placement: "top" | "bottom" | "side", compact = false) {
     return {
       x,
@@ -52,24 +58,26 @@ export function selectionGeometry(
       arrowOffsetX: clamp(center - x, 14, width - 14),
     };
   }
-  if (first - gap - height >= top) return place(x, first - gap - height, "top");
-  if (last + gap + height <= bottom) return place(x, last + gap, "bottom");
+  const aligned = center >= x + 14 && center <= x + width - 14;
+  const aboveFits = aligned && focus.top === first && first - gap - height >= top;
+  const belowFits = aligned && focus.bottom === last && last + below + height <= bottom;
+  if (aboveFits) return place(x, first - gap - height, "top");
+  if (belowFits) return place(x, last + below, "bottom");
   if (height <= maxHeight) {
     const y = clamp(mid - height / 2, top, bottom - height);
     const row = visible.filter((r) => r.bottom > y - gap && r.top < y + height + gap);
-    const sideGap = touch ? 44 : 10;
+    const sideGap = gap;
     const after = row.reduce((a, r) => Math.max(a, r.right), focus.right) + sideGap;
     const before = row.reduce((a, r) => Math.min(a, r.left), focus.left) - sideGap - width;
-    if (after + width <= right) return place(after, y, "side");
-    if (before >= left) return place(before, y, "side");
+    if (after + width <= right && after - focus.right <= 24) return place(after, y, "side");
+    if (before >= left && focus.left - before - width <= 24) return place(before, y, "side");
   }
-  // Prefer a clear edge. For a selection taller than the viewport protect
-  // the active handle and allow horizontal scrolling through the actions.
-  const upper =
-    first - top > bottom - last || (first - top === bottom - last && mid > (top + bottom) / 2);
+  const strip = Math.min(maxHeight, 52);
+  // Keep the bottom dock unless it would cover the active line and the top is clear.
+  const upper = focus.bottom > bottom - strip && first >= top + strip;
   return place(
     (left + right - width) / 2,
-    upper ? top : bottom - Math.min(maxHeight, 52),
+    upper ? top : bottom - strip,
     upper ? "top" : "bottom",
     true,
   );

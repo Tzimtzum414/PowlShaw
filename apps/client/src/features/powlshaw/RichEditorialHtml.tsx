@@ -17,7 +17,12 @@ import { ImageLightbox } from "@/reader/ExcerptAndLightbox";
 import type { WorkTarget } from "./libraryHistory";
 
 export type EditorialMedia =
-  | { src: string; alt: string; initialScale?: number }
+  | {
+      src: string;
+      alt: string;
+      initialScale?: number;
+      gesture?: import("@/reader/ReaderNavigation").ImagePinch;
+    }
   | {
       label: string;
       body: string;

@@ -38,7 +38,7 @@
 .type-number {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(0, 1fr) 44px minmax(60px, 5rem) 44px 44px;
+  grid-template-columns: minmax(0, 1fr) minmax(64px, 5rem);
   font-variant-numeric: tabular-nums;
 }
 .type-number input[type="number"] {

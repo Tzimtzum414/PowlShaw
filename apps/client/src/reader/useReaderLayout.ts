@@ -92,6 +92,7 @@ export function useReaderLayout({
   useLayoutEffect(() => {
     renderedLayout.current = layout;
     syncChapterEnd();
+    track.current?.dispatchEvent(new Event("ps-reader-layout"));
   }, [layout]);
   const anchor = useRef<ReaderPosition | null>(position);
   const direction = useRef<-1 | 1>(1);
@@ -279,6 +280,11 @@ export function useReaderLayout({
           if (captured) lastCaptured.current = captured;
           queueCapture();
         }, 180);
+      } else if (target?.chapterFraction !== undefined) {
+        const fraction = target.chapterFraction;
+        if (paged) requested = Math.min(total - 1, Math.floor(fraction * total));
+        else if (vertical) el.scrollLeft = -fraction * (el.scrollWidth - el.clientWidth);
+        else el.scrollTop = fraction * (el.scrollHeight - el.clientHeight);
       } else if (target) {
         requested = placeReaderPosition(el, target, paged ? { track: article, stride } : undefined);
       }

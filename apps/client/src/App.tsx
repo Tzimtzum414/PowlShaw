@@ -34,7 +34,8 @@ import { WishProvider } from "@/features/wishlist/WishProvider";
 import { ProgressQueue } from "@/reader/reading-progress";
 import { BookWindow } from "@/reader/book-window";
 import { useAppCommands, type OpenTarget } from "@/lib/useAppCommands";
-import { delayedSave, legacySize, resolveTypography } from "@/lib/typography";
+import { delayedSave, legacySize, publisherEdits, storedTypography } from "@/lib/typography";
+import { publisherMessages } from "./reader/publisherStyles";
 import { useBookTypography } from "@/lib/useBookTypography";
 import { useWishList } from "@/lib/useWishList";
 import type { UnifiedReaderViewProps } from "@/reader/UnifiedReaderView";
@@ -420,6 +421,9 @@ export function App() {
   const port = useMemo(() => getClientPort(), []);
   const volumeTurnBlockedRef = useRef(false);
   const savedTypography = useRef(DEFAULT_TYPOGRAPHY_PREFS);
+  const [typeSaver] = useState(delayedSave);
+  useEffect(() => typeSaver.listen(), [typeSaver]);
+  const [publisherStatus, setPublisherStatus] = useState<ReaderChapter["publisherStatus"]>();
   const typographySaveRef = useRef({ sequence: 0, readGeneration: 0, chain: Promise.resolve() });
   const appearanceSaveRef = useRef({ sequence: 0, readGeneration: 0, chain: Promise.resolve() });
   const appLockSaveRef = useRef({ readGeneration: 0, chain: Promise.resolve() });
@@ -754,6 +758,10 @@ export function App() {
     deniedLocalIds,
     notify,
   );
+  const effectivePublisherEdits = useMemo(
+    () => publisherEdits(typography, bookType.bookTypographyOverride),
+    [typography, bookType.bookTypographyOverride],
+  );
   const posts = useMemo(() => Object.values(salonByKind).flat(), [salonByKind]);
   const wishes = useWishList(port, accountGeneration, changingSession, deniedBooks, notify, {
     lobby: lobbyBooks,
@@ -1081,13 +1089,14 @@ export function App() {
   const refreshAllLocal = useCallback(
     async function reloadLocal(launch = false): Promise<void> {
       // Local preferences and the lock must not wait for session verification.
+      typeSaver.flush();
       const results = await Promise.allSettled([
         readSetting(appearanceSaveRef.current, () => port.getAppearancePrefs(), setAppearance),
         readSetting(
           typographySaveRef.current,
           () => port.getTypographyPrefs(),
           (value) => {
-            savedTypography.current = resolveTypography(value);
+            savedTypography.current = storedTypography(value);
             setTypography(savedTypography.current);
           },
         ),
@@ -1111,6 +1120,7 @@ export function App() {
       }
     },
     [
+      typeSaver,
       offerRetry,
       port,
       refreshFonts,
@@ -1919,6 +1929,10 @@ export function App() {
           chapters[0]!.index;
         reader.current = { book, chapterIndex: index, window: view };
         requests.current.delete("bubbles");
+        setPublisherStatus(view.publisherStatus);
+        setToasts((prev) =>
+          prev.filter((t) => t.id !== "import:" + book.id && t.id !== "undo-typography"),
+        );
         setOpenChapters(chapters);
         setOpenBookmarks([]);
         setOpenBubbles([]);
@@ -2194,8 +2208,6 @@ export function App() {
     }
   }
 
-  const [typeSaver] = useState(delayedSave);
-  useEffect(() => typeSaver.listen(), [typeSaver]);
   const queueTypographySave = useCallback(
     (next: ReaderTypographyPrefs) => {
       ++typographySaveRef.current.readGeneration;
@@ -2241,7 +2253,7 @@ export function App() {
   );
 
   const updateReaderPrefs = (patch: Partial<ReaderTypographyPrefs>) => {
-    const next = resolveTypography({ ...typography, ...patch });
+    const next = storedTypography({ ...typography, ...patch });
     setTypography(next);
     queueTypographySave(next);
   };
@@ -2264,7 +2276,8 @@ export function App() {
     [port],
   );
   const setSelectionMenuSuppressed = useCallback(
-    (suppressed: boolean) => port.setSelectionMenuSuppressed(suppressed),
+    (...args: Parameters<typeof port.setSelectionMenuSuppressed>) =>
+      port.setSelectionMenuSuppressed(...args),
     [port],
   );
   const commitByosConnection = useCallback(
@@ -2468,7 +2481,12 @@ export function App() {
           [notice ?? `已导入 ${imported.length} 本书`, successes].join("\n"),
         );
       } else {
-        notify(`已导入《${imported[0]!.title}》`, "success");
+        const toast: ToastItem = {
+          id: "import:" + imported[0]!.id,
+          message: `已导入《${imported[0]!.title}》`,
+          tone: "success",
+        };
+        setToasts((prev) => [...prev.filter((item) => item.id !== toast.id).slice(-2), toast]);
       }
       await Promise.all([refreshPartition(), refreshGroups()]).catch(() =>
         notify("书籍已导入，请刷新书架查看", "error"),
@@ -2980,8 +2998,30 @@ export function App() {
     ? {
         initialLocation: readerLocation(openTarget),
         jumpRequest: readerLocation(jumpRequest),
+        globalPrefs: typography,
+        publisherStatus,
+        publisherEdits: effectivePublisherEdits,
+        onResetBookTypography: () => {
+          const snapshot = bookType.bookTypographyOverride;
+          if (!snapshot) return;
+          void bookType.patchBookTypography(null, () => {
+            const toast: ToastItem = {
+              id: "undo-typography",
+              message: "已恢复全局排版",
+              actionLabel: "撤销",
+              onAction: () => {
+                if (reader.current?.book.id === activeBook.id)
+                  void bookType.patchBookTypography(snapshot);
+              },
+            };
+            setToasts((items) => [...items.filter((t) => t.id !== toast.id).slice(-2), toast]);
+          });
+        },
         bookTypographyOverride: bookType.bookTypographyOverride,
-        onUpdateBookTypography: bookType.patchBookTypography,
+        onUpdateBookTypography: (patch: Parameters<typeof bookType.patchBookTypography>[0]) => {
+          setToasts((items) => items.filter((t) => t.id !== "undo-typography"));
+          return bookType.patchBookTypography(patch);
+        },
         bookTypographyError: bookType.bookTypographyError,
         onReselectOriginal: async () => {
           const current = reader.current;
@@ -2999,16 +3039,23 @@ export function App() {
               current.chapterIndex !== index
             )
               return;
-            if (!replacement.chapters.some((ch) => ch.index === index && ch.publisher)) {
-              notify("未能核对原书排版，已保留现有正文", "error");
-              return;
-            }
+            const status =
+              replacement.publisherStatus ??
+              (replacement.chapters.some((ch) => ch.publisher) ? "restored" : "reselect_required");
+            setPublisherStatus(status);
+            notify(
+              publisherMessages[status],
+              status === "parse_failed" || status === "reselect_required" ? "error" : "neutral",
+            );
+            if (status === "parse_failed" || status === "reselect_required") return;
             current.window.close();
             current.window = replacement;
             setOpenChapters(replacement.chapters);
-            notify("已恢复原书排版");
           } catch {
-            if (current === reader.current) notify("无法恢复排版，请选择导入时的原书文件", "error");
+            if (current === reader.current) {
+              setPublisherStatus("parse_failed");
+              notify(publisherMessages.parse_failed, "error");
+            }
           } finally {
             if (current.window !== replacement) replacement.close();
           }
@@ -3023,8 +3070,15 @@ export function App() {
         onLoadChapter: async (index) => {
           const current = reader.current;
           if (!current || current.book.id !== activeBook.id) return;
-          const chapter = await current.window.load(index);
-          if (!chapter || current !== reader.current) return;
+          const source = current.window;
+          const chapter = await source.load(index);
+          if (
+            !chapter ||
+            current !== reader.current ||
+            source !== current.window ||
+            chapter.windowInvalidated?.aborted
+          )
+            return;
           setOpenChapters(current.window.chapters);
           return chapter;
         },
@@ -3358,7 +3412,7 @@ export function App() {
                   {...apiOriginActions}
                   fontPrefs={typography}
                   onChooseFont={(fontKey, weight) => {
-                    const current = resolveTypography(typography).typographyV2!;
+                    const current = typography.typographyV2 ?? { version: 2 as const };
                     updateReaderPrefs({
                       usePublisherStyles: false,
                       typographyV2: {
@@ -3738,6 +3792,7 @@ export function App() {
       )}
 
       <ToastViewport
+        reading={!!activeBook}
         toasts={toasts}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />

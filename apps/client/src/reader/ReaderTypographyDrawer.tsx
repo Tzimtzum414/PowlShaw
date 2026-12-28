@@ -2,11 +2,19 @@ import type { ComponentProps } from "react";
 import { DisplayOptions, type ReaderDisplay } from "./ReaderDisplay";
 import { typographyScales } from "@powlshaw/contracts";
 import { LocalFontPicker } from "../components/reading/LocalFontPicker";
-import { ensureFace, sampleSentence } from "../lib/local-fonts";
+import { ensureFace, sampleSentence, fontCoverage, faceFamily } from "../lib/local-fonts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { focusModes, type ReadingFocusMode } from "./useReadingFocus";
 import { PreciseTypography, defaultFields } from "./PreciseTypography";
-import { legacySize, marginWidths, typographyValue } from "../lib/typography";
+import {
+  legacySize,
+  marginWidths,
+  typographyValue,
+  resolveTypography,
+  quickMargins,
+} from "../lib/typography";
+import { activeBookTypography } from "../lib/bookTypography";
+import { publisherMessages } from "./publisherStyles";
 import { mergeTypographyOverrides, type TypographyOverride } from "@powlshaw/contracts";
 import { publisherMode, type PublisherMode } from "./publisherStyles";
 import { readerColumns } from "./readerAnchor";
@@ -33,8 +41,12 @@ export type TypographyPage =
 
 // Only these fields have a per-book representation. Paper, dimming and device
 // controls always go through the original global writer, even in a mixed patch.
-function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderTypographyPrefs>) {
-  const local = reader.bookTypographyOverride != null && reader.onUpdateBookTypography;
+function updateTypography(
+  reader: UnifiedReaderViewProps,
+  patch: Partial<ReaderTypographyPrefs>,
+  bookScope: boolean,
+) {
+  const local = bookScope && reader.onUpdateBookTypography;
   const extra: TypographyOverride = { version: 2 };
   if (patch.fontKey)
     extra.font = {
@@ -69,7 +81,13 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
   if (!local) {
     reader.onUpdatePrefs(
       patch.typographyV2
-        ? { ...patch, typographyV2: mergeTypographyOverrides(typographyValue(reader.prefs), edits) }
+        ? {
+            ...patch,
+            typographyV2: mergeTypographyOverrides(
+              reader.globalPrefs?.typographyV2 ?? reader.prefs.typographyV2 ?? { version: 2 },
+              edits,
+            ),
+          }
         : patch,
     );
     return;
@@ -97,7 +115,8 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
     ...(pageTurnMode !== undefined && { pageTurnAnimation: pageTurnMode }),
     ...(twoColumnDesktop !== undefined && { spreadColumns: twoColumnDesktop ? 2 : 1 }),
   };
-  if (Object.keys(book).length) void local(book);
+  if (Object.keys(book).length)
+    void local(reader.bookTypographyOverride ? book : { ...book, enabled: false });
   if (Object.keys(global).length) reader.onUpdatePrefs(global);
 }
 
@@ -271,12 +290,12 @@ function LayoutOptions({
             </button>
           </div>
           {vertical || prefs.pageTurnMode === "scroll" ? (
-            <p className="ps-ui-label" role="status">
+            <p className="ps-ui-label reader-layout-note" role="status">
               {vertical ? "竖排时左右滚动" : "滚动时使用单栏"}，保留栏数设置。
             </p>
           ) : (
             narrow && (
-              <p className="ps-ui-label hidden sm:block" role="status">
+              <p className="ps-ui-label reader-layout-note hidden sm:block" role="status">
                 当前可用宽度不足，暂时使用单栏。
               </p>
             )
@@ -341,6 +360,10 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
   const [pending, setPending] = useState(false);
   const mode = publisherMode(reader.prefs);
   const reselect = reader.onReselectOriginal;
+  const status =
+    reader.publisherStatus ??
+    reader.chapters.find((ch) => ch.publisherStatus)?.publisherStatus ??
+    (reader.chapters.some((ch) => ch.publisherUnavailable) ? "reselect_required" : undefined);
   return (
     <>
       <div className={flatRowClass}>
@@ -358,20 +381,22 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
           <option value="uniform">统一排版</option>
         </select>
       </div>
-      {reader.chapters.some((ch) => ch.publisherUnavailable) && reselect && (
+      {status && (
         <div className={flatRowClass}>
-          <span role="status">原书排版暂不可用</span>
-          <button
-            className="reader-action"
-            type="button"
-            disabled={pending}
-            onClick={() => {
-              setPending(true);
-              void reselect().finally(() => setPending(false));
-            }}
-          >
-            {pending ? "正在核对原书…" : "重新选择原书文件"}
-          </button>
+          <span role="status">{publisherMessages[status]}</span>
+          {reselect && status !== "restored" && status !== "no_styles" && (
+            <button
+              className="reader-action"
+              type="button"
+              disabled={pending}
+              onClick={() => {
+                setPending(true);
+                void reselect().finally(() => setPending(false));
+              }}
+            >
+              {pending ? "正在核对原书…" : "重新选择原书文件"}
+            </button>
+          )}
         </div>
       )}
     </>
@@ -431,13 +456,28 @@ function FontList({
     },
     [],
   );
-  async function applyFont(font: ReadingFontPreset, weight?: number) {
+  const [warning, setWarning] = useState<ReadingFontPreset>();
+  async function applyFont(font: ReadingFontPreset, weight?: number, allow = false) {
     const id = ++revision.current;
     setImportStatus("");
     try {
-      if (weight === undefined) await ensureFace(font);
+      setWarning(undefined);
+      if (weight === undefined) {
+        await ensureFace(font);
+        if (
+          !allow &&
+          font.source === "custom" &&
+          (await fontCoverage(document, faceFamily(font), sample)) !== "full"
+        ) {
+          if (id === revision.current) {
+            setWarning(font);
+            setImportStatus("部分文字可能需要其他字体补齐。");
+          }
+          return;
+        }
+      }
     } catch {
-      if (id === revision.current) setImportStatus("字体不可用或缺少常用中文字形，请换一款。");
+      if (id === revision.current) setImportStatus("字体无法载入，请换一款。");
       return;
     }
     if (id !== revision.current) return;
@@ -489,6 +529,18 @@ function FontList({
           sample={sample}
           onApply={applyFont}
         />
+      )}
+      {warning && (
+        <div className={flatRowClass}>
+          <span role="status">部分文字可能需要其他字体补齐。</span>
+          <button
+            type="button"
+            className="reader-action"
+            onClick={() => void applyFont(warning, undefined, true)}
+          >
+            仍然使用
+          </button>
+        </div>
       )}
       {!comparing && (
         <LocalFontPicker
@@ -658,7 +710,25 @@ export function ReaderTypographyDrawer(props: Props) {
     ensureOptionalReadingFontsLoaded();
   }, []);
 
-  const { reader, page, setPage, direction, close, activeFont } = props;
+  const { reader: source, page, setPage, direction, close } = props;
+  const stored = source.bookTypographyOverride ?? null;
+  const enabled = !!activeBookTypography(stored);
+  const [bookScope, setBookScope] = useState(enabled);
+  const [linked, setLinked] = useState(false);
+  const local = bookScope && !!source.onUpdateBookTypography;
+  const reader = source.globalPrefs
+    ? {
+        ...source,
+        prefs: local
+          ? enabled
+            ? source.prefs
+            : resolveTypography(source.globalPrefs, stored ? { ...stored, enabled: true } : null)
+          : enabled
+            ? source.globalPrefs
+            : { ...source.globalPrefs, writingDirection: source.prefs.writingDirection },
+      }
+    : source;
+  const activeFont = props.fonts.find((f) => f.key === reader.prefs.fontKey) ?? props.activeFont;
   const panel = useRef<HTMLDivElement>(null);
   useLayoutEffect(
     () => () => {
@@ -672,8 +742,7 @@ export function ReaderTypographyDrawer(props: Props) {
     if (scroll) scroll.scrollTop = 0;
   }, [page]);
   const { isDark, prefs, onToggleDark, onUpdateBookTypography, bookTypographyError } = reader;
-  const local = reader.bookTypographyOverride != null && !!onUpdateBookTypography;
-  const update = (patch: Partial<ReaderTypographyPrefs>) => updateTypography(reader, patch);
+  const update = (patch: Partial<ReaderTypographyPrefs>) => updateTypography(reader, patch, local);
   const controls = { ...reader, onUpdatePrefs: update };
   const main = !direction && page === "main";
   const title = direction
@@ -731,12 +800,11 @@ export function ReaderTypographyDrawer(props: Props) {
         onUpdateBookTypography && (
           <button
             type="button"
-            role="switch"
-            aria-label="只对本书生效"
-            aria-checked={local}
+            aria-label={local ? "编辑范围为仅本书，切换到全局" : "编辑范围为全局，切换到仅本书"}
+            aria-pressed={local}
             className="reader-action reader-scope"
             title="纸色和操作习惯由所有书共用"
-            onClick={() => void onUpdateBookTypography(local ? null : {})}
+            onClick={() => setBookScope(!bookScope)}
           >
             {local ? "仅本书" : "全局"}
             <Icon name={local ? "check" : "chevron-right"} size={20} />
@@ -745,6 +813,28 @@ export function ReaderTypographyDrawer(props: Props) {
       }
     >
       <div ref={panel} className="reader-type">
+        {main && onUpdateBookTypography && (local || stored) && (
+          <div className="reader-book-settings">
+            <WarmSwitch
+              label="启用本书独立排版"
+              checked={enabled}
+              onCheckedChange={(value) => void onUpdateBookTypography({ enabled: value })}
+            />
+            {stored && (
+              <button
+                className="reader-action"
+                type="button"
+                onClick={() => {
+                  source.onResetBookTypography?.();
+                  setBookScope(false);
+                }}
+              >
+                恢复全局排版
+              </button>
+            )}
+            {local && !enabled && <span className="ps-ui-label">启用后应用本书设置</span>}
+          </div>
+        )}
         {!direction && bookTypographyError && <p role="alert">{bookTypographyError}</p>}
         {direction || page === "display" ? (
           <>
@@ -849,17 +939,20 @@ export function ReaderTypographyDrawer(props: Props) {
                 onCheckedChange={(usePublisherStyles) => update({ usePublisherStyles })}
               />
             )}
-            <FontList {...props} reader={controls} local={local} />
+            <FontList {...props} activeFont={activeFont} reader={controls} local={local} />
           </>
         ) : page !== "main" ? (
           <PreciseTypography
+            linked={linked}
+            setLinked={setLinked}
             section={page}
             value={value}
             local={local}
             apply={(typographyV2) => update({ typographyV2 })}
             reset={(fields) => {
-              if (local) void onUpdateBookTypography({ resetFields: fields });
-              else update({ typographyV2: defaultFields(fields) });
+              if (local) {
+                if (stored) void onUpdateBookTypography?.({ resetFields: fields });
+              } else update({ typographyV2: defaultFields(fields) });
             }}
           />
         ) : (
@@ -900,7 +993,10 @@ export function ReaderTypographyDrawer(props: Props) {
                 value={value.layout.margins.left}
                 change={(n) =>
                   update({
-                    typographyV2: { version: 2, layout: { margins: { left: n, right: n } } },
+                    typographyV2: {
+                      version: 2,
+                      layout: { margins: quickMargins(value.layout.margins, n, linked) },
+                    },
                   })
                 }
               />
@@ -995,15 +1091,6 @@ export function ReaderTypographyDrawer(props: Props) {
                               )
                             }
                           >
-                            {isAppCurrent ? (
-                              <span
-                                aria-hidden="true"
-                                className="reader-paper-sync-dot"
-                                style={{
-                                  backgroundColor: followingApp ? palette.redDisplay : palette.ink2,
-                                }}
-                              />
-                            ) : null}
                             {selected && <Icon name="check" size={16} />}
                             <span>{paper.label}</span>
                           </button>

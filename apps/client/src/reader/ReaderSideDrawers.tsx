@@ -1,3 +1,4 @@
+import { SearchField } from "@/components/primitives";
 import {
   createContext,
   useContext,
@@ -423,14 +424,16 @@ function Contents({ reader, chapter, jump, paneMode }: Subject & Pick<Props, "pa
         <>
           {searching && (
             <div className="my-2" data-toc-filters="">
-              <input
-                ref={search}
-                type="search"
-                className="reader-field min-h-11"
+              <SearchField
+                inputRef={search}
+                onExit={() => {
+                  setSearching(false);
+                  setQuery("");
+                }}
                 aria-label="输入章节名"
                 placeholder="输入章节名"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onValueChange={setQuery}
               />
               <label className="flex min-h-11 cursor-pointer items-center gap-2">
                 <input
@@ -638,27 +641,21 @@ function BookSearch({
       ) : (
         <div role="search" className="reader-search-sticky">
           <div className="flex items-center gap-1">
-            <Icon name="search" size={20} />
             <label className="sr-only" htmlFor="book-search">
               书内关键词
             </label>
-            <input
-              ref={input}
-              type="search"
+            <SearchField
+              inputRef={input}
               enterKeyHint="search"
-              className="reader-field flex-1 [&::-webkit-search-cancel-button]:hidden"
               autoFocus
               aria-label="书内关键词"
               id="book-search"
               aria-keyshortcuts="Control+f Meta+f"
               placeholder="搜索本书…"
               value={query}
-              onChange={(event) => editQuery(event.target.value)}
+              onValueChange={editQuery}
               onCompositionStart={() => setComposing(true)}
-              onCompositionEnd={(event) => {
-                setComposing(false);
-                editQuery(event.currentTarget.value);
-              }}
+              onCompositionEnd={() => setComposing(false)}
               onKeyDown={(event) => {
                 if (composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
                 if (event.key === "Enter") {
@@ -672,19 +669,6 @@ function BookSearch({
                 }
               }}
             />
-            {query && (
-              <button
-                type="button"
-                className="reader-action"
-                aria-label="清空搜索"
-                onClick={() => {
-                  editQuery("");
-                  input.current?.focus({ preventScroll: true });
-                }}
-              >
-                <Icon name="x" size={20} />
-              </button>
-            )}
           </div>
           {hits.length > 0 && (
             <div className="ps-ui-label flex items-center">
