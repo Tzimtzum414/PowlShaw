@@ -92,7 +92,7 @@ export const DEFAULT_TYPOGRAPHY_PREFS: ReaderTypographyPrefs = {
   dayPaper: "app",
   nightPaper: "app",
   extraDim: 0,
-  pageTurnMode: "cover",
+  pageTurnMode: "slide",
   writingDirection: "horizontal",
   twoColumnDesktop: true,
   oneHandNextOnly: false,
@@ -225,11 +225,43 @@ export interface ImportedBookInput {
 
 type ListCacheEvent = { kind: string } & ListCacheNotice;
 
+/** Invalidate cached chapter objects synchronously, before IPC can race a new bind. */
+export function readerWindowBindings() {
+  const live = new Map<string, AbortController>();
+  function release(book: string, token: string) {
+    const key = JSON.stringify([book, token]);
+    const current = live.get(key);
+    live.delete(key);
+    current?.abort();
+  }
+  function bind(book: string, view: ReaderChapterWindow): ReaderChapterWindow {
+    if (!view.windowId || !view.chapters?.length) return view;
+    const key = JSON.stringify([book, view.windowId]);
+    const controller = new AbortController();
+    live.set(key, controller);
+    return {
+      ...view,
+      chapters: view.chapters.map((ch) => ({ ...ch, windowInvalidated: controller.signal })),
+    };
+  }
+  return { bind, release };
+}
+
+export interface SelectionMenuStatus {
+  installed: boolean;
+  pending: boolean;
+  enabled: boolean;
+  error: string | null;
+}
+
 export interface ClientPort {
   // System chrome, predictive back & window
   applySystemChrome(state: SystemChromeState): Promise<void>;
   readSystemChrome(): Promise<boolean | null>;
-  setSelectionMenuSuppressed(enabled: boolean): Promise<void>;
+  setSelectionMenuSuppressed(
+    enabled: boolean,
+    report?: (status: SelectionMenuStatus) => void,
+  ): Promise<void>;
   savePng(filename: string, base64Png: string): Promise<PngSaveResult>;
   sharePng(
     filename: string,
@@ -277,6 +309,7 @@ export interface ClientPort {
   getTypographyPrefs(): Promise<ReaderTypographyPrefs>;
   saveTypographyPrefs(prefs: ReaderTypographyPrefs): Promise<void>;
   getBookTypography(bookId: string): Promise<BookTypographyOverride | null>;
+  /** { enabled: false } suspends without erasing. Only null resets all fields. */
   patchBookTypography(
     bookId: string,
     patch: BookTypographyPatch | null,
@@ -998,6 +1031,7 @@ function previewTypography(
   if (patch === undefined) return stored;
   if (typeof patch !== "object" || Array.isArray(patch)) throw new Error("本书排版设置无效");
   const validators: Record<keyof BookTypographyPatch, (v: unknown) => boolean> = {
+    enabled: (v) => typeof v === "boolean",
     typographyV2: (v) => typographyOverrideSchema.safeParse(v).success,
     resetField: isTypographyField,
     resetFields: (v) => Array.isArray(v) && v.length <= 21 && v.every(isTypographyField),
@@ -2588,13 +2622,19 @@ function createTauriClientAdapter(): ClientPort {
   const fallback = createZeroDemoWebAdapter();
   const byosGdriveStartAuth = (): Promise<ByosGdriveAuthStart> =>
     tauriInvoke("byos_gdrive_start_auth");
-  const loadBookWindow = (
+  const windows = readerWindowBindings();
+  const loadBookWindow = async (
     bookId: string,
     request: ReaderWindowRequest,
   ): Promise<ReaderChapterWindow> =>
-    tauriInvoke("reader_load_window", { bookId, request }) as Promise<ReaderChapterWindow>;
-  const releaseBookWindow = (bookId: string, windowId: string): Promise<void> =>
-    tauriInvoke("reader_release_window", { bookId, windowId }) as Promise<void>;
+    windows.bind(
+      bookId,
+      await tauriInvoke<ReaderChapterWindow>("reader_load_window", { bookId, request }),
+    );
+  const releaseBookWindow = (bookId: string, windowId: string): Promise<void> => {
+    windows.release(bookId, windowId);
+    return tauriInvoke("reader_release_window", { bookId, windowId });
+  };
   const importLocalBackup = async (
     request: LocalBackupRequest,
   ): Promise<LocalBackupImportResult> => {
@@ -2746,7 +2786,12 @@ function createTauriClientAdapter(): ClientPort {
 
   return {
     ...fallback,
-    setSelectionMenuSuppressed: (enabled) => tauriInvoke("selection_menu_set", { enabled }),
+    async setSelectionMenuSuppressed(enabled, report) {
+      const status = await tauriInvoke<SelectionMenuStatus | null>("selection_menu_set", {
+        enabled,
+      });
+      if (status) report?.(status);
+    },
     savePng: (filename, base64Png) => tauriInvoke("media_save_png", { filename, base64Png }),
     sharePng: (filename, base64Png, bookKey, scopeKey) =>
       tauriInvoke("media_share_png", {

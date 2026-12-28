@@ -20,7 +20,9 @@ export function applyBookTypographyPatch(
   current: BookTypographyOverride | null,
   patch: BookTypographyPatch | null,
 ): BookTypographyOverride | null {
-  if (!patch) return null;
+  if (patch === null) return null;
+  if (patch.enabled !== undefined && typeof patch.enabled !== "boolean")
+    throw new Error("本书排版开关无效");
   const { resetField, resetFields = [], typographyV2, ...changes } = patch;
   const next = { ...current };
   for (const key of resetField ? [resetField, ...resetFields] : resetFields) {
@@ -41,3 +43,5 @@ export function applyBookTypographyPatch(
     next.typographyV2 = mergeTypographyOverrides(next.typographyV2 ?? { version: 2 }, typographyV2);
   return next;
 }
+
+export { activeBookTypography } from "@powlshaw/contracts";

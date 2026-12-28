@@ -168,3 +168,66 @@ fn damaged_and_oversized_fonts_fail_closed() {
     assert!(publisher_font(b"wOF2".to_vec(), "invalid").is_err());
     assert!(publisher_font(vec![0; (24 << 20) + 1], "").is_err());
 }
+
+#[test]
+fn container_positions_and_spacing_are_not_paragraph_properties() -> Result<()> {
+    for (fixed, nested) in [(true, false), (false, false), (true, true)] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("flow.epub");
+        let mut zip = ZipWriter::new(File::create(&path)?);
+        let layout = if fixed {
+            "rendition:layout-pre-paginated"
+        } else {
+            ""
+        };
+        let child = if nested {
+            "position:absolute;left:0;top:0"
+        } else {
+            ""
+        };
+        for (name, body) in [
+            ("mimetype", "application/epub+zip".to_owned()),
+            (
+                "book.opf",
+                format!(
+                    r#"<package><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a" properties="{layout}"/></spine></package>"#
+                ),
+            ),
+            (
+                "a.xhtml",
+                format!(
+                    r#"<html><head><meta name="viewport" content="width=900,height=1200"/></head><body><div style="position:absolute;left:80px;top:150px;width:600px;margin:2em;font-style:italic"><p style="{child}">第一段</p><p>第二段</p></div></body></html>"#
+                ),
+            ),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(body.as_bytes())?;
+        }
+        zip.finish()?;
+        let mut p = Partition::open(&dir.path().join("db"), "device")?;
+        import(&mut p, &path, Mode::Link)?;
+        let read = |sql: &str| -> Result<Value> {
+            Ok(serde_json::from_str(
+                &p.db.query_row(sql, [], |r| r.get::<_, String>(0))?,
+            )?)
+        };
+        let layout = read("SELECT presentation FROM publisher_chapters")?;
+        let manifest = read("SELECT manifest FROM publisher_books")?;
+        for index in ["0", "1"] {
+            let row = &layout["paragraphs"][index];
+            assert!(row["box"].is_null());
+            let style = &manifest["styles"][row["styleId"].as_str().unwrap()];
+            assert!(style["blockSpacing"].is_null());
+            assert_eq!(style["fontStyle"], "italic");
+        }
+        if fixed && !nested {
+            assert_eq!(
+                layout["fixedFlow"]["containers"],
+                serde_json::json!([{"start":0,"endExclusive":2,"box":{"x":80,"y":150,"width":600,"height":null}}])
+            );
+        } else {
+            assert!(layout["fixedFlow"].is_null() && layout["canvas"].is_null());
+        }
+    }
+    Ok(())
+}

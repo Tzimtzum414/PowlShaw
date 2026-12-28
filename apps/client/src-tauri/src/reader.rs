@@ -301,6 +301,7 @@ impl Client {
         book: &str,
         #[cfg(target_os = "android")] app: &AppHandle,
         chapter_index: Option<u64>,
+        report: Option<publisher::Status>,
     ) -> Result<(V, Option<String>)> {
         let p = self.part(book)?;
         // The window owner already prefetches neighbours. Reuse query plans across
@@ -505,14 +506,23 @@ impl Client {
                 chapter["paragraphs"][position]["imageUrl"] = json!(format!("image{index}_{n}"));
             }
             if p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") {
-                let _ = publisher::attach(
-                    p,
-                    book,
-                    &mut chapter,
-                    &mut pages,
-                    #[cfg(target_os = "android")]
-                    app,
-                );
+                let status = if let Some(
+                    status @ (publisher::Status::ReselectRequired | publisher::Status::ParseFailed),
+                ) = report
+                {
+                    status
+                } else {
+                    publisher::attach(
+                        p,
+                        book,
+                        &mut chapter,
+                        &mut pages,
+                        #[cfg(target_os = "android")]
+                        app,
+                    )
+                    .unwrap_or(publisher::Status::ParseFailed)
+                };
+                publisher::set_status(&mut chapter, status);
             }
             out.push(chapter);
         }

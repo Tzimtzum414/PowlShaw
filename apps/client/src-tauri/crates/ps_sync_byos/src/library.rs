@@ -292,7 +292,7 @@ pub fn typography_defaults() -> Value {
     json!({
         "fontSizePx":18,"lineHeight":1.85,"marginPreset":"standard","fontKey":"default",
         "usePublisherStyles":false,"dayPaper":"app","nightPaper":"app","extraDim":0,
-        "pageTurnMode":"cover","writingDirection":"horizontal","twoColumnDesktop":true,
+        "pageTurnMode":"slide","writingDirection":"horizontal","twoColumnDesktop":true,
         "oneHandNextOnly":false,"showHeaderFooterMeta":true,"immersiveHideStatusBar":false,
         "volumeKeyTurn":false,"defaultHighlightStyle":"fill"
     })
@@ -302,6 +302,10 @@ pub fn typography_defaults() -> Value {
 // arbitrary strings from older clients must never become cloud data.
 fn portable_typography(input: &Value) -> Value {
     let mut result = typography_defaults();
+    result
+        .as_object_mut()
+        .unwrap()
+        .remove("immersiveHideStatusBar");
     for (key, default) in result.as_object_mut().unwrap() {
         let value = &input[key];
         let valid = match key.as_str() {
@@ -363,6 +367,38 @@ fn portable_typography(input: &Value) -> Value {
     result
 }
 
+fn restore_typography(mut input: Value, local: Option<&str>) -> Result<Value> {
+    // Ignore the device flag in older segments. Preserve the receiving screen's choice.
+    input
+        .as_object_mut()
+        .context("typography")?
+        .remove("immersiveHideStatusBar");
+    let mut prefs = portable_typography(&input);
+    ensure!(prefs == input, "invalid portable typography");
+    let current: Value = local
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    prefs["immersiveHideStatusBar"] =
+        json!(current["immersiveHideStatusBar"].as_bool().unwrap_or(false));
+    Ok(prefs)
+}
+
+#[test]
+fn screen_flag_stays_local_even_for_legacy_segments() -> Result<()> {
+    let mut old = typography_defaults();
+    assert_eq!(old["pageTurnMode"], "slide");
+    old["pageTurnMode"] = json!("cover");
+    old["immersiveHideStatusBar"] = json!(true);
+    let portable = portable_typography(&old);
+    assert!(portable.get("immersiveHideStatusBar").is_none());
+    assert_eq!(restore_typography(portable, Some(&old.to_string()))?, old);
+    let restored = restore_typography(old, None)?;
+    assert_eq!(restored["immersiveHideStatusBar"], false);
+    assert_eq!(restored["pageTurnMode"], "cover");
+    Ok(())
+}
+
 fn is_typography(row: &Value) -> bool {
     row["target_kind"] == "global" && row["target_id"] == "reader" && row["key"] == "typography.v1"
 }
@@ -390,6 +426,9 @@ fn typography_row(db: &Connection) -> Result<Option<Value>> {
 fn normalize(table: &str, row: &mut Value) -> bool {
     match table {
         "marks" => row["owned"] == 1,
+        "preferences" if row["target_kind"] == "book" && row["key"] == "typography.v1" => {
+            typography::valid_book_switch(row)
+        }
         "preferences" if row["key"] == "typography.v2" => typography::portable(row),
         "preferences" => row["key"] != "golden_metadata" && !is_typography(row),
         "local_books" => {
@@ -614,6 +653,13 @@ fn current(db: &Connection, op: &Operation, cols: &[String]) -> Result<Option<Va
 
 fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Result<()> {
     let table = &op.table;
+    if table == "preferences" && op.row["target_kind"] == "book" && op.row["key"] == "typography.v1"
+    {
+        ensure!(
+            typography::valid_book_switch(&op.row),
+            "invalid book typography switch"
+        );
+    }
     if table == "preferences" && op.row["key"] == "typography.v2" {
         let mut row = op.row.clone();
         ensure!(
@@ -624,8 +670,14 @@ fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Resu
     if table == "preferences" && is_typography(&op.row) {
         ensure!(!op.deleted());
         let input = serde_json::from_str(op.row["value_json"].as_str().context("typography")?)?;
-        let prefs = portable_typography(&input);
-        ensure!(prefs == input, "invalid portable typography");
+        let local: Option<String> = db
+            .query_row(
+                "SELECT value FROM client_settings WHERE key='typography'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let prefs = restore_typography(input, local.as_deref())?;
         db.execute(
             "INSERT INTO client_settings(key,value) VALUES('typography',?)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value",

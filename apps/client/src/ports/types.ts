@@ -1,4 +1,9 @@
-import type { CustomMarkColor, TypographyField, TypographyOverride } from "@powlshaw/contracts";
+import type {
+  BookTypographySwitch,
+  CustomMarkColor,
+  TypographyField,
+  TypographyOverride,
+} from "@powlshaw/contracts";
 import type {
   DayReadingPaper,
   ExtraDimLevel,
@@ -95,7 +100,14 @@ export type ReaderWindowRequest =
   | { mode: "open"; chapterIndex: number; chapterKey?: string }
   | { mode: "chapter"; chapterIndex: number };
 
+export type PublisherStatus =
+  "restored" | "no_styles" | "partial_unavailable" | "reselect_required" | "parse_failed";
+
 export interface ReaderChapterWindow {
+  /** Opaque bind identity. Evict all matching bodies on release or close. */
+  readonly windowGeneration?: string;
+  /** Book-wide on open, chapter-specific on subsequent loads. */
+  readonly publisherStatus?: PublisherStatus;
   readonly toc?: readonly Pick<ReaderChapter, "index" | "title" | "key">[];
   readonly chapters?: readonly ReaderChapter[];
   readonly windowId?: string;
@@ -104,6 +116,10 @@ export interface ReaderChapterWindow {
 export type ReaderWindow = ReaderChapterWindow;
 
 export interface ReaderChapter {
+  /** Resource-bearing chapters share this signal. Never reuse an aborted body. */
+  readonly windowInvalidated?: AbortSignal;
+  readonly windowGeneration?: string;
+  readonly publisherStatus?: PublisherStatus;
   readonly publisher?: import("@powlshaw/contracts").PublisherChapter;
   readonly publisherUnavailable?: boolean;
   /** Directory entry. Resolve its body before navigating to it. */
@@ -212,7 +228,7 @@ export interface ReaderTypographyPrefs {
 }
 
 /** Only explicitly changed fields shadow the global reader preferences. */
-export interface BookTypographyOverride {
+export interface BookTypographyOverride extends BookTypographySwitch {
   readonly typographyV2?: TypographyOverride;
   readonly fontFamily?: ReaderTypographyPrefs["fontKey"];
   readonly fontSizePx?: number;

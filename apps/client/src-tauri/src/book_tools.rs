@@ -32,7 +32,7 @@ fn validate_typography(patch: &V) -> Result<()> {
                 matches!(value.as_str(), Some("cover" | "slide" | "none" | "scroll"))
             }
             "spreadColumns" => matches!(value.as_u64(), Some(1 | 2)),
-            "usePublisherStyles" => value.is_boolean(),
+            "usePublisherStyles" | "enabled" => value.is_boolean(),
             _ => false,
         };
         ensure!(valid, "invalid book typography");
@@ -192,7 +192,7 @@ fn legacy_typography(p: &Partition, book: &str, patch: Option<&V>) -> Result<V> 
     };
     if patch.is_null() {
         p.db.execute(
-            // A JSON null is a portable opt-out, distinct from the enabled empty object.
+            // JSON null is an explicit reset. An enabled:false patch only merges the flag.
             "UPDATE preferences SET value_json='null',revision=revision+1
              WHERE target_kind='book' AND target_id=? AND key='typography.v1'",
             [book],
@@ -535,12 +535,24 @@ mod tests {
         )?;
         let initial = json!({"fontSizePx":21,"spreadColumns":2,"typographyV2":{"version":2,"layout":{"columns":"double"}}});
         let mut previous = None;
-        for (i, patch) in [initial, V::Null, json!({}), json!({"lineHeight":1.7})]
-            .into_iter()
-            .enumerate()
+        for (i, patch) in [
+            initial.clone(),
+            json!({"enabled":false}),
+            json!({"enabled":true}),
+            V::Null,
+            json!({}),
+            json!({"lineHeight":1.7}),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let saved = typography(&a, "b", Some(&patch))?;
-            assert_eq!(saved, patch);
+            let mut expected = patch.clone();
+            if patch["enabled"].is_boolean() {
+                expected = initial.clone();
+                expected["enabled"] = patch["enabled"].clone();
+            }
+            assert_eq!(saved, expected);
             local.capture_local()?;
             let segment = Segment::new(
                 "a",
@@ -552,7 +564,7 @@ mod tests {
             previous = Some(segment.digest());
             peer.replay(&segment.path, &segment.bytes)?;
             peer.apply_cloud()?;
-            assert_eq!(typography(&b, "b", None)?, patch);
+            assert_eq!(typography(&b, "b", None)?, expected);
         }
         Ok(())
     }

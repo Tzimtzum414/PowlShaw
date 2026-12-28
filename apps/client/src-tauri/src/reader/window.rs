@@ -76,20 +76,38 @@ impl Client {
             "chapter" => Some(request["chapterIndex"].as_u64().context("chapter index")?),
             _ => anyhow::bail!("invalid reader window"),
         };
-        if request["mode"] == "open" {
-            let _ = publisher::prepare(
+        let report = if request["mode"] == "open" {
+            publisher::prepare(
                 self.part(book)?,
                 book,
                 #[cfg(target_os = "android")]
                 app,
-            );
-        }
-        let (chapters, token) = self.load_spine(
+            )?
+        } else {
+            None
+        };
+        let (mut chapters, token) = self.load_spine(
             book,
             #[cfg(target_os = "android")]
             app,
             selected,
+            report,
         )?;
+        // Each bind owns a fresh generation, even when no URLs were needed.
+        // Releasing an older windowId can never close a newer generation.
+        let generation = json!(uuid::Uuid::new_v4().to_string());
+        for ch in chapters.as_array_mut().context("chapter window")? {
+            ch["windowGeneration"] = generation.clone();
+        }
+        view["windowGeneration"] = generation;
+        if let Some(status) = chapters[0].get("publisherStatus") {
+            // Opening reports the whole extraction, even on an unstyled
+            // chapter. A live attachment error still takes precedence.
+            view["publisherStatus"] = match (report, status.as_str()) {
+                (Some(summary), Some("restored" | "no_styles")) => json!(summary),
+                _ => status.clone(),
+            };
+        }
         ensure!(
             chapters.as_array().is_some_and(|v| !v.is_empty()),
             "missing chapter"
@@ -110,19 +128,22 @@ impl Client {
         #[cfg(target_os = "android")] app: &AppHandle,
         index: Option<u64>,
     ) -> Result<V> {
-        if index.is_none() {
-            let _ = publisher::prepare(
+        let report = if index.is_none() {
+            publisher::prepare(
                 self.part(book)?,
                 book,
                 #[cfg(target_os = "android")]
                 app,
-            );
-        }
+            )?
+        } else {
+            None
+        };
         let (chapters, token) = self.load_spine(
             book,
             #[cfg(target_os = "android")]
             app,
             index,
+            report,
         )?;
         if let Some(token) = token
             && let Some(old) = self.sessions.insert(format!("pages:{book}"), token)

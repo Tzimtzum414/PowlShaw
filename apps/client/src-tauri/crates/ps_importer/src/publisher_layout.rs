@@ -3,7 +3,7 @@ use super::*;
 use crate::{archive::Entries, publisher_fonts::Fonts, publisher_styles::Sheet};
 use roxmltree::{Document, Node};
 use serde_json::{Value as V, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use zip::ZipArchive;
 
 fn viewport(root: Node) -> Option<V> {
@@ -102,7 +102,7 @@ impl<'a> Publisher<'a> {
         key: &str,
         lines: &[String],
         fixed: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         let root = body.document().root_element();
         let canvas = fixed.then(|| viewport(root)).flatten();
         if lines.len() > 65536 || body.range().len() > 8 << 20 || self.data_budget == 0 {
@@ -118,6 +118,7 @@ impl<'a> Publisher<'a> {
             &mut self.css_budget,
         );
         let mut paragraphs = json!({});
+        let mut positions = Positions::default();
         let mut stack = Vec::new();
         // Carry the preceding stored character with each UTF-16 offset.
         // This keeps verse alignment linear even for very long single lines.
@@ -194,12 +195,17 @@ impl<'a> Publisher<'a> {
                         .last()
                         .and_then(|(_, _, v, _): &(_, _, Option<String>, _)| v.clone())
                 };
-                if matches!(tag, "img" | "image")
-                    && canvas.is_some()
+                if canvas.is_some()
+                    && matches!(tag, "img" | "image")
                     && let Some((i, _)) = image.next()
-                    && !style["_box"].is_null()
                 {
-                    paragraphs[i.to_string()] = json!({"box":style["_box"]});
+                    positions.record(
+                        i,
+                        stack
+                            .iter()
+                            .map(|(end, s, _, _)| (*end, s))
+                            .chain([(n.range().end, &style)]),
+                    );
                 }
                 stack.push((n.range().end, style, block, id));
                 continue;
@@ -210,6 +216,7 @@ impl<'a> Publisher<'a> {
             let (_, style, block, id) = stack.last()?;
             let preserve = matches!(style["whiteSpace"].as_str(), Some("pre-wrap" | "pre-line"));
             let mut run = None;
+            let mut recorded = None;
             for c in n.text()?.chars() {
                 if c.is_whitespace() {
                     if preserve && c == '\n' {
@@ -222,14 +229,15 @@ impl<'a> Publisher<'a> {
                 if c != expected {
                     return None;
                 }
+                if canvas.is_some() && recorded != Some(i) {
+                    positions.record(i, stack.iter().map(|(end, s, _, _)| (*end, s)));
+                    recorded = Some(i);
+                }
                 if current != Some(i) {
                     current = Some(i);
                     pending = false;
                     run = None;
-                    let mut p = json!({"styleId":block,"runs":[],"breaks":[]});
-                    if canvas.is_some() && !style["_box"].is_null() {
-                        p["box"] = style["_box"].clone()
-                    }
+                    let p = json!({"styleId":block,"runs":[],"breaks":[]});
                     paragraphs[i.to_string()] = p;
                 }
                 if pending {
@@ -261,6 +269,7 @@ impl<'a> Publisher<'a> {
         if chars.next().is_some() {
             return None;
         }
+        let mut layout = positions.finish(canvas, &mut paragraphs, lines.len());
         paragraphs.as_object_mut()?.retain(|_, v| {
             !v["styleId"].is_null()
                 || !v["box"].is_null()
@@ -268,14 +277,18 @@ impl<'a> Publisher<'a> {
                     .iter()
                     .any(|k| v[k].as_array().is_some_and(|a| !a.is_empty()))
         });
-        let data = json!({"paragraphs":paragraphs,"canvas":canvas}).to_string();
+        let styled = !paragraphs.as_object()?.is_empty()
+            || !layout["fixedFlow"].is_null()
+            || !layout["canvas"].is_null();
+        layout["paragraphs"] = paragraphs;
+        let data = layout.to_string();
         if data.len() > 4 << 20 || data.len() > self.data_budget {
             return None;
         }
         self.data_budget -= data.len();
-        Some(data)
+        Some((data, styled))
     }
-    pub fn save(self, sink: &Sink) -> Result<()> {
+    pub fn save(self, sink: &Sink, has_styles: bool, incomplete: bool) -> Result<()> {
         let mut refs = Vec::new();
         sink.db
             .execute("DELETE FROM publisher_fonts WHERE book_id=?", [sink.id])?;
@@ -287,11 +300,77 @@ impl<'a> Publisher<'a> {
             )?;
             refs.push(id);
         }
-        let manifest = json!({"version":1,"styles":self.styles,"fontRefs":refs});
+        // Cache-only metadata, stripped before sending the v1 manifest to the reader.
+        let flow = if incomplete {
+            "partial_unavailable"
+        } else if has_styles {
+            "restored"
+        } else {
+            "no_styles"
+        };
+        let manifest = json!({"_flow":flow,"version":1,"styles":self.styles,"fontRefs":refs});
         sink.db.execute(
             "INSERT OR REPLACE INTO publisher_books VALUES(?,1,?)",
             params![sink.id, manifest.to_string()],
         )?;
         Ok(())
+    }
+}
+
+// A source element owns one rectangle, even when its contents span several
+// stored paragraphs. Nested, fragmented or mixed coordinate systems reflow.
+#[derive(Default)]
+struct Positions {
+    owners: BTreeMap<usize, usize>,
+    boxes: HashMap<usize, V>,
+    complex: bool,
+}
+impl Positions {
+    fn record<'s>(&mut self, index: usize, stack: impl Iterator<Item = (usize, &'s V)>) {
+        let mut boxes = stack.filter(|(_, style)| !style["_box"].is_null());
+        let (owner, rect) = if let Some((end, style)) = boxes.next() {
+            self.complex |= boxes.next().is_some();
+            (end, &style["_box"])
+        } else {
+            (0, &V::Null)
+        };
+        self.complex |= self
+            .owners
+            .insert(index, owner)
+            .is_some_and(|prev| prev != owner);
+        if owner != 0 {
+            self.boxes.entry(owner).or_insert_with(|| rect.clone());
+        }
+    }
+
+    fn finish(self, canvas: Option<V>, paragraphs: &mut V, count: usize) -> V {
+        let Some(canvas) = canvas else {
+            return json!({});
+        };
+        if self.complex || self.owners.len() != count || self.owners.values().any(|&v| v == 0) {
+            return json!({});
+        }
+        let mut groups = Vec::<V>::new();
+        let mut last = None;
+        for (index, owner) in self.owners {
+            if last == Some(owner) {
+                groups.last_mut().unwrap()["endExclusive"] = json!(index + 1);
+            } else {
+                groups.push(json!({"start":index,"endExclusive":index+1,"box":self.boxes[&owner]}));
+                last = Some(owner);
+            }
+        }
+        if groups.len() != self.boxes.len() {
+            return json!({});
+        }
+        if groups.len() != count {
+            // Older readers see plain flow, never an absolute first paragraph
+            // superimposed on its unpositioned siblings.
+            return json!({"fixedFlow":{"canvas":canvas,"containers":groups}});
+        }
+        for group in groups {
+            paragraphs[group["start"].to_string()]["box"] = group["box"].clone();
+        }
+        json!({"canvas":canvas})
     }
 }

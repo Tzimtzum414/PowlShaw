@@ -60,6 +60,7 @@ const box = z.strictObject({
   width: coord.nullish(),
   height: coord.nullish(),
 });
+const canvas = z.strictObject({ width: coord.min(64), height: coord.min(64) });
 const paragraph = z.strictObject({
   styleId: id.nullish(),
   runs: z
@@ -74,7 +75,23 @@ export const publisherChapterSchema = z.strictObject({
   fonts: z.record(id, z.string().max(160)),
   layout: z.strictObject({
     paragraphs: z.record(z.string().regex(/^\d{1,5}$/), paragraph),
-    canvas: z.strictObject({ width: coord.min(64), height: coord.min(64) }).nullish(),
+    canvas: canvas.nullish(),
+    // Position each container once. Its half-open paragraph range stays in flow.
+    fixedFlow: z
+      .strictObject({
+        canvas,
+        containers: z
+          .array(
+            z
+              .strictObject({ start: offset, endExclusive: offset, box })
+              .refine((v) => v.start < v.endExclusive && v.endExclusive <= 65536),
+          )
+          .max(65536)
+          .refine((groups) =>
+            groups.every((g, i) => g.start === (groups[i - 1]?.endExclusive ?? 0)),
+          ),
+      })
+      .optional(),
   }),
 });
 export type PublisherChapter = z.infer<typeof publisherChapterSchema>;

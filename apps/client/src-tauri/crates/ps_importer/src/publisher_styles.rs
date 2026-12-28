@@ -355,6 +355,10 @@ impl Sheet {
         }
         let get = |k: &str| fields.get(k).map(String::as_str);
         let mut style = parent.clone();
+        // Dimensions are stored only on the owning box. Inherit text, never geometry.
+        let inherited = style.as_object_mut()?;
+        inherited.remove("_box");
+        inherited.remove("blockSpacing");
         if let Some(role) = role(node) {
             style["semanticRole"] = json!(role);
             if role == "verse" || role == "code" {

@@ -71,6 +71,17 @@ fn valid_group(group: &str, data: &Value) -> bool {
     })
 }
 
+// Book v1 carries the opt-in alongside its legacy mirrors, never inside
+// a global v2 value. Null remains the explicit two-row reset marker.
+pub(super) fn valid_book_switch(row: &Value) -> bool {
+    row["value_json"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .is_some_and(|v| {
+            v.is_null() || (v.is_object() && v.get("enabled").is_none_or(Value::is_boolean))
+        })
+}
+
 // v2 is a sparse preferences row. The virtual v1 row stays byte-compatible
 // with clients that compare its complete set of keys on restore.
 pub fn valid_typography_v2(data: &Value) -> bool {

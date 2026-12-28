@@ -230,7 +230,9 @@ pub fn run() {
         })
         .setup(|app| {
             #[cfg(target_os = "windows")]
-            native::install_selection_menu(app.handle());
+            if let Err(error) = native::install_selection_menu(app.handle()) {
+                eprintln!("WebView2 selection menu: {error:#}");
+            }
             runtime::foreground(app.handle());
             Ok(())
         })

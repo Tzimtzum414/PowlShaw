@@ -91,6 +91,9 @@ class ClearShareCacheArgs {
     var scopeKey: String? = null
 }
 
+internal fun safeTop(statusVisible: Boolean, status: Int, cutout: Int, caption: Int): Int =
+    maxOf(if (statusVisible) status else 0, cutout, caption)
+
 @InvokeArg
 class ChromeArgs {
     lateinit var surfaceHex: String
@@ -459,9 +462,11 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             val unobscuredBottom = decorView.height - ime.bottom
             (webBottom - unobscuredBottom).coerceIn(0, ime.bottom)
         } else 0
-        val top = if (lastChrome?.hideStatusBar == true) {
-            i.getInsets(WindowInsetsCompat.Type.displayCutout()).top
-        } else stable.top
+        // A requested hide may be pending, denied or transiently reversed by a swipe.
+        val statusBars = WindowInsetsCompat.Type.statusBars()
+        val top = safeTop(i.isVisible(statusBars), i.getInsets(statusBars).top,
+            i.getInsets(WindowInsetsCompat.Type.displayCutout()).top,
+            i.getInsets(WindowInsetsCompat.Type.captionBar()).top)
         val values = listOf(top,stable.right,stable.bottom,stable.left,
             live.top,live.right,live.bottom,live.left,imeBottom,gestures.left,gestures.right)
         val names = "native-safe-top native-safe-right native-safe-bottom native-safe-left " +

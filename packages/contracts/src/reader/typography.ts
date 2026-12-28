@@ -108,7 +108,7 @@ export const DEFAULT_READER_TYPOGRAPHY_V2: ReaderTypographyV2 = {
     columns: "auto",
     writingDirection: "horizontal",
   },
-  navigation: { turnMode: "cover", motionSpeed: "standard" },
+  navigation: { turnMode: "slide", motionSpeed: "standard" },
 };
 
 export function mergeTypographyOverrides(
@@ -172,6 +172,14 @@ export function resetTypographyField(value: TypographyOverride, field: Typograph
     if (result[key] && !Object.keys(result[key]).length) delete result[key];
   return result;
 }
+/** Book-only envelope. Missing enabled means a legacy opt-in. Null resets both rows. */
+export interface BookTypographySwitch {
+  readonly enabled?: boolean;
+}
+export function activeBookTypography<T extends BookTypographySwitch>(stored: T | null): T | null {
+  return stored?.enabled === false ? null : stored;
+}
+
 export interface ReaderTypographyV1 {
   fontKey?: string;
   fontSizePx?: number;

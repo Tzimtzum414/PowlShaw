@@ -153,25 +153,44 @@ function contrast(ink: string, paper: string) {
     b = luminance(paper);
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
-/** Keep the stored hue intact. Only move the rendered colors toward readable ink. */
-export function resolveCustomMark(
-  value: CustomMarkColor,
-  paper: Pick<NightPaper, "sheet" | "ink1">,
-  strength: number,
-) {
+export type MarkPaper = Pick<NightPaper, "sheet" | "ink1"> & Partial<Pick<NightPaper, "ink2">>;
+
+/** Return an opaque, quantized background. Legacy CSS can still mix hue at
+ * the supplied strength. Both paths must keep the two existing text inks. */
+export function resolveCustomMark(value: CustomMarkColor, paper: MarkPaper, strength = 24) {
   const raw = normalizeCustomMarkColor(value);
-  const { sheet, ink1 } = paper;
-  // A color indistinguishable from the paper needs a little ink even as a tint.
-  const hue = contrast(raw, sheet) < 1.4 ? mix(ink1, 32, raw) : raw;
-  const fill = mix(hue, strength, sheet);
+  const { sheet, ink1, ink2 = ink1 } = paper;
+  const pct = Math.min(100, Math.max(1, Number.isFinite(strength) ? strength : 24));
+  const readable = (bg: string) => Math.min(contrast(ink1, bg), contrast(ink2, bg)) >= 4.5;
+  const visible = (bg: string) => contrast(bg, sheet) >= 1.08;
+  // Preserve the chosen hue as far as possible. Pull a near-paper color
+  // toward the ink, and an overly strong tint back toward the paper.
+  let hue: string = raw;
+  let fill = mix(hue, pct, sheet);
+  if (!readable(fill) || !visible(fill)) {
+    let best = 0;
+    for (const target of readable(fill) ? [ink1, sheet] : [sheet, ink1]) {
+      for (let q = 2; q <= 100; q += 2) {
+        const candidate = mix(target, q, raw);
+        const bg = mix(candidate, pct, sheet);
+        if (!readable(bg) || contrast(bg, sheet) <= best) continue;
+        best = contrast(bg, sheet);
+        hue = candidate;
+        fill = bg;
+        if (visible(fill)) break;
+      }
+      if (visible(fill) && readable(fill)) break;
+    }
+    if (!best) throw new RangeError("No accessible fill for both inks");
+  }
   let stroke: string = raw;
   for (
-    let pct = 5;
-    pct <= 100 && (contrast(stroke, sheet) < 3.15 || contrast(stroke, fill) < 3.15);
-    pct += 5
+    let q = 5;
+    q <= 100 && (contrast(stroke, sheet) < 3.15 || contrast(stroke, fill) < 3.15);
+    q += 5
   )
-    stroke = mix(ink1, pct, raw);
-  return { hue, stroke, check: contrast("#000000", raw) >= 4.5 ? "#000000" : "#ffffff" };
+    stroke = mix(ink1, q, raw);
+  return { hue, fill, stroke, check: contrast("#000000", raw) >= 4.5 ? "#000000" : "#ffffff" };
 }
 
 export function nearestMarkColor(

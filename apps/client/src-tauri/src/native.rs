@@ -182,11 +182,20 @@ pub fn selection_menu(app: &AppHandle, enabled: bool) -> Result<V> {
     #[cfg(target_os = "android")]
     call(app, "selectionMenu", json!({"enabled": enabled}))?;
     #[cfg(target_os = "windows")]
-    app.state::<DesktopChrome>()
-        .selection
-        .store(enabled, std::sync::atomic::Ordering::Release);
+    {
+        let chrome = app.state::<DesktopChrome>();
+        chrome
+            .selection
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        let status = chrome.menu.get();
+        Ok(
+            json!({"enabled":enabled,"installed":matches!(status,Some(Ok(()))),
+            "error":status.and_then(|s| s.as_ref().err()),"pending":status.is_none()}),
+        )
+    }
     #[cfg(not(any(target_os = "android", target_os = "windows")))]
     let _ = (app, enabled);
+    #[cfg(not(target_os = "windows"))]
     Ok(V::Null)
 }
 
@@ -288,6 +297,8 @@ pub struct DesktopChrome {
     window: std::sync::Mutex<(u64, Option<WindowSnapshot>)>,
     #[cfg(target_os = "windows")]
     selection: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "windows")]
+    menu: std::sync::Arc<std::sync::OnceLock<std::result::Result<(), String>>>,
 }
 
 #[cfg(desktop)]
@@ -377,8 +388,38 @@ pub fn chrome_status(app: &AppHandle) -> Result<V> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn suppress_menu(active: bool, editable: bool, selected_text: bool, has_selection: bool) -> bool {
+    active && !editable && (selected_text || has_selection)
+}
+
+#[test]
+fn preserve_editors_and_non_selection_menus() {
+    for selected in [false, true] {
+        for has in [false, true] {
+            assert!(!suppress_menu(false, false, selected, has));
+            assert!(!suppress_menu(true, true, selected, has));
+            assert_eq!(suppress_menu(true, false, selected, has), selected || has);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
-pub fn install_selection_menu(app: &AppHandle) {
+pub fn install_selection_menu(app: &AppHandle) -> Result<()> {
+    let chrome = app.state::<DesktopChrome>();
+    let status = chrome.menu.clone();
+    if let Err(error) = register_selection_menu(app, status) {
+        chrome.menu.get_or_init(|| Err(error.to_string()));
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn register_selection_menu(
+    app: &AppHandle,
+    status: std::sync::Arc<std::sync::OnceLock<std::result::Result<(), String>>>,
+) -> Result<()> {
     use webview2_com::{
         ContextMenuRequestedEventHandler,
         Microsoft::Web::WebView2::Win32::{
@@ -386,40 +427,54 @@ pub fn install_selection_menu(app: &AppHandle) {
         },
     };
     use windows_core::{BOOL, Interface};
-    let Some(w) = app.get_webview_window("main") else {
-        return;
-    };
+    let w = app
+        .get_webview_window("main")
+        .context("selection menu: main window unavailable")?;
     let active = app.state::<DesktopChrome>().selection.clone();
     // SAFETY: WebView2 COM interfaces stay on the WebView UI thread. The
     // event source retains the handler, which owns only the atomic flag.
-    let _ = w.with_webview(move |web| unsafe {
-        let Ok(core) = web
-            .controller()
-            .CoreWebView2()
-            .and_then(|core| core.cast::<ICoreWebView2_11>())
-        else {
-            return;
-        };
-        let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
-            if active.load(std::sync::atomic::Ordering::Acquire)
-                && let Some(args) = args
-            {
-                let target = args.ContextMenuTarget()?;
-                let mut editable = BOOL::default();
-                let mut kind = Default::default();
-                target.IsEditable(&mut editable)?;
-                target.Kind(&mut kind)?;
-                if !editable.as_bool()
-                    && kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT
-                {
-                    args.SetHandled(true)?;
-                }
+    w.with_webview(move |web| {
+        let install = || -> Result<()> {
+            unsafe {
+                let core = web
+                    .controller()
+                    .CoreWebView2()
+                    .and_then(|core| core.cast::<ICoreWebView2_11>())?;
+                let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                    let enabled = active.load(std::sync::atomic::Ordering::Acquire);
+                    if enabled && let Some(args) = args {
+                        let target = args.ContextMenuTarget()?;
+                        let mut editable = BOOL::default();
+                        let mut kind = Default::default();
+                        target.IsEditable(&mut editable)?;
+                        if editable.as_bool() {
+                            return Ok(());
+                        }
+                        target.Kind(&mut kind)?;
+                        let selected = kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT;
+                        let mut has = BOOL::default();
+                        if !selected {
+                            target.HasSelection(&mut has)?;
+                        }
+                        if suppress_menu(enabled, editable.as_bool(), selected, has.as_bool()) {
+                            args.SetHandled(true)?;
+                        }
+                    }
+                    Ok(())
+                }));
+                let mut token = 0;
+                core.add_ContextMenuRequested(&handler, &mut token)?;
+                Ok(())
             }
-            Ok(())
-        }));
-        let mut token = 0;
-        let _ = core.add_ContextMenuRequested(&handler, &mut token);
-    });
+        };
+        status.get_or_init(|| {
+            install().map_err(|e| {
+                eprintln!("WebView2 ContextMenuRequested: {e:#}");
+                format!("{e:#}")
+            })
+        });
+    })?;
+    Ok(())
 }
 
 pub fn chrome(app: &AppHandle, state: &V) -> Result<V> {

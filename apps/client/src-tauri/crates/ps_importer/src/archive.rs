@@ -692,6 +692,8 @@ fn parse_package<'a>(
     let mut notes = epub_notes::Notes::default();
     let mut publisher = publisher_layout::Publisher::new(doc, opf, entries);
     let repair = mode == Import::StylesOnly;
+    let mut has_styles = false;
+    let mut incomplete = false;
     // Only open the auxiliary spine if the main spine yielded no usable
     // chapters. Notes-only repair follows the stored layout from either pass.
     for auxiliary in [false, true] {
@@ -802,7 +804,19 @@ fn parse_package<'a>(
             let layout = n.attribute("properties").unwrap_or_default();
             let fixed = layout.contains("layout-pre-paginated")
                 || meta.fixed && !layout.contains("layout-reflowable");
-            if let Some(data) = publisher.chapter(z, entries, body, key, &lines, fixed) {
+            {
+                // Empty paragraphs are a successful extraction. A skipped chapter
+                // (alignment or resource budget) is explicitly unavailable.
+                let data = match publisher.chapter(z, entries, body, key, &lines, fixed) {
+                    Some((data, styled)) => {
+                        has_styles |= styled;
+                        data
+                    }
+                    None => {
+                        incomplete = true;
+                        r#"{"unavailable":true}"#.into()
+                    }
+                };
                 sink.db.execute(
                     "INSERT OR REPLACE INTO publisher_chapters VALUES(?,?,?)",
                     params![spine, format!("{:x}", Sha256::digest(&html)), data],
@@ -826,7 +840,7 @@ fn parse_package<'a>(
         return Ok(None);
     }
     if mode != Import::NotesOnly {
-        publisher.save(sink)?;
+        publisher.save(sink, has_styles, incomplete)?;
     }
     if repair {
         return Ok(Some(meta));
@@ -895,7 +909,7 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
     let size = std::io::copy(&mut file.take(MAX + 1), &mut hash)?;
     ensure!(
         size <= MAX && format!("sha256:{:x}:{size}", hash.finalize()) == identity,
-        "source changed"
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "source changed")
     );
     file.rewind()?;
     tx.execute("DELETE FROM publisher_chapters WHERE spine_id IN(SELECT id FROM spine_items WHERE book_id=?)",[book])?;
