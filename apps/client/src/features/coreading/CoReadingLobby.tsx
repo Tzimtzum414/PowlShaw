@@ -53,13 +53,24 @@ export function CoReadingLobby({
           view.isLoggedIn ? "有新书时会显示在这里。" : "登录后可加入共读，和书友交流批注与长评。"
         }
         primaryAction={
-          <button
-            type="button"
-            className={readingPrimary}
-            onClick={view.isLoggedIn ? refresh : view.onRequireLogin}
-          >
-            {view.isLoggedIn ? "刷新书目" : "登录破晓账号"}
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {view.isLoggedIn && view.onOpenSubmitBook ? (
+              <button type="button" className={readingPrimary} onClick={view.onOpenSubmitBook}>
+                发起共读
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={
+                view.isLoggedIn && view.onOpenSubmitBook
+                  ? "ps-cta ps-cta--quiet ps-cta--compact"
+                  : readingPrimary
+              }
+              onClick={view.isLoggedIn ? refresh : view.onRequireLogin}
+            >
+              {view.isLoggedIn ? "刷新书目" : "登录破晓账号"}
+            </button>
+          </div>
         }
       />
     );
@@ -125,6 +136,11 @@ export function CoReadingLobby({
   );
 }
 
+function submitterAttribution(label?: string | null): string {
+  const clean = label?.trim().replace(/^@+/, "");
+  return clean ? `由 @${clean} 发起` : "";
+}
+
 function ActiveBookCard({
   book,
   shelf,
@@ -157,7 +173,14 @@ function ActiveBookCard({
                   {book.editionNo}
                 </span>
               )}
-              <span className={readingTag}>{book.enrolled ? "进行中" : "报名中"}</span>
+              <span className={readingTag}>
+                {book.enrolled ? "进行中" : book.isRecruiting ? "招募中" : "报名中"}
+              </span>
+              {submitterAttribution(book.submittedByLabel) ? (
+                <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+                  {submitterAttribution(book.submittedByLabel)}
+                </span>
+              ) : null}
             </div>
             <h3 className="ps-display-title m-0 text-[22px] leading-snug tracking-[0.01em] sm:text-[24px]">
               {book.title}
@@ -262,6 +285,11 @@ function PastBookRow({
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
             <BookMetadata book={book} shelf={shelf} />
+            {submitterAttribution(book.submittedByLabel) ? (
+              <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+                {submitterAttribution(book.submittedByLabel)}
+              </span>
+            ) : null}
             {book.enrolled && percent > 0 ? (
               <span className="ps-tabular text-[12px] text-[var(--accent-vermilion-ink)]">
                 已读 {percent}%

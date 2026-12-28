@@ -9,7 +9,7 @@ import { epubWordCount, sanitizeEpubHtml } from "../../lib/server/epub-splitter.
 import { canManageReading } from "../auth/management.ts";
 import { recordAdminAuditLog } from "../admin/audit.ts";
 import { getStorageProvider } from "../storage/index.ts";
-import { beginBookReset, finishBookReset } from "./book-reset.ts";
+import { beginBookRemoval, beginBookReset, finishBookReset } from "./book-reset.ts";
 import { parseCompletedIndices, readingLiveSql } from "./permissions.ts";
 import {
   rebuildBookChapterSearchDocument,
@@ -278,24 +278,7 @@ async function changeVisibility(
     } else {
       if (operation === "delete" && book["deleted_at"])
         return { ok: false, code: "book_deleted", status: 409 } as const;
-      await beginBookReset(tx, bookId);
-      await tx.execute({
-        sql: `DELETE FROM search_documents_fts WHERE rowid IN (
-              SELECT d.rowid FROM search_documents d
-               WHERE (d.doc_type = 'book_chapter' AND d.entity_id IN
-                        (SELECT id FROM reading_chapters WHERE book_id = ?))
-                  OR (d.doc_type = 'essay' AND d.entity_id IN
-                        (SELECT id FROM reading_essays WHERE book_id = ?)))`,
-        args: [bookId, bookId],
-      });
-      await tx.execute({
-        sql: `DELETE FROM search_documents WHERE
-              (doc_type = 'book_chapter' AND entity_id IN
-                (SELECT id FROM reading_chapters WHERE book_id = ?))
-              OR (doc_type = 'essay' AND entity_id IN
-                (SELECT id FROM reading_essays WHERE book_id = ?))`,
-        args: [bookId, bookId],
-      });
+      await beginBookRemoval(tx, bookId);
       await tx.execute({
         sql:
           operation === "delete"

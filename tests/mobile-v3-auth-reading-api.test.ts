@@ -43,6 +43,9 @@ import { GET as getprofileGet } from "../apps/web/src/app/api/mobile/profile/get
 import { PATCH as patchprofileUpdate } from "../apps/web/src/app/api/mobile/profile/update/route";
 import { PUT as putprofileAvatar } from "../apps/web/src/app/api/mobile/profile/avatar/route";
 import { POST as postreadingEnroll } from "../apps/web/src/app/api/mobile/reading/enroll/route";
+import { POST as postreadingSubmit } from "../apps/web/src/app/api/mobile/reading/submit/route";
+import { POST as postreadingSubmitComplete } from "../apps/web/src/app/api/mobile/reading/submit/complete/route";
+import { POST as postreadingWithdraw } from "../apps/web/src/app/api/mobile/reading/withdraw/route";
 import { POST as postreadingStatus } from "../apps/web/src/app/api/mobile/reading/status/route";
 import { POST as postreadingBook } from "../apps/web/src/app/api/mobile/reading/book/route";
 import { GET as getreadingMedia } from "../apps/web/src/app/api/mobile/reading/media/route";
@@ -74,6 +77,9 @@ const routes = {
   "PATCH profile/update": patchprofileUpdate,
   "PUT profile/avatar": putprofileAvatar,
   "POST reading/enroll": postreadingEnroll,
+  "POST reading/submit": postreadingSubmit,
+  "POST reading/submit/complete": postreadingSubmitComplete,
+  "POST reading/withdraw": postreadingWithdraw,
   "POST reading/status": postreadingStatus,
   "POST reading/book": postreadingBook,
   "GET reading/media": getreadingMedia,
@@ -1590,4 +1596,181 @@ it("separates soft deletion from takedown", async () => {
   await api("GET reading/overview", progressQuery, other, 404);
   await api("POST reading/enroll", { ...book, operationId: "join" }, other, 409);
   expect(sent).toHaveLength(0);
+});
+
+it("allows active members to submit local books to co-reading, hides unfinished 0-chapter rows, enforces rate/ownership guards, and supports D94 self-withdraw", async () => {
+  const staged = new Map<string, Uint8Array>();
+  const media = new Map<string, Uint8Array>();
+  const store: StorageProvider = {
+    async signPutUrl(bucket, key) {
+      return `https://r2.test/${bucket}/${key}`;
+    },
+    async signGetUrl(bucket, key) {
+      return `https://r2.test/${bucket}/${key}`;
+    },
+    async signHeadUrl(bucket, key) {
+      return `https://r2.test/${bucket}/${key}`;
+    },
+    async putObject(bucket, key, body) {
+      const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
+      (bucket === "staging" ? staged : media).set(key, bytes);
+    },
+    async getObject(bucket, key) {
+      return (bucket === "staging" ? staged : media).get(key) ?? null;
+    },
+    async headObject(bucket, key) {
+      const bytes = (bucket === "staging" ? staged : media).get(key);
+      return bytes ? { contentLength: bytes.byteLength } : null;
+    },
+    async deleteObject(bucket, key) {
+      (bucket === "staging" ? staged : media).delete(key);
+    },
+  };
+  setStorageProvider(store);
+
+  const mdBytes = new TextEncoder().encode("# 第一章\n\n海风吹过灯塔。\n\n# 第二章\n\n夜色渐深。");
+  const submitted = await api("POST reading/submit", {
+    operationId: "sub-1",
+    title: "灯塔手记",
+    bookAuthor: "林川",
+    introMarkdown: "一起读这本小书。",
+    status: "active",
+    copyrightBasis: "club_internal_study",
+    copyrightAcknowledged: true,
+    mimeType: "text/markdown",
+    byteLength: mdBytes.byteLength,
+    filename: "lighthouse.md",
+  });
+  expect(submitted.method).toBe("PUT");
+  expect(submitted.uploadUrl).toContain("https://r2.test/staging/");
+
+  // Unfinished 0-chapter member book must NOT leak into public lobby
+  const beforeLobby = await api("GET reading/lobby", {}, "");
+  expect(beforeLobby.items.some((b: { bookRef: string }) => b.bookRef === submitted.bookId)).toBe(
+    false,
+  );
+
+  // Stage bytes and complete upload
+  const stagingKey = String(submitted.uploadUrl).replace("https://r2.test/staging/", "");
+  staged.set(stagingKey, mdBytes);
+  const done = await api("POST reading/submit/complete", {
+    operationId: "sub-1-done",
+    bookId: submitted.bookId,
+    jobId: submitted.jobId,
+  });
+  expect(done.totalChapters).toBeGreaterThanOrEqual(2);
+  expect(done.title).toBe("灯塔手记");
+
+  // Creator sees submittedByLabel + canWithdraw=true + auto-enrolled
+  const ownerLobby = await api("GET reading/lobby");
+  const ownerItem = ownerLobby.items.find(
+    (b: { bookRef: string }) => b.bookRef === submitted.bookId,
+  );
+  expect(ownerItem).toMatchObject({
+    title: "灯塔手记",
+    enrolled: true,
+    canWithdraw: true,
+    submittedByLabel: "作者",
+  });
+
+  // Another member sees submittedByLabel + canWithdraw=false, cannot withdraw, can enroll
+  const other = (
+    await api(
+      "POST auth/register",
+      { ...register, username: "other2", initialAuthorSlug: "poet2", initialDisplayName: "书友乙" },
+      "",
+    )
+  ).token;
+  const otherLobby = await api("GET reading/lobby", {}, other);
+  const otherItem = otherLobby.items.find(
+    (b: { bookRef: string }) => b.bookRef === submitted.bookId,
+  );
+  expect(otherItem).toMatchObject({ submittedByLabel: "作者", canWithdraw: false });
+  await api(
+    "POST reading/withdraw",
+    { operationId: "w-forbidden", bookId: submitted.bookId },
+    other,
+    403,
+  );
+  await api("POST reading/enroll", { bookSlug: submitted.slug, operationId: "other-join" }, other);
+
+  // Failed upload processing atomically soft-deletes the unfinished 0-chapter book
+  const badSub = await api("POST reading/submit", {
+    operationId: "sub-2",
+    title: "坏文件测试",
+    bookAuthor: "测试",
+    status: "recruiting",
+    copyrightBasis: "public_domain",
+    copyrightAcknowledged: true,
+    mimeType: "application/epub+zip",
+    byteLength: 8,
+    filename: "bad.epub",
+  });
+  const badKey = String(badSub.uploadUrl).replace("https://r2.test/staging/", "");
+  staged.set(badKey, new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
+  await api(
+    "POST reading/submit/complete",
+    { operationId: "sub-2-done", bookId: badSub.bookId, jobId: badSub.jobId },
+    token,
+    422,
+  );
+  const badRow = (
+    await db.execute({
+      sql: "SELECT status, deleted_at FROM reading_books WHERE id=?",
+      args: [badSub.bookId],
+    })
+  ).rows[0];
+  expect(badRow?.["deleted_at"]).toBeTruthy();
+  expect(badRow?.["status"]).not.toBe("taken_down");
+
+  // Rate limit: 3rd succeeds, 4th within 24h returns 429
+  await api("POST reading/submit", {
+    operationId: "sub-3",
+    title: "第三本",
+    bookAuthor: "测试",
+    status: "active",
+    copyrightBasis: "public_domain",
+    copyrightAcknowledged: true,
+    mimeType: "text/plain",
+    byteLength: 10,
+    filename: "three.txt",
+  });
+  await api(
+    "POST reading/submit",
+    {
+      operationId: "sub-4",
+      title: "第四本超限",
+      bookAuthor: "测试",
+      status: "active",
+      copyrightBasis: "public_domain",
+      copyrightAcknowledged: true,
+      mimeType: "text/plain",
+      byteLength: 10,
+      filename: "four.txt",
+    },
+    token,
+    429,
+  );
+
+  // Owner self-withdraw performs ordinary D94 soft-delete (NOT taken_down); enrolled other member still reads
+  const withdrawn = await api("POST reading/withdraw", {
+    operationId: "w-owner",
+    bookId: submitted.bookId,
+  });
+  expect(withdrawn.withdrawn).toBe(true);
+  const afterRow = (
+    await db.execute({
+      sql: "SELECT status, deleted_at FROM reading_books WHERE id=?",
+      args: [submitted.bookId],
+    })
+  ).rows[0];
+  expect(afterRow?.["deleted_at"]).toBeTruthy();
+  expect(afterRow?.["status"]).toBe("active");
+  const publicAfter = await api("GET reading/lobby", {}, "");
+  expect(publicAfter.items.some((b: { bookRef: string }) => b.bookRef === submitted.bookId)).toBe(
+    false,
+  );
+  expect((await api("GET reading/overview", { bookSlug: submitted.slug }, other)).softDeleted).toBe(
+    true,
+  );
 });

@@ -499,6 +499,7 @@ impl Client {
                     "partial": partial,
                 }))
             }
+            "reading_submit_pick_file" => native::pick_coreading_source(app, &self.personal.dir),
             "library_import_picker"
             | "library_import_folder"
             | "library_add_watch_root"

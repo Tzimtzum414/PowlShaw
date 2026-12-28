@@ -33,6 +33,7 @@ export function BookshelfOverlays({
   onOpenDetail,
   onEditMetadata,
   onManageGroups,
+  onSubmitToCoReading,
   onDownload,
   onRelink,
   onToggleFinished,
@@ -61,6 +62,7 @@ export function BookshelfOverlays({
     onOpenDetail: () => void;
     onEditMetadata: () => void;
     onManageGroups: () => void;
+    onSubmitToCoReading?: (book: ShelfBook) => void;
     onDownload: (book: ShelfBook) => Promise<void>;
     onRelink: (book: ShelfBook) => Promise<void>;
     onToggleFinished: (book: ShelfBook) => Promise<void>;
@@ -76,6 +78,7 @@ export function BookshelfOverlays({
     book,
     onEditMetadata,
     onManageGroups,
+    ...(onSubmitToCoReading ? { onSubmitToCoReading: () => onSubmitToCoReading(book) } : {}),
     onDownload: () => onDownload(book),
     onRelink: () => onRelink(book),
     onToggleFinished: () => onToggleFinished(book),

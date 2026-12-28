@@ -203,6 +203,44 @@ const examples: Record<MobileV3EndpointId, readonly [unknown, unknown]> = {
     { ...essay, essayRef: "e", updatedAt: grant.expiresAt, revision: 1 },
   ],
   "GET reading/media": [{ ...book, mediaRef: "m" }, new Uint8Array([1])],
+  "POST reading/submit": [
+    {
+      ...write,
+      title: "Book",
+      bookAuthor: "Author",
+      introMarkdown: "Intro",
+      status: "active",
+      copyrightBasis: "club_internal_study",
+      copyrightAcknowledged: true,
+      mimeType: "application/epub+zip",
+      byteLength: 1024,
+      filename: "book.epub",
+    },
+    {
+      bookId: "b",
+      slug: "m-book-123456",
+      jobId: "j",
+      uploadUrl: "https://example.invalid/upload",
+      method: "PUT",
+      headers: { "Content-Type": "application/epub+zip" },
+      expiresInSeconds: 900,
+    },
+  ],
+  "POST reading/submit/complete": [
+    { ...write, bookId: "b", jobId: "j" },
+    {
+      bookId: "b",
+      slug: "m-book-123456",
+      title: "Book",
+      bookAuthor: "Author",
+      status: "active",
+      totalChapters: 3,
+    },
+  ],
+  "POST reading/withdraw": [
+    { ...write, bookId: "b" },
+    { bookId: "b", slug: "m-book-123456", withdrawn: true },
+  ],
   "POST reading/enroll": [
     { ...write, ...book },
     { ...book, bookRef: "ref", enrolled: true },
@@ -287,13 +325,13 @@ describe("B0 mobile registry", () => {
     expect(powlshawSalonDetailOutput.safeParse({ ...tooLong, replies }).success).toBe(false);
   });
 
-  it("freezes exactly 45 primary paths / 48 operations plus logout", () => {
+  it("freezes exactly 48 primary paths / 51 operations plus logout", () => {
     const primary = MOBILE_V3_ENDPOINTS.filter((e) => e.path !== "/api/mobile/session/logout");
     expect(Object.isFrozen(MOBILE_V3_ENDPOINTS)).toBe(true);
-    expect(primary).toHaveLength(48);
-    expect(new Set(primary.map((e) => e.path)).size).toBe(45);
-    expect(MOBILE_V3_ENDPOINTS).toHaveLength(49);
-    expect(new Set(MOBILE_V3_ENDPOINTS.map((e) => e.method + " " + e.path)).size).toBe(49);
+    expect(primary).toHaveLength(51);
+    expect(new Set(primary.map((e) => e.path)).size).toBe(48);
+    expect(MOBILE_V3_ENDPOINTS).toHaveLength(52);
+    expect(new Set(MOBILE_V3_ENDPOINTS.map((e) => e.method + " " + e.path)).size).toBe(52);
     expect(MOBILE_V3_ENDPOINTS.map((e) => e.id).sort()).toEqual(Object.keys(examples).sort());
   });
   for (const entry of MOBILE_V3_ENDPOINTS) {

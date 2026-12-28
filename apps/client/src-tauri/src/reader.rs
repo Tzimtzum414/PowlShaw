@@ -43,7 +43,7 @@ fn checked_image(bytes: Vec<u8>) -> Result<Resource> {
     })
 }
 
-fn open_archive(
+pub(crate) fn open_archive(
     #[cfg(target_os = "android")] _app: &AppHandle,
     dir: &Path,
     uri: &str,

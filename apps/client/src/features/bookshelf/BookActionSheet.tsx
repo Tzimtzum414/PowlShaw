@@ -5,6 +5,7 @@ import type { CoReadingDownloadProgress, ShelfBook } from "@/ports/types";
 export type BookActionHandlers = Readonly<{
   onEditMetadata: () => void;
   onManageGroups: () => void;
+  onSubmitToCoReading?: () => void;
   onDownload: () => Promise<void>;
   onRelink: () => void;
   onToggleFinished: () => void;
@@ -81,6 +82,7 @@ export function BookActions({
   onOpenDetail,
   onEditMetadata,
   onManageGroups,
+  onSubmitToCoReading,
   onDownload,
   onRelink,
   onToggleFinished,
@@ -95,6 +97,10 @@ export function BookActions({
     downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
   }>) {
   const coreading = book.origin === "coreading";
+  const canSubmitCoReading =
+    !coreading &&
+    (book.format === "EPUB" || book.format === "TXT" || book.format === "MD") &&
+    Boolean(onSubmitToCoReading);
   const downloadState = coreading ? downloadStateFor(book, downloadStates) : undefined;
   const progressLabel = downloadLabel(downloadState);
   const downloadActive =
@@ -111,6 +117,9 @@ export function BookActions({
       {onOpenDetail && <ActionRow label="书籍详情" onClick={onOpenDetail} />}
       <ActionRow label="编辑书籍信息" onClick={onEditMetadata} />
       <ActionRow label="管理分组" onClick={onManageGroups} />
+      {canSubmitCoReading && onSubmitToCoReading && (
+        <ActionRow label="提交至共读" onClick={onSubmitToCoReading} />
+      )}
       {coreading && (
         <AsyncActionButton
           action={onDownload}

@@ -41,6 +41,9 @@ import type {
   TimelineCursor,
   CoReadingBookSummary,
   CoReadingDownloadProgress,
+  CoReadingSubmitInput,
+  CoReadingSubmitPickedFile,
+  CoReadingSubmitResult,
   CoReadingBubbleInput,
   CoReadingBubbleItem,
   CoReadingEssayItem,
@@ -397,6 +400,11 @@ export interface ClientPort {
   listCoReadingLobby(options?: ListReadOptions): Promise<readonly CoReadingBookSummary[] | null>;
   enrollCoReadingBook(bookId: string): Promise<void>;
   downloadCoReadingOffline(bookId: string): Promise<void>;
+  pickCoReadingSubmitFile(): Promise<CoReadingSubmitPickedFile | null>;
+  submitCoReadingBook(input: CoReadingSubmitInput): Promise<CoReadingSubmitResult>;
+  withdrawCoReadingBook(
+    bookId: string,
+  ): Promise<{ readonly bookId: string; readonly slug: string; readonly withdrawn: true }>;
   listCoReadingMatrix(bookId: string): Promise<readonly CoReadingMatrixRow[]>;
   listCoReadingBubbles(
     bookId: string,
@@ -2000,6 +2008,15 @@ function createZeroDemoWebAdapter(): ClientPort {
       throw new Error("请先登录破晓账号以加入共读");
     },
     async downloadCoReadingOffline() {},
+    async pickCoReadingSubmitFile() {
+      return null;
+    },
+    async submitCoReadingBook() {
+      throw new Error("请先登录破晓账号以发起共读");
+    },
+    async withdrawCoReadingBook() {
+      throw new Error("请先登录破晓账号以撤下共读书目");
+    },
     async listCoReadingMatrix() {
       return [];
     },
@@ -2930,6 +2947,9 @@ function createTauriClientAdapter(): ClientPort {
       )) as ClientPort["listCoReadingLobby"],
     enrollCoReadingBook: (bookId) => tauriInvoke("reading_enroll", { bookId }),
     downloadCoReadingOffline: (bookId) => tauriInvoke("reading_download_offline", { bookId }),
+    pickCoReadingSubmitFile: () => tauriInvoke("reading_submit_pick_file"),
+    submitCoReadingBook: (input) => tauriInvoke("reading_submit_book", { input }),
+    withdrawCoReadingBook: (bookId) => tauriInvoke("reading_withdraw_book", { bookId }),
     listCoReadingMatrix: (bookId) => tauriInvoke("reading_list_matrix", { bookId }),
     listCoReadingBubbles: (bookId, chapterIndex) =>
       tauriInvoke("reading_list_bubbles", { bookId, chapterIndex }),

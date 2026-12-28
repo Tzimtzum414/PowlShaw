@@ -175,6 +175,9 @@ function BookDetail({
 }: DetailProps & { shelf: (ShelfBook & { chapters?: readonly ChapterInfo[] }) | undefined }) {
   const [section, setSection] = useState<"overview" | "contents" | "matrix" | "essays">("overview");
   const [overlay, setOverlay] = useState<Overlay | null>(null);
+  const [confirmWithdraw, setConfirmWithdraw] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+  const [withdrawError, setWithdrawError] = useState("");
   const drawerContent = useRef<HTMLDivElement>(null);
   const composeButton = useRef<HTMLButtonElement>(null);
   const returnPoint = useRef<{ scrollTop: number; essayId: string | null } | null>(null);
@@ -322,8 +325,15 @@ function BookDetail({
                             ? "已结营"
                             : book.enrolled
                               ? "共读进行中"
-                              : "开放报名"}
+                              : book.isRecruiting
+                                ? "招募中"
+                                : "开放报名"}
                         </Stamp>
+                        {book.submittedByLabel?.trim() ? (
+                          <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+                            由 @{book.submittedByLabel.trim().replace(/^@+/, "")} 发起
+                          </span>
+                        ) : null}
                       </div>
                       <p className="ps-marginalia my-1 text-[15px] text-[var(--ink-primary)]">
                         {book.author}
@@ -343,6 +353,63 @@ function BookDetail({
                     <p className="ps-prose m-0 whitespace-pre-wrap text-[15.5px] leading-[1.9] text-[var(--ink-secondary)]">
                       {book.description}
                     </p>
+                  </section>
+                )}
+                {book.canWithdraw && view.onWithdrawBook && (
+                  <section className="border-t border-[var(--border-hair)] pt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <span className="ps-ui-label text-[12.5px] text-[var(--ink-muted)]">
+                        {confirmWithdraw
+                          ? "撤下后大厅不再公开展示，已报名成员仍可照常阅读与查看笔记。"
+                          : "你可以随时撤下自己发起的共读书目。"}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {confirmWithdraw ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={withdrawing}
+                              className="ps-cta ps-cta--quiet ps-cta--compact"
+                              onClick={() => {
+                                setConfirmWithdraw(false);
+                                setWithdrawError("");
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={withdrawing}
+                              className="ps-cta ps-cta--compact text-[var(--accent-vermilion-ink)]"
+                              onClick={async () => {
+                                if (withdrawing || !view.onWithdrawBook) return;
+                                setWithdrawing(true);
+                                setWithdrawError("");
+                                try {
+                                  await view.onWithdrawBook(book.id);
+                                  onClose();
+                                } catch {
+                                  setWithdrawError("撤下失败，请稍后重试。");
+                                } finally {
+                                  setWithdrawing(false);
+                                }
+                              }}
+                            >
+                              {withdrawing ? "正在撤下…" : "确认撤下"}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ps-cta ps-cta--quiet ps-cta--compact text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)]"
+                            onClick={() => setConfirmWithdraw(true)}
+                          >
+                            撤下本书
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <Feedback error={withdrawError} />
                   </section>
                 )}
               </>

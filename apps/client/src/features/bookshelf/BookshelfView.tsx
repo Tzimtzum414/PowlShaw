@@ -73,6 +73,7 @@ export interface BookshelfViewProps {
   readonly onRemoveBooks: (bookIds: readonly string[]) => Promise<void>;
   readonly onRelinkFile: (bookId: string) => Promise<void>;
   readonly onDownloadCoReading: (bookId: string) => Promise<void>;
+  readonly onSubmitToCoReading?: (book: ShelfBook) => void;
   readonly onOpenGlobalSearch: () => void;
   readonly onGoCoReading: () => void;
   readonly onGoByosRestore: () => void;
@@ -104,6 +105,7 @@ export function BookshelfView({
   onRemoveBooks,
   onRelinkFile,
   onDownloadCoReading,
+  onSubmitToCoReading,
   onGoCoReading,
   onOpenGlobalSearch,
   onGoByosRestore,
@@ -771,6 +773,14 @@ export function BookshelfView({
             onManageGroups={() => {
               if (liveBook) openGroupManager([liveBook.id]);
             }}
+            {...(onSubmitToCoReading
+              ? {
+                  onSubmitToCoReading: (book: ShelfBook) => {
+                    closeBookSheet();
+                    onSubmitToCoReading(book);
+                  },
+                }
+              : {})}
             onDownload={async (book) => {
               await onDownloadCoReading(book.coReadingBookId ?? book.id);
               closeBookSheet();

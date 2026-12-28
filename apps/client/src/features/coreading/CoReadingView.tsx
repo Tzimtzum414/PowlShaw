@@ -47,6 +47,8 @@ export interface CoReadingViewProps {
   ) => Promise<{ readonly copied: boolean }>;
   readonly onOpenWishDrawer?: () => void;
   readonly wishCount?: number;
+  readonly onOpenSubmitBook?: () => void;
+  readonly onWithdrawBook?: (bookId: string) => Promise<void>;
   readonly onRequireLogin: () => void;
   readonly onRefreshLobby: () => Promise<void>;
   readonly onEnrollBook: (bookId: string) => Promise<void>;
@@ -216,7 +218,18 @@ export function CoReadingView(props: CoReadingViewProps) {
               ariaLabel="共读分区"
             />
           </div>
-          <div className="flex items-center justify-end">
+          <div className="flex items-center justify-end gap-0.5">
+            {section === "room" && props.onOpenSubmitBook && (
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                className="ps-ui-label ps-pressable inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-[5px] border-0 bg-transparent px-1.5 text-[13px] text-[var(--accent-vermilion-ink)] hover:bg-[var(--bg-whisper)]"
+                onClick={() => (isLoggedIn ? props.onOpenSubmitBook?.() : props.onRequireLogin())}
+              >
+                <Icon name="plus" size={15} />
+                <span className="whitespace-nowrap">发起共读</span>
+              </button>
+            )}
             {props.onOpenWishDrawer && (
               <button
                 type="button"

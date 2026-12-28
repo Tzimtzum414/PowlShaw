@@ -331,6 +331,40 @@ export interface CoReadingBookSummary {
   readonly viewerCurrentChapter: number;
   readonly offlineCached: boolean;
   readonly concludedAt?: string | null;
+  readonly submittedByLabel?: string | null;
+  readonly canWithdraw?: boolean;
+  readonly isRecruiting?: boolean;
+}
+
+export type CoReadingSubmitStage = "preparing" | "uploading" | "processing" | "done";
+
+export interface CoReadingSubmitPickedFile {
+  readonly path: string;
+  readonly filename: string;
+  readonly title: string;
+  readonly author: string;
+  readonly mimeType: "application/epub+zip" | "text/plain" | "text/markdown";
+  readonly byteLength: number;
+}
+
+export interface CoReadingSubmitInput {
+  readonly localBookId?: string;
+  readonly filePath?: string;
+  readonly title: string;
+  readonly bookAuthor: string;
+  readonly introMarkdown?: string;
+  readonly status: "active" | "recruiting";
+  readonly copyrightBasis: "club_internal_study" | "public_domain" | "licensed";
+  readonly copyrightAcknowledged: true;
+}
+
+export interface CoReadingSubmitResult {
+  readonly bookId: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly bookAuthor: string;
+  readonly status: "active" | "recruiting" | "concluded";
+  readonly totalChapters: number;
 }
 
 interface CoReadingQuoteAnchor {

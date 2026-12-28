@@ -1255,6 +1255,118 @@ pub fn pick(
     }
 }
 
+const MAX_SUBMIT_BYTES: u64 = 25 * 1024 * 1024;
+
+pub(crate) fn submit_mime_for_filename(filename: &str) -> Option<&'static str> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match ext.as_str() {
+        "epub" => Some("application/epub+zip"),
+        "txt" => Some("text/plain"),
+        "md" | "markdown" => Some("text/markdown"),
+        _ => None,
+    }
+}
+
+fn title_from_filename(filename: &str) -> String {
+    Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未命名书目")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+pub fn pick_coreading_source(app: &AppHandle, dir: &Path) -> Result<V> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = dir;
+        let dialog = app.dialog().file();
+        #[cfg(target_os = "ios")]
+        let dialog = dialog.set_file_access_mode(tauri_plugin_dialog::FileAccessMode::Copy);
+        #[cfg(desktop)]
+        let dialog = dialog.add_filter("共读书目", &["epub", "txt", "md"]);
+        let Some(file) = dialog.blocking_pick_file() else {
+            return Ok(V::Null);
+        };
+        let path = file.into_path().map_err(anyhow::Error::from)?;
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("book.epub")
+            .to_owned();
+        let Some(mime) = submit_mime_for_filename(&filename) else {
+            return Err(crate::remote::ApiError("unsupported_format".into()).into());
+        };
+        let meta = std::fs::metadata(&path)?;
+        ensure!(meta.is_file(), "source_missing");
+        if meta.len() == 0 || meta.len() > MAX_SUBMIT_BYTES {
+            return Err(crate::remote::ApiError("file_too_large".into()).into());
+        }
+        Ok(json!({
+            "path": path.to_string_lossy(),
+            "filename": filename,
+            "title": title_from_filename(&filename),
+            "author": "",
+            "mimeType": mime,
+            "byteLength": meta.len(),
+        }))
+    }
+    #[cfg(target_os = "android")]
+    {
+        use std::io::Read;
+        let selected = call(
+            app,
+            "pick",
+            json!({"multiple": false, "folder": false, "persist": false}),
+        )?;
+        let Some(item) = selected["files"].as_array().and_then(|arr| arr.first()) else {
+            return Ok(V::Null);
+        };
+        let uri = item["uri"].as_str().context("import_permission_denied")?;
+        ensure!(
+            !uri.contains(['\n', '\r', '\0']),
+            "import_permission_denied"
+        );
+        let filename = item["name"]
+            .as_str()
+            .unwrap_or("book.epub")
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("book.epub")
+            .replace(':', "_");
+        let Some(mime) = submit_mime_for_filename(&filename) else {
+            return Err(crate::remote::ApiError("unsupported_format".into()).into());
+        };
+        let stage_dir = dir.join("submit-staging");
+        std::fs::create_dir_all(&stage_dir)?;
+        let staged = stage_dir.join(format!("{}-{}", uuid::Uuid::new_v4(), filename));
+        let file = descriptor(app, uri, "r").context("import_permission_denied")?;
+        let written = std::io::copy(
+            &mut file.take(MAX_SUBMIT_BYTES + 1),
+            &mut File::create(&staged)?,
+        )?;
+        if written == 0 || written > MAX_SUBMIT_BYTES {
+            let _ = std::fs::remove_file(&staged);
+            return Err(crate::remote::ApiError("file_too_large".into()).into());
+        }
+        Ok(json!({
+            "path": staged.to_string_lossy(),
+            "filename": filename,
+            "title": title_from_filename(&filename),
+            "author": "",
+            "mimeType": mime,
+            "byteLength": written,
+        }))
+    }
+}
+
 pub fn volume_turn(app: &AppHandle, enabled: bool) -> Result<V> {
     #[cfg(target_os = "android")]
     call(app, "volumeTurn", json!({"enabled":enabled}))?;

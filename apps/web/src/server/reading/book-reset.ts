@@ -9,6 +9,28 @@ export async function beginBookReset(tx: Reader, bookId: string) {
   });
 }
 
+// Both ordinary withdrawal and takedown must retire the public search documents.
+export async function beginBookRemoval(tx: Reader, bookId: string) {
+  await beginBookReset(tx, bookId);
+  await tx.execute({
+    sql: `DELETE FROM search_documents_fts WHERE rowid IN (
+          SELECT d.rowid FROM search_documents d
+           WHERE (d.doc_type = 'book_chapter' AND d.entity_id IN
+                    (SELECT id FROM reading_chapters WHERE book_id = ?))
+              OR (d.doc_type = 'essay' AND d.entity_id IN
+                    (SELECT id FROM reading_essays WHERE book_id = ?)))`,
+    args: [bookId, bookId],
+  });
+  await tx.execute({
+    sql: `DELETE FROM search_documents WHERE
+          (doc_type = 'book_chapter' AND entity_id IN
+            (SELECT id FROM reading_chapters WHERE book_id = ?))
+          OR (doc_type = 'essay' AND entity_id IN
+            (SELECT id FROM reading_essays WHERE book_id = ?))`,
+    args: [bookId, bookId],
+  });
+}
+
 export async function finishBookReset(tx: Reader, bookId: string, now: string) {
   await tx.execute({
     sql: "UPDATE reading_books SET content_revision=content_revision+1 WHERE id=?",

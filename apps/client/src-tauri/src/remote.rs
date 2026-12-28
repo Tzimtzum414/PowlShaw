@@ -3125,6 +3125,7 @@ impl PublicList {
                         "bubbleCount",
                         "essayCount",
                         "chapterCount",
+                        "submittedByLabel",
                     ],
                 )
             }
@@ -3407,6 +3408,9 @@ fn cache_only_result(c: &Client, name: &str, args: &V) -> Result<Option<V>> {
                     "coverUrl":public_image(&origin, &book["coverUrl"]),
                     "coverAspectRatio":lobby_cover_ratio(&book, shelf),
                     "status":if book["status"]=="concluded"{"concluded"}else{"active"},
+                    "isRecruiting":book["status"]=="recruiting",
+                    "submittedByLabel":book["submittedByLabel"],
+                    "canWithdraw":false,
                     "softDeleted":book["softDeleted"],
                     "enrolled":shelf.is_some(),
                     "enrolledCount":book["enrolledCount"],
@@ -3801,6 +3805,202 @@ fn feed(origin: &str, v: &V) -> V {
     item
 }
 
+const MAX_MEMBER_SUBMIT_BYTES: usize = 25 * 1024 * 1024;
+
+fn submit_safe_filename(raw: &str, ext: &str) -> String {
+    let base = Path::new(raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book")
+        .chars()
+        .filter(|c| {
+            !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control()
+        })
+        .take(120)
+        .collect::<String>();
+    let stem = base.trim().trim_matches('.');
+    format!("{}.{ext}", if stem.is_empty() { "book" } else { stem })
+}
+
+fn read_bounded_bytes(mut file: std::fs::File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((MAX_MEMBER_SUBMIT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > MAX_MEMBER_SUBMIT_BYTES {
+        return Err(ApiError("file_too_large".into()).into());
+    }
+    Ok(bytes)
+}
+
+fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -> Result<V> {
+    let emit = |stage: &str| {
+        let _ = app.emit("ps-reading-submit-progress", json!({"stage": stage}));
+    };
+    emit("preparing");
+    let title = text(input, "title")?.trim().to_owned();
+    let book_author = text(input, "bookAuthor")?.trim().to_owned();
+    let intro = input["introMarkdown"].as_str().unwrap_or("").to_owned();
+    let status = text(input, "status")?;
+    let copyright_basis = text(input, "copyrightBasis")?;
+    ensure!(
+        input["copyrightAcknowledged"].as_bool() == Some(true),
+        ApiError("invalid_input".into())
+    );
+
+    let mut staged_cleanup: Option<PathBuf> = None;
+    let (bytes, filename, mime_type): (Vec<u8>, String, &'static str) = if let Some(local_id) =
+        input["localBookId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+    {
+        let row: Option<(Option<String>, bool, String, String)> = c
+            .personal
+            .db
+            .query_row(
+                "SELECT f.uri, b.storage_mode='copy', b.format, coalesce(b.title, 'book')
+                       FROM local_books b
+                       LEFT JOIN file_bindings f ON f.book_id = b.id AND f.status = 'ready'
+                      WHERE b.id = ?1 AND b.origin = 'local'",
+                [local_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((uri, copy, format, fallback_title)) = row else {
+            return Err(ApiError("source_missing".into()).into());
+        };
+        let (mime, ext) = match format.as_str() {
+            "EPUB" => ("application/epub+zip", "epub"),
+            "TXT" => ("text/plain", "txt"),
+            "MD" => ("text/markdown", "md"),
+            _ => return Err(ApiError("unsupported_format".into()).into()),
+        };
+        let Some(uri) = uri.filter(|u| !u.trim().is_empty()) else {
+            return Err(ApiError("source_missing".into()).into());
+        };
+        let file = reader::open_archive(
+            #[cfg(target_os = "android")]
+            app,
+            &c.personal.dir,
+            &uri,
+            copy,
+        )
+        .map_err(|_| anyhow::Error::new(ApiError("source_missing".into())))?;
+        let data = read_bounded_bytes(file)?;
+        let name = submit_safe_filename(&fallback_title, ext);
+        (data, name, mime)
+    } else if let Some(raw_path) = input["filePath"].as_str().filter(|s| !s.trim().is_empty()) {
+        let path = PathBuf::from(raw_path);
+        let raw_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("book.epub");
+        let Some(mime) = crate::native::submit_mime_for_filename(raw_name) else {
+            return Err(ApiError("unsupported_format".into()).into());
+        };
+        let ext = match mime {
+            "application/epub+zip" => "epub",
+            "text/plain" => "txt",
+            _ => "md",
+        };
+        let stage_root = c.personal.dir.join("submit-staging");
+        if path.starts_with(&stage_root) {
+            staged_cleanup = Some(path.clone());
+        }
+        let file = std::fs::File::open(&path)
+            .map_err(|_| anyhow::Error::new(ApiError("source_missing".into())))?;
+        let data = read_bounded_bytes(file)?;
+        let name = submit_safe_filename(raw_name, ext);
+        (data, name, mime)
+    } else {
+        return Err(ApiError("source_missing".into()).into());
+    };
+
+    let result = (|| -> Result<V> {
+        let mut submit_payload = json!({
+            "operationId": uuid::Uuid::new_v4().to_string(),
+            "title": title,
+            "bookAuthor": book_author,
+            "status": status,
+            "copyrightBasis": copyright_basis,
+            "copyrightAcknowledged": true,
+            "mimeType": mime_type,
+            "byteLength": bytes.len(),
+            "filename": filename,
+        });
+        if !intro.trim().is_empty() {
+            submit_payload["introMarkdown"] = json!(intro);
+        }
+        let created = request(api, "POST", "reading/submit", submit_payload)?;
+        let book_id = text(&created, "bookId")?.to_owned();
+        let job_id = text(&created, "jobId")?.to_owned();
+        let upload_url = text(&created, "uploadUrl")?.to_owned();
+        let content_type = created["headers"]["Content-Type"]
+            .as_str()
+            .unwrap_or(mime_type)
+            .to_owned();
+        let allowed_upload = upload_url.starts_with("https://")
+            || (cfg!(debug_assertions)
+                && (upload_url.starts_with("http://127.0.0.1:")
+                    || upload_url.starts_with("http://localhost:")));
+        if !allowed_upload {
+            let _ = request(
+                api,
+                "POST",
+                "reading/withdraw",
+                json!({
+                    "operationId": uuid::Uuid::new_v4().to_string(),
+                    "bookId": book_id,
+                }),
+            );
+            return Err(ApiError("upload_failed".into()).into());
+        }
+
+        emit("uploading");
+        let uploader = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let put_ok = uploader
+            .put(&upload_url)
+            .header("Content-Type", &content_type)
+            .body(bytes)
+            .send()
+            .is_ok_and(|res| res.status().is_success());
+        if !put_ok {
+            let _ = request(
+                api,
+                "POST",
+                "reading/withdraw",
+                json!({
+                    "operationId": uuid::Uuid::new_v4().to_string(),
+                    "bookId": book_id,
+                }),
+            );
+            return Err(ApiError("upload_failed".into()).into());
+        }
+
+        emit("processing");
+        let done = request(
+            api,
+            "POST",
+            "reading/submit/complete",
+            json!({
+                "operationId": uuid::Uuid::new_v4().to_string(),
+                "bookId": book_id,
+                "jobId": job_id,
+            }),
+        )?;
+        emit("done");
+        Ok(done)
+    })();
+
+    if let Some(staged) = staged_cleanup {
+        let _ = std::fs::remove_file(staged);
+    }
+    result
+}
+
 pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> {
     if name == "auth_logout" {
         let api = c.api().ok();
@@ -4111,7 +4311,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                 if !b["enrolled"].is_boolean() {
                     b["enrolled"] = json!(local.is_some());
                 }
-                result.push(json!({"id":key,"slug":b["bookSlug"],"editionNo":b["editionNo"],"title":b["title"],"author":b["author"],"description":b["description"],"coverUrl":public_image(origin, &b["coverUrl"]),"coverAspectRatio":lobby_cover_ratio(&b, local),"status":if b["status"]=="concluded"{"concluded"}else{"active"},"softDeleted":b["softDeleted"],"enrolled":b["enrolled"],"enrolledCount":b["enrolledCount"],"bubbleCount":b["bubbleCount"],"essayCount":b["essayCount"],"totalChapters":b["chapterCount"],"viewerCompletedChapters":local.map_or(0,|v|v.completed_chapter_keys.len()),"viewerCurrentChapter":local.map_or(0,|v|v.current_chapter_index),"offlineCached":local.is_some_and(|v|v.offline_ready)}))
+                result.push(json!({"id":key,"slug":b["bookSlug"],"editionNo":b["editionNo"],"title":b["title"],"author":b["author"],"description":b["description"],"coverUrl":public_image(origin, &b["coverUrl"]),"coverAspectRatio":lobby_cover_ratio(&b, local),"status":if b["status"]=="concluded"{"concluded"}else{"active"},"isRecruiting":b["status"]=="recruiting","submittedByLabel":b["submittedByLabel"],"canWithdraw":b["canWithdraw"].as_bool().unwrap_or(false),"softDeleted":b["softDeleted"],"enrolled":b["enrolled"],"enrolledCount":b["enrolledCount"],"bubbleCount":b["bubbleCount"],"essayCount":b["essayCount"],"totalChapters":b["chapterCount"],"viewerCompletedChapters":local.map_or(0,|v|v.completed_chapter_keys.len()),"viewerCurrentChapter":local.map_or(0,|v|v.current_chapter_index),"offlineCached":local.is_some_and(|v|v.offline_ready)}))
             }
             if let Some(p) = uid {
                 let mut denied = HashSet::new();
@@ -4152,6 +4352,29 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
         "reading_enroll" => {
             post("reading/enroll", json!({"bookSlug":slug}))?;
             return Ok(V::Null);
+        }
+        "reading_submit_book" => {
+            let outcome = submit_member_book(c, &api, &a["input"], app)?;
+            let _ = std::fs::remove_file(
+                ListSnapshot::new(&c.personal.dir, PublicList::Lobby, origin, &V::Null).path,
+            );
+            return Ok(outcome);
+        }
+        "reading_withdraw_book" => {
+            let book_id = text(a, "bookId")?;
+            let res = request(
+                &api,
+                "POST",
+                "reading/withdraw",
+                json!({
+                    "operationId": uuid::Uuid::new_v4().to_string(),
+                    "bookId": book_id,
+                }),
+            )?;
+            let _ = std::fs::remove_file(
+                ListSnapshot::new(&c.personal.dir, PublicList::Lobby, origin, &V::Null).path,
+            );
+            return Ok(res);
         }
         "reading_download_offline" => return download(c, &api, &slug, app).map_err(download_error),
         "reading_list_matrix" => {

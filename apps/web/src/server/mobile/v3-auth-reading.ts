@@ -9,6 +9,10 @@ import {
   mobileErrorCodeV3Schema,
   deviceMetadataSchema,
   readingEssaySchema,
+  readingSubmitInput,
+  readingSubmitOutput,
+  readingSubmitCompleteInput,
+  readingSubmitCompleteOutput,
   profileOutput,
   type MobileV3EndpointId,
   type MobileV3Request,
@@ -30,6 +34,7 @@ import {
 import { checkAuthRateLimit, recordAuthFailure, enforceActionRateLimit } from "../auth/rate-limit";
 import { getLiveDevice, SESSION_TTL_MS, type DeviceSessionOptions } from "../auth/session-store";
 import { getSessionActor, opaqueAccountScope } from "../auth/session";
+import { hasGrant } from "../auth/management";
 import { clientIpFromHeaders, hashIp, sha256Hex } from "../auth/tokens";
 import {
   getProfileSettings,
@@ -38,7 +43,6 @@ import {
   AccountAvatarValidationError,
 } from "../auth/account-profile";
 import {
-  readingPublicSql,
   readingOverviewSql,
   readingInteractionSql,
   readingBodySql,
@@ -47,6 +51,19 @@ import {
   parseCompletedIndices,
 } from "../reading/permissions";
 import { enrollReadingBook, syncReadingProgress } from "../reading/enroll";
+import {
+  completeMemberReadingSubmit,
+  readCommittedMemberBook,
+  renewMemberReadingUpload,
+  submitMemberReadingBook,
+  withdrawMemberReadingBook,
+} from "../reading/member-submit";
+import {
+  readingLobbyFields,
+  readingLobbyFrom,
+  readingLobbySubmitter,
+  readingLobbyVisible,
+} from "../reading/queries";
 import { listMarginBubblePage, readingReaderKey } from "../reading/bubble-queries";
 import {
   createMarginBubble,
@@ -103,6 +120,11 @@ function missing(): never {
 }
 function revision(actual: number, expected: number) {
   if (actual !== expected) throw new Failure("revision_conflict", 409, { currentRevision: actual });
+}
+function submissionData<T extends { ok: true }>(value: T): Omit<T, "ok"> {
+  const copy: Record<string, unknown> = { ...value };
+  delete copy["ok"];
+  return copy as Omit<T, "ok">;
 }
 function domain<
   T extends
@@ -350,6 +372,24 @@ export async function withDeviceV3(
     )
       fail("unauthorized", 401);
   };
+  if (id === "POST reading/submit/complete") {
+    // The upload pipeline takes its own write lease and transaction. Bind the operation
+    // first, then let the pipeline commit or clean up independently of the HTTP result.
+    const target = readingSubmitCompleteInput.parse(input);
+    const replay = await withScopedWrite(db, async (tx) => {
+      await verify(tx);
+      const prior = await one(tx, receiptSql, [uid, input.operationId]);
+      if (prior) {
+        if (prior["digest"] !== digest) fail("operation_conflict", 409);
+        return readCommittedMemberBook(tx, device.actor, target);
+      }
+      await receipt(tx, uid, input.operationId, digest, { jobId: target.jobId });
+      return null;
+    });
+    return replay
+      ? { version: "v3", ok: true, data: readingSubmitCompleteOutput.parse(replay) }
+      : execute(db);
+  }
   if (id === "PUT profile/avatar") {
     const prior = await one(db, receiptSql, [uid, input.operationId]);
     if (prior) {
@@ -376,11 +416,25 @@ export async function withDeviceV3(
       )
         missing();
       const saved = JSON.parse(String(prior["response_json"]));
+      if (id === "POST reading/submit") {
+        const renewed = await renewMemberReadingUpload(
+          tx,
+          getStorageProvider(),
+          device.actor,
+          readingSubmitInput.parse(input),
+          saved.jobId,
+        );
+        const data = readingSubmitOutput.parse(submissionData(domain(renewed)));
+        return { version: "v3", ok: true, data };
+      }
       if (id === "POST session/renew") saved.data.token = device.token;
       return saved;
     }
     const output = await execute(tx);
-    if (id === "POST session/renew") {
+    if (id === "POST reading/submit") {
+      const { jobId } = (output as { data: { jobId: string } }).data;
+      await receipt(tx, uid, input.operationId, digest, { jobId });
+    } else if (id === "POST session/renew") {
       const saved = structuredClone(output) as { data: { token?: string } };
       delete saved.data.token;
       await receipt(tx, uid, input.operationId, digest, saved);
@@ -605,7 +659,7 @@ const summaryColumns = `b.id,b.slug,b.title,b.book_author,b.status,b.total_chapt
     AND m.target_id=ch.id WHERE ch.book_id=b.id AND m.visibility='co_reading_shared' AND m.note_text<>?) AS bubble_count,
   (SELECT COUNT(*) FROM reading_essays e WHERE e.book_id=b.id AND (e.visibility='public' OR
     (e.visibility='members_only' AND viewer.status='active' AND viewer.is_active=1))) AS essay_count,
-  (SELECT COUNT(*)+1 FROM (SELECT created_at,id FROM reading_books b WHERE ${readingPublicSql()}) prior
+  (SELECT COUNT(*)+1 FROM (SELECT b.created_at,b.id ${readingLobbyFrom} WHERE ${readingLobbyVisible}) prior
     WHERE (prior.created_at,prior.id)<(b.created_at,b.id)) AS edition_no`;
 function summary(r: Row) {
   return {
@@ -1387,15 +1441,21 @@ async function dispatch(db: Db, op: Operation, device: Device | null, request: R
       return authenticate(db, id, input, device, request);
     case "GET reading/media":
       return media(db, device, input, request);
-    case "GET reading/lobby":
+    case "GET reading/lobby": {
+      const activeViewer = device?.actor.status === "active" ? device.actor.id : null;
+      const managesReading = activeViewer !== null && (await hasGrant(db, activeViewer, "reading"));
       return page(
         db,
         input,
-        `SELECT b.created_at AS sk,b.id AS rid,${summaryColumns} FROM reading_books b ${viewerJoin} WHERE ${readingPublicSql()} ${input.status ? "AND b.status=?" : ""}`,
+        `SELECT b.created_at AS sk, b.id AS rid, ${summaryColumns},
+                b.uploaded_by_id, ${readingLobbySubmitter}
+           ${readingLobbyFrom} ${viewerJoin}
+          WHERE ${readingLobbyVisible} ${input.status ? "AND b.status=?" : ""}`,
         [WITHDRAWN_BUBBLE_PLACEHOLDER, viewer, ...(input.status ? [input.status] : [])],
-        summary,
+        (row) => ({ ...summary(row), ...readingLobbyFields(row, activeViewer, managesReading) }),
         true,
       );
+    }
     case "GET reading/overview":
       return overview(db, viewer, input);
     case "GET reading/essays":
@@ -1466,6 +1526,22 @@ async function dispatch(db: Db, op: Operation, device: Device | null, request: R
     case "PUT profile/avatar":
       domain(await updateAccountAvatar(db, uid, input.bytes, input.expectedRevision));
       return profile(db, uid);
+    case "POST reading/submit":
+      return submissionData(
+        domain(await submitMemberReadingBook(db, getStorageProvider(), device.actor, input)),
+      );
+    case "POST reading/submit/complete": {
+      const done = submissionData(
+        domain(await completeMemberReadingSubmit(db, getStorageProvider(), device.actor, input)),
+      );
+      schedulePendingTagDrain();
+      return done;
+    }
+    case "POST reading/withdraw": {
+      const done = submissionData(domain(await withdrawMemberReadingBook(db, device.actor, input)));
+      schedulePendingTagDrain();
+      return done;
+    }
     case "POST reading/enroll": {
       domain(await enrollReadingBook(db, uid, { bookSlug: input.bookSlug, authorSlug: null }));
       const target = await findReaderBook(db, input.bookSlug, uid);

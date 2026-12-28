@@ -82,6 +82,7 @@ fn lane(name: &str) -> Lane {
         "fonts_list_system" => Lane::Fonts,
         "media_share_png" | "media_copy_png" | "media_clear_share_cache" => Lane::Media,
         "library_import_picker"
+        | "reading_submit_pick_file"
         | "library_import_folder"
         | "library_import_dropped"
         | "library_add_watch_root"

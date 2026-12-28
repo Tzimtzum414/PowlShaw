@@ -105,6 +105,11 @@ const PrivacyLockCurtain = lazy(() =>
 const AllNotesSheet = lazy(() =>
   import("@/features/profile/AllNotesSheet").then((m) => ({ default: m.AllNotesSheet })),
 );
+const CoReadingSubmitDrawer = lazy(() =>
+  import("@/features/coreading/CoReadingSubmitDrawer").then((m) => ({
+    default: m.CoReadingSubmitDrawer,
+  })),
+);
 const LazyCoReadingView = lazy(() =>
   import("@/features/coreading/CoReadingView").then(({ CoReadingView }) => ({
     default: CoReadingView,
@@ -669,6 +674,10 @@ export function App() {
   const [searchVersion, setSearchVersion] = useState(0);
   const displayAction = useRef<(() => void) | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
+  const [submitCoReading, setSubmitCoReading] = useState<{
+    readonly open: boolean;
+    readonly book: ShelfBook | null;
+  }>({ open: false, book: null });
   const [importingNote, setImportingNote] = useState<string | null>(null);
   const importBusy = useRef(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
@@ -1523,6 +1532,7 @@ export function App() {
     setRevocationGeneration(++overlayGeneration.current);
     setGlobalSearchOpen(false);
     setNotesOpen(false);
+    setSubmitCoReading({ open: false, book: null });
     resetWishes();
     setCircleDraftQuote(null);
     setSalonDraftText(null);
@@ -2817,6 +2827,20 @@ export function App() {
     ...readingTools,
     onOpenWishDrawer: showWishes,
     wishCount: wishes.items.length,
+    onOpenSubmitBook: () => {
+      if (!session?.authenticated) {
+        setAuthModalOpen(true);
+        return;
+      }
+      setSubmitCoReading({ open: true, book: null });
+    },
+    onWithdrawBook: async (bookId) => {
+      await port.withdrawCoReadingBook(bookId);
+      if (!sameOverlay()) return;
+      notify("已撤下共读书目", "success");
+      pendingReads.current.delete("lobby");
+      void refreshLobby();
+    },
     isLoggedIn: Boolean(session?.authenticated),
     isOffline,
     lobbyBooks,
@@ -3376,6 +3400,13 @@ export function App() {
                     }
                   }}
                   onDownloadCoReading={onDownloadBook}
+                  onSubmitToCoReading={(book) => {
+                    if (!session?.authenticated) {
+                      setAuthModalOpen(true);
+                      return;
+                    }
+                    setSubmitCoReading({ open: true, book });
+                  }}
                   onOpenGlobalSearch={openSearch}
                   onGoCoReading={() => selectTab("coreading")}
                   onGoByosRestore={() => selectTab("profile")}
@@ -3668,6 +3699,25 @@ export function App() {
           else event.preventDefault();
         }}
       >
+        {submitCoReading.open && !privateScreen && (
+          <Suspense fallback={null}>
+            <CoReadingSubmitDrawer
+              key={submitCoReading.book?.id ?? "picker"}
+              open
+              initialLocalBook={submitCoReading.book}
+              shelfBooks={books}
+              onClose={() => setSubmitCoReading({ open: false, book: null })}
+              onPickFile={() => port.pickCoReadingSubmitFile()}
+              onSubmit={(input) => port.submitCoReadingBook(input)}
+              onSubmitted={async (result) => {
+                notify(`已提交《${result.title}》到共读室`, "success");
+                pendingReads.current.delete("lobby");
+                await refreshLobby();
+                selectTab("coreading");
+              }}
+            />
+          </Suspense>
+        )}
         {notesOpen && !privateScreen && (
           <Suspense fallback={null}>
             <AllNotesSheet

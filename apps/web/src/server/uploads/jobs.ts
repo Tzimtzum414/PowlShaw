@@ -47,7 +47,7 @@ export interface CreatedUploadJob {
 
 /** 01 §5.4 — /presign persists the exact declared size before any bytes move. */
 export async function createUploadJob(
-  client: LibsqlClient,
+  client: Pick<LibsqlClient, "execute">,
   input: CreateUploadJobInput,
 ): Promise<CreatedUploadJob> {
   if (input.expectedMime === "image/svg+xml") {

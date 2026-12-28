@@ -73,6 +73,8 @@ export function parseScheduleWeeks(json: string): ReadingScheduleWeekDto[] {
 }
 
 export interface PublicReadingBookListItemDto {
+  readonly submittedByLabel?: string | null;
+  readonly canWithdraw?: boolean;
   readonly slug: string;
   readonly title: string;
   readonly bookAuthor: string;
@@ -87,7 +89,28 @@ export interface PublicReadingBookListItemDto {
   readonly createdDateLabel: string;
 }
 
-const READING_BOOK_LIST_SELECT = `SELECT b.*,
+export const readingLobbyFrom = "FROM reading_books b JOIN users u ON u.id = b.uploaded_by_id";
+export const readingLobbyVisible = `${readingPublicSql()} AND (b.total_chapters > 0 OR u.role = 'admin')`;
+export const readingLobbySubmitter = `u.role AS submitter_role,
+  CASE WHEN u.role <> 'admin' AND trim(u.profile_nickname) NOT LIKE '%@%'
+         AND lower(trim(u.profile_nickname)) NOT IN (lower(u.username), lower(u.id))
+       THEN u.profile_nickname END AS submitter_nickname`;
+
+export function readingLobbyFields(
+  row: Record<string, unknown>,
+  viewerId: string | null,
+  managesReading: boolean,
+) {
+  return {
+    submittedByLabel:
+      row["submitter_role"] === "admin"
+        ? null
+        : formatVisibleDisplayName(s(row["submitter_nickname"]), "共读成员"),
+    canWithdraw: viewerId !== null && (managesReading || row["uploaded_by_id"] === viewerId),
+  };
+}
+
+const READING_BOOK_LIST_SELECT = `SELECT b.*, ${readingLobbySubmitter},
   (SELECT COUNT(*) FROM reading_enrollments e WHERE e.book_id = b.id) AS enrolled_member_count,
   (SELECT COUNT(*) FROM margin_bubbles m
     WHERE m.target_type = 'book_chapter' AND m.visibility = 'co_reading_shared'
@@ -98,6 +121,8 @@ const READING_BOOK_LIST_SELECT = `SELECT b.*,
 
 function readingBookListItem(row: Record<string, unknown>): PublicReadingBookListItemDto {
   return {
+    // Public lists are cached across viewers. Only the private mobile response is personalized.
+    ...readingLobbyFields(row, null, false),
     slug: s(row["slug"]),
     title: s(row["title"]),
     bookAuthor: s(row["book_author"]),
@@ -117,8 +142,8 @@ export async function listPublicReadingBooks(
   client: Reader,
 ): Promise<PublicReadingBookListItemDto[]> {
   const result = await client.execute({
-    sql: `${READING_BOOK_LIST_SELECT} FROM reading_books b
-           WHERE ${readingPublicSql()}
+    sql: `${READING_BOOK_LIST_SELECT} ${readingLobbyFrom}
+           WHERE ${readingLobbyVisible}
            ORDER BY b.created_at DESC, b.id DESC`,
   });
   return result.rows.map(readingBookListItem);

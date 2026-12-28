@@ -33,7 +33,12 @@ const summary = book.extend({
 });
 const chapter = z.strictObject({ chapterIndex, title: z.string(), bubbleCount: count });
 export const readingLobbyInput = page.extend({ status: liveReadingStatusSchema.optional() });
-export const readingLobbyOutput = paged(summary);
+export const readingLobbyOutput = paged(
+  summary.extend({
+    submittedByLabel: z.string().nullish(),
+    canWithdraw: z.boolean().optional(),
+  }),
+);
 export const readingOverviewInput = pageOfBook.extend({
   includeProgress: z.literal("1").optional(),
 });
@@ -49,6 +54,51 @@ export const readingOverviewOutput = summary
   .refine((b) => b.enrolled || (!b.softDeleted && b.viewerProgress === undefined));
 export const readingEnrollInput = write.extend(book.shape);
 export const readingEnrollOutput = book.extend({ bookRef: ref, enrolled: z.literal(true) });
+const submissionStatus = z.enum(["active", "recruiting"]);
+const submissionMime = z.enum(["application/epub+zip", "text/plain", "text/markdown"]);
+export const readingSubmitInput = write.extend({
+  title: z.string().trim().min(1).max(120),
+  bookAuthor: z.string().trim().min(1).max(80),
+  introMarkdown: z.string().max(2000).optional(),
+  status: submissionStatus,
+  copyrightBasis: z.enum(["club_internal_study", "public_domain", "licensed"]),
+  copyrightAcknowledged: z.literal(true),
+  mimeType: submissionMime,
+  byteLength: z
+    .int()
+    .min(1)
+    .max(25 * 1024 * 1024),
+  filename: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .regex(/^(?!\.{1,2}$)[^/\\:*?"<>|\p{Cc}]+$/u),
+});
+export const readingSubmitOutput = z.strictObject({
+  bookId: ref,
+  slug: ref,
+  jobId: ref,
+  uploadUrl: z.string().min(1),
+  method: z.literal("PUT"),
+  headers: z.strictObject({ "Content-Type": submissionMime }),
+  expiresInSeconds: z.int().positive(),
+});
+export const readingSubmitCompleteInput = write.extend({ bookId: ref, jobId: ref });
+export const readingSubmitCompleteOutput = z.strictObject({
+  bookId: ref,
+  slug: ref,
+  title: ref,
+  bookAuthor: ref,
+  status: liveReadingStatusSchema,
+  totalChapters: z.int().positive(),
+});
+export const readingWithdrawInput = write.extend({ bookId: ref });
+export const readingWithdrawOutput = z.strictObject({
+  bookId: ref,
+  slug: ref,
+  withdrawn: z.literal(true),
+});
 export const readingMatrixInput = pageOfBook;
 export const readingMatrixOutput = paged(
   z.strictObject({
