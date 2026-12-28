@@ -440,11 +440,12 @@ export function ReadingAnnotationsClient({
                           onClick={() =>
                             setShareSeed({
                               quoteText,
-                              noteText: noteText || null,
+                              noteText:
+                                item.visibility === "private_self" ? null : noteText || null,
                               noteAuthor: item.displayName,
                               sourceTitle: data.bookTitle,
                               sourceAuthor: data.bookAuthor,
-                              chapterTitle: chapterLabel,
+                              chapterTitle: item.chapterTitle?.trim() ? chapterLabel : null,
                               sourceKind: "reading_book",
                               dateLabel: item.createdDateLabel,
                             })

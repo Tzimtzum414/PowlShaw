@@ -1,4 +1,5 @@
 "use client";
+import { excerptDate } from "@powlshaw/reader-core";
 
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import Link from "next/link";
@@ -151,7 +152,7 @@ export function OfflineShelfClient({
         chapterTitle: activeEntry.subtitle ?? null,
         sourceKind: activeEntry.kind === "reading" ? "reading_book" : "work",
         publicUrlLabel: safePublicUrl,
-        dateLabel: new Date().toISOString().slice(0, 10),
+        dateLabel: excerptDate(),
       });
     };
 

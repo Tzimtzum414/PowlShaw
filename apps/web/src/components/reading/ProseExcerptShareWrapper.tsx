@@ -1,4 +1,5 @@
 "use client";
+import { excerptDate } from "@powlshaw/reader-core";
 
 import { useRef, useState } from "react";
 import { ExcerptShareDialog, type ExcerptShareSeed } from "@/components/reading/ExcerptShareDialog";
@@ -77,7 +78,7 @@ export function ProseExcerptShareWrapper({
               sourceKind,
               brandLabel,
               publicUrlLabel: publicUrl,
-              dateLabel: dateLabel ?? new Date().toISOString().slice(0, 10),
+              dateLabel: dateLabel ?? excerptDate(),
             });
           }}
         />

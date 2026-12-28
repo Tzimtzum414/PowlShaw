@@ -1,18 +1,21 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-  ArictiaButton,
-  Icon,
-  PaperButton,
-  PaperDialog,
-  StatusNotice,
-} from "@/components/primitives";
+  excerptDisplayName,
+  excerptPreferenceKey,
+  readExcerptPreferences,
+  type ExcerptPreferences,
+} from "@powlshaw/reader-core";
+import { useAuthCookie, useAccountScope } from "@/lib/ui/auth-cookie";
+import { useMemo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Icon, PaperDialog, StatusNotice } from "@/components/primitives";
 import { formatSiteCopy } from "@/config/site-copy";
 import { useAppearanceState } from "@/lib/ui/appearance";
 import { useExtraCopy } from "@/lib/ui/site-copy-context";
 import {
   canvasToPngBlob,
+  EXCERPT_CARD_PALETTES,
+  excerptFontReady,
   clampExcerptText,
   drawExcerptCardSync,
   ensureExcerptFontsReady,
@@ -80,6 +83,48 @@ const STYLE_OPTIONS: ReadonlyArray<{
  *   pasting directly into mobile QQ / WeChat works reliably.
  */
 export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialogProps>) {
+  const loggedIn = useAuthCookie();
+  const scope = useAccountScope();
+  if (!seed) return null;
+  return (
+    <ExcerptEditor
+      key={loggedIn ? (scope ?? "signed") : "guest"}
+      seed={seed}
+      onClose={onClose}
+      loggedIn={loggedIn}
+    />
+  );
+}
+
+function ExcerptEditor({
+  seed,
+  onClose,
+  loggedIn,
+}: {
+  seed: ExcerptShareSeed;
+  onClose: () => void;
+  loggedIn: boolean;
+}) {
+  const [readerDisplayName, setReaderDisplayName] = useState("");
+  useEffect(() => {
+    if (!loggedIn) return;
+    const request = new AbortController();
+    void fetch("/api/profile", {
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: request.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const { profile } = await res.json();
+        if (!request.signal.aborted && typeof profile?.nickname === "string")
+          setReaderDisplayName(excerptDisplayName(profile.nickname));
+      })
+      .catch(() => {
+        /* Offline and unpublished profiles have no signature. */
+      });
+    return () => request.abort();
+  }, [loggedIn]);
   const p5 = useExtraCopy("p5").reading;
   const mobileAppCopy = useExtraCopy("mobileApp");
   const readingPaperCopy = useExtraCopy("readingPaper");
@@ -98,12 +143,26 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
   const copyFeedbackTimerRef = useRef<number | null>(null);
 
   const [style, setStyle] = useState<ExcerptCardStyle>("washi");
-  const [followReadingFont, setFollowReadingFont] = useState<boolean>(false);
-  const [firstLineIndent, setFirstLineIndent] = useState<boolean>(false);
-  const [includeNote, setIncludeNote] = useState<boolean>(true);
-  const [includeChapter, setIncludeChapter] = useState<boolean>(true);
-  const [includeMeta, setIncludeMeta] = useState<boolean>(true);
-  const [includePublicUrl, setIncludePublicUrl] = useState<boolean>(true);
+  const [options, setOptions] = useState(() => {
+    try {
+      return readExcerptPreferences(localStorage.getItem(excerptPreferenceKey));
+    } catch {
+      return readExcerptPreferences(null);
+    }
+  });
+  const [fallbackKey, setFallbackKey] = useState("");
+  function change(key: keyof ExcerptPreferences, value: boolean) {
+    setOptions((current) => ({ ...current, [key]: value }));
+    setStatusMessage(null);
+    setCopiedTick(false);
+  }
+  useEffect(() => {
+    try {
+      localStorage.setItem(excerptPreferenceKey, JSON.stringify(options));
+    } catch {
+      /* Session only. */
+    }
+  }, [options]);
   const [customFontMeta, setCustomFontMeta] = useState<{
     readonly id: string;
     readonly label: string;
@@ -120,38 +179,35 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
     readonly text: string;
   } | null>(null);
 
-  const hasNote = Boolean(seed?.noteText && seed.noteText.trim().length > 0);
-  const hasChapter = Boolean(seed?.chapterTitle && seed.chapterTitle.trim().length > 0);
-  const hasPublicUrl = Boolean(
-    seed?.sourceKind === "work" && seed.publicUrlLabel && seed.publicUrlLabel.trim().length > 0,
+  const hasNote = Boolean(
+    seed.noteText?.trim() && !/\[\/?黑幕\]|data-heimu|ps-block-heimu/iu.test(seed.noteText),
   );
-  const clamped = seed ? clampExcerptText(seed.quoteText, seed.sourceKind) : null;
+  const hasChapter = Boolean(seed.chapterTitle?.trim());
+  const hasPublicUrl = Boolean(
+    seed.sourceKind === "work" && seed.publicUrlLabel && seed.publicUrlLabel.trim().length > 0,
+  );
+  const clamped = clampExcerptText(seed.quoteText, seed.sourceKind);
   const customFontId = extractCustomFontId(readingFont);
-  const renderKey = seed
-    ? JSON.stringify([
-        seed.quoteText,
-        seed.noteText ?? "",
-        seed.noteAuthor ?? "",
-        seed.sourceTitle,
-        seed.sourceAuthor,
-        seed.chapterTitle ?? "",
-        seed.sourceKind,
-        seed.brandLabel ?? "",
-        seed.publicUrlLabel ?? "",
-        seed.dateLabel ?? "",
-        style,
-        hasNote && includeNote,
-        hasChapter && includeChapter,
-        includeMeta,
-        hasPublicUrl && includePublicUrl,
-        followReadingFont,
-        readingFont,
-        firstLineIndent,
-      ])
-    : "";
-  const previewUrl = seed && previewState?.key === renderKey ? previewState.url : null;
+  const payload: ExcerptCardInput = useMemo(
+    () => ({
+      ...seed,
+      ...options,
+      noteText: hasNote ? (seed.noteText ?? null) : null,
+      noteAuthor: hasNote ? (seed.noteAuthor ?? null) : null,
+      style,
+      readingFont,
+      readerDisplayName,
+      includeReader: !!readerDisplayName && options.includeReader,
+      includeNote: hasNote && options.includeNote,
+      includeChapter: hasChapter && options.includeChapter,
+      includePublicUrl: hasPublicUrl && options.includePublicUrl,
+    }),
+    [seed, options, style, readingFont, readerDisplayName, hasNote, hasChapter, hasPublicUrl],
+  );
+  const renderKey = JSON.stringify(payload);
+  const previewUrl = previewState?.key === renderKey ? previewState.url : null;
   const previewReady = Boolean(previewUrl);
-  const fontLoading = Boolean(seed && fontLoadingKey === renderKey);
+  const fontLoading = fontLoadingKey === renderKey;
 
   useEffect(() => {
     if (!customFontId) return;
@@ -199,33 +255,12 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
   useLayoutEffect(() => {
     const seq = ++renderSeqRef.current;
     cachedBlobRef.current = null;
-    if (!seed || !canvasRef.current) {
+    if (!canvasRef.current) {
       return;
     }
 
     const canvas = canvasRef.current;
     const activeKey = renderKey;
-    const payload: ExcerptCardInput = {
-      quoteText: seed.quoteText,
-      noteText: hasNote ? (seed.noteText ?? null) : null,
-      noteAuthor: seed.noteAuthor ?? null,
-      sourceTitle: seed.sourceTitle,
-      sourceAuthor: seed.sourceAuthor,
-      chapterTitle: seed.chapterTitle ?? null,
-      sourceKind: seed.sourceKind,
-      brandLabel: seed.brandLabel ?? null,
-      publicUrlLabel: seed.publicUrlLabel ?? null,
-      dateLabel: seed.dateLabel ?? null,
-      style,
-      includeNote: hasNote && includeNote,
-      includeChapter: hasChapter && includeChapter,
-      includeMeta,
-      includePublicUrl: hasPublicUrl && includePublicUrl,
-      followReadingFont,
-      readingFont,
-      firstLineIndent,
-    };
-
     try {
       drawExcerptCardSync(canvas, payload);
     } catch {
@@ -238,9 +273,11 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
     }
 
     let cancelled = false;
+    let revision = 0;
     const encodeCurrent = async () => {
+      const ticket = ++revision;
       const blob = await canvasToPngBlob(canvas);
-      if (cancelled || seq !== renderSeqRef.current) return;
+      if (ticket !== revision || cancelled || seq !== renderSeqRef.current) return;
       cachedBlobRef.current = { seq, blob };
       const nextUrl = URL.createObjectURL(blob);
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
@@ -248,16 +285,11 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
       setPreviewState({ key: activeKey, url: nextUrl });
     };
 
-    // Start background PNG encode immediately for the synchronous frame so `<img>` refreshes in
-    // tens of milliseconds even when a cold font shard is still hydrating.
-    void encodeCurrent().catch(() => {
-      // Non-fatal: the visible `<canvas>` already reflects the latest frame.
-    });
-
     const fontTask = ensureExcerptFontsReady(payload, () => {
       if (cancelled || seq !== renderSeqRef.current) return;
       try {
         drawExcerptCardSync(canvas, payload);
+        setFallbackKey(excerptFontReady(payload) ? "" : activeKey);
         void encodeCurrent().catch(() => undefined);
       } catch {
         // Non-fatal: canvas already displays the previous frame.
@@ -274,11 +306,9 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
         window.clearTimeout(loadingTimer);
         if (cancelled || seq !== renderSeqRef.current) return;
         setFontLoadingKey((cur) => (cur === activeKey ? null : cur));
-        if (didLoadNewFonts) {
-          drawExcerptCardSync(canvas, payload);
-          return encodeCurrent();
-        }
-        return undefined;
+        setFallbackKey(excerptFontReady(payload) ? "" : activeKey);
+        if (didLoadNewFonts) drawExcerptCardSync(canvas, payload);
+        return encodeCurrent();
       })
       .catch(() => {
         window.clearTimeout(loadingTimer);
@@ -289,25 +319,11 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
       });
 
     return () => {
+      renderSeqRef.current = seq + 1;
       cancelled = true;
       window.clearTimeout(loadingTimer);
     };
-  }, [
-    firstLineIndent,
-    followReadingFont,
-    hasChapter,
-    hasNote,
-    hasPublicUrl,
-    includeChapter,
-    includeMeta,
-    includeNote,
-    includePublicUrl,
-    p5.shareCardCopyFallbackNotice,
-    readingFont,
-    renderKey,
-    seed,
-    style,
-  ]);
+  }, [payload, p5.shareCardCopyFallbackNotice, renderKey]);
 
   useEffect(() => {
     return () => {
@@ -317,30 +333,6 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
       }
     };
   }, []);
-
-  const buildInput = () => {
-    if (!seed) return null;
-    return {
-      quoteText: seed.quoteText,
-      noteText: hasNote ? (seed.noteText ?? null) : null,
-      noteAuthor: seed.noteAuthor ?? null,
-      sourceTitle: seed.sourceTitle,
-      sourceAuthor: seed.sourceAuthor,
-      chapterTitle: seed.chapterTitle ?? null,
-      sourceKind: seed.sourceKind,
-      brandLabel: seed.brandLabel ?? null,
-      publicUrlLabel: seed.publicUrlLabel ?? null,
-      dateLabel: seed.dateLabel ?? null,
-      style,
-      includeNote: hasNote && includeNote,
-      includeChapter: hasChapter && includeChapter,
-      includeMeta,
-      includePublicUrl: hasPublicUrl && includePublicUrl,
-      followReadingFont,
-      readingFont,
-      firstLineIndent,
-    };
-  };
 
   const buildFilename = (sourceTitle: string, activeStyle: ExcerptCardStyle) => {
     const safeTitle = sourceTitle.replace(/[^\p{L}\p{N}_-]+/gu, "-").slice(0, 28) || "excerpt";
@@ -352,35 +344,42 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
     if (cachedBlobRef.current && cachedBlobRef.current.seq === expectedSeq) {
       return cachedBlobRef.current.blob;
     }
-    const payload = buildInput();
-    if (!payload) return null;
+
     const { blob } = await exportExcerptCardPngBlob(payload);
     if (expectedSeq === renderSeqRef.current) {
       cachedBlobRef.current = { seq: expectedSeq, blob };
     }
-    return blob;
+    return expectedSeq === renderSeqRef.current ? blob : null;
   };
 
-  const handleDownload = async () => {
-    const payload = buildInput();
-    if (!payload || exporting) return;
+  const handleDownload = async (share: boolean) => {
+    if (exporting) return;
     setExporting(true);
     setStatusMessage(null);
     try {
       const blob = await resolveLatestBlob();
       if (!blob) return;
-      const filename = buildFilename(payload.sourceTitle, payload.style);
+      const filename = buildFilename(
+        options.includeSource ? payload.sourceTitle : "excerpt",
+        payload.style,
+      );
 
-      const shareOutcome = await shareOrSaveImageBlob(blob, filename, payload.sourceTitle);
-      if (shareOutcome === "shared") {
-        announceStatus("success", mobileAppCopy.shareCardNativeSharedNotice);
-        return;
-      }
-      if (shareOutcome === "cancelled") {
-        announceStatus("info", mobileAppCopy.shareCardNativeCancelledNotice);
-        return;
-      }
+      if (share || isNative) {
+        const shareOutcome = await shareOrSaveImageBlob(blob, filename, title, true);
+        if (shareOutcome === "shared") {
+          announceStatus("success", mobileAppCopy.shareCardNativeSharedNotice);
+          return;
+        }
+        if (shareOutcome === "cancelled") {
+          announceStatus("info", mobileAppCopy.shareCardNativeCancelledNotice);
+          return;
+        }
 
+        if (share) {
+          announceStatus("info", p5.shareCardShareUnsupported);
+          return;
+        }
+      }
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -398,10 +397,11 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
   };
 
   const handleCopyImage = () => {
-    const payload = buildInput();
-    if (!payload) return;
     setStatusMessage(null);
-    const filename = buildFilename(payload.sourceTitle, payload.style);
+    const filename = buildFilename(
+      options.includeSource ? payload.sourceTitle : "excerpt",
+      payload.style,
+    );
     const readyBlob =
       cachedBlobRef.current && cachedBlobRef.current.seq === renderSeqRef.current
         ? cachedBlobRef.current.blob
@@ -450,186 +450,169 @@ export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialo
 
   const showMobileLongPressHint = !isNative && isCoarsePointer && previewReady;
 
+  const switches: [keyof ExcerptPreferences, string, boolean][] = [
+    ["includeReader", p5.shareCardIncludeReaderLabel, !!readerDisplayName],
+    ["includeDate", p5.shareCardIncludeDateLabel, true],
+    ["includeChapter", p5.shareCardIncludeChapterLabel, hasChapter],
+    [
+      "includeSource",
+      p5.shareCardIncludeSourceLabel,
+      !!(seed.sourceTitle.trim() || seed.sourceAuthor.trim()),
+    ],
+    ["includeNote", p5.shareCardIncludeNoteLabel, hasNote],
+    ["includePublicUrl", p5.shareCardIncludeLinkLabel, hasPublicUrl],
+    ["firstLineIndent", p5.shareCardFirstLineIndentLabel, true],
+  ];
+  const toggle =
+    "min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] px-2 text-[13px] font-medium text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)] aria-pressed:shadow-[inset_0_-2px_currentColor]";
+  const action =
+    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border border-[var(--border-control)] text-[14px] font-medium disabled:cursor-wait";
+  const title = options.includeSource ? seed.sourceTitle : p5.shareCardDialogTitle;
+  // Preview first, then paper and type, then details. The footer keeps share primary.
   return (
     <PaperDialog
-      open={seed !== null}
-      onClose={() => {
-        if (previewUrlRef.current) {
-          URL.revokeObjectURL(previewUrlRef.current);
-          previewUrlRef.current = null;
-        }
-        cachedBlobRef.current = null;
-        setPreviewState(null);
-        setFontLoadingKey(null);
-        setStatusMessage(null);
-        setCopiedTick(false);
-        onClose();
-      }}
+      open
+      onClose={onClose}
       title={p5.shareCardDialogTitle}
-      {...(seed ? { eyebrow: `《${seed.sourceTitle}》` } : {})}
       closedBy="any"
-      maxWidthClass="max-w-[760px]"
+      maxWidthClass="max-w-[864px]"
+      footer={
+        <div className="grid w-full grid-cols-3 gap-2">
+          <button
+            className={action + " bg-[var(--ink-primary)] text-[var(--bg-book-page)]"}
+            type="button"
+            disabled={exporting}
+            onClick={() => void handleDownload(true)}
+          >
+            <Icon name="share-2" size={15} />
+            {p5.shareCardShareAction}
+          </button>
+          <button className={action} type="button" disabled={exporting} onClick={handleCopyImage}>
+            <Icon name={copiedTick ? "check" : "copy"} size={15} />
+            {p5.shareCardCopyImageAction}
+          </button>
+          <button
+            className={action}
+            type="button"
+            disabled={exporting}
+            onClick={() => void handleDownload(false)}
+          >
+            <Icon name="download" size={15} />
+            {p5.shareCardDownloadAction}
+          </button>
+        </div>
+      }
     >
-      {seed ? (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_228px] sm:gap-5">
-          <div className="sticky -top-4 z-10 -mx-5 -mt-4 border-b border-[var(--border-hair)] bg-[var(--bg-book-page)] px-5 pt-3 pb-2.5 sm:static sm:top-auto sm:z-auto sm:mx-0 sm:mt-0 sm:border-0 sm:bg-transparent sm:p-0">
-            <div className="flex flex-col items-center justify-center gap-2 border border-[var(--border-hair)] bg-[var(--bg-whisper)] p-2.5 sm:h-full sm:p-3">
-              <div className="grid place-items-center">
-                <canvas
-                  ref={canvasRef}
-                  role="img"
-                  aria-hidden={previewReady ? "true" : undefined}
-                  aria-label={
-                    previewReady ? undefined : `${p5.shareCardDialogTitle}：${seed.sourceTitle}`
-                  }
-                  className="col-start-1 row-start-1 block max-h-[30dvh] w-auto max-w-full border border-[var(--border-hair)] sm:max-h-[58vh]"
-                />
-                {previewUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={previewUrl}
-                    alt={`${p5.shareCardDialogTitle}：${seed.sourceTitle}`}
-                    className="col-start-1 row-start-1 block max-h-[30dvh] w-auto max-w-full border border-[var(--border-hair)] select-none sm:max-h-[58vh]"
-                  />
-                ) : null}
-              </div>
-              {fontLoading ? (
-                <p className="m-0 text-center font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
-                  {readingPaperCopy.readingFontLoadingHint}
-                </p>
-              ) : showMobileLongPressHint ? (
-                <p className="m-0 text-center font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
-                  {p5.shareCardLongPressHint}
-                </p>
-              ) : null}
-            </div>
+      <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(268px,38%)]">
+        <div className="min-w-0">
+          <div className="max-h-[36dvh] min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] sm:max-h-[58dvh]">
+            <canvas
+              ref={canvasRef}
+              role="img"
+              aria-label={title}
+              className={previewReady ? "hidden" : "block h-auto w-full"}
+            />
+            {previewUrl && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={previewUrl} alt={title} className="block h-auto w-full select-none" />
+            )}
           </div>
-
-          <div className="flex flex-col gap-4 font-[family-name:var(--font-ui)] text-[12px] font-medium">
-            <div className="space-y-2">
-              <p className="m-0 text-[var(--ink-muted)]">{p5.shareCardStyleLabel}</p>
-              <div className="grid grid-cols-2 gap-2">
-                {STYLE_OPTIONS.map((opt) => {
-                  const active = style === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setStyle(opt.id)}
-                      className={`min-h-[40px] cursor-pointer border px-2.5 text-center transition-colors duration-[120ms] [@media(pointer:coarse)]:min-h-[44px] ${
-                        active
-                          ? "border-[var(--accent-vermilion)] bg-[var(--surface-mark-reading)] text-[var(--accent-vermilion-ink)]"
-                          : "border-[var(--border-hair)] bg-[var(--bg-sheet)] text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
-                      }`}
-                    >
-                      {p5[opt.labelKey]}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="space-y-1.5 border-t border-[var(--border-hair)] pt-3 text-[var(--ink-secondary)]">
-              <label className="flex min-h-[36px] cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-[44px]">
-                <input
-                  type="checkbox"
-                  checked={followReadingFont}
-                  onChange={(e) => setFollowReadingFont(e.target.checked)}
-                  className="size-4 accent-[var(--accent-vermilion)]"
-                />
-                <span className="min-w-0 leading-[1.4]">
-                  {p5.shareCardFollowFontLabel}
-                  <span className="ml-1 text-[var(--ink-muted)]">（{activeReadingFontLabel}）</span>
-                </span>
-              </label>
-              <label className="flex min-h-[36px] cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-[44px]">
-                <input
-                  type="checkbox"
-                  checked={firstLineIndent}
-                  onChange={(e) => setFirstLineIndent(e.target.checked)}
-                  className="size-4 accent-[var(--accent-vermilion)]"
-                />
-                <span>{p5.shareCardFirstLineIndentLabel}</span>
-              </label>
-              {hasNote ? (
-                <label className="flex min-h-[36px] cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-[44px]">
-                  <input
-                    type="checkbox"
-                    checked={includeNote}
-                    onChange={(e) => setIncludeNote(e.target.checked)}
-                    className="size-4 accent-[var(--accent-vermilion)]"
-                  />
-                  <span>{p5.shareCardIncludeNoteLabel}</span>
-                </label>
-              ) : null}
-              {hasChapter ? (
-                <label className="flex min-h-[36px] cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-[44px]">
-                  <input
-                    type="checkbox"
-                    checked={includeChapter}
-                    onChange={(e) => setIncludeChapter(e.target.checked)}
-                    className="size-4 accent-[var(--accent-vermilion)]"
-                  />
-                  <span>{p5.shareCardIncludeChapterLabel}</span>
-                </label>
-              ) : null}
-              <label className="flex min-h-[36px] cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-[44px]">
-                <input
-                  type="checkbox"
-                  checked={includeMeta}
-                  onChange={(e) => setIncludeMeta(e.target.checked)}
-                  className="size-4 accent-[var(--accent-vermilion)]"
-                />
-                <span>{p5.shareCardIncludeMetaLabel}</span>
-              </label>
-              {hasPublicUrl ? (
-                <label className="flex min-h-[36px] cursor-pointer items-center gap-2 [@media(pointer:coarse)]:min-h-[44px]">
-                  <input
-                    type="checkbox"
-                    checked={includePublicUrl}
-                    onChange={(e) => setIncludePublicUrl(e.target.checked)}
-                    className="size-4 accent-[var(--accent-vermilion)]"
-                  />
-                  <span>{p5.shareCardIncludeLinkLabel}</span>
-                </label>
-              ) : null}
-            </div>
-
-            {clamped?.truncated ? (
-              <p className="m-0 border-l-2 border-[var(--border-control)] pl-2 text-[12px] leading-[1.6] text-[var(--ink-muted)]">
-                {formatSiteCopy(p5.shareCardTruncatedHint, { limit: clamped.limit })}
-              </p>
-            ) : null}
-
-            <div className="mt-auto flex flex-col gap-2.5 border-t border-[var(--border-hair)] pt-3">
-              <ArictiaButton
-                type="button"
-                tone="zone"
-                disabled={exporting}
-                onClick={() => void handleDownload()}
-              >
-                <Icon name={isNative || isCoarsePointer ? "share-2" : "download"} size={14} />
-                <span>
-                  {isNative || isCoarsePointer
-                    ? mobileAppCopy.shareCardNativeAction
-                    : p5.shareCardDownloadAction}
-                </span>
-              </ArictiaButton>
-              <PaperButton type="button" variant="secondary" onClick={handleCopyImage}>
-                <Icon name={copiedTick ? "check" : "copy"} size={13} />
-                <span>{p5.shareCardCopyImageAction}</span>
-              </PaperButton>
-            </div>
-
-            <div role="status" aria-live="polite" className="min-h-[1.5rem]">
-              {statusMessage ? (
-                <StatusNotice variant={statusMessage.variant}>{statusMessage.text}</StatusNotice>
-              ) : null}
-            </div>
+          <div
+            className="mt-1 empty:hidden text-center font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]"
+            role="status"
+          >
+            {fontLoading
+              ? readingPaperCopy.readingFontLoadingHint
+              : fallbackKey === renderKey
+                ? p5.shareCardFontFallback
+                : showMobileLongPressHint
+                  ? p5.shareCardLongPressHint
+                  : null}
           </div>
         </div>
-      ) : null}
+        <div className="flex min-w-0 flex-col justify-center gap-4 font-[family-name:var(--font-ui)] text-[13px] font-medium">
+          <div
+            className="grid grid-cols-4 gap-1.5"
+            role="group"
+            aria-label={p5.shareCardStyleLabel}
+          >
+            {STYLE_OPTIONS.map((opt) => {
+              const palette = EXCERPT_CARD_PALETTES[opt.id];
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={toggle + " rounded-[5px]"}
+                  style={{ backgroundColor: palette.cardBg, color: palette.inkPrimary }}
+                  disabled={exporting}
+                  aria-pressed={style === opt.id}
+                  onClick={() => {
+                    setStyle(opt.id);
+                    setStatusMessage(null);
+                    setCopiedTick(false);
+                  }}
+                >
+                  {p5[opt.labelKey]}
+                </button>
+              );
+            })}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5" role="group" aria-label={p5.shareCardFontLabel}>
+            {[false, true].map((value) => (
+              <button
+                key={String(value)}
+                type="button"
+                className={toggle + " rounded-[5px]"}
+                disabled={exporting}
+                aria-pressed={options.followReadingFont === value}
+                onClick={() => change("followReadingFont", value)}
+              >
+                {value ? p5.shareCardFollowFontLabel : p5.shareCardDefaultFontLabel}
+                <span className="block truncate text-[12px]">
+                  {value ? activeReadingFontLabel : readingPaperCopy.readingFontLabels.default}
+                </span>
+              </button>
+            ))}
+          </div>
+          <div
+            className="flex flex-wrap gap-1.5"
+            role="group"
+            aria-label={p5.shareCardOptionsLabel}
+          >
+            {switches.map(
+              ([key, label, visible]) =>
+                visible && (
+                  <button
+                    key={key}
+                    type="button"
+                    className="inline-flex min-h-[44px] min-w-[60px] grow cursor-pointer items-center justify-center gap-1.5 border border-[var(--border-control)] px-2 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)]"
+                    style={{ borderRadius: 999 }}
+                    disabled={exporting}
+                    aria-pressed={options[key]}
+                    onClick={() => change(key, !options[key])}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`size-2 shrink-0 border border-current ${options[key] ? "bg-current" : ""}`}
+                      style={{ borderRadius: "50%" }}
+                    />
+                    {label}
+                  </button>
+                ),
+            )}
+          </div>
+          {clamped?.truncated && (
+            <p className="m-0 text-[var(--ink-muted)]">
+              {formatSiteCopy(p5.shareCardTruncatedHint, { limit: clamped.limit })}
+            </p>
+          )}
+          <div role="status" className="empty:hidden">
+            {statusMessage && (
+              <StatusNotice variant={statusMessage.variant}>{statusMessage.text}</StatusNotice>
+            )}
+          </div>
+        </div>
+      </div>
     </PaperDialog>
   );
 }

@@ -1,4 +1,5 @@
 "use client";
+import { excerptDate } from "@powlshaw/reader-core";
 
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
@@ -309,6 +310,12 @@ export function ReadingRoomClient({
     workbench;
 
   // Keep the storage scope stable across HTML revisions, but reset live selections on account changes.
+  const excerptChapter = currentChapter.title?.trim()
+    ? formatSiteCopy(p5.essayQuoteSourceTemplate, {
+        chapter: currentChapter.chapterIndex,
+        title: currentChapter.title.trim(),
+      })
+    : null;
   const markScope = accountScope
     ? JSON.stringify(["reading", accountScope, book.slug, currentChapter.chapterIndex])
     : null;
@@ -1144,9 +1151,9 @@ export function ReadingRoomClient({
                   quoteText: quote,
                   sourceTitle: book.title,
                   sourceAuthor: book.bookAuthor,
-                  chapterTitle: `第 ${currentChapter.chapterIndex} 章 · ${currentChapter.title}`,
+                  chapterTitle: excerptChapter,
                   sourceKind: "reading_book",
-                  dateLabel: new Date().toISOString().slice(0, 10),
+                  dateLabel: excerptDate(),
                 });
               },
             },
@@ -1160,8 +1167,8 @@ export function ReadingRoomClient({
       bookmarkBusy,
       bubblePreference,
       bubblesVisible,
-      currentChapter.chapterIndex,
       currentChapter.title,
+      excerptChapter,
       currentParagraphBookmark,
       isRetiredChapter,
       handleAddOrToggleCurrentBookmark,
@@ -1500,9 +1507,9 @@ export function ReadingRoomClient({
             quoteText: selection.quoteText,
             sourceTitle: book.title,
             sourceAuthor: book.bookAuthor,
-            chapterTitle: `第 ${currentChapter.chapterIndex} 章 · ${currentChapter.title}`,
+            chapterTitle: excerptChapter,
             sourceKind: "reading_book",
-            dateLabel: new Date().toISOString().slice(0, 10),
+            dateLabel: excerptDate(),
           })
         }
         clearSignal={selectionClearSeq}
@@ -1548,11 +1555,14 @@ export function ReadingRoomClient({
         onShareBubble={(bubble) =>
           setShareSeed({
             quoteText: bubble.anchor.exact,
-            noteText: bubble.noteText || null,
+            noteText:
+              bubble.visibility === "private_self" || bubble.isWithdrawnPlaceholder
+                ? null
+                : bubble.noteText || null,
             noteAuthor: bubble.displayName,
             sourceTitle: book.title,
             sourceAuthor: book.bookAuthor,
-            chapterTitle: `第 ${currentChapter.chapterIndex} 章 · ${currentChapter.title}`,
+            chapterTitle: excerptChapter,
             sourceKind: "reading_book",
             dateLabel: bubble.createdDateLabel,
           })

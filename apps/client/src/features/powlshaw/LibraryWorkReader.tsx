@@ -930,6 +930,7 @@ function LibraryReaderSession(props: Props) {
         {media && <EditorialMediaOverlay media={media} onClose={() => setMedia(null)} />}
         {work && excerpt && (
           <ExcerptCardModal
+            activeFont={font}
             open
             onClose={() => setExcerpt(null)}
             quote={excerpt.quote}

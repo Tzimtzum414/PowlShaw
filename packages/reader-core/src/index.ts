@@ -1,3 +1,4 @@
+export * from "./excerpt.ts";
 export * from "./text-anchor.ts";
 export * from "./highlight-sweepline.ts";
 export * from "./bubble-clustering.ts";

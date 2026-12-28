@@ -1,3 +1,4 @@
+import { excerptMetadata, excerptDisplayName } from "@powlshaw/reader-core";
 import type { ReadingFont } from "@powlshaw/contracts";
 import {
   ensureReadingFontReadyForText,
@@ -23,7 +24,11 @@ export interface ExcerptCardInput {
   readonly style: ExcerptCardStyle;
   readonly includeNote: boolean;
   readonly includeChapter: boolean;
-  readonly includeMeta: boolean;
+  readonly includeMeta?: boolean;
+  readonly includeSource?: boolean;
+  readonly includeDate?: boolean;
+  readonly includeReader?: boolean;
+  readonly readerDisplayName?: string | null;
   readonly includePublicUrl: boolean;
   /** When true, render excerpt quote body using `readingFont` (including built-in OFL & local custom fonts). */
   readonly followReadingFont?: boolean;
@@ -82,7 +87,7 @@ export interface ExcerptCardPalette {
 export const EXCERPT_CARD_PALETTES: Readonly<Record<ExcerptCardStyle, ExcerptCardPalette>> = {
   washi: {
     outerBg: "#F4F2EC",
-    cardBg: "#FFFFFF",
+    cardBg: "#FFFEFA",
     noteBg: "#F8F7F3",
     inkPrimary: "#1B1A18",
     inkSecondary: "#53504A",
@@ -95,8 +100,8 @@ export const EXCERPT_CARD_PALETTES: Readonly<Record<ExcerptCardStyle, ExcerptCar
   },
   vermilion: {
     outerBg: "#F6F1EC",
-    cardBg: "#FFFFFF",
-    noteBg: "#FAF4F3",
+    cardBg: "#FBF3E5",
+    noteBg: "#F4E9D7",
     inkPrimary: "#1E1917",
     inkSecondary: "#544C47",
     inkMuted: "#6F655F",
@@ -121,8 +126,8 @@ export const EXCERPT_CARD_PALETTES: Readonly<Record<ExcerptCardStyle, ExcerptCar
   },
   celadon: {
     outerBg: "#EDF3F1",
-    cardBg: "#FFFFFF",
-    noteBg: "#F4F8F6",
+    cardBg: "#EDF6F2",
+    noteBg: "#E1EFE9",
     inkPrimary: "#18201E",
     inkSecondary: "#4B5955",
     inkMuted: "#5B6B67",
@@ -457,17 +462,17 @@ function drawHorizontalCard(
 ): ExcerptCardRenderSummary {
   const palette = EXCERPT_CARD_PALETTES[input.style];
   const logicalWidth = 560;
-  const outerPad = 24;
+  const outerPad = 16;
   const cardX = outerPad;
   const cardW = logicalWidth - outerPad * 2;
-  const innerPadX = input.style === "vermilion" ? 42 : 36;
-  const innerPadTop = input.style === "vermilion" ? 40 : 34;
+  const innerPadX = 36;
+  const innerPadTop = 34;
   const innerPadBottom = 28;
   const contentW = cardW - innerPadX * 2;
-  const quoteMaxW = input.style === "celadon" ? contentW - 18 : contentW;
+  const quoteMaxW = contentW;
 
   const activeFont =
-    input.followReadingFont && input.readingFont
+    input.followReadingFont && input.readingFont && excerptFontReady(input)
       ? resolveReadingFontStack(input.readingFont, "canvas")
       : { family: FONT_BODY, loadTarget: null, loadFamilies: [], opticalScale: 1 };
 
@@ -514,14 +519,9 @@ function drawHorizontalCard(
   }
 
   // Measure non-squashed wrapped footer metadata
-  const sourceLine = input.sourceAuthor.trim()
-    ? `《${input.sourceTitle}》 · ${input.sourceAuthor.trim()}`
-    : `《${input.sourceTitle}》`;
+  const { source: sourceLine, chapter: chapterText, signature } = excerptMetadata(input);
   measureCtx.font = `500 15px ${FONT_DISPLAY}`;
-  const sourceLines = wrapBoundedLines(measureCtx, sourceLine, contentW, 2);
-
-  const chapterText =
-    input.includeChapter && input.chapterTitle?.trim() ? input.chapterTitle.trim() : "";
+  const sourceLines = sourceLine ? wrapBoundedLines(measureCtx, sourceLine, contentW, 2) : [];
   measureCtx.font = `500 12.5px ${FONT_UI}`;
   const chapterLines = chapterText ? wrapBoundedLines(measureCtx, chapterText, contentW, 2) : [];
 
@@ -532,13 +532,13 @@ function drawHorizontalCard(
   measureCtx.font = `400 11px ${FONT_MONO}`;
   const urlLines = urlText ? wrapBoundedLines(measureCtx, urlText, contentW, 1) : [];
 
-  const headerZoneH = input.style === "vermilion" ? 48 : input.style === "celadon" ? 36 : 32;
-  const footerMetaH =
-    sourceLines.length * 23 +
-    chapterLines.length * 20 +
-    (urlLines.length > 0 ? 18 : 0) +
-    (input.includeMeta ? 28 : 4);
-  const footerZoneH = 18 + footerMetaH;
+  const headerZoneH = 48;
+  const detailH = sourceLines.length * 23 + chapterLines.length * 20 + urlLines.length * 18;
+  const footerZoneH = (detailH ? detailH + 18 : 0) + (signature ? 32 : 0);
+  const noteAuthor =
+    input.noteAuthor?.trim() === input.readerDisplayName?.trim()
+      ? ""
+      : excerptDisplayName(input.noteAuthor);
 
   // Enforce strict safe canvas height so dense multi-line excerpts never blow mobile WebView pixel budgets.
   const maxBodyBudgetH =
@@ -554,7 +554,7 @@ function drawHorizontalCard(
   const measureNoteHeight = (lines: readonly WrappedExcerptLine[]) => {
     if (lines.length === 0) return 0;
     const textH = lines.reduce((sum, l) => sum + (l.isSpacer ? 12 : noteLineHeight), 0);
-    return 16 + textH + (input.noteAuthor?.trim() ? 24 : 0) + 14;
+    return 16 + textH + (noteAuthor ? 24 : 0) + 14;
   };
   const measureQuoteHeight = (lines: readonly WrappedExcerptLine[]) =>
     lines.reduce(
@@ -611,11 +611,8 @@ function drawHorizontalCard(
   const quoteBlockHeight = measureQuoteHeight(quoteLines);
   noteBlockHeight = measureNoteHeight(noteLines);
   const bodyNeededH = quoteBlockHeight + (noteBlockHeight > 0 ? 22 + noteBlockHeight : 0);
-  const minCardH = quoteCharCount <= 120 && noteBlockHeight === 0 ? 390 : 420;
-  const cardH = Math.max(
-    minCardH,
-    innerPadTop + headerZoneH + bodyNeededH + 30 + footerZoneH + innerPadBottom,
-  );
+  const cardH =
+    innerPadTop + headerZoneH + bodyNeededH + (footerZoneH ? 30 : 8) + footerZoneH + innerPadBottom;
   const logicalHeight = Math.min(MAX_SAFE_CANVAS_HEIGHT, cardH + outerPad * 2);
   const safeDpr = pickSafeDpr(logicalWidth, logicalHeight);
 
@@ -642,98 +639,14 @@ function drawHorizontalCard(
   ctx.lineWidth = 1;
   ctx.strokeRect(cardX + 0.5, cardY + 0.5, cardW - 1, effectiveCardH - 1);
 
-  // Distinct style-specific top/frame architecture
-  if (input.style === "vermilion") {
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(cardX, cardY, cardW, 3);
-    ctx.strokeStyle = palette.borderHair;
-    ctx.strokeRect(cardX + 9.5, cardY + 10.5, cardW - 19, effectiveCardH - 20);
-  } else if (input.style === "inkstone") {
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(cardX, cardY, cardW, 2);
-    ctx.fillStyle = "#292623";
-    ctx.fillRect(cardX + 1, cardY + 2, cardW - 2, 1);
-  } else if (input.style === "celadon") {
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(cardX, cardY, cardW, 2.5);
-  } else {
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(cardX, cardY, cardW, 2);
-  }
-
   const contentX = cardX + innerPadX;
-  const headerY = cardY + innerPadTop;
-  const excerptEnglishTag = input.sourceKind === "reading_book" ? "SHARED EXCERPT" : "EXCERPT";
-
-  // Top Header per style (keeping refined English tags across all 4 styles)
-  if (input.style === "vermilion") {
-    ctx.font = `400 44px ${FONT_DISPLAY}`;
-    ctx.fillStyle = palette.accent;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillText("“", contentX - 4, headerY - 10);
-    ctx.font = `500 11px ${FONT_MONO}`;
-    ctx.fillStyle = palette.accentInk;
-    ctx.textAlign = "right";
-    ctx.fillText(excerptEnglishTag, contentX + contentW, headerY + 4);
-  } else if (input.style === "inkstone") {
-    ctx.strokeStyle = palette.accent;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(contentX, headerY + 12);
-    ctx.lineTo(contentX, headerY);
-    ctx.lineTo(contentX + 12, headerY);
-    ctx.stroke();
-    ctx.font = `500 10.5px ${FONT_MONO}`;
-    ctx.fillStyle = palette.inkMuted;
-    ctx.textAlign = "right";
-    ctx.textBaseline = "top";
-    ctx.fillText(excerptEnglishTag, contentX + contentW, headerY + 1);
-  } else if (input.style === "celadon") {
-    ctx.fillStyle = palette.accent;
-    ctx.beginPath();
-    ctx.arc(contentX + 3.5, headerY + 6.5, 3, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.font = `500 10.5px ${FONT_MONO}`;
-    ctx.fillStyle = palette.accentInk;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillText(excerptEnglishTag, contentX + 13, headerY + 1);
-    if (input.includeMeta) {
-      ctx.font = `400 10.5px ${FONT_MONO}`;
-      ctx.fillStyle = palette.inkMuted;
-      ctx.textAlign = "right";
-      ctx.fillText(
-        input.dateLabel ?? new Date().toISOString().slice(0, 10),
-        contentX + contentW,
-        headerY + 1,
-      );
-    }
-  } else {
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(contentX, headerY + 5, 24, 1.5);
-    ctx.font = `500 10.5px ${FONT_MONO}`;
-    ctx.fillStyle = palette.inkMuted;
-    ctx.textAlign = "right";
-    ctx.textBaseline = "top";
-    ctx.fillText(excerptEnglishTag, contentX + contentW, headerY);
-  }
-
-  // Optical vertical centering when short quotes sit inside `minCardH`
-  const bodyZoneTop = headerY + headerZoneH;
   const footerTopY = cardY + effectiveCardH - innerPadBottom - footerZoneH;
-  const availableBodyH = footerTopY - 24 - bodyZoneTop;
-  const opticalOffsetY =
-    availableBodyH > bodyNeededH ? Math.round((availableBodyH - bodyNeededH) * 0.42) : 0;
-
-  let cursorY = bodyZoneTop + opticalOffsetY;
-  const quoteDrawX = input.style === "celadon" ? contentX + 18 : contentX;
-
-  // Celadon signature vertical spine line running alongside the quote block
-  if (input.style === "celadon") {
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(contentX, cursorY + 3, 2.5, Math.max(24, quoteBlockHeight - 8));
-  }
+  let cursorY = cardY + innerPadTop + headerZoneH;
+  ctx.fillStyle = palette.accent;
+  ctx.globalAlpha = 0.38;
+  ctx.font = "400 80px Georgia, serif";
+  ctx.fillText("“", contentX - 2, cursorY);
+  ctx.globalAlpha = 1;
 
   // Quote prose body
   ctx.font = `400 ${quoteFontSize}px ${activeFont.family}`;
@@ -745,7 +658,7 @@ function drawHorizontalCard(
       cursorY += Math.round(quoteLineHeight * 0.6);
       continue;
     }
-    ctx.fillText(line.text, quoteDrawX + line.indentPx, cursorY);
+    ctx.fillText(line.text, contentX + line.indentPx, cursorY);
     cursorY += quoteLineHeight;
   }
 
@@ -777,41 +690,20 @@ function drawHorizontalCard(
       ctx.fillText(line.text, contentX + 16, ny);
       ny += noteLineHeight;
     }
-    if (input.noteAuthor?.trim()) {
+    if (noteAuthor) {
       ctx.font = `500 12px ${FONT_UI}`;
       ctx.fillStyle = palette.noteAuthorInk;
       ctx.textAlign = "right";
-      ctx.fillText(`—— ${input.noteAuthor.trim()}`, contentX + contentW - 14, ny + 4);
+      ctx.fillText(`—— ${noteAuthor}`, contentX + contentW - 14, ny + 4, contentW - 32);
     }
   }
 
-  // Footer divider (vermilion uses centered `❖` ornament; others use clean hairline)
   let fy = footerTopY;
-  if (input.style === "vermilion") {
-    const midX = cardX + cardW / 2;
-    ctx.strokeStyle = palette.borderHair;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(contentX, fy);
-    ctx.lineTo(midX - 16, fy);
-    ctx.moveTo(midX + 16, fy);
-    ctx.lineTo(contentX + contentW, fy);
-    ctx.stroke();
-    ctx.font = `400 11px ${FONT_DISPLAY}`;
-    ctx.fillStyle = palette.accent;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("❖", midX, fy);
-  } else {
-    ctx.strokeStyle = palette.borderHair;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(contentX, fy);
-    ctx.lineTo(contentX + contentW, fy);
-    ctx.stroke();
+  if (detailH) {
+    ctx.fillStyle = palette.borderHair;
+    ctx.fillRect(contentX, fy, contentW, 1);
+    fy += 18;
   }
-
-  fy += 16;
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
 
@@ -838,29 +730,20 @@ function drawHorizontalCard(
     ctx.fillText(urlLines[0]!, contentX, fy);
   }
 
-  if (input.includeMeta) {
-    const bottomY = cardY + effectiveCardH - innerPadBottom + 2;
-    ctx.font = `400 11px ${FONT_MONO}`;
+  if (signature) {
+    const bottomY = cardY + effectiveCardH - innerPadBottom;
+    ctx.font = `500 13px ${FONT_UI}`;
     ctx.fillStyle = palette.inkMuted;
     ctx.textBaseline = "alphabetic";
     ctx.textAlign = "left";
-    ctx.fillText(
-      input.style === "celadon"
-        ? "POWLSHAW · EST. 2017"
-        : (input.dateLabel ?? new Date().toISOString().slice(0, 10)),
-      contentX,
-      bottomY,
-    );
-    const brandText =
-      input.brandLabel?.trim() ||
-      (input.sourceKind === "reading_book" ? "POWLSHAW · 共读" : "POWLSHAW · 破晓");
+    ctx.fillText(signature, contentX, bottomY, contentW - 136);
     drawRightAlignedBilingualText(
       ctx,
-      brandText,
+      input.brandLabel?.trim() || "PowlShaw",
       contentX + contentW,
       bottomY,
-      palette.accentInk,
-      11,
+      palette.inkMuted,
+      12,
     );
   }
 
@@ -932,15 +815,21 @@ async function loadFamiliesStrict(families: readonly string[], sample: string): 
   return loadedAny;
 }
 
-function isCustomFontFaceLoadedSync(font: ReadingFont | null | undefined): boolean {
-  if (!font || typeof document === "undefined" || !document.fonts) return true;
-  const customId = extractCustomFontId(font);
-  if (!customId) return true;
-  const { loadTarget } = resolveReadingFontStack(font, "canvas");
-  if (!loadTarget) return false;
-  for (const face of document.fonts) {
-    const fam = face.family.replace(/^["']|["']$/g, "");
-    if (fam === loadTarget && face.status === "loaded") return true;
+export function excerptFontReady(input: ExcerptCardInput) {
+  if (!input.followReadingFont) return true;
+  if (!input.readingFont) return false;
+  const { loadTarget } = resolveReadingFontStack(input.readingFont, "canvas");
+  if (!loadTarget) return true; // Native system stacks have no downloadable face.
+  if (typeof document === "undefined" || !document.fonts?.check) return false;
+  try {
+    if (!document.fonts.check(`400 18px "${loadTarget}"`, input.quoteText)) return false;
+    // check() alone also succeeds for an entirely missing family.
+    for (const face of document.fonts) {
+      if (face.family.replace(/^["']|["']$/g, "") === loadTarget && face.status === "loaded")
+        return true;
+    }
+  } catch {
+    return false;
   }
   return false;
 }
@@ -968,7 +857,7 @@ export async function ensureExcerptFontsReady(
 ): Promise<boolean> {
   if (typeof document === "undefined" || !document.fonts) return false;
   const { text } = clampExcerptText(input.quoteText, input.sourceKind);
-  const titleAndAuthor = `${input.sourceTitle}${input.sourceAuthor}`;
+  const titleAndAuthor = excerptMetadata(input).source;
   const noteChars = input.includeNote && input.noteText ? input.noteText : "";
 
   const displayFamilies = ["PS-CJK-Punct-Display", "Newsreader", "Source Han Serif SC"];
@@ -984,10 +873,10 @@ export async function ensureExcerptFontsReady(
   if (input.followReadingFont && input.readingFont) {
     const customId = extractCustomFontId(input.readingFont);
     if (customId) {
-      if (!isCustomFontFaceLoadedSync(input.readingFont)) {
+      if (!excerptFontReady(input)) {
         tasks.push(
           ensureReadingFontReadyForText(input.readingFont, text).then(() =>
-            isCustomFontFaceLoadedSync(input.readingFont),
+            excerptFontReady(input),
           ),
         );
       }
@@ -1000,7 +889,8 @@ export async function ensureExcerptFontsReady(
         }
       }
     }
-  } else {
+  }
+  if (!input.followReadingFont || !excerptFontReady(input)) {
     const missingBody = getMissingCharsForFamilies(bodyFamilies, text);
     if (missingBody.length > 0) {
       tasks.push(loadFamiliesStrict(bodyFamilies, missingBody));

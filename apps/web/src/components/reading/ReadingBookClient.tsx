@@ -476,7 +476,7 @@ export function ReadingBookClient({
                                 noteAuthor: item.displayName,
                                 sourceTitle: overview.book.title,
                                 sourceAuthor: overview.book.bookAuthor,
-                                chapterTitle: chapterLabel,
+                                chapterTitle: item.chapterTitle?.trim() ? chapterLabel : null,
                                 sourceKind: "reading_book",
                                 dateLabel: item.createdDateLabel,
                               })

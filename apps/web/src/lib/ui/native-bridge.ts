@@ -549,6 +549,7 @@ export async function shareOrSaveImageBlob(
   blob: Blob,
   filename: string,
   title: string,
+  explicitShare = false,
 ): Promise<ImageShareOutcome> {
   const safeFilename = filename.replace(/[^a-zA-Z0-9._-]+/g, "-") || "powlshaw-excerpt.png";
 
@@ -596,7 +597,7 @@ export async function shareOrSaveImageBlob(
     typeof File !== "undefined" &&
     typeof navigator.share === "function" &&
     typeof window !== "undefined" &&
-    window.matchMedia?.("(pointer: coarse)").matches
+    (explicitShare || window.matchMedia?.("(pointer: coarse)").matches)
   ) {
     try {
       const file = new File([blob], safeFilename, { type: blob.type || "image/png" });

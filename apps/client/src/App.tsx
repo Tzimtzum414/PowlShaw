@@ -1,3 +1,4 @@
+import { ReaderDisplayName, publicReaderName } from "./reader/ReaderDisplayName";
 import { createReaderChrome } from "./reader/useReaderChrome";
 import {
   Activity,
@@ -3248,7 +3249,7 @@ export function App() {
   }
 
   return (
-    <>
+    <ReaderDisplayName value={publicReaderName(session)}>
       <WishProvider
         key={accountVersion}
         items={wishes.items}
@@ -3796,6 +3797,6 @@ export function App() {
         toasts={toasts}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
-    </>
+    </ReaderDisplayName>
   );
 }

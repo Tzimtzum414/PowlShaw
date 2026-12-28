@@ -377,6 +377,12 @@ function serializeFragmentToProseText(root: Node, inPre = false): string {
 
 export function extractCleanTextFromRange(range: Range): string {
   const frag = range.cloneContents();
+  // cloneContents omits the wrapper when both endpoints are inside the same spoiler.
+  const hidden = '.ps-block-heimu:not([data-revealed="true"])';
+  const ancestor = range.commonAncestorContainer;
+  const element =
+    ancestor?.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor?.parentElement;
+  if (element?.closest(hidden) || frag.querySelector?.(hidden)) return "";
   const raw = serializeFragmentToProseText(frag, false);
   return raw
     .replace(/[ \t]*\n[ \t]*/g, "\n")

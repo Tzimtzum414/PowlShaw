@@ -1394,6 +1394,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           loading
         ) : panel && typeof panel === "object" && "excerpt" in panel ? (
           <ExcerptCardModal
+            activeFont={activeFont}
             open
             onClose={closePanel}
             {...readerExcerptProps(controls, panel.excerpt)}

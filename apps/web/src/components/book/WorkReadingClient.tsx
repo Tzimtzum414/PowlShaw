@@ -1,4 +1,5 @@
 "use client";
+import { excerptDate } from "@powlshaw/reader-core";
 
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
@@ -314,7 +315,7 @@ export function WorkReadingClient({
         sourceKind: "work",
         publicUrlLabel: publicUrl,
         ...note,
-        dateLabel: note?.dateLabel ?? new Date().toISOString().slice(0, 10),
+        dateLabel: note?.dateLabel ?? excerptDate(),
       });
     },
     [canSharePublicly, authorLabel, view.currentChapter?.title, view.work.slug, view.work.title],
@@ -1119,7 +1120,10 @@ export function WorkReadingClient({
           initialComposeMode={workComposeMode}
           onShareBubble={(bubble) =>
             openExcerptShareFromText(bubble.anchor.exact, {
-              noteText: bubble.noteText || null,
+              noteText:
+                bubble.visibility === "private_self" || bubble.isWithdrawnPlaceholder
+                  ? null
+                  : bubble.noteText || null,
               noteAuthor: bubble.displayName,
               dateLabel: bubble.createdDateLabel,
             })

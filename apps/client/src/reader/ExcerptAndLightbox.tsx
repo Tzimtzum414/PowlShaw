@@ -1,5 +1,16 @@
 import {
+  excerptMetadata,
+  excerptDate,
+  excerptPreferenceKey,
+  readExcerptPreferences,
+  type ExcerptPreferences,
+} from "@powlshaw/reader-core";
+import { ReaderDisplayName } from "./ReaderDisplayName";
+import type { ReadingFontPreset } from "../lib/v3-tokens";
+import {
   useCallback,
+  useEffect,
+  useContext,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -17,6 +28,7 @@ const EXCERPT_THEMES: readonly {
   readonly key: ExcerptThemeKey;
   readonly label: string;
   readonly bg: string;
+  readonly noteBg: string;
   readonly fg: string;
   readonly muted: string;
   readonly accent: string;
@@ -25,7 +37,8 @@ const EXCERPT_THEMES: readonly {
   {
     key: "washi",
     label: "素白",
-    bg: "#f5f2ec",
+    bg: "#fffefa",
+    noteBg: "#f5f3ed",
     fg: "#1e1c19",
     muted: "#64615d",
     accent: "#b2342c",
@@ -34,7 +47,8 @@ const EXCERPT_THEMES: readonly {
   {
     key: "vermilion",
     label: "暖纸",
-    bg: "#fbf7f0",
+    bg: "#fbf3e5",
+    noteBg: "#f4e9d7",
     fg: "#201d19",
     muted: "#66615b",
     accent: "#982820",
@@ -43,7 +57,8 @@ const EXCERPT_THEMES: readonly {
   {
     key: "inkstone",
     label: "墨黑",
-    bg: "#171616",
+    bg: "#1c1a18",
+    noteBg: "#292623",
     fg: "#edebea",
     muted: "#9f9d9c",
     accent: "#cc6258",
@@ -52,7 +67,8 @@ const EXCERPT_THEMES: readonly {
   {
     key: "celadon",
     label: "浅青",
-    bg: "#eff6f4",
+    bg: "#edf6f2",
+    noteBg: "#e1efe9",
     fg: "#181f1d",
     muted: "#5e6764",
     accent: "#245a51",
@@ -60,7 +76,7 @@ const EXCERPT_THEMES: readonly {
   },
 ];
 
-const KINSOKU_START = new Set("，。！？；：、）】』」〉》”’".split(""));
+const KINSOKU_START = new Set("，。！？；：、·）】』」〉》”’".split(""));
 const KINSOKU_END = new Set("（【『「〈《“‘".split(""));
 const GRAPHEMES =
   typeof Intl.Segmenter === "function"
@@ -103,9 +119,46 @@ async function loadCardSerif(text: string) {
   }
   return SYSTEM_SERIF;
 }
-const BYLINE_FONT = "400 20px sans-serif";
-const TITLE_LINE_HEIGHT = 36;
-const BYLINE_LINE_HEIGHT = 30;
+/** Canvas has no element from which to inherit CSS variables. */
+export async function loadExcerptFont(font: ReadingFontPreset | undefined, text: string) {
+  if (!font || font.key === "default") return null;
+  if (font.key === "system_sans")
+    return (
+      getComputedStyle(document.documentElement).getPropertyValue("--font-ui").trim() ||
+      "system-ui, sans-serif"
+    );
+  if (font.key === "system_serif") return font.cssFamily;
+  try {
+    const family = font.cssFamily.replace(/,\s*var\(--font-body-serif\)$/, "");
+    // Load the actual reading face, not just its punctuation or Latin fallback.
+    const target =
+      font.source === "bundled"
+        ? family.split(",").find((part) => !/PS-CJK-Punct|Newsreader/.test(part))
+        : family;
+    if (!target) return null;
+    const faces = await document.fonts.load(`400 42px ${target}`, text);
+    if (!faces.some((face) => face.status === "loaded")) return null;
+    return family;
+  } catch {
+    return null;
+  }
+}
+
+async function loadCardFonts(text: string, font?: ReadingFontPreset) {
+  const ready = Promise.all([loadCardSerif(text), loadExcerptFont(font, text)]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      ready,
+      new Promise<[string, null]>((resolve) => {
+        timer = setTimeout(() => resolve([SYSTEM_SERIF, null]), 1200);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const excerptUnavailable = "这段引文暂时无法制作书摘图";
 const HIDDEN_TEXT = /\[\/?黑幕\]|data-heimu|ps-block-heimu/iu;
 
@@ -154,7 +207,7 @@ function CardPaperSelector({
           aria-pressed={paper.key === theme.key}
           disabled={busy}
           onClick={() => onChange(paper)}
-          className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[5px]! border border-[var(--border-control)] text-center text-[13px] aria-pressed:underline aria-pressed:decoration-2 aria-pressed:underline-offset-4 disabled:cursor-wait"
+          className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[5px] border border-[var(--border-control)] text-center text-[13px] aria-pressed:underline aria-pressed:decoration-2 aria-pressed:underline-offset-4 disabled:cursor-wait"
           style={{ backgroundColor: paper.bg, color: paper.fg }}
         >
           {paper.label}
@@ -264,7 +317,11 @@ export function wrapKinsokuLines(
 
 type CardKind = "excerpt" | "finis";
 type CardAction = "share" | "copy" | "save";
-type DrawCard = (canvas: HTMLCanvasElement, serif: string) => string | null;
+type DrawCard = (
+  canvas: HTMLCanvasElement,
+  serif: string,
+  readingFamily?: string | null,
+) => string | null;
 
 interface ShareScope {
   readonly bookKey: string;
@@ -274,6 +331,7 @@ interface ShareScope {
 }
 
 interface CardPng {
+  readonly fontFallback: boolean;
   readonly filename: string;
   readonly base64: string;
   readonly blob: Blob;
@@ -284,12 +342,14 @@ async function renderCardPng(
   draw: DrawCard,
   signal: AbortSignal,
   text: string,
+  font?: ReadingFontPreset,
 ): Promise<CardPng | string> {
-  const serif = await loadCardSerif(text);
+  const [serif, family] = await loadCardFonts(text, font);
+  const fontFallback = !!font && font.key !== "default" && !family;
   signal.throwIfAborted();
   const canvas = document.createElement("canvas");
   try {
-    const error = draw(canvas, serif);
+    const error = draw(canvas, serif, family);
     if (error) return error;
     const filename = `powlshaw-${kind}-${Date.now()}.png`;
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
@@ -298,7 +358,7 @@ async function renderCardPng(
       const base64 = canvas.toDataURL("image/png").split(",")[1];
       if (!base64) throw new Error("PNG encoding failed");
       const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
-      return { filename, base64, blob: new Blob([bytes], { type: "image/png" }) };
+      return { fontFallback, filename, base64, blob: new Blob([bytes], { type: "image/png" }) };
     }
     const base64 = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -308,7 +368,7 @@ async function renderCardPng(
     });
     signal.throwIfAborted();
     if (!base64) throw new Error("PNG encoding failed");
-    return { filename, base64, blob };
+    return { fontFallback, filename, base64, blob };
   } finally {
     canvas.width = canvas.height = 0;
   }
@@ -465,8 +525,8 @@ async function exportCardPng(
   return "图片已复制";
 }
 
-const pngButton = "ps-cta ps-cta--quiet ps-cta--compact w-full px-1!";
-const pngPrimaryButton = "ps-cta ps-cta--compact w-full px-1!";
+const pngButton = "ps-cta ps-cta--quiet ps-cta--compact w-full min-h-[44px]";
+const pngPrimaryButton = "ps-cta ps-cta--compact w-full min-h-[44px]";
 const lightboxControl =
   "ps-action-btn flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border border-[#807f86] bg-[#1d1d21] text-[#ebe6de] hover:bg-[#28282e] disabled:cursor-not-allowed disabled:opacity-45";
 
@@ -477,6 +537,7 @@ function useCardPng(
   text: string,
   scope?: ShareScope,
   allowed?: () => boolean,
+  font?: ReadingFontPreset,
 ) {
   const [png, setPng] = useState<CardPng | null>(null);
   const [message, setMessage] = useState("");
@@ -494,7 +555,7 @@ function useCardPng(
     const abort = () => job.abort();
     if (scope?.signal.aborted) return;
     scope?.signal.addEventListener("abort", abort);
-    void renderCardPng(kind, draw, job.signal, text)
+    void renderCardPng(kind, draw, job.signal, text, font)
       .then((result) => {
         if (job.signal.aborted) return;
         if (typeof result === "string") setMessage(result);
@@ -507,7 +568,7 @@ function useCardPng(
       scope?.signal.removeEventListener("abort", abort);
       job.abort();
     };
-  }, [kind, draw, props.open, text, scope]);
+  }, [kind, draw, props.open, text, scope, font]);
 
   const close = () => {
     current.current?.abort();
@@ -540,12 +601,13 @@ function useCardPng(
 
   const disabled = busy || !png;
   const actions = (
-    <div className="reader-export-actions sticky bottom-0 z-10 -mx-5 border-t border-[var(--border-hair)] bg-[var(--bg-sheet)] px-5 pt-3 pb-[var(--ps-safe-bottom)]">
+    <div className="reader-export-actions sticky bottom-0 z-10 -mx-5 mt-4 border-t border-[var(--border-hair)] bg-[var(--bg-sheet)] px-5 pt-3 pb-[var(--ps-safe-bottom)]">
       <div
         role="status"
-        className="ps-ui-label mb-2 min-h-5 text-[13px] text-[var(--ink-secondary)]"
+        className="ps-ui-label empty:hidden mb-2 min-h-5 text-[13px] text-[var(--ink-secondary)]"
       >
-        {message || (!png ? "正在生成图片…" : "")}
+        {message ||
+          (!png ? "正在生成图片…" : png.fontFallback ? "阅读字体不可用，已使用默认字体" : "")}
       </div>
       <div className={`grid gap-2 ${kind === "excerpt" ? "grid-cols-3" : "grid-cols-2"}`}>
         <button
@@ -577,10 +639,11 @@ function useCardPng(
       </div>
     </div>
   );
-  return { actions, busy, close };
+  return { actions, busy, close, png };
 }
 
 export interface ExcerptCardModalProps extends CardPngProps {
+  readonly activeFont?: ReadingFontPreset;
   readonly quote: string;
   readonly source?: ExcerptSourceAccess;
   readonly note?: string;
@@ -755,41 +818,77 @@ function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string })
 }
 
 function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
-  const { quote, source, note: permittedNote, bookTitle, author, chapterTitle } = props;
+  const { quote, source, note: permittedNote, bookTitle, author, chapterTitle, activeFont } = props;
+  const readerDisplayName = useContext(ReaderDisplayName);
   const [theme, setTheme] = useState(initialCardPaper);
-  const [includeNote, setIncludeNote] = useState(false);
-  const note = includeNote ? permittedNote : "";
-  const { title, byline } = formatExcerptAttribution(bookTitle, author, chapterTitle);
-
+  const [options, setOptions] = useState(() => {
+    try {
+      return readExcerptPreferences(localStorage.getItem(excerptPreferenceKey));
+    } catch {
+      return readExcerptPreferences(null);
+    }
+  });
+  function change(key: keyof ExcerptPreferences, value: boolean) {
+    setOptions((current) => ({ ...current, [key]: value }));
+  }
+  useEffect(() => {
+    try {
+      localStorage.setItem(excerptPreferenceKey, JSON.stringify(options));
+    } catch {
+      /* Session only. */
+    }
+  }, [options]);
+  const [dateLabel] = useState(() => excerptDate());
+  const {
+    source: attribution,
+    chapter,
+    signature,
+  } = excerptMetadata({
+    ...options,
+    readerDisplayName,
+    dateLabel,
+    sourceTitle: bookTitle,
+    sourceAuthor: author,
+    chapterTitle,
+  });
+  const note = options.includeNote ? permittedNote : "";
+  const indent = options.firstLineIndent;
+  const follow = options.followReadingFont ? activeFont : undefined;
   const draw = useCallback(
-    (canvas: HTMLCanvasElement, serif: string) => {
+    (canvas: HTMLCanvasElement, serif: string, readingFamily?: string | null) => {
       const width = 1080;
       const margin = 96;
-      const quoteWidth = width - margin * 2;
+      const contentW = width - margin * 2;
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error();
       const measure = (text: string) => ctx.measureText(text).width;
-      ctx.font = `400 34px ${serif}`;
-      const lines = wrapKinsokuLines(quote, measure, quoteWidth);
-      ctx.font = `400 24px ${serif}`;
-      const noteLines = note?.trim()
-        ? wrapKinsokuLines(`批注：${note.trim()}`, measure, quoteWidth)
-        : [];
-      ctx.font = `500 24px ${serif}`;
-      const titleLines = title ? wrapKinsokuLines(title, measure, quoteWidth) : [];
-      ctx.font = BYLINE_FONT;
-      const bylineLines = byline ? wrapKinsokuLines(byline, measure, quoteWidth) : [];
-      const footerHeight =
-        titleLines.length * TITLE_LINE_HEIGHT + bylineLines.length * BYLINE_LINE_HEIGHT;
-      const noteHeight = noteLines.length > 0 ? noteLines.length * 38 + 30 : 0;
-      // The fixed height already reserves one row each for the title and byline.
-      const extraHeight = Math.max(0, footerHeight - TITLE_LINE_HEIGHT - BYLINE_LINE_HEIGHT);
-      const height = Math.max(
-        720,
-        CARD_FIXED_HEIGHT + lines.length * QUOTE_LINE_HEIGHT + noteHeight + extraHeight,
+      const size = Math.round(
+        (quote.length > 240 ? 36 : 42) * (readingFamily && follow ? follow.opticalScale : 1),
       );
+      const lineHeight = Math.round(size * 1.8);
+      const bodyFont = `400 ${size}px ${readingFamily ? readingFamily + ", " : ""}${serif}`;
+      ctx.font = bodyFont;
+      const prose = indent ? quote.trim().replace(/^[^\S\r\n]*(?=\S)/gmu, "　　") : quote.trim();
+      const lines = wrapKinsokuLines(prose, measure, contentW);
+      const noteFont = `400 31px ${serif}`;
+      ctx.font = noteFont;
+      const noteLines = note ? wrapKinsokuLines(note, measure, contentW - 68) : [];
+      const noteHeight = noteLines.length ? 56 + noteLines.length * 52 : 0;
+      const titleFont = `500 32px ${serif}`;
+      ctx.font = titleFont;
+      const titleLines = attribution ? wrapKinsokuLines(attribution, measure, contentW) : [];
+      const detailFont = "500 27px sans-serif";
+      ctx.font = detailFont;
+      const chapterLines = chapter ? wrapKinsokuLines(chapter, measure, contentW) : [];
+      const footerH =
+        (titleLines.length || chapterLines.length ? 88 : 0) +
+        titleLines.length * 52 +
+        chapterLines.length * 44 +
+        (signature ? 88 : 0);
+      const bodyH = lines.length * lineHeight;
+      const height = 172 + bodyH + (noteHeight ? noteHeight + 44 : 0) + footerH + 80;
       if (height > MAX_CARD_HEIGHT) {
-        return noteHeight && height - noteHeight <= MAX_CARD_HEIGHT
+        return noteHeight && height - noteHeight - 44 <= MAX_CARD_HEIGHT
           ? "请取消附上批注"
           : "请缩短引文";
       }
@@ -797,129 +896,134 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       canvas.height = height;
       ctx.fillStyle = theme.bg;
       ctx.fillRect(0, 0, width, height);
-      ctx.strokeStyle = theme.border;
-      ctx.lineWidth = 2;
-      ctx.strokeRect(48, 48, width - 96, height - 96);
+      ctx.font = "400 158px Georgia, serif";
       ctx.fillStyle = theme.accent;
-      ctx.fillRect(88, 96, 6, 42);
-      ctx.font = '500 22px "Newsreader", Georgia, serif';
-      ctx.fillStyle = theme.muted;
-      ctx.fillText("PowlShaw", 112, 124);
-      ctx.fillStyle = theme.fg;
-      ctx.font = `400 34px ${serif}`;
-      let y = 216;
-      for (const line of lines) {
-        ctx.fillText(line, margin, y);
-        y += QUOTE_LINE_HEIGHT;
-      }
-      if (noteLines.length > 0) {
-        y += 12;
-        ctx.strokeStyle = theme.border;
-        ctx.beginPath();
-        ctx.moveTo(margin, y - 30);
-        ctx.lineTo(width - margin, y - 30);
-        ctx.stroke();
-        ctx.fillStyle = theme.muted;
-        ctx.font = `400 24px ${serif}`;
-        for (const line of noteLines) {
-          ctx.fillText(line, margin, y);
-          y += 38;
+      ctx.globalAlpha = 0.38;
+      ctx.fillText("“", margin - 4, 174);
+      ctx.globalAlpha = 1;
+      ctx.textBaseline = "middle";
+      let y = 172;
+      function block(rows: string[], font: string, color: string, step: number, x = margin) {
+        if (!ctx) return;
+        ctx.fillStyle = color;
+        ctx.font = font;
+        for (const row of rows) {
+          ctx.fillText(row, x, y + step / 2);
+          y += step;
         }
       }
-      if (footerHeight) {
-        let footerY = height - 80 - footerHeight;
-        ctx.strokeStyle = theme.border;
-        ctx.beginPath();
-        ctx.moveTo(margin, footerY);
-        ctx.lineTo(width - margin, footerY);
-        ctx.stroke();
-        ctx.textAlign = "left";
-        ctx.fillStyle = theme.fg;
-        ctx.font = `500 24px ${serif}`;
-        for (const line of titleLines) {
-          footerY += TITLE_LINE_HEIGHT;
-          ctx.fillText(line, margin, footerY);
-        }
+      block(lines, bodyFont, theme.fg, lineHeight);
+      if (noteHeight) {
+        y += 44;
+        ctx.fillStyle = theme.noteBg;
+        ctx.fillRect(margin, y, contentW, noteHeight);
+        ctx.fillStyle = theme.accent;
+        ctx.fillRect(margin, y, 4, noteHeight);
+        y += 28;
+        block(noteLines, noteFont, theme.muted, 52, margin + 34);
+        y += 28;
+      }
+      if (titleLines.length || chapterLines.length) {
+        ctx.fillStyle = theme.border;
+        ctx.fillRect(margin, y + 48, contentW, 2);
+        y += 88;
+        block(titleLines, titleFont, theme.fg, 52);
+        block(chapterLines, detailFont, theme.muted, 44);
+      }
+      if (signature) {
         ctx.fillStyle = theme.muted;
-        ctx.font = BYLINE_FONT;
-        for (const line of bylineLines) {
-          footerY += BYLINE_LINE_HEIGHT;
-          ctx.fillText(line, margin, footerY);
-        }
+        ctx.font = detailFont;
+        ctx.fillText(signature, margin, y + 68, contentW - 200);
+        ctx.textAlign = "right";
+        ctx.font = '500 30px "Newsreader", Georgia, serif';
+        ctx.fillText("PowlShaw", width - margin, y + 68);
       }
       return null;
     },
-    [quote, note, theme, title, byline],
+    [quote, note, theme, attribution, chapter, signature, indent, follow],
   );
-  const { actions, busy, close } = useCardPng(
+  const { actions, busy, close, png } = useCardPng(
     "excerpt",
-    props,
+    { ...props, bookTitle: options.includeSource ? bookTitle : "书摘图" },
     draw,
-    [quote, note, title, byline].join(""),
+    [quote, note, attribution, chapter, signature].join(""),
     props.scope,
     () => {
       const access = { ...source, quote };
       return validateExcerptSource(access) === null && (!note || access.canShareNote === true);
     },
+    follow,
   );
-
+  const switches: [keyof ExcerptPreferences, string, boolean][] = [
+    ["includeReader", "ID", !!readerDisplayName],
+    ["includeDate", "时间", true],
+    ["includeChapter", "章节", !!chapterTitle?.trim()],
+    ["includeSource", "出处", !!(bookTitle.trim() || author?.trim())],
+    ["includeNote", "批注", !!permittedNote],
+    ["firstLineIndent", "首行缩进", true],
+  ];
+  const toggle =
+    "ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] px-2 text-[13px] text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)] aria-pressed:shadow-[inset_0_-2px_currentColor]";
+  // Preview first, then paper and type, then optional details. Keep share primary.
   return (
-    <WarmDialog
-      open
-      onClose={close}
-      title="书摘图"
-      widthClass="w-[min(560px,calc(100vw-24px))] rounded-[5px]! [&_.ps-touch-btn]:rounded-[5px]!"
-    >
-      <div className="flex flex-col gap-4">
-        <div
-          className="rounded-[5px] p-6"
-          style={{
-            backgroundColor: theme.bg,
-            color: theme.fg,
-            border: `1px solid ${theme.border}`,
-          }}
-        >
-          <div className="mb-4 flex items-center gap-2.5">
-            <span className="h-4 w-[3px] rounded-[2px]" style={{ backgroundColor: theme.accent }} />
-            <span className="ps-latin-eyebrow normal-case!" style={{ color: theme.muted }}>
-              PowlShaw
-            </span>
-          </div>
-          <p className="ps-prose m-0 text-[16px] leading-[1.9] whitespace-pre-wrap [overflow-wrap:anywhere]">
-            {quote}
-          </p>
-          {note?.trim() ? (
-            <p
-              className="ps-marginalia mt-3 mb-0 border-t pt-2.5 text-[13.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
-              style={{ borderColor: theme.border, color: theme.muted }}
-            >
-              批注：{note}
-            </p>
-          ) : null}
-          {(title || byline) && (
-            <div
-              className="mt-5 flex flex-col gap-1 border-t pt-3 text-left text-[12.5px] whitespace-pre-wrap [line-break:strict] [overflow-wrap:anywhere]"
-              style={{ borderColor: theme.border }}
-            >
-              {title && <span className="ps-display-title">{title}</span>}
-              {byline && <span style={{ color: theme.muted }}>{byline}</span>}
-            </div>
+    <WarmDialog open onClose={close} title="书摘图" widthClass="w-[min(864px,calc(100vw-24px))]">
+      <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(268px,38%)]">
+        <div className="max-h-[36dvh] min-h-24 min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] p-2 sm:max-h-[58dvh]">
+          {png && (
+            <img
+              className="block h-auto w-full"
+              src={`data:image/png;base64,${png.base64}`}
+              alt={quote}
+            />
           )}
         </div>
-        {permittedNote && (
-          <label className="ps-ui-label flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-2 text-[14px]">
-            <input
-              type="checkbox"
-              checked={includeNote}
-              disabled={busy}
-              onChange={(event) => setIncludeNote(event.currentTarget.checked)}
-            />
-            附上批注
-          </label>
-        )}
-        <CardPaperSelector theme={theme} onChange={setTheme} busy={busy} />
-        {actions}
+        <div className="flex min-w-0 flex-col justify-center gap-4">
+          <CardPaperSelector theme={theme} onChange={setTheme} busy={busy} />
+          {activeFont && (
+            <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="字体">
+              {[false, true].map((value) => (
+                <button
+                  key={String(value)}
+                  type="button"
+                  className={toggle + " rounded-[5px]"}
+                  disabled={busy}
+                  aria-pressed={options.followReadingFont === value}
+                  onClick={() => change("followReadingFont", value)}
+                >
+                  {value ? "跟随阅读字体" : "默认字体"}
+                  <span className="block truncate text-[12px]">
+                    {value ? activeFont.label : "思源宋体"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="显示选项">
+            {switches.map(
+              ([key, label, visible]) =>
+                visible && (
+                  <button
+                    key={key}
+                    type="button"
+                    className="inline-flex min-h-[44px] min-w-[60px] grow cursor-pointer items-center justify-center gap-1.5 border border-[var(--border-control)] px-2 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)]"
+                    style={{ borderRadius: 999 }}
+                    disabled={busy}
+                    aria-pressed={options[key]}
+                    onClick={() => change(key, !options[key])}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`size-2 shrink-0 border border-current ${options[key] ? "bg-current" : ""}`}
+                      style={{ borderRadius: "50%" }}
+                    />
+                    {label}
+                  </button>
+                ),
+            )}
+          </div>
+        </div>
       </div>
+      {actions}
     </WarmDialog>
   );
 }
