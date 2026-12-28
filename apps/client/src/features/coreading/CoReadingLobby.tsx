@@ -78,7 +78,11 @@ export function CoReadingLobby({
   return (
     <div className="w-full min-w-0 space-y-8">
       {(["active", "concluded"] as const).map((status) => {
-        const group = books.filter(({ book }) => book.status === status);
+        const group = books.filter(({ book }) =>
+          status === "active"
+            ? book.status === "active" || (book.status as string) === "recruiting"
+            : book.status === "concluded",
+        );
         if (!group.length) return null;
         const active = status === "active";
         return (

@@ -56,6 +56,7 @@ import {
   readCommittedMemberBook,
   renewMemberReadingUpload,
   submitMemberReadingBook,
+  uploadMemberReadingChunk,
   withdrawMemberReadingBook,
 } from "../reading/member-submit";
 import {
@@ -176,8 +177,25 @@ function query(request: Request) {
   }
   return value;
 }
-async function inputBody(request: Request) {
+async function inputBody(request: Request, id: RouteId) {
   if (request.method === "GET") return query(request);
+  if (id === "POST reading/submit/chunk") {
+    const maxChunk = 2 * 1024 * 1024;
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > maxChunk) fail("payload_too_large", 413);
+    const params = new URL(request.url).searchParams;
+    const raw = new Uint8Array(await request.arrayBuffer().catch(() => fail("invalid_input")));
+    if (raw.byteLength === 0) fail("invalid_input");
+    if (raw.byteLength > maxChunk) fail("payload_too_large", 413);
+    return {
+      bookId: params.get("bookId") ?? "",
+      jobId: params.get("jobId") ?? "",
+      chunkIndex: Number(params.get("chunkIndex")),
+      totalChunks: Number(params.get("totalChunks")),
+      chunkSha256: params.get("chunkSha256") ?? "",
+      bytes: raw,
+    };
+  }
   if (request.method === "PUT") {
     if (Number(request.headers.get("content-length")) > 5 * 1024 * 1024 + 16384)
       fail("payload_too_large", 413);
@@ -220,7 +238,7 @@ export function routeV3(id: RouteId) {
           ? await getLiveDevice(client, token)
           : null;
       if (!device && endpoint.auth === "required") fail("unauthorized", 401);
-      const parsed = endpoint.input.safeParse(await inputBody(request));
+      const parsed = endpoint.input.safeParse(await inputBody(request, id));
       if (!parsed.success) {
         if (
           parsed.error.issues.some(
@@ -1530,6 +1548,10 @@ async function dispatch(db: Db, op: Operation, device: Device | null, request: R
       return submissionData(
         domain(await submitMemberReadingBook(db, getStorageProvider(), device.actor, input)),
       );
+    case "POST reading/submit/chunk":
+      return submissionData(
+        domain(await uploadMemberReadingChunk(db, getStorageProvider(), device.actor, input)),
+      );
     case "POST reading/submit/complete": {
       const done = submissionData(
         domain(await completeMemberReadingSubmit(db, getStorageProvider(), device.actor, input)),
@@ -1538,7 +1560,9 @@ async function dispatch(db: Db, op: Operation, device: Device | null, request: R
       return done;
     }
     case "POST reading/withdraw": {
-      const done = submissionData(domain(await withdrawMemberReadingBook(db, device.actor, input)));
+      const done = submissionData(
+        domain(await withdrawMemberReadingBook(db, device.actor, input, getStorageProvider())),
+      );
       schedulePendingTagDrain();
       return done;
     }

@@ -3806,6 +3806,73 @@ fn feed(origin: &str, v: &V) -> V {
 }
 
 const MAX_MEMBER_SUBMIT_BYTES: usize = 25 * 1024 * 1024;
+const DEFAULT_MEMBER_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn retry_backoff(attempt: usize, error: &anyhow::Error) -> Duration {
+    if let Some(failure) = error.downcast_ref::<HttpFailure>()
+        && let Some(secs) = failure.retry_after_sec
+    {
+        return Duration::from_secs(secs.min(15));
+    }
+    let base_secs = (1u64 << attempt.min(3)).min(8);
+    Duration::from_secs(base_secs)
+}
+
+fn send_chunk_with_retry(
+    api: &ApiClient,
+    book_id: &str,
+    job_id: &str,
+    chunk_index: usize,
+    total_chunks: usize,
+    chunk: &[u8],
+    chunk_sha256: &str,
+) -> Result<()> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..5 {
+        let res = (|| -> Result<()> {
+            let req = api
+                .request("POST", "/api/mobile/reading/submit/chunk")?
+                .timeout(Duration::from_secs(90))
+                .header("X-PowlShaw-Client-Api", "v3")
+                .header("Content-Type", "application/octet-stream")
+                .query(&[
+                    ("bookId", book_id.to_owned()),
+                    ("jobId", job_id.to_owned()),
+                    ("chunkIndex", chunk_index.to_string()),
+                    ("totalChunks", total_chunks.to_string()),
+                    ("chunkSha256", chunk_sha256.to_owned()),
+                ])
+                .body(chunk.to_vec())
+                .send()
+                .map_err(reqwest::Error::without_url)?;
+            let _ = response(req)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt < 4 && session_transient(&err) {
+                    std::thread::sleep(retry_backoff(attempt, &err));
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::Error::new(ApiError("upload_failed".into()))))
+}
 
 fn submit_safe_filename(raw: &str, ext: &str) -> String {
     let base = Path::new(raw)
@@ -3834,10 +3901,23 @@ fn read_bounded_bytes(mut file: std::fs::File) -> Result<Vec<u8>> {
 }
 
 fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -> Result<V> {
-    let emit = |stage: &str| {
-        let _ = app.emit("ps-reading-submit-progress", json!({"stage": stage}));
+    let emit_progress = |stage: &str,
+                         uploaded_bytes: usize,
+                         total_bytes: usize,
+                         chunk_index: usize,
+                         total_chunks: usize| {
+        let _ = app.emit(
+            "ps-reading-submit-progress",
+            json!({
+                "stage": stage,
+                "uploadedBytes": uploaded_bytes,
+                "totalBytes": total_bytes,
+                "chunkIndex": chunk_index,
+                "totalChunks": total_chunks,
+            }),
+        );
     };
-    emit("preparing");
+    emit_progress("preparing", 0, 0, 0, 0);
     let title = text(input, "title")?.trim().to_owned();
     let book_author = text(input, "bookAuthor")?.trim().to_owned();
     let intro = input["introMarkdown"].as_str().unwrap_or("").to_owned();
@@ -3917,81 +3997,119 @@ fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -
     };
 
     let result = (|| -> Result<V> {
+        let total_bytes = bytes.len();
+        let file_sha256 = sha256_hex(&bytes);
+        let init_op_id = uuid::Uuid::new_v4().to_string();
         let mut submit_payload = json!({
-            "operationId": uuid::Uuid::new_v4().to_string(),
+            "operationId": init_op_id,
             "title": title,
             "bookAuthor": book_author,
             "status": status,
             "copyrightBasis": copyright_basis,
             "copyrightAcknowledged": true,
             "mimeType": mime_type,
-            "byteLength": bytes.len(),
+            "byteLength": total_bytes,
             "filename": filename,
         });
         if !intro.trim().is_empty() {
             submit_payload["introMarkdown"] = json!(intro);
         }
-        let created = request(api, "POST", "reading/submit", submit_payload)?;
+        // Retry initiation with the exact same operationId on transient network errors so no quota slot is wasted.
+        let mut created: Option<V> = None;
+        for attempt in 0..3 {
+            match request(api, "POST", "reading/submit", submit_payload.clone()) {
+                Ok(v) => {
+                    created = Some(v);
+                    break;
+                }
+                Err(err) if attempt < 2 && session_transient(&err) => {
+                    std::thread::sleep(retry_backoff(attempt, &err));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let created = created.context("submit_init")?;
         let book_id = text(&created, "bookId")?.to_owned();
         let job_id = text(&created, "jobId")?.to_owned();
-        let upload_url = text(&created, "uploadUrl")?.to_owned();
-        let content_type = created["headers"]["Content-Type"]
-            .as_str()
-            .unwrap_or(mime_type)
-            .to_owned();
-        let allowed_upload = upload_url.starts_with("https://")
-            || (cfg!(debug_assertions)
-                && (upload_url.starts_with("http://127.0.0.1:")
-                    || upload_url.starts_with("http://localhost:")));
-        if !allowed_upload {
-            let _ = request(
+        let chunk_size = created["chunkSizeBytes"]
+            .as_u64()
+            .map(|n| n as usize)
+            .filter(|&n| n > 0 && n <= DEFAULT_MEMBER_CHUNK_BYTES)
+            .unwrap_or(DEFAULT_MEMBER_CHUNK_BYTES);
+        let total_chunks = total_bytes.div_ceil(chunk_size).max(1);
+
+        // China mainland no-VPN direct-connect transport: stream 2 MiB raw binary chunks directly to
+        // same-origin `/api/mobile/reading/submit/chunk` (never requiring direct access to *.r2.cloudflarestorage.com).
+        emit_progress("uploading", 0, total_bytes, 0, total_chunks);
+        let mut uploaded_bytes = 0usize;
+        for (chunk_index, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let chunk_sha = sha256_hex(chunk);
+            if let Err(err) = send_chunk_with_retry(
                 api,
-                "POST",
-                "reading/withdraw",
-                json!({
-                    "operationId": uuid::Uuid::new_v4().to_string(),
-                    "bookId": book_id,
-                }),
+                &book_id,
+                &job_id,
+                chunk_index,
+                total_chunks,
+                chunk,
+                &chunk_sha,
+            ) {
+                let _ = request(
+                    api,
+                    "POST",
+                    "reading/withdraw",
+                    json!({
+                        "operationId": uuid::Uuid::new_v4().to_string(),
+                        "bookId": book_id,
+                    }),
+                );
+                return Err(err);
+            }
+            uploaded_bytes += chunk.len();
+            emit_progress(
+                "uploading",
+                uploaded_bytes,
+                total_bytes,
+                chunk_index + 1,
+                total_chunks,
             );
-            return Err(ApiError("upload_failed".into()).into());
         }
 
-        emit("uploading");
-        let uploader = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let put_ok = uploader
-            .put(&upload_url)
-            .header("Content-Type", &content_type)
-            .body(bytes)
-            .send()
-            .is_ok_and(|res| res.status().is_success());
-        if !put_ok {
-            let _ = request(
+        emit_progress(
+            "processing",
+            total_bytes,
+            total_bytes,
+            total_chunks,
+            total_chunks,
+        );
+        let complete_op_id = uuid::Uuid::new_v4().to_string();
+        let complete_payload = json!({
+            "operationId": complete_op_id,
+            "bookId": book_id,
+            "jobId": job_id,
+            "totalChunks": total_chunks,
+            "fileSha256": file_sha256,
+        });
+        // Retry completion with the exact same operationId so dropped responses recover the committed book cleanly.
+        let mut done: Option<V> = None;
+        for attempt in 0..3 {
+            match request(
                 api,
                 "POST",
-                "reading/withdraw",
-                json!({
-                    "operationId": uuid::Uuid::new_v4().to_string(),
-                    "bookId": book_id,
-                }),
-            );
-            return Err(ApiError("upload_failed".into()).into());
+                "reading/submit/complete",
+                complete_payload.clone(),
+            ) {
+                Ok(v) => {
+                    done = Some(v);
+                    break;
+                }
+                Err(err) if attempt < 2 && session_transient(&err) => {
+                    std::thread::sleep(retry_backoff(attempt, &err));
+                }
+                Err(err) => return Err(err),
+            }
         }
-
-        emit("processing");
-        let done = request(
-            api,
-            "POST",
-            "reading/submit/complete",
-            json!({
-                "operationId": uuid::Uuid::new_v4().to_string(),
-                "bookId": book_id,
-                "jobId": job_id,
-            }),
-        )?;
-        emit("done");
+        let done = done.context("submit_complete")?;
+        emit_progress("done", total_bytes, total_bytes, total_chunks, total_chunks);
         Ok(done)
     })();
 

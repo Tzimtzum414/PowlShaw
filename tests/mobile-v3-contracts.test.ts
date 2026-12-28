@@ -224,6 +224,25 @@ const examples: Record<MobileV3EndpointId, readonly [unknown, unknown]> = {
       method: "PUT",
       headers: { "Content-Type": "application/epub+zip" },
       expiresInSeconds: 900,
+      transport: "same_origin_chunked",
+      chunkSizeBytes: 2 * 1024 * 1024,
+      totalChunks: 1,
+    },
+  ],
+  "POST reading/submit/chunk": [
+    {
+      bookId: "b",
+      jobId: "j",
+      chunkIndex: 0,
+      totalChunks: 1,
+      chunkSha256: "a".repeat(64),
+      bytes: new Uint8Array([1, 2, 3]),
+    },
+    {
+      jobId: "j",
+      chunkIndex: 0,
+      receivedBytes: 3,
+      sha256: "a".repeat(64),
     },
   ],
   "POST reading/submit/complete": [
@@ -325,13 +344,13 @@ describe("B0 mobile registry", () => {
     expect(powlshawSalonDetailOutput.safeParse({ ...tooLong, replies }).success).toBe(false);
   });
 
-  it("freezes exactly 48 primary paths / 51 operations plus logout", () => {
+  it("freezes exactly 49 primary paths / 52 operations plus logout", () => {
     const primary = MOBILE_V3_ENDPOINTS.filter((e) => e.path !== "/api/mobile/session/logout");
     expect(Object.isFrozen(MOBILE_V3_ENDPOINTS)).toBe(true);
-    expect(primary).toHaveLength(51);
-    expect(new Set(primary.map((e) => e.path)).size).toBe(48);
-    expect(MOBILE_V3_ENDPOINTS).toHaveLength(52);
-    expect(new Set(MOBILE_V3_ENDPOINTS.map((e) => e.method + " " + e.path)).size).toBe(52);
+    expect(primary).toHaveLength(52);
+    expect(new Set(primary.map((e) => e.path)).size).toBe(49);
+    expect(MOBILE_V3_ENDPOINTS).toHaveLength(53);
+    expect(new Set(MOBILE_V3_ENDPOINTS.map((e) => e.method + " " + e.path)).size).toBe(53);
     expect(MOBILE_V3_ENDPOINTS.map((e) => e.id).sort()).toEqual(Object.keys(examples).sort());
   });
   for (const entry of MOBILE_V3_ENDPOINTS) {

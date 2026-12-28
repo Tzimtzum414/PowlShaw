@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import sharp from "../apps/web/node_modules/sharp";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cacheTag, MOBILE_V3_ENDPOINTS, readingOverviewOutput } from "@powlshaw/contracts";
@@ -44,6 +45,7 @@ import { PATCH as patchprofileUpdate } from "../apps/web/src/app/api/mobile/prof
 import { PUT as putprofileAvatar } from "../apps/web/src/app/api/mobile/profile/avatar/route";
 import { POST as postreadingEnroll } from "../apps/web/src/app/api/mobile/reading/enroll/route";
 import { POST as postreadingSubmit } from "../apps/web/src/app/api/mobile/reading/submit/route";
+import { POST as postreadingSubmitChunk } from "../apps/web/src/app/api/mobile/reading/submit/chunk/route";
 import { POST as postreadingSubmitComplete } from "../apps/web/src/app/api/mobile/reading/submit/complete/route";
 import { POST as postreadingWithdraw } from "../apps/web/src/app/api/mobile/reading/withdraw/route";
 import { POST as postreadingStatus } from "../apps/web/src/app/api/mobile/reading/status/route";
@@ -1775,4 +1777,137 @@ it("allows active members to submit local books to co-reading, hides unfinished 
   expect((await api("GET reading/overview", { bookSlug: submitted.slug }, other)).softDeleted).toBe(
     true,
   );
+});
+
+it("uploads multi-chunk books over same-origin binary chunks (China no-VPN direct-connect), validates SHA-256, resumes missing chunks, and cleans up staging parts", async () => {
+  const staged = new Map<string, Uint8Array>();
+  const media = new Map<string, Uint8Array>();
+  const store: StorageProvider = {
+    mode: "r2",
+    async signPutUrl(bucket, key) {
+      return `https://r2.blocked.example/${bucket}/${key}`;
+    },
+    async signGetUrl(bucket, key) {
+      return `https://r2.blocked.example/${bucket}/${key}`;
+    },
+    async signHeadUrl(bucket, key) {
+      return `https://r2.blocked.example/${bucket}/${key}`;
+    },
+    async putObject(bucket, key, body) {
+      const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
+      (bucket === "staging" ? staged : media).set(key, bytes);
+      return { bucket, key, byteSize: bytes.byteLength, sha256: "0".repeat(64) };
+    },
+    async getObject(bucket, key) {
+      return (bucket === "staging" ? staged : media).get(key) ?? null;
+    },
+    async headObject(bucket, key) {
+      const bytes = (bucket === "staging" ? staged : media).get(key);
+      return bytes ? { byteSize: bytes.byteLength } : null;
+    },
+    async deleteObject(bucket, key) {
+      (bucket === "staging" ? staged : media).delete(key);
+    },
+  };
+  setStorageProvider(store);
+
+  // Build a >2 MiB Markdown book so it spans 2 chunks (2 MiB + remainder)
+  const filler = "海风轻轻吹过灯塔与旧码头，远处传来汽笛声。\n\n".repeat(42_000);
+  const fullBytes = new TextEncoder().encode(
+    `# 第一章 远航\n\n${filler}\n# 第二章 归港\n\n夜色如水。`,
+  );
+  const chunkSize = 2 * 1024 * 1024;
+  expect(fullBytes.byteLength).toBeGreaterThan(chunkSize);
+  const totalChunks = Math.ceil(fullBytes.byteLength / chunkSize);
+  const fileSha256 = createHash("sha256").update(fullBytes).digest("hex");
+
+  const submitted = await api("POST reading/submit", {
+    operationId: "chunk-sub-1",
+    title: "远航手记",
+    bookAuthor: "海舟",
+    status: "active",
+    copyrightBasis: "club_internal_study",
+    copyrightAcknowledged: true,
+    mimeType: "text/markdown",
+    byteLength: fullBytes.byteLength,
+    filename: "voyage.md",
+  });
+  expect(submitted.transport).toBe("same_origin_chunked");
+  expect(submitted.chunkSizeBytes).toBe(chunkSize);
+  expect(submitted.totalChunks).toBe(totalChunks);
+
+  const sendChunk = async (idx: number, slice: Uint8Array, shaOverride?: string) => {
+    const sha = shaOverride ?? createHash("sha256").update(slice).digest("hex");
+    const url = new URL("/api/mobile/reading/submit/chunk", "https://powlshaw.com");
+    url.searchParams.set("bookId", submitted.bookId);
+    url.searchParams.set("jobId", submitted.jobId);
+    url.searchParams.set("chunkIndex", String(idx));
+    url.searchParams.set("totalChunks", String(totalChunks));
+    url.searchParams.set("chunkSha256", sha);
+    return postreadingSubmitChunk(
+      new Request(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/octet-stream",
+        },
+        body: Buffer.from(slice),
+      }),
+    );
+  };
+
+  // Bad checksum rejected
+  const chunk0 = fullBytes.subarray(0, chunkSize);
+  const badRes = await sendChunk(0, chunk0, "0".repeat(64));
+  expect(badRes.status).toBe(400);
+
+  // Upload chunk 0 only, attempt complete -> 400 chunks_incomplete and chunk 0 is preserved for resume
+  expect((await sendChunk(0, chunk0)).status).toBe(200);
+  await api(
+    "POST reading/submit/complete",
+    {
+      operationId: "chunk-done-early",
+      bookId: submitted.bookId,
+      jobId: submitted.jobId,
+      totalChunks,
+      fileSha256,
+    },
+    token,
+    400,
+  );
+  // Idempotent retry of chunk 0 succeeds
+  expect((await sendChunk(0, chunk0)).status).toBe(200);
+
+  // Upload remaining chunks
+  for (let i = 1; i < totalChunks; i += 1) {
+    const slice = fullBytes.subarray(
+      i * chunkSize,
+      Math.min(fullBytes.byteLength, (i + 1) * chunkSize),
+    );
+    const res = await sendChunk(i, slice);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.data.receivedBytes).toBe(slice.byteLength);
+  }
+
+  // Complete assembles chunks, processes book, and cleans up all .part.* staging objects
+  const done = await api("POST reading/submit/complete", {
+    operationId: "chunk-done-final",
+    bookId: submitted.bookId,
+    jobId: submitted.jobId,
+    totalChunks,
+    fileSha256,
+  });
+  expect(done.totalChapters).toBe(2);
+  expect([...staged.keys()].filter((k) => k.includes(".part."))).toHaveLength(0);
+
+  // Replay of complete with same operationId recovers committed result cleanly
+  const replayed = await api("POST reading/submit/complete", {
+    operationId: "chunk-done-final",
+    bookId: submitted.bookId,
+    jobId: submitted.jobId,
+    totalChunks,
+    fileSha256,
+  });
+  expect(replayed).toEqual(done);
 });

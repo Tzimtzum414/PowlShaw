@@ -56,6 +56,8 @@ export const readingEnrollInput = write.extend(book.shape);
 export const readingEnrollOutput = book.extend({ bookRef: ref, enrolled: z.literal(true) });
 const submissionStatus = z.enum(["active", "recruiting"]);
 const submissionMime = z.enum(["application/epub+zip", "text/plain", "text/markdown"]);
+export const MEMBER_SUBMIT_CHUNK_BYTES = 2 * 1024 * 1024;
+const sha256Hex = z.string().regex(/^[a-f0-9]{64}$/);
 export const readingSubmitInput = write.extend({
   title: z.string().trim().min(1).max(120),
   bookAuthor: z.string().trim().min(1).max(80),
@@ -83,8 +85,32 @@ export const readingSubmitOutput = z.strictObject({
   method: z.literal("PUT"),
   headers: z.strictObject({ "Content-Type": submissionMime }),
   expiresInSeconds: z.int().positive(),
+  transport: z.literal("same_origin_chunked").optional(),
+  chunkSizeBytes: z.int().positive().max(MEMBER_SUBMIT_CHUNK_BYTES).optional(),
+  totalChunks: z.int().min(1).max(16).optional(),
 });
-export const readingSubmitCompleteInput = write.extend({ bookId: ref, jobId: ref });
+export const readingSubmitChunkInput = z.strictObject({
+  bookId: ref,
+  jobId: ref,
+  chunkIndex: z.int().min(0).max(15),
+  totalChunks: z.int().min(1).max(16),
+  chunkSha256: sha256Hex,
+  bytes: z
+    .instanceof(Uint8Array)
+    .refine((b) => b.byteLength >= 1 && b.byteLength <= MEMBER_SUBMIT_CHUNK_BYTES),
+});
+export const readingSubmitChunkOutput = z.strictObject({
+  jobId: ref,
+  chunkIndex: z.int().min(0).max(15),
+  receivedBytes: z.int().positive().max(MEMBER_SUBMIT_CHUNK_BYTES),
+  sha256: sha256Hex,
+});
+export const readingSubmitCompleteInput = write.extend({
+  bookId: ref,
+  jobId: ref,
+  totalChunks: z.int().min(1).max(16).optional(),
+  fileSha256: sha256Hex.optional(),
+});
 export const readingSubmitCompleteOutput = z.strictObject({
   bookId: ref,
   slug: ref,

@@ -145,6 +145,14 @@ export const MOBILE_V3_ENDPOINTS = Object.freeze([
   endpoint(
     "POST",
     "reading",
+    "submit/chunk",
+    "required",
+    r.readingSubmitChunkInput,
+    result(r.readingSubmitChunkOutput),
+  ),
+  endpoint(
+    "POST",
+    "reading",
     "submit/complete",
     "required",
     r.readingSubmitCompleteInput,

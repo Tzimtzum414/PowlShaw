@@ -91,6 +91,12 @@ export function CoReadingSubmitDrawer({
   const [picking, setPicking] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [stage, setStage] = useState<CoReadingSubmitStage | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{
+    readonly uploadedBytes: number;
+    readonly totalBytes: number;
+    readonly chunkIndex: number;
+    readonly totalChunks: number;
+  } | null>(null);
   const [error, setError] = useState<string>("");
 
   const titleId = useId();
@@ -109,8 +115,23 @@ export function CoReadingSubmitDrawer({
     let unlisten: (() => void) | undefined;
     void import("@tauri-apps/api/event")
       .then(({ listen }) =>
-        listen<{ stage?: CoReadingSubmitStage }>("ps-reading-submit-progress", (event) => {
-          if (!disposed && event.payload?.stage) setStage(event.payload.stage);
+        listen<{
+          stage?: CoReadingSubmitStage;
+          uploadedBytes?: number;
+          totalBytes?: number;
+          chunkIndex?: number;
+          totalChunks?: number;
+        }>("ps-reading-submit-progress", (event) => {
+          if (disposed || !event.payload) return;
+          if (event.payload.stage) setStage(event.payload.stage);
+          if (typeof event.payload.totalBytes === "number" && event.payload.totalBytes > 0) {
+            setUploadProgress({
+              uploadedBytes: event.payload.uploadedBytes ?? 0,
+              totalBytes: event.payload.totalBytes,
+              chunkIndex: event.payload.chunkIndex ?? 0,
+              totalChunks: event.payload.totalChunks ?? 1,
+            });
+          }
         }),
       )
       .then((fn) => {
@@ -170,6 +191,7 @@ export function CoReadingSubmitDrawer({
     if (!canSubmit) return;
     setSubmitting(true);
     setStage("preparing");
+    setUploadProgress(null);
     setError("");
     try {
       const result = await onSubmit({
@@ -481,12 +503,36 @@ export function CoReadingSubmitDrawer({
           </section>
 
           {stage && submitting && (
-            <p
-              role="status"
-              className="ps-ui-label m-0 text-[13px] text-[var(--accent-vermilion-ink)]"
-            >
-              {STAGE_LABELS[stage]}
-            </p>
+            <div className="space-y-1.5">
+              <p
+                role="status"
+                className="ps-ui-label ps-tabular m-0 text-[13px] text-[var(--accent-vermilion-ink)]"
+              >
+                {stage === "uploading" && uploadProgress && uploadProgress.totalBytes > 0
+                  ? `正在上传电子书 ${Math.min(100, Math.round((uploadProgress.uploadedBytes / uploadProgress.totalBytes) * 100))}%（${formatFileSize(uploadProgress.uploadedBytes)} / ${formatFileSize(uploadProgress.totalBytes)} · 第 ${Math.max(1, uploadProgress.chunkIndex)}/${uploadProgress.totalChunks} 片）`
+                  : STAGE_LABELS[stage]}
+              </p>
+              {stage === "uploading" && uploadProgress && uploadProgress.totalBytes > 0 && (
+                <div
+                  role="progressbar"
+                  aria-label="电子书上传进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.min(
+                    100,
+                    Math.round((uploadProgress.uploadedBytes / uploadProgress.totalBytes) * 100),
+                  )}
+                  className="h-[2px] w-full overflow-hidden bg-[var(--bg-whisper)]"
+                >
+                  <div
+                    className="h-full origin-left bg-[var(--accent-vermilion)] motion-safe:transition-transform motion-safe:duration-200"
+                    style={{
+                      transform: `scaleX(${Math.min(1, uploadProgress.uploadedBytes / uploadProgress.totalBytes)})`,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
           )}
           <Feedback error={error} />
 
