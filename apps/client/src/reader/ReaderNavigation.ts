@@ -3,6 +3,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type PointerEvent as ReactPointerEvent,
   type MouseEvent,
   type WheelEvent,
@@ -13,13 +14,44 @@ import type { ReaderChapter } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { observeReadingVisibility } from "./readingClock";
 import type { ReaderPosition } from "./readerAnchor";
+import { commitDrag, createTurnQueue, type TurnDirection, type TurnResult } from "./pageTurn";
+import type { PageMotion } from "./pageMotion";
 
 export type { ReaderPosition } from "./readerAnchor";
 
 export interface ReaderViewport {
   snapshot: () => Omit<ReaderPosition, "chapterIndex">;
   fraction: () => number;
-  turn: (delta: -1 | 1) => boolean;
+  turn: (delta: -1 | 1, hasNeighbor: boolean) => boolean | Animation;
+  motion?: Pick<PageMotion, "drag" | "rollback" | "reset"> | undefined;
+}
+
+export function useTurnQueue(
+  perform: (delta: TurnDirection) => TurnResult,
+  chapter: unknown,
+  blocked: boolean,
+) {
+  const latest = useRef(perform);
+  const [queue] = useState(() => createTurnQueue((delta) => latest.current(delta)));
+  useLayoutEffect(() => {
+    latest.current = perform;
+  });
+  useLayoutEffect(() => {
+    if (blocked) return queue.reset();
+    // Let a newly mounted chapter finish its layout-effect measurement before
+    // draining a burst, especially when landing at the previous chapter's end.
+    const frame = requestAnimationFrame(queue.mounted);
+    return () => cancelAnimationFrame(frame);
+  }, [queue, chapter, blocked]);
+  useLayoutEffect(() => {
+    const reset = () => queue.reset();
+    window.addEventListener("pagehide", reset);
+    return () => {
+      window.removeEventListener("pagehide", reset);
+      reset();
+    };
+  }, [queue]);
+  return queue;
 }
 
 interface ReaderScope {
@@ -132,6 +164,8 @@ interface InputOptions extends ReaderScope {
   oneHand: boolean;
   zone?: "narrow" | "normal" | "wide";
   turn: (delta: -1 | 1) => void;
+  queue: ReturnType<typeof useTurnQueue>;
+  motion: () => ReaderViewport["motion"];
   back: () => void;
   toggle: () => void;
   zoomImage: (src: string, alt: string) => void;
@@ -229,6 +263,8 @@ export function useReaderInputs(options: InputOptions) {
     state: ReaderGesture;
     image: HTMLElement | null;
     direction: 1 | -1;
+    preview?: ReaderViewport["motion"];
+    started: number;
   } | null>(null);
   const suppressClick = useRef(0);
   const pendingTap = useRef<{ image: HTMLElement; x: number; y: number; timer: number } | null>(
@@ -238,7 +274,20 @@ export function useReaderInputs(options: InputOptions) {
     if (pendingTap.current) window.clearTimeout(pendingTap.current.timer);
     pendingTap.current = null;
   }, []);
-  useLayoutEffect(() => cancelTap, [active, blocked, swipe, rtl, cancelTap]);
+  useLayoutEffect(() => {
+    const clear = () => {
+      cancelTap();
+      pointer.current?.preview?.reset();
+      pointer.current = null;
+    };
+    window.addEventListener("resize", clear);
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("resize", clear);
+      window.removeEventListener("blur", clear);
+      clear();
+    };
+  }, [active, blocked, swipe, rtl, cancelTap]);
   function zoom(image: HTMLElement) {
     const img = image instanceof HTMLImageElement ? image : image.querySelector("img");
     if (img && img.isConnected) options.zoomImage(img.currentSrc || img.src, img.alt);
@@ -330,9 +379,10 @@ export function useReaderInputs(options: InputOptions) {
     const drag = pointer.current;
     if (!drag || e.pointerId !== drag.id) return;
     pointer.current = null;
-    e.currentTarget.style.removeProperty("--reader-drag");
-    e.currentTarget.removeAttribute("data-dragging");
-    if (cancel) return;
+    if (cancel) {
+      drag.preview?.rollback();
+      return;
+    }
     // On touch, the browser can omit click for a tap immediately after a
     // swipe. Resolve the illustration on release and consume any later click.
     if (drag.state === "TapCandidate" && drag.image) {
@@ -349,14 +399,20 @@ export function useReaderInputs(options: InputOptions) {
       return;
     }
     if (drag.state !== "TapCandidate") suppressClick.current = performance.now() + 500;
+    const dx = e.clientX - drag.x;
+    const rightward = dx > 0;
+    const direction = rightward === rtl ? 1 : -1;
     if (
       drag.state === "PageDrag" &&
       active &&
       !blocked &&
       !e.altKey &&
-      window.getSelection()?.isCollapsed !== false
+      window.getSelection()?.isCollapsed !== false &&
+      direction === drag.direction &&
+      commitDrag(Math.abs(dx), e.currentTarget.clientWidth, !!drag.image)
     )
       turn(drag.direction);
+    else drag.preview?.rollback();
   }
   return {
     onWheelCapture(e: WheelEvent<HTMLDivElement>) {
@@ -377,6 +433,7 @@ export function useReaderInputs(options: InputOptions) {
         if (drag) {
           if (drag.state === "TextSelection" || drag.state === "ImageZoom") return;
           drag.state = "ImageZoom";
+          drag.preview?.reset();
           if (drag.image && window.getSelection()?.isCollapsed !== false) zoom(drag.image);
         }
         return;
@@ -391,7 +448,15 @@ export function useReaderInputs(options: InputOptions) {
         false,
       );
       if (state === "InteractiveControl") return;
-      pointer.current = { x: e.clientX, y: e.clientY, id: e.pointerId, state, image, direction: 1 };
+      pointer.current = {
+        x: e.clientX,
+        y: e.clientY,
+        id: e.pointerId,
+        state,
+        image,
+        direction: 1,
+        started: e.timeStamp,
+      };
       if (image && state === "TapCandidate") image.setPointerCapture(e.pointerId);
     },
     onPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
@@ -399,6 +464,10 @@ export function useReaderInputs(options: InputOptions) {
       if (!active || !drag || e.pointerId !== drag.id) return;
       const dx = e.clientX - drag.x;
       const previous = drag.state;
+      if (previous === "TapCandidate" && !drag.image && e.timeStamp - drag.started > 450) {
+        drag.state = "TextSelection";
+        return;
+      }
       drag.state = moveGesture(
         previous,
         dx,
@@ -406,14 +475,20 @@ export function useReaderInputs(options: InputOptions) {
         window.getSelection()?.isCollapsed === false,
       );
       if (drag.state !== "TapCandidate") cancelTap();
-      if (drag.state !== "PageDrag") return;
-      if (previous !== "PageDrag") {
-        const rightward = dx > 0;
-        drag.direction = rightward === rtl ? 1 : -1;
-        e.currentTarget.setPointerCapture(e.pointerId);
-        e.currentTarget.dataset.dragging = "true";
+      if (drag.state !== "PageDrag") {
+        if (previous === "PageDrag") drag.preview?.reset();
+        return;
       }
-      e.currentTarget.style.setProperty("--reader-drag", `${dx}px`);
+      if (previous !== "PageDrag") {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        if (options.queue.interrupt()) drag.preview = options.motion();
+      }
+      const rightward = dx > 0;
+      drag.direction = rightward === rtl ? 1 : -1;
+      drag.preview?.drag(drag.direction, dx);
+    },
+    onLostPointerCapture: (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.target === e.currentTarget) end(e, true);
     },
     onPointerCancel: (e: ReactPointerEvent<HTMLDivElement>) => end(e, true),
     onPointerUp: (e: ReactPointerEvent<HTMLDivElement>) => end(e, false),

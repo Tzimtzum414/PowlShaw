@@ -1338,26 +1338,4 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   height: 100%;
   box-sizing: border-box;
   column-fill: auto;
-  will-change: transform;
-}
-
-.ps-reader-paginated-track[data-turn-mode="slide"] {
-  transition: transform calc(240ms * var(--type-speed, 1)) cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.ps-reader-paginated-track[data-turn-mode="cover"] {
-  transition:
-    transform calc(220ms * var(--type-speed, 1)) cubic-bezier(0.32, 0.72, 0, 1),
-    opacity 180ms ease-out;
-}
-
-.ps-reader-paginated-track[data-turn-mode="none"],
-.ps-reader-paginated-track[data-dragging="true"] {
-  transition: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ps-reader-paginated-track {
-    transition-duration: 0ms;
-  }
 }

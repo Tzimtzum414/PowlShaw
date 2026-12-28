@@ -88,6 +88,7 @@ import {
 import {
   useReaderInputs,
   useReadingProgress,
+  useTurnQueue,
   type ReaderPosition,
   type ReaderViewport,
 } from "./ReaderNavigation";
@@ -951,6 +952,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     mode: "jump" | "turn" | "back" | "strip",
     location?: ReaderLocation,
   ) {
+    if (mode !== "turn") queue.reset();
     const ticket = ++navigation.current;
     const keyed = input.chapterKey ? chapters.findIndex((ch) => ch.key === input.chapterKey) : -1;
     const next = keyed < 0 ? chapters.findIndex((ch) => ch.index === input.chapterIndex) : keyed;
@@ -1000,10 +1002,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     void hydrateChapter(entry.index)
       .then((ready) => {
         if (ready && surface.current) display(ready);
+        else if (navigation.current === ticket) queue.reset();
       })
       .catch(() => {
-        if (navigation.current === ticket && surface.current)
+        if (navigation.current === ticket && surface.current) {
+          queue.reset();
           reader.onNotify("章节加载失败，请重试", "error");
+        }
       })
       .then(
         () => {
@@ -1038,18 +1043,24 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         },
         manual ? "jump" : "turn",
       );
-    } else if (!comic && delta > 0 && !manual && ordinal === chapters.length - 1) {
-      commit(ordinal, chapter);
-      openFinis();
+      return "chapter" as const;
     }
   }
-  function turn(delta: -1 | 1) {
-    ++navigation.current;
-    hideHud();
-    dismissSelection();
-    if (viewport.current?.turn(delta)) rest.onPageTurn();
-    else step(delta, false);
-  }
+  const queue = useTurnQueue(
+    (delta) => {
+      ++navigation.current;
+      dismissSelection();
+      const index = delta > 0 ? after : before;
+      const result = viewport.current?.turn(delta, index !== undefined && !!chapters[index]);
+      if (!result) return step(delta, false);
+      hideHud();
+      rest.onPageTurn();
+      if (result !== true) return result;
+    },
+    chapter.key,
+    blocked,
+  );
+  const turn = queue.push;
   const wheelTurn = useEffectEvent(turn);
   const wheelEnabled =
     !comic &&
@@ -1130,6 +1141,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     oneHand: prefs.oneHandNextOnly,
     zone: display.zone,
     turn,
+    queue,
+    motion: () => viewport.current?.motion,
     // The drawer and dialog primitives handle Escape themselves.
     back: () => {
       const dialog = document.querySelector('dialog[open], [aria-modal="true"]');
@@ -1185,6 +1198,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       >
         {comic ? (
           <ReaderComicView
+            motionEnabled={prefs.pageTurnMode !== "none" && prefs.pageTurnMode !== "scroll"}
             pages={chapters}
             direction={direction}
             ordinal={ordinal}

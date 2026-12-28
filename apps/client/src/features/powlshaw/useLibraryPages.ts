@@ -9,6 +9,7 @@ import {
   readerColumns,
 } from "@/reader/readerAnchor";
 import { savePlace } from "./libraryHistory";
+import { createPageMotion, offset, type PageMotion } from "@/reader/pageMotion";
 
 function clamp(value: number) {
   return Math.min(1, Math.max(0, value));
@@ -23,6 +24,7 @@ export function useLibraryPages(
 ) {
   const frame = useRef<HTMLDivElement>(null);
   const article = useRef<HTMLElement>(null);
+  const motion = useRef<PageMotion | undefined>(undefined);
   const position = useRef(initialRatio);
   // Reflow rounds the visible page without changing the saved reading position.
   const pageRatio = useRef<number | null>(null);
@@ -41,8 +43,10 @@ export function useLibraryPages(
   const anchor = useRef<ReadingAnchor | null>(null);
   const retain = useCallback(() => {
     const el = frame.current;
-    if (el && work && !anchor.current)
+    if (el && work && !anchor.current) {
+      motion.current?.reset();
       anchor.current = captureReadingAnchor(el, { chapterKey: work.slug, chapterIndex: 0 });
+    }
   }, [work]);
   const gap = prefs.typographyV2?.layout?.columnGap ?? 56;
 
@@ -76,7 +80,17 @@ export function useLibraryPages(
       content = article.current;
     if (!viewport || !content || !work) return;
     let disposed = false;
+    let total = 1;
+    const turns = paged
+      ? createPageMotion(content, prefs.pageTurnMode, () => ({
+          page: Math.round(getRatio() * (total - 1)),
+          total,
+          stride: content.clientWidth + gap,
+        }))
+      : undefined;
+    motion.current = turns;
     function measure() {
+      turns?.reset();
       if (disposed) return;
       if (!viewport || !content || !viewport.clientWidth || !viewport.clientHeight) return;
       viewport.style.setProperty("--leaf-height", viewport.clientHeight + "px");
@@ -89,6 +103,7 @@ export function useLibraryPages(
         ? Math.max(1, Math.ceil((content.scrollWidth + gap - 2) / (content.clientWidth + gap)))
         : 1;
       if (spread && count === 1) viewport.dataset.balanced = "true";
+      total = count;
       setPages(count);
       pageRatio.current = null;
       if (paged) {
@@ -105,10 +120,7 @@ export function useLibraryPages(
               : Math.round(position.current * (count - 1)),
           ),
         );
-        content.style.transition = "none";
-        content.style.setProperty("--leaf-offset", -page * (content.clientWidth + gap) + "px");
-        void content.offsetWidth;
-        content.style.removeProperty("transition");
+        content.style.transform = offset(-page * (content.clientWidth + gap));
         pageRatio.current = count > 1 ? page / (count - 1) : 0;
         setRatio(pageRatio.current);
       } else if (anchor.current) {
@@ -157,6 +169,9 @@ export function useLibraryPages(
     window.addEventListener("resize", measure);
     return () => {
       disposed = true;
+      turns?.dispose();
+      motion.current = undefined;
+      content.style.removeProperty("transform");
       observer.disconnect();
       endObserver?.disconnect();
       if (end) end.inert = false;
@@ -173,6 +188,8 @@ export function useLibraryPages(
     columns,
     gap,
     signature,
+    getRatio,
+    prefs.pageTurnMode,
     retain,
     prefs.lineHeight,
     prefs.marginPreset,
@@ -207,7 +224,8 @@ export function useLibraryPages(
     const fraction = clamp(value);
     if (paged) {
       const page = Math.round(fraction * (pages - 1));
-      content.style.setProperty("--leaf-offset", -page * (content.clientWidth + gap) + "px");
+      motion.current?.reset();
+      content.style.transform = offset(-page * (content.clientWidth + gap));
       record(pages === 1 ? 0 : page / (pages - 1));
     } else {
       if (vertical) el.scrollLeft = -fraction * (el.scrollWidth - el.clientWidth);
@@ -216,13 +234,19 @@ export function useLibraryPages(
     }
     return true;
   }
-  function step(delta: -1 | 1) {
+  function step(delta: -1 | 1, hasNeighbor: boolean) {
     const el = frame.current;
     if (!el) return false;
     if (paged) {
       const next = Math.round(getRatio() * (pages - 1)) + delta;
-      if (next < 0 || next >= pages) return false;
-      seek(next / (pages - 1));
+      if (next < 0 || next >= pages) {
+        if (hasNeighbor) motion.current?.reset();
+        else motion.current?.turn(delta);
+        return false;
+      }
+      const animation = motion.current?.turn(delta);
+      record(next / (pages - 1));
+      return animation ?? true;
     } else {
       const size = vertical ? el.clientWidth : el.clientHeight;
       const end = (vertical ? el.scrollWidth : el.scrollHeight) - size;
@@ -234,7 +258,7 @@ export function useLibraryPages(
   }
   const wheel = useRef(createWheelTurnState());
   const onWheel = useCallback(
-    (e: WheelEvent | React.WheelEvent, turn: (delta: -1 | 1) => boolean) => {
+    (e: WheelEvent | React.WheelEvent, turn: (delta: -1 | 1) => void) => {
       if (!paged) return;
       handleNormalizedWheelTurn(
         wheel.current,
@@ -250,6 +274,7 @@ export function useLibraryPages(
   );
   return {
     retain,
+    motion,
     frame,
     article,
     ratio,

@@ -16,16 +16,11 @@ html:has(.ps-reader-root) {
   .ps-reader-root {
     transition:
       background-color 240ms var(--ease-editorial),
-      color 200ms var(--ease-editorial);
-    animation: ps-reader-surface-enter 200ms var(--ease-editorial) both;
-  }
-}
-@keyframes ps-reader-surface-enter {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
+      color 200ms var(--ease-editorial),
+      opacity 200ms var(--ease-editorial);
+    @starting-style {
+      opacity: 0;
+    }
   }
 }
 .ps-reader-root[data-pane-pinned] {
@@ -192,6 +187,7 @@ html:has(.ps-reader-root) {
   touch-action: pan-y;
 }
 .reader-frame[data-mode="paged"] .reader-measure {
+  position: relative;
   height: 100%;
   overflow: clip;
 }
@@ -567,8 +563,23 @@ html:has(.ps-reader-root) {
   bottom: var(--reader-bottom);
   height: 44px;
 }
-.ps-reader-root [data-dragging] .reader-track {
-  transition: none;
+.reader-turn-sheet {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  background: var(--bg-sheet);
+  box-shadow: 0 0 10px color-mix(in oklab, var(--ink-primary) 13%, transparent);
+}
+.reader-turn-sheet,
+.reader-turn-sheet * {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .reader-turn-sheet {
+    display: none;
+  }
 }
 .reader-strip,
 .reader-spread {
@@ -581,7 +592,6 @@ html:has(.ps-reader-root) {
   display: flex;
   gap: 0;
   touch-action: pan-y;
-  transform: translateX(var(--reader-drag, 0px));
 }
 .reader-spread img {
   display: block;
@@ -1348,9 +1358,6 @@ html:has(.ps-reader-root) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  /* Outrank the cover and slide mode selectors, regardless of stylesheet order. */
-  .ps-reader-root .reader-frame .reader-track,
-  .ps-reader-root .reader-stage .reader-spread,
   .reader-finis,
   .reader-edge-nav,
   .reader-running {

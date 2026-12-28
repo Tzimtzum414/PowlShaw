@@ -7,10 +7,11 @@ export interface WheelTurnState {
   lastEvent: number;
   distance: number;
   locked: boolean;
+  magnitude: number;
 }
 
 export function createWheelTurnState(): WheelTurnState {
-  return { lastEvent: -Infinity, distance: 0, locked: false };
+  return { lastEvent: -Infinity, distance: 0, locked: false, magnitude: 0 };
 }
 
 export function handleNormalizedWheelTurn(
@@ -53,7 +54,20 @@ export function handleNormalizedWheelTurn(
   event.preventDefault();
 
   const pauseMs = 180;
-  if (event.timeStamp - state.lastEvent >= pauseMs || state.distance * delta < 0) {
+  // Discrete wheel ticks can arrive much closer together than the tail
+  // of a precision trackpad fling. Never retrigger on a decaying tail.
+  const magnitude = Math.abs(delta);
+  const tick =
+    event.deltaMode !== 0 ||
+    (magnitude >= 48 && Number.isInteger(magnitude) && magnitude === state.magnitude);
+  const renewed =
+    magnitude >= 48 && state.magnitude < 12 && event.timeStamp - state.lastEvent >= 32;
+  state.magnitude = magnitude;
+  if (
+    event.timeStamp - state.lastEvent >= pauseMs ||
+    state.distance * delta < 0 ||
+    (state.locked && (tick || renewed))
+  ) {
     state.distance = 0;
     state.locked = false;
   }

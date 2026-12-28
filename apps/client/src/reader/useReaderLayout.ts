@@ -10,6 +10,7 @@ import {
 import { clusterAnnotationDots } from "@powlshaw/reader-core";
 import type { CoReadingBubbleItem, ReaderChapter, ReaderTypographyPrefs } from "@/ports/types";
 import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
+import { createPageMotion, turnSettled, type PageMotion } from "./pageMotion";
 import {
   bindReaderFrame,
   measureReaderSpread,
@@ -17,12 +18,6 @@ import {
   captureReadingAnchor,
   placeReaderPosition,
 } from "./readerAnchor";
-
-function isTurning(article: HTMLElement) {
-  return article
-    .getAnimations?.()
-    .some((animation) => animation.pending || animation.playState === "running");
-}
 
 function jumpParagraph(position: ReaderPosition) {
   if (position.resumed || position.landing || position.atEnd) return;
@@ -63,11 +58,11 @@ export function useReaderLayout({
     total: 1,
     stride: 0,
     leaves: 1,
-    animateTurn: false,
   });
   // Several inputs can arrive before React commits the track transform.
   // Advance from the last accepted page and only capture text from a committed page.
   const latestLayout = useRef(layout);
+  const motion = useRef<PageMotion | undefined>(undefined);
   const renderedLayout = useRef(layout);
   const applyLayout = useCallback((next: typeof layout) => {
     latestLayout.current = next;
@@ -81,8 +76,7 @@ export function useReaderLayout({
     let next = false;
     if (el?.clientWidth && el.clientHeight && article && layout.stride > 0) {
       if (paged) {
-        // animateTurn enables CSS transitions even after the transform has settled.
-        next = layout.page === layout.total - 1 && !isTurning(article);
+        next = layout.page === layout.total - 1 && !article.dataset.turning;
       } else {
         const extent = vertical
           ? el.scrollWidth - el.clientWidth
@@ -129,6 +123,10 @@ export function useReaderLayout({
     const el = frame.current;
     const article = track.current;
     if (!el || !article) return;
+    const turns = paged
+      ? createPageMotion(article, prefs.pageTurnMode, () => latestLayout.current)
+      : undefined;
+    motion.current = turns;
     let pending = 0;
     let endFrame = 0;
     let scrollTimer: number | undefined;
@@ -175,11 +173,12 @@ export function useReaderLayout({
         queueCapture();
         return;
       }
-      if (paged && isTurning(article)) return;
       const captured = captureReadingAnchor(
         el,
         chapter,
-        undefined,
+        paged
+          ? { track: article, page: latestLayout.current.page, stride: latestLayout.current.stride }
+          : undefined,
         lastCaptured.current ?? undefined,
       );
       if (captured) {
@@ -229,6 +228,7 @@ export function useReaderLayout({
       scrollTimer = window.setTimeout(queueCapture, 90);
     };
     const measure = () => {
+      turns?.reset();
       if (!el.clientWidth || !el.clientHeight) {
         syncChapterEnd();
         return;
@@ -292,10 +292,9 @@ export function useReaderLayout({
         old.total !== total ||
         old.leaves !== leaves ||
         old.page !== page ||
-        old.stride !== stride ||
-        old.animateTurn
+        old.stride !== stride
       ) {
-        applyLayout({ spread, total, page, stride, leaves, animateTurn: false });
+        applyLayout({ spread, total, page, stride, leaves });
       } else {
         // Scroll extents can change without changing the pagination metrics.
         syncChapterEnd();
@@ -326,9 +325,9 @@ export function useReaderLayout({
         measure();
       });
     };
-    const onTransition = (event: TransitionEvent) => {
-      if (event.target === article) syncChapterEnd();
-      if (event.type !== "transitionrun") queueCapture();
+    const onSettled = () => {
+      syncChapterEnd();
+      queueCapture();
     };
     measure();
     const observer = new ResizeObserver(queueMeasure);
@@ -340,9 +339,7 @@ export function useReaderLayout({
     };
     article.addEventListener("ps-publisher-ready", publisherReady);
     article.addEventListener("load", queueMeasure, true);
-    article.addEventListener("transitionrun", onTransition);
-    article.addEventListener("transitionend", onTransition);
-    article.addEventListener("transitioncancel", onTransition);
+    article.addEventListener(turnSettled, onSettled);
     document.fonts?.addEventListener("loadingdone", queueMeasure);
     window.addEventListener("resize", queueMeasure);
     el.addEventListener("scroll", scrolled);
@@ -359,9 +356,9 @@ export function useReaderLayout({
       observer.disconnect();
       article.removeEventListener("ps-publisher-ready", publisherReady);
       article.removeEventListener("load", queueMeasure, true);
-      article.removeEventListener("transitionrun", onTransition);
-      article.removeEventListener("transitionend", onTransition);
-      article.removeEventListener("transitioncancel", onTransition);
+      article.removeEventListener(turnSettled, onSettled);
+      turns?.dispose();
+      motion.current = undefined;
       document.fonts?.removeEventListener("loadingdone", queueMeasure);
       window.removeEventListener("resize", queueMeasure);
       el.removeEventListener("scroll", scrolled);
@@ -388,6 +385,9 @@ export function useReaderLayout({
   useImperativeHandle(
     viewport,
     () => ({
+      get motion() {
+        return motion.current;
+      },
       snapshot() {
         const el = frame.current;
         if (!el) return {};
@@ -427,15 +427,20 @@ export function useReaderLayout({
           : el.scrollHeight - el.clientHeight;
         return extent > 0 ? (vertical ? -el.scrollLeft : el.scrollTop) / extent : 0;
       },
-      turn(delta) {
+      turn(delta, hasNeighbor) {
         if (paged) {
           const current = latestLayout.current;
           const next = current.page + delta;
-          if (next < 0 || next >= current.total) return false;
+          if (next < 0 || next >= current.total) {
+            if (hasNeighbor) motion.current?.reset();
+            else motion.current?.turn(delta);
+            return false;
+          }
+          const animation = motion.current?.turn(delta);
           direction.current = delta;
           releaseAnchor.current?.();
-          applyLayout({ ...current, page: next, animateTurn: true });
-          return true;
+          applyLayout({ ...current, page: next });
+          return animation ?? true;
         }
         const el = frame.current;
         if (!el?.clientWidth || !el.clientHeight) return false;
@@ -575,7 +580,7 @@ export function useMarginBubbles(
     observer.observe(el);
     el.addEventListener("scroll", queue, { passive: true });
     el.addEventListener("load", queue, true);
-    el.addEventListener("transitionend", queue);
+    el.addEventListener(turnSettled, queue);
     document.fonts?.addEventListener("loadingdone", queue);
     return () => {
       refresh.current = null;
@@ -584,7 +589,7 @@ export function useMarginBubbles(
       cancelAnimationFrame(raf);
       el.removeEventListener("scroll", queue);
       el.removeEventListener("load", queue, true);
-      el.removeEventListener("transitionend", queue);
+      el.removeEventListener(turnSettled, queue);
       document.fonts?.removeEventListener("loadingdone", queue);
     };
   }, [frame, bubbles, vertical, paged]);

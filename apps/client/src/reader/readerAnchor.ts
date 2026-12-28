@@ -263,6 +263,27 @@ function firstCharacter(source: HTMLElement, box: Clip) {
   return null;
 }
 
+// CSS columns are ordered along X. Search for the first intersecting block
+// without walking a long chapter or trusting a previous IntersectionObserver tick.
+export function pageBlocks(container: Element, left: number, right: number) {
+  const nodes = container.children;
+  let lo = 0;
+  let hi = nodes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (nodes[mid]!.getBoundingClientRect().right <= left + 0.5) lo = mid + 1;
+    else hi = mid;
+  }
+  const result: Element[] = [];
+  for (let i = lo; i < nodes.length; i++) {
+    const node = nodes[i]!;
+    if (node.getBoundingClientRect().left >= right - 0.5) break;
+    if (result.length >= 128) return null;
+    result.push(node);
+  }
+  return result;
+}
+
 function orderedCandidates(container: HTMLElement, previous?: ReaderPosition) {
   const visible = Array.from(
     container.querySelectorAll<HTMLElement>("[data-para-index][data-ps-visible='true']"),
@@ -290,14 +311,20 @@ export function captureReadingAnchor(
   const clip =
     container.dataset.mode === "paged" ? container.querySelector(".reader-measure") : null;
   const { left, top, width, height } = (clip ?? container).getBoundingClientRect();
-  // Escape, backgrounding or a bookmark can arrive during the CSS transition.
+  // Escape, backgrounding or a bookmark can arrive during a drag or animation.
   // Measure against the destination column in the track's current coordinates.
   const x = pagination
     ? pagination.track.getBoundingClientRect().left + pagination.page * pagination.stride
     : left;
   const box = { left: x, right: x + width, top, bottom: top + height, width, height };
   if (!box.width || !box.height) return null;
-  for (const source of orderedCandidates(container, previous)) {
+  // The observer can still describe the old spread during a drag, a key
+  // burst or an immediate bookmark. Read the destination columns directly.
+  const blocks = pagination?.track.children && pageBlocks(pagination.track, box.left, box.right);
+  const candidates = blocks?.flatMap((block) =>
+    Array.from(block.querySelectorAll<HTMLElement>("[data-para-index]")),
+  );
+  for (const source of candidates?.length ? candidates : orderedCandidates(container, previous)) {
     const paragraphIndex = Number(source.dataset.paraIndex);
     if (!Number.isInteger(paragraphIndex) || paragraphIndex < 0 || !source.dataset.paraIndex)
       continue;

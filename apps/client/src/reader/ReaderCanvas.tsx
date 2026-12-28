@@ -790,7 +790,7 @@ function ReadyReaderCanvas({
         <div className="reader-measure">
           <article
             ref={track}
-            data-turn-mode={paged ? (layout.animateTurn ? prefs.pageTurnMode : "none") : undefined}
+            data-turn-mode={paged ? prefs.pageTurnMode : undefined}
             data-reading-focus={readingFocus}
             className={paged ? "reader-track ps-reader-paginated-track" : "reader-track"}
             style={{
@@ -798,7 +798,7 @@ function ReadyReaderCanvas({
               lineHeight: prefs.lineHeight,
               ...(paged
                 ? {
-                    transform: `translate3d(calc(${tx}px + var(--reader-drag, 0px)), 0, 0)`,
+                    transform: `translate3d(${tx}px, 0, 0)`,
                   }
                 : {}),
             }}

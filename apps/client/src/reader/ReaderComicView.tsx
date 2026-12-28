@@ -21,6 +21,8 @@ import {
   type ComicPosition,
 } from "./comicPosition";
 import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
+import { turnDistance, turnEase } from "./pageTurn";
+import { offset } from "./pageMotion";
 
 export type ComicDirection = "rtl" | "ltr" | "strip";
 type ComicMode = "auto" | "single" | "spread";
@@ -542,6 +544,7 @@ type ComicProps = {
   layout: ReturnType<typeof useComicLayout>;
   viewport: Ref<ReaderViewport>;
   onVisible: (ordinal: number) => void;
+  motionEnabled: boolean;
 };
 export function ReaderComicView({
   pages,
@@ -551,6 +554,7 @@ export function ReaderComicView({
   layout,
   viewport,
   onVisible,
+  motionEnabled,
 }: ComicProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const strip = direction === "strip";
@@ -592,9 +596,52 @@ export function ReaderComicView({
     session.current?.jump(ordinal, position.scrollOffset ?? 0);
   }, [pages, position, strip, ordinal, fitWidth]);
 
+  // Comic spreads are separate resources. Never translate the long strip
+  // or retain the previous image after its owning page has changed.
+  const motion = useRef<ReaderViewport["motion"]>(undefined);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || strip || !motionEnabled) return;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    let animation: Animation | undefined;
+    function reset() {
+      animation?.cancel();
+      el?.style.removeProperty("transform");
+    }
+    motion.current = {
+      reset,
+      drag(delta, dx) {
+        if (reduced.matches) return;
+        animation?.cancel();
+        const edge = (delta > 0 ? layout.next : layout.prev) === undefined;
+        el.style.transform = offset(turnDistance(dx, el.clientWidth, edge));
+      },
+      rollback() {
+        const from = el.style.transform;
+        reset();
+        if (from && !reduced.matches)
+          animation = el.animate([{ transform: from }, { transform: offset(0) }], {
+            duration: 100,
+            easing: turnEase,
+          });
+      },
+    };
+    reduced.addEventListener("change", reset);
+    window.addEventListener("resize", reset);
+    return () => {
+      reduced.removeEventListener("change", reset);
+      window.removeEventListener("resize", reset);
+      reset();
+      motion.current = undefined;
+    };
+  }, [strip, motionEnabled, direction, ordinal, layout.next, layout.prev, fitWidth]);
+
   useImperativeHandle(
     viewport,
     () => ({
+      get motion() {
+        return motion.current;
+      },
       fraction: () => 1,
       snapshot() {
         const el = scroller.current;
@@ -605,6 +652,8 @@ export function ReaderComicView({
       },
       turn(delta) {
         const el = scroller.current;
+        if ((delta === 1 ? layout.next : layout.prev) === undefined) motion.current?.rollback();
+        else motion.current?.reset();
         if (!el || (!strip && !fitWidth)) return false;
         // A strip owns the entire book. Only a single page can hand off to another page.
         if (!canPan(el, delta)) return strip;
@@ -612,7 +661,7 @@ export function ReaderComicView({
         return true;
       },
     }),
-    [strip, ordinal, fitWidth],
+    [strip, ordinal, fitWidth, layout.prev, layout.next],
   );
 
   const indices = strip ? pages.map((_, i) => i) : layout.visible;

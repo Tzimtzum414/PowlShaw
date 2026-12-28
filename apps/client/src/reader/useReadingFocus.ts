@@ -1,5 +1,6 @@
 import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 import { visibleParagraphs } from "./useReaderLayout";
+import { turnSettled } from "./pageMotion";
 
 export interface ReadingParagraphShape {
   readonly text?: string;
@@ -90,7 +91,7 @@ export function useReadingFocus(
       canvas?.removeAttribute("data-guide-axis");
     }
     const locate = () => {
-      if (paused() || track.getAnimations?.().some((a) => a.playState === "running")) return;
+      if (paused() || track.dataset.turning) return;
       const box = (paged ? measure : viewport).getBoundingClientRect();
       const spread = viewport.hasAttribute("data-spread");
       const fragments = Array.from(paragraphs.visible).flatMap((node) =>
@@ -159,11 +160,10 @@ export function useReadingFocus(
     const resize = new ResizeObserver(queue);
     resize.observe(measure);
     const changes = new MutationObserver(move);
-    changes.observe(track, { attributes: true, attributeFilter: ["style"] });
+    changes.observe(track, { attributes: true, attributeFilter: ["style", "data-turning"] });
     viewport.addEventListener("scroll", move, { passive: true });
     track.addEventListener("pointerdown", choose);
-    track.addEventListener("transitionend", queue);
-    track.addEventListener("transitioncancel", queue);
+    track.addEventListener(turnSettled, queue);
     document.addEventListener("selectionchange", queue);
     queue();
     return () => {
@@ -174,8 +174,7 @@ export function useReadingFocus(
       changes.disconnect();
       viewport.removeEventListener("scroll", move);
       track.removeEventListener("pointerdown", choose);
-      track.removeEventListener("transitionend", queue);
-      track.removeEventListener("transitioncancel", queue);
+      track.removeEventListener(turnSettled, queue);
       document.removeEventListener("selectionchange", queue);
       clear();
     };

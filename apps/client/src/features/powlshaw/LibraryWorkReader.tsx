@@ -31,7 +31,7 @@ import {
   readingFonts,
   type TypographyPage,
 } from "@/reader/ReaderTypographyDrawer";
-import { readerKeyBlocked, useReaderInputs } from "@/reader/ReaderNavigation";
+import { readerKeyBlocked, useReaderInputs, useTurnQueue } from "@/reader/ReaderNavigation";
 import { useReaderSelectionMenu } from "@/reader/ReaderSelection";
 import "@/reader/reader.css";
 import { control, Feedback } from "../coreading/CommunityControls";
@@ -430,25 +430,28 @@ function LibraryReaderSession(props: Props) {
       },
     });
   }
-  function turn(delta: -1 | 1) {
-    if (!work || busy || blocked || failure || passage) return false;
-    const modal = document.activeElement?.closest('dialog[open], [aria-modal="true"]');
-    if (modal && modal !== dialog.current) return false;
-    const selection = window.getSelection();
-    if (selection && !selection.isCollapsed && frame.current?.contains(selection.anchorNode))
-      return false;
-    if (pages.step(delta)) {
-      hideHud();
-      return false;
-    }
-    const slug = delta > 0 ? next : prev;
-    if (!slug) {
-      setHud(true);
-      return false;
-    }
-    chapter(slug, delta);
-    return true;
-  }
+  const queue = useTurnQueue(
+    (delta) => {
+      if (!work || busy || blocked || failure || passage) return;
+      const modal = document.activeElement?.closest('dialog[open], [aria-modal="true"]');
+      if (modal && modal !== dialog.current) return;
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && frame.current?.contains(selection.anchorNode))
+        return;
+      const slug = delta > 0 ? next : prev;
+      const result = pages.step(delta, !!slug);
+      if (result) {
+        hideHud();
+        return result === true ? undefined : result;
+      }
+      if (!slug) return;
+      chapter(slug, delta);
+      return "chapter";
+    },
+    work,
+    blocked || !!failure || !!passage,
+  );
+  const turn = queue.push;
   function back() {
     if (media) setMedia(null);
     else if (excerpt) setExcerpt(null);
@@ -511,6 +514,8 @@ function LibraryReaderSession(props: Props) {
     oneHand: prefs.oneHandNextOnly,
     zone: display.zone,
     turn,
+    queue,
+    motion: () => pages.motion.current,
     back,
     toggle: () => setHud((value) => !value),
     dismissSelection: dismiss,
@@ -582,7 +587,6 @@ function LibraryReaderSession(props: Props) {
               inert={blocked}
               data-mode={layout.vertical ? "vertical" : layout.paged ? "paged" : "scroll"}
               data-meta-visible={display.showHeader ? "true" : "false"}
-              data-motion={prefs.pageTurnMode}
               style={{ "--leaf-gap": pages.gap + "px" } as CSSProperties}
             >
               <div
