@@ -111,10 +111,12 @@ function ColorFilter({
   value,
   onChange,
   isDark,
+  customColor,
   allowAll = false,
 }: {
-  value: HighlightColor | "all";
-  onChange: (value: HighlightColor | "all") => void;
+  value: HighlightColor | "all" | "custom";
+  customColor?: string | undefined;
+  onChange: (value: HighlightColor | "all" | "custom") => void;
   isDark: boolean;
   allowAll?: boolean;
 }) {
@@ -129,6 +131,22 @@ function ColorFilter({
           onClick={() => onChange("all")}
         >
           全部
+        </button>
+      )}
+      {customColor && (
+        <button
+          className="ps-tap-44"
+          type="button"
+          style={CONTROL_RADIUS_STYLE}
+          aria-pressed={value === "custom"}
+          onClick={() => onChange("custom")}
+        >
+          <span
+            aria-hidden
+            className="size-2 rounded-[2px]"
+            style={{ backgroundColor: customColor }}
+          />
+          自选
         </button>
       )}
       {HIGHLIGHT_SWATCHES.map((item) => (
@@ -189,9 +207,11 @@ function NoteEditor({
   ref: Ref<EditorHandle>;
 }) {
   const [note, setNote] = useState(mark.note);
-  const [color, setColor] = useState(mark.color);
+  const [color, setColor] = useState<HighlightColor | "custom">(
+    mark.customColor ? "custom" : mark.color,
+  );
   const [confirm, setConfirm] = useState<"delete" | "discard" | null>(null);
-  const dirty = note !== mark.note || color !== mark.color;
+  const dirty = note !== mark.note || color !== (mark.customColor ? "custom" : mark.color);
   const noteRef = useRef<HTMLTextAreaElement>(null);
   const confirmCancelRef = useRef<HTMLButtonElement>(null);
   const { run, busy, status } = useProfileAction();
@@ -208,6 +228,8 @@ function NoteEditor({
   useImperativeHandle(ref, () => ({ requestClose }));
 
   async function submit(remove: boolean) {
+    const source = { ...mark };
+    if (color !== "custom") delete source.customColor;
     const done = await run(
       remove ? "正在删除…" : "正在保存…",
       "",
@@ -215,9 +237,9 @@ function NoteEditor({
       () =>
         remove
           ? onDeleteMark(mark.id, mark.partition)
-          : onUpdateMark(mark, {
+          : onUpdateMark(source, {
               note: note.trim(),
-              color,
+              color: color === "custom" ? mark.color : color,
               visibility: mark.visibility,
             }),
     );
@@ -269,6 +291,7 @@ function NoteEditor({
             />
           </label>
           <ColorFilter
+            customColor={mark.customColor}
             value={color}
             isDark={isDark}
             onChange={(key) => {
@@ -531,7 +554,14 @@ export function AllNotesSheet({
                       </button>
                     ))}
                   </div>
-                  <ColorFilter value={color} onChange={setColor} isDark={actions.isDark} allowAll />
+                  <ColorFilter
+                    value={color}
+                    onChange={(key) => {
+                      if (key !== "custom") setColor(key);
+                    }}
+                    isDark={actions.isDark}
+                    allowAll
+                  />
                 </div>
               </details>
               <ProfileSwitch
@@ -612,7 +642,8 @@ export function AllNotesSheet({
                         <blockquote
                           className="ps-marginalia mb-3 border-l-2 pl-3 whitespace-pre-wrap"
                           style={{
-                            borderColor: actions.isDark ? swatch?.nightHex : swatch?.dayHex,
+                            borderColor:
+                              m.customColor ?? (actions.isDark ? swatch?.nightHex : swatch?.dayHex),
                           }}
                         >
                           {highlight(m.exact)}

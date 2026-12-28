@@ -3,12 +3,14 @@ import type { Utf16Range } from "./text-anchor.ts";
 export interface HighlightMark extends Utf16Range {
   readonly id: string;
   readonly color: string;
+  readonly customColor?: `#${string}`;
   readonly style: string;
   readonly hasNote: boolean;
   readonly createdAt: number;
 }
 export interface MergedHighlightSlice extends Utf16Range {
   readonly primaryColor: string;
+  readonly primaryCustomColor?: `#${string}`;
   readonly primaryStyle: string;
   readonly markIds: readonly string[];
 }
@@ -81,6 +83,7 @@ export function mergeHighlightSlices(marks: readonly HighlightMark[]): MergedHig
         startUtf16: previous,
         endUtf16: event.at,
         primaryColor: primary.color,
+        ...(primary.customColor && { primaryCustomColor: primary.customColor }),
         primaryStyle: primary.style,
         get markIds() {
           if (!hits) {

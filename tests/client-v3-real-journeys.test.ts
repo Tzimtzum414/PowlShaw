@@ -577,7 +577,15 @@ describe("同步冲突与纸色", () => {
     });
     expect(appDay.key).toBe("porcelain");
     expect(appDay.followsApp).toBe(true);
-    expect(appDay.sheet).toBe(resolveShellSurfaceHex("porcelain", false));
+    expect(appDay.sheet).toBe("#fff8e9");
+    expect(resolveShellSurfaceHex("porcelain", false)).toBe("#fbf7f0");
+    const fixed = { ...fresh, dayPaper: "porcelain" as const, isDark: false };
+    expect(resolveReadingPaperPalette({ ...fixed, interfacePaper: "porcelain" }).followsApp).toBe(
+      false,
+    );
+    expect(resolveReadingPaperPalette({ ...fixed, interfacePaper: "gallery" }).sheet).toBe(
+      appDay.sheet,
+    );
     await port.saveTypographyPrefs({ ...fresh, dayPaper: "sage" });
     const saved = await port.getTypographyPrefs();
     expect(saved.dayPaper).toBe("sage");
@@ -643,12 +651,12 @@ const interfacePapers = [
 // Colors: sheet, whisper, primary, secondary, muted, control, display red, text red, salon, yellow.
 // prettier-ignore
 const readingPapers = [
-  { key: "washi", isDark: false, label: "暖白", colors: ["#f5f2ec", "#ede8df", "#1e1c19", "#514e4b", "#64615d", "#7e7b77", "#ad322a", "#972720", "#255b51", "#845c00"] },
-  { key: "porcelain", isDark: false, label: "浅米", colors: ["#fbf7f0", "#f2ece2", "#201d19", "#524e49", "#66615b", "#807b75", "#b0322a", "#982820", "#265c52", "#855d00"] },
+  { key: "washi", isDark: false, label: "暖白", colors: ["#fffefb", "#f5f2eb", "#1e1c19", "#514e4b", "#64615d", "#7e7b77", "#ad322a", "#972720", "#255b51", "#845c00"] },
+  { key: "porcelain", isDark: false, label: "浅米", colors: ["#fff8e9", "#f6eddb", "#201d19", "#524e49", "#66615b", "#807b75", "#b0322a", "#982820", "#265c52", "#855d00"] },
   { key: "dawn", isDark: false, label: "冷白", colors: ["#f4f7fa", "#e9eff4", "#1a1e22", "#4d5257", "#61676c", "#7b8186", "#af322a", "#972720", "#255b52", "#845c00"] },
   { key: "gallery", isDark: false, label: "素白", colors: ["#f6f6f6", "#ebebeb", "#1a1a1a", "#4f4f4f", "#636363", "#7d7d7d", "#b0322a", "#982820", "#265d53", "#865d00"] },
   { key: "warm", isDark: false, label: "米黄", colors: ["#f8f4e6", "#f0ebda", "#201c15", "#524e44", "#666156", "#807a6e", "#ad322a", "#962720", "#245a51", "#835b00"] },
-  { key: "sepia", isDark: false, label: "浅棕", colors: ["#f3eee8", "#eae3db", "#201c18", "#514c47", "#635e58", "#7d7771", "#aa3028", "#94251e", "#23574e", "#805800"] },
+  { key: "sepia", isDark: false, label: "浅棕", colors: ["#f1e4d6", "#eadecf", "#201c18", "#514c47", "#635e58", "#7d7771", "#aa3028", "#94251e", "#23574e", "#805800"] },
   { key: "sage", isDark: false, label: "浅绿", colors: ["#eff6f4", "#e5efec", "#181f1d", "#4a5350", "#5e6764", "#77817e", "#ad322a", "#962720", "#245a51", "#835b00"] },
   { key: "mist", isDark: false, label: "浅灰", colors: ["#f0f1f5", "#e6e8ee", "#191b20", "#4b4d55", "#5f616a", "#787b84", "#ad322a", "#962720", "#245950", "#835b00"] },
   { key: "washi", isDark: true, label: "暖灰", colors: ["#1c1915", "#26221d", "#efece7", "#bcb9b5", "#a09d98", "#7f7c77", "#d67066", "#f4aaa1", "#89cabd", "#ddb052"] },
@@ -767,7 +775,7 @@ describe("locked interface and reading papers", () => {
         salonText: solveExtraDim({ ...base, ink1: base.salonText }, extraDim).body,
       });
       const vars = getReadingSurfaceCssVars(palette);
-      expect(vars["--ps-fill-strength"]).toBe("14%");
+      expect(vars["--ps-fill-strength"]).toBe("7%");
       expect(vars["--zone-salon-ink"]).toBe(palette.salonText);
       for (const bg of [palette.sheet, palette.whisper]) {
         expect(contrast(palette.salonText, bg)).toBeGreaterThanOrEqual(4.5);
@@ -777,7 +785,9 @@ describe("locked interface and reading papers", () => {
       );
       for (const { color, stroke, bg } of solved.states) {
         expect(vars[`--ps-mark-${color}`]).toBe(stroke);
-        expect(vars[`--ps-fill-${color}`]).toBe(stroke);
+        expect(vars[`--ps-fill-${color}`]).toBe(
+          { red: "#d7a6a2", green: "#91c0b0", yellow: "#d6bf8a", gray: "#afb6c3" }[color],
+        );
         expect(contrast(stroke, bg)).toBeGreaterThanOrEqual(3);
         for (const ink of [palette.ink1, palette.ink2, palette.ink3]) {
           expect(contrast(ink, bg)).toBeGreaterThanOrEqual(4.5);

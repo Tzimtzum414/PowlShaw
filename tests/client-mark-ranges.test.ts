@@ -89,7 +89,10 @@ describe("Selections in canonical paragraph text", () => {
     expect(verifiedSpans({ ...mark, spans: [parts[0]!, parts[0]!] }, lines)).toBeNull();
   });
   it("applies priority without losing nested hit targets", () => {
-    const first = make(selectionText(lines, [part(0, 0, 12)])!);
+    const first = {
+      ...make(selectionText(lines, [part(0, 0, 12)])!),
+      customColor: "#95B7C9" as const,
+    };
     const second = {
       ...make(selectionText(lines, [part(0, 4, 6)])!),
       id: "two",
@@ -98,6 +101,7 @@ describe("Selections in canonical paragraph text", () => {
     };
     const slices = sliceParagraphWithMarks(paragraphs[0]!.text, [second, first]);
     expect(slices.map((s) => s.text)).toEqual(["灯火一，", "灯火", "二，灯火三。"]);
+    expect(slices[1]!.primary).toEqual({ color: "red", style: "fill", customColor: "#95B7C9" });
     expect(slices[1]!.marks).toEqual([first, second]);
     expect(slices[0]!.marks).toEqual([first]);
   });

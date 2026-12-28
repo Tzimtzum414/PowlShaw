@@ -53,12 +53,12 @@ const papers = {
 };
 const readingPapers = {
   light: {
-    暖白: "#f5f2ec",
-    浅米: "#fbf7f0",
+    暖白: "#fffefb",
+    浅米: "#fff8e9",
     冷白: "#f4f7fa",
     素白: "#f6f6f6",
     米黄: "#f8f4e6",
-    浅棕: "#f3eee8",
+    浅棕: "#f1e4d6",
     浅绿: "#eff6f4",
     浅灰: "#f0f1f5",
   },

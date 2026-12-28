@@ -186,7 +186,11 @@ interface VisualSlice {
   readonly start: number;
   readonly end: number;
   readonly text: string;
-  readonly primary?: { readonly color: string; readonly style: string };
+  readonly primary?: {
+    readonly color: string;
+    readonly customColor?: `#${string}`;
+    readonly style: string;
+  };
   readonly marks: readonly ReaderHighlightMark[];
 }
 
@@ -205,6 +209,7 @@ export function sliceParagraphWithMarks(
         startUtf16: m.startUtf16,
         endUtf16: m.endUtf16,
         color: m.color,
+        ...(m.customColor && { customColor: m.customColor }),
         style: m.style,
         hasNote: !!m.note.trim(),
         createdAt: Date.parse(m.createdAt) || 0,
@@ -220,7 +225,11 @@ export function sliceParagraphWithMarks(
       start: slice.startUtf16,
       end: slice.endUtf16,
       text: text.slice(slice.startUtf16, slice.endUtf16),
-      primary: { color: slice.primaryColor, style: slice.primaryStyle },
+      primary: {
+        color: slice.primaryColor,
+        ...(slice.primaryCustomColor && { customColor: slice.primaryCustomColor }),
+        style: slice.primaryStyle,
+      },
       get marks() {
         return slice.markIds.map((id) => byId.get(id)!);
       },

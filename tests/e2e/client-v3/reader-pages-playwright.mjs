@@ -29,10 +29,12 @@ try {
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.addInitScript((width) => {
+      if (localStorage.ps_v3_books) return;
       const put = (key, value) => localStorage.setItem("ps_v3_" + key, JSON.stringify(value));
       put("appearance", {
         themePreference: width === 390 ? "dark" : "light",
         interfacePaper: "gallery",
+        paperMist: true,
       });
       put("typography", {
         fontSizePx: width === 1280 ? 24 : 18,
@@ -240,13 +242,90 @@ try {
     });
     if (width === 1280)
       assert.equal(await toolbar.evaluate((el) => document.fullscreenElement?.contains(el)), true);
+    assert.equal(await toolbar.locator(".ps-ink-button").count(), 5);
+    const media = await page.context().newCDPSession(page);
+    const transparency = (value) =>
+      media.send("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-transparency", value }],
+      });
+    await transparency("reduce");
+    assert.equal(
+      await toolbar
+        .locator(".ps-dock-capsule")
+        .evaluate((el) => getComputedStyle(el).backdropFilter),
+      "none",
+    );
+    await transparency("no-preference");
+    assert.equal(
+      await toolbar
+        .locator(".ps-dock-capsule")
+        .evaluate((el) => getComputedStyle(el).backdropFilter),
+      "blur(10px)",
+    );
+    await page.screenshot({
+      animations: "disabled",
+      path: join(tmpdir(), "ps2e-dock-" + width + ".png"),
+    });
     const styleButton = toolbar.locator(".ps-dock-swatches button:not(.ps-ink-button)").first();
     await styleButton.click();
     assert.equal(await page.evaluate(() => window.getSelection().toString()), "这是一段短章正文。");
     await page.keyboard.press("Escape");
+    const custom = toolbar.getByRole("button", { name: "自选颜色" });
+    await custom.click();
+    const picker = page.getByRole("dialog", { name: "自选颜色" });
+    const hex = picker.getByRole("textbox", { name: "HEX" });
+    await toolbar.waitFor({ state: "hidden" });
+    await hex.fill("url(x)");
+    assert.equal(await picker.getByRole("button", { name: "应用" }).isDisabled(), true);
+    await hex.fill("#95b7c9");
+    await picker.getByRole("button", { name: "波浪线" }).click();
+    await page.screenshot({
+      animations: "disabled",
+      path: join(tmpdir(), "ps2e-picker-" + width + ".png"),
+    });
+    await picker.getByRole("button", { name: "应用" }).click();
+    const painted = text.locator('mark[data-style="wave"]');
+    await painted.waitFor();
+    const stored = () => page.evaluate(() => JSON.parse(localStorage.ps_v3_marks)[0]);
+    assert.equal((await stored()).customColor, "#95B7C9");
+    assert.equal((await stored()).color, "gray");
+    assert.equal(
+      await painted.evaluate(
+        (el) => getComputedStyle(el).color === getComputedStyle(el.parentElement).color,
+      ),
+      true,
+    );
+    await toolbar.locator('[aria-label^="浅红划线"]').click();
+    await page.waitForFunction(() => !JSON.parse(localStorage.ps_v3_marks)[0].customColor);
+    await custom.click();
+    await picker.getByRole("button", { name: "#95B7C9" }).click();
+    await picker.getByRole("button", { name: "底色" }).click();
+    await picker.getByRole("button", { name: "应用" }).click();
+    await text.locator('mark[data-style="fill"]').waitFor();
+    assert.equal((await stored()).customColor, "#95B7C9");
+    await toolbar.getByRole("button", { name: "写笔记" }).click();
+    const note = page.getByRole("dialog", { name: "写笔记" });
+    await note.getByRole("textbox").fill("标注保留自选色");
+    await note.getByRole("button", { name: "自选颜色" }).click();
+    assert.equal(await hex.inputValue(), "#95B7C9");
+    await hex.fill("#714FD5");
+    await picker.getByRole("button", { name: "直线" }).click();
+    await picker.getByRole("button", { name: "应用" }).click();
+    await note.getByRole("button", { name: "保存", exact: true }).click();
+    await note.waitFor({ state: "hidden" });
+    assert.equal((await stored()).customColor, "#714FD5");
+    assert.equal((await stored()).style, "line");
+    await text.locator('mark[data-style="line"]').click();
+    await custom.waitFor();
+    assert.equal(await custom.getAttribute("aria-pressed"), "true");
     await page.keyboard.press("Escape");
     await toolbar.waitFor({ state: "hidden" });
     await page.screenshot({ path: join(tmpdir(), "ps2a-" + width + ".png") });
+    await page.reload();
+    await page.locator("[data-shelf-book]").first().click();
+    await text.locator('mark[data-style="line"]').waitFor();
+    assert.equal((await stored()).customColor, "#714FD5");
+    assert.equal((await stored()).note, "标注保留自选色");
     assert.deepEqual(errors, []);
     console.log(width, "20 image turns, reverse, lightbox, keyboard and mixed page passed");
     await page.close();

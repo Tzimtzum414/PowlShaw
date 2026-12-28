@@ -35,7 +35,7 @@ export function ProfileSwitch({
   disabled = false,
 }: {
   label: string;
-  hint?: string;
+  hint?: ReactNode;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;

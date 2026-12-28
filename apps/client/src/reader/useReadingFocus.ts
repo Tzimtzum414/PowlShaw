@@ -1,4 +1,5 @@
-import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
+import { visibleParagraphs } from "./useReaderLayout";
 
 export interface ReadingParagraphShape {
   readonly text?: string;
@@ -24,91 +25,162 @@ export function hasExplicitLineBreaks(value: string | ReadingParagraphShape): bo
   );
 }
 
-type ReadingFocusOptions = {
-  readonly frame: RefObject<HTMLElement | null>;
-  readonly track: RefObject<HTMLElement | null>;
-  readonly enabled?: boolean | undefined;
-  readonly vertical?: boolean | undefined;
-  readonly frozen?: boolean | undefined;
-};
+export const focusModes = ["off", "hint", "soft"] as const;
+export type ReadingFocusMode = (typeof focusModes)[number];
 
-export function useReadingFocus({
-  frame,
-  track,
-  enabled = false,
-  vertical = false,
-  frozen = false,
-}: ReadingFocusOptions) {
-  const [activeParagraph, setActiveParagraph] = useState<number | null>(null);
-  const raf = useRef<number | null>(null);
-
-  const measure = useCallback(() => {
-    if (!enabled || frozen || window.getSelection()?.toString()) return;
-    const viewport = frame.current;
-    const root = track.current;
-    if (!viewport || !root) return;
-    const box = viewport.getBoundingClientRect();
-    const target = vertical ? box.right - box.width / 3 : box.top + box.height / 3;
-    let nearest: { index: number; distance: number } | null = null;
-    for (const section of root.querySelectorAll<HTMLElement>(".reader-paragraph")) {
-      const source = section.querySelector<HTMLElement>("[data-para-index]");
-      if (!source) continue;
-      const index = Number(source.dataset.paraIndex);
-      if (!Number.isFinite(index)) continue;
-      for (const rect of section.getClientRects()) {
-        if (
-          rect.left >= box.right ||
-          rect.right <= box.left ||
-          rect.top >= box.bottom ||
-          rect.bottom <= box.top
-        )
-          continue;
-        const distance = vertical
-          ? Math.max(0, rect.left - target, target - rect.right)
-          : Math.max(0, rect.top - target, target - rect.bottom);
-        if (!nearest || distance < nearest.distance) nearest = { index, distance };
-      }
-      if (nearest?.distance === 0) break;
+type Fragment = { node: HTMLElement; rect: DOMRect };
+export function guideFragment(
+  fragments: Fragment[],
+  box: DOMRect,
+  vertical: boolean,
+  column: number | null,
+  previous: HTMLElement | null,
+  line: number,
+) {
+  const target = vertical ? box.right - box.width / 3 : box.top + box.height / 3;
+  let best: Fragment | undefined;
+  let score = Infinity;
+  for (const fragment of fragments) {
+    const { node, rect } = fragment;
+    if (
+      rect.right <= box.left ||
+      rect.left >= box.right ||
+      rect.bottom <= box.top ||
+      rect.top >= box.bottom
+    )
+      continue;
+    const distance = vertical
+      ? Math.max(0, rect.left - target, target - rect.right)
+      : Math.max(0, rect.top - target, target - rect.bottom);
+    const fragmentColumn = Number((rect.left + rect.right) / 2 >= box.left + box.width / 2);
+    const otherColumn = column !== null && column !== fragmentColumn;
+    const value = (otherColumn ? box.height * 2 : 0) + distance - (node === previous ? line : 0);
+    if (value < score) {
+      score = value;
+      best = fragment;
     }
-    const next = nearest?.index ?? null;
-    setActiveParagraph((current) => (current === next ? current : next));
-  }, [enabled, frame, frozen, track, vertical]);
+  }
+  return best;
+}
 
-  const schedule = useCallback(() => {
-    if (raf.current !== null) cancelAnimationFrame(raf.current);
-    raf.current = requestAnimationFrame(() => {
-      raf.current = null;
-      measure();
-    });
-  }, [measure]);
-
+export function useReadingFocus(
+  frame: RefObject<HTMLElement | null>,
+  mode: ReadingFocusMode,
+  frozen: boolean,
+  paged: boolean,
+  vertical: boolean,
+  chapter: object,
+) {
+  const paused = useEffectEvent(() => frozen || window.getSelection()?.isCollapsed === false);
+  const resume = useRef<() => void>(() => {});
   useLayoutEffect(() => {
-    if (!enabled) {
-      setActiveParagraph(null);
-      return;
-    }
     const viewport = frame.current;
-    if (!viewport) return;
-    const onScroll = () => schedule();
-    const onResize = () => schedule();
-    viewport.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onResize);
-    schedule();
-    return () => {
-      viewport.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onResize);
-      if (raf.current !== null) cancelAnimationFrame(raf.current);
-      raf.current = null;
+    const canvas = viewport?.closest<HTMLElement>(".reader-canvas");
+    const track = viewport?.querySelector<HTMLElement>(".reader-track");
+    const measure = viewport?.querySelector<HTMLElement>(".reader-measure");
+    if (!viewport || !canvas || !track || !measure || mode === "off") return;
+    let current: HTMLElement | null = null;
+    let column = 0;
+    let picked: HTMLElement | null = null;
+    let timer = 0;
+    function clear() {
+      current?.removeAttribute("data-focused");
+      current?.removeAttribute("data-guide-short");
+      current = null;
+      canvas?.removeAttribute("data-guide-axis");
+    }
+    const locate = () => {
+      if (paused() || track.getAnimations?.().some((a) => a.playState === "running")) return;
+      const box = (paged ? measure : viewport).getBoundingClientRect();
+      const spread = viewport.hasAttribute("data-spread");
+      const fragments = Array.from(paragraphs.visible).flatMap((node) =>
+        node.querySelector("[data-para-index]")?.hasChildNodes()
+          ? Array.from(node.getClientRects(), (rect) => ({ node, rect }))
+          : [],
+      );
+      const line =
+        parseFloat(getComputedStyle(current?.querySelector(".ps-prose") ?? track).lineHeight) || 24;
+      const hit = guideFragment(
+        fragments,
+        box,
+        vertical,
+        spread ? column : null,
+        picked ?? current,
+        picked ? box.height : line,
+      );
+      picked = null;
+      clear();
+      if (!hit) return;
+      const { node, rect } = hit;
+      current = node;
+      const origin = canvas.getBoundingClientRect();
+      const height =
+        parseFloat(getComputedStyle(node.querySelector(".ps-prose") ?? node).lineHeight) || line;
+      const start = vertical ? Math.min(box.right, rect.right) : Math.max(box.top, rect.top);
+      const length = Math.min(
+        1.6 * height,
+        vertical
+          ? start - Math.max(box.left, rect.left)
+          : Math.min(box.bottom, rect.bottom) - start,
+      );
+      const x = vertical ? start - length : rect.left - 6;
+      const y = vertical ? rect.top - 6 : start;
+      canvas.style.setProperty("--guide-x", Math.max(0, x - origin.left) + "px");
+      canvas.style.setProperty("--guide-y", Math.max(0, y - origin.top) + "px");
+      canvas.style.setProperty("--guide-length", length + "px");
+      canvas.dataset.guideAxis = vertical ? "vertical" : "horizontal";
+      node.dataset.focused = "true";
+      if (node.getClientRects().length === 1 && (vertical ? rect.width : rect.height) <= height * 5)
+        node.dataset.guideShort = "true";
     };
-  }, [enabled, frame, schedule]);
-
-  const focusParagraph = useCallback(
-    (index: number) => {
-      if (!enabled) return;
-      setActiveParagraph(index);
-    },
-    [enabled],
-  );
-
-  return { activeParagraph: enabled ? activeParagraph : null, focusParagraph };
+    const queue = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(locate, 180);
+    };
+    const move = () => {
+      if (!paused()) canvas.removeAttribute("data-guide-axis");
+      picked = null;
+      queue();
+    };
+    const choose = (e: PointerEvent) => {
+      if (
+        paused() ||
+        !(e.target instanceof Element) ||
+        e.target.closest("[data-reader-interactive],button")
+      )
+        return;
+      const box = measure.getBoundingClientRect();
+      column = Number(e.clientX > box.left + box.width / 2);
+      picked = e.target.closest<HTMLElement>(".reader-paragraph");
+      queue();
+    };
+    resume.current = queue;
+    const paragraphs = visibleParagraphs(viewport, queue);
+    const resize = new ResizeObserver(queue);
+    resize.observe(measure);
+    const changes = new MutationObserver(move);
+    changes.observe(track, { attributes: true, attributeFilter: ["style"] });
+    viewport.addEventListener("scroll", move, { passive: true });
+    track.addEventListener("pointerdown", choose);
+    track.addEventListener("transitionend", queue);
+    track.addEventListener("transitioncancel", queue);
+    document.addEventListener("selectionchange", queue);
+    queue();
+    return () => {
+      window.clearTimeout(timer);
+      resume.current = () => {};
+      paragraphs.disconnect();
+      resize.disconnect();
+      changes.disconnect();
+      viewport.removeEventListener("scroll", move);
+      track.removeEventListener("pointerdown", choose);
+      track.removeEventListener("transitionend", queue);
+      track.removeEventListener("transitioncancel", queue);
+      document.removeEventListener("selectionchange", queue);
+      clear();
+    };
+  }, [frame, mode, paged, vertical, chapter]);
+  useLayoutEffect(() => {
+    if (!frozen) resume.current();
+  }, [frozen]);
 }

@@ -40,6 +40,7 @@ try {
       put("appearance", {
         themePreference: width === 360 ? "dark" : "light",
         interfacePaper: "gallery",
+        paperMist: true,
       });
       put("typography", { nightPaper: "obsidian", fontSizePx: 18, pageTurnMode: "none" });
       put("books", [
@@ -85,6 +86,41 @@ try {
       await page.locator("[data-shelf-book]").first().click();
       await page.locator(".reader-track").waitFor();
     };
+    if (width === 360) {
+      const emulation = await page.context().newCDPSession(page);
+      await emulation.send("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-transparency", value: "no-preference" }],
+      });
+      const nav = page.locator("nav.ps-nav-mist");
+      await nav.getByText("我的", { exact: true }).click();
+      const toggle = page.getByRole("switch", { name: "半透明背景" });
+      const sample = page.locator(".profile-mist-sample");
+      const navStyle = () =>
+        nav.evaluate((el) => [
+          getComputedStyle(el).backgroundColor,
+          getComputedStyle(el).backdropFilter,
+        ]);
+      await sample.scrollIntoViewIfNeeded();
+      const on = await sample.screenshot({
+        animations: "disabled",
+        path: join(tmpdir(), "ps2e-mist-on.png"),
+      });
+      assert.equal((await navStyle())[1], "blur(14px)");
+      await toggle.click();
+      await page.locator("html[data-mist=off]").waitFor();
+      assert.deepEqual(await navStyle(), ["rgb(23, 23, 26)", "none"]);
+      const off = await sample.screenshot({
+        animations: "disabled",
+        path: join(tmpdir(), "ps2e-mist-off.png"),
+      });
+      assert.ok(!on.equals(off), "toggle should change composited pixels");
+      await toggle.click();
+      await page.locator("html[data-mist=on]").waitFor();
+      await page.emulateMedia({ forcedColors: "active" });
+      assert.equal((await navStyle())[1], "none");
+      await page.emulateMedia({ forcedColors: "none" });
+      await nav.getByText("书架", { exact: true }).click();
+    }
     await open();
     const button = (name) => page.getByRole("button", { name, exact: true });
     const input = (name) => page.getByRole("spinbutton", { name, exact: true });
@@ -100,6 +136,57 @@ try {
         ),
       );
     await visible();
+    const media = await page.context().newCDPSession(page);
+    await media.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-transparency", value: "no-preference" }],
+    });
+    const guide = page.locator(".reader-canvas[data-guide-axis]");
+    await guide.waitFor();
+    await page.screenshot({ path: join(tmpdir(), "ps2e-guide-" + width + ".png") });
+    assert.equal(await guide.evaluate((el) => getComputedStyle(el, "::before").width), "2px");
+    await page.mouse.click(width / 2, 420);
+    const filter = (locator) =>
+      page
+        .locator(locator)
+        .first()
+        .evaluate((el) => getComputedStyle(el).backdropFilter);
+    assert.equal(await filter(".reader-hud"), "blur(12px)");
+    await button("排版").click();
+    assert.equal(await filter(".reader-preview-sheet"), "blur(10px)");
+    const drawer = page.locator(".reader-preview-sheet");
+    const same = drawer.locator('.reader-paper[aria-label*="应用底色"]');
+    await same.click();
+    await button("恢复跟随应用").click();
+    await page.getByText("已同步应用底色", { exact: true }).waitFor();
+    if (width !== 360) await button("浅米").click();
+    if (width === 1280) {
+      for (const [name, rgb] of [
+        ["暖白", "rgb(255, 254, 251)"],
+        ["浅米", "rgb(255, 248, 233)"],
+        ["浅棕", "rgb(241, 228, 214)"],
+      ]) {
+        const paper = drawer.locator(".reader-paper").filter({ hasText: name });
+        assert.equal(await paper.evaluate((el) => getComputedStyle(el).backgroundColor), rgb);
+      }
+      await drawer.locator(".reader-papers").screenshot({
+        animations: "disabled",
+        path: join(tmpdir(), "ps2e-papers.png"),
+      });
+    }
+    const focus = page.getByRole("group", { name: "当前段引导" });
+    assert.equal(
+      await focus.getByRole("button", { name: "轻提示" }).getAttribute("aria-pressed"),
+      "true",
+    );
+    await focus.getByRole("button", { name: "关闭" }).click();
+    await guide.waitFor({ state: "detached" });
+    await focus.getByRole("button", { name: "柔和高亮" }).click();
+    await page.screenshot({ path: join(tmpdir(), "ps2e-drawer-" + width + ".png") });
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await open();
+    await page.locator('.reader-track[data-reading-focus="soft"]').waitFor();
+    await guide.waitFor();
     await page.mouse.click(width / 2, 420);
     await button("排版").click();
     await button("详细排版").click();

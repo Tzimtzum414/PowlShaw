@@ -1,6 +1,7 @@
 import { LocalFontPicker } from "../components/reading/LocalFontPicker";
 import { ensureFace, sampleSentence } from "../lib/local-fonts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { focusModes, type ReadingFocusMode } from "./useReadingFocus";
 import { PreciseTypography, defaultFields } from "./PreciseTypography";
 import { legacySize, marginWidths, typographyValue } from "../lib/typography";
 import { mergeTypographyOverrides, type TypographyOverride } from "@powlshaw/contracts";
@@ -106,8 +107,8 @@ type Props = {
   direction: ComicDirection | null;
   setDirection: (value: ComicDirection) => void;
   comicDisplay?: ComicDisplay;
-  readingFocusEnabled?: boolean;
-  onReadingFocusChange?: (enabled: boolean) => void;
+  readingFocus?: ReadingFocusMode;
+  onReadingFocusChange?: (mode: ReadingFocusMode) => void;
   resumeCue?: boolean;
   onResumeCueChange?: (enabled: boolean) => void;
   close: () => void;
@@ -623,7 +624,11 @@ export function ReaderTypographyDrawer(props: Props) {
       scrimLight
       desktopFloating
       autoHeightDesktop
-      maxHeightClass={main ? "reader-drawer reader-preview-sheet" : "reader-drawer max-h-[85dvh]"}
+      maxHeightClass={
+        main
+          ? "reader-drawer reader-type-sheet reader-preview-sheet"
+          : "reader-drawer reader-type-sheet max-h-[85dvh]"
+      }
       headerLeft={
         page !== "main" && (
           <button
@@ -823,14 +828,10 @@ export function ReaderTypographyDrawer(props: Props) {
                               update(
                                 isDark
                                   ? {
-                                      nightPaper: (isAppCurrent
-                                        ? "app"
-                                        : paper.key) as ReaderTypographyPrefs["nightPaper"],
+                                      nightPaper: paper.key as ReaderTypographyPrefs["nightPaper"],
                                     }
                                   : {
-                                      dayPaper: (isAppCurrent
-                                        ? "app"
-                                        : paper.key) as ReaderTypographyPrefs["dayPaper"],
+                                      dayPaper: paper.key as ReaderTypographyPrefs["dayPaper"],
                                     },
                               )
                             }
@@ -926,11 +927,20 @@ export function ReaderTypographyDrawer(props: Props) {
               </div>
             )}
             {props.onReadingFocusChange && (
-              <WarmSwitch
-                label="突出当前段"
-                checked={!!props.readingFocusEnabled}
-                onCheckedChange={props.onReadingFocusChange}
-              />
+              <div className={flatRowClass} role="group" aria-label="当前段引导">
+                <span className="ps-ui-label reader-type-label">当前段引导</span>
+                {focusModes.map((mode) => (
+                  <button
+                    type="button"
+                    key={mode}
+                    className={flatChoiceButton}
+                    aria-pressed={mode === props.readingFocus}
+                    onClick={() => props.onReadingFocusChange?.(mode)}
+                  >
+                    {{ off: "关闭", hint: "轻提示", soft: "柔和高亮" }[mode]}
+                  </button>
+                ))}
+              </div>
             )}
             {props.onResumeCueChange && !direction && (
               <WarmSwitch

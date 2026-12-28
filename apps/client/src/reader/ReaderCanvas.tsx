@@ -33,7 +33,8 @@ import {
   segmentInlineFootnotes,
   verifiedFootnotes,
 } from "./InlineNote";
-import { hasExplicitLineBreaks } from "./useReadingFocus";
+import { useMarkPaint } from "./MarkColorPicker";
+import { hasExplicitLineBreaks, useReadingFocus, type ReadingFocusMode } from "./useReadingFocus";
 import { sentenceFrom } from "./last-sentence";
 import {
   inlineGroups,
@@ -74,7 +75,8 @@ type CanvasProps = {
   onNext: () => void;
   onTurn?: (delta: -1 | 1) => void;
   onFinish: () => void;
-  readingFocusEnabled?: boolean;
+  readingFocus: ReadingFocusMode;
+  focusFrozen: boolean;
   resumeCue?: boolean;
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
 };
@@ -201,6 +203,7 @@ const Paragraph = memo(function Paragraph({
   const [revealed, setRevealed] = useState(false);
   const noteId = useId();
   const anchors = useMemo(() => new Map<string, HTMLElement>(), []);
+  const paint = useMarkPaint();
   const slices = useMemo(() => sliceParagraphWithMarks(para.text, marks), [para.text, marks]);
   const hidden = para.hasHeimu && !revealed;
   const { segments, fallback } = useMemo(
@@ -223,7 +226,9 @@ const Paragraph = memo(function Paragraph({
     const primary = slice.primary;
     if (!primary) return text;
     const same = (other: (typeof slices)[number] | undefined) =>
-      other?.primary?.color === primary.color && other.primary.style === primary.style;
+      other?.primary?.color === primary.color &&
+      other.primary.customColor === primary.customColor &&
+      other.primary.style === primary.style;
     const joined =
       start > slice.start || end < slice.end || same(slices[at - 1]) || same(slices[at + 1]);
     return (
@@ -231,6 +236,7 @@ const Paragraph = memo(function Paragraph({
         key={`${slice.start}-${start}-${end}`}
         className="reader-mark"
         data-color={primary.color}
+        style={paint(primary.customColor)}
         data-style={primary.style}
         data-joined={joined || undefined}
         data-reader-interactive="true"
@@ -592,7 +598,8 @@ function ReadyReaderCanvas({
   onNext,
   onTurn,
   onFinish,
-  readingFocusEnabled = false,
+  readingFocus,
+  focusFrozen,
   resumeCue = false,
   onOpenFootnote,
 }: CanvasProps & { fontSize: number }) {
@@ -621,8 +628,9 @@ function ReadyReaderCanvas({
     viewport,
     onPositionChange,
     onPrefetch,
-    typography: `${mode}:${book.hideAnnotations}:${reader.coReadingBubbles.length}:${fontFamily}:${fontSize}:${readingFocusEnabled ? "focus" : "plain"}`,
+    typography: `${mode}:${book.hideAnnotations}:${reader.coReadingBubbles.length}:${fontFamily}:${fontSize}`,
   });
+  useReadingFocus(frame, readingFocus, focusFrozen, paged, vertical, chapter);
   const showFinis = readable && atChapterEnd && !hudVisible && !obstructed;
   useMarkShift(
     track,
@@ -818,7 +826,7 @@ function ReadyReaderCanvas({
           <article
             ref={track}
             data-turn-mode={paged ? (layout.animateTurn ? prefs.pageTurnMode : "none") : undefined}
-            data-reading-focus={readingFocusEnabled || undefined}
+            data-reading-focus={readingFocus}
             className={paged ? "reader-track ps-reader-paginated-track" : "reader-track"}
             style={{
               fontFamily,

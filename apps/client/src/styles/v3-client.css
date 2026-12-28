@@ -381,20 +381,32 @@ button.ps-ui-label[aria-pressed],
 }
 
 /* The production minifier drops the standard property when the prefixed one follows it. */
-.ps-surface-mist {
+.ps-surface-mist,
+.ps-sheet-panel,
+.ps-anchored-popover,
+.reader-float,
+.reader-finis button,
+.ps-passage,
+.ps-editorial-popover,
+.ps-work-message {
   background-color: var(--ps-surface-mist);
-  -webkit-backdrop-filter: blur(var(--ps-mist-blur));
-  backdrop-filter: blur(var(--ps-mist-blur));
+  -webkit-backdrop-filter: var(--ps-mist-filter, none);
+  backdrop-filter: var(--ps-mist-filter, none);
 }
-
-:root[data-mist="off"] .ps-surface-mist {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+.ps-sheet-panel.reader-type-sheet {
+  background-color: var(--ps-surface-type);
 }
-
-/* Navigation colors are opaque, so a blur behind them would never be seen. */
+.reader-hud,
+.ps-work-top,
+.ps-work-bottom {
+  background-color: var(--ps-surface-hud);
+  -webkit-backdrop-filter: var(--ps-hud-filter, none);
+  backdrop-filter: var(--ps-hud-filter, none);
+}
 .ps-nav-mist {
   background-color: var(--ps-surface-nav);
+  -webkit-backdrop-filter: var(--ps-nav-filter, none);
+  backdrop-filter: var(--ps-nav-filter, none);
 }
 
 /* --------------------------------------------------------------------------
@@ -1237,7 +1249,6 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 .ps-sheet-panel {
-  background-color: var(--bg-sheet);
   transform: translate3d(0, 0, 0);
   opacity: 1;
   transition:

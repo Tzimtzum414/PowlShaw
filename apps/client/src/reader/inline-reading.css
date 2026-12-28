@@ -10,16 +10,6 @@
     U+FF0C, U+FF1A-FF1B, U+FF1F;
 }
 
-.reader-track[data-reading-focus="true"]
-  .reader-paragraph:not([data-focused], [data-page-focus], [data-jump-focus])
-  .ps-prose {
-  color: var(--ink-secondary);
-}
-
-.reader-track[data-reading-focus="true"] .reader-paragraph .ps-prose mark {
-  color: var(--ink-primary);
-}
-
 .reader-paragraph[data-no-indent] p,
 .reader-paragraph[data-poetry] p {
   text-indent: 0;
@@ -142,7 +132,7 @@
   border-inline-start: 2px solid var(--accent-vermilion);
   border-radius: var(--ps-radius-float, 12px);
   overscroll-behavior: contain;
-  background: var(--bg-sheet);
+  background: var(--ps-surface-mist);
   color: var(--ink-primary);
   box-shadow: var(--ps-shadow-float);
   font: 400 15px/1.8 var(--font-marginalia);
@@ -216,8 +206,5 @@
 @media (prefers-reduced-motion: reduce) {
   .reader-cue {
     animation: none;
-  }
-  .reader-track[data-reading-focus="true"] .reader-paragraph {
-    transition: none;
   }
 }

@@ -25,6 +25,7 @@ import type { ExcerptSourceAccess } from "./ExcerptAndLightbox";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { ReaderOverlayHost } from "./ReaderOverlayHost";
 import { hasHandles } from "./selectionGeometry";
+import { MarkColorPicker } from "./MarkColorPicker";
 import { SelectionDock } from "./SelectionDock";
 import { BUBBLE_BODY_MAX_LENGTH, NoteQuickEditor, noteCapabilities } from "./NoteQuickEditor";
 
@@ -203,6 +204,15 @@ export interface PendingSelectionState {
   readonly overlappingMarks: readonly ReaderHighlightMark[];
 }
 export type NoteTarget = Parameters<UnifiedReaderViewProps["onUpsertMark"]>[0];
+
+function recolored(
+  base: NoteTarget,
+  paint: Pick<NoteTarget, "color" | "style" | "customColor">,
+): NoteTarget {
+  const mark = { ...base, ...paint };
+  if (!paint.customColor) delete mark.customColor;
+  return mark;
+}
 
 export function editableMark(mark: ReaderHighlightMark): NoteTarget {
   const draft: NoteTarget & { createdAt?: string; updatedAt?: string } = { ...mark };
@@ -657,6 +667,7 @@ function SelectionSession({
   const isCoReading = book.origin === "coreading";
   const { exact, activeMark, paragraphIndex, startUtf16, endUtf16, prefix, suffix } = selection;
   const mounted = useRef(false);
+  const [pickingColor, setPickingColor] = useState(false);
   const [draftId] = useState(
     () =>
       activeMark?.id ??
@@ -745,7 +756,7 @@ function SelectionSession({
   // persisted mark, as well as React state, reflects the last tap.
   const writes = useRef<{
     sequence: number;
-    pending: Pick<NoteTarget, "color" | "style"> | null;
+    pending: Pick<NoteTarget, "color" | "style" | "customColor"> | null;
     running: Promise<void> | null;
     lastSaved: ReaderHighlightMark | null;
     deleting: boolean;
@@ -762,7 +773,7 @@ function SelectionSession({
         queue.pending = null;
         try {
           const base = queue.lastSaved ? editableMark(queue.lastSaved) : target();
-          const saved = await reader.onUpsertMark({ ...base, ...pending });
+          const saved = await reader.onUpsertMark(recolored(base, pending));
           if (!mounted.current) return;
           queue.lastSaved = saved;
           if (sequence !== queue.sequence) continue;
@@ -791,107 +802,132 @@ function SelectionSession({
       queue.running = null;
     }
   };
-  const scheduleHighlight = (color: NoteTarget["color"], style: NoteTarget["style"]) => {
+  const scheduleHighlight = (
+    color: NoteTarget["color"],
+    style: NoteTarget["style"],
+    customColor?: NoteTarget["customColor"],
+  ) => {
     const queue = writes.current;
     if (queue.deleting || !requireVisible()) return;
     queue.sequence++;
-    queue.pending = { color, style };
+    queue.pending = { color, style, ...(customColor && { customColor }) };
     queue.running ??= flushHighlightWrites();
   };
   return (
-    <PositionedSelectionDock
-      anchor={selection.dockAnchor}
-      isDark={isDark}
-      isCoReading={isCoReading}
-      canPublish={isCoReading && !selection.spans}
-      published={isCoReading && !!activeMark && hasPublishedReceipt(activeMark)}
-      activeMark={activeMark}
-      overlappingMarks={selection.overlappingMarks}
-      selectionKey={selectionKey}
-      preferredStyle={prefs.defaultHighlightStyle}
-      onSelectOverlapMark={(m) => {
-        if (writes.current.running || writes.current.deleting) {
-          onNotify("划线正在更新，请稍候");
-          return;
-        }
-        setSelection({ ...selection, ...fromMark(m), sessionId: ++nextSelectionId });
-      }}
-      onPickHighlight={scheduleHighlight}
-      onDeleteHighlight={async () => {
-        if (!activeMark || writes.current.deleting) return;
-        if (writes.current.running) {
-          onNotify("划线正在保存，请稍候");
-          return;
-        }
-        writes.current.deleting = true;
-        try {
-          await reader.onDeleteMark(activeMark.id, activeMark.partition);
-          if (mounted.current) onNotify("划线已删除");
-          close();
-        } catch {
-          if (mounted.current) onNotify("删除失败", "error");
-        } finally {
-          writes.current.deleting = false;
-        }
-      }}
-      onCopy={async () => {
-        if (!requireVisible()) return;
-        try {
-          const text = clipboardQuote(chapter, selection);
-          if (!text) {
-            onNotify("未选中正文", "error");
+    <>
+      {pickingColor && (
+        <MarkColorPicker
+          initial={activeMark?.customColor}
+          style={activeMark?.style ?? prefs.defaultHighlightStyle}
+          onApply={scheduleHighlight}
+          onClose={() => setPickingColor(false)}
+        />
+      )}
+      <PositionedSelectionDock
+        pickingColor={pickingColor}
+        onCustomColor={() => {
+          // The native picker and HEX field take focus. Keep the validated UTF-16
+          // selection and detach the toolbar from the browser's transient Range.
+          const anchor = selection.dockAnchor;
+          if ("range" in anchor) {
+            setSelection({ ...selection, dockAnchor: anchor.range.getBoundingClientRect() });
+            window.getSelection()?.removeAllRanges();
+          }
+          setPickingColor(true);
+        }}
+        anchor={selection.dockAnchor}
+        isDark={isDark}
+        isCoReading={isCoReading}
+        canPublish={isCoReading && !selection.spans}
+        published={isCoReading && !!activeMark && hasPublishedReceipt(activeMark)}
+        activeMark={activeMark}
+        overlappingMarks={selection.overlappingMarks}
+        selectionKey={selectionKey}
+        preferredStyle={prefs.defaultHighlightStyle}
+        onSelectOverlapMark={(m) => {
+          if (writes.current.running || writes.current.deleting) {
+            onNotify("划线正在更新，请稍候");
             return;
           }
-          await navigator.clipboard.writeText(text);
-          if (mounted.current) onNotify("已复制正文");
-          close();
-        } catch {
-          if (mounted.current) onNotify("复制失败，请手动复制", "error");
-        }
-      }}
-      onOpenNoteEditor={async () => {
-        const queue = writes.current;
-        if (queue.deleting) return;
-        if (queue.running) await queue.running;
-        if (!requireVisible()) return;
-        const draft = queue.lastSaved
-          ? {
-              ...editableMark(queue.lastSaved),
-              chapterIndex: chapter.index,
-              chapterKey: chapter.key,
-              chapterTitle: chapter.title,
-            }
-          : target();
-        edit(
-          isCoReading && !activeMark && !draft.spans ? { ...draft, visibility: "public" } : draft,
-        );
-        close();
-      }}
-      onOpenExcerptCard={() => {
-        if (!requireVisible()) return;
-        excerpt(selection);
-        close();
-      }}
-      onOpenDictionary={() => {
-        if (!requireVisible()) return;
-        lookup(exact.slice(0, 32).replace(/[\uD800-\uDBFF]$/, ""));
-        close();
-      }}
-      onShareToCircle={() => {
-        if (isCoReading || !requireVisible()) return;
-        reader.onShareExcerptToCircle(exact, chapter.title);
-        close();
-      }}
-      {...(onSendExcerptToSalon && isLoggedIn && !isCoReading
-        ? {
-            onSendToSalon: () => {
-              if (!requireVisible()) return;
-              onSendExcerptToSalon(exact);
-              close();
-            },
+          setSelection({ ...selection, ...fromMark(m), sessionId: ++nextSelectionId });
+        }}
+        onPickHighlight={scheduleHighlight}
+        onDeleteHighlight={async () => {
+          if (!activeMark || writes.current.deleting) return;
+          if (writes.current.running) {
+            onNotify("划线正在保存，请稍候");
+            return;
           }
-        : {})}
-    />
+          writes.current.deleting = true;
+          try {
+            await reader.onDeleteMark(activeMark.id, activeMark.partition);
+            if (mounted.current) onNotify("划线已删除");
+            close();
+          } catch {
+            if (mounted.current) onNotify("删除失败", "error");
+          } finally {
+            writes.current.deleting = false;
+          }
+        }}
+        onCopy={async () => {
+          if (!requireVisible()) return;
+          try {
+            const text = clipboardQuote(chapter, selection);
+            if (!text) {
+              onNotify("未选中正文", "error");
+              return;
+            }
+            await navigator.clipboard.writeText(text);
+            if (mounted.current) onNotify("已复制正文");
+            close();
+          } catch {
+            if (mounted.current) onNotify("复制失败，请手动复制", "error");
+          }
+        }}
+        onOpenNoteEditor={async () => {
+          const queue = writes.current;
+          if (queue.deleting) return;
+          if (queue.running) await queue.running;
+          if (!requireVisible()) return;
+          const draft = queue.lastSaved
+            ? {
+                ...editableMark(queue.lastSaved),
+                chapterIndex: chapter.index,
+                chapterKey: chapter.key,
+                chapterTitle: chapter.title,
+              }
+            : target();
+          edit(
+            isCoReading && !activeMark && !draft.spans ? { ...draft, visibility: "public" } : draft,
+          );
+          close();
+        }}
+        onOpenExcerptCard={() => {
+          if (!requireVisible()) return;
+          excerpt(selection);
+          close();
+        }}
+        onOpenDictionary={() => {
+          if (!requireVisible()) return;
+          lookup(exact.slice(0, 32).replace(/[\uD800-\uDBFF]$/, ""));
+          close();
+        }}
+        onShareToCircle={() => {
+          if (isCoReading || !requireVisible()) return;
+          reader.onShareExcerptToCircle(exact, chapter.title);
+          close();
+        }}
+        {...(onSendExcerptToSalon && isLoggedIn && !isCoReading
+          ? {
+              onSendToSalon: () => {
+                if (!requireVisible()) return;
+                onSendExcerptToSalon(exact);
+                close();
+              },
+            }
+          : {})}
+      />
+    </>
   );
 }
 
@@ -1009,16 +1045,21 @@ export function ReaderNoteEditor({
       quoteText={canQuote() ? target.exact : "原文暂不可见"}
       initialNote={target.note}
       initialColor={target.color}
+      initialCustomColor={target.customColor}
+      initialStyle={target.style}
       initialVisibility={target.visibility}
       onClose={close}
-      onSave={async ({ note, color, visibility: requested }) => {
+      onSave={async ({ note, color, customColor, style, visibility: requested }) => {
         const editorInstanceId = instance.current;
         const { canPublish, visibility, limit } = noteCapabilities(
           isCoReading,
           crossParagraph,
           requested,
         );
-        const mark = { ...target, note, color, visibility };
+        const mark = recolored(
+          { ...target, note, visibility },
+          { color, style, ...(customColor && { customColor }) },
+        );
         const { bookId, chapterIndex } = mark;
         const current = () => !!editorInstanceId && instance.current === editorInstanceId;
         if (!current() || bookId !== reader.book.id) return "书目已切换，请重新打开笔记。";

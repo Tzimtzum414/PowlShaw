@@ -161,7 +161,6 @@
   position: absolute;
   z-index: 65;
   color: var(--ink-primary);
-  background: var(--bg-sheet);
   border: 1px solid var(--border-hair);
   box-shadow: var(--ps-shadow-float);
   border-radius: var(--ps-radius-card);
@@ -258,7 +257,6 @@
   --border-hair: color-mix(in oklab, var(--ink-primary) 14%, transparent);
   --ps-border-card: var(--border-hair);
   --ps-border-card-strong: color-mix(in oklab, var(--ink-primary) 25%, transparent);
-  --ps-surface-mist: var(--bg-sheet);
   --ps-reader-scrim: color-mix(in oklab, var(--ink-primary) 10%, transparent);
   --ps-shadow-float: 0 8px 30px color-mix(in oklab, var(--ink-primary) 10%, transparent);
 }
@@ -496,7 +494,6 @@
   position: absolute;
   left: 0;
   right: 0;
-  background: var(--bg-sheet);
   color: var(--ink-primary);
   pointer-events: auto;
   padding-inline: calc(10px + var(--ps-safe-left)) calc(10px + var(--ps-safe-right));

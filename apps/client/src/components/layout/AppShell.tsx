@@ -351,7 +351,7 @@ export function AppShell({
         {/* Android / iOS Edge-to-Edge Status Bar Paper Shield (prevents scrolled cards colliding with system clock) */}
         <div
           aria-hidden="true"
-          className="ps-nav-mist pointer-events-none fixed inset-x-0 top-0 z-30 sm:hidden"
+          className="bg-[var(--bg-page)] pointer-events-none fixed inset-x-0 top-0 z-30 sm:hidden"
           style={{ height: "var(--ps-safe-top)" }}
         />
 

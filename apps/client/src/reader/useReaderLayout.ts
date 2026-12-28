@@ -107,6 +107,11 @@ export function useReaderLayout({
   const lastCaptured = useRef<ReaderPosition | null>(null);
   const releaseAnchor = useRef<(() => void) | null>(null);
   const [jumpFocus, setJumpFocus] = useState<number>();
+  useLayoutEffect(() => {
+    if (jumpFocus === undefined) return;
+    const timeout = window.setTimeout(() => setJumpFocus(undefined), 1200);
+    return () => window.clearTimeout(timeout);
+  }, [jumpFocus, position]);
 
   useLayoutEffect(() => {
     const chapterIdentity = position.chapterKey ?? position.chapterIndex;

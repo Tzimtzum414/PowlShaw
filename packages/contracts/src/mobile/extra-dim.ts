@@ -153,6 +153,45 @@ function contrast(ink: string, paper: string) {
     b = luminance(paper);
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
+/** Keep the stored hue intact. Only move the rendered colors toward readable ink. */
+export function resolveCustomMark(
+  value: CustomMarkColor,
+  paper: Pick<NightPaper, "sheet" | "ink1">,
+  strength: number,
+) {
+  const raw = normalizeCustomMarkColor(value);
+  const { sheet, ink1 } = paper;
+  // A color indistinguishable from the paper needs a little ink even as a tint.
+  const hue = contrast(raw, sheet) < 1.4 ? mix(ink1, 32, raw) : raw;
+  const fill = mix(hue, strength, sheet);
+  let stroke: string = raw;
+  for (
+    let pct = 5;
+    pct <= 100 && (contrast(stroke, sheet) < 3.15 || contrast(stroke, fill) < 3.15);
+    pct += 5
+  )
+    stroke = mix(ink1, pct, raw);
+  return { hue, stroke, check: contrast("#000000", raw) >= 4.5 ? "#000000" : "#ffffff" };
+}
+
+export function nearestMarkColor(
+  value: CustomMarkColor,
+  swatches: readonly { color: MarkColor; dayHex: string }[],
+): MarkColor {
+  const target = lab(normalizeCustomMarkColor(value));
+  let result: MarkColor = "gray";
+  let distance = Infinity;
+  for (const { color, dayHex } of swatches) {
+    const { l, a, b } = lab(dayHex);
+    const d = (target.l - l) ** 2 + (target.a - a) ** 2 + (target.b - b) ** 2;
+    if (d < distance) {
+      distance = d;
+      result = color;
+    }
+  }
+  return result;
+}
+
 function dottedLine(ink: string, paper: string) {
   const bg = rgb(paper);
   return hex(...rgb(ink).map((c, i) => c * 0.8 + bg[i]! * (1 - 0.8)));

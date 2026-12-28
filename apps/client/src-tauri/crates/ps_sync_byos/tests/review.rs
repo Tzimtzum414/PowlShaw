@@ -62,7 +62,7 @@ fn notes_are_private_exact_idempotent_and_undo_keeps_subsequent_edits() -> Resul
         ("c", 4, "灯火", "火"),
         ("bad", 1, "灯火", "坏"),
     ] {
-        let loc = json!({"id":m,"chapterIndex":0,"chapterKey":"ch-0","paragraphIndex":1,"startUtf16":start,"endUtf16":start+2,"exact":quote});
+        let loc = json!({"id":m,"customColor":"#95B7C9","color":"gray","chapterIndex":0,"chapterKey":"ch-0","paragraphIndex":1,"startUtf16":start,"endUtf16":start+2,"exact":quote});
         a.db.execute("INSERT INTO marks(id,book_id,kind,locator_json,quote,note,visibility,updated_at) VALUES(?,?,'highlight',?,?,?,'public',1)",
             params![m,id,loc.to_string(),quote,note])?;
     }
@@ -76,6 +76,14 @@ fn notes_are_private_exact_idempotent_and_undo_keeps_subsequent_edits() -> Resul
     assert_eq!(count(&b)?, 0);
     let undo = import_notes(&b, bytes.as_slice(), &plan)?;
     assert_eq!(undo.count(), 2);
+    assert_eq!(
+        b.db.query_row(
+            "SELECT count(*) FROM marks WHERE json_extract(locator_json,'$.customColor')='#95B7C9' AND json_extract(locator_json,'$.color')='gray'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )?,
+        2
+    );
     assert_eq!(b.books()?[0].current_chapter_index, 1);
     assert_eq!(b.db.query_row("SELECT count(*) FROM marks WHERE visibility='private_self' AND json_extract(locator_json,'$.visibility')='private_self'",[],|r|r.get::<_,usize>(0))?,2);
     assert!(import_notes(&b, bytes.as_slice(), &plan).is_err());

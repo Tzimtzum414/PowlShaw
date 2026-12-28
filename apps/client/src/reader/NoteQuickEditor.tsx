@@ -7,7 +7,9 @@ import {
 } from "react";
 import { Icon } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
-import { HIGHLIGHT_SWATCHES, type HighlightColor } from "@/lib/v3-tokens";
+import { CustomColorButton, MarkColorPicker } from "./MarkColorPicker";
+import type { CustomMarkColor } from "@powlshaw/contracts";
+import { HIGHLIGHT_SWATCHES, type HighlightColor, type HighlightStyle } from "@/lib/v3-tokens";
 
 export const BUBBLE_BODY_MAX_LENGTH = 1000;
 export const PERSONAL_NOTE_MAX_LENGTH = 2000;
@@ -35,10 +37,14 @@ export interface NoteQuickEditorProps {
   readonly quoteText: string;
   readonly initialNote: string;
   readonly initialColor: HighlightColor;
+  readonly initialCustomColor: CustomMarkColor | undefined;
+  readonly initialStyle: HighlightStyle;
   readonly initialVisibility: "private_self" | "public";
   readonly onSave: (payload: {
     note: string;
     color: HighlightColor;
+    customColor: CustomMarkColor | undefined;
+    style: HighlightStyle;
     visibility: "private_self" | "public";
   }) => Promise<string | void> | void;
   readonly onDelete?: () => Promise<void> | void;
@@ -58,12 +64,17 @@ export function NoteQuickEditor({
   quoteText,
   initialNote,
   initialColor,
+  initialCustomColor,
+  initialStyle,
   initialVisibility,
   onSave,
   onDelete,
   onClose,
 }: NoteQuickEditorProps) {
   const [note, setNote] = useState(initialNote);
+  const [customColor, setCustomColor] = useState(initialCustomColor);
+  const [style, setStyle] = useState(initialStyle);
+  const [picking, setPicking] = useState(false);
   const [color, setColor] = useState<HighlightColor>(initialColor);
   const [visibility, setVisibility] = useState<"private_self" | "public">(initialVisibility);
   const [saving, setSaving] = useState(false);
@@ -86,10 +97,12 @@ export function NoteQuickEditor({
     setError("");
     initialDraftRef.current = initialNote;
     setColor(initialColor);
+    setCustomColor(initialCustomColor);
+    setStyle(initialStyle);
     setVisibility(initialVisibility);
     const id = window.setTimeout(() => textareaRef.current?.focus(), 60);
     return () => window.clearTimeout(id);
-  }, [open, initialNote, initialColor, initialVisibility]);
+  }, [open, initialNote, initialColor, initialVisibility, initialCustomColor, initialStyle]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -121,7 +134,11 @@ export function NoteQuickEditor({
   }, [open]);
 
   const isDirty =
-    note !== initialDraftRef.current || color !== initialColor || visibility !== initialVisibility;
+    note !== initialDraftRef.current ||
+    color !== initialColor ||
+    customColor !== initialCustomColor ||
+    style !== initialStyle ||
+    visibility !== initialVisibility;
   const requestClose = () => {
     if (saving || inFlight.current) return;
     if (isDirty && !window.confirm("笔记尚未保存，确定要关闭吗？")) return;
@@ -133,7 +150,7 @@ export function NoteQuickEditor({
   if (!open) return null;
 
   const activeSwatch = HIGHLIGHT_SWATCHES.find((s) => s.color === color) ?? HIGHLIGHT_SWATCHES[0]!;
-  const swatchHex = isDark ? activeSwatch.nightHex : activeSwatch.dayHex;
+  const swatchHex = customColor ?? (isDark ? activeSwatch.nightHex : activeSwatch.dayHex);
   const {
     limit,
     canPublish,
@@ -162,7 +179,13 @@ export function NoteQuickEditor({
       setError("");
       const warning = remove
         ? await onDelete?.()
-        : await onSave({ note: note.trim(), color, visibility: effectiveVisibility });
+        : await onSave({
+            note: note.trim(),
+            color,
+            customColor,
+            style,
+            visibility: effectiveVisibility,
+          });
       if (inFlight.current !== request) return;
       if (warning) setError(warning);
       else onClose();
@@ -179,6 +202,7 @@ export function NoteQuickEditor({
 
   const onDialogKeyDown = (event: ReactKeyboardEvent<HTMLDialogElement>) => {
     if (
+      picking ||
       event.defaultPrevented ||
       !(event.ctrlKey || event.metaKey) ||
       event.key !== "Enter" ||
@@ -213,7 +237,7 @@ export function NoteQuickEditor({
         className="fixed inset-0 border-0 bg-[var(--ps-reader-scrim)] p-0 cursor-default"
       />
       <div
-        className="reader-note relative z-10 w-full max-w-[540px] border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)]"
+        className="reader-note ps-surface-mist relative z-10 w-full max-w-[540px] border border-[var(--ps-border-card-strong)] shadow-[var(--ps-shadow-float)]"
         style={{ maxHeight: "100%" }}
       >
         <div className="p-4">
@@ -274,7 +298,7 @@ export function NoteQuickEditor({
             <div className="flex items-center gap-1.5">
               {HIGHLIGHT_SWATCHES.map((s) => {
                 const hex = isDark ? s.nightHex : s.dayHex;
-                const active = s.color === color;
+                const active = !customColor && s.color === color;
                 return (
                   <button
                     key={s.color}
@@ -282,28 +306,23 @@ export function NoteQuickEditor({
                     aria-label={s.label}
                     aria-pressed={active}
                     disabled={saving}
-                    onClick={() => setColor(s.color)}
-                    className="flex h-11 w-11 items-center justify-center border-0 bg-transparent cursor-pointer p-0"
+                    onClick={() => {
+                      setColor(s.color);
+                      setCustomColor(undefined);
+                    }}
+                    className="ps-ink-button"
                   >
-                    <span
-                      className={`flex h-[22px] w-[22px] items-center justify-center rounded-[var(--ps-radius-control)] ${
-                        active
-                          ? "ring-2 ring-[var(--ink-primary)] ring-offset-1 ring-offset-[var(--bg-sheet)]"
-                          : ""
-                      }`}
-                      style={{ backgroundColor: hex }}
-                    >
-                      {active ? (
-                        <Icon
-                          name="check"
-                          size={12}
-                          className={isDark ? "text-black" : "text-white"}
-                        />
-                      ) : null}
+                    <span className="ps-ink-dot" style={{ backgroundColor: hex }}>
+                      {active && <Icon name="check" size={15} />}
                     </span>
                   </button>
                 );
               })}
+              <CustomColorButton
+                color={customColor}
+                onClick={() => setPicking(true)}
+                disabled={saving}
+              />
             </div>
 
             {canPublish ? (
@@ -368,6 +387,18 @@ export function NoteQuickEditor({
           </button>
         </div>
       </div>
+      {picking && (
+        <MarkColorPicker
+          initial={customColor}
+          style={style}
+          onApply={(next, kind, hex) => {
+            setColor(next);
+            setStyle(kind);
+            setCustomColor(hex);
+          }}
+          onClose={() => setPicking(false)}
+        />
+      )}
     </dialog>
   );
 }

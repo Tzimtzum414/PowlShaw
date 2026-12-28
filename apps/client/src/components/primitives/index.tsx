@@ -987,7 +987,7 @@ export function WarmDialog({
       }}
     >
       <div
-        className={`ps-dialog-panel flex flex-col overflow-hidden rounded-[var(--ps-radius-modal)] border border-[var(--ps-border-card-strong)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-float)] ${widthClass}`}
+        className={`ps-dialog-panel flex flex-col overflow-hidden rounded-[var(--ps-radius-modal)] border border-[var(--ps-border-card-strong)] ps-surface-mist shadow-[var(--ps-shadow-float)] ${widthClass}`}
         style={{ maxHeight: "calc(var(--ps-overlay-available) - 24px)" }}
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hair)] px-5 py-3">
@@ -1163,7 +1163,7 @@ export function WarmDrawer({
         data-mobile-height={mobileHeight}
         data-presentation={presentation}
         data-expanded={isReading && expanded ? "true" : undefined}
-        className={`bg-[var(--bg-sheet)] ps-sheet-panel relative z-10 flex w-full flex-col overflow-hidden rounded-t-[var(--ps-radius-drawer)] border-t border-[var(--border-hair)] shadow-[var(--ps-shadow-float)] sm:max-h-none ${
+        className={`ps-sheet-panel relative z-10 flex w-full flex-col overflow-hidden rounded-t-[var(--ps-radius-drawer)] border-t border-[var(--border-hair)] shadow-[var(--ps-shadow-float)] sm:max-h-none ${
           isReading
             ? "ps-drawer-reading sm:rounded-[var(--ps-radius-modal)] sm:border sm:border-[var(--ps-border-card-strong)]"
             : desktopFloating

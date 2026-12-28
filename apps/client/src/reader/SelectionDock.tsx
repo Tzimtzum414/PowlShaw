@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { CustomColorButton } from "./MarkColorPicker";
+import type { CustomMarkColor } from "@powlshaw/contracts";
 import { Icon } from "@/components/primitives";
 import { HIGHLIGHT_SWATCHES, type HighlightColor, type HighlightStyle } from "@/lib/v3-tokens";
 import type { ReaderHighlightMark } from "@/ports/types";
@@ -12,7 +14,13 @@ export interface SelectionDockProps {
   readonly overlappingMarks: readonly ReaderHighlightMark[];
   readonly preferredStyle: HighlightStyle;
   readonly onSelectOverlapMark: (mark: ReaderHighlightMark) => void;
-  readonly onPickHighlight: (color: HighlightColor, style: HighlightStyle) => void;
+  readonly onPickHighlight: (
+    color: HighlightColor,
+    style: HighlightStyle,
+    customColor?: CustomMarkColor,
+  ) => void;
+  readonly pickingColor: boolean;
+  readonly onCustomColor: () => void;
   readonly onDeleteHighlight: () => void;
   readonly onCopy: () => void;
   readonly onOpenNoteEditor: () => void;
@@ -26,7 +34,7 @@ export interface SelectionDockProps {
 
 type DockView =
   | { kind: "main" }
-  | { kind: "style"; color: HighlightColor }
+  | { kind: "style"; color: HighlightColor; customColor?: CustomMarkColor | undefined }
   | { kind: "more" }
   | { kind: "delete"; markId: ReaderHighlightMark["id"] };
 
@@ -47,6 +55,8 @@ export function SelectionDock({
   preferredStyle,
   onSelectOverlapMark,
   onPickHighlight,
+  pickingColor,
+  onCustomColor,
   onDeleteHighlight,
   onCopy,
   onOpenNoteEditor,
@@ -71,7 +81,9 @@ export function SelectionDock({
     (original
       ? original.id === activeMark.id &&
         original.partition === activeMark.partition &&
-        (original.color !== activeMark.color || original.style !== activeMark.style)
+        (original.customColor !== activeMark.customColor ||
+          original.color !== activeMark.color ||
+          original.style !== activeMark.style)
       : !published && !activeMark.note.trim());
   const activeColor = activeMark?.color ?? null;
   const activeStyle = activeMark?.style ?? preferredStyle;
@@ -104,21 +116,25 @@ export function SelectionDock({
   };
 
   useEffect(() => {
+    if (pickingColor) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.isComposing || (view.kind === "main" && !onDismiss))
+        return;
+      event.preventDefault();
+      event.stopPropagation();
       if (view.kind === "main") onDismiss?.();
       else setView({ kind: "main" });
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!dockRef.current?.contains(event.target as Node)) onDismiss?.();
     };
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("pointerdown", onPointerDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [onDismiss, view.kind]);
+  }, [onDismiss, view.kind, pickingColor]);
 
   const showMain = () => setView({ kind: "main" });
 
@@ -156,7 +172,7 @@ export function SelectionDock({
               key={opt.style}
               type="button"
               onClick={() => {
-                onPickHighlight(view.color, opt.style);
+                onPickHighlight(view.color, opt.style, view.customColor);
                 showMain();
               }}
               aria-pressed={activeStyle === opt.style}
@@ -216,7 +232,7 @@ export function SelectionDock({
                 <button
                   key={mark.id}
                   type="button"
-                  aria-label={`${swatch?.label ?? `划线 ${idx + 1}`}，第 ${idx + 1} 个重叠划线${
+                  aria-label={`${mark.customColor ?? swatch?.label ?? `划线 ${idx + 1}`}，第 ${idx + 1} 个重叠划线${
                     mark.note ? "，含笔记" : ""
                   }`}
                   aria-pressed={selected}
@@ -225,10 +241,10 @@ export function SelectionDock({
                 >
                   <span
                     className="size-2 rounded-full"
-                    style={{ backgroundColor: `var(--ps-mark-${mark.color})` }}
+                    style={{ backgroundColor: mark.customColor ?? `var(--ps-fill-${mark.color})` }}
                   />
                   <span>
-                    {swatch?.label ?? `划线 ${idx + 1}`}
+                    {mark.customColor ?? swatch?.label ?? `划线 ${idx + 1}`}
                     {mark.note ? " · 笔记" : ""}
                   </span>
                 </button>
@@ -238,9 +254,9 @@ export function SelectionDock({
         ) : null}
 
         <div className="ps-dock-swatches flex flex-wrap items-center justify-between">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center">
             {HIGHLIGHT_SWATCHES.map((swatch) => {
-              const isSelected = activeColor === swatch.color;
+              const isSelected = !activeMark?.customColor && activeColor === swatch.color;
               return (
                 <button
                   key={swatch.color}
@@ -262,18 +278,25 @@ export function SelectionDock({
                   <span
                     aria-hidden="true"
                     className="ps-ink-dot size-[22px] rounded-full"
-                    style={{ backgroundColor: `var(--ps-mark-${swatch.color})` }}
-                  />
+                    style={{ backgroundColor: `var(--ps-fill-${swatch.color})` }}
+                  >
+                    {isSelected && <Icon name="check" size={15} />}
+                  </span>
                 </button>
               );
             })}
+            <CustomColorButton color={activeMark?.customColor} onClick={onCustomColor} />
           </div>
           <div className="flex items-center gap-1">
             <button
               type="button"
               aria-label="选择线型"
               onClick={() =>
-                setView({ kind: "style", color: activeColor ?? HIGHLIGHT_SWATCHES[0]!.color })
+                setView({
+                  kind: "style",
+                  customColor: activeMark?.customColor,
+                  color: activeColor ?? HIGHLIGHT_SWATCHES[0]!.color,
+                })
               }
               className={dockButton}
             >
@@ -307,7 +330,7 @@ export function SelectionDock({
               type="button"
               className={dockButton}
               onClick={() => {
-                if (original) onPickHighlight(original.color, original.style);
+                if (original) onPickHighlight(original.color, original.style, original.customColor);
                 else onDeleteHighlight();
               }}
             >
@@ -343,13 +366,18 @@ export function SelectionDock({
   }
 
   return (
-    <div aria-label="选区操作" className="reader-selection relative w-full" ref={dockRef}>
+    <div
+      aria-label="选区操作"
+      data-picking={pickingColor || undefined}
+      className="reader-selection relative w-full"
+      ref={dockRef}
+    >
       <span
         aria-hidden="true"
         className="ps-dock-caret pointer-events-none absolute z-10 h-2.5 w-2.5 -translate-x-1/2 rotate-45 border-[var(--border-control)] bg-[var(--bg-sheet)]"
         style={{ left: "var(--arrow-x)" }}
       />
-      <div className="ps-dock-capsule relative rounded-[var(--ps-radius-float)] border border-solid border-[var(--border-control)] bg-[var(--bg-sheet)] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)]">
+      <div className="ps-dock-capsule relative rounded-[var(--ps-radius-float)] border border-solid border-[var(--border-control)] ps-surface-mist text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)]">
         {renderControls()}
       </div>
     </div>

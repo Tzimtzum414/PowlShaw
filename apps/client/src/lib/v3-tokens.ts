@@ -7,6 +7,8 @@ import {
   opticalFontSize,
   paperIndex,
   solveExtraDim,
+  resolveCustomMark,
+  type CustomMarkColor,
   type DayPaperKey,
   type ExtraDim,
   type MarkColor,
@@ -116,7 +118,7 @@ export interface ReadingPaperSpec {
 
 /**
  * 8 Day Reading Papers arranged in a 4×2 grid:
- * - Row 1 (source="app"): exact `--bg-page` match for all 4 APP interface papers (zero flash on reader entry)
+ * - Row 1 (source="app"): follows the interface key, with independent reading tones
  * - Row 2 (source="reader"): 4 OKLCH-spaced low-glare reading papers (ΔE_OK >= 0.025 from Row 1)
  */
 export const DAY_READING_PAPERS: readonly ReadingPaperSpec[] = [
@@ -124,8 +126,8 @@ export const DAY_READING_PAPERS: readonly ReadingPaperSpec[] = [
     key: "washi",
     label: "暖白",
     source: "app",
-    sheet: "#f5f2ec",
-    whisper: "#ede8df",
+    sheet: "#fffefb",
+    whisper: "#f5f2eb",
     ink1: "#1e1c19",
     ink2: "#514e4b",
     ink3: "#64615d",
@@ -139,8 +141,8 @@ export const DAY_READING_PAPERS: readonly ReadingPaperSpec[] = [
     key: "porcelain",
     label: "浅米",
     source: "app",
-    sheet: "#fbf7f0",
-    whisper: "#f2ece2",
+    sheet: "#fff8e9",
+    whisper: "#f6eddb",
     ink1: "#201d19",
     ink2: "#524e49",
     ink3: "#66615b",
@@ -199,8 +201,8 @@ export const DAY_READING_PAPERS: readonly ReadingPaperSpec[] = [
     key: "sepia",
     label: "浅棕",
     source: "reader",
-    sheet: "#f3eee8",
-    whisper: "#eae3db",
+    sheet: "#f1e4d6",
+    whisper: "#eadecf",
     ink1: "#201c18",
     ink2: "#514c47",
     ink3: "#635e58",
@@ -451,10 +453,10 @@ export const HIGHLIGHT_SWATCHES: readonly {
   readonly dayHex: string;
   readonly nightHex: string;
 }[] = [
-  { color: "red", label: "朱砂", dayHex: "#b2342c", nightHex: "#cc6258" },
-  { color: "green", label: "青瓷", dayHex: "#2b665b", nightHex: "#82c2b5" },
-  { color: "yellow", label: "琥珀", dayHex: "#8c6200", nightHex: "#ddb052" },
-  { color: "gray", label: "烟灰", dayHex: "#53504a", nightHex: "#b8b1a5" },
+  { color: "red", label: "浅红", dayHex: "#d99c99", nightHex: "#d7a6a2" },
+  { color: "green", label: "浅绿", dayHex: "#88b7a7", nightHex: "#91c0b0" },
+  { color: "yellow", label: "浅黄", dayHex: "#d7b774", nightHex: "#d6bf8a" },
+  { color: "gray", label: "蓝灰", dayHex: "#a5adba", nightHex: "#afb6c3" },
 ];
 
 export const HIGHLIGHT_STYLES: readonly {
@@ -463,7 +465,7 @@ export const HIGHLIGHT_STYLES: readonly {
 }[] = [
   { style: "fill", label: "底色" },
   { style: "line", label: "直线" },
-  { style: "wave", label: "波浪" },
+  { style: "wave", label: "波浪线" },
 ];
 
 export function computePaperIndex(stableIdentity: string): PaperIndex {
@@ -536,7 +538,7 @@ export function deriveEffectiveTheme(params: ThemeInput): "light" | "dark" {
   return resolveAppearance(params).theme;
 }
 
-interface ReadingPalette extends ReadingPaperSpec {
+export interface ReadingPalette extends ReadingPaperSpec {
   readonly theme: "light" | "dark";
   readonly extraDim: ExtraDimLevel;
   readonly followsApp: boolean;
@@ -599,6 +601,14 @@ export function resolveReadingPaperPalette(params: {
   return palette;
 }
 
+export function markStrength(palette: ReadingPalette) {
+  return palette.extraDim ? 7 : palette.theme === "dark" ? 14 : 24;
+}
+
+export function customMarkPaint(color: CustomMarkColor, palette: ReadingPalette) {
+  return resolveCustomMark(color, palette, markStrength(palette));
+}
+
 export function getReadingSurfaceCssVars(palette: ReadingPalette): Record<string, string> {
   const dark = palette.theme === "dark";
   return {
@@ -616,12 +626,15 @@ export function getReadingSurfaceCssVars(palette: ReadingPalette): Record<string
     "--ps-mark-green": palette.greenMark,
     "--ps-mark-yellow": palette.yellowMark,
     "--ps-mark-gray": palette.grayMark,
-    // Bind all four hues here, even when the shell follows a different OS theme.
-    "--ps-fill-red": dark ? palette.redDisplay : "#dc5b4a",
-    "--ps-fill-green": dark ? palette.greenMark : "#4fa58f",
-    "--ps-fill-yellow": dark ? palette.yellowMark : "#eaa91c",
-    "--ps-fill-gray": dark ? palette.grayMark : "#8a8375",
-    // solveExtraDim verifies strokes and text on fills up to 14%.
-    "--ps-fill-strength": palette.extraDim > 0 ? "14%" : dark ? "24%" : "36%",
+    ...Object.fromEntries(
+      HIGHLIGHT_SWATCHES.map((s) => ["--ps-fill-" + s.color, dark ? s.nightHex : s.dayHex]),
+    ),
+    "--ps-fill-strength": markStrength(palette) + "%",
+    "--reader-jump-strength": palette.extraDim ? "12%" : "18%",
+    "--reader-guide-strength": dark ? "4%" : "2.5%",
+    "--sel-bg":
+      "color-mix(in oklab, var(--ps-fill-gray) " +
+      (palette.extraDim ? 13 : dark ? 22 : 32) +
+      "%, var(--bg-sheet))",
   };
 }

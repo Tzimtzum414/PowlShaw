@@ -76,11 +76,6 @@
     0 6px 14px -6px color-mix(in oklab, var(--ink-primary) 20%, transparent);
   --ps-shadow-float: 0 10px 26px -6px color-mix(in oklab, var(--ink-primary) 14%, transparent);
 
-  /* Light paper mist (default on; disabled cleanly under [data-mist="off"]) */
-  --ps-surface-mist: color-mix(in oklab, var(--bg-sheet) 94%, transparent);
-  --ps-surface-nav: color-mix(in oklab, var(--bg-page) 94%, var(--bg-sheet));
-  --ps-mist-blur: 14px;
-
   /* Cover washes & calendar 3-tier vermilion wash */
   --ps-cover-wash-pct: 4.5%;
   --ps-cover-tuorong-pct: 5%;
@@ -180,8 +175,6 @@
     0 8px 18px -8px rgba(0, 0, 0, 0.46);
   --ps-shadow-float: inset 0 0 0 1px rgba(240, 238, 232, 0.1), 0 10px 26px -6px rgba(0, 0, 0, 0.48);
 
-  --ps-surface-mist: color-mix(in oklab, var(--bg-sheet) 94%, transparent);
-  --ps-surface-nav: color-mix(in oklab, var(--bg-sheet) 94%, var(--bg-page));
   --ps-cover-wash-pct: 7%;
   --ps-cover-tuorong-pct: 7%;
   --ps-cal-tier1: color-mix(in oklab, var(--accent-vermilion) 14%, var(--bg-whisper));
@@ -263,7 +256,6 @@ dialog.ps-dialog::backdrop {
   --border-control: #767778;
   --ps-surface-rail: #080809;
   --ps-rail-divider: rgba(235, 230, 222, 0.08);
-  --ps-surface-nav: var(--bg-page);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -341,7 +333,6 @@ dialog.ps-dialog::backdrop {
       0 8px 18px -8px rgba(0, 0, 0, 0.46);
     --ps-shadow-float:
       inset 0 0 0 1px rgba(240, 238, 232, 0.1), 0 10px 26px -6px rgba(0, 0, 0, 0.48);
-    --ps-surface-nav: color-mix(in oklab, var(--bg-sheet) 94%, var(--bg-page));
     --ps-cover-wash-pct: 7%;
     --ps-cover-tuorong-pct: 7%;
     --ps-cal-tier1: color-mix(in oklab, var(--accent-vermilion) 14%, var(--bg-whisper));
@@ -355,25 +346,32 @@ dialog.ps-dialog::backdrop {
     --ps-drawer-reading-shadow:
       inset 0 0 0 1px rgba(240, 238, 232, 0.1), 0 22px 58px -14px rgba(0, 0, 0, 0.68);
   }
-
-  :root:not([data-theme="light"]):not(
-      :has(> head > meta[name="color-scheme"][content="light"])
-    )[data-paper="gallery"] {
-    --ps-surface-nav: var(--bg-page);
-  }
 }
 
-/* Paper mist disabled mode: 100% solid pure paper */
-:root[data-mist="off"] {
-  --ps-surface-mist: var(--bg-sheet);
-  --ps-surface-nav: var(--bg-page);
-  --ps-mist-blur: 0px;
-}
-
-:root[data-mist="off"][data-theme="dark"] {
+/* Resolve the paper on each reading surface, independently of the shell. */
+:root,
+.ps-reader-root,
+.ps-library-surface {
   --ps-surface-nav: var(--bg-sheet);
+  --ps-surface-hud: var(--bg-sheet);
+  --ps-surface-mist: var(--bg-sheet);
+  --ps-surface-type: var(--bg-sheet);
 }
 
-:root[data-mist="off"][data-paper="gallery"] {
-  --ps-surface-nav: var(--bg-page);
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) and
+  (background: color-mix(in oklab, white, transparent)) {
+  @media not all and (prefers-reduced-transparency: reduce) {
+    @media (forced-colors: none) {
+      :root[data-mist="on"],
+      :root[data-mist="on"] :is(.ps-reader-root, .ps-library-surface) {
+        --ps-surface-nav: color-mix(in oklab, var(--bg-sheet) 90%, transparent);
+        --ps-surface-hud: color-mix(in oklab, var(--bg-sheet) 92%, transparent);
+        --ps-surface-mist: color-mix(in oklab, var(--bg-sheet) 94%, transparent);
+        --ps-surface-type: color-mix(in oklab, var(--bg-sheet) 96%, transparent);
+        --ps-nav-filter: blur(14px);
+        --ps-hud-filter: blur(12px);
+        --ps-mist-filter: blur(10px);
+      }
+    }
+  }
 }

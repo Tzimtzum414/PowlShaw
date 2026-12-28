@@ -51,7 +51,8 @@ import type {
 } from "@/ports/types";
 import { hasReadableContent, ReaderCanvas, withDisplayParagraphs } from "./ReaderCanvas";
 import { createWheelTurnState, handleNormalizedWheelTurn } from "./wheelTurn";
-import { visibleParagraphs } from "./useReaderLayout";
+import { ReadingPaletteContext } from "./MarkColorPicker";
+import { focusModes } from "./useReadingFocus";
 import { ReaderComicView, useComicLayout, type ComicDirection } from "./ReaderComicView";
 import {
   bookmarkAtPosition,
@@ -295,88 +296,6 @@ type Overlay =
   | { src: string; alt: string; initialScale?: number }
   | { excerpt: ReaderExcerptTarget };
 const emptyPages: readonly ReaderChapter[] = [];
-
-// A paged track translates rather than scrolling. Its off-screen columns
-// share the same y coordinates as the visible text, so clip on both axes.
-function trackReadingFocus(frame: HTMLElement, frozen: () => boolean) {
-  const track = frame.querySelector<HTMLElement>(".reader-track");
-  const measure = frame.querySelector<HTMLElement>(".reader-measure");
-  if (!track || !measure) return;
-  const paged = frame.dataset.mode === "paged";
-  const vertical = frame.dataset.mode === "vertical";
-  const attribute = paged ? "data-page-focus" : "data-focused";
-  let current: Element | null = null;
-  let pending = 0;
-  const highlight = (section: Element | null) => {
-    if (current === section) return;
-    current?.removeAttribute(attribute);
-    current = section;
-    current?.setAttribute(attribute, "true");
-  };
-  const locate = () => {
-    pending = 0;
-    if (frozen()) return;
-    if (
-      window.getSelection()?.isCollapsed === false ||
-      track.getAnimations?.().some((a) => a.playState === "running")
-    )
-      return;
-    const box = (paged ? measure : frame).getBoundingClientRect();
-    const target = vertical ? box.right - box.width / 3 : box.top + box.height / 3;
-    let best: Element | null = null;
-    let distance = Infinity;
-    for (const section of paragraphs.visible) {
-      for (const rect of section.getClientRects()) {
-        if (
-          rect.right <= box.left ||
-          rect.left >= box.right ||
-          rect.bottom <= box.top ||
-          rect.top >= box.bottom
-        )
-          continue;
-        const delta = vertical
-          ? Math.max(0, rect.left - target, target - rect.right)
-          : Math.max(0, rect.top - target, target - rect.bottom);
-        if (delta < distance) {
-          best = section;
-          distance = delta;
-        }
-      }
-      if (!distance) break;
-    }
-    highlight(best);
-  };
-  const queue = () => {
-    if (!pending) pending = requestAnimationFrame(locate);
-  };
-  const paragraphs = visibleParagraphs(frame, queue);
-  const choose = (event: PointerEvent) => {
-    if (!(event.target instanceof Element) || window.getSelection()?.isCollapsed === false) return;
-    const paragraph = event.target.closest(".reader-paragraph");
-    if (paragraph && !event.target.closest("[data-reader-interactive], button"))
-      highlight(paragraph);
-  };
-  const resize = new ResizeObserver(queue);
-  resize.observe(measure);
-  const changes = new MutationObserver(queue);
-  changes.observe(track, { attributes: true, attributeFilter: ["style"] });
-  frame.addEventListener("scroll", queue, { passive: true });
-  track.addEventListener("pointerdown", choose);
-  track.addEventListener("transitionend", queue);
-  track.addEventListener("transitioncancel", queue);
-  queue();
-  return () => {
-    cancelAnimationFrame(pending);
-    paragraphs.disconnect();
-    changes.disconnect();
-    resize.disconnect();
-    frame.removeEventListener("scroll", queue);
-    track.removeEventListener("pointerdown", choose);
-    track.removeEventListener("transitionend", queue);
-    track.removeEventListener("transitioncancel", queue);
-    highlight(null);
-  };
-}
 
 // Keep drafts above the transient drawer tree without rerendering the book on each keystroke.
 function BubbleDraftSession({
@@ -694,7 +613,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const [pinRequested, setPinRequested] = useState(false);
   const canPin = useCanPinReaderPane(surface) && !comic;
   const pinned = !!side && pinRequested && canPin;
-  const [readingFocusEnabled, setReadingFocusEnabled] = useState(false);
+  const [readingFocus, setReadingFocus] = useLocalChoice("ps_v3_reading_focus", focusModes, "hint");
   const [restMinutes, setRestMinutes] = useState<ReadingRestMinutes>(0);
   const [footnoteOpen, setFootnoteOpen] = useState(false);
   const [typePage, setTypePage] = useState<TypographyPage>("main");
@@ -709,12 +628,6 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     reader.onSelectionMenuSuppressed,
     !!(panel || note || (side && !pinned) || menu || footnoteOpen),
   );
-  const focusFrozen = useEffectEvent(() => footnoteOpen);
-  useLayoutEffect(() => {
-    const el = frame();
-    if (!readingFocusEnabled || !el) return;
-    return trackReadingFocus(el, focusFrozen);
-  }, [readingFocusEnabled, chapter.key, prefs.pageTurnMode, prefs.writingDirection]);
   const rest = useReadingRestClock({ minutes: restMinutes, active: true, paused: blocked });
   const onScrollPause = useEffectEvent(() => {
     if (rest.due) rest.onScrollPause();
@@ -1213,7 +1126,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     ...(reader.onCopyPng && { onCopyPng: reader.onCopyPng }),
   };
   const memo = () => open("memo");
-  return (
+  const surfaceContent = (
     <div
       ref={surface}
       data-reading-surface="true"
@@ -1264,7 +1177,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           <ReaderCanvas
             key={chapter.key}
             reader={controls}
-            readingFocusEnabled={readingFocusEnabled}
+            readingFocus={readingFocus}
+            focusFrozen={blocked}
             resumeCue={resumeCue === "on"}
             onOpenFootnote={openFootnote}
             chapter={chapter}
@@ -1411,8 +1325,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             sample={sampleSentence(chapter.paragraphs)}
             fonts={fonts}
             activeFont={activeFont}
-            readingFocusEnabled={readingFocusEnabled}
-            onReadingFocusChange={setReadingFocusEnabled}
+            readingFocus={readingFocus}
+            onReadingFocusChange={setReadingFocus}
             resumeCue={resumeCue === "on"}
             onResumeCueChange={(value) => setResumeCue(value ? "on" : "off")}
             direction={comic ? direction : null}
@@ -1464,5 +1378,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         ) : null}
       </Suspense>
     </div>
+  );
+  return (
+    <ReadingPaletteContext.Provider value={palette}>
+      {surfaceContent}
+    </ReadingPaletteContext.Provider>
   );
 }

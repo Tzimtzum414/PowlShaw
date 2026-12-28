@@ -302,7 +302,15 @@ function AppearanceCard({
       </div>
       <ProfileSwitch
         label="半透明背景"
-        hint="关闭后，底栏和面板使用纯色背景"
+        hint={
+          <>
+            <span className="profile-mist-hint">底栏和面板可透出下方内容，正文保持纯色</span>
+            <span className="profile-mist-fallback">当前系统设置或设备仅支持纯色背景</span>
+            <span className="profile-mist-sample" aria-hidden="true">
+              <span className="ps-nav-mist" />
+            </span>
+          </>
+        }
         checked={appearance.paperMist}
         onChange={(paperMist) => onUpdateAppearance({ paperMist })}
       />

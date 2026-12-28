@@ -10,6 +10,7 @@ import {
   INTERFACE_PAPERS,
   NIGHT_READING_PAPERS,
   getReadingSurfaceCssVars,
+  customMarkPaint,
   resolveRailSurfaceHex,
   resolveReadingPaperPalette,
 } from "../../client/src/lib/v3-tokens.ts";
@@ -323,7 +324,7 @@ function surface(tokens, name, base) {
   const value = tokens[name]?.replace(/var\((--[\w-]+)\)/g, (_, key) => tokens[key]);
   if (value?.trim().toLowerCase() === "transparent" && base) return base;
   if (/^#[\da-f]{6}$/.test(value)) return value;
-  const mix = value?.match(/^color-mix\(in oklab, (#[\da-f]{6}) ([\d.]+)%, (#[\da-f]{6})\)$/);
+  const mix = value?.match(/^color-mix\(\s*in oklab, (#[\da-f]{6}) ([\d.]+)%, (#[\da-f]{6})\s*\)$/);
   if (!mix) throw new Error("Unsupported colour for " + name + ": " + value);
   return mixOklabOnBackdrop(mix[1], Number(mix[2]), mix[3]);
 }
@@ -684,6 +685,10 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
     ]) {
       const label = paper.key + " " + mode;
       const palette = paper[mode];
+      const nav = formatHex(
+        alphaOver(palette.sheet, 0.9, mode === "night" ? "#ffffff" : "#000000"),
+      );
+      check(label + " nav", tokens["--ink-primary"], nav);
       const rail = resolveRailSurfaceHex(paper.key, mode === "night");
       const expected = {
         "--bg-page": palette.page,
@@ -820,18 +825,76 @@ function auditV3Contrast({ shellCss, readerCss, editorialCss }, web, issues) {
         checkSurface(label + " whisper", tokens, tokens["--bg-whisper"]);
         readingPalettes++;
         const actual = tokens["--ps-fill-strength"];
-        if (actual !== strength + "%" && !(extraDim && actual === "14%")) {
+        if (actual !== (extraDim ? "7%" : isDark ? "14%" : "24%")) {
           throw new Error("[v3] Unexpected fill strength for " + label + ": " + actual);
         }
         for (const { color } of HIGHLIGHT_SWATCHES) {
           const stroke = tokens["--ps-mark-" + color];
           check(label + " " + color + " stroke", stroke, sheet, 3);
-          // Check the rendered fill and retain the full 24% stress case for
-          // every dim tier, even when the runtime reduces the mix to 14%.
-          for (const pct of new Set([parseFloat(actual), strength])) {
-            const bg = mixOklabOnBackdrop(tokens["--ps-fill-" + color], pct, sheet);
-            check(`${label} ${color} ${pct}% fill`, tokens["--ink-primary"], bg);
+          // Retain the previous hues and all stress levels, including undimmed
+          // 24% on each night surface and the former 14% extra-dim runtime.
+          const legacy = isDark
+            ? stroke
+            : { red: "#dc5b4a", green: "#4fa58f", yellow: "#eaa91c", gray: "#8a8375" }[color];
+          for (const pct of extraDim ? [14, strength] : [strength]) {
+            check(
+              `${label} ${color} ${pct}% stress`,
+              tokens["--ink-primary"],
+              mixOklabOnBackdrop(legacy, pct, sheet),
+            );
           }
+          const bg = mixOklabOnBackdrop(tokens["--ps-fill-" + color], parseFloat(actual), sheet);
+          check(label + " " + color + " runtime fill", palette.ink1, bg);
+          check(label + " " + color + " tick", "#161412", tokens["--ps-fill-" + color], 3);
+          check(
+            label + " " + color + " stronger mix",
+            palette.ink1,
+            mixOklabOnBackdrop(tokens["--ps-fill-" + color], extraDim ? 14 : strength, sheet),
+          );
+          check(label + " " + color + " runtime stroke", stroke, bg, 3);
+        }
+        check(label + " swatch ring", palette.ink1, sheet, 3);
+        check(label + " guide", palette.ink2, sheet, 3);
+        for (const pct of [parseFloat(tokens["--reader-guide-strength"]), 6, 10])
+          check(
+            label + " guide " + pct,
+            palette.ink1,
+            mixOklabOnBackdrop(palette.ink1, pct, sheet),
+          );
+        check(label + " selection", palette.ink1, surface(tokens, "--sel-bg"));
+        check(
+          label + " jump",
+          palette.ink1,
+          surface(
+            {
+              ...tokens,
+              jump: reader.get(
+                ".reader-track .reader-paragraph[data-jump-focus] [data-para-index]",
+              )?.["background-color"],
+            },
+            "jump",
+          ),
+        );
+        for (const opacity of [0.92, 0.94, 0.96]) {
+          const composed = formatHex(alphaOver(sheet, opacity, isDark ? "#ffffff" : "#000000"));
+          check(label + " " + opacity + " panel", palette.ink1, composed);
+          check(label + " " + opacity + " ring", palette.ink1, composed, 3);
+        }
+        for (const color of [
+          "#000000",
+          "#FFFFFF",
+          "#FF0000",
+          "#00FF00",
+          "#0000FF",
+          "#95B7C9",
+          sheet,
+        ]) {
+          const { hue, stroke, check: tick } = customMarkPaint(color, palette);
+          const bg = mixOklabOnBackdrop(hue, parseFloat(actual), sheet);
+          check(label + " " + color + " custom fill", palette.ink1, bg);
+          check(label + " " + color + " custom line", stroke, sheet, 3);
+          check(label + " " + color + " custom line on fill", stroke, bg, 3);
+          check(label + " " + color + " custom check", tick, color, 3);
         }
       }
     }

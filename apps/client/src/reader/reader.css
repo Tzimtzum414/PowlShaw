@@ -9,7 +9,6 @@ html:has(.ps-reader-root) {
   --reader-right: var(--ps-safe-right, 0px);
   --reader-bottom: var(--ps-safe-bottom, 0px);
   --reader-pane-width: 0px;
-  --ps-surface-mist: var(--bg-sheet);
   --reader-rule: color-mix(in oklab, var(--ink-primary) 13%, transparent);
   --reader-wash: color-mix(in oklab, var(--accent-vermilion) 9%, var(--bg-sheet));
 }
@@ -229,23 +228,51 @@ html:has(.ps-reader-root) {
   padding-block-start: var(--type-before, 0em);
   border-radius: 2px;
 }
-.reader-paragraph[data-jump-focus],
-.reader-frame:not([data-mode="paged"])
-  .reader-track[data-reading-focus]
-  .reader-paragraph[data-focused],
-.reader-paragraph[data-page-focus] {
-  background: var(--reader-wash);
-  box-shadow: inset 2px 0 var(--accent-vermilion);
+/* The frame clips columns. Paint the short rule outside it without shifting text. */
+.reader-canvas[data-guide-axis]::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: var(--guide-x);
+  top: var(--guide-y);
+  width: 2px;
+  height: var(--guide-length);
+  background: var(--ink-secondary);
+  border-radius: 2px;
   @media (forced-colors: active) {
-    background: transparent;
-    box-shadow: none;
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
+    background: CanvasText;
+    forced-color-adjust: none;
   }
 }
-.reader-frame[data-mode="vertical"]
-  .reader-paragraph:is([data-jump-focus], [data-focused], [data-page-focus]) {
-  box-shadow: inset 0 2px var(--accent-vermilion);
+.reader-canvas[data-guide-axis="vertical"]::before {
+  width: var(--guide-length);
+  height: 2px;
+}
+.reader-track[data-reading-focus="hint"] .reader-paragraph[data-guide-short] {
+  --guide-wash: color-mix(
+    in oklab,
+    var(--ink-primary) var(--reader-guide-strength),
+    var(--bg-sheet)
+  );
+}
+.reader-track[data-reading-focus="soft"] .reader-paragraph[data-focused] {
+  --guide-wash: color-mix(in oklab, var(--ink-primary) 6%, var(--bg-sheet));
+}
+.reader-paragraph:is([data-focused], [data-jump-focus]) [data-para-index] {
+  background-color: var(--guide-wash, transparent);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  border-radius: 0.18em;
+}
+.reader-track .reader-paragraph[data-jump-focus] [data-para-index] {
+  background-color: color-mix(
+    in oklab,
+    var(--ps-fill-yellow) var(--reader-jump-strength),
+    var(--bg-sheet)
+  );
+  @media (forced-colors: active) {
+    text-decoration: underline;
+  }
 }
 .reader-paragraph p {
   white-space: pre-wrap;
@@ -473,7 +500,6 @@ html:has(.ps-reader-root) {
   min-width: 0;
   min-height: 44px;
   max-width: min(72vw, 320px);
-  background: color-mix(in oklab, var(--bg-sheet) 94%, transparent);
   border: 0;
   border-radius: var(--ps-radius-control);
   padding: 4px 0 4px 8px;
@@ -622,7 +648,6 @@ html:has(.ps-reader-root) {
   right: var(--reader-pane-width);
   z-index: 40;
   color: var(--ink-primary);
-  background: var(--bg-sheet);
   padding-inline: calc(var(--reader-left) + 8px) calc(var(--reader-right) + 8px);
 }
 .reader-top {
@@ -679,7 +704,6 @@ html:has(.ps-reader-root) {
 .reader-hud .reader-float {
   border-radius: var(--ps-radius-float);
   border: 1px solid var(--reader-rule);
-  background: var(--bg-sheet);
   color: var(--ink-primary);
   box-shadow: var(--ps-shadow-float);
 }
@@ -1251,6 +1275,9 @@ html:has(.ps-reader-root) {
   height: 0;
   anchor-name: --ps-selection;
 }
+.ps-selection-overlay:has(.reader-selection[data-picking]) {
+  display: none;
+}
 .ps-selection-overlay {
   position: fixed;
   inset: var(--dock-y, 0px) auto auto var(--dock-x, 0px);
@@ -1325,6 +1352,57 @@ html:has(.ps-reader-root) {
   text-decoration: underline;
   text-underline-offset: 5px;
 }
+.ps-ink-button,
+.ps-ink-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ps-ink-button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+.ps-ink-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  color: #161412;
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+  }
+}
+.ps-custom-ink[aria-pressed="false"] .ps-ink-dot {
+  color: var(--ink-primary);
+  border: 1px solid var(--border-control);
+}
+.reader-color-picker {
+  display: grid;
+  gap: 12px;
+  color: var(--ink-primary);
+}
+.reader-color-picker .ps-ink-apply {
+  padding-inline: 20px;
+  border: 1px solid var(--border-control);
+  color: var(--accent-vermilion-ink);
+}
+.reader-color-picker input {
+  height: 44px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-sheet);
+  border-radius: var(--ps-radius-control);
+  color: inherit;
+  font: 500 16px var(--font-ui);
+}
+.reader-color-picker input[type="color"] {
+  width: 52px;
+  cursor: pointer;
+  padding: 2px;
+}
 .ps-ink-button[aria-pressed="true"] .ps-ink-dot {
   outline: 2px solid var(--ink-primary);
   outline-offset: 3px;
@@ -1369,7 +1447,6 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
   overflow: auto;
   overscroll-behavior: contain;
   border-radius: var(--ps-radius-float, 12px);
-  background: var(--bg-sheet);
 }
 [data-edge-dock] .ps-dock-caret,
 [data-narrow-dock] .ps-dock-caret {
