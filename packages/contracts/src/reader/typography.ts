@@ -79,6 +79,21 @@ export const typographyOverrideSchema = z.strictObject({
   navigation: navigation.partial().optional(),
 });
 export type TypographyOverride = z.infer<typeof typographyOverrideSchema>;
+
+/** The numeric V2 defaults seed editors. Absent vertical overrides follow the device. */
+export function projectReaderMargins(
+  value: ReaderTypographyV2,
+  ...sources: (TypographyOverride | undefined)[]
+) {
+  const margins: NonNullable<NonNullable<TypographyOverride["layout"]>["margins"]> = {
+    ...value.layout.margins,
+  };
+  for (const edge of ["top", "bottom"] as const) {
+    if (!sources.some((source) => source?.layout?.margins?.[edge] !== undefined))
+      delete margins[edge];
+  }
+  return margins;
+}
 export const DEFAULT_READER_TYPOGRAPHY_V2: ReaderTypographyV2 = {
   version: 2,
   font: {

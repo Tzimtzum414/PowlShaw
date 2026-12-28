@@ -16,16 +16,23 @@ pub type Vault = ps_keystore::native::SystemStore;
 #[derive(Clone)]
 pub struct Vault(AppHandle);
 
+pub fn platform_script() -> String {
+    format!(
+        "Object.defineProperty(window,'__PS_PLATFORM__',{{value:'{}'}});",
+        std::env::consts::OS
+    )
+}
+
 #[cfg(mobile)]
 pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     #[cfg(target_os = "ios")]
     tauri::ios_plugin_binding!(init_plugin_system_chrome);
     let builder = tauri::plugin::Builder::new("system-chrome")
-        .js_init_script(if cfg!(target_os = "android") {
-            "Object.defineProperty(window,'__PS_MOBILE_OS__',{value:'android'})"
-        } else {
-            "Object.defineProperty(window,'__PS_MOBILE_OS__',{value:'ios'})"
-        })
+        .js_init_script(format!(
+            "{}Object.defineProperty(window,'__PS_MOBILE_OS__',{{value:'{}'}});",
+            platform_script(),
+            std::env::consts::OS
+        ))
         .setup(|app, api| {
             #[cfg(target_os = "android")]
             let handle = api.register_android_plugin("com.powlshaw.app", "SystemChromePlugin")?;
@@ -1330,7 +1337,7 @@ pub fn pick(
     }
 }
 
-const MAX_SUBMIT_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_SUBMIT_BYTES: u64 = 100 * 1024 * 1024;
 
 pub(crate) fn submit_mime_for_filename(filename: &str) -> Option<&'static str> {
     let ext = Path::new(filename)
@@ -1341,6 +1348,10 @@ pub(crate) fn submit_mime_for_filename(filename: &str) -> Option<&'static str> {
         "epub" => Some("application/epub+zip"),
         "txt" => Some("text/plain"),
         "md" | "markdown" => Some("text/markdown"),
+        "cbz" => Some("application/vnd.comicbook+zip"),
+        "zip" => Some("application/zip"),
+        "mobi" => Some("application/x-mobipocket-ebook"),
+        "azw3" => Some("application/vnd.amazon.ebook"),
         _ => None,
     }
 }
@@ -1365,7 +1376,12 @@ pub fn pick_coreading_source(app: &AppHandle, dir: &Path) -> Result<V> {
         #[cfg(target_os = "ios")]
         let dialog = dialog.set_file_access_mode(tauri_plugin_dialog::FileAccessMode::Copy);
         #[cfg(desktop)]
-        let dialog = dialog.add_filter("共读书目", &["epub", "txt", "md"]);
+        let dialog = dialog.add_filter(
+            "共读书目",
+            &[
+                "epub", "txt", "md", "markdown", "cbz", "zip", "mobi", "azw3",
+            ],
+        );
         let Some(file) = dialog.blocking_pick_file() else {
             return Ok(V::Null);
         };

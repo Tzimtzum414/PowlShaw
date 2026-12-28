@@ -11,13 +11,22 @@ import type {
 } from "@/ports/types";
 import { Feedback, field } from "./CommunityControls";
 
-const ELIGIBLE_FORMATS = new Set<ShelfBook["format"]>(["EPUB", "TXT", "MD"]);
-const MAX_MB = 25;
+const ELIGIBLE_FORMATS = new Set<ShelfBook["format"]>([
+  "EPUB",
+  "FIXED_EPUB",
+  "TXT",
+  "MD",
+  "CBZ",
+  "ZIP",
+  "MOBI",
+  "AZW3",
+]);
+const MAX_MB = 100;
 
 const STAGE_LABELS: Record<CoReadingSubmitStage, string> = {
   preparing: "正在准备书籍文件…",
-  uploading: "正在上传电子书…",
-  processing: "正在解析章节与封面…",
+  uploading: "正在上传书籍…",
+  processing: "正在解析章节与插图…",
   done: "提交完成",
 };
 
@@ -30,7 +39,9 @@ function formatFileSize(bytes: number): string {
 function submitErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error ?? "");
   if (raw.includes("source_missing")) return "本地原文件不可用，请重新选择本地文件。";
-  if (raw.includes("unsupported_format")) return "仅支持 EPUB、TXT、MD 格式的电子书。";
+  if (raw.includes("drm_encrypted")) return "该书籍带有加密保护，不支持上传到共读室。";
+  if (raw.includes("unsupported_format"))
+    return "仅支持 EPUB、TXT、MD、CBZ、ZIP、MOBI、AZW3 格式，不支持 PDF。";
   if (raw.includes("file_too_large")) return `单本书籍请不超过 ${MAX_MB} MB。`;
   if (raw.includes("rate_limited")) return "今日提交次数已达上限，请明天再试。";
   if (raw.includes("upload_failed")) return "上传或解析失败，请检查文件后重试。";
@@ -97,6 +108,10 @@ export function CoReadingSubmitDrawer({
     readonly chunkIndex: number;
     readonly totalChunks: number;
   } | null>(null);
+  const [processingProgress, setProcessingProgress] = useState<{
+    readonly processedCount: number;
+    readonly totalCount: number;
+  } | null>(null);
   const [error, setError] = useState<string>("");
 
   const titleId = useId();
@@ -121,6 +136,8 @@ export function CoReadingSubmitDrawer({
           totalBytes?: number;
           chunkIndex?: number;
           totalChunks?: number;
+          processedCount?: number;
+          totalCount?: number;
         }>("ps-reading-submit-progress", (event) => {
           if (disposed || !event.payload) return;
           if (event.payload.stage) setStage(event.payload.stage);
@@ -130,6 +147,12 @@ export function CoReadingSubmitDrawer({
               totalBytes: event.payload.totalBytes,
               chunkIndex: event.payload.chunkIndex ?? 0,
               totalChunks: event.payload.totalChunks ?? 1,
+            });
+          }
+          if (typeof event.payload.totalCount === "number" && event.payload.totalCount > 0) {
+            setProcessingProgress({
+              processedCount: event.payload.processedCount ?? 0,
+              totalCount: event.payload.totalCount,
             });
           }
         }),
@@ -192,6 +215,7 @@ export function CoReadingSubmitDrawer({
     setSubmitting(true);
     setStage("preparing");
     setUploadProgress(null);
+    setProcessingProgress(null);
     setError("");
     try {
       const result = await onSubmit({
@@ -238,8 +262,8 @@ export function CoReadingSubmitDrawer({
         <form onSubmit={(event) => void handleSubmit(event)} className="space-y-5 pb-1">
           <div className="ps-double-rule pt-4">
             <p className="ps-marginalia m-0 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
-              上传一本本地 EPUB、TXT 或 MD 电子书到共读室（上限 {MAX_MB} MB，每日最多提交 3
-              本），提交后将自动加入共读并开放所有书友报名阅读。
+              上传本地书籍或漫画到共读室（支持 EPUB、TXT、MD、CBZ、ZIP、MOBI、AZW3，上限 {MAX_MB}{" "}
+              MB，每日最多提交 3 本），提交后将自动加入共读并开放所有书友报名阅读。
             </p>
           </div>
 
@@ -317,7 +341,7 @@ export function CoReadingSubmitDrawer({
               ) : (
                 <div className="rounded-[var(--ps-radius-card)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] p-3.5 text-center">
                   <p className="ps-ui-label m-0 text-[13px] text-[var(--ink-secondary)]">
-                    书架里暂无可提交的 EPUB / TXT / MD 本地书，可直接从本机选择文件。
+                    书架里暂无可提交的本地书，可直接从本机选择书籍文件。
                   </p>
                   <button
                     type="button"
@@ -337,8 +361,8 @@ export function CoReadingSubmitDrawer({
                   </p>
                   <p className="ps-ui-label mt-0.5 mb-0 text-[12px] text-[var(--ink-muted)]">
                     {pickedFile
-                      ? `${formatFileSize(pickedFile.byteLength)} · 支持 EPUB / TXT / MD`
-                      : `支持 EPUB / TXT / MD，上限 ${MAX_MB} MB`}
+                      ? `${formatFileSize(pickedFile.byteLength)} · 支持全部阅读器格式`
+                      : `支持 EPUB / TXT / MD / CBZ / ZIP / MOBI / AZW3，上限 ${MAX_MB} MB`}
                   </p>
                 </div>
                 <button
@@ -513,13 +537,17 @@ export function CoReadingSubmitDrawer({
                 className="ps-ui-label ps-tabular m-0 text-[13px] text-[var(--accent-vermilion-ink)]"
               >
                 {stage === "uploading" && uploadProgress && uploadProgress.totalBytes > 0
-                  ? `正在上传电子书 ${Math.min(100, Math.round((uploadProgress.uploadedBytes / uploadProgress.totalBytes) * 100))}%（${formatFileSize(uploadProgress.uploadedBytes)} / ${formatFileSize(uploadProgress.totalBytes)} · 第 ${Math.max(1, uploadProgress.chunkIndex)}/${uploadProgress.totalChunks} 片）`
-                  : STAGE_LABELS[stage]}
+                  ? `正在上传书籍 ${Math.min(100, Math.round((uploadProgress.uploadedBytes / uploadProgress.totalBytes) * 100))}%（${formatFileSize(uploadProgress.uploadedBytes)} / ${formatFileSize(uploadProgress.totalBytes)} · 第 ${Math.max(1, uploadProgress.chunkIndex)}/${uploadProgress.totalChunks} 片）`
+                  : stage === "processing" &&
+                      processingProgress &&
+                      processingProgress.totalCount > 0
+                    ? `正在解析与优化图片 ${Math.min(processingProgress.processedCount, processingProgress.totalCount)} / ${processingProgress.totalCount}…`
+                    : STAGE_LABELS[stage]}
               </p>
               {stage === "uploading" && uploadProgress && uploadProgress.totalBytes > 0 && (
                 <div
                   role="progressbar"
-                  aria-label="电子书上传进度"
+                  aria-label="书籍上传进度"
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-valuenow={Math.min(
@@ -536,6 +564,30 @@ export function CoReadingSubmitDrawer({
                   />
                 </div>
               )}
+              {stage === "processing" &&
+                processingProgress &&
+                processingProgress.totalCount > 0 && (
+                  <div
+                    role="progressbar"
+                    aria-label="书籍解析进度"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.min(
+                      100,
+                      Math.round(
+                        (processingProgress.processedCount / processingProgress.totalCount) * 100,
+                      ),
+                    )}
+                    className="h-[2px] w-full overflow-hidden bg-[var(--bg-whisper)]"
+                  >
+                    <div
+                      className="h-full origin-left bg-[var(--accent-vermilion)] motion-safe:transition-transform motion-safe:duration-200"
+                      style={{
+                        transform: `scaleX(${Math.min(1, processingProgress.processedCount / processingProgress.totalCount)})`,
+                      }}
+                    />
+                  </div>
+                )}
             </div>
           )}
           <Feedback error={error} />

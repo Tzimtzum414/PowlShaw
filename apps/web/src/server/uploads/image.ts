@@ -60,7 +60,7 @@ export function measureBrightness(
 }
 
 /** Re-encodes to WebP, stripping EXIF/GPS/XMP and honoring orientation. */
-export async function processImage(bytes: Uint8Array): Promise<ProcessedImage> {
+export async function processImage(bytes: Uint8Array, page = false): Promise<ProcessedImage> {
   if (isSvg(bytes)) {
     throw new UploadValidationError("svg_forbidden", "SVG vector images are not allowed");
   }
@@ -83,8 +83,8 @@ export async function processImage(bytes: Uint8Array): Promise<ProcessedImage> {
 
   const encoded = await sharp(bytes)
     .rotate()
-    .resize({ width: 4096, height: 4096, fit: "inside", withoutEnlargement: true })
-    .webp({ quality: 82 })
+    .resize({ width: page ? 1600 : 4096, height: 4096, fit: "inside", withoutEnlargement: true })
+    .webp({ quality: page ? 80 : 82 })
     .toBuffer();
 
   const { data, info } = await sharp(encoded)

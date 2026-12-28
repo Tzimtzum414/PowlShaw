@@ -78,6 +78,7 @@ import { upsertReadingEssay, sanitizeReadingEssayHtml } from "../reading/essays"
 import { loadPublicAccountBadges } from "../auth/public-badges";
 import { schedulePendingTagDrain } from "../cache/drain";
 import { mergePendingTagsInTransaction } from "../cache/pending-tags";
+import { parseReadingBookMeta } from "../reading/meta";
 import { resolveBookMedia } from "../media/access";
 import { getStorageProvider } from "../storage";
 import { issueSubscription, retryRevocations } from "../reading/revocation-push";
@@ -190,7 +191,7 @@ async function inputBody(request: Request, id: RouteId) {
     return {
       bookId: params.get("bookId") ?? "",
       jobId: params.get("jobId") ?? "",
-      chunkIndex: Number(params.get("chunkIndex")),
+      chunkIndex: Number(params.get("chunkIndex") ?? -1),
       totalChunks: Number(params.get("totalChunks")),
       chunkSha256: params.get("chunkSha256") ?? "",
       bytes: raw,
@@ -252,7 +253,7 @@ export function routeV3(id: RouteId) {
             : "invalid_input",
         );
       }
-      if ("cursor" in parsed.data && parsed.data.cursor) {
+      if ("cursor" in parsed.data && parsed.data.cursor && typeof parsed.data.cursor === "object") {
         const numeric =
           id === "GET reading/overview" ||
           id === "GET reading/matrix" ||
@@ -261,6 +262,7 @@ export function routeV3(id: RouteId) {
           fail("invalid_cursor");
       }
       const operation = { id, input: parsed.data } as Operation;
+      const afterCommit: Array<() => Promise<void>> = [];
       const execute = async (db: Db) => {
         const data =
           progressPull && operation.id === "GET reading/overview"
@@ -269,7 +271,7 @@ export function routeV3(id: RouteId) {
                 (await getSessionActor(db, token ?? null, new Date(), "device"))?.id ?? null,
                 operation.input,
               )
-            : await dispatch(db, operation, device, request);
+            : await dispatch(db, operation, device, request, afterCommit);
         if (data instanceof Response) return data;
         return endpoint.output.parse({ version: "v3", ok: true, data });
       };
@@ -278,6 +280,7 @@ export function routeV3(id: RouteId) {
         device && "operationId" in input && !id.startsWith("POST auth/")
           ? await withDeviceV3(client, device, id, input as { operationId: string }, execute)
           : await execute(client);
+      for (const cleanup of afterCommit) await cleanup();
       if (
         device &&
         "operationId" in input &&
@@ -376,7 +379,11 @@ export async function withDeviceV3(
   const uid = device.actor.id;
   const digest = sha256Hex(
     JSON.stringify(
-      [id, id.startsWith("POST session/") ? device.device["id"] : null, input],
+      [
+        id,
+        id.startsWith("POST session/") ? device.device["id"] : null,
+        id === "POST reading/submit/complete" ? { ...input, cursor: undefined } : input,
+      ],
       (_, v) => (v instanceof Uint8Array ? sha256Hex(Buffer.from(v)) : v),
     ),
   );
@@ -669,7 +676,9 @@ async function profile(db: Db, uid: string, patch?: MobileV3Request<"PATCH profi
 
 const viewerJoin = `LEFT JOIN users viewer ON viewer.id=? LEFT JOIN reading_enrollments enr ON enr.book_id=b.id AND enr.user_id=viewer.id`;
 // Shared by the lobby, manifests, feed and both checks around the object-store read.
-const summaryColumns = `b.id,b.slug,b.title,b.book_author,b.status,b.total_chapters,b.content_revision,
+const metaColumn =
+  "(SELECT value_json FROM site_settings WHERE key='reading.meta.'||b.id) AS meta_json";
+const summaryColumns = `${metaColumn},b.id,b.slug,b.title,b.book_author,b.status,b.total_chapters,b.content_revision,
   b.intro_markdown,b.deleted_at,enr.id AS membership,
   (SELECT value_json FROM site_settings WHERE key='reading.cover.'||b.id LIMIT 1) AS cover_setting_json,
   (SELECT COUNT(*) FROM reading_enrollments e WHERE e.book_id=b.id) AS enrolled_count,
@@ -681,6 +690,7 @@ const summaryColumns = `b.id,b.slug,b.title,b.book_author,b.status,b.total_chapt
     WHERE (prior.created_at,prior.id)<(b.created_at,b.id)) AS edition_no`;
 function summary(r: Row) {
   return {
+    ...parseReadingBookMeta(r.meta_json),
     bookRef: r.id,
     bookSlug: r.slug,
     title: r.title,
@@ -702,9 +712,14 @@ function summary(r: Row) {
     essayCount: Number(r.essay_count),
   };
 }
-const chapterColumns = `c.chapter_index,c.title,(SELECT COUNT(*) FROM margin_bubbles m WHERE m.target_type='book_chapter' AND m.target_id=c.id AND m.visibility='co_reading_shared' AND m.note_text<>?) AS bubble_count`;
+const chapterColumns = `c.chapter_index,c.title,c.word_count,(SELECT COUNT(*) FROM margin_bubbles m WHERE m.target_type='book_chapter' AND m.target_id=c.id AND m.visibility='co_reading_shared' AND m.note_text<>?) AS bubble_count`;
 function chapter(r: Row) {
-  return { chapterIndex: r.chapter_index, title: r.title, bubbleCount: r.bubble_count };
+  return {
+    chapterIndex: r.chapter_index,
+    title: r.title,
+    wordCount: Number(r.word_count),
+    bubbleCount: r.bubble_count,
+  };
 }
 async function overview(
   db: Db,
@@ -715,7 +730,7 @@ async function overview(
   const gate = manifest ? readingBodySql() : readingOverviewSql();
   const includeProgress = !manifest && uid !== null && input.includeProgress === "1";
   const columns = manifest
-    ? "b.id,b.content_revision"
+    ? `b.id,b.content_revision,${metaColumn}`
     : includeProgress
       ? `${summaryColumns},${readingInteractionSql()} AS can_view_progress,
          enr.current_chapter_index,enr.current_scroll_paragraph,enr.current_scroll_ratio,
@@ -747,6 +762,7 @@ async function overview(
   if (manifest)
     return {
       kind: "manifest",
+      ...parseReadingBookMeta(row["meta_json"]),
       coverMediaRef: null,
       bookRef: row["id"],
       contentRevision: row["content_revision"],
@@ -796,7 +812,7 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
     const { fromChapterIndex = 1, maxChapters = 100, maxBytes = 1_572_864 } = input;
     const row = await one(
       db,
-      `SELECT b.id, b.content_revision, b.total_chapters FROM reading_books b ${viewerJoin}
+      `SELECT b.id, b.content_revision, b.total_chapters,${metaColumn} FROM reading_books b ${viewerJoin}
        WHERE b.slug = ? AND ${readingBodySql()}`,
       [uid, input.bookSlug],
     );
@@ -808,11 +824,11 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
     // an empty range from a takedown or a revision change between the two reads.
     const { rows } = await db.execute({
       sql: `WITH chapter_range AS (
-              SELECT c.chapter_index, c.title, c.sanitized_html FROM reading_chapters c
+              SELECT c.chapter_index, c.title,c.word_count, c.sanitized_html FROM reading_chapters c
               WHERE c.book_id = ? AND c.chapter_index >= ?
               ORDER BY c.chapter_index ASC LIMIT ?
             )
-            SELECT b.content_revision, r.chapter_index, r.title, r.sanitized_html
+            SELECT b.content_revision, r.chapter_index, r.title,r.word_count, r.sanitized_html
             FROM reading_books b ${viewerJoin}
             LEFT JOIN chapter_range r ON b.content_revision = ?
             WHERE b.id = ? AND ${readingBodySql()}
@@ -841,6 +857,7 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
       const item = {
         chapterIndex,
         title: String(source["title"]),
+        wordCount: Number(source["word_count"]),
         ...chapterBody(bookRef, input.bookSlug, String(source["sanitized_html"])),
       };
       // Budget the rewritten chapter JSON. Even an oversized first chapter must advance the cursor.
@@ -853,6 +870,7 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
     }
     return {
       kind: "bundle",
+      ...parseReadingBookMeta(row["meta_json"]),
       bookRef,
       contentRevision,
       coverMediaRef: null,
@@ -863,13 +881,14 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
   }
   const row = await one(
     db,
-    `SELECT ${chapterColumns},b.id,b.content_revision,c.sanitized_html FROM reading_chapters c JOIN reading_books b ON b.id=c.book_id ${viewerJoin} WHERE b.slug=? AND c.chapter_index=? AND ${readingBodySql()}`,
+    `SELECT ${chapterColumns},${metaColumn},b.id,b.content_revision,c.sanitized_html FROM reading_chapters c JOIN reading_books b ON b.id=c.book_id ${viewerJoin} WHERE b.slug=? AND c.chapter_index=? AND ${readingBodySql()}`,
     [WITHDRAWN_BUBBLE_PLACEHOLDER, uid, input.bookSlug, input.chapterIndex],
   );
   if (!row) missing();
   revision(Number(row["content_revision"]), input.contentRevision);
   return {
     ...chapter(row),
+    ...parseReadingBookMeta(row["meta_json"]),
     kind: "chapter",
     coverMediaRef: null,
     bookRef: row["id"],
@@ -942,6 +961,120 @@ async function boundedImage(body: ReadableStream<Uint8Array>) {
     }
     chunks.push(value);
   }
+}
+
+async function mediaBundle(
+  db: Db,
+  device: Device | null,
+  input: MobileV3Request<"POST reading/media-bundle">,
+) {
+  if (!device) fail("unauthorized", 401);
+  const refs = [...new Set(input.mediaRefs)];
+  const limit = input.maxBytes ?? 3_400_000;
+  // Resolve all refs together. Fence revocations and replacements during R2 I/O with a second live read.
+  const authorize = async () => {
+    const { rows } = await db.execute({
+      sql: `SELECT b.id,b.content_revision,${readingBodySql()} AS can_read,a.file_name,a.storage_key,a.byte_size
+ FROM reading_books b ${viewerJoin}
+ LEFT JOIN media_assets a ON a.owner_type='reading_book' AND a.owner_id=b.id
+ AND a.status='active' AND a.chapter_index>=1 AND a.mime_type='image/webp'
+ AND a.file_name IN (SELECT value FROM json_each(?))
+ WHERE b.slug=? AND ${readingLiveSql}`,
+      args: [device.actor.id, JSON.stringify(refs), input.bookSlug],
+    });
+    if (!rows[0]) missing();
+    if (Number(rows[0]["can_read"]) !== 1) fail("forbidden", 403);
+    return {
+      id: rows[0]["id"],
+      revision: rows[0]["content_revision"],
+      assets: new Map(rows.map((r) => [String(r["file_name"]), r])),
+    };
+  };
+  const grant = await authorize();
+  const storage = getStorageProvider();
+  const items: Array<{
+    mediaRef: string;
+    mime: string;
+    offset: number;
+    length: number;
+    sha256: string;
+  }> = [];
+  const missingRefs: string[] = [];
+  const remaining: string[] = [];
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  const manifest = () => Buffer.from(JSON.stringify({ items, missing: missingRefs, remaining }));
+  const candidates = refs.filter((ref) => {
+    if (!grant.assets.get(ref)?.["storage_key"]) {
+      missingRefs.push(ref);
+      return false;
+    }
+    return true;
+  });
+  for (let i = 0; i < candidates.length;) {
+    const batch: string[] = [];
+    let budget = limit - offset;
+    while (i < candidates.length && batch.length < 4) {
+      const ref = candidates[i]!;
+      const size = Number(grant.assets.get(ref)!["byte_size"]);
+      if (size > budget && batch.length) break;
+      i++;
+      if (size > budget) {
+        remaining.push(ref);
+        continue;
+      }
+      batch.push(ref);
+      budget -= size;
+    }
+    const results = await Promise.all(
+      batch.map((ref) => storage.getObject("media", String(grant.assets.get(ref)!["storage_key"]))),
+    );
+    for (const [j, bytes] of results.entries()) {
+      const mediaRef = batch[j]!;
+      if (!bytes?.length) {
+        missingRefs.push(mediaRef);
+        continue;
+      }
+      if (bytes.length + offset > limit) {
+        remaining.push(mediaRef);
+        continue;
+      }
+      items.push({
+        mediaRef,
+        mime: "image/webp",
+        offset,
+        length: bytes.length,
+        sha256: sha256Hex(Buffer.from(bytes)),
+      });
+      chunks.push(bytes);
+      offset += bytes.length;
+    }
+  }
+  let json = manifest();
+  while (items.length && 4 + json.length + offset > limit) {
+    const item = items.pop()!;
+    chunks.pop();
+    offset = item.offset;
+    remaining.unshift(item.mediaRef);
+    json = manifest();
+  }
+  if (json.length + 4 > limit) fail("payload_too_large", 413);
+  const latest = await authorize();
+  if (
+    latest.id !== grant.id ||
+    latest.revision !== grant.revision ||
+    items.some(
+      ({ mediaRef }) =>
+        latest.assets.get(mediaRef)?.["storage_key"] !==
+        grant.assets.get(mediaRef)?.["storage_key"],
+    )
+  )
+    missing();
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(json.length);
+  return new Response(Buffer.concat([prefix, json, ...chunks]), {
+    headers: { ...headers, "Content-Type": "application/octet-stream" },
+  });
 }
 
 async function media(
@@ -1448,7 +1581,13 @@ async function save(db: Db, uid: string, input: Save) {
   return { id: result.essayRef, revision: now.getTime() };
 }
 
-async function dispatch(db: Db, op: Operation, device: Device | null, request: Request) {
+async function dispatch(
+  db: Db,
+  op: Operation,
+  device: Device | null,
+  request: Request,
+  afterCommit: Array<() => Promise<void>>,
+) {
   const viewer = device?.actor.id ?? null;
   const { id, input } = op;
   switch (id) {
@@ -1457,6 +1596,8 @@ async function dispatch(db: Db, op: Operation, device: Device | null, request: R
     case "POST auth/change-password":
     case "POST auth/reset-password":
       return authenticate(db, id, input, device, request);
+    case "POST reading/media-bundle":
+      return mediaBundle(db, device, input);
     case "GET reading/media":
       return media(db, device, input, request);
     case "GET reading/lobby": {
@@ -1556,14 +1697,20 @@ async function dispatch(db: Db, op: Operation, device: Device | null, request: R
       const done = submissionData(
         domain(await completeMemberReadingSubmit(db, getStorageProvider(), device.actor, input)),
       );
-      schedulePendingTagDrain();
       return done;
     }
     case "POST reading/withdraw": {
       const done = submissionData(
-        domain(await withdrawMemberReadingBook(db, device.actor, input, getStorageProvider())),
+        domain(
+          await withdrawMemberReadingBook(
+            db,
+            device.actor,
+            input,
+            getStorageProvider(),
+            afterCommit,
+          ),
+        ),
       );
-      schedulePendingTagDrain();
       return done;
     }
     case "POST reading/enroll": {

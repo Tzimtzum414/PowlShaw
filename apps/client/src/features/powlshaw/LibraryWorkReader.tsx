@@ -1,4 +1,5 @@
 import { useReaderDisplay, useReaderIdle } from "@/reader/ReaderDisplay";
+import { formatFolio } from "@/reader/book-pages";
 import { ReaderFilament } from "@/reader/ReaderHud";
 import { useCallback } from "react";
 import { useLocalChoice } from "@/lib/use-local-choice";
@@ -6,7 +7,7 @@ import { focusModes, useReadingFocus } from "@/reader/useReadingFocus";
 import { attachLocalMarks } from "@powlshaw/reader-core";
 import { HIGHLIGHT_SWATCHES, markStrength } from "@/lib/v3-tokens";
 import { sampleSentence, useReaderFont } from "../../lib/local-fonts";
-import { typographyVars, resolveTypography, typographyValue } from "../../lib/typography";
+import { typographyVars, resolveTypography } from "../../lib/typography";
 import { ReaderOverlayHost } from "@/reader/ReaderOverlayHost";
 import { useReaderChrome } from "@/reader/useReaderChrome";
 import {
@@ -514,9 +515,10 @@ function LibraryReaderSession(props: Props) {
     event.preventDefault();
     update({
       typographyV2: {
-        ...typographyValue(prefs),
+        version: 2,
+        ...prefs.typographyV2,
         font: {
-          ...typographyValue(prefs).font,
+          ...prefs.typographyV2?.font,
           size: Math.min(48, Math.max(12, prefs.fontSizePx + (event.key === "-" ? -0.5 : 0.5))),
         },
       },
@@ -626,6 +628,8 @@ function LibraryReaderSession(props: Props) {
               className="ps-work-canvas"
               inert={blocked}
               data-mode={layout.vertical ? "vertical" : layout.paged ? "paged" : "scroll"}
+              data-folio-visible={display.folioMode !== "off" ? "true" : "false"}
+              data-chrome-hidden={chrome.effective === true ? "true" : "false"}
               data-meta-visible={display.showHeader ? "true" : "false"}
               style={{ "--leaf-gap": pages.gap + "px" } as CSSProperties}
             >
@@ -694,16 +698,16 @@ function LibraryReaderSession(props: Props) {
             {!shown && !blocked && (
               <>
                 {display.line.enabled && <ReaderFilament overallPercent={pct} quiet />}
-                <div className="ps-leaf-meta ps-ui-label" aria-hidden="true">
-                  {display.showHeader && <span className="truncate">{title}</span>}
-                  {!lastPage && display.folio.enabled && (
-                    <span className="ps-tabular">
-                      {layout.paged
-                        ? Math.round(ratio * (pages.pages - 1)) + 1 + " / " + pages.pages
-                        : pct + "%"}
-                    </span>
-                  )}
-                </div>
+                {display.showHeader && (
+                  <div className="reader-running ps-ui-label">
+                    <span className="truncate">{title}</span>
+                  </div>
+                )}
+                {!lastPage && pages.folio && display.folioMode !== "off" && (
+                  <div className="reader-running reader-folio ps-ui-label ps-tabular">
+                    {formatFolio(display.folioMode, pages.folio, layout.paged ? undefined : pct)}
+                  </div>
+                )}
                 {lastPage && (
                   <div className="reader-finis" data-visible="true">
                     <button

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { folioModes, folioPreference } from "./book-pages";
 import { WarmSwitch } from "@/components/primitives";
 import { useLocalChoice } from "../lib/use-local-choice";
 import { observeReadingVisibility } from "./readingClock";
@@ -12,7 +13,15 @@ function useFlag(key: string, initial: boolean) {
 export function useReaderDisplay(chrome: ReaderChrome) {
   const focus = useFlag("focus", false);
   const header = useFlag("header", false);
-  const folio = useFlag("folio", true);
+  const [savedFolio, setFolioMode] = useLocalChoice(
+    "ps_v3_reader_folio",
+    [...folioModes, "on"] as const,
+    "book",
+  );
+  const folioMode = folioPreference(savedFolio);
+  useEffect(() => {
+    if (savedFolio === "on") setFolioMode(folioMode);
+  }, [savedFolio, folioMode, setFolioMode]);
   const time = useFlag("time", false);
   const line = useFlag("line", false);
   const [zone, setZone] = useLocalChoice(
@@ -25,7 +34,8 @@ export function useReaderDisplay(chrome: ReaderChrome) {
   return {
     mode,
     header,
-    folio,
+    folioMode,
+    setFolioMode,
     time,
     line,
     zone,
@@ -65,11 +75,20 @@ export function DisplayOptions({ display }: { display: ReaderDisplay }) {
         checked={display.header.enabled}
         onCheckedChange={display.header.set}
       />
-      <WarmSwitch
-        label="页码"
-        checked={display.folio.enabled}
-        onCheckedChange={display.folio.set}
-      />
+      <div role="group" aria-label="页码显示" className="flex">
+        <span className="ps-ui-label shrink-0 text-[13px] text-[var(--ink-primary)]">页码</span>
+        {folioModes.map((mode) => (
+          <button
+            type="button"
+            key={mode}
+            className="reader-action reader-choice"
+            aria-pressed={mode === display.folioMode}
+            onClick={() => display.setFolioMode(mode)}
+          >
+            {{ book: "全书", chapter: "本章", off: "关" }[mode]}
+          </button>
+        ))}
+      </div>
       <WarmSwitch label="时间" checked={display.time.enabled} onCheckedChange={display.time.set} />
       <WarmSwitch
         label="进度细线"

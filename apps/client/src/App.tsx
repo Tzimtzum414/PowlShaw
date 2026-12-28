@@ -3126,7 +3126,11 @@ export function App() {
         interfacePaper: appearance.interfacePaper,
         isLoggedIn: Boolean(session?.authenticated),
         prefs:
-          activeBook.format === "CBZ" || activeBook.format === "ZIP" ? typography : bookType.prefs,
+          activeBook.format === "CBZ" ||
+          activeBook.format === "ZIP" ||
+          activeBook.presentation === "comic"
+            ? typography
+            : bookType.prefs,
         onToggleDark: toggleDarkQuick,
         onUpdatePrefs: updateReaderPrefs,
         onToggleHideAnnotations: async (hide) => {
@@ -3626,6 +3630,7 @@ export function App() {
                   updateInfo={updateInfo}
                   updateIgnoredVersion={ignoredUpdateVersion}
                   onCheckUpdate={checkUpdate}
+                  onOpenExternalUrl={(url) => port.openExternalUrl(url)}
                   onDownloadUpdate={(url) => port.openExternalUrl(url)}
                   onIgnoreUpdateVersion={(version) => {
                     setIgnoredUpdateVersion(version);

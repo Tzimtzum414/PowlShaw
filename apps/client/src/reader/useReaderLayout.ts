@@ -7,6 +7,7 @@ import {
   useState,
   type Ref,
 } from "react";
+import { layoutFingerprint, measureBookPages, scrollLeaves, type BookPages } from "./book-pages";
 import { clusterAnnotationDots } from "@powlshaw/reader-core";
 import type { CoReadingBubbleItem, ReaderChapter, ReaderTypographyPrefs } from "@/ports/types";
 import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
@@ -29,6 +30,9 @@ type LayoutOptions = {
   prefs: ReaderTypographyPrefs;
   position: ReaderPosition;
   chapter: ReaderChapter;
+  bookId: string;
+  chapters: readonly ReaderChapter[];
+  ordinal: number;
   viewport: Ref<ReaderViewport>;
   typography: string;
   onPositionChange: () => void;
@@ -39,12 +43,18 @@ export function useReaderLayout({
   prefs,
   position,
   chapter,
+  bookId,
+  chapters,
+  ordinal,
   viewport,
   typography,
   onPositionChange,
   onPrefetch,
 }: LayoutOptions) {
   const prefetch = useEffectEvent(onPrefetch);
+  const measurePages = useEffectEvent((el: HTMLElement, spread: boolean, leaves: number) =>
+    measureBookPages(bookId, chapters, ordinal, layoutFingerprint(el, prefs, spread), leaves),
+  );
   const frame = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLElement>(null);
   const typeSignature = JSON.stringify(prefs.typographyV2);
@@ -58,6 +68,7 @@ export function useReaderLayout({
     total: 1,
     stride: 0,
     leaves: 1,
+    bookPages: null as BookPages | null,
   });
   // Several inputs can arrive before React commits the track transform.
   // Advance from the last accepted page and only capture text from a committed page.
@@ -245,9 +256,9 @@ export function useReaderLayout({
       const leaves =
         spread && paged
           ? Math.ceil((article.scrollWidth + columnGap - 2) / (stride / 2))
-          : spread
-            ? 2
-            : total;
+          : paged
+            ? total
+            : scrollLeaves(el, vertical);
       const target = anchor.current;
       let requested: number | undefined;
       if (target?.landing === "chapter-end" || target?.atEnd) {
@@ -293,14 +304,18 @@ export function useReaderLayout({
       const old = latestLayout.current;
       const targetPage = requested ?? old.page;
       const page = Number.isFinite(targetPage) ? Math.max(0, Math.min(total - 1, targetPage)) : 0;
+      const bookPages = measurePages(el, spread, leaves);
       if (
+        old.bookPages?.before !== bookPages.before ||
+        old.bookPages.bookTotal !== bookPages.bookTotal ||
+        old.bookPages.estimated !== bookPages.estimated ||
         old.spread !== spread ||
         old.total !== total ||
         old.leaves !== leaves ||
         old.page !== page ||
         old.stride !== stride
       ) {
-        applyLayout({ spread, total, page, stride, leaves });
+        applyLayout({ spread, total, page, stride, leaves, bookPages });
       } else {
         // Scroll extents can change without changing the pagination metrics.
         syncChapterEnd();

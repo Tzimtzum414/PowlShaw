@@ -1,6 +1,6 @@
 import type { ComponentProps } from "react";
 import { DisplayOptions, type ReaderDisplay } from "./ReaderDisplay";
-import { typographyScales } from "@powlshaw/contracts";
+import { typographyScales, resetTypographyField, type TypographyField } from "@powlshaw/contracts";
 import { LocalFontPicker } from "../components/reading/LocalFontPicker";
 import { ensureFace, sampleSentence, fontCoverage, faceFamily } from "../lib/local-fonts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -45,6 +45,7 @@ function updateTypography(
   reader: UnifiedReaderViewProps,
   patch: Partial<ReaderTypographyPrefs>,
   bookScope: boolean,
+  reset: TypographyField[] = [],
 ) {
   const local = bookScope && reader.onUpdateBookTypography;
   const extra: TypographyOverride = { version: 2 };
@@ -83,10 +84,15 @@ function updateTypography(
       patch.typographyV2
         ? {
             ...patch,
-            typographyV2: mergeTypographyOverrides(
-              reader.globalPrefs?.typographyV2 ?? reader.prefs.typographyV2 ?? { version: 2 },
-              edits,
-            ),
+            typographyV2: reset
+              .filter((field) => field === "top" || field === "bottom")
+              .reduce(
+                (fields, field) => resetTypographyField(fields, field),
+                mergeTypographyOverrides(
+                  reader.globalPrefs?.typographyV2 ?? reader.prefs.typographyV2 ?? { version: 2 },
+                  edits,
+                ),
+              ),
           }
         : patch,
     );
@@ -946,13 +952,15 @@ export function ReaderTypographyDrawer(props: Props) {
             linked={linked}
             setLinked={setLinked}
             section={page}
+            margins={prefs.typographyV2?.layout?.margins}
             value={value}
             local={local}
             apply={(typographyV2) => update({ typographyV2 })}
             reset={(fields) => {
               if (local) {
                 if (stored) void onUpdateBookTypography?.({ resetFields: fields });
-              } else update({ typographyV2: defaultFields(fields) });
+              } else
+                updateTypography(reader, { typographyV2: defaultFields(fields) }, false, fields);
             }}
           />
         ) : (

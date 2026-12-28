@@ -438,6 +438,66 @@ export async function rebuildBookChapterSearchDocument(
   );
 }
 
+// Import projections in sets so a 600-page comic does not require thousands of
+// round trips while holding the remote SQLite write transaction.
+export async function indexImportedChapters(
+  writer: SearchDocumentWriter,
+  bookId: string,
+  chapters: readonly { index: number; title: string; html: string }[],
+  ids: ReadonlyMap<number, string>,
+  now: string,
+) {
+  const book = (
+    await writer.execute({
+      sql: "SELECT title,taken_down_at FROM reading_books WHERE id=?",
+      args: [bookId],
+    })
+  ).rows[0];
+  if (!book || book["taken_down_at"] != null) throw new Error("Reading book unavailable");
+  const from =
+    "FROM search_documents WHERE doc_type='book_chapter' AND entity_id IN (SELECT id FROM reading_chapters WHERE book_id=?)";
+  await writer.execute({
+    sql: `DELETE FROM search_documents_fts WHERE rowid IN (SELECT rowid ${from})`,
+    args: [bookId],
+  });
+  await writer.execute({ sql: `DELETE ${from}`, args: [bookId] });
+  for (let i = 0; i < chapters.length;) {
+    const rows = [];
+    let length = 0;
+    while (i < chapters.length && length < 350000) {
+      const chapter = chapters[i++]!;
+      const plain = searchBodyText(chapter.html);
+      const title = buildSegmentedColumns((textValue(book["title"]) + " " + chapter.title).trim());
+      const body = buildSegmentedColumns(plain);
+      const id = ids.get(chapter.index);
+      if (!id) throw new Error("Missing chapter id");
+      rows.push([
+        id,
+        buildSearchExcerpt(plain),
+        title.segTokens,
+        title.bigramTokens,
+        body.segTokens,
+        body.bigramTokens,
+      ]);
+      length +=
+        title.segTokens.length +
+        title.bigramTokens.length +
+        body.segTokens.length +
+        body.bigramTokens.length;
+    }
+    await writer.execute({
+      sql: `INSERT INTO search_documents(doc_type,entity_id,related_work_id,visibility_scope,is_spoiler_zone,plain_excerpt_text,updated_at)
+ SELECT 'book_chapter',json_extract(value,'$[0]'),NULL,'members_only',0,json_extract(value,'$[1]'),? FROM json_each(?)`,
+      args: [now, JSON.stringify(rows.map((row) => row.slice(0, 2)))],
+    });
+    await writer.execute({
+      sql: `INSERT INTO search_documents_fts(rowid,title_seg_tokens,title_bigram_tokens,body_seg_tokens,body_bigram_tokens)
+ SELECT sd.rowid,json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]'),json_extract(j.value,'$[4]'),json_extract(j.value,'$[5]')
+ FROM json_each(?) j JOIN search_documents sd ON sd.doc_type='book_chapter' AND sd.entity_id=json_extract(j.value,'$[0]')`,
+      args: [JSON.stringify(rows)],
+    });
+  }
+}
 interface SalonPostRow {
   readonly id: string;
   readonly title: string | null;

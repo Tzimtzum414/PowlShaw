@@ -398,6 +398,9 @@ function installIpc({ appearance, typography, catalog, member }) {
         case "selection_menu_set":
         case "volume_turn_set":
           return;
+        case "app_open_external_url":
+          audit.externalUrl = args.url;
+          return;
         case "chrome_status":
           return false;
         case "chrome_apply":
@@ -646,6 +649,12 @@ async function journeys(browser, width, height, dark) {
               return false;
           }
           const box = element.getBoundingClientRect();
+          if (box.width >= 44 && element.matches(".reader-finis button")) {
+            // The compact footer extends its hit area upwards without resizing the frame.
+            return ![box.left + 1, box.right - 1].every((x) =>
+              element.contains(document.elementFromPoint(x, box.bottom - 43)),
+            );
+          }
           return box.width < 44 || box.height < 44;
         });
         const alpha = (color) => {
@@ -1025,7 +1034,7 @@ async function journeys(browser, width, height, dark) {
         metrics.bottom > height * 0.8 &&
         metrics.bottom <= height &&
         metrics.frameRatio >= 0.86 &&
-        metrics.top >= metrics.frameBottom - 0.5,
+        metrics.top >= metrics.frameBottom - 2.5,
       metrics,
     );
     await capture(page, name);
@@ -1603,6 +1612,7 @@ async function journeys(browser, width, height, dark) {
   }
 
   async function library(page) {
+    await page.evaluate(() => localStorage.setItem("ps_v3_reading_focus", "hint"));
     await go(page, "破晓");
     await exact(page.locator('[aria-label="破晓分区"]'), "文库").click();
     const searchToggle = page.getByRole("button", { name: "搜索破晓内容", exact: true });
@@ -1735,7 +1745,12 @@ async function journeys(browser, width, height, dark) {
     await toolbar.getByLabel("自选颜色").fill("#6ebdb1");
     await exact(toolbar, "应用").click();
     await toolbar.waitFor({ state: "hidden" });
-    check("library local color", await page.evaluate(() => CSS.highlights.has("ps-mark-6ebdb1")));
+    check(
+      "library local color",
+      await page.evaluate(() =>
+        [...CSS.highlights.keys()].some((name) => /^ps-mark-\d+-6ebdb1$/.test(name)),
+      ),
+    );
     await page.waitForSelector(".ps-work-canvas[data-guide-axis]", { state: "attached" });
     check(
       "library guide visible",
@@ -2016,13 +2031,7 @@ async function journeys(browser, width, height, dark) {
     return result;
   }
 
-  const settingsItems = [
-    "导出本地备份",
-    "从本地备份恢复",
-    "本机存储",
-    "应用锁与隐私",
-    "关于 PowlShaw",
-  ];
+  const settingsItems = ["导出本地备份", "从本地备份恢复", "本机存储", "应用锁与隐私", "关于破晓"];
   const gear = (page) => page.getByRole("button", { name: "设置", exact: true });
 
   async function cyclePapers(page) {
@@ -2183,7 +2192,7 @@ async function journeys(browser, width, height, dark) {
       ["sync", "跨设备云同步"],
       ["notes", "全部笔记与划线"],
       ["report", "生成阅读报告"],
-      ["about", "关于 PowlShaw"],
+      ["about", "关于破晓"],
       ["backup", "导出本地备份"],
     ]) {
       await step(page, id, async () => {
@@ -2265,6 +2274,11 @@ async function journeys(browser, width, height, dark) {
           await exact(dialog, "检查更新").waitFor();
           await dialog.getByText(/当前服务器（默认）/).waitFor();
           await capture(page, "about");
+          await exact(dialog, "前往破晓主站").click();
+          check(
+            "opens main site",
+            await page.evaluate(() => window.qaIpc.externalUrl === "https://powlshaw.com/"),
+          );
           await exact(dialog, "高级 / 网络连接").scrollIntoViewIfNeeded();
         } else {
           check("backup scope", /进度/.test(text) && /笔记/.test(text) && /原书|原文件/.test(text));

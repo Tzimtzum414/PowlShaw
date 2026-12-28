@@ -780,6 +780,10 @@ fn windows_send_only_requested_text_and_keep_concurrent_images_live() -> Result<
     let contents = c.load_window(&book, &json!({"mode":"contents"}))?;
     let toc = contents["toc"].as_array().unwrap();
     assert_eq!(toc.len(), 1000);
+    assert!(
+        toc.iter()
+            .all(|ch| ch["wordCount"].as_u64().unwrap() >= 200)
+    );
     assert!(contents.get("chapters").is_none() && !contents.to_string().contains("窗前灯影"));
     let start = c.load_window(
         &book,

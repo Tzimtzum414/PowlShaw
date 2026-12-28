@@ -1170,7 +1170,8 @@ mod tests {
 
     #[test]
     fn allowlist() -> Result<()> {
-        assert_eq!(ROUTES.len(), 59);
+        assert_eq!(ROUTES.len(), 60);
+        assert!(ROUTES.contains(&("POST", "/api/mobile/reading/media-bundle", "required")));
         let guest = ApiClient::with_client_version(None, "3.0.1")?;
         assert_eq!(guest.base_url(), "https://powlshaw.com");
         assert!(ApiClient::with_client_version(None, "3.0.1\r\n").is_err());

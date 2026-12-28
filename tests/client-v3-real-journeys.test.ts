@@ -1040,7 +1040,7 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     const reader = clientSource("reader/reader.css");
     expect(canvas).toContain('data-reader-ready="true"');
     expect(cssRule(reader, '.reader-canvas[data-reader-ready="true"] .reader-frame')).toContain(
-      "var(--reader-finis-h)",
+      "var(--reader-inset-bottom)",
     );
     expect(cssRule(reader, ".reader-finis-title")).toContain("text-overflow: ellipsis");
     const track = canvas.indexOf('"reader-track"');
@@ -1057,8 +1057,11 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(footer).toContain("reader-finis-title");
     expect(footer).toContain('isLastChapter ? "check" : "arrow-right"');
     expect(footer).toContain("onDiscuss([-1])");
-    expect(canvas).toContain("!atChapterEnd &&");
-    expect(reader).toContain("--reader-finis-h: 44px");
+    expect(canvas).toContain("!showFinis &&");
+    expect(reader).not.toContain("--reader-finis-h");
+    expect(cssRule(reader, ".reader-finis button")).toContain("height: 26px");
+    expect(cssRule(reader, ".reader-finis button::after")).toContain("min-height: 44px");
+    expect(cssRule(reader, ".reader-folio")).toContain("height: 22px");
   });
 
   it("defaults WarmDrawer to browsing height and lifts the sheet above the keyboard", () => {
@@ -1105,8 +1108,7 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     }
     expect(settings).toContain('aria-label="返回设置与系统"');
     expect(settings).toContain('onOpen("settings")');
-    expect(profile).toContain('about: "关于 PowlShaw"');
-    expect(profile).not.toContain('about: "关于破晓"');
+    expect(profile).toContain('about: "关于破晓"');
     expect(profile).toContain('fonts: "本地阅读字体"');
     expect(profile).toContain('aria-label="界面纸色"');
     expect(profile).toContain("isDark ? paper.nightLabel : paper.dayLabel");

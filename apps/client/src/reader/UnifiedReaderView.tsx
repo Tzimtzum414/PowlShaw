@@ -327,7 +327,7 @@ function BubbleDraftSession({
 function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   // The shell supplies the effective preferences, including pending book edits.
   const { book, isDark } = reader;
-  const comic = book.format === "CBZ" || book.format === "ZIP";
+  const comic = book.format === "CBZ" || book.format === "ZIP" || book.presentation === "comic";
   // BookWindow publishes a new snapshot after every load, including eviction.
   const chapters = useMemo(
     () =>

@@ -7,7 +7,11 @@ export interface ReadingScheduleWeekDto {
   dueAt?: string;
 }
 
-export interface PublicReadingBookDto {
+export interface ReadingBookSummaryDto {
+  readonly sourceFormat?: "EPUB" | "FIXED_EPUB" | "TXT" | "MD" | "CBZ" | "ZIP" | "MOBI" | "AZW3";
+  readonly presentation?: "prose" | "comic" | "fixed";
+}
+export interface PublicReadingBookDto extends ReadingBookSummaryDto {
   slug: string;
   title: string;
   bookAuthor: string;

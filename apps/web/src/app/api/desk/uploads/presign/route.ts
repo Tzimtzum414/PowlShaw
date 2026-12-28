@@ -17,6 +17,7 @@ const PRESIGN_TTL_SECONDS = 900;
 const PRESIGN_WINDOW_MS = 15 * 60 * 1000;
 const PRESIGN_LIMIT = 30;
 
+import { MEMBER_SUBMIT_CHUNK_BYTES } from "@powlshaw/contracts";
 export async function POST(request: Request): Promise<Response> {
   const handle = await getDatabase();
   const actor = await resolveActor(handle.client, request);
@@ -103,7 +104,19 @@ export async function POST(request: Request): Promise<Response> {
       contentType: expectedMime,
     });
     return privateJson(
-      { jobId: job.jobId, uploadUrl, maxBytes: job.maxBytes, expiresAt: job.expiresAt },
+      {
+        jobId: job.jobId,
+        uploadUrl,
+        maxBytes: job.maxBytes,
+        expiresAt: job.expiresAt,
+        ...(purpose === "reading_book"
+          ? {
+              transport: "same_origin_chunked",
+              chunkSizeBytes: MEMBER_SUBMIT_CHUNK_BYTES,
+              totalChunks: Math.ceil(declaredBytes / MEMBER_SUBMIT_CHUNK_BYTES),
+            }
+          : {}),
+      },
       201,
     );
   } catch (error) {

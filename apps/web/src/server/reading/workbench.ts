@@ -4,6 +4,7 @@
  * This is a per-viewer payload: it embeds bubble bodies and the enrollment
  * frontier, so its route answers with `no-store` and never enters a public cache.
  */
+import { resolveReadingBookMetas } from "./meta";
 import type { MarginBubbleViewDto, ReadingWorkbenchDto } from "@powlshaw/contracts";
 
 import type { LibsqlClient } from "../db/index.ts";
@@ -66,7 +67,11 @@ export async function loadReadingWorkbench(
   const candidate = await findReadingBookBySlug(reader, bookSlug);
   if (!candidate || candidate.status === "taken_down") return { ok: false, reason: "not_found" };
 
-  const shells = await listReadingChapterShells(client, candidate.id);
+  const [shells, metas] = await Promise.all([
+    listReadingChapterShells(client, candidate.id),
+    resolveReadingBookMetas(client, [candidate.id]),
+  ]);
+  const meta = metas.get(candidate.id);
   // Body-free retired chapters remain reachable by a historical link or the TOC,
   // but do not extend the current edition's sequential reading range.
   const currentShells =
@@ -127,7 +132,9 @@ export async function loadReadingWorkbench(
   return {
     ok: true,
     workbench: {
+      ...meta,
       book: {
+        ...meta,
         slug: book.slug,
         title: book.title,
         bookAuthor: book.book_author,

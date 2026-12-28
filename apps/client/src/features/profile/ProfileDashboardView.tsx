@@ -207,6 +207,7 @@ export interface ProfileDashboardViewProps {
   readonly updateInfo?: ProfileUpdateInfo | null;
   readonly updateIgnoredVersion?: string | null;
   readonly onCheckUpdate?: (fresh: boolean) => Promise<ProfileUpdateInfo | null>;
+  readonly onOpenExternalUrl: (url: string) => Promise<void>;
   readonly onDownloadUpdate?: (url: string) => Promise<void>;
   readonly onIgnoreUpdateVersion?: (version: string) => void;
 }
@@ -219,7 +220,7 @@ export function settingsTitles() {
     restore: "从本地备份恢复",
     storage: nativePlatform() === "desktop" ? "本机存储与文件夹" : "本机存储",
     privacy: "应用锁与隐私",
-    about: "关于 PowlShaw",
+    about: "关于破晓",
     account: "账号与资料",
     inbox: "站内消息",
   };

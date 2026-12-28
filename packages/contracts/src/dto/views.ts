@@ -23,7 +23,11 @@ import type {
   ReviewPostscriptDto,
   ReviewSecondDto,
 } from "./reviews.ts";
-import type { PublicReadingBookDto, PublicReadingEssayDto } from "./reading.ts";
+import type {
+  ReadingBookSummaryDto,
+  PublicReadingBookDto,
+  PublicReadingEssayDto,
+} from "./reading.ts";
 import type {
   PublicSalonPostDto,
   PublicSalonReplyDto,
@@ -1048,8 +1052,8 @@ export type ReadingTocChapterDTO = ReadingTocChapterDto;
 /**
  * Composite view DTO for `/reading/[slug]/[chapter]` single-column overlay reading room (`07 §3.3`, `D71`).
  */
-export interface ReadingWorkbenchDto {
-  readonly book: {
+export interface ReadingWorkbenchDto extends ReadingBookSummaryDto {
+  readonly book: ReadingBookSummaryDto & {
     readonly slug: string;
     readonly title: string;
     readonly bookAuthor: string;

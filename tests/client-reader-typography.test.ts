@@ -15,6 +15,7 @@ import {
   legacySize,
   resolveTypography,
   typographyVars,
+  typographyValue,
 } from "../apps/client/src/lib/typography";
 import { DEFAULT_TYPOGRAPHY_PREFS as base } from "../apps/client/src/ports/client-port";
 
@@ -24,7 +25,9 @@ afterEach(() => {
 });
 
 it("round trips all precise numeric controls at both limits and every tick", () => {
-  expect(resolveTypography(base).typographyV2).toEqual(defaults);
+  expect(typographyValue(resolveTypography(base))).toEqual(defaults);
+  expect(typographyVars(resolveTypography(base))).not.toHaveProperty("--type-top");
+  expect(typographyVars(resolveTypography(base))).not.toHaveProperty("--type-bottom");
   expect(resolveTypography({ ...base, lineHeight: 2.08 }).typographyV2?.paragraph?.lineHeight).toBe(
     2.08,
   );
@@ -82,9 +85,10 @@ it("keeps migrated choices under sparse book edits and clears only requested lea
   });
   const final = resolveTypography(global, reset);
   expect(final.fontSizePx).toBe(23);
+  expect(final.typographyV2?.layout?.margins?.bottom).toBeUndefined();
   expect(final.typographyV2?.layout).toMatchObject({
     columns: "single",
-    margins: { left: 135, right: 18, top: 0, bottom: 30 },
+    margins: { left: 135, right: 18, top: 0 },
   });
   expect(resolveTypography(global, applyBookTypographyPatch(book, null))).toEqual(global);
 });

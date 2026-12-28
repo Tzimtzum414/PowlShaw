@@ -1,5 +1,6 @@
 import type { LibsqlClient } from "../../../../../packages/db/src/client";
 import type { StorageProvider } from "../storage/types";
+import { leaseCutoff } from "./lease";
 import { assertSafeKey } from "../storage/types";
 
 /** 01 §R8 — every destructive cleanup pass is bounded by the same LIMIT. */
@@ -33,9 +34,9 @@ export interface UploadGcResult {
  * the staging objects they still point at.
  *
  * Invariants:
- * - only `pending_upload` / `failed` rows are touched; a committed row (and
+ * - expired pending uploads and abandoned reading checkpoints are fenced to failed. A committed row (and
  *   therefore every `media_assets` row it produced) is never deleted here;
- * - `processing` rows belong to a live lease and are excluded;
+ * - active processing leases are excluded, including slow reading imports;
  * - an expired pending row is first fenced to `failed` atomically, so a worker
  *   can never claim it between selection and object deletion;
  * - a staging DELETE failure keeps the row as the only pointer for a retry on
@@ -67,14 +68,15 @@ export async function runUploadJobGc(input: UploadGcInput): Promise<UploadGcResu
                SET status = 'failed', error_message = 'expired', updated_at = ?
              WHERE rowid IN (
                SELECT rowid FROM upload_jobs
-                WHERE status = 'pending_upload' AND expires_at < ?
+                WHERE expires_at < ? AND (status='pending_upload' OR
+ (purpose='reading_book' AND status='processing' AND processing_started_at<=?))
                 LIMIT ?
              )`,
-      args: [timestamp, cutoff, batchSize],
+      args: [timestamp, cutoff, leaseCutoff(now), batchSize],
     });
 
     const pending = await input.client.execute({
-      sql: `SELECT id, staging_key FROM upload_jobs
+      sql: `SELECT id, staging_key, purpose,declared_bytes,progress_json FROM upload_jobs
              WHERE status = 'failed' AND expires_at < ?
              ORDER BY expires_at ASC
              LIMIT ?`,
@@ -90,7 +92,18 @@ export async function runUploadJobGc(input: UploadGcInput): Promise<UploadGcResu
         // The key is generated server-side, but a row is not a trust boundary:
         // never let a corrupted/tampered row address outside the staging bucket.
         assertSafeKey(stagingKey);
-        await input.provider.deleteObject("staging", stagingKey);
+        if (row["purpose"] === "reading_book") {
+          const { discardReadingUpload } = await import("./reading-ingest");
+          await discardReadingUpload(
+            input.provider,
+            {
+              stagingKey,
+              declaredBytes: Number(row["declared_bytes"]),
+              progressJson: typeof row["progress_json"] === "string" ? row["progress_json"] : null,
+            },
+            true,
+          );
+        } else await input.provider.deleteObject("staging", stagingKey);
         removable.push(id);
         deletedObjects += 1;
       } catch {

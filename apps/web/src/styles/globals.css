@@ -2384,6 +2384,49 @@ html[data-bindery-dock-pill="true"] .ps-back-to-top {
 }
 
 /* P5 Reading Room Embedded Book Illustrations (`07 §3.3`, intrinsic aspect ratio + smart night dim) */
+.ps-comic-stage {
+  position: relative;
+  width: min(100vw - 2rem, 1000px);
+  align-self: center;
+}
+.ps-comic-art,
+.ps-comic-art :where(figure, p, div) {
+  margin: 0;
+  padding: 0;
+  text-indent: 0;
+  text-align: center;
+}
+.ps-comic-art img {
+  display: block;
+  margin-inline: auto;
+  width: auto;
+  height: auto;
+  max-inline-size: 100%;
+  max-block-size: calc(100vh - 8rem);
+  max-block-size: calc(100dvh - 8rem);
+  object-fit: contain;
+}
+.ps-comic-stage :is(.ps-comic-prev, .ps-comic-next) {
+  position: absolute;
+  inset-block: 0;
+  width: 32%;
+  min-width: 44px;
+  min-height: 44px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.ps-comic-prev {
+  left: 0;
+}
+.ps-comic-next {
+  right: 0;
+}
+.ps-comic-stage :is(.ps-comic-prev, .ps-comic-next):focus-visible {
+  outline: 2px solid var(--border-control);
+  outline-offset: -3px;
+}
+
 .ps-reading-chapter-prose img {
   display: block;
   max-width: 100%;

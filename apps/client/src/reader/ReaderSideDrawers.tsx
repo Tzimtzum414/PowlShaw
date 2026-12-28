@@ -967,7 +967,15 @@ function Composer({
   const paragraph = chapter.paragraphs.find((p) => p.index === paragraphIndex);
   const text = whole ? "" : (paragraph?.text ?? "");
   const quoteText = text.slice(0, 180).replace(/[\uD800-\uDBFF]$/, "");
-  const label = whole ? "写整章批注" : `写第 ${paragraphIndex + 1} 段批注`;
+  const isComic =
+    reader.book.format === "CBZ" ||
+    reader.book.format === "ZIP" ||
+    reader.book.presentation === "comic";
+  const label = whole
+    ? isComic
+      ? "写本页批注"
+      : "写整章批注"
+    : `写第 ${paragraphIndex + 1} 段批注`;
   const body = draft?.text.trim() ?? "";
   const tooLong = (draft?.text.length ?? 0) > BUBBLE_BODY_MAX_LENGTH;
   return (
@@ -1318,9 +1326,13 @@ function Discussion({
   openBubble,
   firstParagraph,
 }: Subject & Pick<Props, "openBubble" | "firstParagraph"> & { paragraphs?: readonly number[] }) {
+  const isComic =
+    reader.book.format === "CBZ" ||
+    reader.book.format === "ZIP" ||
+    reader.book.presentation === "comic";
   const first = paragraphs?.[0];
   const [focus, setFocus] = useState(first !== undefined && first >= 0 ? first : null);
-  const [whole, setWhole] = useState(first === -1);
+  const [whole, setWhole] = useState(first === -1 || isComic);
   const [mine, setMine] = useState(false);
   const { lines, general, hasMine, visible } = discussionItems(
     reader.coReadingBubbles,
@@ -1336,14 +1348,16 @@ function Discussion({
       chapter.paragraphs.find((p) => p.text.trim())?.index);
   return (
     <section className="reader-discussion">
-      <Tabs
-        labels={[`划线批注 (${lines.length})`, `整章批注 (${general.length})`]}
-        second={whole}
-        select={(next) => {
-          setMine(false);
-          setWhole(next);
-        }}
-      />
+      {!isComic && (
+        <Tabs
+          labels={[`划线批注 (${lines.length})`, `整章批注 (${general.length})`]}
+          second={whole}
+          select={(next) => {
+            setMine(false);
+            setWhole(next);
+          }}
+        />
+      )}
       <div className="reader-thread-list" key={String(whole) + focus + mine}>
         {!whole && focus !== null && (
           <div className="ps-ui-label">

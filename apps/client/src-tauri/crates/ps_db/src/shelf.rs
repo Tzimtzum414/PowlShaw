@@ -42,6 +42,10 @@ pub struct ShelfBook {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<String>,
     pub cover_url: Option<String>,
     /// Ratio of the selected asset, falling back to the highest-resolution shelf variant.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,7 +104,8 @@ impl Partition {
           (SELECT 1.0*v.width/v.height FROM cover_variants v WHERE v.book_id=b.id AND v.width>0 AND v.height>0 ORDER BY v.width DESC LIMIT 1)),
  p.current_locator,p.furthest_locator,coalesce(cur.title,''),
  (SELECT json_group_array(chapter_key) FROM (SELECT chapter_key FROM chapter_completions WHERE book_id=b.id AND reading_round=coalesce(p.reading_round,1) ORDER BY chapter_key)),
- (SELECT json_group_array(gid) FROM (SELECT s.id AS gid FROM shelves s JOIN shelf_books m ON s.id=m.shelf_id WHERE m.book_id=b.id AND s.deleted_at IS NULL AND m.deleted_at IS NULL ORDER BY s.sort_order,s.id))
+ (SELECT json_group_array(gid) FROM (SELECT s.id AS gid FROM shelves s JOIN shelf_books m ON s.id=m.shelf_id WHERE m.book_id=b.id AND s.deleted_at IS NULL AND m.deleted_at IS NULL ORDER BY s.sort_order,s.id)),
+ (SELECT json_extract(value_json,'$') FROM preferences WHERE target_kind='book' AND target_id=b.id AND key='reading_presentation')
  FROM local_books b LEFT JOIN book_metadata_overrides o ON o.book_id=b.id LEFT JOIN file_bindings f ON f.book_id=b.id LEFT JOIN reading_progress p ON p.book_id=b.id
  LEFT JOIN spine_items cur ON cur.book_id=b.id AND cur.ordinal=(CASE WHEN json_valid(p.current_locator) THEN coalesce(json_extract(p.current_locator,'$.chapterIndex'),0) ELSE 0 END)
  WHERE {filter} b.availability!='quarantine' AND b.status!='taken_down' AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id) AND ((?1 AND b.source_kind IN ('local','personal_cloud')) OR (NOT ?1 AND b.source_kind='reading_book' AND b.enrolled=1
@@ -135,6 +140,12 @@ impl Partition {
                 publisher: r.get(5)?,
                 isbn: r.get(6)?,
                 language: r.get(7)?,
+                source_format: if personal {
+                    None
+                } else {
+                    Some(r.get::<_, String>(8)?).filter(|s| s != "COREADING")
+                },
+                presentation: r.get(27)?,
                 format: if personal {
                     r.get::<_, String>(8)?.to_uppercase()
                 } else {

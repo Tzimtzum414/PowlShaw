@@ -30,7 +30,9 @@ function boundChapter(view: ReaderWindow, chapter: ReaderChapter): ReaderChapter
     ? { ...chapter, windowGeneration: generation }
     : chapter;
 }
-function placeholder(entry: Pick<ReaderChapter, "index" | "title" | "key">): ReaderChapter {
+function placeholder(
+  entry: Pick<ReaderChapter, "index" | "title" | "key"> & { wordCount?: number },
+): ReaderChapter {
   return {
     index: entry.index,
     key: entry.key,
@@ -38,7 +40,7 @@ function placeholder(entry: Pick<ReaderChapter, "index" | "title" | "key">): Rea
     deferred: true,
     html: "",
     paragraphs: [],
-    wordCount: 0,
+    wordCount: entry.wordCount ?? 0,
   };
 }
 

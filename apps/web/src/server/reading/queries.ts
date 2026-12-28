@@ -72,7 +72,11 @@ export function parseScheduleWeeks(json: string): ReadingScheduleWeekDto[] {
   return weeks;
 }
 
-export interface PublicReadingBookListItemDto {
+import { resolveReadingBookMetas } from "./meta";
+export interface PublicReadingBookListItemDto extends Pick<
+  PublicReadingBookDto,
+  "sourceFormat" | "presentation"
+> {
   readonly submittedByLabel?: string | null;
   readonly canWithdraw?: boolean;
   readonly slug: string;
@@ -146,7 +150,11 @@ export async function listPublicReadingBooks(
            WHERE ${readingLobbyVisible}
            ORDER BY b.created_at DESC, b.id DESC`,
   });
-  return result.rows.map(readingBookListItem);
+  const metas = await resolveReadingBookMetas(
+    client,
+    result.rows.map((row) => s(row["id"])),
+  );
+  return result.rows.map((row) => ({ ...readingBookListItem(row), ...metas.get(s(row["id"])) }));
 }
 
 function asEssay(row: Record<string, unknown>): ReadingEssayRow {
@@ -203,7 +211,7 @@ async function buildOverview(
   client: LibsqlClient,
   book: ReadingBookRow,
 ): Promise<ReadingBookOverviewDto> {
-  const [enrolledMemberCount, totalSharedBubblesCount, totalEssaysCount, essayRows] =
+  const [enrolledMemberCount, totalSharedBubblesCount, totalEssaysCount, essayRows, metas] =
     await Promise.all([
       countValue(client, "SELECT COUNT(*) AS total FROM reading_enrollments WHERE book_id = ?", [
         book.id,
@@ -229,6 +237,7 @@ async function buildOverview(
                ORDER BY e.created_at DESC LIMIT 20`,
         args: [book.id],
       }),
+      resolveReadingBookMetas(client, [book.id]),
     ]);
 
   const essayEntries: ReadingBookOverviewDto["essays"][number][] = [];
@@ -259,6 +268,7 @@ async function buildOverview(
 
   return {
     book: {
+      ...metas.get(book.id),
       slug: book.slug,
       title: book.title,
       bookAuthor: book.book_author,

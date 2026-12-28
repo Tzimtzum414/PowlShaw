@@ -20,6 +20,7 @@ function chapter(index: number): ReaderChapter {
 const toc = Array.from({ length: 6 }, (_, i) => ({
   index: i,
   key: "k" + i,
+  wordCount: 100 + i,
   title: "第" + i + "章",
 }));
 function load(index: number) {
@@ -49,10 +50,12 @@ describe("Reader windows", () => {
     const { view, release } = session();
     await view.open({ mode: "open", chapterIndex: 1 });
     expect(view.chapters.filter((ch) => !ch.deferred)).toEqual([chapter(1)]);
+    expect(view.chapters[2]?.wordCount).toBe(102);
     await view.load(2);
     await view.load(3);
     view.activate(1);
     await view.load(4);
+    expect(view.chapters[2]).toMatchObject({ deferred: true, wordCount: 4 });
     expect(view.chapters.map((ch) => ch.index)).toEqual([0, 1, 2, 3, 4, 5]);
     expect(view.chapters.filter((ch) => !ch.deferred).map((ch) => ch.index)).toEqual([1, 3, 4]);
     expect(release).toHaveBeenCalledExactlyOnceWith("local", "img2");

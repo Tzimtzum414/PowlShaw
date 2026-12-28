@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   DEFAULT_READER_TYPOGRAPHY_V2 as defaults,
   mergeTypographyOverrides,
@@ -165,6 +165,7 @@ function Numeric({
 
 export function PreciseTypography({
   section,
+  margins,
   value,
   apply,
   reset,
@@ -173,6 +174,7 @@ export function PreciseTypography({
   setLinked,
 }: {
   section: "precision" | "paragraph" | "margins";
+  margins: { top?: number | undefined; bottom?: number | undefined } | undefined;
   value: ReaderTypographyV2;
   apply: (patch: TypographyOverride) => void;
   reset: (keys: TypographyField[]) => void;
@@ -180,6 +182,24 @@ export function PreciseTypography({
   linked: boolean;
   setLinked: (next: boolean) => void;
 }) {
+  const [automatic, setAutomatic] = useState<{ top?: number; bottom?: number }>({});
+  useLayoutEffect(() => {
+    const canvas = document.querySelector(".reader-canvas, .ps-work-canvas");
+    if (!canvas) return;
+    const style = getComputedStyle(canvas);
+    const refresh = () =>
+      setAutomatic({
+        top: parseFloat(style.getPropertyValue("--reader-default-top")),
+        bottom: parseFloat(style.getPropertyValue("--reader-default-bottom")),
+      });
+    refresh();
+    const observer = new MutationObserver(refresh);
+    observer.observe(document.documentElement, { attributeFilter: ["data-platform"] });
+    observer.observe(canvas, {
+      attributeFilter: ["data-chrome-hidden", "data-folio-visible", "data-meta-visible"],
+    });
+    return () => observer.disconnect();
+  }, []);
   function adjust(field: TypographyField, v: unknown) {
     if (linked && (field === "left" || field === "right"))
       apply({ version: 2, layout: { margins: { left: Number(v), right: Number(v) } } });
@@ -208,12 +228,15 @@ export function PreciseTypography({
               <>
                 <WarmSwitch label="左右联动" checked={linked} onCheckedChange={setLinked} />
                 <p className="ps-ui-label">
-                  不含安全区。开启页眉页脚时会预留位置，空间不足时临时缩小边距。
+                  上下边距默认随设备调整，不含安全区。开启页眉或页码时会预留位置。
                 </p>
               </>
             )}
             {fields.map((field) => {
-              const v = fieldValue(value, field);
+              const v =
+                field === "top" || field === "bottom"
+                  ? (margins?.[field] ?? (automatic[field] || fieldValue(value, field)))
+                  : fieldValue(value, field);
               if (field === "family" || field === "publisherMode") return null;
               if (field in choices) {
                 const [label, options] = choices[field as keyof typeof choices];

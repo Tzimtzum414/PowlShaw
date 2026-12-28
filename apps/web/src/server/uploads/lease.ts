@@ -23,6 +23,17 @@ export async function claimUploadJob(
 ): Promise<ClaimResult> {
   const iso = now.toISOString();
   const cutoff = leaseCutoff(now);
+  // A yielded step keeps the current fencing token. Atomically consume its
+  // ready bit so concurrent completion retries cannot both resume it.
+  const resume = await client.execute({
+    sql: `UPDATE upload_jobs SET processing_started_at=?,updated_at=?,
+ progress_json=json_set(progress_json,'$.ingest.ready',0)
+ WHERE id=? AND purpose='reading_book' AND status='processing' AND json_valid(progress_json)
+ AND json_extract(progress_json,'$.ingest.ready')=1 RETURNING attempt_count`,
+    args: [iso, iso, jobId],
+  });
+  if (resume.rows[0])
+    return { claimed: true, attemptCount: Number(resume.rows[0]["attempt_count"]) };
   const update = await client.execute({
     sql: `UPDATE upload_jobs
              SET status = 'processing',
@@ -128,6 +139,7 @@ export interface UploadJobRow {
   stagingKey: string;
   expectedMime: string;
   declaredBytes: number;
+  expiresAt: string;
   maxBytes: number;
   status: string;
   attemptCount: number;
@@ -152,6 +164,7 @@ export async function getUploadJob(
     stagingKey: String(row["staging_key"]),
     expectedMime: String(row["expected_mime"]),
     declaredBytes: Number(row["declared_bytes"]),
+    expiresAt: String(row["expires_at"]),
     maxBytes: Number(row["max_bytes"]),
     status: String(row["status"]),
     attemptCount: Number(row["attempt_count"]),

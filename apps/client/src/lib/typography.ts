@@ -3,6 +3,7 @@ import {
   typographyScales,
   DEFAULT_READER_TYPOGRAPHY_V2,
   mergeReaderTypography,
+  projectReaderMargins,
   mergeTypographyOverrides,
   migrateReaderTypographyV1,
   type ReaderTypographyV2,
@@ -44,10 +45,17 @@ export function bookFields(b: BookTypographyOverride): TypographyOverride {
   return mergeTypographyOverrides(legacy, b.typographyV2 ?? { version: 2 });
 }
 
-export function projectTypography(p: Prefs, v: ReaderTypographyV2): Prefs {
+export function projectTypography(
+  p: Prefs,
+  v: ReaderTypographyV2,
+  book?: TypographyOverride,
+): Prefs {
   return {
     ...p,
-    typographyV2: v,
+    typographyV2: {
+      ...v,
+      layout: { ...v.layout, margins: projectReaderMargins(v, p.typographyV2, book) },
+    },
     fontKey: v.font.family,
     fontSizePx: v.font.size,
     lineHeight: v.paragraph.lineHeight,
@@ -59,6 +67,7 @@ export function projectTypography(p: Prefs, v: ReaderTypographyV2): Prefs {
 export function resolveTypography(global: Prefs, book?: BookTypographyOverride | null) {
   book = activeBookTypography(book ?? null);
   const v = typographyValue(global);
+  const edits = book ? bookFields(book) : undefined;
   return projectTypography(
     book
       ? {
@@ -67,7 +76,8 @@ export function resolveTypography(global: Prefs, book?: BookTypographyOverride |
           usePublisherStyles: book.usePublisherStyles ?? global.usePublisherStyles,
         }
       : global,
-    book ? mergeReaderTypography(v, bookFields(book)) : v,
+    edits ? mergeReaderTypography(v, edits) : v,
+    edits,
   );
 }
 
@@ -91,7 +101,8 @@ export function fieldValue(v: ReaderTypographyV2, field: TypographyField) {
 
 export function typographyVars(prefs: Prefs) {
   const { font, paragraph: p, layout: l, navigation: n } = typographyValue(prefs);
-  const { left, right, top, bottom } = l.margins;
+  const { left, right } = l.margins;
+  const { top, bottom } = prefs.typographyV2?.layout?.margins ?? {};
   const width = l.maxLineWidth;
   return {
     "--type-weight": font.weight,
@@ -106,8 +117,8 @@ export function typographyVars(prefs: Prefs) {
       width === "auto" ? "clamp(30em, 39em, 680px)" : width === "unlimited" ? "100%" : width + "em",
     "--type-left": left + "px",
     "--type-right": right + "px",
-    "--type-top": top + "px",
-    "--type-bottom": bottom + "px",
+    ...(top !== undefined && { "--type-top": top + "px" }),
+    ...(bottom !== undefined && { "--type-bottom": bottom + "px" }),
     "--type-speed": { fast: 0.65, standard: 1, slow: 1.55 }[n.motionSpeed],
   };
 }

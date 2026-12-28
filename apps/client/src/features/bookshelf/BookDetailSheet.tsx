@@ -37,9 +37,23 @@ export function BookDetailSheet({
       book.progressPercent > 0 ||
       book.currentChapterIndex > 0 ||
       book.completedChapterKeys.length > 0);
+  const isComic =
+    Boolean(book) &&
+    (book!.format === "CBZ" || book!.format === "ZIP" || book!.presentation === "comic");
+  const formatLabel = book
+    ? book.format === "COREADING"
+      ? book.presentation === "comic"
+        ? "共读 · 漫画"
+        : book.sourceFormat
+          ? `共读 · ${book.sourceFormat === "FIXED_EPUB" ? "固定版式" : book.sourceFormat}`
+          : "共读"
+      : book.format === "FIXED_EPUB"
+        ? "固定版式 EPUB"
+        : book.format
+    : "";
   const metadata = book
     ? ([
-        ["格式", book.format === "COREADING" ? "共读" : book.format],
+        ["格式", formatLabel],
         ["存储", book.storageMode === "link" ? "关联原文件" : "本机副本"],
         ["大小", book.fileSizeBytes > 0 ? formatBytes(book.fileSizeBytes) : "未知"],
         [
@@ -47,7 +61,7 @@ export function BookDetailSheet({
           book.isFinished
             ? "已读完"
             : started
-              ? `第 ${book.currentChapterIndex + 1} 章 · ${Math.round(book.progressPercent)}%`
+              ? `第 ${book.currentChapterIndex + 1} ${isComic ? "页" : "章"} · ${Math.round(book.progressPercent)}%`
               : "未开始阅读",
         ],
       ] as const)

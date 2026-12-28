@@ -16,6 +16,10 @@ import {
   sharedBookMetadataSchema,
   circleShareSaveInput,
   circleShareSchema,
+  readingSubmitInput,
+  readingSubmitChunkInput,
+  readingSubmitCompleteOutput,
+  readingMediaBundleInput,
   readingEssaySaveInput,
   readingSyncInput,
   readingTimeInput,
@@ -202,6 +206,7 @@ const examples: Record<MobileV3EndpointId, readonly [unknown, unknown]> = {
     { essayRef: "e" },
     { ...essay, essayRef: "e", updatedAt: grant.expiresAt, revision: 1 },
   ],
+  "POST reading/media-bundle": [{ ...book, mediaRefs: ["m"] }, new Uint8Array([1])],
   "GET reading/media": [{ ...book, mediaRef: "m" }, new Uint8Array([1])],
   "POST reading/submit": [
     {
@@ -344,13 +349,62 @@ describe("B0 mobile registry", () => {
     expect(powlshawSalonDetailOutput.safeParse({ ...tooLong, replies }).success).toBe(false);
   });
 
-  it("freezes exactly 49 primary paths / 52 operations plus logout", () => {
+  it("accepts eight book formats across seven MIME types and exactly fifty chunks", () => {
+    const max = 100 * 1024 * 1024;
+    const input = { ...Object(examples["POST reading/submit"][0]), byteLength: max };
+    for (const mimeType of [
+      "application/epub+zip",
+      "text/plain",
+      "text/markdown",
+      "application/zip",
+      "application/vnd.comicbook+zip",
+      "application/vnd.amazon.ebook",
+      "application/x-mobipocket-ebook",
+    ])
+      expect(readingSubmitInput.safeParse({ ...input, mimeType }).success).toBe(true);
+    for (const mimeType of ["application/pdf", "image/svg+xml"])
+      expect(readingSubmitInput.safeParse({ ...input, mimeType }).success).toBe(false);
+    expect(readingSubmitInput.safeParse({ ...input, byteLength: max + 1 }).success).toBe(false);
+    const chunk = {
+      ...Object(examples["POST reading/submit/chunk"][0]),
+      chunkIndex: 49,
+      totalChunks: 50,
+      bytes: new Uint8Array(2097152),
+    };
+    expect(readingSubmitChunkInput.safeParse(chunk).success).toBe(true);
+    for (const patch of [
+      { chunkIndex: 50 },
+      { totalChunks: 51 },
+      { bytes: new Uint8Array(2097153) },
+    ])
+      expect(readingSubmitChunkInput.safeParse({ ...chunk, ...patch }).success).toBe(false);
+    expect(
+      readingSubmitCompleteOutput.safeParse({
+        bookId: "b",
+        jobId: "j",
+        status: "processing",
+        processedCount: 18,
+        totalCount: 19,
+        nextCursor: 18,
+      }).success,
+    ).toBe(true);
+    const request = { bookSlug: "b", mediaRefs: Array(32).fill("r"), maxBytes: 3670016 };
+    expect(readingMediaBundleInput.safeParse(request).success).toBe(true);
+    for (const patch of [
+      { mediaRefs: [] },
+      { mediaRefs: Array(33).fill("r") },
+      { maxBytes: 3670017 },
+      { maxBytes: 65535 },
+    ])
+      expect(readingMediaBundleInput.safeParse({ ...request, ...patch }).success).toBe(false);
+  });
+  it("freezes exactly 50 primary paths / 53 operations plus logout", () => {
     const primary = MOBILE_V3_ENDPOINTS.filter((e) => e.path !== "/api/mobile/session/logout");
     expect(Object.isFrozen(MOBILE_V3_ENDPOINTS)).toBe(true);
-    expect(primary).toHaveLength(52);
-    expect(new Set(primary.map((e) => e.path)).size).toBe(49);
-    expect(MOBILE_V3_ENDPOINTS).toHaveLength(53);
-    expect(new Set(MOBILE_V3_ENDPOINTS.map((e) => e.method + " " + e.path)).size).toBe(53);
+    expect(primary).toHaveLength(53);
+    expect(new Set(primary.map((e) => e.path)).size).toBe(50);
+    expect(MOBILE_V3_ENDPOINTS).toHaveLength(54);
+    expect(new Set(MOBILE_V3_ENDPOINTS.map((e) => e.method + " " + e.path)).size).toBe(54);
     expect(MOBILE_V3_ENDPOINTS.map((e) => e.id).sort()).toEqual(Object.keys(examples).sort());
   });
   for (const entry of MOBILE_V3_ENDPOINTS) {
@@ -362,7 +416,10 @@ describe("B0 mobile registry", () => {
       expect(entry.method).toBe(entry.id.split(" ")[0]);
       expect(entry.cachePolicy).toBe("private, no-store");
       expect(entry.input.parse(input)).toEqual(input);
-      const response = entry.id === "GET reading/media" ? data : { version: "v3", ok: true, data };
+      const response =
+        entry.id === "GET reading/media" || entry.id === "POST reading/media-bundle"
+          ? data
+          : { version: "v3", ok: true, data };
       expect(entry.output.parse(response)).toEqual(response);
       expect(
         entry.output.safeParse({
@@ -379,7 +436,12 @@ describe("B0 mobile registry", () => {
       }
       if (
         entry.method !== "GET" &&
-        !["POST reading/status", "POST reading/book", "POST circle/validate"].includes(entry.id)
+        ![
+          "POST reading/media-bundle",
+          "POST reading/status",
+          "POST reading/book",
+          "POST circle/validate",
+        ].includes(entry.id)
       ) {
         expect(entry.idempotent).toBe(true);
         expect(entry.input.safeParse({ ...Object(input), operationId: undefined }).success).toBe(

@@ -18,6 +18,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/api/mobile/reading/bubbles", "required"),
     ("GET", "/api/mobile/reading/essays", "optional"),
     ("GET", "/api/mobile/reading/essays/detail", "optional"),
+    ("POST", "/api/mobile/reading/media-bundle", "required"),
     ("GET", "/api/mobile/reading/media", "required"),
     ("POST", "/api/mobile/reading/submit", "required"),
     ("POST", "/api/mobile/reading/submit/chunk", "required"),

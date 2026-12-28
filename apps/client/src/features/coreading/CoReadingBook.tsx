@@ -133,8 +133,10 @@ export function BookMetadata({
   shelf: ShelfBook | undefined;
 }) {
   const { currentChapterIndex, started } = readingPosition(book, shelf);
+  const comic = book.presentation === "comic" || shelf?.presentation === "comic";
+  const unit = comic ? "页" : "章";
   const total = book.totalChapters || shelf?.totalChapters;
-  const chapters = total ? `共 ${total} 章` : "";
+  const chapters = total ? `共 ${total} ${unit}` : "";
   const offlineReady =
     book.enrolled &&
     book.status !== "taken_down" &&
@@ -143,7 +145,7 @@ export function BookMetadata({
     shelf.offlineReady;
   const meta = [
     book.enrolled && started && total
-      ? `读至第 ${currentChapterIndex + 1} 章 / ${chapters}`
+      ? `读至第 ${currentChapterIndex + 1} ${unit} / ${chapters}`
       : chapters,
     book.enrolled && !started && "尚未开始",
     book.enrolledCount && `${book.enrolledCount} 位书友`,
@@ -227,12 +229,16 @@ export function useReadingAction(
     if (downloadState?.phase === "checking") return "正在校验…";
     if (downloadState?.phase === "chapters")
       return downloadState.totalChapters > 0
-        ? `下载正文 ${downloadState.completedChapters}/${downloadState.totalChapters} 章`
+        ? book.presentation === "comic"
+          ? `同步目录 ${downloadState.completedChapters}/${downloadState.totalChapters} 页`
+          : `下载正文 ${downloadState.completedChapters}/${downloadState.totalChapters} 章`
         : "正在下载正文…";
     if (downloadState?.phase === "committing") return "正在写入书架…";
     if (downloadState?.phase === "media") {
       if (ready) return readingPosition(book, shelf).started ? "继续阅读" : "开始阅读";
-      return "正在同步封面与插图…";
+      return downloadState.totalMedia > 0
+        ? `同步图片 ${downloadState.completedMedia}/${downloadState.totalMedia}`
+        : "正在同步封面与插图…";
     }
     if (ready) return readingPosition(book, shelf).started ? "继续阅读" : "开始阅读";
     if (book.enrolled && view.isOffline) return "联网下载后可阅读";

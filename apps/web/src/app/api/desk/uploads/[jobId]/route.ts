@@ -31,7 +31,11 @@ export async function GET(
   let progress: unknown = null;
   if (typeof row["progress_json"] === "string") {
     try {
-      progress = JSON.parse(row["progress_json"] as string);
+      const value = JSON.parse(row["progress_json"] as string);
+      if (value?.ingest) {
+        const { processedCount, totalCount } = value.ingest;
+        progress = { processedCount, totalCount, nextCursor: processedCount };
+      } else progress = value;
     } catch {
       progress = null;
     }

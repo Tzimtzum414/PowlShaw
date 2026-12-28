@@ -8,7 +8,11 @@ fn prefix(book: &str) -> String {
 
 fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
     let mut query = p.db.prepare_cached(
-        "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),kind
+        "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),kind,
+            CASE WHEN kind='comic_page' THEN 0
+                 WHEN json_valid(paragraphs_json) THEN
+                    (SELECT coalesce(sum(length(value)),0) FROM json_each(paragraphs_json))
+                 ELSE length(coalesce(html,'')) END
          FROM spine_items WHERE book_id=? ORDER BY ordinal",
     )?;
     let mut rows = query.query([book])?;
@@ -16,7 +20,7 @@ fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
     let mut comic = true;
     while let Some(row) = rows.next()? {
         comic &= row.get_ref(3)?.as_str()? == "comic_page";
-        toc.push(json!({"index":row.get::<_,u64>(0)?, "key":row.get_ref(1)?.as_str()?, "title":row.get_ref(2)?.as_str()?}));
+        toc.push(json!({"index":row.get::<_,u64>(0)?, "key":row.get_ref(1)?.as_str()?, "title":row.get_ref(2)?.as_str()?, "wordCount":row.get::<_,u64>(4)?}));
     }
     Ok((toc, comic))
 }

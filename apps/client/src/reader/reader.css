@@ -130,32 +130,71 @@ html:has(.ps-reader-root) {
   place-content: center;
   background: var(--bg-sheet);
 }
+:root,
+:root[data-platform="windows"] {
+  --ps-reader-pad-top: 24px;
+  --ps-reader-pad-top-fullscreen: 32px;
+  --ps-reader-pad-header: 36px;
+  --ps-reader-pad-bottom: 30px;
+  --ps-reader-pad-bottom-quiet: 20px;
+}
+:root[data-platform="ios"] {
+  --ps-reader-pad-top: 14px;
+  --ps-reader-pad-top-fullscreen: 14px;
+  --ps-reader-pad-header: 30px;
+  --ps-reader-pad-bottom: 24px;
+  --ps-reader-pad-bottom-quiet: 12px;
+}
+:root[data-platform="android"] {
+  --ps-reader-pad-top: 16px;
+  --ps-reader-pad-top-immersive: 22px;
+  --ps-reader-pad-header: 32px;
+  --ps-reader-pad-bottom: 26px;
+  --ps-reader-pad-bottom-quiet: 14px;
+}
+:root[data-platform="macos"] {
+  --ps-reader-pad-top: 26px;
+  --ps-reader-pad-top-fullscreen: 34px;
+  --ps-reader-pad-header: 38px;
+  --ps-reader-pad-bottom: 32px;
+  --ps-reader-pad-bottom-quiet: 22px;
+}
+:root[data-platform="linux"] {
+  --ps-reader-pad-top: 22px;
+  --ps-reader-pad-top-fullscreen: 30px;
+  --ps-reader-pad-header: 36px;
+  --ps-reader-pad-bottom: 30px;
+  --ps-reader-pad-bottom-quiet: 20px;
+}
 .reader-canvas {
   position: absolute;
   inset: 0;
+  --reader-folio-edge: max(var(--reader-margin), var(--reader-edge));
+}
+:is(.reader-canvas, .ps-work-canvas) {
+  --reader-default-top: var(--ps-reader-pad-top);
+  --reader-default-bottom: var(--ps-reader-pad-bottom-quiet);
   --reader-inset-top: calc(
-    var(--ps-safe-top, 0px) + max(60px, var(--meta-top, 0px), var(--type-top, 32px))
+    var(--ps-safe-top, 0px) + max(var(--meta-top, 0px), var(--type-top, var(--reader-default-top)))
   );
   --reader-inset-bottom: calc(
     var(--reader-bottom) +
-      min(max(var(--meta-bottom, 0px), var(--type-bottom, 30px)), max(0px, 50% - 72px))
+      max(var(--meta-bottom, 0px), var(--type-bottom, var(--reader-default-bottom)))
   );
-  --reader-folio-edge: max(var(--reader-margin), var(--reader-edge));
 }
-.reader-canvas[data-meta-visible="true"],
-.ps-work-canvas[data-meta-visible="true"] {
+:is(.reader-canvas, .ps-work-canvas)[data-chrome-hidden="true"] {
+  --reader-default-top: var(--ps-reader-pad-top-immersive, var(--ps-reader-pad-top-fullscreen));
+}
+:is(.reader-canvas, .ps-work-canvas)[data-meta-visible="true"] {
+  --reader-default-top: var(--ps-reader-pad-header);
   --meta-top: 28px;
-  --meta-bottom: 26px;
 }
-.reader-canvas[data-reader-ready="true"] {
-  --reader-finis-h: 44px;
-  --reader-vertical-bubble-h: 0px;
+:is(.reader-canvas, .ps-work-canvas)[data-folio-visible="true"] {
+  --reader-default-bottom: var(--ps-reader-pad-bottom);
+  --meta-bottom: 22px;
 }
 .reader-canvas[data-reader-ready="true"] .reader-frame {
-  bottom: calc(
-    max(var(--reader-inset-bottom), calc(var(--reader-bottom) + var(--reader-finis-h))) +
-      var(--reader-vertical-bubble-h)
-  );
+  bottom: calc(var(--reader-inset-bottom) + var(--reader-vertical-bubble-h, 0px));
 }
 .reader-frame {
   position: absolute;
@@ -626,12 +665,13 @@ html:has(.ps-reader-root) {
   pointer-events: auto;
 }
 .reader-finis button {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
   min-width: 44px;
-  min-height: 44px;
+  height: 26px;
   max-width: 55%;
   padding: 0;
   background-color: var(--ps-surface-mist);
@@ -663,7 +703,9 @@ html:has(.ps-reader-root) {
   top: var(--ps-safe-top, 0px);
   left: calc(var(--reader-left) + max(var(--reader-margin), 16px));
   right: calc(var(--reader-right) + max(var(--reader-margin), 16px));
-  height: 28px;
+  box-sizing: border-box;
+  height: 24px;
+  padding-top: 2px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -685,7 +727,10 @@ html:has(.ps-reader-root) {
   justify-content: flex-end;
   top: auto;
   bottom: var(--reader-bottom);
-  height: 44px;
+  height: 22px;
+  padding-top: 0;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
 }
 .reader-turn-sheet {
   position: absolute;
@@ -978,6 +1023,9 @@ html:has(.ps-reader-root) {
   padding-inline: 12px;
   font: 500 13px/1.5 var(--font-ui);
   cursor: pointer;
+}
+.ps-reader-root:has(.reader-finis[data-visible="true"]) > .reader-back {
+  bottom: calc(var(--reader-bottom) + 48px);
 }
 .ps-reader-root:has(.reader-finis[data-visible="true"] .reader-chapter-notes) > .reader-back {
   left: 50%;
@@ -1464,9 +1512,14 @@ html:has(.ps-reader-root) {
   }
 }
 @media (pointer: coarse) {
+  .reader-finis button::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    min-height: 44px;
+  }
   .reader-chip,
   .reader-figure,
-  .reader-finis button,
   .reader-field,
   .reader-rest-setting select {
     min-width: 44px;

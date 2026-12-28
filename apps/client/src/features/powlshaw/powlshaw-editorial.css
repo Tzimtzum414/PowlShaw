@@ -291,9 +291,9 @@
 }
 .ps-work-frame {
   position: absolute;
-  inset: calc(var(--ps-safe-top) + max(52px, var(--meta-top, 0px), var(--type-top)))
+  inset: var(--reader-inset-top)
     calc(var(--ps-safe-right) + min(var(--type-right), max(0px, 50% - 80px)))
-    calc(var(--ps-safe-bottom) + min(max(44px, var(--type-bottom)), max(0px, 50% - 72px)))
+    var(--reader-inset-bottom)
     calc(var(--ps-safe-left) + min(var(--type-left), max(0px, 50% - 80px)));
   max-width: var(--type-width);
   margin-inline: auto;
@@ -520,20 +520,7 @@
   gap: 4px;
   min-height: 52px;
 }
-.ps-leaf-meta {
-  position: absolute;
-  inset: var(--ps-safe-top) var(--leaf-margin) var(--ps-safe-bottom);
-  pointer-events: none;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  color: var(--ink-muted);
-  padding-block: 4px;
-}
-.ps-leaf-meta .ps-tabular {
-  align-self: flex-end;
-  margin-top: auto;
-}
+
 .ps-work-list {
   max-width: 650px;
   margin-inline: auto;
@@ -1503,11 +1490,10 @@
   }
 }
 .ps-library-surface {
-  --reader-folio-edge: var(--leaf-margin, 20px);
+  --reader-margin: var(--leaf-margin, 20px);
+  --reader-folio-edge: var(--reader-margin);
 }
-.ps-leaf-meta .ps-tabular {
-  line-height: 36px;
-}
+
 .ps-work-canvas .ps-work-frame[data-spread] {
   max-width: max(min(84em, 1380px), calc(36em + var(--leaf-gap)));
 }

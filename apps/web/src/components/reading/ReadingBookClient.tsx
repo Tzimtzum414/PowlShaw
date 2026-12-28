@@ -101,6 +101,8 @@ export function ReadingBookClient({
 
   const myEnrollment = matrix?.myEnrollment ?? null;
   const isEnrolled = myEnrollment !== null;
+  const pagedBook =
+    overview.book.presentation === "comic" || overview.book.presentation === "fixed";
   const hasChapters = overview.totalChapters > 0;
   const resumeChapterIndex = (() => {
     if (!hasChapters) return 1;
@@ -208,8 +210,19 @@ export function ReadingBookClient({
       <section className="border border-[var(--border-hair)] border-t-2 border-t-[var(--accent-vermilion)] bg-[var(--bg-sheet)] px-6 py-7 sm:px-9 sm:py-9">
         <div className="flex flex-wrap items-center gap-3">
           <Stamp>{statusLabel(catalog, overview.book.status)}</Stamp>
+          {overview.book.sourceFormat && (
+            <Stamp>
+              {overview.book.presentation === "fixed"
+                ? p5.fixedTag
+                : overview.book.presentation === "comic"
+                  ? p5.comicTag + " · " + overview.book.sourceFormat
+                  : overview.book.sourceFormat}
+            </Stamp>
+          )}
           <span className="font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
-            {formatSiteCopy(p5.chaptersCountTemplate, { count: overview.totalChapters })}
+            {formatSiteCopy(pagedBook ? p5.pagesCountTemplate : p5.chaptersCountTemplate, {
+              count: overview.totalChapters,
+            })}
           </span>
         </div>
 

@@ -8,7 +8,7 @@ import { authorizeUploadTarget } from "../../../../../server/uploads/authorize";
 import { getUploadJob } from "../../../../../server/uploads/lease";
 import { processUploadJob } from "../../../../../server/uploads/pipeline";
 
-/** 01 §4 R4 — commit returns 202 immediately; processing runs after the response. */
+/** Reading imports run one bounded step per request. Other jobs retain background processing. */
 export async function POST(request: Request): Promise<Response> {
   const handle = await getDatabase();
   const actor = await resolveActor(handle.client, request);
@@ -28,6 +28,8 @@ export async function POST(request: Request): Promise<Response> {
   if (job.uploaderUserId !== actor.id && actor.role !== "admin") {
     return privateJson({ error: "forbidden" }, 403);
   }
+  if (job.status === "committed" && job.purpose === "reading_book")
+    return privateJson({ jobId, status: job.status });
   if (job.status === "committed" || job.status === "failed") {
     return privateJson({ error: "already_terminal", status: job.status }, 409);
   }
@@ -49,11 +51,36 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const storage = getStorageProvider();
-  const run = async (): Promise<void> => {
-    const outcome = await processUploadJob(jobId, { client: handle.client, storage });
-    if (outcome.status === "committed" && job.purpose === "reading_book") {
-      await drainPendingTagQueue();
+  if (job.purpose === "reading_book") {
+    const totalChunks = body["totalChunks"],
+      cursor = body["cursor"];
+    if (
+      (totalChunks !== undefined &&
+        (!Number.isSafeInteger(totalChunks) ||
+          Number(totalChunks) < 1 ||
+          Number(totalChunks) > 50)) ||
+      (cursor !== undefined && (!Number.isSafeInteger(cursor) || Number(cursor) < 0))
+    )
+      return privateJson({ error: "invalid_request" }, 400);
+    const result = await processUploadJob(jobId, {
+      client: handle.client,
+      storage,
+      totalChunks: totalChunks as number | undefined,
+      cursor: cursor as number | undefined,
+    });
+    if (result.status === "committed") {
+      after(async () => {
+        await drainPendingTagQueue();
+      });
+      return privateJson({ jobId, status: result.status });
     }
+    if (result.status === "processing") return privateJson(result, 202);
+    if (result.status === "incomplete") return privateJson(result, 400);
+    if (result.status === "failed") return privateJson(result, 422);
+    return privateJson({ error: "busy" }, 409);
+  }
+  const run = async (): Promise<void> => {
+    await processUploadJob(jobId, { client: handle.client, storage });
   };
   try {
     after(run);

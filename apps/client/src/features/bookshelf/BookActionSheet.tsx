@@ -34,7 +34,14 @@ const rowProps = {
 export function isCoReadingSubmissionEligible(book: ShelfBook) {
   return (
     book.origin !== "coreading" &&
-    (book.format === "EPUB" || book.format === "TXT" || book.format === "MD")
+    (book.format === "EPUB" ||
+      book.format === "FIXED_EPUB" ||
+      book.format === "TXT" ||
+      book.format === "MD" ||
+      book.format === "CBZ" ||
+      book.format === "ZIP" ||
+      book.format === "MOBI" ||
+      book.format === "AZW3")
   );
 }
 
@@ -186,7 +193,7 @@ export function BookActions({
       </AsyncActionButton>
       {showCoReadingFormatHint ? (
         <p className="ps-ui-label m-0 px-3 pt-2.5 pb-1 text-[12px] leading-relaxed text-[var(--ink-muted)]">
-          仅 EPUB、TXT、MD 本地书可发起共读
+          当前格式不支持发起共读
         </p>
       ) : null}
     </fieldset>

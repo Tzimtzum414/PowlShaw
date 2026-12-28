@@ -8,6 +8,13 @@ import {
   measureReaderSpread,
   readerColumns,
 } from "@/reader/readerAnchor";
+import {
+  layoutFingerprint,
+  measureWorkPages,
+  pageNumbers,
+  scrollLeaves,
+  type BookPages,
+} from "@/reader/book-pages";
 import { savePlace } from "./libraryHistory";
 import { createPageMotion, offset, type PageMotion } from "@/reader/pageMotion";
 
@@ -34,6 +41,14 @@ export function useLibraryPages(
   const restoredOffset = useRef<number | null>(null);
   const [ratio, setRatio] = useState(initialRatio);
   const [pages, setPages] = useState(1);
+  const [measurement, setMeasurement] = useState<{ pages: BookPages; spread: boolean }>();
+  const measurePages = useEffectEvent((viewport: HTMLElement, spread: boolean, leaves: number) => {
+    if (work)
+      setMeasurement({
+        pages: measureWorkPages(work, layoutFingerprint(viewport, prefs, spread), leaves),
+        spread,
+      });
+  });
   const vertical = prefs.writingDirection === "vertical-rl";
   const paged = !vertical && prefs.pageTurnMode !== "scroll";
   const layout = { vertical, paged };
@@ -106,6 +121,12 @@ export function useLibraryPages(
       total = count;
       content.dispatchEvent(new Event("ps-reader-layout"));
       setPages(count);
+      const leaves = !paged
+        ? scrollLeaves(viewport, vertical)
+        : spread
+          ? Math.ceil((content.scrollWidth + gap - 2) / ((content.clientWidth + gap) / 2))
+          : count;
+      measurePages(viewport, spread, leaves);
       pageRatio.current = null;
       if (paged) {
         restoredOffset.current = null;
@@ -281,6 +302,14 @@ export function useLibraryPages(
     ratio,
     getRatio,
     pages,
+    folio:
+      measurement &&
+      pageNumbers(
+        measurement.pages,
+        Math.round(ratio * (pages - 1)),
+        measurement.spread,
+        paged ? undefined : ratio,
+      ),
     layout,
     seek,
     jump(range: Range) {

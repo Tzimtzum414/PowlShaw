@@ -36,6 +36,8 @@ try {
         { family: "Arial", fullName: "Arial", style: "Regular", postscriptName: "Arial" },
       ];
       const put = (k, v) => localStorage.setItem("ps_v3_" + k, JSON.stringify(v));
+      if (!localStorage.getItem("ps_v3_reader_folio"))
+        localStorage.setItem("ps_v3_reader_folio", "on");
       if (localStorage.ps_v3_books) return;
       put("appearance", {
         themePreference: width === 360 ? "dark" : "light",
@@ -178,6 +180,13 @@ try {
       });
     }
     await button("阅读显示与操作").click();
+    const folio = page.getByRole("group", { name: "页码显示" });
+    assert.equal(
+      await folio.getByRole("button", { name: "全书" }).getAttribute("aria-pressed"),
+      "true",
+    );
+    assert.equal(await page.evaluate(() => localStorage.getItem("ps_v3_reader_folio")), "book");
+    await folio.getByRole("button", { name: "本章" }).click();
     const focus = page.getByRole("group", { name: "当前段引导" });
     assert.equal(
       await focus.getByRole("button", { name: "关闭" }).getAttribute("aria-pressed"),
@@ -205,9 +214,22 @@ try {
     await button("排版").click();
     await button(width < 640 ? "详细排版" : "页边距与栏距").click();
     await page.getByRole("switch", { name: "左右联动" }).click();
+    await edit("上页边距 px", "32");
+    await edit("下页边距 px", "0");
+    const frameInsets = () =>
+      page.locator(".reader-frame").evaluate((el) => {
+        const style = getComputedStyle(el);
+        return [style.top, style.bottom];
+      });
+    assert.deepEqual(await frameInsets(), ["32px", "22px"]);
     await edit("左页边距 px", "160");
     assert.equal(await numeric("右页边距").textContent(), "160");
     await button("重置页边距组").click();
+    assert.deepEqual(await frameInsets(), [
+      (await numeric("上页边距").textContent()) + "px",
+      (await numeric("下页边距").textContent()) + "px",
+    ]);
+    assert.equal(await page.evaluate(() => localStorage.getItem("ps_v3_reader_folio")), "chapter");
     assert.equal(await numeric("右页边距").textContent(), "26");
     await page.getByRole("switch", { name: "左右联动" }).click();
     const chooseGroup = async (name) => {

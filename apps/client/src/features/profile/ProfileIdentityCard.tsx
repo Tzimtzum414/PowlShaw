@@ -81,15 +81,8 @@ export function ProfileIdentityCard({
             <MoonWindowAvatar guest={true} name="" size={58} />
           )}
           <span className="min-w-0 flex-1">
-            <span className="flex items-baseline gap-2.5">
-              <span className="ps-display-title min-w-0 truncate text-[21px] leading-tight tracking-[0.01em] sm:text-[23px]">
-                {account ? accountName : "本机书架"}
-              </span>
-              {account && (
-                <span className="profile-hint shrink-0 text-[12px] text-[var(--ink-muted)]">
-                  破晓成员
-                </span>
-              )}
+            <span className="ps-display-title block truncate text-[21px] leading-tight tracking-[0.01em] sm:text-[23px]">
+              {account ? accountName : "本机书架"}
             </span>
             <span className="ps-marginalia mt-1 line-clamp-2 block text-[13.5px] leading-snug text-[var(--ink-secondary)]">
               {account

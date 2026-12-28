@@ -17,6 +17,8 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
+mod comic_upload;
+mod media_bundle;
 mod refresh;
 pub(crate) use refresh::refresh_later;
 
@@ -2150,6 +2152,14 @@ fn save_resume_chapter(dir: &Path, chapter: &V) -> Result<()> {
     write_resume_json(&dir.join(format!("ch-{index}.json")), chapter)
 }
 
+fn inherit_reading_metadata(chapter: &mut V, page: &V) {
+    for field in ["sourceFormat", "presentation"] {
+        if chapter[field].is_null() && page[field].is_string() {
+            chapter[field] = page[field].clone();
+        }
+    }
+}
+
 fn fetch_bundle_text(
     api: &ApiClient,
     stage: &DownloadStage,
@@ -2181,15 +2191,17 @@ fn fetch_bundle_text(
             Duration::from_secs(20),
             4 << 20,
         )?;
-        ensure!(page["kind"] == "bundle" && page["bookRef"].is_string());
+        ensure!(page["kind"] == "bundle" && page["bookRef"] == stage.book);
         ensure!(page["contentRevision"] == revision);
         let rows = page["chapters"].take();
         let rows = rows.as_array().context("bundle chapters")?;
         ensure!(!rows.is_empty() && rows.len() <= 100);
         for chapter in rows {
             ensure!(chapter["chapterIndex"] == from);
-            save_resume_chapter(dir, chapter)?;
-            chapters.push(chapter.clone());
+            let mut chapter = chapter.clone();
+            inherit_reading_metadata(&mut chapter, &page);
+            save_resume_chapter(dir, &chapter)?;
+            chapters.push(chapter);
             from += 1;
             let _ = update_download_progress(
                 app,
@@ -2238,7 +2250,7 @@ fn fetch_legacy_text(
             if index <= chapters.len() as u64 {
                 continue;
             }
-            let chapter = request_with_timeout(
+            let mut chapter = request_with_timeout(
                 api,
                 "POST",
                 "reading/book",
@@ -2246,7 +2258,13 @@ fn fetch_legacy_text(
                 Duration::from_secs(20),
                 4 << 20,
             )?;
-            ensure!(chapter["contentRevision"] == revision);
+            ensure!(
+                chapter["contentRevision"] == revision
+                    && chapter["bookRef"] == stage.book
+                    && manifest["bookRef"] == stage.book
+                    && manifest["contentRevision"] == revision
+            );
+            inherit_reading_metadata(&mut chapter, &manifest);
             save_resume_chapter(dir, &chapter)?;
             chapters.push(chapter);
             let _ = update_download_progress(
@@ -2331,145 +2349,18 @@ fn fatal_media_code(error: &anyhow::Error) -> Option<&'static str> {
     })
 }
 
-fn download_media_file(
-    api: &ApiClient,
-    stage: &DownloadStage,
-    dir: &Path,
-    slug: &str,
-    job: MediaJob,
-) -> Result<Option<MediaArtifact>> {
-    let key = media_key(&job.media_ref);
-    let path = dir.join(format!("media-{key}.bin"));
-    let metadata = dir.join(format!("media-{key}.json"));
-    if path.is_file()
-        && let Ok(raw) = std::fs::read(&metadata)
-        && let Ok(meta) = serde_json::from_slice::<V>(&raw)
-        && meta["mediaRef"] == job.media_ref
-    {
-        return Ok(Some(MediaArtifact {
-            job,
-            path,
-            mime: text(&meta, "mime")?.to_owned(),
-            len: meta["length"].as_u64().context("media length")? as usize,
-            digest: text(&meta, "digest")?.to_owned(),
-        }));
-    }
-    for delay in [0, 250, 750] {
-        if delay > 0 {
-            std::thread::sleep(Duration::from_millis(delay));
-        }
-        stage.check()?;
-        let result = (|| -> Result<MediaArtifact> {
-            let response = api
-                .request("GET", "/api/mobile/reading/media")?
-                .timeout(Duration::from_secs(15))
-                .query(&[("bookSlug", slug), ("mediaRef", job.media_ref.as_str())])
-                .send()
-                .map_err(reqwest::Error::without_url)?;
-            let mut response = checked_response(response)?;
-            let mime = response
-                .headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .context("mime")?
-                .to_owned();
-            ensure!(matches!(
-                mime.as_str(),
-                "image/png" | "image/gif" | "image/jpeg" | "image/webp"
-            ));
-            let mut bytes = Vec::new();
-            stage.copy(&mut response, &mut bytes, 32 << 20)?;
-            ensure!(!bytes.is_empty());
-            let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes));
-            let temp = dir.join(format!("media-{key}.part"));
-            std::fs::write(&temp, &bytes)?;
-            std::fs::rename(&temp, &path)?;
-            write_resume_json(
-                &metadata,
-                &json!({"mediaRef":job.media_ref,"mime":mime,"length":bytes.len(),"digest":digest}),
-            )?;
-            Ok(MediaArtifact {
-                job: job.clone(),
-                path: path.clone(),
-                mime,
-                len: bytes.len(),
-                digest,
-            })
-        })();
-        match result {
-            Ok(artifact) => return Ok(Some(artifact)),
-            Err(error) if fatal_media_code(&error).is_some() => return Err(error),
-            Err(error) if transient_download_error(&error) && delay != 750 => continue,
-            Err(_) => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
 fn run_media_workers(
     app: &AppHandle,
     owner: &SharedAccess,
-    stage: Arc<DownloadStage>,
-    apis: Vec<ApiClient>,
+    stage: &DownloadStage,
+    api: &ApiClient,
     dir: &Path,
     slug: &str,
     jobs: Vec<MediaJob>,
 ) -> Result<Vec<MediaArtifact>> {
-    let workers = apis.len().min(jobs.len()).min(4);
-    ensure!(workers > 0);
-    let mut buckets = vec![Vec::new(); workers];
-    for (index, job) in jobs.into_iter().enumerate() {
-        buckets[index % workers].push(job);
-    }
-    let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        for (api, bucket) in apis.into_iter().zip(buckets) {
-            let sender = sender.clone();
-            let abort = abort.clone();
-            let owner = owner.clone();
-            let stage = stage.clone();
-            let app = app.clone();
-            let dir = dir.to_owned();
-            let slug = slug.to_owned();
-            scope.spawn(move || {
-                for job in bucket {
-                    if abort.load(SeqCst) {
-                        break;
-                    }
-                    let result = download_media_file(&api, &stage, &dir, &slug, job);
-                    match result {
-                        Ok(artifact) => {
-                            let _ = increment_download_media(&app, &owner, &stage.book);
-                            let _ = sender.send((artifact, None::<String>));
-                        }
-                        Err(error) => {
-                            if let Some(code) = fatal_media_code(&error) {
-                                abort.store(true, SeqCst);
-                                let _ = sender.send((None, Some(code.to_owned())));
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    drop(sender);
-    let mut artifacts = Vec::new();
-    let mut fatal = None;
-    for (artifact, error) in receiver {
-        if let Some(code) = error {
-            fatal = Some(code);
-        }
-        if let Some(artifact) = artifact {
-            artifacts.push(artifact);
-        }
-    }
-    if let Some(code) = fatal {
-        return Err(ApiError(code).into());
-    }
-    Ok(artifacts)
+    media_bundle::fetch(api, stage, dir, slug, jobs, || {
+        increment_download_media(app, owner, &stage.book)
+    })
 }
 
 fn purge_revoked_download(
@@ -2536,6 +2427,11 @@ fn install_media(
         &account.db,
         rusqlite::TransactionBehavior::Immediate,
     )?;
+    tx.execute("INSERT OR IGNORE INTO pending_unlinks(book_id,relative_path) SELECT book_id,relative_path FROM assets WHERE book_id=? AND kind='illustration'",[&reference])?;
+    tx.execute(
+        "DELETE FROM assets WHERE book_id=? AND kind='illustration'",
+        [&reference],
+    )?;
     for artifact in &artifacts {
         if let Some(chapter) = artifact.job.chapter {
             stage.check()?;
@@ -2543,7 +2439,9 @@ fn install_media(
                 "{}-{}-{}",
                 stage.prefix, chapter, artifact.job.image_index
             ));
-            std::fs::copy(&artifact.path, &destination)?;
+            if std::fs::hard_link(&artifact.path, &destination).is_err() {
+                std::fs::copy(&artifact.path, &destination)?;
+            }
             let relative = format!(
                 "reading/{}",
                 destination
@@ -2552,13 +2450,22 @@ fn install_media(
                     .context("media path")?
             );
             let spine = format!("{reference}-{}", chapter.saturating_sub(1));
+            let asset_id = id();
             tx.execute(
                 "INSERT INTO assets(id,book_id,kind,relative_path,size,digest,mime,state,canonical_chapter_slug,origin)
                  VALUES(?,?,'illustration',?,?,?,?,'ready',?,?)",
-                params![id(), reference, relative, artifact.len, artifact.digest, artifact.mime, spine, format!("{:08}", artifact.job.image_index)],
+                params![asset_id, reference, relative, artifact.len, artifact.digest, artifact.mime, spine, format!("{:08}", artifact.job.image_index)],
+            )?;
+            tx.execute(
+                "UPDATE spine_items SET asset_id=? WHERE id=? AND book_id=? AND kind='comic_page'",
+                params![asset_id, spine, reference],
             )?;
         }
     }
+    tx.execute(
+        "UPDATE local_books SET availability='ready' WHERE id=?",
+        [&reference],
+    )?;
     for variant in &variants {
         variant.save(&tx, &reference)?;
     }
@@ -2674,14 +2581,29 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
             Err(error) => return Err(error),
         };
         let mut size = 0usize;
-        let mut media_refs = Vec::new();
+        ensure!(!chapters.is_empty());
+        let metadata = |field: &str| {
+            info[field]
+                .as_str()
+                .or_else(|| chapters.iter().find_map(|ch| ch[field].as_str()))
+        };
+        let source_format = metadata("sourceFormat").unwrap_or("COREADING");
+        let presentation = metadata("presentation").unwrap_or(match source_format {
+            "ZIP" | "CBZ" => "comic",
+            "FIXED_EPUB" => "fixed",
+            _ => "prose",
+        });
+        let comic = presentation == "comic";
+        let text_ready = presentation == "prose";
         for chapter in &chapters {
             let html = co_reading_html(chapter)?;
             size = size.checked_add(html.len()).context("book too large")?;
             ensure!(size <= ps_importer::MAX as usize);
-            for media in chapter["mediaRefs"].as_array().context("media")? {
-                media_refs.push(media.as_str().context("media ref")?.to_owned());
-            }
+            let refs = chapter["mediaRefs"].as_array().context("media")?;
+            ensure!(
+                refs.iter().all(V::is_string) && (!comic || refs.len() == 1),
+                "invalid page media"
+            );
         }
         update_download_progress(
             app,
@@ -2709,49 +2631,58 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
             None,
             None,
         )?;
-        let p = c.account.as_mut().context("account")?;
-        ps_db::normalize_legacy_reading_refs(&p.db)?;
-        let tx =
-            rusqlite::Transaction::new_unchecked(&p.db, rusqlite::TransactionBehavior::Immediate)?;
-        ensure!(!p.is_book_denied(&reference)?);
-        ensure!(!tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM local_books WHERE id=? AND (source_kind<>'reading_book' OR remote_revision>?))",
-            params![reference, revision],
-            |row| row.get::<_, bool>(0),
-        )?);
-        tx.execute(
-            "INSERT INTO local_books(id,source_kind,remote_ref,stable_identity,title,author,format,content_revision,remote_revision,created_at,slug,enrolled,status,availability,file_size_bytes)
-             VALUES(?1,'reading_book',?1,?2,?3,?4,'COREADING',?5,?5,unixepoch()*1000,?6,1,?7,'ready',?8)
-             ON CONFLICT(id) DO UPDATE SET remote_ref=excluded.remote_ref,remote_revision=excluded.remote_revision,title=excluded.title,author=excluded.author,slug=excluded.slug,enrolled=1,status=excluded.status,availability='ready',content_revision=excluded.content_revision,file_size_bytes=excluded.file_size_bytes",
-            params![reference, format!("reading:{slug}"), text(&info, "title")?, text(&info, "author")?, revision, slug, live.status, size],
-        )?;
-        tx.execute("DELETE FROM spine_items WHERE book_id=?", [&reference])?;
-        tx.execute(
-            "DELETE FROM chapter_fts WHERE rowid IN (SELECT id FROM chapter_fts_content WHERE c0=?)",
-            [&reference],
-        )?;
-        tx.execute(
-            "UPDATE local_books SET description=? WHERE id=?",
-            params![info["description"].as_str(), reference],
-        )?;
-        for (ordinal, chapter) in chapters.iter().enumerate() {
-            started.check()?;
-            let html = co_reading_html(chapter)?;
-            let lines = reader::plain(&html);
-            let title = text(chapter, "title")?;
-            tx.execute(
-                "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,fts_rowid,html,paragraphs_json) VALUES(?1,?2,?3,'chapter',?4,?1,?1,?3+1,?5,?6)",
-                params![format!("{reference}-{ordinal}"), reference, ordinal, title, html, serde_json::to_string(&lines)?],
-            )?;
-            ps_db::index_chapter(&tx, &reference, ordinal, &lines)?;
-        }
         {
-            let mut gate = owner.lock().unwrap();
-            started.validate(&gate)?;
-            ensure!(c.epoch.load(SeqCst) == generation);
-            tx.commit()?;
-            gate.revisions.insert(reference.clone(), revision);
-            c.host.authorize_after_reconciliation(&reference);
+            let p = c.account.as_mut().context("account")?;
+            ps_db::normalize_legacy_reading_refs(&p.db)?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                &p.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            ensure!(!p.is_book_denied(&reference)?);
+            ensure!(!tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_books WHERE id=? AND (source_kind<>'reading_book' OR remote_revision>?))",
+                params![reference, revision],
+                |row| row.get::<_, bool>(0),
+            )?);
+            tx.execute(
+                "INSERT INTO local_books(id,source_kind,remote_ref,stable_identity,title,author,format,content_revision,remote_revision,created_at,slug,enrolled,status,availability,file_size_bytes)
+                 VALUES(?1,'reading_book',?1,?2,?3,?4,?9,?5,?5,unixepoch()*1000,?6,1,?7,?10,?8)
+                 ON CONFLICT(id) DO UPDATE SET remote_ref=excluded.remote_ref,remote_revision=excluded.remote_revision,title=excluded.title,author=excluded.author,slug=excluded.slug,enrolled=1,status=excluded.status,format=excluded.format,availability=excluded.availability,content_revision=excluded.content_revision,file_size_bytes=excluded.file_size_bytes",
+                params![reference, format!("reading:{slug}"), text(&info, "title")?, text(&info, "author")?, revision, slug, live.status, size,source_format,if text_ready {"ready"} else {"downloading"}],
+            )?;
+            tx.execute(
+                "INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('book',?1,'reading_presentation',?2)
+                ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET value_json=excluded.value_json",
+                params![reference,serde_json::to_string(presentation)?],
+            )?;
+            tx.execute("DELETE FROM spine_items WHERE book_id=?", [&reference])?;
+            tx.execute(
+                "DELETE FROM chapter_fts WHERE rowid IN (SELECT id FROM chapter_fts_content WHERE c0=?)",
+                [&reference],
+            )?;
+            tx.execute(
+                "UPDATE local_books SET description=? WHERE id=?",
+                params![info["description"].as_str(), reference],
+            )?;
+            for (ordinal, chapter) in chapters.iter().enumerate() {
+                started.check()?;
+                let html = co_reading_html(chapter)?;
+                let lines = reader::plain(&html);
+                let title = text(chapter, "title")?;
+                tx.execute(
+                    "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,fts_rowid,html,paragraphs_json) VALUES(?1,?2,?3,?7,?4,?1,?1,?3+1,?5,?6)",
+                    params![format!("{reference}-{ordinal}"), reference, ordinal, title, html, serde_json::to_string(&lines)?, if comic {"comic_page"} else {"chapter"}],
+                )?;
+                ps_db::index_chapter(&tx, &reference, ordinal, &lines)?;
+            }
+            {
+                let mut gate = owner.lock().unwrap();
+                started.validate(&gate)?;
+                ensure!(c.epoch.load(SeqCst) == generation);
+                tx.commit()?;
+                gate.revisions.insert(reference.clone(), revision);
+                c.host.authorize_after_reconciliation(&reference);
+            }
         }
         c.watch_download(app, grant, ids.clone());
         let mut jobs = Vec::new();
@@ -2789,6 +2720,13 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
             first.cover = true;
         }
         let total_media = jobs.len() as u64;
+        let text_ready = text_ready || jobs.is_empty();
+        if jobs.is_empty() {
+            c.account.as_ref().context("account")?.db.execute(
+                "UPDATE local_books SET availability='ready' WHERE id=?",
+                [&reference],
+            )?;
+        }
         set_download_media_total(app, &owner, &reference, total_media)?;
         update_download_progress(
             app,
@@ -2797,7 +2735,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
             Some(if jobs.is_empty() { "ready" } else { "media" }),
             Some(total),
             None,
-            Some(true),
+            Some(text_ready),
             Some(None),
         )?;
         if jobs.is_empty() {
@@ -2806,11 +2744,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
             refresh_later(app, &owner, true);
             return Ok(json!({"status":"ready","textReady":true}));
         }
-        let worker_count = jobs.len().min(4);
-        let mut apis = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            apis.push(c.api()?);
-        }
+        let media_api = c.api()?;
         let stage_for_worker = started.clone();
         let owner_for_worker = owner.clone();
         let app_for_worker = app.clone();
@@ -2824,8 +2758,8 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
             let result = run_media_workers(
                 &app_for_worker,
                 &owner_for_worker,
-                stage_for_worker.clone(),
-                apis,
+                &stage_for_worker,
+                &media_api,
                 &resume,
                 &slug_for_worker,
                 jobs,
@@ -2851,7 +2785,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                             Some("error"),
                             None,
                             None,
-                            Some(true),
+                            Some(text_ready),
                             Some(Some(download_error(error).to_string())),
                         );
                         stage_for_worker.finish();
@@ -2878,7 +2812,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                             Some("error"),
                             None,
                             None,
-                            Some(true),
+                            Some(text_ready),
                             Some(Some(code)),
                         );
                     }
@@ -2886,7 +2820,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                 }
             }
         });
-        Ok(json!({"status":"ready","textReady":true,"phase":"media"}))
+        Ok(json!({"status":"in_progress","textReady":text_ready,"phase":"media"}))
     })();
     match result {
         Ok(value) => Ok(value),
@@ -3125,6 +3059,8 @@ impl PublicList {
                         "bubbleCount",
                         "essayCount",
                         "chapterCount",
+                        "sourceFormat",
+                        "presentation",
                         "submittedByLabel",
                     ],
                 )
@@ -3409,6 +3345,7 @@ fn cache_only_result(c: &Client, name: &str, args: &V) -> Result<Option<V>> {
                     "coverAspectRatio":lobby_cover_ratio(&book, shelf),
                     "status":if book["status"]=="concluded"{"concluded"}else{"active"},
                     "isRecruiting":book["status"]=="recruiting",
+                    "sourceFormat":book["sourceFormat"],"presentation":book["presentation"],
                     "submittedByLabel":book["submittedByLabel"],
                     "canWithdraw":false,
                     "softDeleted":book["softDeleted"],
@@ -3805,7 +3742,7 @@ fn feed(origin: &str, v: &V) -> V {
     item
 }
 
-const MAX_MEMBER_SUBMIT_BYTES: usize = 25 * 1024 * 1024;
+const MAX_MEMBER_SUBMIT_BYTES: usize = 100 * 1024 * 1024;
 const DEFAULT_MEMBER_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -3836,10 +3773,13 @@ fn send_chunk_with_retry(
     chunk_index: usize,
     total_chunks: usize,
     chunk: &[u8],
-    chunk_sha256: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 0..5 {
+    let chunk_sha256 = sha256_hex(chunk);
+    for attempt in 0..=5 {
+        if cancelled.load(SeqCst) {
+            return Ok(());
+        }
         let res = (|| -> Result<()> {
             let req = api
                 .request("POST", "/api/mobile/reading/submit/chunk")?
@@ -3856,22 +3796,123 @@ fn send_chunk_with_retry(
                 .body(chunk.to_vec())
                 .send()
                 .map_err(reqwest::Error::without_url)?;
-            let _ = response(req)?;
+            let ack = response(req)?;
+            ensure!(
+                ack["jobId"] == job_id
+                    && ack["chunkIndex"] == chunk_index
+                    && ack["receivedBytes"] == chunk.len()
+                    && ack["sha256"] == chunk_sha256,
+                "invalid chunk receipt"
+            );
             Ok(())
         })();
         match res {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if attempt < 4 && session_transient(&err) {
-                    std::thread::sleep(retry_backoff(attempt, &err));
-                    last_err = Some(err);
+                if attempt < 5 && !session_denied(&err) && session_transient(&err) {
+                    let delay = retry_backoff(attempt, &err);
+                    for _ in 0..delay.as_millis().div_ceil(100) {
+                        if cancelled.load(SeqCst) {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     continue;
                 }
                 return Err(err);
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::Error::new(ApiError("upload_failed".into()))))
+    unreachable!()
+}
+
+fn upload_chunks(
+    bytes: &[u8],
+    chunk_size: usize,
+    send: impl Fn(usize, &[u8], &std::sync::atomic::AtomicBool) -> Result<()> + Sync,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let chunks = bytes.len().div_ceil(chunk_size);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..chunks.min(3) {
+            let (tx, send, next, cancelled) = (tx.clone(), &send, &next, &cancelled);
+            scope.spawn(move || {
+                while !cancelled.load(SeqCst) {
+                    let i = next.fetch_add(1, SeqCst);
+                    if i >= chunks {
+                        break;
+                    }
+                    let chunk = &bytes[i * chunk_size..bytes.len().min((i + 1) * chunk_size)];
+                    if let Err(error) = send(i, chunk, cancelled) {
+                        cancelled.store(true, SeqCst);
+                        let _ = tx.send(Err(error));
+                        break;
+                    }
+                    if !cancelled.load(SeqCst) {
+                        let _ = tx.send(Ok(chunk.len()));
+                    }
+                }
+            });
+        }
+        drop(tx);
+        // Serialize progress even when chunks finish out of order.
+        let mut uploaded = 0;
+        for (index, result) in rx.into_iter().enumerate() {
+            uploaded += result?;
+            progress(uploaded, index + 1);
+        }
+        ensure!(uploaded == bytes.len(), "upload incomplete");
+        Ok(())
+    })
+}
+
+fn complete_submission(
+    mut payload: V,
+    mut submit: impl FnMut(&V) -> Result<V>,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<V> {
+    // Track A hashes every field except cursor. All steps share one receipt.
+    let mut cursor = 0;
+    loop {
+        let mut attempt = 0;
+        let reply = loop {
+            match submit(&payload) {
+                Ok(v) => break v,
+                Err(err) if attempt < 2 && !session_denied(&err) && session_transient(&err) => {
+                    std::thread::sleep(retry_backoff(attempt, &err));
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        ensure!(reply["bookId"] == payload["bookId"]);
+        if reply["status"] != "processing" {
+            ensure!(
+                matches!(
+                    reply["status"].as_str(),
+                    Some("recruiting" | "active" | "concluded")
+                ) && reply["totalChapters"].as_u64().is_some_and(|n| n > 0)
+            );
+            return Ok(reply);
+        }
+        let processed = reply["processedCount"].as_u64().context("processedCount")?;
+        let total = reply["totalCount"].as_u64().context("totalCount")?;
+        let next = reply["nextCursor"].as_u64().context("nextCursor")?;
+        ensure!(
+            reply["jobId"] == payload["jobId"]
+                && next > cursor
+                && next == processed
+                && processed <= total,
+            "invalid processing cursor"
+        );
+        progress(processed, total);
+        cursor = next;
+        payload["cursor"] = json!(cursor);
+    }
 }
 
 fn submit_safe_filename(raw: &str, ext: &str) -> String {
@@ -3941,7 +3982,7 @@ fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -
                 "SELECT f.uri, b.storage_mode='copy', b.format, coalesce(b.title, 'book')
                        FROM local_books b
                        LEFT JOIN file_bindings f ON f.book_id = b.id AND f.status = 'ready'
-                      WHERE b.id = ?1 AND b.origin = 'local'",
+                      WHERE b.id = ?1 AND b.source_kind = 'local'",
                 [local_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -3950,7 +3991,11 @@ fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -
             return Err(ApiError("source_missing".into()).into());
         };
         let (mime, ext) = match format.as_str() {
-            "EPUB" => ("application/epub+zip", "epub"),
+            "EPUB" | "FIXED_EPUB" => ("application/epub+zip", "epub"),
+            "CBZ" => ("application/vnd.comicbook+zip", "cbz"),
+            "ZIP" => ("application/zip", "zip"),
+            "MOBI" => ("application/x-mobipocket-ebook", "mobi"),
+            "AZW3" => ("application/vnd.amazon.ebook", "azw3"),
             "TXT" => ("text/plain", "txt"),
             "MD" => ("text/markdown", "md"),
             _ => return Err(ApiError("unsupported_format".into()).into()),
@@ -3981,6 +4026,10 @@ fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -
         let ext = match mime {
             "application/epub+zip" => "epub",
             "text/plain" => "txt",
+            "application/vnd.comicbook+zip" => "cbz",
+            "application/zip" => "zip",
+            "application/x-mobipocket-ebook" => "mobi",
+            "application/vnd.amazon.ebook" => "azw3",
             _ => "md",
         };
         let stage_root = c.personal.dir.join("submit-staging");
@@ -3997,6 +4046,7 @@ fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -
     };
 
     let result = (|| -> Result<V> {
+        let bytes = comic_upload::optimize(bytes, mime_type);
         let total_bytes = bytes.len();
         let file_sha256 = sha256_hex(&bytes);
         let init_op_id = uuid::Uuid::new_v4().to_string();
@@ -4041,37 +4091,31 @@ fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -
         // China mainland no-VPN direct-connect transport: stream 2 MiB raw binary chunks directly to
         // same-origin `/api/mobile/reading/submit/chunk` (never requiring direct access to *.r2.cloudflarestorage.com).
         emit_progress("uploading", 0, total_bytes, 0, total_chunks);
-        let mut uploaded_bytes = 0usize;
-        for (chunk_index, chunk) in bytes.chunks(chunk_size).enumerate() {
-            let chunk_sha = sha256_hex(chunk);
-            if let Err(err) = send_chunk_with_retry(
-                api,
-                &book_id,
-                &job_id,
-                chunk_index,
-                total_chunks,
-                chunk,
-                &chunk_sha,
-            ) {
+        ensure!(
+            total_chunks <= 50
+                && created["totalChunks"]
+                    .as_u64()
+                    .is_none_or(|count| count == total_chunks as u64)
+        );
+        if let Err(err) = upload_chunks(
+            &bytes,
+            chunk_size,
+            |i, chunk, cancelled| {
+                send_chunk_with_retry(api, &book_id, &job_id, i, total_chunks, chunk, cancelled)
+            },
+            |uploaded, count| {
+                emit_progress("uploading", uploaded, total_bytes, count, total_chunks)
+            },
+        ) {
+            if !session_denied(&err) {
                 let _ = request(
                     api,
                     "POST",
                     "reading/withdraw",
-                    json!({
-                        "operationId": uuid::Uuid::new_v4().to_string(),
-                        "bookId": book_id,
-                    }),
+                    json!({"operationId":uuid::Uuid::new_v4().to_string(),"bookId":book_id}),
                 );
-                return Err(err);
             }
-            uploaded_bytes += chunk.len();
-            emit_progress(
-                "uploading",
-                uploaded_bytes,
-                total_bytes,
-                chunk_index + 1,
-                total_chunks,
-            );
+            return Err(err);
         }
 
         emit_progress(
@@ -4089,26 +4133,22 @@ fn submit_member_book(c: &Client, api: &ApiClient, input: &V, app: &AppHandle) -
             "totalChunks": total_chunks,
             "fileSha256": file_sha256,
         });
-        // Retry completion with the exact same operationId so dropped responses recover the committed book cleanly.
-        let mut done: Option<V> = None;
-        for attempt in 0..3 {
-            match request(
-                api,
-                "POST",
-                "reading/submit/complete",
-                complete_payload.clone(),
-            ) {
-                Ok(v) => {
-                    done = Some(v);
-                    break;
-                }
-                Err(err) if attempt < 2 && session_transient(&err) => {
-                    std::thread::sleep(retry_backoff(attempt, &err));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        let done = done.context("submit_complete")?;
+        let done = complete_submission(
+            complete_payload,
+            |body| {
+                request_with_timeout(
+                    api,
+                    "POST",
+                    "reading/submit/complete",
+                    body.clone(),
+                    Duration::from_secs(90),
+                    1 << 20,
+                )
+            },
+            |processed, total| {
+                let _ = app.emit("ps-reading-submit-progress",json!({"stage":"processing","uploadedBytes":total_bytes,"totalBytes":total_bytes,"chunkIndex":total_chunks,"totalChunks":total_chunks,"processedCount":processed,"totalCount":total}));
+            },
+        )?;
         emit_progress("done", total_bytes, total_bytes, total_chunks, total_chunks);
         Ok(done)
     })();
@@ -4429,7 +4469,7 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
                 if !b["enrolled"].is_boolean() {
                     b["enrolled"] = json!(local.is_some());
                 }
-                result.push(json!({"id":key,"slug":b["bookSlug"],"editionNo":b["editionNo"],"title":b["title"],"author":b["author"],"description":b["description"],"coverUrl":public_image(origin, &b["coverUrl"]),"coverAspectRatio":lobby_cover_ratio(&b, local),"status":if b["status"]=="concluded"{"concluded"}else{"active"},"isRecruiting":b["status"]=="recruiting","submittedByLabel":b["submittedByLabel"],"canWithdraw":b["canWithdraw"].as_bool().unwrap_or(false),"softDeleted":b["softDeleted"],"enrolled":b["enrolled"],"enrolledCount":b["enrolledCount"],"bubbleCount":b["bubbleCount"],"essayCount":b["essayCount"],"totalChapters":b["chapterCount"],"viewerCompletedChapters":local.map_or(0,|v|v.completed_chapter_keys.len()),"viewerCurrentChapter":local.map_or(0,|v|v.current_chapter_index),"offlineCached":local.is_some_and(|v|v.offline_ready)}))
+                result.push(json!({"id":key,"slug":b["bookSlug"],"editionNo":b["editionNo"],"title":b["title"],"author":b["author"],"description":b["description"],"coverUrl":public_image(origin, &b["coverUrl"]),"coverAspectRatio":lobby_cover_ratio(&b, local),"status":if b["status"]=="concluded"{"concluded"}else{"active"},"isRecruiting":b["status"]=="recruiting","sourceFormat":b["sourceFormat"],"presentation":b["presentation"],"submittedByLabel":b["submittedByLabel"],"canWithdraw":b["canWithdraw"].as_bool().unwrap_or(false),"softDeleted":b["softDeleted"],"enrolled":b["enrolled"],"enrolledCount":b["enrolledCount"],"bubbleCount":b["bubbleCount"],"essayCount":b["essayCount"],"totalChapters":b["chapterCount"],"viewerCompletedChapters":local.map_or(0,|v|v.completed_chapter_keys.len()),"viewerCurrentChapter":local.map_or(0,|v|v.current_chapter_index),"offlineCached":local.is_some_and(|v|v.offline_ready)}))
             }
             if let Some(p) = uid {
                 let mut denied = HashSet::new();

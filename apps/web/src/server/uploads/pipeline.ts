@@ -5,20 +5,21 @@ import type { LibsqlClient } from "../../../../../packages/db/src/client";
 import {
   decodeHtmlEntities,
   epubWordCount,
-  splitEpubWithCover,
   type EpubChapter,
 } from "../../lib/server/epub-splitter";
-import { splitTextBook } from "../../lib/server/text-book-splitter";
+import { ingestion, prepareReadingStep, discardReadingUpload } from "./reading-ingest";
+import { cleanupReadingStage, readReadingSource } from "./reading-chunks";
+import { saveReadingBookMetaInTransaction } from "../reading/meta";
 import { beginBookReset, finishBookReset } from "../reading/book-reset";
 import { readingPublicSql } from "../reading/permissions";
 import { mergePendingTagsInTransaction } from "../cache/pending-tags";
-import { rebuildBookChapterSearchDocument } from "../search/documents";
+import { indexImportedChapters } from "../search/documents";
 import type { StorageProvider } from "../storage/types";
 import { randomMediaFileName } from "../storage/types";
 import { processImage } from "./image";
 import { claimUploadJob, failUploadJob, getUploadJob, type UploadJobRow } from "./lease";
 import { assertZipSafe, inspectZip, UploadValidationError, validateUpload } from "./validation";
-import { prepareReadingCover, replaceReadingCoverInTransaction } from "../reading/covers";
+import { replaceReadingCoverInTransaction } from "../reading/covers";
 
 export type OwnerType = "work" | "reading_book" | "private_drawer";
 
@@ -50,9 +51,21 @@ export interface ProcessDeps {
   storage: StorageProvider;
   now?: () => Date;
   pro?: boolean;
+  totalChunks?: number | undefined;
+  fileSha256?: string | undefined;
+  cursor?: number | undefined;
 }
 
 export type ProcessOutcome =
+  | { status: "incomplete"; jobId: string; error: "chunks_incomplete" | "checksum_mismatch" }
+  | {
+      status: "processing";
+      jobId: string;
+      bookId: string;
+      processedCount: number;
+      totalCount: number;
+      nextCursor: number;
+    }
   | { status: "committed"; jobId: string; fence: number; mediaAssetId: string; storageKey: string }
   | { status: "fenced_out"; jobId: string }
   | { status: "busy"; jobId: string; reason: string }
@@ -64,6 +77,36 @@ export type ProcessOutcome =
  */
 export async function processUploadJob(jobId: string, deps: ProcessDeps): Promise<ProcessOutcome> {
   const now = deps.now ?? (() => new Date());
+  const pending = await getUploadJob(deps.client, jobId);
+  let source: Uint8Array | undefined;
+  if (pending?.purpose === "reading_book") {
+    const step = ingestion(pending.progressJson);
+    if (
+      step &&
+      pending.status === "processing" &&
+      deps.cursor !== undefined &&
+      deps.cursor < step.processedCount
+    ) {
+      return {
+        status: "processing",
+        jobId,
+        bookId: pending.targetEntityId!,
+        processedCount: step.processedCount,
+        totalCount: step.totalCount,
+        nextCursor: step.processedCount,
+      };
+    }
+    if (pending.status === "pending_upload") {
+      const assembled = await readReadingSource(
+        deps.storage,
+        pending,
+        deps.totalChunks,
+        deps.fileSha256,
+      );
+      if (!assembled.ok) return { status: "incomplete", jobId, error: assembled.code };
+      source = assembled.bytes;
+    }
+  }
   const claim = await claimUploadJob(deps.client, jobId, now());
   if (!claim.claimed) {
     return claim.reason === "not_found"
@@ -77,7 +120,27 @@ export async function processUploadJob(jobId: string, deps: ProcessDeps): Promis
 
   let writtenKey: string | null = null;
   try {
-    const staged = await deps.storage.getObject("staging", job.stagingKey);
+    if (job.purpose === "reading_book" && !source && !ingestion(job.progressJson)) {
+      // A worker may have expired after claiming its first batch.
+      const recovered = await readReadingSource(
+        deps.storage,
+        job,
+        deps.totalChunks,
+        deps.fileSha256,
+      );
+      if (!recovered.ok) throw new UploadValidationError(recovered.code, recovered.code);
+      source = recovered.bytes;
+    }
+    if (job.purpose === "reading_book" && ingestion(job.progressJson))
+      return await commitReadingBook({
+        deps,
+        job,
+        fence,
+        staged: null,
+        mime: job.expectedMime,
+        timestamp: now().toISOString(),
+      });
+    const staged = source ?? (await deps.storage.getObject("staging", job.stagingKey));
     if (!staged) throw new UploadValidationError("staging_missing", "staged object not found");
     if (staged.byteLength !== job.declaredBytes) {
       throw new UploadValidationError(
@@ -99,13 +162,7 @@ export async function processUploadJob(jobId: string, deps: ProcessDeps): Promis
     let outputMime: string = validation.mime;
     let isBright = 0;
 
-    if (validation.mime === "application/zip") {
-      throw new UploadValidationError("mime_mismatch", "unlabelled ZIP archives are not accepted");
-    }
     if (job.purpose === "reading_book") {
-      if (validation.mime === "application/epub+zip") {
-        assertZipSafe(inspectZip(staged));
-      }
       return await commitReadingBook({
         deps,
         job,
@@ -115,6 +172,10 @@ export async function processUploadJob(jobId: string, deps: ProcessDeps): Promis
         timestamp: now().toISOString(),
       });
     }
+    if (validation.mime === "application/zip") {
+      throw new UploadValidationError("mime_mismatch", "unlabelled ZIP archives are not accepted");
+    }
+
     if (validation.mime.startsWith("image/")) {
       const processed = await processImage(staged);
       outputBytes = processed.bytes;
@@ -203,21 +264,12 @@ export async function processUploadJob(jobId: string, deps: ProcessDeps): Promis
     );
     // Only the worker that won the terminal transition may delete the staging
     // object; a fenced-out worker must not destroy the new worker's input.
-    if (failed) {
+    if (failed && job.purpose === "reading_book") await discardReadingUpload(deps.storage, job);
+    else if (failed) {
       await deps.storage.deleteObject("staging", job.stagingKey).catch(() => undefined);
     }
     return { status: "failed", jobId, error: message };
   }
-}
-
-interface ReadingBookAsset {
-  id: string;
-  fileName: string;
-  storageKey: string;
-  byteSize: number;
-  sha256: string;
-  chapterIndex: number;
-  isBright: number;
 }
 
 interface StoredChapterImage {
@@ -252,57 +304,6 @@ function rewriteImageSources(html: string, images: Map<string, StoredChapterImag
     }
     return next;
   });
-}
-
-async function storeChapterImages(
-  chapter: EpubChapter,
-  fence: number,
-  bookId: string,
-  deps: ProcessDeps,
-  written: string[],
-  assets: ReadingBookAsset[],
-): Promise<Map<string, StoredChapterImage>> {
-  const images = new Map<string, StoredChapterImage>();
-  const byHref = new Map<string, StoredChapterImage | null>();
-  for (const image of chapter.images) {
-    const previous = byHref.get(image.href);
-    if (previous !== undefined) {
-      if (previous !== null) images.set(image.src, previous);
-      continue;
-    }
-    let processed;
-    try {
-      processed = await processImage(image.bytes);
-    } catch {
-      // Vector/unsupported images are left out rather than failing the whole book.
-      byHref.set(image.href, null);
-      continue;
-    }
-    const extension = EXTENSION_BY_MIME[processed.mime] ?? "bin";
-    const fileName = randomMediaFileName(extension);
-    const storageKey = `cas/reading_book/${fence}/${fileName}`;
-    const stored = await deps.storage.putObject("media", storageKey, processed.bytes, {
-      contentType: processed.mime,
-    });
-    written.push(storageKey);
-    assets.push({
-      id: randomUUID(),
-      fileName,
-      storageKey,
-      byteSize: stored.byteSize,
-      sha256: stored.sha256,
-      chapterIndex: chapter.index,
-      isBright: processed.isBright ? 1 : 0,
-    });
-    const rendered = {
-      url: `/api/private/media/books/${encodeURIComponent(bookId)}/${fileName}`,
-      width: processed.width,
-      height: processed.height,
-    };
-    byHref.set(image.href, rendered);
-    images.set(image.src, rendered);
-  }
-  return images;
 }
 
 interface ReadingUploadGuard {
@@ -443,7 +444,7 @@ async function commitReadingBook(input: {
   deps: ProcessDeps;
   job: UploadJobRow;
   fence: number;
-  staged: Uint8Array;
+  staged: Uint8Array | null;
   mime: string;
   timestamp: string;
 }): Promise<ProcessOutcome> {
@@ -454,41 +455,68 @@ async function commitReadingBook(input: {
   }
   const guard = parseReadingUploadGuard(job.progressJson);
   await loadImportableReadingBook(deps.client, bookId, guard);
-  const { chapters, cover: extractedCover } =
-    mime === "application/epub+zip"
-      ? await splitEpubWithCover(staged)
-      : { chapters: splitTextBook(staged, { isMarkdown: mime === "text/markdown" }), cover: null };
   const written: string[] = [];
-  const assets: ReadingBookAsset[] = [];
   let previousStorageKeys: string[] = [];
   let discardedCoverKey: string | null = null;
-  let pendingCover: {
-    storageKey: string;
-    sha256: string;
-    mimeType: "image/webp";
-  } | null = null;
+  let packs = 0;
+  let mediaAssetId = "",
+    firstKey = "";
   try {
-    for (const chapter of chapters) {
-      const images = await storeChapterImages(chapter, fence, bookId, deps, written, assets);
-      chapter.html = rewriteImageSources(chapter.html, images);
-    }
-
-    if (extractedCover) {
-      try {
-        const coverBytes = await prepareReadingCover(extractedCover);
-        const storageKey = `reading-covers/${bookId}/${randomUUID()}.webp`;
-        const stored = await deps.storage.putObject("media", storageKey, coverBytes, {
-          contentType: "image/webp",
-          contentLength: coverBytes.byteLength,
-          cacheControl: "private, no-store",
-        });
-        written.push(storageKey);
-        pendingCover = { storageKey, sha256: stored.sha256, mimeType: "image/webp" };
-      } catch {
-        // Unsupported cover data must not block an otherwise valid book import.
-        console.warn("Reading EPUB cover processing skipped");
+    const { manifest, state } = await prepareReadingStep(
+      deps.storage,
+      job,
+      fence,
+      staged,
+      mime,
+      written,
+    );
+    packs = state.packCount;
+    const { processedCount, totalCount } = state;
+    if (processedCount < totalCount) {
+      const stamp = (deps.now?.() ?? new Date()).toISOString();
+      const progress = JSON.stringify({
+        ...JSON.parse(job.progressJson ?? "{}"),
+        ingest: { ...state, ready: 1 },
+      });
+      const saved = await deps.client.execute({
+        sql: `UPDATE upload_jobs SET progress_json=?,processing_started_at=?,updated_at=?
+ WHERE id=? AND status='processing' AND attempt_count=?`,
+        args: [progress, stamp, stamp, job.id, fence],
+      });
+      if (saved.rowsAffected !== 1) {
+        const latest = await getUploadJob(deps.client, job.id);
+        if (latest?.status === "failed") await cleanupReadingStage(deps.storage, job, packs);
+        await Promise.allSettled(written.map((key) => deps.storage.deleteObject("media", key)));
+        return { status: "fenced_out", jobId: job.id };
       }
+      return {
+        status: "processing",
+        jobId: job.id,
+        bookId,
+        processedCount,
+        totalCount,
+        nextCursor: processedCount,
+      };
     }
+    const { chapters, meta, sources } = manifest;
+    const assets = state.assets.filter((asset) => asset !== null);
+    mediaAssetId = assets[0]?.id ?? "";
+    firstKey = assets[0]?.storageKey ?? "";
+    const pendingCover = state.cover;
+    const rendered = new Map<number, Map<string, StoredChapterImage>>();
+    state.assets.forEach((asset, i) => {
+      if (!asset) return;
+      const images = rendered.get(asset.chapterIndex) ?? new Map<string, StoredChapterImage>();
+      const image = {
+        url: `/api/private/media/books/${encodeURIComponent(bookId)}/${asset.fileName}`,
+        width: asset.width,
+        height: asset.height,
+      };
+      for (const src of sources[i]!.srcs) images.set(src, image);
+      rendered.set(asset.chapterIndex, images);
+    });
+    for (const chapter of chapters)
+      chapter.html = rewriteImageSources(chapter.html, rendered.get(chapter.index) ?? new Map());
 
     const first = assets[0];
     const resultJson = JSON.stringify({
@@ -499,13 +527,14 @@ async function commitReadingBook(input: {
       isBright: 0,
       fileName: "",
       chapters: chapters.length,
+      ...meta,
     });
 
     const tx = await deps.client.transaction("write");
     try {
       const update = await tx.execute({
         sql: `UPDATE upload_jobs
-                 SET status = 'committed', result_json = ?, error_message = NULL, updated_at = ?
+                 SET status = 'committed', result_json = ?, error_message = NULL, updated_at = ?,progress_json=json_remove(progress_json,'$.ingest')
                WHERE id = ? AND status = 'processing' AND attempt_count = ?`,
         args: [resultJson, timestamp, job.id, fence],
       });
@@ -535,28 +564,15 @@ async function commitReadingBook(input: {
         sql: "DELETE FROM media_assets WHERE owner_type = 'reading_book' AND owner_id = ?",
         args: [bookId],
       });
-      for (const asset of assets) {
+      if (assets.length)
         await tx.execute({
           sql: `INSERT INTO media_assets
-                  (id, owner_type, owner_id, file_name, storage_key, mime_type, byte_size, sha256,
-                   scope, chapter_index, is_bright, status, uploaded_by_user_id, created_at, updated_at)
-                VALUES (?, 'reading_book', ?, ?, ?, ?, ?, ?, 'published', ?, ?, 'active', ?, ?, ?)`,
-          args: [
-            asset.id,
-            bookId,
-            asset.fileName,
-            asset.storageKey,
-            "image/webp",
-            asset.byteSize,
-            asset.sha256,
-            asset.chapterIndex,
-            asset.isBright,
-            job.uploaderUserId,
-            timestamp,
-            timestamp,
-          ],
+ (id,owner_type,owner_id,file_name,storage_key,mime_type,byte_size,sha256,scope,chapter_index,is_bright,status,uploaded_by_user_id,created_at,updated_at)
+ SELECT json_extract(value,'$.id'),'reading_book',?,json_extract(value,'$.fileName'),json_extract(value,'$.storageKey'),'image/webp',
+ json_extract(value,'$.byteSize'),json_extract(value,'$.sha256'),'published',json_extract(value,'$.chapterIndex'),json_extract(value,'$.isBright'),'active',?,?,?
+ FROM json_each(?)`,
+          args: [bookId, job.uploaderUserId, timestamp, timestamp, JSON.stringify(assets)],
         });
-      }
       if (pendingCover) {
         discardedCoverKey = await replaceReadingCoverInTransaction(tx, bookId, job.uploaderUserId, {
           ...pendingCover,
@@ -564,28 +580,32 @@ async function commitReadingBook(input: {
         });
       }
       const chapterIds = new Map<number, string>();
-      for (const chapter of chapters) {
-        const saved = await tx.execute({
-          sql: `INSERT INTO reading_chapters
-                  (id, book_id, chapter_index, title, sanitized_html, word_count)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(book_id, chapter_index) DO UPDATE SET
-                  title = excluded.title, sanitized_html = excluded.sanitized_html,
-                  word_count = excluded.word_count
-                 RETURNING id`,
-          args: [
+      for (let start = 0; start < chapters.length;) {
+        const rows = [];
+        let size = 0;
+        while (start < chapters.length && size < 500000) {
+          const chapter = chapters[start++]!;
+          rows.push([
             randomUUID(),
-            bookId,
             chapter.index,
             chapter.title,
             chapter.html,
             epubWordCount(chapter.html),
-          ],
+          ]);
+          size += chapter.html.length;
+        }
+        const saved = await tx.execute({
+          sql: `INSERT INTO reading_chapters(id,book_id,chapter_index,title,sanitized_html,word_count)
+ SELECT json_extract(value,'$[0]'),?,json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]'),json_extract(value,'$[4]')
+ FROM json_each(?) WHERE 1
+ ON CONFLICT(book_id,chapter_index) DO UPDATE SET title=excluded.title,sanitized_html=excluded.sanitized_html,word_count=excluded.word_count
+ RETURNING id,chapter_index`,
+          args: [bookId, JSON.stringify(rows)],
         });
-        const id = saved.rows[0]?.id;
-        if (typeof id !== "string") throw new Error("Reading chapter upsert returned no id");
-        chapterIds.set(chapter.index, id);
+        for (const row of saved.rows)
+          chapterIds.set(Number(row["chapter_index"]), String(row["id"]));
       }
+      await saveReadingBookMetaInTransaction(tx, bookId, job.uploaderUserId, meta);
 
       // Only a still-closed recruiting book with no enrollments has no reader
       // frontier to preserve when reattaching a legacy exact quote.
@@ -615,15 +635,13 @@ async function commitReadingBook(input: {
         sql: "UPDATE reading_chapters SET sanitized_html = '', word_count = 0 WHERE book_id = ? AND chapter_index > ?",
         args: [bookId, chapters.length],
       });
-      // 09 §"maintain the derived index synchronously": EPUB import rewrites
-      // chapter bodies in place, so rebuild their search documents before the
-      // transaction commits. Retired chapters were already dropped above.
-      // `Transaction` and the search-writer interface differ only in readonly
-      // parameter typing; both execute the same statements on the same handle.
-      const searchWriter = tx as unknown as Parameters<typeof rebuildBookChapterSearchDocument>[0];
-      for (const chapterId of chapterIds.values()) {
-        await rebuildBookChapterSearchDocument(searchWriter, chapterId, timestamp);
-      }
+      await indexImportedChapters(
+        tx as unknown as Parameters<typeof indexImportedChapters>[0],
+        bookId,
+        chapters,
+        chapterIds,
+        timestamp,
+      );
       await tx.execute({
         sql: "UPDATE reading_books SET total_chapters = ? WHERE id = ?",
         args: [chapters.length, bookId],
@@ -667,12 +685,12 @@ async function commitReadingBook(input: {
     throw error;
   }
 
-  await deps.storage.deleteObject("staging", job.stagingKey).catch(() => undefined);
+  await cleanupReadingStage(deps.storage, job, packs);
   return {
     status: "committed",
     jobId: job.id,
     fence,
-    mediaAssetId: assets[0]?.id ?? "",
-    storageKey: assets[0]?.storageKey ?? "",
+    mediaAssetId,
+    storageKey: firstKey,
   };
 }

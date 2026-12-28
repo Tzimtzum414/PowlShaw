@@ -7,6 +7,7 @@ import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -1097,6 +1098,44 @@ export function ReadingRoomClient({
     [book.slug, p5.bookmarkOfflineError, p5.bookmarkRemovedNotice, refreshBookmarks],
   );
 
+  const pagedBook = book.presentation === "comic" || book.presentation === "fixed";
+  const onPageKey = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      event.defaultPrevented ||
+      event.repeat ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.shiftKey ||
+      tocOpen ||
+      notesOpen ||
+      shareSeed ||
+      advancingChapter
+    )
+      return;
+    if (
+      event.target instanceof HTMLElement &&
+      (event.target.isContentEditable ||
+        event.target.closest(
+          "input,textarea,select,button,[role=dialog],[role=slider],[role=tablist]",
+        ))
+    )
+      return;
+    if (event.key === "ArrowLeft" && currentChapter.prevChapterIndex !== null) {
+      event.preventDefault();
+      router.push(`/reading/${encodeURIComponent(book.slug)}/${currentChapter.prevChapterIndex}`);
+    }
+    if (event.key === "ArrowRight" && currentChapter.nextChapterIndex !== null) {
+      event.preventDefault();
+      void handleAdvanceNextChapter(currentChapter.nextChapterIndex);
+    }
+  });
+  useEffect(() => {
+    if (!pagedBook) return;
+    const handle = (event: KeyboardEvent) => onPageKey(event);
+    window.addEventListener("keydown", handle);
+    return () => window.removeEventListener("keydown", handle);
+  }, [pagedBook]);
   const isRetiredChapter = currentChapter.sanitizedHtml.trim().length === 0;
 
   const chapterNotesCount = useMemo(() => bubbles.filter((b) => b.isChapterNote).length, [bubbles]);
@@ -1120,11 +1159,13 @@ export function ReadingRoomClient({
         onClick: bubblePreference.toggle,
       },
       notesTrigger: {
-        label: `${p5.quoteDrawerTabLabel} (${quoteBubblesCount})`,
-        compactLabel: p5.quoteDrawerTabLabel,
+        label: pagedBook
+          ? `${p5.pageNotes} (${chapterNotesCount})`
+          : `${p5.quoteDrawerTabLabel} (${quoteBubblesCount})`,
+        compactLabel: pagedBook ? p5.pageNotes : p5.quoteDrawerTabLabel,
         onClick: () => {
           setFocusedParagraphIndex(null);
-          setComposeMode("quote");
+          setComposeMode(pagedBook ? "chapter_note" : "quote");
           setNotesOpen(true);
         },
       },
@@ -1184,6 +1225,9 @@ export function ReadingRoomClient({
       p5.bookmarkSavedAction,
       p5.quickSelectionOpenAction,
       p5.quoteDrawerTabLabel,
+      pagedBook,
+      p5.pageNotes,
+      chapterNotesCount,
       p5.shareCardActionShort,
       p5.workBubblesToggleOff,
       p5.workBubblesToggleOn,
@@ -1228,28 +1272,35 @@ export function ReadingRoomClient({
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3 font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
           <span className="tabular-nums">
-            {formatSiteCopy(catalog.pages.work.wordCountTemplate, {
-              count: currentChapter.wordCount.toLocaleString("en-US"),
-            })}
+            {pagedBook
+              ? p5.pageHint
+              : formatSiteCopy(catalog.pages.work.wordCountTemplate, {
+                  count: currentChapter.wordCount.toLocaleString("en-US"),
+                })}
           </span>
           <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                setFocusedParagraphIndex(null);
-                setComposeMode("quote");
-                setNotesOpen(true);
-              }}
-              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 border-0 bg-transparent px-1 text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)] hover:underline max-sm:min-h-[44px]"
-            >
-              <Icon name="message-square" size={13} />
-              <span>
-                {p5.quoteDrawerTabLabel} ({quoteBubblesCount})
-              </span>
-            </button>
-            <span aria-hidden="true" className="text-[var(--border-control)]">
-              ·
-            </span>
+            {!pagedBook && (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFocusedParagraphIndex(null);
+                    setComposeMode("quote");
+                    setNotesOpen(true);
+                  }}
+                  className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 border-0 bg-transparent px-1 text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)] hover:underline max-sm:min-h-[44px]"
+                >
+                  <Icon name="message-square" size={13} />
+                  <span>
+                    {p5.quoteDrawerTabLabel} ({quoteBubblesCount})
+                  </span>
+                </button>
+                <span aria-hidden="true" className="text-[var(--border-control)]">
+                  ·
+                </span>
+              </>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1260,14 +1311,14 @@ export function ReadingRoomClient({
               className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 border-0 bg-transparent px-1 text-[var(--accent-vermilion-ink)] hover:underline max-sm:min-h-[44px]"
             >
               <span>
-                {readingCopy.chapterNotesHeading} ({chapterNotesCount})
+                {pagedBook ? p5.pageNotes : readingCopy.chapterNotesHeading} ({chapterNotesCount})
               </span>
             </button>
           </div>
         </div>
       </header>
 
-      {guideVisible ? (
+      {guideVisible && !pagedBook ? (
         <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border border-dashed border-[var(--border-control)] bg-[var(--bg-whisper)] px-4 py-2.5 font-[family-name:var(--font-ui)] text-[12px] font-medium leading-[1.6] text-[var(--ink-secondary)]">
           <span>{p5.guideTipText}</span>
           <button
@@ -1297,6 +1348,30 @@ export function ReadingRoomClient({
       {isRetiredChapter ? (
         <div className="my-6 border border-dashed border-[var(--border-control)] bg-[var(--bg-whisper)] p-5 font-[family-name:var(--font-ui)] text-[12.5px] font-medium leading-[1.7] text-[var(--ink-secondary)]">
           {p5.retiredChapterNotice}
+        </div>
+      ) : pagedBook ? (
+        <div className="ps-comic-stage">
+          <div
+            ref={proseRef}
+            className="ps-comic-art"
+            dangerouslySetInnerHTML={{ __html: currentChapter.sanitizedHtml }}
+          />
+          {currentChapter.prevChapterIndex !== null && (
+            <Link
+              className="ps-comic-prev"
+              aria-label={p5.prevPageAction}
+              href={`/reading/${encodeURIComponent(book.slug)}/${currentChapter.prevChapterIndex}`}
+            />
+          )}
+          {currentChapter.nextChapterIndex !== null && (
+            <button
+              className="ps-comic-next"
+              type="button"
+              disabled={advancingChapter}
+              aria-label={p5.nextPageAction}
+              onClick={() => void handleAdvanceNextChapter(currentChapter.nextChapterIndex!)}
+            />
+          )}
         </div>
       ) : (
         <div
@@ -1355,8 +1430,12 @@ export function ReadingRoomClient({
             </span>
             <span className="underline-offset-[0.22em] group-hover:underline">
               {chapterNotesCount > 0
-                ? formatSiteCopy(p5.chapterEndNoteCountTemplate, { count: chapterNotesCount })
-                : p5.chapterEndNotePromptEmpty}
+                ? formatSiteCopy(pagedBook ? p5.pageNotesCount : p5.chapterEndNoteCountTemplate, {
+                    count: chapterNotesCount,
+                  })
+                : pagedBook
+                  ? p5.pageNotePrompt
+                  : p5.chapterEndNotePromptEmpty}
             </span>
           </button>
 
@@ -1456,7 +1535,7 @@ export function ReadingRoomClient({
             href={`/reading/${encodeURIComponent(book.slug)}/${currentChapter.prevChapterIndex}`}
             className="inline-flex min-h-[44px] items-center text-[var(--ink-primary)] no-underline hover:text-[var(--accent-vermilion-ink)] hover:underline"
           >
-            {p5.prevChapterAction}
+            {pagedBook ? p5.prevPageAction : p5.prevChapterAction}
           </Link>
         ) : (
           <Link
@@ -1474,9 +1553,11 @@ export function ReadingRoomClient({
             onClick={() => void handleAdvanceNextChapter(currentChapter.nextChapterIndex!)}
             className="inline-flex min-h-[44px] cursor-pointer items-center border border-[var(--ink-primary)] bg-transparent px-4 text-[var(--ink-primary)] hover:bg-[var(--ink-primary)] hover:text-[var(--bg-sheet)] disabled:cursor-not-allowed disabled:border-dashed disabled:text-[var(--ink-muted)]"
           >
-            {viewerEnrollment.isEnrolled && !isCurrentChapterCompleted
-              ? p5.nextChapterUnlockAction
-              : p5.nextChapterAction}
+            {pagedBook
+              ? p5.nextPageAction
+              : viewerEnrollment.isEnrolled && !isCurrentChapterCompleted
+                ? p5.nextChapterUnlockAction
+                : p5.nextChapterAction}
           </button>
         ) : null}
       </nav>
@@ -1558,6 +1639,7 @@ export function ReadingRoomClient({
         onClearFocusedParagraph={() => setFocusedParagraphIndex(null)}
         pendingAnchor={pendingAnchor}
         onClearPendingAnchor={() => setPendingAnchor(null)}
+        {...(pagedBook ? { chapterNoteLabel: p5.pageNotes } : {})}
         initialComposeMode={composeMode}
         onShareBubble={(bubble) =>
           setShareSeed({

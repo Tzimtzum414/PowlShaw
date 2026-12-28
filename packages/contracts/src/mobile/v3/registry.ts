@@ -133,6 +133,14 @@ export const MOBILE_V3_ENDPOINTS = Object.freeze([
     r.readingEssayDetailInput,
     result(r.readingEssayDetailOutput),
   ),
+  endpoint(
+    "POST",
+    "reading",
+    "media-bundle",
+    "required",
+    r.readingMediaBundleInput,
+    z.union([r.readingMediaBundleOutput, mobileFailureV3Schema]),
+  ),
   endpoint("GET", "reading", "media", "required", r.readingMediaInput, mediaResponse),
   endpoint(
     "POST",

@@ -81,6 +81,7 @@
 .profile-settings-group .profile-heading .ps-display-title {
   font-size: 18px;
 }
+.profile-stack > .profile-row .profile-hint,
 .profile-settings-group .profile-row .profile-hint {
   white-space: normal;
 }

@@ -34,6 +34,19 @@ pub(crate) fn url(token: &str, key: &str) -> String {
 }
 mod zip_cache;
 
+fn account_image(p: &Partition, path: &str) -> Result<Loader> {
+    let file = confined(&p.dir, path)?;
+    ensure!(file.starts_with(p.dir.join("reading")));
+    Ok(Box::new(move || {
+        let mut bytes = Vec::new();
+        File::open(&file)?
+            .take((32 << 20) + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 32 << 20);
+        checked_image(bytes)
+    }))
+}
+
 fn checked_image(bytes: Vec<u8>) -> Result<Resource> {
     ensure!(bytes.len() <= 32 << 20, "image too large");
     let mime = ps_reader_host::image_mime(&bytes)?;
@@ -392,7 +405,9 @@ impl Client {
         };
         let mut st = p.db.prepare_cached(
             "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),
-                    coalesce(html,''),coalesce(paragraphs_json,'[]'),kind,href,id
+                    coalesce(html,''),coalesce(paragraphs_json,'[]'),kind,href,id,
+                    (SELECT relative_path FROM assets a WHERE a.id=spine_items.asset_id
+                      AND a.book_id=spine_items.book_id AND a.kind='illustration' AND a.state='ready')
              FROM spine_items WHERE book_id=?1
              AND ordinal BETWEEN coalesce(?2,0) AND coalesce(?2,9223372036854775807)
              ORDER BY ordinal",
@@ -409,7 +424,13 @@ impl Client {
             let mut assets = BTreeSet::new();
             let comic = row.get_ref(5)?.as_str()? == "comic_page";
             if comic {
-                pages.insert(format!("item{index}"), archive_image(row.get(6)?)?);
+                let loader = if p.scope == "device" {
+                    archive_image(row.get(6)?)?
+                } else {
+                    html.clear();
+                    account_image(p, row.get_ref(8)?.as_str()?)?
+                };
+                pages.insert(format!("item{index}"), loader);
             } else {
                 let spine = row.get::<_, String>(7)?;
 
@@ -445,20 +466,7 @@ impl Client {
                 })? {
                     let (path, n) = asset?;
                     assets.insert(n);
-                    let file = confined(&p.dir, &path)?;
-                    ensure!(file.starts_with(p.dir.join("reading")));
-                    let key = format!("image{index}_{n}");
-                    pages.insert(
-                        key,
-                        Box::new(move || {
-                            let mut bytes = Vec::new();
-                            File::open(&file)?
-                                .take((32 << 20) + 1)
-                                .read_to_end(&mut bytes)?;
-                            ensure!(bytes.len() <= 32 << 20);
-                            checked_image(bytes)
-                        }),
-                    );
+                    pages.insert(format!("image{index}_{n}"), account_image(p, &path)?);
                 }
             }
             let stored = row.get_ref(4)?.as_str()?;

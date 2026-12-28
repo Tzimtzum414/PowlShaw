@@ -268,7 +268,9 @@ function About({
   onCheckUpdate,
   onIgnoreUpdateVersion,
   onDownloadUpdate,
-}: UpdateProps) {
+  onOpenExternalUrl,
+  onNotify,
+}: UpdateProps & Pick<Dashboard, "onOpenExternalUrl" | "onNotify">) {
   const check = useProfileAction();
   const [manual, setManual] = useState<string | null>(null);
   const release = newRelease(
@@ -323,6 +325,18 @@ function About({
         />
       )}
       <p>书库和笔记保存在本机。你可以导出备份，也可以用个人云盘同步阅读进度和笔记。</p>
+      <ProfileRow
+        title="前往破晓主站"
+        hint="powlshaw.com · 访问网站参与正赛、活动与评论"
+        icon="globe"
+        onClick={async () => {
+          try {
+            await onOpenExternalUrl("https://powlshaw.com/");
+          } catch {
+            onNotify("暂时无法打开破晓主站，请稍后重试。", "error");
+          }
+        }}
+      />
       <NetworkSettings />
       <details className="profile-hint text-left">
         <summary className="min-h-[44px] cursor-pointer py-3">开源许可与字体致谢</summary>

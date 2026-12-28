@@ -198,6 +198,15 @@ function ActiveBookCard({
               <span className={readingTag}>
                 {book.enrolled ? "进行中" : book.isRecruiting ? "招募中" : "报名中"}
               </span>
+              {book.presentation === "comic" ? (
+                <span className="ps-ui-label rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)]">
+                  漫画
+                </span>
+              ) : book.presentation === "fixed" ? (
+                <span className="ps-ui-label rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)]">
+                  固定版式
+                </span>
+              ) : null}
               {submitterAttribution(book.submittedByLabel) ? (
                 <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
                   {submitterAttribution(book.submittedByLabel)}
@@ -304,6 +313,15 @@ function PastBookRow({
             <span className="ps-marginalia text-[13.5px] text-[var(--ink-secondary)]">
               {book.author}
             </span>
+            {book.presentation === "comic" ? (
+              <span className="ps-ui-label rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)]">
+                漫画
+              </span>
+            ) : book.presentation === "fixed" ? (
+              <span className="ps-ui-label rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)]">
+                固定版式
+              </span>
+            ) : null}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
             <BookMetadata book={book} shelf={shelf} />

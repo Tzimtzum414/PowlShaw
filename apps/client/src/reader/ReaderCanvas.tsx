@@ -1,6 +1,7 @@
 import type { ReaderDisplay } from "./ReaderDisplay";
 import { ReaderFilament } from "./ReaderHud";
 import { typographyVars } from "../lib/typography";
+import { formatFolio, pageNumbers } from "./book-pages";
 import { readingPercent } from "./reading-progress";
 import {
   Fragment,
@@ -455,12 +456,13 @@ function RunningHeader({
   reader,
   hudVisible,
   atChapterEnd,
+  showFinis,
   onProgress,
 }: Pick<CanvasProps, "display" | "reader" | "ordinal" | "chapter" | "hudVisible" | "onProgress"> &
   Pick<
     ReturnType<typeof useReaderLayout>,
     "frame" | "paged" | "vertical" | "layout" | "atChapterEnd"
-  >) {
+  > & { showFinis: boolean }) {
   const [scrolled, setScrolled] = useState(0);
   // The frame is a later sibling, so attach after its ref and initial scroll
   // position are committed, including when the layout never changes again.
@@ -491,6 +493,9 @@ function RunningHeader({
       el.removeEventListener("scroll", queue);
     };
   }, [frame, paged, vertical]);
+  const pages =
+    layout.bookPages &&
+    pageNumbers(layout.bookPages, layout.page, layout.spread, paged ? undefined : scrolled);
   const fraction = paged ? layout.page / layout.total : scrolled;
   const overallPercent = readingPercent(
     ordinal,
@@ -506,12 +511,12 @@ function RunningHeader({
       {display.line.enabled && !hudVisible && (
         <ReaderFilament overallPercent={overallPercent} quiet />
       )}
-      {display.folio.enabled && !atChapterEnd && (
+      {pages && display.folioMode !== "off" && !showFinis && (
         <div
           className="reader-running reader-folio ps-ui-label ps-tabular"
           aria-hidden={hudVisible}
         >
-          {paged ? `${layout.page + 1} / ${layout.total}` : `${overallPercent}%`}
+          {formatFolio(display.folioMode, pages, paged ? undefined : overallPercent)}
         </div>
       )}
       {display.showHeader && (
@@ -539,6 +544,8 @@ export function ReaderCanvas(props: CanvasProps) {
   return (
     <div
       className="reader-canvas grid place-items-center"
+      data-folio-visible={props.display.folioMode !== "off" ? "true" : "false"}
+      data-chrome-hidden={props.display.chrome.effective === true ? "true" : "false"}
       data-meta-visible={props.display.showHeader ? "true" : "false"}
       style={{ fontSize }}
     >
@@ -611,6 +618,9 @@ function ReadyReaderCanvas({
     prefs,
     position,
     chapter,
+    chapters,
+    bookId: book.id,
+    ordinal,
     viewport,
     onPositionChange,
     onPrefetch,
@@ -767,6 +777,8 @@ function ReadyReaderCanvas({
     <div
       className="reader-canvas"
       data-reader-ready="true"
+      data-folio-visible={display.folioMode !== "off" ? "true" : "false"}
+      data-chrome-hidden={display.chrome.effective === true ? "true" : "false"}
       data-meta-visible={display.showHeader ? "true" : "false"}
       data-reader-book={book.id}
       data-reader-chapter={chapter.index}
@@ -800,6 +812,7 @@ function ReadyReaderCanvas({
         vertical={vertical}
         layout={layout}
         atChapterEnd={atChapterEnd}
+        showFinis={showFinis}
         ordinal={ordinal}
         chapter={chapter}
         reader={reader}

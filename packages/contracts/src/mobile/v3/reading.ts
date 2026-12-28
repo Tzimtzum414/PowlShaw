@@ -15,7 +15,27 @@ const book = z.strictObject({ bookSlug: ref });
 const pageOfBook = page.extend(book.shape);
 const chapterIndex = z.int().positive();
 const count = z.int().nonnegative();
+export const readingSourceFormat = z.enum([
+  "EPUB",
+  "FIXED_EPUB",
+  "TXT",
+  "MD",
+  "CBZ",
+  "ZIP",
+  "MOBI",
+  "AZW3",
+]);
+export const readingPresentation = z.enum(["prose", "comic", "fixed"]);
+export const readingBookMetadata = z.object({
+  sourceFormat: readingSourceFormat,
+  presentation: readingPresentation,
+});
+const formatFields = {
+  sourceFormat: readingSourceFormat.optional(),
+  presentation: readingPresentation.optional(),
+};
 const summary = book.extend({
+  ...formatFields,
   bookRef: ref,
   title: ref,
   author: z.string(),
@@ -31,7 +51,12 @@ const summary = book.extend({
   bubbleCount: count.optional(),
   essayCount: count.optional(),
 });
-const chapter = z.strictObject({ chapterIndex, title: z.string(), bubbleCount: count });
+const chapter = z.strictObject({
+  chapterIndex,
+  title: z.string(),
+  wordCount: count.optional(),
+  bubbleCount: count,
+});
 export const readingLobbyInput = page.extend({ status: liveReadingStatusSchema.optional() });
 export const readingLobbyOutput = paged(
   summary.extend({
@@ -55,7 +80,15 @@ export const readingOverviewOutput = summary
 export const readingEnrollInput = write.extend(book.shape);
 export const readingEnrollOutput = book.extend({ bookRef: ref, enrolled: z.literal(true) });
 const submissionStatus = z.enum(["active", "recruiting"]);
-const submissionMime = z.enum(["application/epub+zip", "text/plain", "text/markdown"]);
+const submissionMime = z.enum([
+  "application/epub+zip",
+  "text/plain",
+  "text/markdown",
+  "application/vnd.comicbook+zip",
+  "application/zip",
+  "application/x-mobipocket-ebook",
+  "application/vnd.amazon.ebook",
+]);
 export const MEMBER_SUBMIT_CHUNK_BYTES = 2 * 1024 * 1024;
 const sha256Hex = z.string().regex(/^[a-f0-9]{64}$/);
 export const readingSubmitInput = write.extend({
@@ -69,7 +102,7 @@ export const readingSubmitInput = write.extend({
   byteLength: z
     .int()
     .min(1)
-    .max(25 * 1024 * 1024),
+    .max(100 * 1024 * 1024),
   filename: z
     .string()
     .trim()
@@ -87,13 +120,13 @@ export const readingSubmitOutput = z.strictObject({
   expiresInSeconds: z.int().positive(),
   transport: z.literal("same_origin_chunked").optional(),
   chunkSizeBytes: z.int().positive().max(MEMBER_SUBMIT_CHUNK_BYTES).optional(),
-  totalChunks: z.int().min(1).max(16).optional(),
+  totalChunks: z.int().min(1).max(50).optional(),
 });
 export const readingSubmitChunkInput = z.strictObject({
   bookId: ref,
   jobId: ref,
-  chunkIndex: z.int().min(0).max(15),
-  totalChunks: z.int().min(1).max(16),
+  chunkIndex: z.int().min(0).max(49),
+  totalChunks: z.int().min(1).max(50),
   chunkSha256: sha256Hex,
   bytes: z
     .instanceof(Uint8Array)
@@ -101,24 +134,37 @@ export const readingSubmitChunkInput = z.strictObject({
 });
 export const readingSubmitChunkOutput = z.strictObject({
   jobId: ref,
-  chunkIndex: z.int().min(0).max(15),
+  chunkIndex: z.int().min(0).max(49),
   receivedBytes: z.int().positive().max(MEMBER_SUBMIT_CHUNK_BYTES),
   sha256: sha256Hex,
 });
 export const readingSubmitCompleteInput = write.extend({
   bookId: ref,
   jobId: ref,
-  totalChunks: z.int().min(1).max(16).optional(),
+  totalChunks: z.int().min(1).max(50).optional(),
   fileSha256: sha256Hex.optional(),
+  cursor: count.optional(),
 });
-export const readingSubmitCompleteOutput = z.strictObject({
-  bookId: ref,
-  slug: ref,
-  title: ref,
-  bookAuthor: ref,
-  status: liveReadingStatusSchema,
-  totalChapters: z.int().positive(),
-});
+export const readingSubmitCompleteOutput = z.union([
+  z.strictObject({
+    status: z.literal("processing"),
+    bookId: ref,
+    jobId: ref,
+    processedCount: count,
+    totalCount: count,
+    nextCursor: count,
+  }),
+  z.strictObject({
+    ...formatFields,
+    completed: z.literal(true).optional(),
+    bookId: ref,
+    slug: ref,
+    title: ref,
+    bookAuthor: ref,
+    status: liveReadingStatusSchema,
+    totalChapters: z.int().positive(),
+  }),
+]);
 export const readingWithdrawInput = write.extend({ bookId: ref });
 export const readingWithdrawOutput = z.strictObject({
   bookId: ref,
@@ -156,12 +202,14 @@ export const readingBookOutput = z.discriminatedUnion("kind", [
   paged(summary).extend({ kind: z.literal("shelf") }),
   paged(chapter).extend({
     kind: z.literal("manifest"),
+    ...formatFields,
     bookRef: ref,
     contentRevision: revision,
     coverMediaRef: ref.nullish(),
   }),
   chapter.extend({
     kind: z.literal("chapter"),
+    ...formatFields,
     bookRef: ref,
     contentRevision: revision,
     coverMediaRef: ref.nullish(),
@@ -170,6 +218,7 @@ export const readingBookOutput = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("bundle"),
+    ...formatFields,
     bookRef: ref,
     contentRevision: revision,
     coverMediaRef: ref.nullish(),
@@ -179,6 +228,7 @@ export const readingBookOutput = z.discriminatedUnion("kind", [
         z.strictObject({
           chapterIndex,
           title: z.string(),
+          wordCount: count.optional(),
           sanitizedHtml: z.string(),
           mediaRefs: z.array(ref),
         }),
@@ -195,6 +245,24 @@ export const readingMediaInput = book
   })
   .refine((input) => (input.kind === "thumbnail") === (input.width !== undefined));
 // Binary success travels directly in the private no-store response body.
+export const readingMediaBundleInput = book.extend({
+  mediaRefs: z.array(ref).min(1).max(32),
+  maxBytes: z.int().min(65536).max(3_670_016).optional(),
+});
+export const readingMediaBundleOutput = z.instanceof(Uint8Array);
+export const readingMediaBundleManifest = z.strictObject({
+  items: z.array(
+    z.strictObject({
+      mediaRef: ref,
+      mime: z.literal("image/webp"),
+      offset: count,
+      length: count,
+      sha256: sha256Hex,
+    }),
+  ),
+  missing: z.array(ref),
+  remaining: z.array(ref),
+});
 export const readingMediaOutput = z.instanceof(Uint8Array);
 
 export const readingLocatorSchema = z.strictObject({

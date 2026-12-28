@@ -136,7 +136,65 @@ try {
       await hud.waitFor();
     };
     await frame.waitFor();
-    await page.locator(".reader-folio").waitFor();
+    const folio = page.locator(".reader-folio");
+    await folio.waitFor();
+    assert.match(await folio.innerText(), /^1 \/ \d+$/);
+    assert.equal((await folio.boundingBox()).height, 22);
+    if (width === 360) {
+      // Exercise live OS overrides without changing the stored typography.
+      const geometry = await canvas.evaluate((el) => {
+        const root = document.documentElement;
+        const initial = root.dataset.platform;
+        const frame = el.querySelector(".reader-frame");
+        const read = () => {
+          const css = getComputedStyle(frame);
+          return [parseFloat(css.top), parseFloat(css.bottom)];
+        };
+        const results = {};
+        el.style.setProperty("--ps-safe-top", "51px");
+        el.style.setProperty("--reader-bottom", "34px");
+        for (const platform of ["ios", "android", "windows", "macos", "linux"]) {
+          root.dataset.platform = platform;
+          const base = read();
+          el.dataset.chromeHidden = "true";
+          el.dataset.folioVisible = "false";
+          const quiet = read();
+          el.dataset.metaVisible = "true";
+          el.dataset.folioVisible = "true";
+          const running = read();
+          el.style.setProperty("--type-top", "2px");
+          el.style.setProperty("--type-bottom", "0px");
+          const clamped = read();
+          el.dataset.metaVisible = "false";
+          el.dataset.folioVisible = "false";
+          const custom = read();
+          results[platform] = [base, quiet, running, clamped, custom];
+          el.dataset.chromeHidden = "false";
+          el.dataset.folioVisible = "true";
+          el.style.removeProperty("--type-top");
+          el.style.removeProperty("--type-bottom");
+        }
+        root.dataset.platform = initial;
+        el.style.removeProperty("--ps-safe-top");
+        el.style.removeProperty("--reader-bottom");
+        return results;
+      });
+      for (const [os, top, full, header, bottom, quiet] of [
+        ["ios", 14, 14, 30, 24, 12],
+        ["android", 16, 22, 32, 26, 14],
+        ["windows", 24, 32, 36, 30, 20],
+        ["macos", 26, 34, 38, 32, 22],
+        ["linux", 22, 30, 36, 30, 20],
+      ]) {
+        assert.deepEqual(geometry[os], [
+          [51 + top, 34 + bottom],
+          [51 + full, 34 + quiet],
+          [51 + header, 34 + bottom],
+          [79, 56],
+          [53, 34],
+        ]);
+      }
+    }
     if (width === 390) {
       const anchor = page.locator(".inline-note-anchor").first();
       await anchor.click();
@@ -175,7 +233,7 @@ try {
     assert.deepEqual(await frame.boundingBox(), beforeHud);
     const heading = await page.locator(".reader-chapter-title").first().boundingBox();
     const header = await hud.boundingBox();
-    assert.ok(heading.y >= header.y + header.height);
+    assert.ok(heading.y >= beforeHud.y && header.height >= 44);
     assert.equal(await hud.locator(".ps-tabular").count(), 0);
     const progress = page.getByRole("slider", { name: "全书进度" });
     assert.equal(
@@ -228,6 +286,18 @@ try {
       "内容操作",
     ]);
     await shot("more");
+    const modes = menu.getByRole("group", { name: "页码显示" });
+    for (const [label, mode] of [
+      ["本章", "chapter"],
+      ["关", "off"],
+      ["全书", "book"],
+    ]) {
+      const choice = modes.getByRole("button", { name: label, exact: true });
+      await choice.click();
+      assert.equal(await choice.getAttribute("aria-pressed"), "true");
+      assert.equal(await page.evaluate(() => localStorage.getItem("ps_v3_reader_folio")), mode);
+      assert.equal(await folio.count(), mode === "off" ? 0 : 1);
+    }
     await button("专注").click();
     await button("更多阅读选项").click();
     await page.mouse.click(width / 2, 390);
@@ -297,7 +367,18 @@ try {
     assert.equal(await page.locator(".reader-folio").count(), 0);
     assert.equal(await end.innerText(), "下一章");
     const body = await frame.boundingBox();
-    assert.ok(body.y + body.height <= (await end.boundingBox()).y + 0.5);
+    const box = await end.boundingBox();
+    assert.equal(box.height, 26);
+    assert.ok(body.y + body.height <= box.y + 2.5);
+    if (width < 640) {
+      assert.ok(
+        await end.evaluate((button) => {
+          const rect = button.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.left + 5, rect.bottom - 43);
+          return rect.width >= 44 && button.contains(hit);
+        }),
+      );
+    }
     await shot("end");
     await end.click();
     await page.locator('.reader-canvas[data-reader-chapter="2"]').waitFor();

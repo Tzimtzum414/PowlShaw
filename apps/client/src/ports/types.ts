@@ -17,8 +17,12 @@ import type {
   WritingDirection,
 } from "@/lib/v3-tokens";
 
-export type BookFormat =
-  "EPUB" | "FIXED_EPUB" | "TXT" | "MD" | "CBZ" | "ZIP" | "MOBI" | "AZW3" | "COREADING";
+export type CoReadingSourceFormat =
+  "EPUB" | "FIXED_EPUB" | "TXT" | "MD" | "CBZ" | "ZIP" | "MOBI" | "AZW3";
+
+export type CoReadingPresentation = "prose" | "comic" | "fixed";
+
+export type BookFormat = CoReadingSourceFormat | "COREADING";
 
 export type ShelfBookOrigin = "local" | "coreading";
 export type TxtEncoding = "auto" | "utf-8" | "gb18030" | "big5" | "shift_jis";
@@ -64,6 +68,8 @@ export interface ShelfBook {
   readonly isbn?: string;
   readonly language?: string;
   readonly format: BookFormat;
+  readonly sourceFormat?: CoReadingSourceFormat;
+  readonly presentation?: CoReadingPresentation;
   readonly txtEncoding?: TxtEncoding;
   readonly coverUrl?: string | null;
   readonly coverAspectRatio?: number;
@@ -110,7 +116,9 @@ export interface ReaderChapterWindow {
   readonly windowGeneration?: string;
   /** Book-wide on open, chapter-specific on subsequent loads. */
   readonly publisherStatus?: PublisherStatus;
-  readonly toc?: readonly Pick<ReaderChapter, "index" | "title" | "key">[];
+  readonly toc?: readonly (Pick<ReaderChapter, "index" | "title" | "key"> & {
+    readonly wordCount?: number;
+  })[];
   readonly chapters?: readonly ReaderChapter[];
   readonly windowId?: string;
 }
@@ -330,6 +338,8 @@ export interface CoReadingBookSummary {
   readonly viewerCompletedChapters: number;
   readonly viewerCurrentChapter: number;
   readonly offlineCached: boolean;
+  readonly sourceFormat?: CoReadingSourceFormat;
+  readonly presentation?: CoReadingPresentation;
   readonly concludedAt?: string | null;
   readonly submittedByLabel?: string | null;
   readonly canWithdraw?: boolean;
@@ -343,7 +353,14 @@ export interface CoReadingSubmitPickedFile {
   readonly filename: string;
   readonly title: string;
   readonly author: string;
-  readonly mimeType: "application/epub+zip" | "text/plain" | "text/markdown";
+  readonly mimeType:
+    | "application/epub+zip"
+    | "text/plain"
+    | "text/markdown"
+    | "application/vnd.comicbook+zip"
+    | "application/zip"
+    | "application/x-mobipocket-ebook"
+    | "application/vnd.amazon.ebook";
   readonly byteLength: number;
 }
 
@@ -365,6 +382,8 @@ export interface CoReadingSubmitResult {
   readonly bookAuthor: string;
   readonly status: "active" | "recruiting" | "concluded";
   readonly totalChapters: number;
+  readonly sourceFormat?: CoReadingSourceFormat;
+  readonly presentation?: CoReadingPresentation;
 }
 
 interface CoReadingQuoteAnchor {

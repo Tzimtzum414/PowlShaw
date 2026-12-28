@@ -50,6 +50,7 @@ import { POST as postreadingSubmitComplete } from "../apps/web/src/app/api/mobil
 import { POST as postreadingWithdraw } from "../apps/web/src/app/api/mobile/reading/withdraw/route";
 import { POST as postreadingStatus } from "../apps/web/src/app/api/mobile/reading/status/route";
 import { POST as postreadingBook } from "../apps/web/src/app/api/mobile/reading/book/route";
+import { POST as postMediaBundle } from "../apps/web/src/app/api/mobile/reading/media-bundle/route";
 import { GET as getreadingMedia } from "../apps/web/src/app/api/mobile/reading/media/route";
 import { GET as getreadingMatrix } from "../apps/web/src/app/api/mobile/reading/matrix/route";
 import { GET as getreadingBubbles } from "../apps/web/src/app/api/mobile/reading/bubbles/route";
@@ -85,6 +86,7 @@ const routes = {
   "POST reading/status": postreadingStatus,
   "POST reading/book": postreadingBook,
   "GET reading/media": getreadingMedia,
+  "POST reading/media-bundle": postMediaBundle,
   "GET reading/matrix": getreadingMatrix,
   "GET reading/bubbles": getreadingBubbles,
   "POST reading/bubbles/create": postreadingBubblesCreate,
@@ -1076,7 +1078,7 @@ it("routes bundles without a version header and uses one bounded range without b
       args: ["bk", 5, 101, expect.any(String), 1, "bk"],
     });
     expect(last.chapters).toEqual([
-      { chapterIndex: 5, title: "Five", sanitizedHtml: "fifth", mediaRefs: [] },
+      { chapterIndex: 5, title: "Five", wordCount: 0, sanitizedHtml: "fifth", mediaRefs: [] },
     ]);
     expect(last.nextChapterIndex).toBeNull();
   } finally {
@@ -1191,6 +1193,21 @@ it("leaves book JSON uncompressed for edge compression and varies representation
   }
 });
 
+it("requires device and body access and blocks a takedown during binary bundle I/O", async () => {
+  const input = { ...book, mediaRefs: ["pic.webp"] };
+  await api("POST reading/media-bundle", input, "", 401);
+  await api("POST reading/media-bundle", input, token, 403);
+  await enroll();
+  await db.execute("UPDATE media_assets SET file_name='pic.webp',mime_type='image/webp'");
+  const getObject = vi.fn(async () => {
+    await db.execute("UPDATE reading_books SET status='taken_down'");
+    return new Uint8Array([1, 2]);
+  });
+  setStorageProvider({ getObject } as unknown as StorageProvider);
+  await api("POST reading/media-bundle", input, token, 404);
+  await api("POST reading/media-bundle", input, token, 404);
+  expect(getObject).toHaveBeenCalledTimes(1);
+});
 it("signs scoped tickets and committed revisions, streams media privately and blocks instantly on takedown", async () => {
   await enroll();
   const books = [{ bookRef: "bk", revision: 0 }];

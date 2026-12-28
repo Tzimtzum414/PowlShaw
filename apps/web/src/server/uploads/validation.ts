@@ -3,8 +3,9 @@ import { isReadableTextPayload } from "../../lib/server/text-book-splitter.ts";
 /** 01 §4 R4 — magic-byte verification, no SVG, strict per-purpose caps. */
 export const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 export const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
-export const MAX_EPUB_BYTES = 25 * 1024 * 1024;
-export const MAX_EPUB_BYTES_PRO = 50 * 1024 * 1024;
+export const MAX_READING_BOOK_BYTES = 100 * 1024 * 1024;
+export const MAX_EPUB_BYTES = MAX_READING_BOOK_BYTES;
+export const MAX_EPUB_BYTES_PRO = MAX_READING_BOOK_BYTES;
 
 export type DetectedMime =
   | "image/png"
@@ -17,7 +18,10 @@ export type DetectedMime =
   | "text/plain"
   | "text/markdown"
   | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-  | "application/zip";
+  | "application/vnd.comicbook+zip"
+  | "application/zip"
+  | "application/x-mobipocket-ebook"
+  | "application/vnd.amazon.ebook";
 
 const IMAGE_MIMES: readonly string[] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -31,18 +35,27 @@ function ascii(bytes: Uint8Array, start: number, length: number): string {
   return String.fromCharCode(...bytes.slice(start, start + length));
 }
 
+export function isComicPath(name: string) {
+  return (
+    !/(?:^|[\\/])(?:__MACOSX(?:[\\/]|$)|\.)/iu.test(name) &&
+    /\.(?:jpe?g|png|gif|webp)$/iu.test(name)
+  );
+}
 export function detectMime(bytes: Uint8Array): DetectedMime | null {
   if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
   if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
   if (ascii(bytes, 0, 6) === "GIF87a" || ascii(bytes, 0, 6) === "GIF89a") return "image/gif";
   if (ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WEBP") return "image/webp";
   if (ascii(bytes, 0, 5) === "%PDF-") return "application/pdf";
+  if (ascii(bytes, 60, 8) === "BOOKMOBI") return "application/x-mobipocket-ebook";
   if (startsWith(bytes, [0x50, 0x4b, 0x03, 0x04])) {
     const names = listZipEntryNames(bytes);
     if (names !== null) {
       if (names.has("word/document.xml")) return DOCX_MIME;
       if (names.has("xl/workbook.xml")) return XLSX_MIME;
-      if (names.has("meta-inf/container.xml")) return "application/epub+zip";
+      if (names.has("meta-inf/container.xml") || [...names].some((n) => /^[^/]+\.opf$/iu.test(n)))
+        return "application/epub+zip";
+      if ([...names].some(isComicPath)) return "application/vnd.comicbook+zip";
       return "application/zip";
     }
     const head = new TextDecoder("latin1").decode(bytes.slice(0, 4096));
@@ -64,15 +77,23 @@ export interface MimePolicy {
   maxBytes: number;
 }
 
-export function policyForPurpose(purpose: string, options: { pro?: boolean } = {}): MimePolicy {
+export function policyForPurpose(purpose: string, options?: { pro?: boolean }): MimePolicy {
   switch (purpose) {
     case "work_media":
       return { allowed: IMAGE_MIMES, maxBytes: MAX_IMAGE_BYTES };
     case "reading_book":
-      // 07 §4 R2 — split EPUB, plain text (.txt), or Markdown (.md). PDF is strictly rejected.
+      // PDF is intentionally excluded.
       return {
-        allowed: ["application/epub+zip", "text/plain", "text/markdown"],
-        maxBytes: options.pro ? MAX_EPUB_BYTES_PRO : MAX_EPUB_BYTES,
+        allowed: [
+          "application/epub+zip",
+          "text/plain",
+          "text/markdown",
+          "application/vnd.comicbook+zip",
+          "application/zip",
+          "application/x-mobipocket-ebook",
+          "application/vnd.amazon.ebook",
+        ],
+        maxBytes: options?.pro ? MAX_EPUB_BYTES_PRO : MAX_READING_BOOK_BYTES,
       };
     case "work_docx":
       return { allowed: [DOCX_MIME], maxBytes: MAX_DOCUMENT_BYTES };
@@ -118,6 +139,19 @@ export function validateUpload(input: {
   if (isSvg(input.bytes))
     throw new UploadValidationError("svg_forbidden", "image/svg+xml is forbidden");
   let mime = detectMime(input.bytes);
+  if (input.purpose === "reading_book") {
+    if (mime === "application/zip")
+      throw new UploadValidationError("mime_mismatch", "ZIP contains no comic pages");
+    if (mime === "application/vnd.comicbook+zip" || mime === "application/epub+zip")
+      assertZipSafe(inspectZip(input.bytes));
+    if (mime === "application/vnd.comicbook+zip" && input.expectedMime === "application/zip")
+      mime = input.expectedMime;
+    if (
+      mime === "application/x-mobipocket-ebook" &&
+      input.expectedMime === "application/vnd.amazon.ebook"
+    )
+      mime = input.expectedMime;
+  }
   if (
     !mime &&
     (input.expectedMime === "text/plain" || input.expectedMime === "text/markdown") &&
@@ -196,8 +230,15 @@ function listZipEntryNames(bytes: Uint8Array): Set<string> | null {
   return names;
 }
 
-/** Reads the ZIP central directory without decompressing (bomb-safe). */
-export function inspectZip(bytes: Uint8Array): ZipInspection {
+export interface ZipEntry {
+  name: string;
+  method: number;
+  payload: Uint8Array;
+  originalSize: number;
+  checksum: number;
+}
+/** The optional directory contains views into the source, never copies of stored pages. */
+export function inspectZip(bytes: Uint8Array, directory?: ZipEntry[]): ZipInspection {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const eocd = findZipEocd(bytes, view);
   if (eocd < 0)
@@ -207,6 +248,10 @@ export function inspectZip(bytes: Uint8Array): ZipInspection {
   if (entries === 0xffff || cursor === 0xffffffff) {
     throw new UploadValidationError("zip_bomb", "ZIP64 archives are not permitted");
   }
+  if (entries > ZIP_MAX_ENTRIES)
+    throw new UploadValidationError("zip_bomb", "Too many ZIP entries");
+  const directoryStart = cursor;
+  const decoder = new TextDecoder();
   let compressedBytes = 0;
   let uncompressedBytes = 0;
   for (let index = 0; index < entries; index += 1) {
@@ -223,6 +268,31 @@ export function inspectZip(bytes: Uint8Array): ZipInspection {
     const nameLength = view.getUint16(cursor + 28, true);
     const extraLength = view.getUint16(cursor + 30, true);
     const commentLength = view.getUint16(cursor + 32, true);
+    if (directory) {
+      const local = view.getUint32(cursor + 42, true);
+      const method = view.getUint16(cursor + 10, true);
+      if (
+        cursor + 46 + nameLength + extraLength + commentLength > eocd ||
+        local + 30 > directoryStart ||
+        view.getUint32(local, true) !== 0x04034b50 ||
+        view.getUint16(cursor + 8, true) & 1 ||
+        view.getUint16(local + 8, true) !== method ||
+        (method !== 0 && method !== 8) ||
+        (method === 0 && entryCompressed !== entryUncompressed)
+      )
+        throw new UploadValidationError("zip_corrupt", "Invalid or encrypted ZIP entry");
+      const start =
+        local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+      if (start + entryCompressed > directoryStart || compressedBytes > directoryStart)
+        throw new UploadValidationError("zip_corrupt", "Invalid ZIP entry extent");
+      directory.push({
+        name: decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLength)),
+        method,
+        payload: bytes.subarray(start, start + entryCompressed),
+        originalSize: entryUncompressed,
+        checksum: view.getUint32(cursor + 16, true),
+      });
+    }
     cursor += 46 + nameLength + extraLength + commentLength;
   }
   return { entries, compressedBytes, uncompressedBytes };

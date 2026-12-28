@@ -851,10 +851,11 @@ function activeMarkup(xml: string): string {
 
 function epubPackage(entries: Map<string, Uint8Array>) {
   const container = findEntry(entries, "META-INF/container.xml")?.bytes;
-  if (!container) throw new Error("EPUB is missing META-INF/container.xml");
+  const rootOpf = [...entries.keys()].find((name) => /^[^/]+\.opf$/iu.test(name));
+  if (!container && !rootOpf) throw new Error("EPUB is missing META-INF/container.xml");
   const containerXml = activeMarkup(new TextDecoder().decode(container));
   const rootfile = /<(?:[a-zA-Z_][\w.-]*:)?rootfile\b[^>]*>/iu.exec(containerXml)?.[0] ?? "";
-  const opfPath = attrValue(rootfile, "full-path");
+  const opfPath = container ? attrValue(rootfile, "full-path") : rootOpf;
   if (!opfPath) throw new Error("EPUB container has no rootfile");
 
   const opfEntry = findEntry(entries, opfPath);
@@ -963,7 +964,11 @@ export async function splitEpubWithCover(bytes: Uint8Array) {
   } catch {
     // Optional cover metadata must never block a readable book.
   }
-  return { chapters, cover };
+  const isFixedLayout =
+    /<(?:[\w.-]+:)?meta\b[^>]*\bproperty\s*=\s*["']rendition:layout["'][^>]*>\s*pre-paginated\s*</iu.test(
+      pkg.opf,
+    );
+  return { chapters, cover, isFixedLayout };
 }
 
 export async function splitEpub(bytes: Uint8Array): Promise<EpubChapter[]> {
@@ -1002,12 +1007,15 @@ function splitChapters({ entries, opf, manifest }: EpubPackage): EpubChapter[] {
 
   for (const { idref } of activeRefs) {
     const item = manifest.get(idref);
-    if (!item || !/xhtml|html/iu.test(item.mediaType)) continue;
+    if (!item || !/xhtml|html|image\/svg|image\/(?:jpeg|png|webp|gif)/iu.test(item.mediaType))
+      continue;
     const chapterEntry = findEntry(entries, item.href);
     if (!chapterEntry) continue;
     // Skip the EPUB 3 navigation TOC document itself when other spine documents exist.
     if (activeRefs.length > 1 && navKeys.has(chapterEntry.key.toLowerCase())) continue;
-    const raw = new TextDecoder("utf-8").decode(chapterEntry.bytes);
+    const raw = /^image\/(?:jpeg|png|webp|gif)$/iu.test(item.mediaType)
+      ? `<img src="${escapeAttribute(chapterEntry.key.split("/").at(-1)!)}" />`
+      : new TextDecoder("utf-8").decode(chapterEntry.bytes);
     const body = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/iu.exec(raw)?.[1] ?? raw;
     const docTitle = textOf(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/iu.exec(raw)?.[1] ?? "");
     if (docTitle) docTitleCounts.set(docTitle, (docTitleCounts.get(docTitle) ?? 0) + 1);

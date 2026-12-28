@@ -172,6 +172,10 @@ function toScheduleDrafts(
 
 function resolveExpectedMime(fileName: string): string | null {
   const lower = fileName.trim().toLowerCase();
+  if (lower.endsWith(".cbz")) return "application/vnd.comicbook+zip";
+  if (lower.endsWith(".zip")) return "application/zip";
+  if (lower.endsWith(".mobi")) return "application/x-mobipocket-ebook";
+  if (lower.endsWith(".azw3")) return "application/vnd.amazon.ebook";
   if (lower.endsWith(".epub")) return "application/epub+zip";
   if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
   if (lower.endsWith(".txt")) return "text/plain";
@@ -507,7 +511,6 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
   const seqRef = useRef(1);
   const chapterRequest = useRef(0);
   const mountedRef = useRef(true);
-  const pollTimerRef = useRef<number | null>(null);
 
   const nextRowKey = () => {
     const val = seqRef.current;
@@ -544,6 +547,7 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
   // Upload & split panel state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState<number>();
   const [uploadStage, setUploadStage] = useState<string | null>(null);
   const [uploadFeedback, setUploadFeedback] = useState<FeedbackState | null>(null);
   const [overwriteConfirmTarget, setOverwriteConfirmTarget] = useState<{
@@ -561,10 +565,6 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
     };
   }, []);
 
@@ -887,13 +887,7 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
     setUploadFeedback(null);
   };
 
-  const waitDelay = (ms: number) =>
-    new Promise<void>((resolve) => {
-      pollTimerRef.current = window.setTimeout(() => {
-        pollTimerRef.current = null;
-        resolve();
-      }, ms);
-    });
+  const waitDelay = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
   const executeUploadBook = async (
     targetBook: AdminReadingBookItem,
@@ -901,7 +895,7 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
     allowOverwrite: boolean,
   ) => {
     const expectedMime = resolveExpectedMime(file.name);
-    if (!expectedMime) {
+    if (!expectedMime || file.size === 0 || file.size > 100 * 1024 * 1024) {
       setUploadFeedback({
         variant: "error",
         message: p5Copy.adminReading.uploadOnlyEpubError,
@@ -954,79 +948,117 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
         return;
       }
 
-      const { jobId, uploadUrl } = (await presignRes.json()) as {
+      const { jobId, chunkSizeBytes, totalChunks } = (await presignRes.json()) as {
         jobId: string;
-        uploadUrl: string;
+        chunkSizeBytes: number;
+        totalChunks: number;
       };
-
-      if (!mountedRef.current) return;
+      if (
+        !Number.isInteger(totalChunks) ||
+        totalChunks < 1 ||
+        totalChunks > 50 ||
+        chunkSizeBytes !== 2 * 1024 * 1024
+      )
+        throw new Error();
+      const post = async (url: string, init: RequestInit) => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const response = await fetch(url, {
+              ...init,
+              method: "POST",
+              ...(typeof AbortSignal.timeout === "function"
+                ? { signal: AbortSignal.timeout(90000) }
+                : {}),
+            });
+            if (attempt === 3 || (response.status !== 429 && response.status < 500))
+              return response;
+          } catch (error) {
+            if (attempt === 3) throw error;
+          }
+          await waitDelay(350 * 2 ** attempt);
+        }
+      };
+      let next = 0,
+        done = 0,
+        uploaded = 0;
+      let failed = false;
+      const worker = async () => {
+        while (mountedRef.current && !failed && next < totalChunks) {
+          const chunkIndex = next++;
+          const bytes = file.slice(chunkIndex * chunkSizeBytes, (chunkIndex + 1) * chunkSizeBytes);
+          const digest = await crypto.subtle.digest("SHA-256", await bytes.arrayBuffer());
+          const chunkSha256 = Array.from(new Uint8Array(digest), (byte) =>
+            byte.toString(16).padStart(2, "0"),
+          ).join("");
+          const params = new URLSearchParams({
+            jobId,
+            bookId: targetBook.id,
+            chunkIndex: String(chunkIndex),
+            totalChunks: String(totalChunks),
+            chunkSha256,
+          });
+          const response = await post("/api/desk/uploads/chunk?" + params, {
+            body: bytes,
+            headers: { "Content-Type": "application/octet-stream" },
+          });
+          if (!response.ok) {
+            failed = true;
+            throw new Error();
+          }
+          uploaded += bytes.size;
+          done++;
+          const percent = Math.floor((100 * uploaded) / file.size);
+          setUploadPercent(percent);
+          setUploadStage(
+            formatSiteCopy(p5Copy.adminReading.uploadChunkTemplate, {
+              percent,
+              done,
+              total: totalChunks,
+            }),
+          );
+        }
+      };
       setUploadStage(p5Copy.adminReading.uploadStagePutting);
-
-      const putRes = await fetch(uploadUrl, {
-        method: "PUT",
-        headers: { "content-type": expectedMime },
-        body: file,
-      });
-
-      if (!putRes.ok) {
-        setUploadFeedback({
-          variant: "error",
-          message: `${p5Copy.adminReading.uploadFailedPrefix}HTTP ${putRes.status}`,
-        });
-        return;
-      }
-
-      if (!mountedRef.current) return;
+      const workers = await Promise.allSettled(
+        Array.from({ length: Math.min(3, totalChunks) }, worker),
+      );
+      if (workers.some((r) => r.status === "rejected")) throw new Error();
+      setUploadPercent(undefined);
       setUploadStage(p5Copy.adminReading.uploadStageProcessing);
-
-      const commitRes = await fetch("/api/desk/uploads/commit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jobId }),
-      });
-
-      if (!commitRes.ok) {
-        const errPayload = (await commitRes.json().catch(() => ({}))) as { error?: string };
-        setUploadFeedback({
-          variant: "error",
-          message: `${p5Copy.adminReading.uploadFailedPrefix}${resolveApiErrorMessage(
-            catalog,
-            p2Copy,
-            p5Copy,
-            commitRes.status,
-            errPayload.error,
-          )}`,
+      let cursor = 0;
+      while (mountedRef.current) {
+        const response = await post("/api/desk/uploads/commit", {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jobId, totalChunks, cursor }),
         });
-        return;
-      }
-
-      for (let attempt = 0; attempt < 60; attempt += 1) {
-        await waitDelay(1200);
-        if (!mountedRef.current) return;
-
-        const pollRes = await fetch(`/api/desk/uploads/${encodeURIComponent(jobId)}`, {
-          cache: "no-store",
-        });
-        if (!pollRes.ok) {
-          const errPayload = (await pollRes.json().catch(() => ({}))) as { error?: string };
+        const job = (await response.json()) as {
+          status?: string;
+          result?: { chapters?: number };
+          error?: string;
+          processedCount: number;
+          totalCount: number;
+          nextCursor: number;
+        };
+        if (response.ok && job.status === "processing" && job.nextCursor > cursor) {
+          cursor = job.nextCursor;
+          setUploadPercent(Math.floor((100 * job.processedCount) / job.totalCount));
+          setUploadStage(
+            formatSiteCopy(p5Copy.adminReading.uploadPagesTemplate, {
+              done: job.processedCount,
+              total: job.totalCount,
+            }),
+          );
+          continue;
+        }
+        if ((!response.ok || job.status !== "committed") && job.status !== "failed") {
           setUploadFeedback({
             variant: "error",
-            message: `${p5Copy.adminReading.uploadFailedPrefix}${resolveApiErrorMessage(
-              catalog,
-              p2Copy,
-              p5Copy,
-              pollRes.status,
-              errPayload.error,
-            )}`,
+            message:
+              p5Copy.adminReading.uploadFailedPrefix +
+              resolveApiErrorMessage(catalog, p2Copy, p5Copy, response.status, job.error),
           });
           return;
         }
-
-        const job = (await pollRes.json()) as {
-          status?: string;
-          result?: { chapters?: number } | null;
-          error?: string | null;
-        };
 
         if (job.status === "committed") {
           const refreshed = await refreshBooksFromApi();
@@ -1069,7 +1101,9 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
                 ? p5Copy.adminReading.uploadAlreadyHasChaptersError
                 : errText.includes("target_mismatch")
                   ? p5Copy.adminReading.uploadTargetMismatchError
-                  : errText || catalog.errors.unexpectedErrorDescription
+                  : errText.includes("DRM")
+                    ? p5Copy.adminReading.uploadDrmError
+                    : catalog.errors.unexpectedErrorDescription
             }`,
           });
           return;
@@ -1093,6 +1127,7 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
       if (mountedRef.current) {
         setUploading(false);
         setUploadStage(null);
+        setUploadPercent(undefined);
       }
     }
   };
@@ -1115,7 +1150,11 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
       fileInputRef.current?.focus();
       return;
     }
-    if (!resolveExpectedMime(selectedFile.name)) {
+    if (
+      !resolveExpectedMime(selectedFile.name) ||
+      !selectedFile.size ||
+      selectedFile.size > 100 * 1024 * 1024
+    ) {
       setUploadFeedback({
         variant: "error",
         message: p5Copy.adminReading.uploadOnlyEpubError,
@@ -1729,7 +1768,7 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
                           required
                           aria-invalid={uploadFeedback?.variant === "error" && !selectedFile}
                           aria-describedby={uploadFeedback ? `${fileInputId}-feedback` : undefined}
-                          accept=".epub,.txt,.md,.markdown,application/epub+zip,text/plain,text/markdown,application/octet-stream"
+                          accept=".epub,.txt,.md,.markdown,.cbz,.zip,.mobi,.azw3"
                           disabled={uploading}
                           onChange={handleFileSelected}
                           className="min-h-[44px] w-full cursor-pointer border-b border-[var(--border-control)] py-2 font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-primary)] file:mr-3 file:min-h-[36px] file:cursor-pointer file:border file:border-[var(--ink-primary)] file:bg-transparent file:px-3 file:py-1 file:font-[family-name:var(--font-ui)] file:text-[12px] file:font-medium file:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:border-dashed disabled:text-[var(--ink-muted)]"
@@ -1737,7 +1776,15 @@ export function AdminReadingClient({ actor, initialBooks }: Readonly<AdminReadin
                       </div>
 
                       {uploadStage ? (
-                        <StatusNotice variant="info">{uploadStage}</StatusNotice>
+                        <div role="status">
+                          <StatusNotice variant="info">{uploadStage}</StatusNotice>
+                          <progress
+                            className="w-full accent-[var(--accent-vermilion)]"
+                            aria-label={uploadStage}
+                            max={100}
+                            value={uploadPercent}
+                          />
+                        </div>
                       ) : null}
 
                       {uploadFeedback ? (

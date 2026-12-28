@@ -188,7 +188,8 @@ pub fn run() {
     let builder = builder.manage(native::DesktopChrome::default()).plugin(
         tauri::plugin::Builder::<tauri::Wry>::new("desktop-chrome")
             .js_init_script(format!(
-                "Object.defineProperty(window,'__PS_DESKTOP_OS__',{{value:'{}'}});\n{}",
+                "{}Object.defineProperty(window,'__PS_DESKTOP_OS__',{{value:'{}'}});\n{}",
+                native::platform_script(),
                 std::env::consts::OS,
                 include_str!("window.js")
             ))
