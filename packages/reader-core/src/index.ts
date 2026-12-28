@@ -29,3 +29,5 @@ export {
   type MarkColor,
   type NightPaper,
 } from "@powlshaw/contracts";
+export { markSwatches } from "./local-marks.ts";
+export { attachLocalMarks } from "./browser-marks.ts";

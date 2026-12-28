@@ -24,6 +24,8 @@ import {
   type ReadingNightPaperKey,
 } from "@/lib/ui/appearance";
 import { FONT_SIZE_STEPS_PX, useReaderPrefs, writeFontStep } from "@/lib/ui/reader-prefs";
+import { BookLayoutControls } from "./BookLayoutControls";
+import { setBookLayout } from "@/lib/ui/book-layout";
 import { ReadingFontPicker } from "@/components/primitives/ReadingFontPicker";
 import { extractCustomFontId, resolveReadingFontStack } from "@/lib/ui/reading-fonts";
 
@@ -47,6 +49,8 @@ export interface PaperSchemePopoverProps {
   variant?: "default" | "eyebrow";
   /** When true (reading pages only), displays the full Reading Appearance panel (live sample, day/night, 5+5 papers, font size & leading). */
   showReadingPaper?: boolean;
+  leadingOverride?: number | null;
+  bookMode?: "author" | "standard";
   className?: string;
 }
 
@@ -61,6 +65,8 @@ export function PaperSchemePopover({
   compact = false,
   variant = "default",
   showReadingPaper = false,
+  bookMode,
+  leadingOverride,
   className = "",
 }: Readonly<PaperSchemePopoverProps>) {
   const catalog = useSiteCopy();
@@ -210,7 +216,7 @@ export function PaperSchemePopover({
         </svg>
         {showReadingPaper ? (
           <span className="font-[family-name:var(--font-ui)] text-[12px] leading-none font-medium whitespace-nowrap">
-            {readingPaperCopy.triggerLabel} · A
+            {readingPaperCopy.triggerLabel}
           </span>
         ) : null}
       </button>
@@ -255,7 +261,7 @@ export function PaperSchemePopover({
                 style={{
                   fontFamily: resolvedPreviewFont.family,
                   fontSize: `${Math.min(18, Math.max(13.5, Math.round((activeFontSizePx - 1) * resolvedPreviewFont.opticalScale * 10) / 10))}px`,
-                  lineHeight: activeLeadingOption.ratio,
+                  lineHeight: leadingOverride ?? activeLeadingOption.ratio,
                 }}
               >
                 {readingPaperCopy.previewSample}
@@ -396,18 +402,21 @@ export function PaperSchemePopover({
                 <div className="flex items-center justify-between text-[var(--ink-muted)]">
                   <span>{readingPaperCopy.leadingSectionTitle}</span>
                   <span className="font-[family-name:var(--font-mono)] tabular-nums">
-                    {activeLeadingOption.ratio}
+                    {leadingOverride ?? activeLeadingOption.ratio}
                   </span>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
                   {READING_LEADING_OPTIONS.map((opt) => {
-                    const active = readingLeading === opt.key;
+                    const active = !leadingOverride && readingLeading === opt.key;
                     return (
                       <button
                         key={opt.key}
                         type="button"
                         aria-pressed={active}
-                        onClick={() => applyReadingLeadingToDom(opt.key, true)}
+                        onClick={() => {
+                          if (bookMode) setBookLayout({ leading: null });
+                          applyReadingLeadingToDom(opt.key, true);
+                        }}
                         className={`min-h-[34px] cursor-pointer border px-0.5 [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] ${
                           active
                             ? "border-[var(--accent-vermilion)] bg-[var(--surface-mark-reading)] text-[var(--accent-vermilion-ink)]"
@@ -422,6 +431,7 @@ export function PaperSchemePopover({
               </div>
             </div>
 
+            {bookMode && <BookLayoutControls author={bookMode === "author"} />}
             {/* Independent Global Page Ground Section (clearly labeled in both light & dark modes) */}
             <div className="border-t border-[var(--border-hair)] pt-2">
               <div className="mb-1.5 flex items-baseline justify-between gap-2 font-[family-name:var(--font-ui)] text-[12px] font-medium">

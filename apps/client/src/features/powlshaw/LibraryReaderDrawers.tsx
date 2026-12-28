@@ -13,7 +13,8 @@ import { libraryDestination } from "./libraryBacklinks";
 import type { SalonTarget } from "./SalonDetailDrawer";
 import { control, Feedback, usePendingAction } from "../coreading/CommunityControls";
 
-export type LibraryPanel = "toc" | "related" | "type" | "more";
+import { excludedExcerptContent } from "./useLibraryPages";
+export type LibraryPanel = "search" | "toc" | "related" | "type" | "more";
 export type FollowLink = (target: SalonTarget) => void;
 
 export function neighbours(work: LibraryWorkContent) {
@@ -93,8 +94,92 @@ export function ChapterEnd({
   );
 }
 
+function ChapterSearch({
+  article,
+  onMatch,
+}: {
+  article: React.RefObject<HTMLElement | null>;
+  onMatch: (range: Range) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [pending, setPending] = useState(false);
+  const [matches, setMatches] = useState<{ range: Range; label: string }[]>([]);
+  useEffect(() => {
+    const root = article.current?.querySelector(".ps-editorial-html");
+    const term = query.trim();
+    if (!term || !root) return;
+    const timer = window.setTimeout(() => {
+      const hits: { range: Range; label: string }[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let block: Element | null = null;
+      let text = "";
+      const parts: { node: Text; start: number; end: number }[] = [];
+      function flush() {
+        for (
+          let pos = text.indexOf(term);
+          pos >= 0 && hits.length < 100;
+          pos = text.indexOf(term, pos + term.length)
+        ) {
+          const first = parts.find((p) => p.end > pos)!;
+          const last = parts.find((p) => p.end >= pos + term.length)!;
+          const range = new Range();
+          range.setStart(first.node, pos - first.start);
+          range.setEnd(last.node, pos + term.length - last.start);
+          hits.push({ range, label: text.slice(Math.max(0, pos - 18), pos + term.length + 22) });
+        }
+        text = "";
+        parts.length = 0;
+      }
+      for (let node = walker.nextNode(); node && hits.length < 100; node = walker.nextNode()) {
+        const el = node.parentElement;
+        if (!el || el.closest(excludedExcerptContent)) {
+          flush();
+          continue;
+        }
+        const parent = el.closest("p,li,h1,h2,h3,h4,pre,blockquote,td,div");
+        if (parent !== block) flush();
+        block = parent;
+        const start = text.length;
+        text += (node as Text).data;
+        parts.push({ node: node as Text, start, end: text.length });
+      }
+      flush();
+      setMatches(hits);
+      setPending(false);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [article, query]);
+  return (
+    <div className="ps-work-list">
+      <input
+        type="search"
+        className="w-full min-h-11 border-b border-[var(--border-control)] bg-transparent"
+        aria-label="搜索本章"
+        placeholder="搜索本章"
+        value={query}
+        onChange={(e) => {
+          setQuery(e.currentTarget.value);
+          setMatches([]);
+          setPending(true);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && matches[0])
+            onMatch(matches[0].range);
+        }}
+      />
+      {query.trim() && !pending && !matches.length && <p className="ps-ui-label">未找到匹配内容</p>}
+      {matches.map((hit, index) => (
+        <button key={index} type="button" onClick={() => onMatch(hit.range)}>
+          {hit.label}
+        </button>
+      ))}
+    </div>
+  );
+}
 export function LibraryReaderDrawers({
   panel,
+  article,
+  onMatch,
   work,
   onClose,
   onChapter,
@@ -104,6 +189,8 @@ export function LibraryReaderDrawers({
   display,
 }: {
   panel: Exclude<LibraryPanel, "type">;
+  article: React.RefObject<HTMLElement | null>;
+  onMatch: (range: Range) => void;
   work: LibraryWorkContent;
   onClose: () => void;
   onChapter: (slug: string) => void;
@@ -142,13 +229,14 @@ export function LibraryReaderDrawers({
     <WarmDrawer
       open
       onClose={onClose}
-      title={{ toc: "目录", related: "边注与关联", more: "更多" }[panel]}
+      title={{ search: "搜索", toc: "目录", related: "边注与关联", more: "更多" }[panel]}
       mobileHeight={panel === "more" ? "compact" : "browse"}
       desktopFloating
       autoHeightDesktop
       scrimLight
       maxHeightClass={panel === "related" ? "reader-preview-sheet" : "max-h-[85dvh]"}
     >
+      {panel === "search" && <ChapterSearch article={article} onMatch={onMatch} />}
       {panel === "toc" && returnPoint && (
         <header className="flex flex-wrap items-center gap-x-3 border-b border-[var(--border-hair)] pb-2">
           <p className="ps-ui-label min-w-0 flex-[1_1_12rem] whitespace-normal [overflow-wrap:anywhere]">

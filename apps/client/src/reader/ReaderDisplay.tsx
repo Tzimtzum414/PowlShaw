@@ -20,7 +20,8 @@ export function useReaderDisplay(chrome: ReaderChrome, legacyMeta: boolean) {
     ["narrow", "normal", "wide"] as const,
     "normal",
   );
-  const mode = focus.enabled ? (chrome.preferred ? "全屏" : "专注") : "标准";
+  const focused = focus.enabled || (chrome.fullscreen && chrome.preferred);
+  const mode = focused ? (chrome.preferred ? "全屏" : "专注") : "标准";
   return {
     mode,
     header,
@@ -30,8 +31,8 @@ export function useReaderDisplay(chrome: ReaderChrome, legacyMeta: boolean) {
     zone,
     setZone,
     chrome,
-    showHeader: header.enabled && !focus.enabled,
-    showTime: time.enabled && !focus.enabled,
+    showHeader: header.enabled && !focused,
+    showTime: time.enabled && !focused,
     select(next: "标准" | "专注" | "全屏") {
       focus.set(next !== "标准");
       if (chrome.preferred !== (next === "全屏")) chrome.setPreferred(next === "全屏");
@@ -80,7 +81,11 @@ export function DisplayOptions({ display }: { display: ReaderDisplay }) {
       <WarmSwitch
         label={chrome.fullscreen ? "全屏阅读" : "隐藏状态栏"}
         checked={chrome.preferred}
-        onCheckedChange={chrome.setPreferred}
+        onCheckedChange={
+          chrome.fullscreen
+            ? (value) => display.select(value ? "全屏" : "标准")
+            : chrome.setPreferred
+        }
       />
       {chrome.retry && (
         <button

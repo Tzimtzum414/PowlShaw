@@ -70,15 +70,17 @@ export function useReadingFocus(
   frozen: boolean,
   paged: boolean,
   vertical: boolean,
-  chapter: object,
+  chapter: object | null,
 ) {
   const paused = useEffectEvent(() => frozen || window.getSelection()?.isCollapsed === false);
   const resume = useRef<() => void>(() => {});
   useLayoutEffect(() => {
     const viewport = frame.current;
-    const canvas = viewport?.closest<HTMLElement>(".reader-canvas");
-    const track = viewport?.querySelector<HTMLElement>(".reader-track");
-    const measure = viewport?.querySelector<HTMLElement>(".reader-measure");
+    const canvas = viewport?.closest<HTMLElement>(".reader-canvas, .ps-work-canvas");
+    const track = viewport?.querySelector<HTMLElement>(".reader-track, .ps-work-leaf");
+    const library = track?.classList.contains("ps-work-leaf");
+    const selector = library ? ".ps-editorial-html p" : ".reader-paragraph";
+    const measure = library ? viewport : viewport?.querySelector<HTMLElement>(".reader-measure");
     if (!viewport || !canvas || !track || !measure || mode === "off") return;
     let current: HTMLElement | null = null;
     let column = 0;
@@ -95,7 +97,11 @@ export function useReadingFocus(
       const box = (paged ? measure : viewport).getBoundingClientRect();
       const spread = viewport.hasAttribute("data-spread");
       const fragments = Array.from(paragraphs.visible).flatMap((node) =>
-        node.querySelector("[data-para-index]")?.hasChildNodes()
+        (
+          library
+            ? node.textContent?.trim()
+            : node.querySelector("[data-para-index]")?.hasChildNodes()
+        )
           ? Array.from(node.getClientRects(), (rect) => ({ node, rect }))
           : [],
       );
@@ -152,11 +158,11 @@ export function useReadingFocus(
         return;
       const box = measure.getBoundingClientRect();
       column = Number(e.clientX > box.left + box.width / 2);
-      picked = e.target.closest<HTMLElement>(".reader-paragraph");
+      picked = e.target.closest<HTMLElement>(selector);
       queue();
     };
     resume.current = queue;
-    const paragraphs = visibleParagraphs(viewport, queue);
+    const paragraphs = visibleParagraphs(viewport, queue, undefined, selector);
     const resize = new ResizeObserver(queue);
     resize.observe(measure);
     const changes = new MutationObserver(move);

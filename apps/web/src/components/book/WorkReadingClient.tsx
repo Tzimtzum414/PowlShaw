@@ -1029,6 +1029,9 @@ export function WorkReadingClient({
 
       {view.reading.contentHtml.trim().length > 0 ? (
         <SelectionFloatBar
+          key={"selection:" + viewerKey}
+          markScope={isLoggedIn && !viewerAccountScope ? null : viewerKey}
+          revision={view.reading.contentHtml}
           proseRef={proseRef}
           enabled={true}
           suppressed={

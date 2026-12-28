@@ -5,12 +5,16 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { Icon } from "@/components/primitives";
 import { formatSiteCopy } from "@/config/site-copy";
 import {
+  clipRangeToContainer,
   extractProseSelection,
   type CapturedProseSelection,
   type CapturedSelectionAnchor,
 } from "@/lib/ui/bubble-anchors";
 
+import { attachLocalMarks, markSwatches } from "@powlshaw/reader-core";
 export interface SelectionFloatBarProps {
+  readonly markScope?: string | null;
+  readonly revision?: string;
   readonly proseRef: RefObject<HTMLElement | null>;
   readonly enabled: boolean;
   /** Suppresses the top-layer popover while another modal/drawer is open so overlays never collide. */
@@ -45,6 +49,8 @@ function isCoarsePointerDevice(): boolean {
  *   devices when mobile OS overlays momentarily clear `window.getSelection()`.
  */
 export function SelectionFloatBar({
+  markScope,
+  revision,
   proseRef,
   enabled,
   suppressed = false,
@@ -58,6 +64,31 @@ export function SelectionFloatBar({
   clearSignal = 0,
 }: Readonly<SelectionFloatBarProps>) {
   const catalog = useSiteCopy();
+  const copy = useExtraCopy("readingPaper");
+  const store = useRef<ReturnType<typeof attachLocalMarks>>(undefined);
+  const selectionRange = useRef<Range | null>(null);
+  const [palette, setPalette] = useState(false);
+  const [custom, setCustom] = useState("#a5adba");
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const root = proseRef.current;
+    if (!enabled || !markScope || !root) return;
+    const marks = attachLocalMarks(root, markScope);
+    store.current = marks;
+    return () => {
+      marks?.dispose();
+      store.current = undefined;
+      selectionRange.current = null;
+    };
+  }, [enabled, markScope, proseRef, revision]);
+  function paint(color: string | null) {
+    const range = selectionRange.current;
+    if (!range || !store.current?.save(range, color)) {
+      setFailed(true);
+      return;
+    }
+    clearSelection();
+  }
   const p5 = useExtraCopy("p5").reading;
 
   const [capturedState, setCapturedState] = useState<{
@@ -94,6 +125,20 @@ export function SelectionFloatBar({
       if (!proseEl) return;
       const extracted = extractProseSelection(proseEl);
       if (extracted) {
+        const live = window.getSelection();
+        const next = live?.rangeCount ? clipRangeToContainer(live.getRangeAt(0), proseEl) : null;
+        const prev = selectionRange.current;
+        if (
+          next &&
+          prev &&
+          barRef.current?.dataset.open === "true" &&
+          next.compareBoundaryPoints(Range.START_TO_START, prev) === 0 &&
+          next.compareBoundaryPoints(Range.END_TO_END, prev) === 0
+        )
+          return;
+        selectionRange.current = next;
+        setPalette(false);
+        setFailed(false);
         setCapturedState({ selection: extracted, signal: clearSignal });
         return;
       }
@@ -148,6 +193,7 @@ export function SelectionFloatBar({
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.target instanceof Node && barRef.current?.contains(event.target)) return;
       if (
         event.shiftKey ||
         event.key === "ArrowLeft" ||
@@ -234,7 +280,29 @@ export function SelectionFloatBar({
     }
   }, [shouldShow]);
 
+  useEffect(() => {
+    const el = barRef.current;
+    if (!el || !shouldShow) return;
+    const place = () => {
+      const rect = selectionRange.current?.getBoundingClientRect();
+      if (!rect) return;
+      el.dataset.above = String(
+        rect.bottom > innerHeight - el.offsetHeight - 96 && rect.top > el.offsetHeight + 32,
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, { passive: true });
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place);
+      delete el.dataset.above;
+    };
+  }, [activeCapture, shouldShow, palette]);
   const clearSelection = () => {
+    selectionRange.current = null;
+    setPalette(false);
+    setFailed(false);
     pointerDownInBarRef.current = false;
     setCapturedState({ selection: null, signal: clearSignal });
     window.getSelection()?.removeAllRanges();
@@ -260,6 +328,10 @@ export function SelectionFloatBar({
   // Roving-tabindex keyboard fallback only when native `focusgroup` is absent (`modern-web-guidance` `toolbar`).
   useEffect(() => {
     const bar = barRef.current;
+    if (palette && shouldShow)
+      bar
+        ?.querySelector<HTMLButtonElement>(".ps-mark-palette button")
+        ?.focus({ preventScroll: true });
     if (!bar || typeof HTMLElement === "undefined" || "focusGroup" in HTMLElement.prototype) {
       return;
     }
@@ -312,14 +384,15 @@ export function SelectionFloatBar({
       bar.removeEventListener("focusin", onFocusIn);
       bar.removeEventListener("keydown", onKeyDown);
     };
-  }, [activeCapture, shouldShow]);
+  }, [activeCapture, shouldShow, palette]);
 
   const activeBubbleAnchor = activeCapture?.bubbleAnchor ?? null;
   const hasActions =
     Boolean(showBubbleActions && onDropBubble && activeBubbleAnchor) ||
     Boolean(showBubbleActions && onQuickPrivateSave && activeBubbleAnchor) ||
     Boolean(onShareExcerpt) ||
-    Boolean(onTransferToNotes);
+    Boolean(onTransferToNotes) ||
+    Boolean(markScope);
 
   return (
     <div
@@ -363,69 +436,108 @@ export function SelectionFloatBar({
 
           {hasActions ? (
             <div className="ps-selection-float-bar__actions">
-              {showBubbleActions && onDropBubble && activeBubbleAnchor ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const anchor = activeBubbleAnchor;
-                    clearSelection();
-                    onDropBubble(anchor);
-                  }}
-                  className="ps-selection-float-bar__btn ps-selection-float-bar__btn--primary"
-                >
-                  <Icon name="message-square" size={14} />
-                  <span>{p5.selectionBarDropBubble}</span>
-                </button>
-              ) : null}
+              {palette ? (
+                <div className="ps-mark-palette">
+                  {Object.entries(markSwatches).map(([key, color]) => (
+                    <button
+                      type="button"
+                      key={key}
+                      aria-label={copy.markColors[key as keyof typeof markSwatches]}
+                      onClick={() => paint(color)}
+                    >
+                      <span style={{ backgroundColor: color }} />
+                    </button>
+                  ))}
+                  <input
+                    type="color"
+                    aria-label={copy.markCustom}
+                    value={custom}
+                    onChange={(e) => setCustom(e.currentTarget.value)}
+                  />
+                  <button type="button" onClick={() => paint(custom)}>
+                    {copy.markApply}
+                  </button>
+                  <button type="button" onClick={() => paint(null)} aria-label={copy.markRemove}>
+                    {copy.markClear}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {markScope && typeof Highlight !== "undefined" && (
+                    <button
+                      type="button"
+                      className="ps-selection-float-bar__btn"
+                      onClick={() => setPalette(true)}
+                    >
+                      <Icon name="bookmark" size={14} />
+                      <span>{copy.markLabel}</span>
+                    </button>
+                  )}
+                  {showBubbleActions && onDropBubble && activeBubbleAnchor ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const anchor = activeBubbleAnchor;
+                        clearSelection();
+                        onDropBubble(anchor);
+                      }}
+                      className="ps-selection-float-bar__btn ps-selection-float-bar__btn--primary"
+                    >
+                      <Icon name="message-square" size={14} />
+                      <span>{p5.selectionBarDropBubble}</span>
+                    </button>
+                  ) : null}
 
-              {showBubbleActions && onQuickPrivateSave && activeBubbleAnchor ? (
-                <button
-                  type="button"
-                  disabled={savingQuickPrivate}
-                  onClick={() => {
-                    const anchor = activeBubbleAnchor;
-                    clearSelection();
-                    onQuickPrivateSave(anchor);
-                  }}
-                  className="ps-selection-float-bar__btn"
-                >
-                  <Icon name="lock" size={13} />
-                  <span>{p5.selectionBarPrivateSave}</span>
-                </button>
-              ) : null}
+                  {showBubbleActions && onQuickPrivateSave && activeBubbleAnchor ? (
+                    <button
+                      type="button"
+                      disabled={savingQuickPrivate}
+                      onClick={() => {
+                        const anchor = activeBubbleAnchor;
+                        clearSelection();
+                        onQuickPrivateSave(anchor);
+                      }}
+                      className="ps-selection-float-bar__btn"
+                    >
+                      <Icon name="lock" size={13} />
+                      <span>{p5.selectionBarPrivateSave}</span>
+                    </button>
+                  ) : null}
 
-              {onShareExcerpt ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const snapshot = activeCapture;
-                    clearSelection();
-                    onShareExcerpt(snapshot);
-                  }}
-                  className="ps-selection-float-bar__btn"
-                >
-                  <Icon name="image" size={14} />
-                  <span>{p5.selectionBarShareCard}</span>
-                </button>
-              ) : null}
+                  {onShareExcerpt ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const snapshot = activeCapture;
+                        clearSelection();
+                        onShareExcerpt(snapshot);
+                      }}
+                      className="ps-selection-float-bar__btn"
+                    >
+                      <Icon name="image" size={14} />
+                      <span>{p5.selectionBarShareCard}</span>
+                    </button>
+                  ) : null}
 
-              {onTransferToNotes ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const snapshot = activeCapture;
-                    clearSelection();
-                    onTransferToNotes(snapshot);
-                  }}
-                  className="ps-selection-float-bar__btn ps-selection-float-bar__btn--salon"
-                >
-                  <Icon name="send" size={13} />
-                  <span>{catalog.pages.salon.sendHighlightToNotesAction}</span>
-                </button>
-              ) : null}
+                  {onTransferToNotes ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const snapshot = activeCapture;
+                        clearSelection();
+                        onTransferToNotes(snapshot);
+                      }}
+                      className="ps-selection-float-bar__btn ps-selection-float-bar__btn--salon"
+                    >
+                      <Icon name="send" size={13} />
+                      <span>{catalog.pages.salon.sendHighlightToNotesAction}</span>
+                    </button>
+                  ) : null}
+                </>
+              )}{" "}
             </div>
           ) : null}
-
+          {failed && <span role="alert">{copy.markError}</span>}
           <button
             type="button"
             aria-label={p5.selectionBarCancel}

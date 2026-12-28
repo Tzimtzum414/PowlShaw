@@ -396,7 +396,7 @@ export function rangesOverlap(a: Range, b: Range): boolean {
   return true;
 }
 
-function clipRangeToContainer(rawRange: Range, container: HTMLElement): Range | null {
+export function clipRangeToContainer(rawRange: Range, container: HTMLElement): Range | null {
   const containerRange = document.createRange();
   containerRange.selectNodeContents(container);
   try {

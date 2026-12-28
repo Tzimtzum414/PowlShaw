@@ -240,7 +240,7 @@ html:has(.ps-reader-root) {
   border-radius: 2px;
 }
 /* The frame clips columns. Paint the short rule outside it without shifting text. */
-.reader-canvas[data-guide-axis]::before {
+:is(.reader-canvas, .ps-work-canvas)[data-guide-axis]::before {
   content: "";
   position: absolute;
   pointer-events: none;
@@ -255,10 +255,11 @@ html:has(.ps-reader-root) {
     forced-color-adjust: none;
   }
 }
-.reader-canvas[data-guide-axis="vertical"]::before {
+:is(.reader-canvas, .ps-work-canvas)[data-guide-axis="vertical"]::before {
   width: var(--guide-length);
   height: 2px;
 }
+.ps-work-leaf[data-reading-focus="hint"] p[data-guide-short],
 .reader-track[data-reading-focus="hint"] .reader-paragraph[data-guide-short] {
   --guide-wash: color-mix(
     in oklab,
@@ -266,8 +267,12 @@ html:has(.ps-reader-root) {
     var(--bg-sheet)
   );
 }
+.ps-work-leaf[data-reading-focus="soft"] p[data-focused],
 .reader-track[data-reading-focus="soft"] .reader-paragraph[data-focused] {
   --guide-wash: color-mix(in oklab, var(--ink-primary) 6%, var(--bg-sheet));
+}
+.ps-work-leaf .ps-editorial-html p[data-focused] {
+  background-image: linear-gradient(var(--guide-wash, transparent), var(--guide-wash, transparent));
 }
 .reader-paragraph:is([data-focused], [data-jump-focus]) [data-para-index] {
   background-color: var(--guide-wash, transparent);

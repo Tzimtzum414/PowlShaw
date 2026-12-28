@@ -951,6 +951,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     input: ReaderPosition,
     mode: "jump" | "turn" | "back" | "strip",
     location?: ReaderLocation,
+    countTurn = false,
   ) {
     if (mode !== "turn") queue.reset();
     const ticket = ++navigation.current;
@@ -981,6 +982,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       }
       if (mode === "back") setHistory((stack) => stack.slice(0, -1));
       if (mode !== "strip") {
+        if (countTurn) rest.onPageTurn();
         hideHud();
         if (!typePinned) closePanel();
         if (!pinned) setSide(null);
@@ -1034,14 +1036,14 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     const index = delta > 0 ? after : before;
     const target = index === undefined ? undefined : chapters[index];
     if (target) {
-      hideHud();
-      rest.onPageTurn();
       navigate(
         {
           chapterIndex: target.index,
           ...(!comic && delta === -1 ? { landing: "chapter-end" } : {}),
         },
         manual ? "jump" : "turn",
+        undefined,
+        true,
       );
       return "chapter" as const;
     }

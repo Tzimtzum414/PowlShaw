@@ -60,6 +60,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
   );
   const [installedOpen, setInstalledOpen] = useState(false);
   const [installedLoading, setInstalledLoading] = useState(false);
+  const [shown, setShown] = useState(40);
   const [installedFonts, setInstalledFonts] = useState<readonly InstalledLocalFontOption[]>([]);
   const [installedQuery, setInstalledQuery] = useState("");
   const [installedError, setInstalledError] = useState<string | null>(null);
@@ -144,6 +145,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
   const handleOpenInstalledPicker = async () => {
     setInstalledOpen(true);
     setInstalledError(null);
+    setShown(40);
     setInstalledQuery("");
     if (installedFonts.length > 0) return;
     setInstalledLoading(true);
@@ -230,7 +232,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
             item.postscriptName.toLowerCase().includes(q),
         )
       : installedFonts;
-    return list.slice(0, 80);
+    return list;
   }, [installedFonts, installedQuery]);
 
   const atCustomLimit = customFonts.length >= MAX_CUSTOM_READING_FONTS;
@@ -376,6 +378,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
         </div>
 
         <p className="m-0 font-[family-name:var(--font-ui)] text-[12px] leading-[1.55] font-medium text-[var(--ink-muted)]">
+          {!supportsLocalFonts && readingPaperCopy.readingFontUnavailable}{" "}
           {readingPaperCopy.readingFontImportHint}
         </p>
 
@@ -395,13 +398,30 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
             <input
               type="search"
               value={installedQuery}
-              onChange={(e) => setInstalledQuery(e.target.value)}
+              onChange={(e) => {
+                setShown(40);
+                setInstalledQuery(e.target.value);
+              }}
               aria-label={readingPaperCopy.readingFontInstalledDialogTitle}
               placeholder={readingPaperCopy.readingFontInstalledSearchPlaceholder}
               className="min-h-[44px] w-full border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 font-[family-name:var(--font-ui)] text-[14px] font-normal text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
             />
-            {installedError ? <StatusNotice variant="error">{installedError}</StatusNotice> : null}
-            {installedLoading ? (
+            {installedError ? (
+              <>
+                <StatusNotice variant="error">{installedError}</StatusNotice>
+                <button
+                  type="button"
+                  className="min-h-[44px] underline"
+                  disabled={busyImport || atCustomLimit}
+                  onClick={() => {
+                    setInstalledOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  {readingPaperCopy.readingFontImportAction}
+                </button>
+              </>
+            ) : installedLoading ? (
               <p className="m-0 py-6 text-center text-[var(--ink-muted)]">
                 {readingPaperCopy.readingFontInstalledLoading}
               </p>
@@ -411,7 +431,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
               </p>
             ) : (
               <div className="max-h-[48dvh] divide-y divide-[var(--border-hair)] overflow-y-auto border border-[var(--border-hair)]">
-                {filteredInstalled.map((item) => (
+                {filteredInstalled.slice(0, shown).map((item) => (
                   <button
                     key={`${item.family}-${item.postscriptName}`}
                     type="button"
@@ -432,6 +452,15 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
                     </span>
                   </button>
                 ))}
+                {filteredInstalled.length > shown && (
+                  <button
+                    type="button"
+                    className="min-h-[44px] w-full underline"
+                    onClick={() => setShown((n) => n + 40)}
+                  >
+                    {readingPaperCopy.readingFontMore}
+                  </button>
+                )}
               </div>
             )}
           </div>

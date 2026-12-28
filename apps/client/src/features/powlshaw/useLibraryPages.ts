@@ -282,6 +282,22 @@ export function useLibraryPages(
     pages,
     layout,
     seek,
+    jump(range: Range) {
+      const el = frame.current,
+        content = article.current;
+      if (!el || !content || !content.contains(range.commonAncestorContainer)) return;
+      motion.current?.reset();
+      const hit = range.getBoundingClientRect();
+      const origin = content.getBoundingClientRect();
+      if (paged)
+        seek(
+          Math.floor((hit.left - origin.left) / (content.clientWidth + gap)) /
+            Math.max(1, pages - 1),
+        );
+      else if (vertical)
+        seek((origin.right - hit.right) / Math.max(1, el.scrollWidth - el.clientWidth));
+      else seek((hit.top - origin.top) / Math.max(1, el.scrollHeight - el.clientHeight));
+    },
     step,
     onScroll,
     onWheel,
@@ -289,7 +305,7 @@ export function useLibraryPages(
   };
 }
 
-type Passage = { text: string; anchor: { range: Range; backward: boolean } };
+type Passage = { canMark: boolean; text: string; anchor: { range: Range; backward: boolean } };
 
 export function usePassage(frame: React.RefObject<HTMLElement | null>, blocked: boolean) {
   const [passage, setPassage] = useState<Passage | null>(null);
@@ -312,7 +328,11 @@ export function usePassage(frame: React.RefObject<HTMLElement | null>, blocked: 
       const range = selection.getRangeAt(0);
       const backward =
         selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
-      setPassage({ text, anchor: { range: range.cloneRange(), backward } });
+      setPassage({
+        canMark: !!el.querySelector(".ps-editorial-html")?.contains(range.commonAncestorContainer),
+        text,
+        anchor: { range: range.cloneRange(), backward },
+      });
     };
     document.addEventListener("selectionchange", update);
     return () => {

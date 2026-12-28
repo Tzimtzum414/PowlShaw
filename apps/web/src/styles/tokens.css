@@ -79,6 +79,8 @@
   --z-pull-pill: 150;
   --z-toast: 160;
   --z-nav-progress: 170;
+  --reading-guide: color-mix(in oklab, var(--ink-primary) 5%, transparent);
+  --local-mark-strength: 16%;
   --reading-leading: 1.92;
   --reading-leading-mobile: 1.78;
   --reading-font-family: var(--font-body-serif);
@@ -803,6 +805,7 @@
 }
 
 :root[data-theme="dark"] [data-reading-surface="true"] {
+  --local-mark-strength: 10%;
   --bg-sheet: #1c1a18;
   --bg-whisper: #22201d;
   --ink-primary: #e4dfd6;
@@ -909,6 +912,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) [data-reading-surface="true"] {
+    --local-mark-strength: 10%;
     --bg-sheet: #1c1a18;
     --bg-whisper: #22201d;
     --ink-primary: #e4dfd6;
@@ -1207,4 +1211,10 @@
 :root[data-reading-font="custom"] {
   --reading-font-family: var(--ps-custom-reading-font, var(--font-body-serif));
   --reading-font-scale: 1;
+}
+
+:root[data-theme] [data-reading-surface="true"],
+:root:not([data-theme]) [data-reading-surface="true"] {
+  --reading-guide: color-mix(in oklab, var(--ink-primary) 5%, transparent);
+  --sel-bg: color-mix(in oklab, #a5adba 32%, transparent);
 }

@@ -112,9 +112,9 @@ export function measureReaderSpread(
   let fits = canUseReaderSpread(width, mode, fontSize, gap, reserved);
   if (eligible && fits) {
     frame.dataset.spread = "true";
-    // A library frame can still be capped by its spread max-width.
-    if (frame.clientWidth < width)
-      fits = canUseReaderSpread(frame.clientWidth, mode, fontSize, gap, reserved);
+    // Both the library frame and the main reader's measure can cap the spread.
+    const measured = Math.min(width, frame.clientWidth, content.clientWidth ?? width);
+    if (measured < width) fits = canUseReaderSpread(measured, mode, fontSize, gap, reserved);
   }
   const spread = eligible && fits;
   if (!spread) delete frame.dataset.spread;

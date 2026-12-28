@@ -120,6 +120,19 @@ describe("reader frame geometry", () => {
     expect(measureReaderSpread(frame, annotated, "auto", true, 56, 950)).toBe(false);
     expect(dataset.spread).toBeUndefined();
   });
+  it("rechecks the capped text measure for large desktop fonts", () => {
+    vi.stubGlobal("getComputedStyle", () => ({ fontSize: "48px" }));
+    const frame = {
+      clientWidth: 1920,
+      dataset: {},
+      hasAttribute: () => false,
+      toggleAttribute: () => {},
+    } as unknown as HTMLElement;
+    const content = { clientWidth: 1416, querySelector: () => null } as unknown as HTMLElement;
+    for (const mode of ["auto", "double"] as const)
+      expect(measureReaderSpread(frame, content, mode, true, 56)).toBe(false);
+    expect(frame.dataset.spread).toBeUndefined();
+  });
   it("isolates covers without converting mixed fixed-layout pages to comics", () => {
     const cover = { index: 0, id: "cover", text: "", imageUrl: "book:cover" };
     expect(isStandaloneImage({ paragraphs: [cover] })).toBe(true);

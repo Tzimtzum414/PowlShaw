@@ -24,7 +24,6 @@ import { formatSiteCopy } from "@/config/site-copy";
 export interface SearchModalProps {
   readonly open: boolean;
   readonly onClose: () => void;
-  readonly shortcutLabel: string;
 }
 
 interface FlatResultEntry {
@@ -45,7 +44,7 @@ function renderExcerptSegments(segments: SearchHitDto["excerptSegments"]) {
   );
 }
 
-export function SearchModal({ open, onClose, shortcutLabel }: Readonly<SearchModalProps>) {
+export function SearchModal({ open, onClose }: Readonly<SearchModalProps>) {
   const catalog = useSiteCopy();
   const p3Copy = useExtraCopy("p3");
 
@@ -253,7 +252,7 @@ export function SearchModal({ open, onClose, shortcutLabel }: Readonly<SearchMod
   return (
     <PaperDialog open={open} onClose={handleClose} title={modalCopy.dialogTitle}>
       <div className="flex flex-col gap-4">
-        {/* Search Input + Platform Shortcut Badge */}
+        {/* Search Input */}
         <form
           role="search"
           onSubmit={(event) => {
@@ -269,6 +268,7 @@ export function SearchModal({ open, onClose, shortcutLabel }: Readonly<SearchMod
             type="search"
             role="combobox"
             aria-autocomplete="list"
+            aria-describedby={listboxId + "-hint"}
             aria-expanded={flatEntries.length > 0}
             aria-controls={flatEntries.length > 0 ? listboxId : undefined}
             aria-activedescendant={active ? optionId(activeIndex) : undefined}
@@ -279,12 +279,6 @@ export function SearchModal({ open, onClose, shortcutLabel }: Readonly<SearchMod
             aria-label={modalCopy.dialogTitle}
             className="ps-search-modal-input min-h-[44px] w-full border-0 bg-transparent px-0 py-1.5 font-[family-name:var(--font-body-serif)] text-[16px] text-[var(--ink-primary)] focus:outline-none sm:text-[0.95rem]"
           />
-          <kbd
-            lang="en"
-            className="hidden shrink-0 border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 font-[family-name:var(--font-mono)] text-[11px] text-[var(--ink-muted)] sm:inline-block"
-          >
-            {shortcutLabel}
-          </kbd>
         </form>
 
         {/* Delayed pure-typography loading indicator (zero spinner) */}
@@ -471,12 +465,9 @@ export function SearchModal({ open, onClose, shortcutLabel }: Readonly<SearchMod
           )
         ) : null}
 
-        {/* Footer: Keyboard Hint + Jump to Full `/search` */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hair)] pt-3">
-          <p className="m-0 font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
-            {Array.from(trimmedQuery).length === 1
-              ? "按 Enter 立即搜索单字或符号"
-              : modalCopy.keyboardHint}
+        <div className="flex flex-wrap items-center justify-end gap-3 border-t border-[var(--border-hair)] pt-3">
+          <p id={listboxId + "-hint"} className="sr-only">
+            {modalCopy.keyboardHint}
           </p>
           <Link
             href={searchHref}

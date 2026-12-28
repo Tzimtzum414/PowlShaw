@@ -6,6 +6,10 @@ import {
 } from "@/reader/ReaderDisplay";
 import { ReaderFilament } from "@/reader/ReaderHud";
 import { useCallback } from "react";
+import { useLocalChoice } from "@/lib/use-local-choice";
+import { focusModes, useReadingFocus } from "@/reader/useReadingFocus";
+import { attachLocalMarks } from "@powlshaw/reader-core";
+import { HIGHLIGHT_SWATCHES, markStrength } from "@/lib/v3-tokens";
 import { sampleSentence, useReaderFont } from "../../lib/local-fonts";
 import { typographyVars, resolveTypography, typographyValue } from "../../lib/typography";
 import { ReaderOverlayHost } from "@/reader/ReaderOverlayHost";
@@ -75,6 +79,7 @@ type RequestPlace = {
   restore?: boolean;
   fallback?: boolean;
   focusFrame?: HTMLDivElement | null;
+  onArrive?: () => void;
   toc?: TocAction | undefined;
 };
 
@@ -136,6 +141,7 @@ function useLibraryChapter({ target, view, onOpened }: Props) {
         if (!restore && mismatch) throw new Error();
         if (request.fallback || mismatch) savePlace(content, 0);
         didOpen();
+        request.onArrive?.();
         // The keyed article is about to unmount. Keep focus on its persistent frame
         // only if the reader hasn't moved to another control while loading.
         const frame = request.focusFrame;
@@ -279,6 +285,7 @@ function LibraryReaderSession(props: Props) {
   const vars = {
     ...getReadingSurfaceCssVars(palette),
     ...typographyVars(prefs),
+    "--local-mark-strength": markStrength(palette) + "%",
     "--ps-reader-font": proseFamily,
     "--leaf-size": prefs.fontSizePx + "px",
     "--leaf-leading": prefs.lineHeight,
@@ -293,6 +300,39 @@ function LibraryReaderSession(props: Props) {
   });
   const { frame, article, layout, ratio } = pages;
   const { passage, dismiss } = usePassage(frame, blocked || !work);
+  const [readingFocus, setReadingFocus] = useLocalChoice("ps_v3_reading_focus", focusModes, "hint");
+  useReadingFocus(
+    frame,
+    readingFocus,
+    blocked || !!passage || busy || !!failure,
+    layout.paged,
+    layout.vertical,
+    work,
+  );
+  const marks = useRef<ReturnType<typeof attachLocalMarks>>(undefined);
+  const [colorRange, setColorRange] = useState<Range | null>(null);
+  const [custom, setCustom] = useState("#a5adba");
+  if (!passage && colorRange) setColorRange(null);
+  useLayoutEffect(() => {
+    const root = article.current?.querySelector<HTMLElement>(".ps-editorial-html");
+    if (!root || !work || (view.isLoggedIn && !view.accountScope)) return;
+    const store = attachLocalMarks(
+      root,
+      JSON.stringify(["library", view.accountScope ?? "guest", work.slug, chapterOf(work)]),
+    );
+    marks.current = store;
+    return () => {
+      store?.dispose();
+      marks.current = undefined;
+    };
+  }, [article, work, view.accountScope, view.isLoggedIn]);
+  function mark(color: string | null) {
+    if (!passage || !marks.current?.save(passage.anchor.range, color)) {
+      notify("无法在本机保存标注");
+      return;
+    }
+    dismiss();
+  }
   const { prev, next } = work ? neighbours(work) : { prev: null, next: null };
   const authors =
     work?.penNames
@@ -403,16 +443,17 @@ function LibraryReaderSession(props: Props) {
         return;
       }
       clearError();
+      hideHud();
       if (toc) setOrigin(toc.kind === "jump" ? toc.origin : null);
     } else {
       navigate({
         chapter: slug,
         ratio,
         toc,
+        onArrive: hideHud,
         focusFrame: prose?.contains(document.activeElement) ? prose : null,
       });
     }
-    setHud(false);
   }
   function selectFromToc(slug: string) {
     if (!work || busy) return;
@@ -554,6 +595,7 @@ function LibraryReaderSession(props: Props) {
   const shown = (hud || !work) && !passage && !blocked;
   const actions = [
     { key: "toc", label: "目录", icon: "list" },
+    { key: "search", label: "搜索", icon: "search" },
     { key: "type", label: "排版", icon: "type" },
     { key: "related", label: "边注与关联", icon: "message-circle" },
     { key: "excerpt", label: "书摘图", icon: "image" },
@@ -597,7 +639,12 @@ function LibraryReaderSession(props: Props) {
                 tabIndex={0}
                 aria-label="作品正文"
               >
-                <article key={chapterOf(work)} ref={article} className="ps-work-leaf">
+                <article
+                  key={chapterOf(work)}
+                  ref={article}
+                  className="ps-work-leaf"
+                  data-reading-focus={readingFocus}
+                >
                   <BookTitleBlock work={work} authors={authors} />
                   <RichEditorialHtml
                     html={work.sanitizedHtml}
@@ -786,17 +833,57 @@ function LibraryReaderSession(props: Props) {
         {passage && !blocked && (
           <ReaderOverlayHost label="选中文字操作" anchor={passage.anchor} library>
             <div className="ps-passage ps-ui-label touch-manipulation">
-              <button type="button" onClick={() => void copyOrLookup(passage.text, false)}>
-                复制
-              </button>
-              <button type="button" onClick={generate}>
-                生成书摘图
-              </button>
-              {view.onOpenSystemLookup && (
-                <button type="button" onClick={() => void copyOrLookup(passage.text, true)}>
-                  查词
-                </button>
-              )}
+              {colorRange === passage.anchor.range ? (
+                <>
+                  {HIGHLIGHT_SWATCHES.map((item) => (
+                    <button
+                      key={item.color}
+                      type="button"
+                      aria-label={item.label}
+                      onClick={() => mark(dark ? item.nightHex : item.dayHex)}
+                    >
+                      <span
+                        className="size-5 rounded-full border border-[var(--border-control)]"
+                        style={{ backgroundColor: dark ? item.nightHex : item.dayHex }}
+                      />
+                    </button>
+                  ))}
+                  <input
+                    type="color"
+                    aria-label="自选颜色"
+                    value={custom}
+                    className="h-11 w-11"
+                    onChange={(e) => setCustom(e.currentTarget.value)}
+                  />
+                  <button type="button" onClick={() => mark(custom)}>
+                    应用
+                  </button>
+                  <button type="button" onClick={() => mark(null)}>
+                    清除
+                  </button>
+                </>
+              ) : (
+                <>
+                  {passage.canMark &&
+                    (!view.isLoggedIn || !!view.accountScope) &&
+                    typeof Highlight !== "undefined" && (
+                      <button type="button" onClick={() => setColorRange(passage.anchor.range)}>
+                        本机标注
+                      </button>
+                    )}
+                  <button type="button" onClick={() => void copyOrLookup(passage.text, false)}>
+                    复制
+                  </button>
+                  <button type="button" onClick={generate}>
+                    生成书摘图
+                  </button>
+                  {view.onOpenSystemLookup && (
+                    <button type="button" onClick={() => void copyOrLookup(passage.text, true)}>
+                      查词
+                    </button>
+                  )}
+                </>
+              )}{" "}
             </div>
           </ReaderOverlayHost>
         )}
@@ -804,6 +891,8 @@ function LibraryReaderSession(props: Props) {
         {work && panel === "type" && (
           <ReaderTypographyDrawer
             display={display}
+            readingFocus={readingFocus}
+            onReadingFocusChange={setReadingFocus}
             reader={controls as TypographyReader}
             page={typePage}
             setPage={setTypePage}
@@ -821,6 +910,12 @@ function LibraryReaderSession(props: Props) {
             work={work}
             onClose={() => openPanel(null)}
             onChapter={selectFromToc}
+            article={article}
+            onMatch={(range) => {
+              openPanel(null);
+              pages.jump(range);
+              hideHud();
+            }}
             returnPoint={
               origin && {
                 title: origin.title,

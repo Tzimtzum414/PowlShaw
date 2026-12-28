@@ -1015,11 +1015,7 @@ export function EditorialHeader({
       </PaperDrawer>
 
       {/* Live Quick Search Modal (`⌘K` / `Ctrl K` → `GET /api/search`) */}
-      <SearchModal
-        open={searchOpen}
-        onClose={() => setSearchOpen(false)}
-        shortcutLabel={searchShortcut}
-      />
+      <SearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
     </>
   );
 }

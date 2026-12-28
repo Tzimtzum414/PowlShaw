@@ -29,6 +29,7 @@ const dimensions = [
   [390, 844],
   [360, 800],
   [834, 1194],
+  [1024, 768],
   [1280, 800],
   [1440, 900],
 ];
@@ -182,7 +183,7 @@ function installIpc({ appearance, typography, catalog, member }) {
     penNames: [work.penName],
     editionTitle: edition.title,
     allowBookshelf: false,
-    sanitizedHtml: "<p>" + passage + "</p>",
+    sanitizedHtml: "<p>" + passage + "</p><p>春<strong>风</strong>吹过。</p>",
     paragraphs: [{ id: "tide-0", index: 0, text: passage }],
     comments: [],
     toc: [],
@@ -1730,8 +1731,30 @@ async function journeys(browser, width, height, dark) {
       }),
     );
     await capture(page, "library-selection");
+    await exact(toolbar, "本机标注").click();
+    await toolbar.getByLabel("自选颜色").fill("#6ebdb1");
+    await exact(toolbar, "应用").click();
+    await toolbar.waitFor({ state: "hidden" });
+    check("library local color", await page.evaluate(() => CSS.highlights.has("ps-mark-6ebdb1")));
+    await page.waitForSelector(".ps-work-canvas[data-guide-axis]", { state: "attached" });
+    check(
+      "library guide visible",
+      (await dialog.locator(".ps-editorial-html [data-focused]").count()) === 1,
+    );
     await page.evaluate(() => window.getSelection().removeAllRanges());
     await toolbar.waitFor({ state: "hidden" });
+    const searchChapter = dialog
+      .locator(".ps-work-bottom")
+      .getByRole("button", { name: "搜索", exact: true });
+    if (!(await searchChapter.isVisible())) await page.mouse.click(width / 2, height / 2);
+    await searchChapter.click();
+    const query = page.getByRole("searchbox", { name: "搜索本章" });
+    await query.fill("春风");
+    const hit = page.getByRole("button", { name: "春风吹过。" });
+    await hit.waitFor();
+    check("library inline search", await hit.isVisible());
+    await hit.click();
+    await query.waitFor({ state: "hidden" });
     const adjacent = dialog.locator(".ps-adjacent-works");
     async function neighbours(index, prev, next) {
       await dialog
@@ -1955,9 +1978,14 @@ async function journeys(browser, width, height, dark) {
   });
 
   // Exercise all four layout engines in both themes without changing the immersive journeys.
-  const layout = { 360: "scroll", 390: "vertical", 834: "paged", 1280: "paged", 1440: "spread" }[
-    width
-  ];
+  const layout = {
+    360: "scroll",
+    390: "vertical",
+    834: "paged",
+    1024: "paged",
+    1280: "paged",
+    1440: "spread",
+  }[width];
   await session(
     false,
     async (page) => {

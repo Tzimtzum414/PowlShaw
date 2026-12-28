@@ -49,6 +49,7 @@ impl Client {
 
 #[derive(Debug, PartialEq)]
 enum Lane {
+    Fonts,
     Media,
     Library,
     Sync,
@@ -65,6 +66,7 @@ fn personal_only(name: &str) -> bool {
         "byos_gdrive_cancel_auth"
             | "byos_gdrive_take_pending_callback"
             | "byos_test_connection"
+            | "fonts_list_system"
             | "fonts_import_custom"
             | "fonts_import_picker"
             | "fonts_import_from_path"
@@ -77,6 +79,7 @@ fn personal_only(name: &str) -> bool {
 
 fn lane(name: &str) -> Lane {
     match name {
+        "fonts_list_system" => Lane::Fonts,
         "media_share_png" | "media_copy_png" | "media_clear_share_cache" => Lane::Media,
         "library_import_picker"
         | "library_import_folder"
@@ -323,6 +326,8 @@ impl State {
         }
         let generation = self.drive_auth.before_lock(name, args)?;
         match lane_for(name, args) {
+            // Enumeration requires the privacy epoch but no database or client lock.
+            Lane::Fonts => crate::system_fonts::list(),
             Lane::Media => self.run_media(name, args, |method, payload| {
                 native::deliver_png(app, method, payload)
             }),
@@ -431,6 +436,7 @@ mod tests {
     #[test]
     fn personal_commands_skip_account_restore_and_release_the_client_lock() {
         for (name, expected) in [
+            ("fonts_list_system", Lane::Fonts),
             ("fonts_import_custom", Lane::Library),
             ("fonts_import_picker", Lane::Library),
             ("fonts_import_from_path", Lane::Library),

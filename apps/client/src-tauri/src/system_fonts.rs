@@ -107,19 +107,69 @@ mod platform {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn bounded_output(
+    command: &mut std::process::Command,
+    limit: u64,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    use std::{
+        io::Read,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> Result<Vec<u8>> {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing stdout"))?;
+        let reader = std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.take(limit + 1).read_to_end(&mut bytes)?;
+            Ok::<_, std::io::Error>(bytes)
+        })?;
+        let start = Instant::now();
+        loop {
+            if reader.is_finished()
+                && let Some(status) = child.try_wait()?
+            {
+                anyhow::ensure!(status.success(), "fontconfig unavailable");
+                let bytes = reader
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("font list read failed"))??;
+                anyhow::ensure!(bytes.len() as u64 <= limit, "font list too large");
+                return Ok(bytes);
+            }
+            anyhow::ensure!(start.elapsed() < timeout, "fontconfig timeout");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
     pub(super) fn enumerate(out: &mut Names) -> Result<()> {
         // Fontconfig's format string deliberately has no file field.
-        let result = std::process::Command::new("/usr/bin/fc-list")
-            .args([
+        let bytes = bounded_output(
+            std::process::Command::new("/usr/bin/fc-list").args([
                 "--format",
                 "%{family[0]}\t%{fullname[0]}\t%{style[0]}\t%{weight}\n",
-            ])
-            .output()?;
-        anyhow::ensure!(result.status.success(), "fontconfig unavailable");
-        for row in String::from_utf8_lossy(&result.stdout).lines().take(20000) {
+            ]),
+            8 * 1024 * 1024,
+            std::time::Duration::from_secs(5),
+        )?;
+        for row in String::from_utf8_lossy(&bytes).lines().take(20000) {
             if let [family, full, style, weight] = row.split('\t').collect::<Vec<_>>().as_slice() {
                 let css = match weight.parse::<i32>() {
                     Ok(..=10) => 100,
@@ -197,6 +247,15 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounds_font_process_output() -> Result<()> {
+        use std::{process::Command, time::Duration};
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("--list");
+        assert!(bounded_output(&mut command, 8, Duration::from_secs(5)).is_err());
+        assert!(!bounded_output(&mut command, 1024 * 1024, Duration::from_secs(5))?.is_empty());
+        Ok(())
+    }
     #[test]
     fn metadata_excludes_paths_and_controls() {
         let mut names = Names::new();

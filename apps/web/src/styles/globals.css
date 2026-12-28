@@ -2426,6 +2426,22 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
   }
 }
 
+[data-reading-current] {
+  box-shadow: -5px 0 0 -4px var(--ink-secondary);
+  background-image: linear-gradient(to right, var(--reading-guide), transparent 65%);
+}
+.ps-selection-float-bar[data-open="false"] {
+  display: none;
+}
+.ps-selection-float-bar[data-above="true"] {
+  top: max(0.75rem, var(--safe-area-top));
+  bottom: auto;
+}
+@media (max-width: 639px) {
+  .ps-selection-float-bar__actions:has(.ps-mark-palette) {
+    display: block;
+  }
+}
 /* P5 Mobile & Desktop Safe-Area Slim Two-Tier Editorial Selection Slip (native `popover="manual"` top-layer, zero wrap, zero horizontal overflow) */
 .ps-selection-float-bar {
   position: fixed;
@@ -2464,6 +2480,26 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
   border-bottom: 1px solid var(--border-hair);
 }
 
+.ps-mark-palette {
+  display: flex;
+  grid-column: 1/-1;
+  align-items: center;
+  justify-content: space-evenly;
+  flex-wrap: wrap;
+}
+.ps-mark-palette :is(button, input) {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.ps-mark-palette span {
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border-control);
+  border-radius: 50%;
+}
 .ps-selection-float-bar__actions {
   display: grid;
   grid-auto-flow: column;
@@ -2532,6 +2568,8 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
   }
 
   .ps-selection-float-bar__meta {
+    min-width: 0;
+    overflow: hidden;
     min-block-size: 40px;
     max-inline-size: 18rem;
     padding-inline: 0.85rem;
@@ -2541,6 +2579,7 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
 
   .ps-selection-float-bar__actions {
     display: flex;
+    min-width: max-content;
     flex-wrap: nowrap;
     align-items: stretch;
   }
@@ -2587,33 +2626,35 @@ html[data-bindery-dock-pill="true"] .ps-selection-float-bar {
   font-size: calc(var(--reading-font-size, 0.98rem) * var(--reading-font-scale, 1));
 }
 
-/*
- * Explicit Reading Font Override (`data-reading-font` !== `default`):
- * - When `default` is active, work skins (`quiet_poetry`, `typewriter_mono`, author CSS) stay 100% untouched.
- * - When the reader explicitly selects another font (OFL / System / Local IndexedDB), override prose across
- *   all reading surfaces with optical scale normalization (`font-size-adjust: from-font`) and zero `!important`.
- */
-:root[data-reading-font]:not([data-reading-font="default"]) [data-reading-prose="true"],
+/* Reader overrides are opt-in on works. Author skins keep their own metrics. */
+[data-standard-paper="true"] .work-skin-canvas .ps-work-body,
+[data-shell="book"] .ps-reading-chapter-prose {
+  line-height: var(--book-leading, var(--reading-leading-mobile));
+}
+@media (min-width: 640px) {
+  [data-standard-paper="true"] .work-skin-canvas .ps-work-body,
+  [data-shell="book"] .ps-reading-chapter-prose {
+    line-height: var(--book-leading, var(--reading-leading));
+  }
+}
+[data-standard-paper="true"] .work-skin-canvas .ps-work-body p,
+[data-shell="book"] .ps-reading-chapter-prose p {
+  margin-block-end: var(--book-gap, 0);
+}
+[data-standard-paper="true"] .ps-work-body[data-paragraph-mode="modern_block"] p {
+  margin-block-end: var(--book-gap, var(--lh));
+}
 :root[data-reading-font]:not([data-reading-font="default"])
-  [data-reading-surface="true"]
-  .ps-reading-chapter-prose,
-:root[data-reading-font]:not([data-reading-font="default"])
-  [data-reading-surface="true"]
-  .work-skin-canvas
-  .ps-work-body,
-:root[data-reading-font]:not([data-reading-font="default"])
-  [data-reading-surface="true"]
-  .ps-work-body {
+  :is(
+    [data-reading-prose="true"],
+    .ps-reading-chapter-prose,
+    [data-standard-paper="true"] .work-skin-canvas .ps-work-body
+  ) {
   font-family: var(--reading-font-family);
   font-size-adjust: from-font;
 }
-
 :root[data-reading-font]:not([data-reading-font="default"])
-  [data-reading-surface="true"]
-  .ps-reading-chapter-prose,
-:root[data-reading-font]:not([data-reading-font="default"])
-  [data-reading-surface="true"]
-  .ps-work-body {
+  :is(.ps-reading-chapter-prose, [data-standard-paper="true"] .ps-work-body) {
   font-size: calc(var(--book-font-size, 1rem) * var(--reading-font-scale, 1));
 }
 

@@ -20,6 +20,8 @@ import { BrandMark } from "@/components/primitives/BrandMark";
 import { DayNightToggle } from "@/components/primitives/DayNightToggle";
 import { Icon } from "@/components/primitives/Icon";
 import { PaperSchemePopover } from "@/components/primitives/PaperSchemePopover";
+import { BookLayoutControls } from "@/components/primitives/BookLayoutControls";
+import { useBookGestures, useBookLayout, setBookLayout } from "@/lib/ui/book-layout";
 import { ReadingFontPicker } from "@/components/primitives/ReadingFontPicker";
 import { PaperDrawer } from "@/components/primitives/overlays";
 import {
@@ -338,7 +340,17 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
     router.push(previousUrl ?? backHref);
   };
 
+  const layout = useBookLayout();
+  const author = !!activeWorkSlug && !standardPaper;
+  useBookGestures(layout.turn, layout.guide, pathname);
   const bookScopeStyle = {
+    ...(!author && {
+      "--book-leading": layout.leading ?? undefined,
+      "--book-gap": layout.gap === null ? undefined : layout.gap + "em",
+      "--measure-book": layout.width === null ? undefined : layout.width + "px",
+      "--page-padding-inline":
+        layout.gutter === null ? undefined : "min(" + layout.gutter + "px, 15vw)",
+    }),
     "--book-font-size": `${activeFontSizePx}px`,
   } as CSSProperties;
 
@@ -626,7 +638,12 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
                 ) : null}
 
                 <div className="flex items-center gap-0.5">
-                  <PaperSchemePopover variant="eyebrow" showReadingPaper />
+                  <PaperSchemePopover
+                    variant="eyebrow"
+                    showReadingPaper
+                    leadingOverride={author ? null : layout.leading}
+                    bookMode={author ? "author" : "standard"}
+                  />
                   <span className="hidden lg:inline-flex">
                     <DayNightToggle variant="eyebrow" />
                   </span>
@@ -1016,23 +1033,25 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
               <div className="flex items-center justify-between text-[var(--ink-muted)]">
                 <span>{readingPaperCopy.leadingSectionTitle}</span>
                 <span className="font-[family-name:var(--font-mono)] tabular-nums">
-                  {
+                  {(!author && layout.leading) ||
                     (
                       READING_LEADING_OPTIONS.find((item) => item.key === readingLeading) ??
                       READING_LEADING_OPTIONS[1]!
-                    ).ratio
-                  }
+                    ).ratio}
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-1">
                 {READING_LEADING_OPTIONS.map((opt) => {
-                  const active = readingLeading === opt.key;
+                  const active = (author || !layout.leading) && readingLeading === opt.key;
                   return (
                     <button
                       key={opt.key}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => applyReadingLeadingToDom(opt.key, true)}
+                      onClick={() => {
+                        setBookLayout({ leading: null });
+                        applyReadingLeadingToDom(opt.key, true);
+                      }}
                       className={`min-h-[44px] cursor-pointer border px-0.5 text-[12px] ${
                         active
                           ? "border-[var(--accent-vermilion)] bg-[var(--surface-mark-reading)] text-[var(--accent-vermilion-ink)]"
@@ -1047,10 +1066,7 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
             </div>
           </div>
 
-          {/* Reading Font Switcher (6 OFL + 2 System + Local Import) */}
-          <div className="border-b border-[var(--border-hair)] pb-3">
-            <ReadingFontPicker compact />
-          </div>
+          <BookLayoutControls author={author} />
 
           {/* Light / Dark + 5 Reading Papers + 4 Global Page Grounds */}
           <div className="flex flex-col gap-2.5 border-b border-[var(--border-hair)] pb-3">
@@ -1211,6 +1227,7 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
               </Link>
             ))}
           </nav>
+          <ReadingFontPicker compact />
         </div>
       </PaperDrawer>
       <BackToTopButton />

@@ -470,6 +470,7 @@ export function visibleParagraphs(
   frame: HTMLElement,
   queue: () => void,
   counts?: ReadonlyMap<number, number>,
+  selector = ".reader-paragraph",
 ) {
   const visible = new Set<HTMLElement>();
   let disposed = false;
@@ -493,9 +494,7 @@ export function visibleParagraphs(
     },
     { root: frame },
   );
-  for (const node of frame.querySelectorAll<HTMLElement>(
-    counts ? "[data-para-index]" : ".reader-paragraph",
-  )) {
+  for (const node of frame.querySelectorAll<HTMLElement>(counts ? "[data-para-index]" : selector)) {
     if (!counts || counts.has(Number(node.dataset.paraIndex))) observer.observe(node);
   }
   return {

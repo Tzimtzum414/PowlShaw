@@ -9,6 +9,7 @@
       }
     ],
     "paths": {
+      "@powlshaw/reader-core": ["../../packages/reader-core/src/index.ts"],
       "@/*": ["./src/*"]
     }
   },

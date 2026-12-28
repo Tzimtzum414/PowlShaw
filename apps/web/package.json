@@ -37,7 +37,8 @@
     "tailwindcss": "^4.1.0",
     "ulid": "3.0.2",
     "@powlshaw/contracts": "workspace:*",
-    "@powlshaw/db": "workspace:*"
+    "@powlshaw/db": "workspace:*",
+    "@powlshaw/reader-core": "workspace:*"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2",

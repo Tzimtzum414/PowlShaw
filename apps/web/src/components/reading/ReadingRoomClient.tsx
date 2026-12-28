@@ -1466,6 +1466,13 @@ export function ReadingRoomClient({
 
       {/* Top-Layer `popover="manual"` Safe-Area Floating Selection Bar */}
       <SelectionFloatBar
+        key={currentChapter.chapterIndex}
+        markScope={
+          accountScope
+            ? JSON.stringify(["reading", accountScope, book.slug, currentChapter.chapterIndex])
+            : null
+        }
+        revision={currentChapter.sanitizedHtml}
         proseRef={proseRef}
         enabled={!isRetiredChapter}
         suppressed={tocOpen || notesOpen || shareSeed !== null}

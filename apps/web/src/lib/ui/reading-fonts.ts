@@ -644,6 +644,7 @@ interface BrowserFontData {
 export function isLocalFontAccessSupported(): boolean {
   return (
     typeof window !== "undefined" &&
+    window.isSecureContext !== false &&
     typeof (window as Window & { queryLocalFonts?: unknown }).queryLocalFonts === "function"
   );
 }
@@ -656,7 +657,7 @@ export async function queryInstalledLocalFonts(): Promise<readonly InstalledLoca
   const fn = (window as Window & { queryLocalFonts?: () => Promise<readonly BrowserFontData[]> })
     .queryLocalFonts;
   if (!fn) return [];
-  const raw = await fn();
+  const raw = await fn.call(window);
   const byFamily = new Map<string, InstalledLocalFontOption>();
   for (const item of raw) {
     const family = typeof item.family === "string" ? item.family.trim() : "";
