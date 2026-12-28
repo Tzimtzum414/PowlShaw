@@ -399,7 +399,9 @@ export function AllNotesSheet({
       (sourceBook?.bindingStatus === "ready" &&
         !sourceBook.coReadingTakenDown &&
         (sourceBook.origin === "local" || session?.authenticated === true)));
-  const canShareNote = available && excerpt?.visibility === "public";
+  const personalNote =
+    sourceBook?.origin === "local" || (!sourceBook && excerpt?.partition === "personal");
+  const canShareNote = available && !!excerpt?.note?.trim();
   const editorRef = useRef<EditorHandle>(null);
   const editorOriginRef = useRef<HTMLButtonElement | null>(null);
   const editorOriginKeyRef = useRef<string | null>(null);
@@ -728,7 +730,11 @@ export function AllNotesSheet({
           onClose={() => setSelection(null)}
           quote={excerpt.exact}
           source={{
-            visibility: excerpt.visibility,
+            visibility: sourceBook?.origin === "coreading" ? "circle" : "public",
+            ...(sourceBook?.origin === "coreading" && {
+              bookKey: sourceBook.coReadingBookId || sourceBook.id,
+              bookSlug: sourceBook.coReadingSlug ?? "",
+            }),
             available,
             revoked: !!sourceBook?.coReadingTakenDown,
             canShareNote,
@@ -738,6 +744,8 @@ export function AllNotesSheet({
               anchorState: excerpt.anchorState,
             },
           }}
+          personalNote={personalNote}
+          privateNote={excerpt.visibility === "private_self" && !personalNote}
           bookTitle={excerpt.bookTitle}
           author={excerpt.bookAuthor}
           {...(canShareNote && excerpt.note ? { note: excerpt.note } : {})}

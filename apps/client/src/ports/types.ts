@@ -1,4 +1,5 @@
 import type {
+  ReaderInlineNote,
   BookTypographySwitch,
   CustomMarkColor,
   TypographyField,
@@ -146,13 +147,7 @@ export interface ReaderParagraph {
   readonly id: string;
   readonly text: string;
   readonly hasHeimu?: boolean;
-  readonly footnotes?: readonly {
-    readonly id: string;
-    readonly label: string;
-    readonly body: string;
-    readonly startUtf16?: number;
-    readonly endUtf16?: number;
-  }[];
+  readonly footnotes?: readonly ReaderInlineNote[];
   readonly imageUrl?: string;
   readonly imageAlt?: string;
 }

@@ -85,6 +85,21 @@ try {
           fileSizeBytes: 1024,
         },
       ]);
+      if (width === 390) {
+        chapters[0].paragraphs[0].text = "江岸〔1〕雾色散开，风从海上来。";
+        chapters[0].paragraphs[0].footnotes = [
+          {
+            label: "〔1〕",
+            startUtf16: 2,
+            endUtf16: 5,
+            id: "n",
+            body: "摘自《江岸手记》。\n\n第二段保留换行。",
+            kind: "citation",
+            targetChapterIndex: 1,
+            targetParagraphIndex: 0,
+          },
+        ];
+      }
       put("chapters_shore", chapters);
     }, width);
     const button = (name) => page.getByRole("button", { name, exact: true });
@@ -122,6 +137,24 @@ try {
     };
     await frame.waitFor();
     await page.locator(".reader-folio").waitFor();
+    if (width === 390) {
+      const anchor = page.locator(".inline-note-anchor").first();
+      await anchor.click();
+      const popup = page.getByRole("dialog", { name: "引用 · 〔1〕" });
+      await popup.waitFor();
+      assert.equal(await popup.locator("p").count(), 2);
+      await page.keyboard.press("Escape");
+      await popup.waitFor({ state: "hidden" });
+      await anchor.click();
+      await button("跳到原文 →").click();
+      await page.locator('.reader-canvas[data-reader-chapter="1"]').waitFor();
+      await button("收起返回提示").click();
+      await button("返回原位置").waitFor({ state: "hidden" });
+      await center();
+      await button("清除返回点").waitFor();
+      await button("返回原位置").click();
+      await anchor.waitFor();
+    }
     if (width === 1920) {
       await page.locator(".reader-frame[data-manual-spread][data-spread]").waitFor();
       const metrics = await page

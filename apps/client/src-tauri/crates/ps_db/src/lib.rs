@@ -189,6 +189,20 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
     }
     normalize_legacy_reading_refs(&tx)?;
     tx.execute_batch(include_str!("v3.sql"))?;
+    for column in [
+        "kind TEXT",
+        "target_chapter INTEGER",
+        "target_paragraph INTEGER",
+        "unanchored INTEGER",
+    ] {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('epub_notes') WHERE name=?)",
+            [column.split_whitespace().next().unwrap()],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute_batch(&format!("ALTER TABLE epub_notes ADD COLUMN {column}"))?;
+        }
+    }
     // Keep the schema file stable while upgrading older FTS5 content tables
     // transactionally. The composite lookup is needed by chapter replacement
     // and the delete trigger must use the same content-table row ids.

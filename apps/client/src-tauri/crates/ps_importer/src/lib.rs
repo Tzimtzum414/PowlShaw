@@ -6,6 +6,7 @@ pub use archive::repair_epub_images;
 pub use archive::repair_publisher_styles;
 pub use publisher_fonts::publisher_font;
 mod epub_notes;
+mod md;
 mod mobi;
 mod plain;
 mod restore;
@@ -52,6 +53,7 @@ struct Meta {
 }
 struct Sink<'a> {
     db: &'a Connection,
+    notes_only: bool,
     index_line: rusqlite::Statement<'a>,
     id: &'a str,
     n: usize,
@@ -65,6 +67,7 @@ impl<'a> Sink<'a> {
     fn new(db: &'a Connection, id: &'a str) -> Result<Self> {
         Ok(Self {
             db,
+            notes_only: false,
             index_line: db.prepare(
                 "INSERT INTO chapter_fts(book_id,ordinal,paragraph,body) VALUES(?,?,?,?)",
             )?,
@@ -122,6 +125,10 @@ impl<'a> Sink<'a> {
         html
     }
     fn plain(&mut self, title: &str, lines: &[String]) -> Result<()> {
+        if self.notes_only {
+            self.n += 1;
+            return Ok(());
+        }
         let html = Self::plain_html(lines);
         self.insert_clean(&format!("ch-{}", self.n), title, &html, lines, false)
     }
@@ -534,21 +541,17 @@ fn import_source(
         if status != "missing" {
             // An explicit re-import can fill in an older book's missing mappings.
             // Never replace its spine, text, FTS rows, bindings or reader state.
-            if status == "ready"
-                && format == "EPUB"
-                && !tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM epub_notes WHERE book_id=?)",
-                    [&found],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
+            if status == "ready" && matches!(format.as_str(), "MD" | "EPUB") {
                 let file = copy.as_mut().map_or(&mut input, |tmp| tmp.as_file_mut());
                 file.rewind()?;
-                archive::parse(
-                    file,
-                    &mut Sink::new(&tx, &found)?,
-                    archive::Import::NotesOnly,
-                )?;
+                let mut sink = Sink::new(&tx, &found)?;
+                sink.notes_only = true;
+                if format == "MD" {
+                    tx.execute("DELETE FROM epub_notes WHERE book_id=?", [&found])?;
+                    text(file, &mut sink, None, None, true)?;
+                } else {
+                    archive::parse(file, &mut sink, archive::Import::NotesOnly)?;
+                }
             }
             tx.commit()?;
             return Ok(Some(found));

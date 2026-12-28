@@ -113,26 +113,49 @@
    of the paragraph's UTF-16 text stream. */
 .inline-note-anchor {
   cursor: pointer;
+  color: var(--accent-vermilion-ink);
+  position: relative;
   text-decoration: underline dotted var(--accent-vermilion);
   text-underline-offset: 0.16em;
 }
 
+@media (pointer: coarse) {
+  .inline-note-anchor::after {
+    content: "";
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+}
 .inline-note-anchor[data-note-focus] {
   outline: 2px solid var(--accent-vermilion);
   outline-offset: 2px;
 }
 
+.inline-note-popover[open] {
+  display: flex;
+  flex-direction: column;
+}
+.inline-note-popover::backdrop {
+  background: transparent;
+}
 .inline-note-popover {
   position: fixed;
+  inset: auto;
+  writing-mode: horizontal-tb;
+  overflow-wrap: anywhere;
+  text-indent: 0;
   z-index: 80;
   margin: 0;
-  overflow: auto;
-  padding: 12px 16px 14px;
+  overflow: hidden;
+  padding: 8px 16px;
   border: 1px solid var(--border-control);
   border-inline-start: 2px solid var(--accent-vermilion);
   border-radius: var(--ps-radius-float, 12px);
   overscroll-behavior: contain;
-  background: var(--ps-surface-mist);
+  background: var(--bg-sheet);
   color: var(--ink-primary);
   box-shadow: var(--ps-shadow-float);
   font: 400 15px/1.8 var(--font-marginalia);
@@ -154,22 +177,43 @@
   color: var(--ink-primary);
 }
 
-.inline-note-dismiss {
+.inline-note-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: pan-y;
+}
+.inline-note-body p + p {
+  margin-top: 0.8em;
+}
+.inline-note-popover footer {
+  display: flex;
+  align-items: center;
+  border-top: 1px solid var(--border-hair);
+  margin-top: 8px;
+  font: 500 13px/1.5 var(--font-ui);
   color: var(--ink-secondary);
-  font-size: 12.5px;
-  padding-inline: 8px;
 }
-
-.inline-note-popover p {
-  margin: 0;
-  text-indent: 0;
-  color: var(--ink-primary);
+.inline-note-popover .reader-action {
+  min-width: 44px;
+  min-height: 44px;
 }
-
-.reader-paragraph .inline-note-popover[data-sheet] {
-  border-inline-start: 1px solid var(--border-control);
-  border-block-start: 2px solid var(--accent-vermilion);
-  border-radius: var(--ps-radius-drawer, 16px) var(--ps-radius-drawer, 16px) 0 0;
+.inline-note-popover[data-sheet] {
+  border-top: 2px solid var(--accent-vermilion);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .inline-note-popover[open] {
+    transition:
+      opacity 180ms,
+      translate 180ms;
+    @starting-style {
+      opacity: 0;
+      translate: 0 8px;
+    }
+  }
 }
 
 /* This text lives in the reserved folio gutter, outside the selectable track. */

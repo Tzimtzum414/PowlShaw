@@ -31,7 +31,7 @@ const V6_PAPERS = [
   {
     key: "washi",
     day: {
-      page: "#f8f4ed",
+      page: "#f7f6f3",
       sheet: "#fdf9f2",
       whisper: "#f2efe8",
       ink1: "#1b1a18",
@@ -50,7 +50,7 @@ const V6_PAPERS = [
   {
     key: "porcelain",
     day: {
-      page: "#f8f0e5",
+      page: "#f4f4f2",
       sheet: "#fbf3e7",
       whisper: "#f0f0ed",
       ink1: "#1b1b19",
@@ -69,7 +69,7 @@ const V6_PAPERS = [
   {
     key: "dawn",
     day: {
-      page: "#eff4f9",
+      page: "#f2f4f4",
       sheet: "#f4f8fc",
       whisper: "#edf1f1",
       ink1: "#191c1d",

@@ -1,4 +1,5 @@
 "use client";
+import { excerptAnnotation } from "@powlshaw/reader-core";
 import { excerptDate } from "@powlshaw/reader-core";
 
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
@@ -38,6 +39,7 @@ import {
   clearBubbleQuoteHighlights,
   collectProseParagraphs,
   rebindChapterBubbles,
+  selectionAnnotation,
   type CapturedProseSelection,
   type CapturedSelectionAnchor,
   type ReboundChapterBubbles,
@@ -1149,6 +1151,8 @@ export function ReadingRoomClient({
                 setSelectionClearSeq((n) => n + 1);
                 setShareSeed({
                   quoteText: quote,
+                  bookSlug: book.slug,
+                  ...selectionAnnotation(latchedSelection, bubbles),
                   sourceTitle: book.title,
                   sourceAuthor: book.bookAuthor,
                   chapterTitle: excerptChapter,
@@ -1166,6 +1170,7 @@ export function ReadingRoomClient({
       book.title,
       bookmarkBusy,
       bubblePreference,
+      bubbles,
       bubblesVisible,
       currentChapter.title,
       excerptChapter,
@@ -1505,6 +1510,8 @@ export function ReadingRoomClient({
         onShareExcerpt={(selection) =>
           setShareSeed({
             quoteText: selection.quoteText,
+            bookSlug: book.slug,
+            ...selectionAnnotation(selection, bubbles),
             sourceTitle: book.title,
             sourceAuthor: book.bookAuthor,
             chapterTitle: excerptChapter,
@@ -1555,11 +1562,8 @@ export function ReadingRoomClient({
         onShareBubble={(bubble) =>
           setShareSeed({
             quoteText: bubble.anchor.exact,
-            noteText:
-              bubble.visibility === "private_self" || bubble.isWithdrawnPlaceholder
-                ? null
-                : bubble.noteText || null,
-            noteAuthor: bubble.displayName,
+            bookSlug: book.slug,
+            ...excerptAnnotation(bubble),
             sourceTitle: book.title,
             sourceAuthor: book.bookAuthor,
             chapterTitle: excerptChapter,

@@ -182,6 +182,7 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
             sink.plain(&title, &lines)?;
         }
     } else {
+        let mut definitions = md::Definitions::default();
         let mut reader = txt::TextLines::new(reader);
         let mut base_title = String::new();
         let mut part_index = 1usize;
@@ -219,12 +220,14 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                     fence_bytes = 0;
                     if !block.is_empty() {
                         size += block.len();
+                        definitions.code.insert((sink.n, lines.len()));
                         lines.push(block);
                     }
                 } else {
                     fence_bytes += len;
                     if fence_bytes > CHUNK_SPLIT_BYTES && !code_lines.is_empty() {
                         let block = code_lines.join("\n");
+                        definitions.code.insert((sink.n, lines.len()));
                         lines.push(block);
                         code_lines.clear();
                         if base_title.is_empty() {
@@ -255,6 +258,7 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                 continue;
             }
 
+            definitions.line(line_str);
             let s = line.trimmed();
             if s.is_empty() {
                 flush_para(&mut para_buf, &mut lines, &mut size);
@@ -318,12 +322,14 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                     .unwrap_or_else(|| "Code".to_owned());
             }
             size += block.len();
+            definitions.code.insert((sink.n, lines.len()));
             lines.push(block);
         }
         flush_para(&mut para_buf, &mut lines, &mut size);
         if !lines.is_empty() {
             sink.plain(&format_chunk_title(&base_title, part_index), &lines)?;
         }
+        md::extract(sink, &definitions)?;
     }
     Ok(Meta::default())
 }

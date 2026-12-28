@@ -127,6 +127,7 @@ interface HudProps {
   openFinis: () => void;
   backTitle: string | undefined;
   goBack: () => void;
+  clearHistory: () => void;
   leave: () => void;
   bookmark: () => void;
   jump: (chapterIndex: number, fraction: number) => void;
@@ -264,19 +265,66 @@ export function ReaderFilament({
   );
 }
 
-export function ReaderReturnChip({ backTitle, goBack }: Pick<HudProps, "backTitle" | "goBack">) {
+export type ReturnHint = { chapter: number; turns: number };
+export function afterPageTurn(current: ReturnHint | null) {
+  return current && current.turns === 0 ? { ...current, turns: 1 } : null;
+}
+export function watchReturnHint(el: HTMLElement | null | undefined, dismiss: () => void) {
+  const timeout = window.setTimeout(dismiss, 7000);
+  let origin: { x: number; y: number } | undefined;
+  const id = requestAnimationFrame(() => {
+    if (el) origin = { x: el.scrollLeft, y: el.scrollTop };
+  });
+  const scrolled = () => {
+    if (
+      el &&
+      origin &&
+      ((el.clientHeight && Math.abs(el.scrollTop - origin.y) >= el.clientHeight * 2) ||
+        (el.clientWidth && Math.abs(el.scrollLeft - origin.x) >= el.clientWidth * 2))
+    )
+      dismiss();
+  };
+  el?.addEventListener("scroll", scrolled, { passive: true });
+  return () => {
+    clearTimeout(timeout);
+    cancelAnimationFrame(id);
+    el?.removeEventListener("scroll", scrolled);
+  };
+}
+
+export function ReaderReturnChip({
+  backTitle,
+  goBack,
+  clearHistory,
+  dismiss,
+  hidden,
+}: Pick<HudProps, "backTitle" | "goBack"> & {
+  clearHistory?: () => void;
+  dismiss?: () => void;
+  hidden?: boolean;
+}) {
   if (backTitle === undefined) return null;
   return (
-    <button
-      type="button"
+    <div
       className="reader-float reader-back rounded-[var(--ps-radius-float)]"
       data-reader-interactive="true"
-      title={backTitle}
-      onClick={goBack}
+      inert={hidden}
+      data-hidden={hidden || undefined}
     >
-      <Icon name="arrow-left" size={15} />
-      返回原位置
-    </button>
+      <button type="button" title={backTitle} onClick={goBack}>
+        <Icon name="arrow-left" size={15} />
+        返回原位置
+      </button>
+      {clearHistory ? (
+        <button type="button" onClick={clearHistory}>
+          清除返回点
+        </button>
+      ) : (
+        <button type="button" aria-label="收起返回提示" onClick={dismiss}>
+          ×
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -480,7 +528,11 @@ export function ReaderHud(props: HudProps) {
       </header>
       <footer className="reader-hud reader-bottom ps-hud-bottom">
         <div className="relative mx-auto max-w-[760px]">
-          <ReaderReturnChip backTitle={backTitle} goBack={goBack} />
+          <ReaderReturnChip
+            backTitle={backTitle}
+            goBack={goBack}
+            clearHistory={props.clearHistory}
+          />
           <ReaderScrubber {...props} />
           <nav aria-label="阅读工具" className="grid grid-cols-4">
             {(

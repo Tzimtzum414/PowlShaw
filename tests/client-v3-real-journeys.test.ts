@@ -1,3 +1,6 @@
+import { afterPageTurn, watchReturnHint } from "../apps/client/src/reader/ReaderHud";
+import { discussionItems } from "../apps/client/src/reader/ReaderSideDrawers";
+import type { CoReadingBubbleItem } from "../apps/client/src/ports/types";
 import { isUtf8 } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,6 +48,118 @@ const clientSource = (relativePath: string) =>
   readFileSync(join("apps/client/src", relativePath), "utf8");
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("Wave 3.6 reader", () => {
+  it("expires a hint after seven seconds or two turns and cancels obsolete timers", () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("window", { setTimeout });
+      vi.stubGlobal("requestAnimationFrame", (fn: () => void) => {
+        fn();
+        return 1;
+      });
+      vi.stubGlobal("cancelAnimationFrame", vi.fn());
+      const dismiss = vi.fn();
+      const cancel = watchReturnHint(null, dismiss);
+      vi.advanceTimersByTime(6999);
+      expect(dismiss).not.toHaveBeenCalled();
+      cancel();
+      const cleanup = watchReturnHint(null, dismiss);
+      vi.advanceTimersByTime(1);
+      expect(dismiss).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(6999);
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      cleanup();
+      const once = afterPageTurn({ chapter: 2, turns: 0 });
+      expect(once).toEqual({ chapter: 2, turns: 1 });
+      expect(afterPageTurn(once)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  const bubble = {
+    id: "note",
+    bookId: "book",
+    chapterIndex: 0,
+    paragraphIndex: 1,
+    body: "批注正文",
+    visibility: "public",
+    authorName: "林舟",
+    quoteText: "纸上",
+    charOffsetStart: 0,
+    charOffsetEnd: 2,
+  } as CoReadingBubbleItem;
+  const mine = { ...bubble, id: "mine", isMine: true, visibility: "private_self" as const };
+  const hidden = { ...mine, isMine: false };
+  it("filters independently by chapter, paragraph, ownership and whole chapter", () => {
+    const items = [
+      bubble,
+      mine,
+      hidden,
+      { ...bubble, paragraphIndex: -1 },
+      { ...bubble, paragraphIndex: 2 },
+      { ...bubble, chapterIndex: 1 },
+    ];
+    expect(discussionItems(items, 0, 1, false, false).visible).toEqual([bubble, mine]);
+    expect(discussionItems(items, 0, 1, false, true).visible).toEqual([mine]);
+    expect(discussionItems(items, 0, 2, false, true).hasMine).toBe(false);
+    expect(discussionItems(items, 0, null, true, false).visible).toHaveLength(1);
+    expect(discussionItems(items, 0, null, false, false).visible).toHaveLength(3);
+    const css = clientSource("reader/reader.css");
+    expect(css).toMatch(/\.reader-inline-bubble::after\s*\{[^}]*width: 44px;[^}]*height: 44px;/);
+    expect(clientSource("reader/ReaderCanvas.tsx")).toContain("!book.hideAnnotations");
+  });
+  it("revalidates local, covered, private, revoked and withdrawn attachments against live text", () => {
+    const target = {
+      chapterKey: "ch",
+      paragraphIndex: 1,
+      startUtf16: 0,
+      endUtf16: 4,
+      exact: "纸上的风",
+      revealed: true,
+      mark: null,
+    };
+    const local = {
+      ...target,
+      chapterIndex: 0,
+      id: "local",
+      bookId: "book",
+      note: "笔记",
+      anchorState: "attached",
+      visibility: "private_self",
+    };
+    const resolve = (b: CoReadingBubbleItem | null, revoked = false, direct = false) =>
+      readerExcerptProps(
+        {
+          book: {
+            id: "book",
+            bindingStatus: "ready",
+            origin: b ? "coreading" : "local",
+            coReadingTakenDown: revoked,
+          },
+          isLoggedIn: true,
+          marks: b ? [] : [local],
+          chapters: [{ key: "ch", index: 0, paragraphs: [{ index: 1, text: "纸上的风" }] }],
+          coReadingBubbles: b ? [b] : [],
+        } as unknown as Parameters<typeof readerExcerptProps>[0],
+        { ...target, ...(direct && { bubbleId: "note" }) },
+      );
+    expect(resolve(null)).toMatchObject({
+      note: "笔记",
+      personalNote: true,
+      source: { canShareNote: true },
+    });
+    expect(resolve(bubble)).toMatchObject({ note: "批注正文", noteAuthor: "林舟" });
+    expect(resolve(mine)).toMatchObject({ note: "批注正文", privateNote: true, noteAuthor: "" });
+    expect(resolve(hidden).note).toBeUndefined();
+    expect(resolve({ ...bubble, body: "[黑幕]" }).note).toBeUndefined();
+    expect(resolve({ ...bubble, quoteText: "别处" }).note).toBeUndefined();
+    expect(resolve(bubble, true).source.available).toBe(false);
+    expect(resolve({ ...bubble, isWithdrawnPlaceholder: true }, false, true).source.available).toBe(
+      false,
+    );
+  });
+});
 
 function browserPort() {
   const data = new Map<string, string>();
@@ -1053,7 +1168,8 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(excerpt).toContain('role="group" aria-label="纸色"');
     expect(excerpt).toContain("grid-cols-4");
     expect(excerpt).toContain("min-h-[44px] min-w-[44px]");
-    expect(excerpt).toContain("rounded-[5px]!");
+    expect(excerpt).toContain("rounded-[5px]");
+    expect(excerpt).not.toContain("rounded-[5px]!");
     expect(excerpt).toContain("POWLSHAW · EX LIBRIS");
     expect(excerpt).not.toContain("素纸刊页");
     expect(tokens).toContain("--ps-touch-target: 44px");

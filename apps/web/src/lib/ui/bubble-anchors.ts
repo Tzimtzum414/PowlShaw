@@ -7,6 +7,7 @@
  *   with zero DOM mutation and zero line-height jitter.
  */
 
+import { excerptAnnotation } from "@powlshaw/reader-core";
 import {
   rebindTextAnchor,
   type MarginBubbleViewDto,
@@ -60,6 +61,33 @@ export interface CapturedProseSelection {
    * canonical paragraph so margin actions degrade gracefully without breaking excerpt sharing.
    */
   readonly bubbleAnchor: CapturedSelectionAnchor | null;
+  readonly excerptAnchors?: readonly CapturedSelectionAnchor[];
+}
+
+export function selectionAnnotation(
+  selection: CapturedProseSelection,
+  bubbles: readonly MarginBubbleViewDto[],
+) {
+  const anchors =
+    selection.excerptAnchors ?? (selection.bubbleAnchor ? [selection.bubbleAnchor] : []);
+  for (const bubble of bubbles) {
+    const a = bubble.anchor;
+    if (
+      !a.exact ||
+      bubble.isChapterNote ||
+      !anchors.some(
+        (s) =>
+          s.paragraphIndex === a.paragraphIndex &&
+          s.charOffsetStart <= a.start &&
+          s.charOffsetEnd >= a.end &&
+          s.quoteExact.slice(a.start - s.charOffsetStart, a.end - s.charOffsetStart) === a.exact,
+      )
+    )
+      continue;
+    const note = excerptAnnotation(bubble);
+    if (note) return note;
+  }
+  return {};
 }
 
 interface TextSegment {
@@ -534,6 +562,7 @@ export function extractProseSelection(proseEl: HTMLElement): CapturedProseSelect
 
   const paragraphs = collectProseParagraphs(proseEl);
   let bubbleAnchor: CapturedSelectionAnchor | null = null;
+  const excerptAnchors: CapturedSelectionAnchor[] = [];
   let spannedCanonicalCount = 0;
 
   for (let i = 0; i < paragraphs.length; i += 1) {
@@ -542,8 +571,10 @@ export function extractProseSelection(proseEl: HTMLElement): CapturedProseSelect
     const pClip = clipRangeToContainer(clipped, p);
     if (!pClip) continue;
     spannedCanonicalCount += 1;
-    if (!bubbleAnchor) {
-      bubbleAnchor = extractAnchorFromParagraphRange(p, i, clipped);
+    const anchor = extractAnchorFromParagraphRange(p, i, clipped);
+    if (anchor) {
+      bubbleAnchor ??= anchor;
+      excerptAnchors.push(anchor);
     }
   }
 
@@ -560,6 +591,7 @@ export function extractProseSelection(proseEl: HTMLElement): CapturedProseSelect
     charCount,
     isMultiParagraph: paragraphCount > 1,
     bubbleAnchor,
+    excerptAnchors,
   };
 }
 

@@ -39,6 +39,9 @@ type Props = {
   paneMode?: ReaderPaneMode;
   noteEdits?: NoteEdits;
   openMemo: () => void;
+  firstParagraph?: number | undefined;
+  openBubble: (bubble: Bubble) => void;
+  returnActions: { backTitle: string | undefined; goBack: () => void; clearHistory: () => void };
   openExcerpt: (mark: ReaderHighlightMark) => void;
 };
 type Subject = Pick<Props, "reader" | "chapter" | "jump">;
@@ -62,7 +65,7 @@ export function createNoteEdits() {
 type NoteEdits = ReturnType<typeof createNoteEdits>;
 const NoteEditsContext = createContext<NoteEdits | undefined>(undefined);
 
-export type BubbleDraft = { readonly text: string };
+export type BubbleDraft = { readonly text: string; readonly privateOnly: boolean };
 type DraftMap = ReadonlyMap<string, BubbleDraft>;
 export const BubbleDraftContext = createContext<
   [DraftMap, Dispatch<SetStateAction<DraftMap>>] | null
@@ -79,8 +82,8 @@ function useBubbleDraft(
   const [drafts, setDrafts] = session;
   const key = JSON.stringify([bookId, chapterKey, paragraphIndex, replyTargetId]);
   const draft = drafts.get(key);
-  function write(text: string) {
-    setDrafts((current) => new Map(current).set(key, { text }));
+  function write(text: string, privateOnly = draft?.privateOnly ?? false) {
+    setDrafts((current) => new Map(current).set(key, { text, privateOnly }));
   }
   function clearSubmitted() {
     setDrafts((current) => {
@@ -114,15 +117,18 @@ function Tabs({
         return (
           <button
             type="button"
-            key={label}
+            key={index}
             role="tab"
             aria-selected={selected}
-            aria-pressed={selected}
-            className={`ps-action-btn min-h-11 min-w-11 flex-1 rounded-none! border-0! border-b-2! bg-transparent! px-2! ${
-              selected
-                ? "border-b-[var(--accent-vermilion)]! text-[var(--accent-vermilion-ink)]"
-                : "border-b-transparent! text-[var(--ink-secondary)]"
-            }`}
+            tabIndex={selected ? 0 : -1}
+            onKeyDown={(e) => {
+              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+              e.preventDefault();
+              const next = e.key === "End" || (e.key !== "Home" && !second);
+              select(next);
+              e.currentTarget.parentElement?.querySelectorAll("button")[Number(next)]?.focus();
+            }}
+            className="reader-tab"
             onClick={() => select(index === 1)}
           >
             {label}
@@ -300,7 +306,13 @@ function ChapterWindow({
   );
 }
 
-function Contents({ reader, chapter, jump, paneMode }: Subject & Pick<Props, "paneMode">) {
+function Contents({
+  reader,
+  chapter,
+  jump,
+  paneMode,
+  returnActions,
+}: Subject & Pick<Props, "paneMode" | "returnActions">) {
   const [bookmarks, setBookmarks] = useState(false);
   const [reverse, setReverse] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -349,6 +361,16 @@ function Contents({ reader, chapter, jump, paneMode }: Subject & Pick<Props, "pa
   return (
     <>
       <div ref={header} className="reader-toc-header">
+        {returnActions.backTitle !== undefined && (
+          <div className="flex justify-between">
+            <button type="button" className="reader-reaction" onClick={returnActions.goBack}>
+              返回原位置
+            </button>
+            <button type="button" className="reader-reaction" onClick={returnActions.clearHistory}>
+              清除返回点
+            </button>
+          </div>
+        )}
         <Tabs
           labels={[`章节 · ${reader.chapters.length}`, `书签 · ${markers.bookmarks.length}`]}
           second={bookmarks}
@@ -946,6 +968,7 @@ function Composer({
     chapter.key,
     paragraphIndex,
   );
+  const [expanded, setExpanded] = useState(false);
   const whole = paragraphIndex === -1;
   const paragraph = chapter.paragraphs.find((p) => p.index === paragraphIndex);
   const text = whole ? "" : (paragraph?.text ?? "");
@@ -954,58 +977,78 @@ function Composer({
   const body = draft?.text.trim() ?? "";
   const tooLong = (draft?.text.length ?? 0) > BUBBLE_BODY_MAX_LENGTH;
   return (
-    <div className="my-3">
+    <div className="reader-composer" data-expanded={expanded}>
       <textarea
+        onFocus={() => setExpanded(true)}
+        onClick={() => setExpanded(true)}
         className="reader-field"
-        rows={2}
+        rows={1}
         aria-label={label}
         aria-invalid={tooLong}
-        placeholder={`${label}…`}
+        placeholder={expanded ? label : "写一条批注…"}
         value={draft?.text ?? ""}
         onChange={(e) => write(e.target.value)}
       />
       {tooLong && (
         <p role="alert">批注不能超过 {BUBBLE_BODY_MAX_LENGTH} 个字符，请缩短后再发送。</p>
       )}
-      <div className="mt-2 flex justify-end">
-        <Submit
-          reader={reader}
-          primary
-          disabled={!body || tooLong}
-          run={async () => {
-            if (!body || tooLong) return;
-            if (
-              paragraph?.hasHeimu &&
-              !quoteIsVisible(reader.book.id, chapter, {
+      {expanded && (
+        <div className="flex flex-wrap items-center justify-between">
+          {!whole && <span className="ps-ui-label">第 {paragraphIndex + 1} 段</span>}
+          <button type="button" className="reader-reaction" onClick={() => setExpanded(false)}>
+            收起
+          </button>
+          <button
+            type="button"
+            className="reader-reaction"
+            role="switch"
+            aria-checked={draft?.privateOnly ?? false}
+            aria-label="仅自己可见"
+            onClick={() => write(draft?.text ?? "", !draft?.privateOnly)}
+          >
+            <Icon name={draft?.privateOnly ? "lock" : "unlock"} size={14} />{" "}
+            {draft?.privateOnly ? "仅自己可见" : "公开共读"}
+          </button>
+          <Submit
+            reader={reader}
+            primary
+            disabled={!body || tooLong}
+            run={async () => {
+              if (!body || tooLong) return;
+              if (
+                paragraph?.hasHeimu &&
+                !quoteIsVisible(reader.book.id, chapter, {
+                  paragraphIndex,
+                  startUtf16: 0,
+                  endUtf16: text.length,
+                  exact: text,
+                })
+              ) {
+                reader.onNotify("请先揭开黑幕再发送批注");
+                return;
+              }
+              await reader.onCreateCoReadingBubble({
+                chapterIndex: chapter.index,
                 paragraphIndex,
-                startUtf16: 0,
-                endUtf16: text.length,
-                exact: text,
-              })
-            ) {
-              reader.onNotify("请先揭开黑幕再发送批注");
-              return;
-            }
-            await reader.onCreateCoReadingBubble({
-              chapterIndex: chapter.index,
-              paragraphIndex,
-              quoteText,
-              charOffsetStart: 0,
-              charOffsetEnd: quoteText.length,
-              quotePrefix: "",
-              quoteSuffix: text
-                .slice(quoteText.length, quoteText.length + 24)
-                .replace(/[\uD800-\uDBFF]$/, ""),
-              body,
-              visibility: "public",
-            });
-            clearSubmitted();
-            reader.onNotify("批注已发送", "success");
-          }}
-        >
-          {whole ? "发送整章批注" : "发送批注"}
-        </Submit>
-      </div>
+                quoteText,
+                charOffsetStart: 0,
+                charOffsetEnd: quoteText.length,
+                quotePrefix: "",
+                quoteSuffix: text
+                  .slice(quoteText.length, quoteText.length + 24)
+                  .replace(/[\uD800-\uDBFF]$/, ""),
+                body,
+                visibility: draft?.privateOnly ? "private_self" : "public",
+              });
+              clearSubmitted();
+              setExpanded(false);
+              reader.onNotify("批注已发送", "success");
+            }}
+          >
+            发送
+          </Submit>
+        </div>
+      )}
     </div>
   );
 }
@@ -1060,7 +1103,8 @@ function ThreadActions({
   bubble,
   replyOpen,
   toggleReply,
-}: Pick<Props, "reader"> & {
+  openBubble,
+}: Pick<Props, "reader" | "openBubble"> & {
   bubble: Bubble;
   replyOpen: boolean;
   toggleReply: () => void;
@@ -1086,10 +1130,21 @@ function ThreadActions({
   }
   return (
     <div className="reader-thread-actions">
+      {bubble.visibility === "public" && (
+        <>
+          <BubbleLike reader={reader} bubble={bubble} />
+          <button type="button" className="reader-reaction" onClick={toggleReply}>
+            {replyOpen ? "取消回复" : "回复"}
+          </button>
+        </>
+      )}
+      <button type="button" className="reader-reaction" onClick={() => openBubble(bubble)}>
+        书摘图
+      </button>
       {own && (
         <button
           type="button"
-          className="reader-reaction"
+          className="reader-reaction ml-auto"
           aria-expanded={confirm}
           disabled={busy}
           onClick={() => {
@@ -1099,14 +1154,6 @@ function ThreadActions({
         >
           撤回
         </button>
-      )}
-      {bubble.visibility === "public" && (
-        <>
-          <BubbleLike reader={reader} bubble={bubble} />
-          <button type="button" className="reader-reaction" onClick={toggleReply}>
-            {replyOpen ? "取消回复" : "回复"}
-          </button>
-        </>
       )}
       {own && confirm && (
         <div className="reader-confirm" role="group" aria-label="撤回这条批注">
@@ -1130,7 +1177,13 @@ function ThreadActions({
   );
 }
 
-function Thread({ reader, chapter, bubble, jump }: Subject & { bubble: Bubble }) {
+function Thread({
+  reader,
+  chapter,
+  bubble,
+  jump,
+  openBubble,
+}: Subject & Pick<Props, "openBubble"> & { bubble: Bubble }) {
   const { draft, write, clearSubmitted } = useBubbleDraft(
     reader.book.id,
     chapter.key,
@@ -1164,34 +1217,46 @@ function Thread({ reader, chapter, bubble, jump }: Subject & { bubble: Bubble })
   }
 
   return (
-    <article className="reader-row py-3">
-      <div className="flex items-center justify-between gap-2">
+    <article className="reader-thread">
+      <header>
         <strong>{bubble.authorName}</strong>
-        <button type="button" className="ps-action-btn" onClick={jumpToLocation}>
-          {bubble.paragraphIndex === -1 ? "整章批注" : `第 ${bubble.paragraphIndex + 1} 段`}
+        {bubble.visibility === "private_self" && (
+          <span aria-label="仅自己可见" role="img">
+            <Icon name="lock" size={14} />
+          </span>
+        )}
+        <time dateTime={bubble.createdAt}>
+          {new Date(bubble.createdAt).toLocaleDateString("zh-CN")}
+        </time>
+        <button type="button" className="reader-reaction ml-auto" onClick={jumpToLocation}>
+          {bubble.paragraphIndex === -1 ? "回到章首" : `第 ${bubble.paragraphIndex + 1} 段`}
         </button>
-      </div>
-      {bubble.quoteText && (
-        <blockquote className="ps-marginalia my-2 border-l-2 border-[var(--border-control)] pl-2.5 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
-          {bubble.quoteText}
-        </blockquote>
-      )}
-      <p className="whitespace-pre-wrap">{bubble.body}</p>
-      {bubble.replies.map((r) => (
-        <p key={r.id} className="border-l border-[var(--border-hair)] pl-3">
-          {r.authorName} · {r.body}
-        </p>
-      ))}
+      </header>
+      {bubble.quoteText &&
+        !chapter.paragraphs.find((p) => p.index === bubble.paragraphIndex)?.hasHeimu && (
+          <blockquote>{bubble.quoteText}</blockquote>
+        )}
+      <p className="ps-marginalia whitespace-pre-wrap">{bubble.body}</p>
       {!withdrawn && (
         <ThreadActions
           reader={reader}
           bubble={bubble}
+          openBubble={openBubble}
           replyOpen={replyOpen}
           toggleReply={() => {
             if (!draft) write("");
             setCollapsed(replyOpen);
           }}
         />
+      )}
+      {bubble.replies.length > 0 && (
+        <div className="reader-replies">
+          {bubble.replies.map((r) => (
+            <p key={r.id}>
+              <strong>{r.authorName}</strong> · {r.body}
+            </p>
+          ))}
+        </div>
       )}
       {replyOpen && (
         <div className="mt-2 flex items-center gap-2">
@@ -1224,65 +1289,114 @@ function Thread({ reader, chapter, bubble, jump }: Subject & { bubble: Bubble })
   );
 }
 
-function readerRef(bubble: Bubble) {
-  return "readerRef" in bubble && typeof bubble.readerRef === "string" && bubble.readerRef
-    ? bubble.readerRef
-    : bubble.authorFilterKey;
+export function discussionItems(
+  bubbles: readonly Bubble[],
+  chapterIndex: number,
+  focus: number | null,
+  whole: boolean,
+  mine: boolean,
+) {
+  const all = bubbles.filter(
+    (b) => b.chapterIndex === chapterIndex && (b.visibility === "public" || b.isMine === true),
+  );
+  const lines = all.filter((b) => b.paragraphIndex >= 0);
+  const general = all.filter((b) => b.paragraphIndex === -1);
+  const items = whole
+    ? general
+    : focus === null
+      ? lines
+      : lines.filter((b) => b.paragraphIndex === focus);
+  const hasMine = items.some((b) => b.isMine);
+  return {
+    lines,
+    general,
+    hasMine,
+    visible: mine && hasMine ? items.filter((b) => b.isMine) : items,
+  };
 }
 
+// 阅读区占满余高，筛选留在列表上方，发送是写作区唯一主操作。
 function Discussion({
   reader,
   chapter,
   jump,
   paragraphs,
-}: Subject & { paragraphs?: readonly number[] }) {
-  const [author, setAuthor] = useState("");
-  const [target, setTarget] = useState(paragraphs?.[0] ?? -1);
-  const items = reader.coReadingBubbles.filter(
-    (b) =>
-      b.chapterIndex === chapter.index && (!paragraphs || paragraphs.includes(b.paragraphIndex)),
+  openBubble,
+  firstParagraph,
+}: Subject & Pick<Props, "openBubble" | "firstParagraph"> & { paragraphs?: readonly number[] }) {
+  const first = paragraphs?.[0];
+  const [focus, setFocus] = useState(first !== undefined && first >= 0 ? first : null);
+  const [whole, setWhole] = useState(first === -1);
+  const [mine, setMine] = useState(false);
+  const { lines, general, hasMine, visible } = discussionItems(
+    reader.coReadingBubbles,
+    chapter.index,
+    focus,
+    whole,
+    mine,
   );
-  const authors = new Map(items.map((b) => [readerRef(b), b.authorName]));
-  const effectiveAuthor = authors.has(author) ? author : "";
-  const visible = effectiveAuthor ? items.filter((b) => readerRef(b) === effectiveAuthor) : items;
+  const target = whole
+    ? -1
+    : (focus ??
+      chapter.paragraphs.find((p) => p.index === firstParagraph && p.text.trim())?.index ??
+      chapter.paragraphs.find((p) => p.text.trim())?.index);
   return (
-    <>
-      <div className="ps-display-title mb-2">{chapter.title}</div>
-      {authors.size > 0 && (
-        <select
-          className="reader-field"
-          aria-label="按读者筛选"
-          value={effectiveAuthor}
-          onChange={(e) => setAuthor(e.target.value)}
-        >
-          <option value="">全部读者</option>
-          {Array.from(authors, ([id, name]) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        </select>
+    <section className="reader-discussion">
+      <Tabs
+        labels={[`划线批注 (${lines.length})`, `整章批注 (${general.length})`]}
+        second={whole}
+        select={(next) => {
+          setMine(false);
+          setWhole(next);
+        }}
+      />
+      <div className="reader-thread-list" key={String(whole) + focus + mine}>
+        {!whole && focus !== null && (
+          <div className="ps-ui-label">
+            第 {focus + 1} 段 ·{" "}
+            <button
+              type="button"
+              className="reader-reaction"
+              onClick={() => {
+                setFocus(null);
+                setMine(false);
+              }}
+            >
+              查看本章全部
+            </button>
+          </div>
+        )}
+        {hasMine && (
+          <div role="group" aria-label="筛选批注">
+            {["全部", "只看我的"].map((label, i) => (
+              <button
+                type="button"
+                key={label}
+                className="reader-reaction"
+                aria-pressed={mine === Boolean(i)}
+                onClick={() => setMine(Boolean(i))}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+        {!visible.length && <p className="py-4 text-center">暂无批注</p>}
+        {visible.map((b) => (
+          <Thread
+            key={b.id}
+            reader={reader}
+            chapter={chapter}
+            jump={jump}
+            bubble={b}
+            openBubble={openBubble}
+          />
+        ))}
+      </div>
+      {target !== undefined && (
+        <Composer key={target} reader={reader} chapter={chapter} paragraphIndex={target} />
       )}
-      {paragraphs && paragraphs.length > 1 && (
-        <select
-          className="reader-field mt-2"
-          value={target}
-          aria-label="选择批注段落"
-          onChange={(e) => setTarget(Number(e.target.value))}
-        >
-          {paragraphs.map((p) => (
-            <option key={p} value={p}>
-              第 {p + 1} 段
-            </option>
-          ))}
-        </select>
-      )}
-      <Composer key={target} reader={reader} chapter={chapter} paragraphIndex={target} />
-      {!visible.length && <p>暂无批注</p>}
-      {visible.map((b) => (
-        <Thread reader={reader} chapter={chapter} jump={jump} key={b.id} bubble={b} />
-      ))}
-    </>
+    </section>
   );
 }
 
@@ -1291,8 +1405,10 @@ function Notes({
   chapter,
   jump,
   openMemo,
+  firstParagraph,
+  openBubble,
   openExcerpt,
-}: Subject & Pick<Props, "openMemo" | "openExcerpt">) {
+}: Subject & Pick<Props, "openMemo" | "openExcerpt" | "openBubble" | "firstParagraph">) {
   const [shared, setShared] = useState(false);
   const edits = useContext(NoteEditsContext);
   return (
@@ -1314,7 +1430,14 @@ function Notes({
         />
       )}
       {shared ? (
-        <Discussion key={chapter.key} reader={reader} chapter={chapter} jump={jump} />
+        <Discussion
+          firstParagraph={firstParagraph}
+          openBubble={openBubble}
+          key={chapter.key}
+          reader={reader}
+          chapter={chapter}
+          jump={jump}
+        />
       ) : (
         <PersonalNotes reader={reader} jump={jump} openExcerpt={openExcerpt} />
       )}

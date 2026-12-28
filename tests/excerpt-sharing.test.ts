@@ -4,13 +4,18 @@ import {
   readExcerptPreferences,
   excerptDisplayName,
   excerptDefaults,
+  excerptAnnotation,
+  safeExcerptText,
 } from "@powlshaw/reader-core";
 import {
   drawExcerptCardSync,
   type ExcerptCardInput,
 } from "../apps/web/src/lib/ui/excerpt-card-export";
 import { resolveReadingFontStack } from "../apps/web/src/lib/ui/reading-fonts";
-import { extractCleanTextFromRange } from "../apps/web/src/lib/ui/bubble-anchors";
+import {
+  selectionAnnotation,
+  extractCleanTextFromRange,
+} from "../apps/web/src/lib/ui/bubble-anchors";
 import { publicReaderName } from "../apps/client/src/reader/ReaderDisplayName";
 import {
   loadExcerptFont,
@@ -113,6 +118,76 @@ describe("client and web excerpt options", () => {
     expect(paint({ ...legacy, includeDate: true, includeSource: false }).labels).toContain(
       "2026.12.28",
     );
+  });
+  it("keeps the publisher imprint independent from optional reader and date labels", () => {
+    const { labels } = paint({
+      ...input,
+      includeReader: false,
+      includeDate: false,
+      brandLabel: "PowlShaw",
+    });
+    expect(labels.at(-1)).toBe("PowlShaw");
+    expect(labels.join("")).not.toMatch(/山雀|2026/);
+  });
+  it("keeps private bodies, hidden text and identifiers off the card", () => {
+    const own = {
+      visibility: "private_self" as const,
+      isMine: true,
+      noteText: "只给自己",
+      displayName: "name@example.org",
+    };
+    expect(excerptAnnotation({ ...own, isMine: false })).toBeNull();
+    expect(excerptAnnotation({ ...own, isWithdrawnPlaceholder: true })).toBeNull();
+    expect(excerptAnnotation({ ...own, noteText: "[黑幕]敏感" })).toBeNull();
+    expect(safeExcerptText("想法[黑幕]")).toBe("");
+    const allowed = excerptAnnotation(own)!;
+    expect(allowed).toEqual({ privateNote: true, noteAuthor: "", noteText: "只给自己" });
+    expect(paint({ ...input, ...allowed, includeNote: false }).labels).not.toContain(own.noteText);
+    const attached = paint({ ...input, ...allowed, includeNote: true, noteLabel: "批注" });
+    expect(attached.labels).toContain("批注");
+    expect(attached.rows.find((row) => row.text === "只给自己")?.font).toContain("Zhuque Fangsong");
+    for (const displayName of ["user_1001", "a@b.c", "123456789", "reviewer:123"]) {
+      expect(
+        excerptAnnotation({ ...own, isMine: false, visibility: "co_reading_shared", displayName })
+          ?.noteAuthor,
+      ).toBe("");
+    }
+    expect(() => paint({ ...input, quoteText: "[黑幕]" })).toThrow();
+  });
+  it("only picks an authorized note fully covered in the matching Web paragraph", () => {
+    const anchor = {
+      paragraphIndex: 2,
+      charOffsetStart: 1,
+      charOffsetEnd: 5,
+      quoteExact: "纸上的风",
+    };
+    const selection = { bubbleAnchor: null, excerptAnchors: [anchor] } as unknown as Parameters<
+      typeof selectionAnnotation
+    >[0];
+    const bubble = {
+      visibility: "co_reading_shared",
+      isMine: false,
+      displayName: "江舟",
+      noteText: "有风",
+      anchor: { paragraphIndex: 2, start: 2, end: 4, exact: "上的" },
+    } as Parameters<typeof selectionAnnotation>[1][number];
+    expect(selectionAnnotation(selection, [bubble])).toEqual({
+      noteText: "有风",
+      noteAuthor: "江舟",
+      privateNote: false,
+    });
+    expect(selectionAnnotation(selection, [{ ...bubble, visibility: "private_self" }])).toEqual({});
+    expect(
+      selectionAnnotation(selection, [{ ...bubble, visibility: "private_self", isMine: true }]),
+    ).toMatchObject({ privateNote: true });
+    expect(
+      selectionAnnotation(selection, [
+        { ...bubble, anchor: { ...bubble.anchor, paragraphIndex: 1 } },
+      ]),
+    ).toEqual({});
+    expect(
+      selectionAnnotation(selection, [{ ...bubble, anchor: { ...bubble.anchor, start: 1 } }]),
+    ).toEqual({});
   });
   it("only restores booleans, never text or identity", () => {
     expect(

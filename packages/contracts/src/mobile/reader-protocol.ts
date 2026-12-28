@@ -13,6 +13,17 @@ export interface ReaderEnvelope<T> {
   readonly payload: T;
 }
 
+export interface ReaderInlineNote {
+  readonly id: string;
+  readonly label: string;
+  readonly body: string;
+  readonly kind?: "footnote" | "citation" | "annotation" | "glossary" | "reference";
+  readonly targetChapterIndex?: number | null;
+  readonly targetParagraphIndex?: number | null;
+  readonly startUtf16?: number;
+  readonly endUtf16?: number;
+}
+
 // Footnotes cross the port as literal text runs. No markup or resource fields.
 export const pureFootnoteRunSchema = z.union([
   z.strictObject({ type: z.literal("break") }),

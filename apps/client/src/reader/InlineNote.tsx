@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import {
   useCallback,
   useEffect,
@@ -9,12 +10,11 @@ import {
   type SyntheticEvent,
 } from "react";
 
-export interface InlineFootnote {
-  readonly id: string;
-  readonly label: string;
-  readonly body: string;
-  readonly startUtf16?: number;
-  readonly endUtf16?: number;
+import type { ReaderInlineNote as InlineFootnote } from "@powlshaw/contracts";
+export type { InlineFootnote };
+
+export function isNoteMarker(note: InlineFootnote) {
+  return /^(?:※|\[\^[^\]]+\]|[①-⑳*†‡]|[〔【[]?注?\d+[〕】\]]?)$/u.test(note.label.trim());
 }
 
 export interface FootnoteSegment {
@@ -84,6 +84,7 @@ interface InlineNoteProps {
   readonly note: InlineFootnote;
   readonly triggerId: string;
   readonly anchor?: (() => HTMLElement | null) | undefined;
+  readonly onJump?: ((chapter: number, paragraph: number) => void) | undefined;
   readonly onOpen?: ((note: InlineFootnote) => void) | undefined;
   readonly onOpenChange?: ((open: boolean) => void) | undefined;
 }
@@ -99,51 +100,30 @@ function clamp(value: number, min: number, max: number) {
 
 function getPopoverLayout(trigger: DOMRect): PopoverLayout {
   const visual = window.visualViewport;
-  const left = visual?.offsetLeft ?? 0;
-  const top = visual?.offsetTop ?? 0;
-  const right = left + (visual?.width ?? window.innerWidth);
-  const bottom = top + (visual?.height ?? window.innerHeight);
-  const width = Math.max(0, Math.min(360, right - left - 24));
-  const estimatedHeight = 208;
-  const viewportHeight = Math.max(0, bottom - top);
-  const tight = viewportHeight < 360 || viewportHeight < estimatedHeight + 96;
-  if (tight) {
-    const height = Math.min(280, Math.max(0, viewportHeight - 16));
+  const root = getComputedStyle(document.documentElement);
+  const safe = (edge: string) => parseFloat(root.getPropertyValue("--ps-safe-" + edge)) || 0;
+  const left = (visual?.offsetLeft ?? 0) + safe("left") + 12;
+  const top = (visual?.offsetTop ?? 0) + safe("top") + 12;
+  const right = (visual?.offsetLeft ?? 0) + (visual?.width ?? innerWidth) - safe("right") - 12;
+  const bottom = (visual?.offsetTop ?? 0) + (visual?.height ?? innerHeight) - safe("bottom") - 12;
+  const sheet = right - left < 616;
+  const width = Math.min(sheet ? Infinity : 400, right - left);
+  if (sheet)
     return {
-      sheet: true,
-      style: {
-        left: left + 12,
-        bottom: Math.max(8, window.innerHeight - bottom + 8),
-        width,
-        maxHeight: height,
-      },
+      sheet,
+      style: { left, width, bottom: innerHeight - bottom, maxHeight: (bottom - top) * 0.72 },
     };
-  }
-  const below = trigger.bottom + 8;
-  const availableAbove = Math.max(0, trigger.top - top - 8);
-  const availableBelow = Math.max(0, bottom - trigger.bottom - 8);
-  const useAbove = availableBelow < estimatedHeight && availableAbove >= 160;
-  if (!useAbove && availableBelow < 160) {
-    const height = Math.min(280, Math.max(0, viewportHeight - 16));
-    return {
-      sheet: true,
-      style: {
-        left: left + 12,
-        bottom: Math.max(8, window.innerHeight - bottom + 8),
-        width,
-        maxHeight: height,
-      },
-    };
-  }
-  const maxHeight = Math.min(estimatedHeight, useAbove ? availableAbove : availableBelow);
-  const y = useAbove ? trigger.top - maxHeight - 8 : below;
+  const above = trigger.top - top - 8;
+  const below = bottom - trigger.bottom - 8;
+  const useAbove = above > below;
+  const maxHeight = Math.min(440, Math.max(above, below));
   return {
-    sheet: false,
+    sheet,
     style: {
-      left: clamp(trigger.left, left + 12, right - width - 12),
-      top: useAbove ? Math.max(top + 8, y) : Math.min(below, bottom - maxHeight - 8),
+      left: clamp(trigger.left, left, right - width),
       width,
       maxHeight,
+      ...(useAbove ? { bottom: innerHeight - trigger.top + 8 } : { top: trigger.bottom + 8 }),
     },
   };
 }
@@ -152,7 +132,22 @@ function stop(event: SyntheticEvent<HTMLElement>) {
   event.stopPropagation();
 }
 
-export function InlineNote({ note, triggerId, anchor, onOpen, onOpenChange }: InlineNoteProps) {
+export function InlineNote({
+  note,
+  triggerId,
+  anchor,
+  onOpen,
+  onOpenChange,
+  onJump,
+}: InlineNoteProps) {
+  const title =
+    { footnote: "注释", citation: "引用", glossary: "词条", annotation: "批注", reference: "跳转" }[
+      note.kind ?? "footnote"
+    ] +
+    " · " +
+    note.label;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [feedback, setFeedback] = useState("");
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [layout, setLayout] = useState<PopoverLayout>();
@@ -182,7 +177,10 @@ export function InlineNote({ note, triggerId, anchor, onOpen, onOpenChange }: In
   useLayoutEffect(() => {
     if (!open) return;
     const trigger = triggerRef.current;
+    const node = dialog.current;
+    node?.showModal();
     return () => {
+      node?.close();
       // The reader also observes this attribute to release its input lock.
       trigger?.setAttribute("aria-expanded", "false");
       onOpenChange?.(false);
@@ -216,6 +214,7 @@ export function InlineNote({ note, triggerId, anchor, onOpen, onOpenChange }: In
     }
     const rect = anchor?.()?.getBoundingClientRect() ?? triggerRef.current?.getBoundingClientRect();
     if (rect) setLayout(getPopoverLayout(rect));
+    setFeedback("");
     setOpen(true);
     onOpen?.(note);
     onOpenChange?.(true);
@@ -233,7 +232,8 @@ export function InlineNote({ note, triggerId, anchor, onOpen, onOpenChange }: In
         onFocus={() => anchor?.()?.setAttribute("data-note-focus", "true")}
         onBlur={() => anchor?.()?.removeAttribute("data-note-focus")}
         aria-expanded={open}
-        aria-label={`脚注 · ${note.label}`}
+        aria-label={title}
+        aria-haspopup="dialog"
         data-note-id={note.id}
         onPointerDown={(event) => {
           stop(event);
@@ -244,35 +244,78 @@ export function InlineNote({ note, triggerId, anchor, onOpen, onOpenChange }: In
       >
         {!anchor && note.label}
       </button>
-      {open && layout && (
-        <aside
-          className="inline-note-popover reader-float"
-          data-sheet={layout.sheet || undefined}
-          role="dialog"
-          aria-label={`脚注 · ${note.label}`}
-          data-reader-interactive="true"
-          style={layout.style}
-          onPointerDown={stop}
-          onPointerUp={stop}
-          onMouseDown={stop}
-          onClick={stop}
-        >
-          <div className="inline-note-head">
-            <strong className="ps-display-title">{note.label}</strong>
-            <button
-              type="button"
-              className="reader-action inline-note-dismiss"
-              onClick={(event) => {
-                stop(event);
-                close();
-              }}
-            >
-              收起脚注
-            </button>
-          </div>
-          <p className="ps-marginalia">{note.body}</p>
-        </aside>
-      )}
+      {open &&
+        layout &&
+        createPortal(
+          <dialog
+            ref={dialog}
+            className="inline-note-popover reader-float"
+            data-sheet={layout.sheet || undefined}
+            aria-label={title}
+            data-reader-interactive="true"
+            style={layout.style}
+            onCancel={close}
+            onPointerDown={stop}
+            onPointerUp={stop}
+            onMouseDown={stop}
+            onCopy={stop}
+            onClick={(event) => {
+              stop(event);
+              if (event.target === event.currentTarget) {
+                const r = event.currentTarget.getBoundingClientRect();
+                if (
+                  event.clientX < r.left ||
+                  event.clientX > r.right ||
+                  event.clientY < r.top ||
+                  event.clientY > r.bottom
+                )
+                  close();
+              }
+            }}
+          >
+            <header className="inline-note-head">
+              <strong className="ps-display-title">{title}</strong>
+              <button type="button" className="reader-action" aria-label="关闭" onClick={close}>
+                ×
+              </button>
+            </header>
+            <div className="inline-note-body" tabIndex={0}>
+              {note.body.split(/\n{2,}/).map((p, i) => (
+                <p key={i}>{p}</p>
+              ))}
+            </div>
+            <footer>
+              <button
+                type="button"
+                className="reader-action"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(note.body);
+                    setFeedback("已复制");
+                  } catch {
+                    setFeedback("复制失败，请手动复制");
+                  }
+                }}
+              >
+                复制
+              </button>
+              <span role="status">{feedback}</span>
+              {onJump && note.targetChapterIndex != null && note.targetParagraphIndex != null && (
+                <button
+                  type="button"
+                  className="reader-action ml-auto"
+                  onClick={() => {
+                    close();
+                    onJump(note.targetChapterIndex!, note.targetParagraphIndex!);
+                  }}
+                >
+                  跳到原文 →
+                </button>
+              )}
+            </footer>
+          </dialog>,
+          triggerRef.current?.closest(".ps-reader-root") ?? document.body,
+        )}
     </span>
   );
 }

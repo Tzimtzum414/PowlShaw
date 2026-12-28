@@ -10,6 +10,26 @@ import { applySessionCookies, authenticateRequest } from "../../../../../server/
 import { privateJsonHeaders } from "../../../../../server/http/private-response";
 import { loadReadingWorkbench } from "../../../../../server/reading/workbench";
 
+import { readingBodySql } from "../../../../../server/reading/permissions";
+
+// Check an open excerpt without reloading chapter text, annotations or the TOC.
+export async function HEAD(request: Request, context: { params: Promise<{ slug: string }> }) {
+  const { slug } = await context.params;
+  const { client } = await getDatabase();
+  const { actor } = await authenticateRequest(client, request);
+  const allowed =
+    actor &&
+    (
+      await client.execute({
+        sql: `SELECT 1 FROM reading_books b JOIN users viewer ON viewer.id=?
+   LEFT JOIN reading_enrollments enr ON enr.book_id=b.id AND enr.user_id=viewer.id
+   WHERE b.slug=? AND ${readingBodySql()} LIMIT 1`,
+        args: [actor.id, slug],
+      })
+    ).rows.length > 0;
+  return new Response(null, { status: allowed ? 204 : 404, headers: privateJsonHeaders() });
+}
+
 const STATUS_BY_REASON: Record<string, number> = {
   not_found: 404,
   login_required: 401,

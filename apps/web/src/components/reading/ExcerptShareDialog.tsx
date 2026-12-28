@@ -2,16 +2,26 @@
 
 import {
   excerptDisplayName,
+  safeExcerptText,
   excerptPreferenceKey,
   readExcerptPreferences,
   type ExcerptPreferences,
 } from "@powlshaw/reader-core";
 import { useAuthCookie, useAccountScope } from "@/lib/ui/auth-cookie";
-import { useMemo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useId,
+  useMemo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { ArictiaButton } from "@/components/primitives/ArictiaButton";
 import { Icon, PaperDialog, StatusNotice } from "@/components/primitives";
 import { formatSiteCopy } from "@/config/site-copy";
 import { useAppearanceState } from "@/lib/ui/appearance";
-import { useExtraCopy } from "@/lib/ui/site-copy-context";
+import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import {
   canvasToPngBlob,
   EXCERPT_CARD_PALETTES,
@@ -45,6 +55,8 @@ const getIsCoarseServer = () => false;
 
 export interface ExcerptShareSeed {
   readonly quoteText: string;
+  readonly privateNote?: boolean;
+  readonly bookSlug?: string;
   readonly noteText?: string | null;
   readonly noteAuthor?: string | null;
   readonly sourceTitle: string;
@@ -75,20 +87,72 @@ const STYLE_OPTIONS: ReadonlyArray<{
   { id: "celadon", labelKey: "shareCardStyleCeladon" },
 ];
 
-/**
- * WeRead-style Excerpt Card Generator Dialog (`07`, `D68`, `modern-web-guidance` dialog & copy-button).
+async function bookAvailable(slug: string) {
+  try {
+    return (
+      (
+        await fetch("/api/reading/" + encodeURIComponent(slug) + "/workbench", {
+          method: "HEAD",
+          cache: "no-store",
+          credentials: "same-origin",
+          redirect: "error",
+        })
+      ).status === 204
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** PowlShaw excerpt editor.
  * - Renders live 2× DPR Canvas 2D card and exposes a real `<img>` preview (enabling native mobile
  *   long-press copy/share) plus an in-memory PNG Blob for synchronous-gesture clipboard copy.
  * - Uses native Android `FileProvider` `ClipData` / iOS `UIPasteboard` inside Capacitor APP so
  *   pasting directly into mobile QQ / WeChat works reliably.
  */
 export function ExcerptShareDialog({ seed, onClose }: Readonly<ExcerptShareDialogProps>) {
+  return seed ? <CheckedExcerpt seed={seed} onClose={onClose} /> : null;
+}
+
+function CheckedExcerpt({ seed, onClose }: { seed: ExcerptShareSeed; onClose: () => void }) {
   const loggedIn = useAuthCookie();
   const scope = useAccountScope();
-  if (!seed) return null;
+  const p5 = useExtraCopy("p5").reading;
+  const [owner] = useState(() => ({ scope, loggedIn }));
+  const [checked, setChecked] = useState<{ seed: ExcerptShareSeed; ok: boolean } | null>(null);
+  useEffect(() => {
+    if (!seed?.bookSlug) return;
+    let stale = false;
+    void bookAvailable(seed.bookSlug).then((ok) => {
+      if (!stale) setChecked({ seed, ok });
+    });
+    return () => {
+      stale = true;
+    };
+  }, [seed, scope]);
+  const pending = seed.bookSlug && checked?.seed !== seed;
+  if (
+    !safeExcerptText(seed.quoteText) ||
+    pending ||
+    (seed.bookSlug && !checked?.ok) ||
+    (seed.privateNote && (!loggedIn || scope !== owner.scope || !owner.loggedIn))
+  ) {
+    return (
+      <PaperDialog open onClose={onClose} title={p5.shareCardDialogTitle}>
+        <p role="status">{pending ? p5.shareCardChecking : p5.shareCardUnavailable}</p>
+      </PaperDialog>
+    );
+  }
   return (
     <ExcerptEditor
-      key={loggedIn ? (scope ?? "signed") : "guest"}
+      key={JSON.stringify([
+        loggedIn,
+        scope,
+        seed.privateNote,
+        seed.noteText,
+        seed.quoteText,
+        seed.noteAuthor,
+      ])}
       seed={seed}
       onClose={onClose}
       loggedIn={loggedIn}
@@ -126,6 +190,7 @@ function ExcerptEditor({
     return () => request.abort();
   }, [loggedIn]);
   const p5 = useExtraCopy("p5").reading;
+  const brandLabel = useSiteCopy().prologue.brandLatin;
   const mobileAppCopy = useExtraCopy("mobileApp");
   const readingPaperCopy = useExtraCopy("readingPaper");
   const { readingFont } = useAppearanceState();
@@ -179,9 +244,21 @@ function ExcerptEditor({
     readonly text: string;
   } | null>(null);
 
-  const hasNote = Boolean(
-    seed.noteText?.trim() && !/\[\/?黑幕\]|data-heimu|ps-block-heimu/iu.test(seed.noteText),
-  );
+  const [consent, setConsent] = useState(false);
+  const [thought, setThought] = useState("");
+  const hasNote = !!safeExcerptText(seed.noteText);
+  const attach = hasNote && (seed.privateNote ? consent : options.includeNote);
+  const idea = safeExcerptText(thought);
+  const noteText = [
+    attach ? seed.noteText : null,
+    idea && attach ? p5.shareCardThoughtLabel + " · " + idea : idea,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  const noteAuthor = attach ? excerptDisplayName(seed.noteAuthor) : "";
+  const noteLabel = attach
+    ? p5.shareCardNoteTag + (noteAuthor ? " · @" + noteAuthor : "")
+    : p5.shareCardThoughtLabel;
   const hasChapter = Boolean(seed.chapterTitle?.trim());
   const hasPublicUrl = Boolean(
     seed.sourceKind === "work" && seed.publicUrlLabel && seed.publicUrlLabel.trim().length > 0,
@@ -192,17 +269,31 @@ function ExcerptEditor({
     () => ({
       ...seed,
       ...options,
-      noteText: hasNote ? (seed.noteText ?? null) : null,
-      noteAuthor: hasNote ? (seed.noteAuthor ?? null) : null,
+      brandLabel: seed.brandLabel ?? brandLabel,
+      noteText,
+      noteAuthor,
+      noteLabel,
       style,
       readingFont,
       readerDisplayName,
       includeReader: !!readerDisplayName && options.includeReader,
-      includeNote: hasNote && options.includeNote,
+      includeNote: !!noteText,
       includeChapter: hasChapter && options.includeChapter,
       includePublicUrl: hasPublicUrl && options.includePublicUrl,
     }),
-    [seed, options, style, readingFont, readerDisplayName, hasNote, hasChapter, hasPublicUrl],
+    [
+      seed,
+      brandLabel,
+      options,
+      style,
+      readingFont,
+      readerDisplayName,
+      noteText,
+      noteAuthor,
+      noteLabel,
+      hasChapter,
+      hasPublicUrl,
+    ],
   );
   const renderKey = JSON.stringify(payload);
   const previewUrl = previewState?.key === renderKey ? previewState.url : null;
@@ -341,6 +432,11 @@ function ExcerptEditor({
 
   const resolveLatestBlob = async () => {
     const expectedSeq = renderSeqRef.current;
+    if (seed.bookSlug && !(await bookAvailable(seed.bookSlug))) {
+      onClose();
+      return null;
+    }
+    if (expectedSeq !== renderSeqRef.current) return null;
     if (cachedBlobRef.current && cachedBlobRef.current.seq === expectedSeq) {
       return cachedBlobRef.current.blob;
     }
@@ -436,7 +532,7 @@ function ExcerptEditor({
     };
 
     // Prefer already-encoded PNG Blob so `navigator.clipboard.write()` executes synchronously inside the click gesture.
-    if (readyBlob) {
+    if (readyBlob && !seed.bookSlug) {
       void copyImageBlobToClipboard(readyBlob, filename).then(finishCopy);
       return;
     }
@@ -463,12 +559,32 @@ function ExcerptEditor({
     ["includePublicUrl", p5.shareCardIncludeLinkLabel, hasPublicUrl],
     ["firstLineIndent", p5.shareCardFirstLineIndentLabel, true],
   ];
+  const [editingThought, setEditingThought] = useState(false);
+  const privacyId = useId();
+  const fontLabel = options.followReadingFont
+    ? p5.shareCardFollowFontLabel
+    : p5.shareCardDefaultFontLabel;
+  const summary = [
+    fontLabel,
+    attach && p5.shareCardIncludeNoteLabel,
+    idea && p5.shareCardThoughtLabel,
+    options.includeSource &&
+      (seed.sourceTitle.trim() || seed.sourceAuthor.trim()) &&
+      p5.shareCardIncludeSourceLabel,
+    options.includeDate && p5.shareCardIncludeDateLabel,
+    hasChapter && options.includeChapter && p5.shareCardIncludeChapterLabel,
+    options.includeReader && readerDisplayName && p5.shareCardIncludeReaderLabel,
+    hasPublicUrl && options.includePublicUrl && p5.shareCardIncludeLinkLabel,
+    options.firstLineIndent && p5.shareCardFirstLineIndentLabel,
+  ]
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(" · ");
   const toggle =
-    "min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] px-2 text-[13px] font-medium text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)] aria-pressed:shadow-[inset_0_-2px_currentColor]";
+    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 text-[var(--ink-secondary)] underline-offset-[6px] hover:text-[var(--ink-primary)] aria-pressed:text-[var(--accent-vermilion-ink)] aria-pressed:underline disabled:cursor-wait";
   const action =
-    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border border-[var(--border-control)] text-[14px] font-medium disabled:cursor-wait";
+    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-none border border-[var(--border-control)] text-[14px] font-medium disabled:cursor-wait";
   const title = options.includeSource ? seed.sourceTitle : p5.shareCardDialogTitle;
-  // Preview first, then paper and type, then details. The footer keeps share primary.
   return (
     <PaperDialog
       open
@@ -477,18 +593,17 @@ function ExcerptEditor({
       closedBy="any"
       maxWidthClass="max-w-[864px]"
       footer={
-        <div className="grid w-full grid-cols-3 gap-2">
-          <button
-            className={action + " bg-[var(--ink-primary)] text-[var(--bg-book-page)]"}
+        <div className="ps-excerpt-actions grid w-full grid-cols-3 gap-2">
+          <ArictiaButton
+            className="min-h-[44px] min-w-0"
             type="button"
             disabled={exporting}
             onClick={() => void handleDownload(true)}
           >
-            <Icon name="share-2" size={15} />
             {p5.shareCardShareAction}
-          </button>
+          </ArictiaButton>
           <button className={action} type="button" disabled={exporting} onClick={handleCopyImage}>
-            <Icon name={copiedTick ? "check" : "copy"} size={15} />
+            {copiedTick && <Icon name="check" size={15} />}
             {p5.shareCardCopyImageAction}
           </button>
           <button
@@ -497,40 +612,25 @@ function ExcerptEditor({
             disabled={exporting}
             onClick={() => void handleDownload(false)}
           >
-            <Icon name="download" size={15} />
             {p5.shareCardDownloadAction}
           </button>
         </div>
       }
     >
-      <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(268px,38%)]">
-        <div className="min-w-0">
-          <div className="max-h-[36dvh] min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] sm:max-h-[58dvh]">
-            <canvas
-              ref={canvasRef}
-              role="img"
-              aria-label={title}
-              className={previewReady ? "hidden" : "block h-auto w-full"}
-            />
-            {previewUrl && (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={previewUrl} alt={title} className="block h-auto w-full select-none" />
-            )}
-          </div>
-          <div
-            className="mt-1 empty:hidden text-center font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]"
-            role="status"
-          >
-            {fontLoading
-              ? readingPaperCopy.readingFontLoadingHint
-              : fallbackKey === renderKey
-                ? p5.shareCardFontFallback
-                : showMobileLongPressHint
-                  ? p5.shareCardLongPressHint
-                  : null}
-          </div>
+      <div className="flex max-h-[max(320px,calc(100dvh-240px))] min-w-0 flex-col gap-3 lg:grid lg:h-[min(58dvh,520px)] lg:grid-cols-[minmax(0,1fr)_minmax(0,38%)] lg:items-center lg:gap-6">
+        <div className="min-h-24 min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] lg:max-h-full">
+          <canvas
+            ref={canvasRef}
+            role="img"
+            aria-label={title}
+            className={previewReady ? "hidden" : "block h-auto w-full"}
+          />
+          {previewUrl && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={previewUrl} alt={title} className="block h-auto w-full select-none" />
+          )}
         </div>
-        <div className="flex min-w-0 flex-col justify-center gap-4 font-[family-name:var(--font-ui)] text-[13px] font-medium">
+        <div className="min-w-0 shrink-0 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-primary)] lg:max-h-full lg:overflow-y-auto lg:overscroll-contain">
           <div
             className="grid grid-cols-4 gap-1.5"
             role="group"
@@ -542,7 +642,7 @@ function ExcerptEditor({
                 <button
                   key={opt.id}
                   type="button"
-                  className={toggle + " rounded-[5px]"}
+                  className="min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] aria-pressed:underline aria-pressed:underline-offset-4 disabled:cursor-wait"
                   style={{ backgroundColor: palette.cardBg, color: palette.inkPrimary }}
                   disabled={exporting}
                   aria-pressed={style === opt.id}
@@ -557,55 +657,120 @@ function ExcerptEditor({
               );
             })}
           </div>
-          <div className="grid grid-cols-2 gap-1.5" role="group" aria-label={p5.shareCardFontLabel}>
-            {[false, true].map((value) => (
-              <button
-                key={String(value)}
-                type="button"
-                className={toggle + " rounded-[5px]"}
-                disabled={exporting}
-                aria-pressed={options.followReadingFont === value}
-                onClick={() => change("followReadingFont", value)}
+          <details className="group mt-3 border-t border-[var(--border-hair)]">
+            <summary className="flex min-h-[44px] cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
+              <span className="shrink-0 text-[14px]">{p5.shareCardLayoutLabel}</span>
+              <span className="ml-auto truncate text-[12px] text-[var(--ink-muted)]">
+                {summary}
+              </span>
+              <Icon
+                name="chevron-down"
+                size={14}
+                className="shrink-0 text-[var(--ink-muted)] group-open:rotate-180"
+              />
+            </summary>
+            <div className="max-h-[max(180px,calc(100dvh-480px))] overflow-y-auto overscroll-contain lg:max-h-none lg:overflow-visible">
+              <div
+                className="flex items-center gap-4 border-b border-[var(--border-hair)]"
+                role="group"
+                aria-label={p5.shareCardFontLabel}
               >
-                {value ? p5.shareCardFollowFontLabel : p5.shareCardDefaultFontLabel}
-                <span className="block truncate text-[12px]">
-                  {value ? activeReadingFontLabel : readingPaperCopy.readingFontLabels.default}
-                </span>
-              </button>
-            ))}
-          </div>
-          <div
-            className="flex flex-wrap gap-1.5"
-            role="group"
-            aria-label={p5.shareCardOptionsLabel}
-          >
-            {switches.map(
-              ([key, label, visible]) =>
-                visible && (
+                {[false, true].map((value) => (
                   <button
-                    key={key}
+                    key={String(value)}
                     type="button"
-                    className="inline-flex min-h-[44px] min-w-[60px] grow cursor-pointer items-center justify-center gap-1.5 border border-[var(--border-control)] px-2 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)]"
-                    style={{ borderRadius: 999 }}
+                    className={toggle + " shrink-0"}
                     disabled={exporting}
-                    aria-pressed={options[key]}
-                    onClick={() => change(key, !options[key])}
+                    aria-pressed={options.followReadingFont === value}
+                    onClick={() => change("followReadingFont", value)}
                   >
-                    <span
-                      aria-hidden="true"
-                      className={`size-2 shrink-0 border border-current ${options[key] ? "bg-current" : ""}`}
-                      style={{ borderRadius: "50%" }}
-                    />
-                    {label}
+                    {value ? p5.shareCardFollowFontLabel : p5.shareCardDefaultFontLabel}
                   </button>
-                ),
-            )}
-          </div>
-          {clamped?.truncated && (
-            <p className="m-0 text-[var(--ink-muted)]">
-              {formatSiteCopy(p5.shareCardTruncatedHint, { limit: clamped.limit })}
-            </p>
-          )}
+                ))}
+                <span
+                  className="truncate text-[12px] text-[var(--ink-muted)]"
+                  title={activeReadingFontLabel}
+                >
+                  {activeReadingFontLabel}
+                </span>
+              </div>
+              <div
+                className="flex flex-wrap items-center gap-x-3 py-1"
+                role="group"
+                aria-label={p5.shareCardOptionsLabel}
+              >
+                {switches.map(([key, label, visible]) => {
+                  if (!visible) return null;
+                  const isPrivate = key === "includeNote" && seed.privateNote;
+                  const checked = key === "includeNote" ? attach : options[key];
+                  const button = (
+                    <button
+                      key={key}
+                      type="button"
+                      className={toggle}
+                      disabled={exporting}
+                      aria-pressed={checked}
+                      aria-describedby={isPrivate ? privacyId : undefined}
+                      onClick={() => (isPrivate ? setConsent(!consent) : change(key, !checked))}
+                    >
+                      <Icon name={checked ? "check" : "square"} size={14} />
+                      {label}
+                    </button>
+                  );
+                  return isPrivate ? (
+                    <div key={key} className="flex w-full items-center gap-3">
+                      {button}
+                      <span
+                        id={privacyId}
+                        className="text-[12px] leading-relaxed text-[var(--ink-muted)]"
+                      >
+                        {p5.shareCardPrivateNotice}
+                      </span>
+                    </div>
+                  ) : (
+                    button
+                  );
+                })}
+              </div>
+              <div className="border-t border-[var(--border-hair)]">
+                {editingThought ? (
+                  <textarea
+                    rows={2}
+                    maxLength={140}
+                    className="mt-2 block min-h-[44px] w-full resize-none rounded-none border border-[var(--border-control)] bg-transparent p-2 text-[16px] lg:text-[14px]"
+                    disabled={exporting}
+                    placeholder={p5.shareCardThought}
+                    aria-label={p5.shareCardAddThought}
+                    value={thought}
+                    onChange={(e) => setThought(e.target.value)}
+                    autoFocus
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className={toggle}
+                    disabled={exporting}
+                    onClick={() => setEditingThought(true)}
+                  >
+                    <Icon name="plus" size={15} />
+                    {p5.shareCardAddThought}
+                  </button>
+                )}
+                {thought.trim() && !idea && <p role="status">{p5.shareCardHidden}</p>}
+              </div>
+              <div className="text-[12px] text-[var(--ink-muted)] empty:hidden" role="status">
+                {fontLoading
+                  ? readingPaperCopy.readingFontLoadingHint
+                  : fallbackKey === renderKey
+                    ? p5.shareCardFontFallback
+                    : null}
+                {showMobileLongPressHint && <p>{p5.shareCardLongPressHint}</p>}
+                {clamped?.truncated && (
+                  <p>{formatSiteCopy(p5.shareCardTruncatedHint, { limit: clamped.limit })}</p>
+                )}
+              </div>
+            </div>
+          </details>
           <div role="status" className="empty:hidden">
             {statusMessage && (
               <StatusNotice variant={statusMessage.variant}>{statusMessage.text}</StatusNotice>

@@ -1,4 +1,5 @@
 "use client";
+import { excerptAnnotation } from "@powlshaw/reader-core";
 
 import { useState, type FormEvent } from "react";
 import Link from "next/link";
@@ -434,23 +435,25 @@ export function ReadingAnnotationsClient({
 
                   {!isFolded ? (
                     <div className="flex flex-wrap items-center gap-3">
-                      {!item.isChapterNote && quoteText.trim().length > 0 ? (
+                      {(item.isChapterNote ? noteText : quoteText).trim().length > 0 ? (
                         <button
                           type="button"
                           onClick={() =>
                             setShareSeed({
-                              quoteText,
-                              noteText:
-                                item.visibility === "private_self" ? null : noteText || null,
-                              noteAuthor: item.displayName,
+                              quoteText: item.isChapterNote ? chapterLabel : quoteText,
+                              bookSlug: data.bookSlug,
+                              ...excerptAnnotation({ ...item, noteText }),
                               sourceTitle: data.bookTitle,
                               sourceAuthor: data.bookAuthor,
-                              chapterTitle: item.chapterTitle?.trim() ? chapterLabel : null,
+                              chapterTitle:
+                                !item.isChapterNote && item.chapterTitle?.trim()
+                                  ? chapterLabel
+                                  : null,
                               sourceKind: "reading_book",
                               dateLabel: item.createdDateLabel,
                             })
                           }
-                          className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 border-0 bg-transparent px-1 text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)] hover:underline max-sm:min-h-[44px]"
+                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 border-0 bg-transparent px-1 text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)] hover:underline"
                         >
                           <Icon name="image" size={12} />
                           <span>{p5.shareCardActionShort}</span>

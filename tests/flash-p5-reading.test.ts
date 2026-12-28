@@ -28,7 +28,10 @@ import { POST as enrollRoute } from "../apps/web/src/app/api/reading/[slug]/enro
 import { opaqueAccountScope } from "../apps/web/src/server/auth/session";
 import { POST as progressRoute } from "../apps/web/src/app/api/reading/[slug]/progress/route";
 import { GET as matrixRoute } from "../apps/web/src/app/api/reading/[slug]/matrix/route";
-import { GET as workbenchRoute } from "../apps/web/src/app/api/reading/[slug]/workbench/route";
+import {
+  GET as workbenchRoute,
+  HEAD as excerptAccess,
+} from "../apps/web/src/app/api/reading/[slug]/workbench/route";
 import { loadReadingWorkbench } from "../apps/web/src/server/reading/workbench";
 import {
   countRows,
@@ -624,6 +627,28 @@ describe("reading room workbench", () => {
     expect(
       result.workbench.tocChapters.every((chapter) => chapter.isLockedBySpoiler === false),
     ).toBe(true);
+  });
+
+  it("rechecks excerpt access without serving content after a takedown", async () => {
+    const book = await seedBook({ chapters: 1 });
+    const member = await seedMember();
+    const headers = await authHeaders(member.userId);
+    const check = () =>
+      excerptAccess(
+        new Request(BASE + "/api/reading/" + book.slug + "/workbench", { method: "HEAD", headers }),
+        routeContext({ slug: book.slug }),
+      );
+    expect((await check()).status).toBe(404);
+    await enrollReadingBook(handle.client, member.userId, enrollInput(book.slug));
+    const allowed = await check();
+    expect(allowed.status).toBe(204);
+    expect(allowed.headers.get("cache-control")).toContain("no-store");
+    expect(allowed.body).toBeNull();
+    await handle.client.execute({
+      sql: "UPDATE reading_books SET status = 'taken_down' WHERE id = ?",
+      args: [book.bookId],
+    });
+    expect((await check()).status).toBe(404);
   });
 
   it("serves the workbench route with no-store and rejects a bad chapter", async () => {

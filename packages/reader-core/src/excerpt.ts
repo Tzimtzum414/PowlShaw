@@ -25,10 +25,32 @@ export function readExcerptPreferences(raw: string | null) {
   return prefs;
 }
 
+export function safeExcerptText(value?: string | null) {
+  return value && !/\[\/?黑幕\]|data-heimu|ps-block-heimu/iu.test(value) ? value.trim() : "";
+}
+
+export function excerptAnnotation(item: {
+  visibility: "private_self" | "co_reading_shared" | "public";
+  isMine?: boolean;
+  isWithdrawnPlaceholder?: boolean;
+  displayName?: string;
+  noteText?: string | null;
+}) {
+  const privateNote = item.visibility === "private_self";
+  if (item.isWithdrawnPlaceholder || (privateNote && !item.isMine)) return null;
+  const noteText = safeExcerptText(item.noteText);
+  if (!noteText) return null;
+  return {
+    noteText,
+    privateNote,
+    noteAuthor: item.isMine ? "" : excerptDisplayName(item.displayName),
+  };
+}
+
 export function excerptDisplayName(value?: string | null) {
   const name = value?.trim();
   return name &&
-    !/[@＠\r\n]|^(?:匿名|访客|成员|共读成员|游客|[0-9a-f]{16,}|[0-9a-f-]{36}|[0-9A-HJKMNP-TV-Z]{26})$/iu.test(
+    !/[@＠\r\n]|^(?:user|account|member|reader|author|reviewer)[_:-]|^\d{6,}$|^(?:匿名|访客|成员|共读成员|游客|[0-9a-f]{16,}|[0-9a-f-]{36}|[0-9A-HJKMNP-TV-Z]{26})$/iu.test(
       name,
     )
     ? name

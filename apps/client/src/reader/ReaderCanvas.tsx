@@ -32,6 +32,7 @@ import { useReaderLayout } from "./useReaderLayout";
 import {
   InlineNote,
   type InlineFootnote,
+  isNoteMarker,
   segmentInlineFootnotes,
   verifiedFootnotes,
 } from "./InlineNote";
@@ -81,6 +82,7 @@ type CanvasProps = {
   readingFocus: ReadingFocusMode;
   focusFrozen: boolean;
   resumeCue?: boolean;
+  onJumpFootnote?: ((chapter: number, paragraph: number) => void) | undefined;
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
 };
 
@@ -188,6 +190,7 @@ const Paragraph = memo(function Paragraph({
   jumpFocused,
   onSelect,
   onImage,
+  onJumpFootnote,
   onOpenFootnote,
   bubbleCount,
   onDiscuss,
@@ -199,6 +202,7 @@ const Paragraph = memo(function Paragraph({
   cue: TextRange | undefined;
   marks: readonly ReaderHighlightMark[];
   jumpFocused: boolean;
+  onJumpFootnote?: ((chapter: number, paragraph: number) => void) | undefined;
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
   bubbleCount: number;
   onDiscuss: (paragraphs: number[]) => void;
@@ -274,6 +278,7 @@ const Paragraph = memo(function Paragraph({
             key={start}
             htmlFor={`${noteId}-${note.id}`}
             className="inline-note-anchor"
+            data-note-marker={isNoteMarker(note) || undefined}
             data-reader-interactive="true"
             ref={(node) => {
               if (node) anchors.set(note.id, node);
@@ -349,6 +354,7 @@ const Paragraph = memo(function Paragraph({
               triggerId={`${noteId}-${note.id}`}
               note={note}
               anchor={anchored.has(note) ? () => anchors.get(note.id) ?? null : undefined}
+              onJump={onJumpFootnote}
               onOpen={onOpenFootnote}
             />
           ))}
@@ -411,7 +417,7 @@ function sanitizedSelectionText(track: HTMLElement, selection: Selection | null)
         return false;
       }
     });
-    if (!matchingRanges.length) continue;
+    if (!matchingRanges.length || textNode.parentElement?.closest("[data-note-marker]")) continue;
     if (textNode.parentElement?.closest('.ps-heimu:not([data-revealed="true"])')) continue;
     const length = textNode.data.length;
     const intervals = matchingRanges
@@ -577,6 +583,7 @@ function ReadyReaderCanvas({
   readingFocus,
   focusFrozen,
   resumeCue = false,
+  onJumpFootnote,
   onOpenFootnote,
 }: CanvasProps & { fontSize: number }) {
   const { prefs, book, chapters } = reader;
@@ -650,7 +657,7 @@ function ReadyReaderCanvas({
         ? reader.coReadingBubbles.filter(
             (b) =>
               b.chapterIndex === chapter.index &&
-              b.visibility === "public" &&
+              (b.visibility === "public" || b.isMine === true) &&
               b.paragraphIndex >= 0,
           )
         : [],
@@ -681,6 +688,7 @@ function ReadyReaderCanvas({
           onImage={onImage}
           onDiscuss={onDiscuss}
           bubbleCount={bubbleCountsByParagraph.get(para.index) ?? 0}
+          onJumpFootnote={onJumpFootnote}
           onOpenFootnote={onOpenFootnote}
         />
       )),
@@ -696,6 +704,7 @@ function ReadyReaderCanvas({
       onImage,
       onDiscuss,
       bubbleCountsByParagraph,
+      onJumpFootnote,
       onOpenFootnote,
     ],
   );

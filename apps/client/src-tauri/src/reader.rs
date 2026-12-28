@@ -102,7 +102,7 @@ fn attach_epub_notes(
     // Use the same ordered chapter window as the spine query, including single
     // chapter loads. Books without mappings keep the original paragraph DTO.
     let mut statement = p.db.prepare_cached(
-        "SELECT chapter_index,paragraph_index,ordinal,label,body_text,start_utf16,end_utf16
+        "SELECT chapter_index,paragraph_index,ordinal,label,body_text,start_utf16,end_utf16,coalesce(kind,'footnote'),target_chapter,target_paragraph,coalesce(unanchored,0)
          FROM epub_notes WHERE book_id=?1 AND chapter_index BETWEEN
          coalesce(?2,0) AND coalesce(?2,9223372036854775807)
          ORDER BY chapter_index,paragraph_index,ordinal",
@@ -135,22 +135,29 @@ fn attach_epub_notes(
         };
         // A stale row must never attach to a new image-repaired paragraph. The
         // label and both UTF-16 boundaries have to describe the current text.
-        if !matches_label(line, start, end, &label) {
+        let unanchored = row.get::<_, bool>(10)?;
+        if !unanchored && !matches_label(line, start, end, &label) {
             continue;
         }
         if para["footnotes"].is_null() {
             para["footnotes"] = V::Array(Vec::new());
         }
+        let mut note = json!({
+            "id": format!("epub-{index}-{paragraph}-{ordinal}"),
+            "label": label,
+            "body": body,
+            "kind": row.get::<_,String>(7)?,
+            "targetChapterIndex":row.get::<_,Option<usize>>(8)?,
+            "targetParagraphIndex":row.get::<_,Option<usize>>(9)?,
+        });
+        if !unanchored {
+            note["startUtf16"] = json!(start);
+            note["endUtf16"] = json!(end);
+        }
         para["footnotes"]
             .as_array_mut()
             .context("footnotes")?
-            .push(json!({
-                "id": format!("epub-{index}-{paragraph}-{ordinal}"),
-                "label": label,
-                "body": body,
-                "startUtf16": start,
-                "endUtf16": end,
-            }));
+            .push(note);
     }
     Ok(())
 }

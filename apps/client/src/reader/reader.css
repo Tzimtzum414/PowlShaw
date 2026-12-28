@@ -429,13 +429,13 @@ html:has(.ps-reader-root) {
   justify-content: center;
   vertical-align: 0.08em;
   margin-inline-start: 0.35em;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
   text-indent: 0;
-  border-radius: var(--ps-radius-control);
-  border: 1px solid var(--border-control);
-  background: var(--reader-wash);
+  border-radius: 50%;
+  border: none;
+  background: color-mix(in oklab, var(--accent-vermilion) 8%, transparent);
   color: var(--accent-vermilion-ink);
   font: 500 12px/1 var(--font-ui);
   user-select: none;
@@ -446,17 +446,131 @@ html:has(.ps-reader-root) {
   margin-inline-start: 0.35em;
   writing-mode: horizontal-tb;
 }
-.reader-paragraph .inline-note-popover {
-  inset: auto;
-  margin: 0;
-  writing-mode: horizontal-tb;
-  text-indent: 0;
-  white-space: normal;
+.reader-inline-bubble::after {
+  content: "";
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+.reader-back button,
+.reader-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  cursor: pointer;
+  font: 500 13px/1.5 var(--font-ui);
+}
+.reader-back button + button {
+  border-left: 1px solid var(--border-hair);
+  padding-inline: 8px;
+  color: var(--ink-secondary);
+}
+.reader-back[data-hidden] {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.reader-tab {
+  flex: 1;
+  border-bottom: 2px solid transparent;
+  color: var(--ink-secondary);
+}
+.reader-tab[aria-selected="true"] {
+  border-color: var(--accent-vermilion);
+  color: var(--accent-vermilion-ink);
+}
+.reader-drawer:has(.reader-discussion) {
+  height: min(78dvh, calc(var(--ps-overlay-available, 100dvh) - 48px));
+}
+:is(.ps-drawer-scroll, .reader-pane-scroll):has(.reader-discussion),
+:is(.ps-drawer-scroll, .reader-pane-scroll) div:has(.reader-discussion),
+.reader-discussion {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.reader-thread-list {
+  flex: 1;
+  min-height: 44px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.reader-thread {
+  padding-block: 8px 12px;
+  border-bottom: 1px solid var(--border-hair);
   overflow-wrap: anywhere;
 }
-.reader-paragraph .inline-note-popover p {
-  margin-block: 0.35em 0.7em;
-  text-indent: 0;
+.reader-thread header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.reader-thread time,
+.reader-replies {
+  color: var(--ink-secondary);
+  font: 500 12px/1.6 var(--font-ui);
+}
+.reader-thread blockquote {
+  border-left: 2px solid var(--accent-vermilion);
+  padding-left: 12px;
+  color: var(--ink-secondary);
+  font: 400 14px/1.8 var(--font-body-serif);
+  margin: 4px 0 12px;
+}
+.reader-thread .ps-marginalia {
+  font: 400 17px/1.8 var(--font-marginalia);
+  color: var(--ink-primary);
+}
+.reader-thread .reader-thread-actions {
+  justify-content: flex-start;
+  gap: 4px;
+}
+.reader-replies {
+  margin-inline-start: 12px;
+  background: var(--bg-whisper);
+  padding: 8px 12px;
+  font-size: 14px;
+  white-space: pre-wrap;
+}
+.reader-replies p + p {
+  margin-top: 8px;
+}
+.reader-composer {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hair);
+  background: var(--bg-sheet);
+}
+.reader-composer textarea.reader-field {
+  display: block;
+  height: 44px;
+  resize: none;
+}
+.reader-composer[data-expanded="true"] textarea.reader-field {
+  height: clamp(44px, calc(var(--ps-overlay-available, 100dvh) * 0.15), 108px);
+}
+.reader-composer .reader-reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .reader-back {
+    transition:
+      opacity 240ms ease,
+      visibility 240ms;
+  }
+  .reader-composer textarea {
+    transition: height 180ms var(--ease-editorial);
+  }
 }
 .reader-chapter-status {
   position: absolute;
@@ -855,7 +969,7 @@ html:has(.ps-reader-root) {
 }
 .ps-reader-root > .reader-back {
   position: absolute;
-  bottom: var(--reader-bottom);
+  bottom: calc(var(--reader-bottom) + 8px);
   left: calc(var(--reader-left) + 12px);
   display: inline-flex;
   align-items: center;
@@ -1357,11 +1471,6 @@ html:has(.ps-reader-root) {
   .reader-rest-setting select {
     min-width: 44px;
     min-height: 44px;
-  }
-  .reader-inline-bubble::after {
-    content: "";
-    position: absolute;
-    inset: -11px;
   }
 }
 

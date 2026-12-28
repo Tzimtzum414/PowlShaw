@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { segmentInlineFootnotes, type InlineFootnote } from "../apps/client/src/reader/InlineNote";
+import {
+  isNoteMarker,
+  verifiedFootnotes,
+  segmentInlineFootnotes,
+  type InlineFootnote,
+} from "../apps/client/src/reader/InlineNote";
 import { hasExplicitLineBreaks } from "../apps/client/src/reader/useReadingFocus";
 
 const note = (id: string, startUtf16?: number, endUtf16?: number): InlineFootnote => ({
@@ -23,6 +28,20 @@ describe("inline reader notes", () => {
     ).toEqual(["a", "b"]);
   });
 
+  it("carries EPUB and Markdown destinations only across still-matching label ranges", () => {
+    for (const label of ["※", "〔1〕", "[^书]", "⑳"]) {
+      const run = {
+        ...note(label, 2, 2 + label.length),
+        kind: "citation" as const,
+        targetChapterIndex: 0,
+        targetParagraphIndex: 3,
+      };
+      expect(isNoteMarker(run)).toBe(true);
+      expect(isNoteMarker({ ...run, label: "书名" })).toBe(false);
+      expect(verifiedFootnotes("𠮷" + label, [run])).toEqual([run]);
+      expect(verifiedFootnotes("𠮷旧", [run])).toEqual([]);
+    }
+  });
   it("keeps missing or invalid offsets as end-of-paragraph fallbacks", () => {
     const result = segmentInlineFootnotes("一段正文", [note("missing"), note("invalid", 4, 40)]);
     expect(result.fallback.map((item) => item.id)).toEqual(["missing", "invalid"]);

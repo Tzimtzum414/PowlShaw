@@ -1,4 +1,5 @@
 "use client";
+import { excerptAnnotation } from "@powlshaw/reader-core";
 import { excerptDate } from "@powlshaw/reader-core";
 
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
@@ -54,6 +55,7 @@ import {
   applyBubbleQuoteHighlights,
   clearBubbleQuoteHighlights,
   rebindChapterBubbles,
+  selectionAnnotation,
   type CapturedProseSelection,
   type CapturedSelectionAnchor,
 } from "@/lib/ui/bubble-anchors";
@@ -302,7 +304,10 @@ export function WorkReadingClient({
   }, [workBubbles]);
 
   const openExcerptShareFromText = useCallback(
-    (quoteText: string, note?: Pick<ExcerptShareSeed, "noteText" | "noteAuthor" | "dateLabel">) => {
+    (
+      quoteText: string,
+      note?: Pick<ExcerptShareSeed, "noteText" | "noteAuthor" | "dateLabel" | "privateNote">,
+    ) => {
       const origin = typeof window !== "undefined" ? window.location.origin : "";
       const publicUrl = canSharePublicly
         ? `${origin}/works/${encodeURIComponent(view.work.slug)}`
@@ -378,7 +383,7 @@ export function WorkReadingClient({
                 const quote = latchedSelection.quoteText;
                 setLatchedSelection(null);
                 setSelectionClearSeq((n) => n + 1);
-                openExcerptShareFromText(quote);
+                openExcerptShareFromText(quote, selectionAnnotation(latchedSelection, workBubbles));
               },
             },
           }
@@ -1063,7 +1068,12 @@ export function WorkReadingClient({
               ? (anchor) => void handleQuickPrivateWorkBubble(anchor)
               : undefined
           }
-          onShareExcerpt={(selection) => openExcerptShareFromText(selection.quoteText)}
+          onShareExcerpt={(selection) =>
+            openExcerptShareFromText(
+              selection.quoteText,
+              selectionAnnotation(selection, workBubbles),
+            )
+          }
           onTransferToNotes={
             isLoggedIn && canTransferHighlightToNotes
               ? (selection) => {
@@ -1120,11 +1130,7 @@ export function WorkReadingClient({
           initialComposeMode={workComposeMode}
           onShareBubble={(bubble) =>
             openExcerptShareFromText(bubble.anchor.exact, {
-              noteText:
-                bubble.visibility === "private_self" || bubble.isWithdrawnPlaceholder
-                  ? null
-                  : bubble.noteText || null,
-              noteAuthor: bubble.displayName,
+              ...excerptAnnotation(bubble),
               dateLabel: bubble.createdDateLabel,
             })
           }

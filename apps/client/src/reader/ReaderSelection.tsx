@@ -17,10 +17,10 @@ import {
   verifiedSpans,
   type PaintedMark,
 } from "./mark-ranges";
-import { isGraphemeRange } from "@powlshaw/reader-core";
+import { isGraphemeRange, excerptAnnotation, safeExcerptText } from "@powlshaw/reader-core";
 import type { ReaderChapter, ReaderHighlightMark, MarkSpan, ReaderParagraph } from "@/ports/types";
 import { getClientPort, desktopOs, isTauriRuntime, nativePlatform } from "@/ports/client-port";
-import { segmentInlineFootnotes, verifiedFootnotes } from "./InlineNote";
+import { segmentInlineFootnotes, verifiedFootnotes, isNoteMarker } from "./InlineNote";
 import type { ExcerptSourceAccess } from "./ExcerptAndLightbox";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { ReaderOverlayHost } from "./ReaderOverlayHost";
@@ -311,6 +311,7 @@ export function quoteIsVisible(bookId: string, chapter: ReaderChapter, target: Q
 }
 
 export type ReaderExcerptTarget = MarkSpan & {
+  readonly bubbleId?: string;
   readonly chapterKey: string;
   readonly exact: string;
   readonly spans?: readonly MarkSpan[];
@@ -321,12 +322,42 @@ export type ReaderExcerptTarget = MarkSpan & {
 // Resolve against the live book on every preview render. A missing saved
 // highlight must never fall back to an unmarked selection.
 export function readerExcerptProps(
-  { book, chapters, marks, isLoggedIn }: UnifiedReaderViewProps,
+  { book, chapters, marks, isLoggedIn, coReadingBubbles = [] }: UnifiedReaderViewProps,
   target: ReaderExcerptTarget,
 ) {
   const chapter = chapters.find((item) => item.key === target.chapterKey);
   const { startUtf16, endUtf16, spans } = target;
-  const valid = !!chapter && quoteMatches(chapter, target);
+  const whole = !!target.bubbleId && target.paragraphIndex === -1;
+  const valid =
+    !!chapter && (whole ? target.exact === chapter.title : quoteMatches(chapter, target));
+  const covered = (p: number, start: number, end: number) =>
+    (spans ?? [target]).some(
+      (s) => s.paragraphIndex === p && s.startUtf16 <= start && s.endUtf16 >= end,
+    );
+  const bubble =
+    book.origin === "coreading" && chapter
+      ? coReadingBubbles.find((b) => {
+          if (
+            ![book.id, book.coReadingBookId, book.coReadingSlug].includes(b.bookId) ||
+            b.chapterIndex !== chapter.index ||
+            b.isWithdrawnPlaceholder ||
+            b.revision === 2 ||
+            (b.visibility !== "public" && !b.isMine)
+          )
+            return false;
+          if (target.bubbleId && target.bubbleId !== b.id) return false;
+          if (whole) return b.paragraphIndex === -1;
+          if (!b.quoteText || (!target.bubbleId && !safeExcerptText(b.body))) return false;
+          const text = paragraphIndexFor(chapter).get(b.paragraphIndex)?.text;
+          const start = b.charOffsetStart ?? text?.indexOf(b.quoteText) ?? -1;
+          const end = b.charOffsetEnd ?? start + b.quoteText.length;
+          return (
+            start >= 0 &&
+            text?.slice(start, end) === b.quoteText &&
+            covered(b.paragraphIndex, start, end)
+          );
+        })
+      : undefined;
   const ref = target.mark;
   const mark =
     ref &&
@@ -340,6 +371,8 @@ export function readerExcerptProps(
     (book.origin === "local" || (book.origin === "coreading" && isLoggedIn)) &&
     !!chapter &&
     valid &&
+    !!safeExcerptText(target.exact) &&
+    (!target.bubbleId || !!bubble) &&
     (!ref ||
       (!!mark &&
         mark.anchorState === "attached" &&
@@ -361,12 +394,34 @@ export function readerExcerptProps(
   const isVisible = () =>
     !!chapter && manualQuoteVisible(book.id, chapter, target, target.revealed);
   const heimuLocked = !isVisible();
-  // The quote and the author's note have independent sharing permissions.
+  const selectedMark = target.bubbleId
+    ? null
+    : (mark ??
+      (chapter &&
+        marks.find(
+          (m) =>
+            m.bookId === book.id &&
+            m.anchorState === "attached" &&
+            (m.chapterKey ? m.chapterKey === chapter.key : m.chapterIndex === chapter.index) &&
+            safeExcerptText(m.note) &&
+            (m.spans ?? [m]).every((s) => covered(s.paragraphIndex, s.startUtf16, s.endUtf16)) &&
+            quoteMatches(chapter, m),
+        )));
+  const personal = safeExcerptText(selectedMark?.note);
+  const annotation =
+    bubble &&
+    excerptAnnotation({ ...bubble, displayName: bubble.authorName, noteText: bubble.body });
+  const note = personal || annotation?.noteText;
+  const privateNote = personal
+    ? book.origin === "coreading" && selectedMark?.visibility === "private_self"
+    : annotation?.privateNote === true;
   const canShareNote =
     available &&
     !heimuLocked &&
-    mark?.visibility === "public" &&
-    (book.origin !== "coreading" || hasPublishedReceipt(mark));
+    !!note &&
+    !(spans ?? [target]).some(
+      (s) => chapter && paragraphIndexFor(chapter).get(s.paragraphIndex)?.hasHeimu,
+    );
   const source: ExcerptSourceAccess = {
     bookId: book.id,
     ...(book.origin === "coreading" && {
@@ -387,7 +442,14 @@ export function readerExcerptProps(
     source,
     quote: target.exact,
     chapterTitle: chapter?.title ?? "",
-    ...(canShareNote && mark.note ? { note: mark.note } : {}),
+    ...(canShareNote && note
+      ? {
+          note,
+          privateNote,
+          personalNote: !!personal && book.origin === "local",
+          noteAuthor: personal ? "" : (annotation?.noteAuthor ?? ""),
+        }
+      : {}),
   };
 }
 
@@ -404,7 +466,7 @@ export function selectionClipboardText(
     verifiedFootnotes(para.text, para.footnotes),
   );
   return segments
-    .filter((s) => !s.notes.length && s.start < endUtf16 && s.end > startUtf16)
+    .filter((s) => !s.notes.some(isNoteMarker) && s.start < endUtf16 && s.end > startUtf16)
     .map((s) => para.text.slice(Math.max(s.start, startUtf16), Math.min(s.end, endUtf16)))
     .join("");
 }

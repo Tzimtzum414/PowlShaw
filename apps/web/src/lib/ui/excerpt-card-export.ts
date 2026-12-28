@@ -1,4 +1,4 @@
-import { excerptMetadata, excerptDisplayName } from "@powlshaw/reader-core";
+import { excerptMetadata, excerptDisplayName, safeExcerptText } from "@powlshaw/reader-core";
 import type { ReadingFont } from "@powlshaw/contracts";
 import {
   ensureReadingFontReadyForText,
@@ -10,6 +10,7 @@ export type ExcerptCardStyle = "washi" | "vermilion" | "inkstone" | "celadon";
 
 export interface ExcerptCardInput {
   readonly quoteText: string;
+  readonly noteLabel?: string;
   readonly noteText?: string | null;
   readonly noteAuthor?: string | null;
   readonly sourceTitle: string;
@@ -501,7 +502,7 @@ function drawHorizontalCard(
     firstLineIndentPx,
   });
 
-  const rawNote = input.includeNote && input.noteText ? input.noteText.trim() : "";
+  const rawNote = input.includeNote ? safeExcerptText(input.noteText) : "";
   const trimmedNote =
     input.sourceKind === "reading_book"
       ? clampByCodePoints(rawNote, 280)
@@ -534,11 +535,13 @@ function drawHorizontalCard(
 
   const headerZoneH = 48;
   const detailH = sourceLines.length * 23 + chapterLines.length * 20 + urlLines.length * 18;
-  const footerZoneH = (detailH ? detailH + 18 : 0) + (signature ? 32 : 0);
+  const showImprint = signature || input.brandLabel?.trim();
+  const footerZoneH = (detailH ? detailH + 18 : 0) + (showImprint ? 32 : 0);
   const noteAuthor =
-    input.noteAuthor?.trim() === input.readerDisplayName?.trim()
+    input.noteLabel ??
+    (input.noteAuthor?.trim() === input.readerDisplayName?.trim()
       ? ""
-      : excerptDisplayName(input.noteAuthor);
+      : excerptDisplayName(input.noteAuthor));
 
   // Enforce strict safe canvas height so dense multi-line excerpts never blow mobile WebView pixel budgets.
   const maxBodyBudgetH =
@@ -638,6 +641,9 @@ function drawHorizontalCard(
   ctx.strokeStyle = palette.borderHair;
   ctx.lineWidth = 1;
   ctx.strokeRect(cardX + 0.5, cardY + 0.5, cardW - 1, effectiveCardH - 1);
+  ctx.strokeRect(cardX + 4.5, cardY + 4.5, cardW - 9, effectiveCardH - 9);
+  ctx.fillStyle = palette.accent;
+  ctx.fillRect(cardX + innerPadX, cardY + 4, 22, 3);
 
   const contentX = cardX + innerPadX;
   const footerTopY = cardY + effectiveCardH - innerPadBottom - footerZoneH;
@@ -670,7 +676,7 @@ function drawHorizontalCard(
     ctx.fillStyle = palette.noteBg;
     ctx.fillRect(contentX, boxY, contentW, boxH);
     ctx.fillStyle = palette.accent;
-    ctx.fillRect(contentX, boxY, 2.5, boxH);
+    ctx.fillRect(contentX, boxY, contentW, 1);
     if (input.style === "vermilion") {
       ctx.strokeStyle = palette.borderHair;
       ctx.lineWidth = 0.75;
@@ -694,7 +700,7 @@ function drawHorizontalCard(
       ctx.font = `500 12px ${FONT_UI}`;
       ctx.fillStyle = palette.noteAuthorInk;
       ctx.textAlign = "right";
-      ctx.fillText(`—— ${noteAuthor}`, contentX + contentW - 14, ny + 4, contentW - 32);
+      ctx.fillText(noteAuthor, contentX + contentW - 14, ny + 4, contentW - 32);
     }
   }
 
@@ -730,13 +736,13 @@ function drawHorizontalCard(
     ctx.fillText(urlLines[0]!, contentX, fy);
   }
 
-  if (signature) {
+  if (showImprint) {
     const bottomY = cardY + effectiveCardH - innerPadBottom;
     ctx.font = `500 13px ${FONT_UI}`;
     ctx.fillStyle = palette.inkMuted;
     ctx.textBaseline = "alphabetic";
     ctx.textAlign = "left";
-    ctx.fillText(signature, contentX, bottomY, contentW - 136);
+    if (signature) ctx.fillText(signature, contentX, bottomY, contentW - 136);
     drawRightAlignedBilingualText(
       ctx,
       input.brandLabel?.trim() || "PowlShaw",
@@ -842,6 +848,7 @@ export function drawExcerptCardSync(
   canvas: HTMLCanvasElement,
   input: ExcerptCardInput,
 ): ExcerptCardRenderSummary {
+  if (!safeExcerptText(input.quoteText)) throw new Error("Invalid excerpt");
   const { text, truncated } = clampExcerptText(input.quoteText, input.sourceKind);
   return drawHorizontalCard(canvas, input, text, truncated);
 }

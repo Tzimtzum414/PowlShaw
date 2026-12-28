@@ -299,10 +299,45 @@ fn recover_html(raw: &str) -> String {
 
 pub(super) fn parse_page<'a>(raw: &'a str, repaired: &'a mut String) -> Result<Document<'a>> {
     if let Ok(doc) = Document::parse(raw) {
+        if let Some(normalized) = normalize_note_icons(&doc) {
+            *repaired = normalized;
+            return Ok(Document::parse(repaired)?);
+        }
         return Ok(doc);
     }
     *repaired = recover_html(raw);
+    if let Some(normalized) = normalize_note_icons(&Document::parse(repaired)?) {
+        *repaired = normalized;
+    }
     Ok(Document::parse(repaired)?)
+}
+
+fn normalize_note_icons(doc: &Document) -> Option<String> {
+    let mut repaired = String::new();
+    // Icon-only links need a stable, selectable range, without a full-page illustration.
+    let mut start = 0;
+    for link in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("a") && epub_notes::noteref(*n))
+    {
+        if link.range().start < start
+            || link
+                .descendants()
+                .any(|n| n.is_text() && !n.text().unwrap_or_default().trim().is_empty())
+        {
+            continue;
+        }
+        if let Some(icon) = link.descendants().find(|n| n.has_tag_name("img")) {
+            repaired.push_str(&doc.input_text()[start..icon.range().start]);
+            repaired.push_str(r#"<span data-ps-note-icon="1">※</span>"#);
+            start = icon.range().end;
+        }
+    }
+    if start == 0 {
+        return None;
+    }
+    repaired.push_str(&doc.input_text()[start..]);
+    Some(repaired)
 }
 
 fn image_links<'a>(body: roxmltree::Node<'a, '_>) -> impl Iterator<Item = &'a str> {
@@ -749,7 +784,12 @@ fn parse_package<'a>(
                 if let Some((chapter, Some(stored))) = stored {
                     let lines = serde_json::from_str::<Vec<String>>(&stored)
                         .context("stored EPUB paragraphs")?;
-                    notes.collect(chapter, body, links, &lines);
+                    if notes.collect(chapter, body, links, &lines) {
+                        sink.db.execute(
+                            "DELETE FROM epub_notes WHERE book_id=? AND chapter_index=?",
+                            params![sink.id, chapter],
+                        )?;
+                    }
                 }
                 continue;
             }

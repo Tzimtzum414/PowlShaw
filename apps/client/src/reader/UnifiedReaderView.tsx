@@ -60,6 +60,9 @@ import {
   excerptPrefix,
   ReaderHud,
   ReaderReturnChip,
+  watchReturnHint,
+  afterPageTurn,
+  type ReturnHint,
   ReadingRestBanner,
   type ReaderDrawerKind,
 } from "./ReaderHud";
@@ -509,12 +512,26 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     setRetryChapter((value) => value + 1);
   }, []);
   const [history, setHistory] = useState<readonly ReaderPosition[]>([]);
+  const [returnHint, setReturnHint] = useState<ReturnHint | null>(null);
+  const clearHistory = () => {
+    setHistory([]);
+    setReturnHint(null);
+  };
   const navigation = useRef(0);
   const previous = history.at(-1);
   const viewport = useRef<ReaderViewport>(null);
   const surface = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const frame = () => stage.current?.querySelector<HTMLElement>(".reader-frame");
+  const hintChapter = returnHint?.chapter;
+  useEffect(() => {
+    if (hintChapter === undefined) return;
+    if (hintChapter !== chapter.index) {
+      setReturnHint(null);
+      return;
+    }
+    return watchReturnHint(frame(), () => setReturnHint(null));
+  }, [hintChapter, history, chapter.index]);
   const beforeReflow = useCallback(() => {
     const el = frame();
     if (el) retainReadingAnchor(el);
@@ -688,30 +705,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   };
   useLayoutEffect(() => {
     if (!footnoteOpen) return;
-    // InlineNote owns its trigger, Escape handler and focus return. Lift its
-    // existing dialog out of the paginated track's transformed clipping box.
     const trigger = stage.current?.querySelector('.inline-note-trigger[aria-expanded="true"]');
-    const popover = trigger?.parentElement?.querySelector<HTMLElement>(".inline-note-popover");
-    if (!trigger || !popover) {
+    if (!trigger) {
       setFootnoteOpen(false);
       return;
-    }
-    if (typeof popover.showPopover === "function") {
-      popover.popover = "manual";
-      popover.showPopover();
-    } else {
-      // On older webviews a transformed track is the containing block for
-      // fixed descendants. Keep the note within the visible sheet instead.
-      const sheet = popover.closest('.reader-frame[data-mode="paged"] .reader-measure');
-      if (sheet) {
-        const box = sheet.getBoundingClientRect();
-        popover.style.maxWidth = `${Math.max(0, box.width - 16)}px`;
-        popover.style.maxHeight = `${Math.max(0, box.height - 16)}px`;
-        const rect = popover.getBoundingClientRect();
-        const dx = box.left + (box.width - rect.width) / 2 - rect.left;
-        const dy = box.bottom - rect.bottom - 8;
-        popover.style.transform = `translate(${dx}px, ${dy}px)`;
-      }
     }
     const observer = new MutationObserver(() => {
       if (trigger.getAttribute("aria-expanded") !== "true") setFootnoteOpen(false);
@@ -719,6 +716,15 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     observer.observe(trigger, { attributes: true, attributeFilter: ["aria-expanded"] });
     return () => observer.disconnect();
   }, [footnoteOpen, chapter.key]);
+  const jumpFromNote = useCallback((chapterIndex: number, paragraphIndex: number) => {
+    openNoteDestination.current({
+      chapterIndex,
+      paragraphIndex,
+      startUtf16: 0,
+      status: "attached",
+    });
+  }, []);
+  const openNoteDestination = useRef<(location: ReaderLocation) => void>(() => {});
   const closeSide = () => {
     if (noteEdits.current?.confirmClose() === false) return;
     navigation.current++;
@@ -728,6 +734,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     }
     setSide(null);
   };
+  const [firstParagraph, setFirstParagraph] = useState<number>();
   const open = useCallback(
     (value: Overlay) => {
       const opensSide =
@@ -745,6 +752,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       setSelection(null);
       setTypePage("main");
       if (opensSide) {
+        setFirstParagraph(viewport.current?.snapshot().paragraphIndex);
         if (!pinned && canPin && pinRequested) beforeReflow();
         setPanel(null);
         setSide(value);
@@ -780,6 +788,47 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     },
     [chapter],
   );
+  function openBubble(bubble: CoReadingBubbleItem) {
+    const line = chapter.paragraphs.find((p) => p.index === bubble.paragraphIndex);
+    const start = bubble.charOffsetStart ?? line?.text.indexOf(bubble.quoteText) ?? -1;
+    if (bubble.paragraphIndex === -1) {
+      open({
+        excerpt: {
+          chapterKey: chapter.key,
+          paragraphIndex: -1,
+          startUtf16: 0,
+          endUtf16: chapter.title.length,
+          exact: chapter.title,
+          revealed: true,
+          mark: null,
+          bubbleId: bubble.id,
+        },
+      });
+      return;
+    }
+    if (
+      !line ||
+      line.hasHeimu ||
+      start < 0 ||
+      !bubble.quoteText ||
+      line.text.slice(start, start + bubble.quoteText.length) !== bubble.quoteText
+    ) {
+      reader.onNotify("无法分享这段原文");
+      return;
+    }
+    open({
+      excerpt: {
+        chapterKey: chapter.key,
+        paragraphIndex: line.index,
+        startUtf16: start,
+        endUtf16: start + bubble.quoteText.length,
+        exact: bubble.quoteText,
+        revealed: true,
+        mark: null,
+        bubbleId: bubble.id,
+      },
+    });
+  }
   function openExcerpt(target: PendingSelectionState | ReaderHighlightMark) {
     const mark = "activeMark" in target ? target.activeMark : target;
     const origin =
@@ -955,9 +1004,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           chapterKey: chapter.key,
           ...viewport.current?.snapshot(),
         };
-        setHistory((stack) => [...stack.slice(-2), point]);
+        setHistory((stack) => [...stack, point]);
+        setReturnHint({ chapter: ready.index, turns: 0 });
       }
-      if (mode === "back") setHistory((stack) => stack.slice(0, -1));
+      if (mode === "back") {
+        setHistory((stack) => stack.slice(0, -1));
+        setReturnHint(null);
+      }
       if (mode !== "strip") {
         if (countTurn) rest.onPageTurn();
         hideHud();
@@ -999,6 +1052,17 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       );
   }
   const jump = (location: ReaderLocation) => navigate(location, "jump", location);
+  useLayoutEffect(() => {
+    openNoteDestination.current = jump;
+  });
+  const returnActions = {
+    backTitle:
+      previous && (chapters.find((c) => c.index === previous.chapterIndex)?.title ?? "返回原位置"),
+    goBack: () => {
+      if (previous) navigate(previous, "back");
+    },
+    clearHistory,
+  };
   const lastJump = useRef<number | null>(null);
   const acceptJump = useEffectEvent(jump);
   useLayoutEffect(() => {
@@ -1018,7 +1082,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           chapterIndex: target.index,
           ...(!comic && delta === -1 ? { landing: "chapter-end" } : {}),
         },
-        manual ? "jump" : "turn",
+        manual && !previous ? "jump" : "turn",
         undefined,
         true,
       );
@@ -1033,6 +1097,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       const result = viewport.current?.turn(delta, index !== undefined && !!chapters[index]);
       if (!result) return step(delta, false);
       hideHud();
+      setReturnHint(afterPageTurn);
       rest.onPageTurn();
       if (result !== true) return result;
     },
@@ -1164,6 +1229,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         role="region"
         aria-label={book.title}
         onClickCapture={(event) => {
+          if ((event.target as Element).closest(".inline-note-popover")) return;
           if (
             !footnoteOpen ||
             (event.target as Element)
@@ -1198,6 +1264,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             focusFrozen={blocked}
             resumeCue={resumeCue === "on"}
             onOpenFootnote={openFootnote}
+            onJumpFootnote={jumpFromNote}
             chapter={chapter}
             ordinal={ordinal}
             position={position}
@@ -1240,6 +1307,9 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         panel={side}
         editsRef={noteEdits}
         openExcerpt={openExcerpt}
+        returnActions={returnActions}
+        firstParagraph={firstParagraph}
+        openBubble={openBubble}
         close={closeSide}
         jump={jump}
         openMemo={memo}
@@ -1274,10 +1344,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           openFinis={openFinis}
           leave={leave}
           bookmark={bookmark}
-          backTitle={previous && chapters.find((c) => c.index === previous.chapterIndex)?.title}
-          goBack={() => {
-            if (previous) navigate(previous, "back");
-          }}
+          {...returnActions}
           jump={(chapterIndex, chapterFraction) =>
             navigate({ chapterIndex, chapterFraction }, "jump")
           }
@@ -1291,10 +1358,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       )}
       {!hud && !blocked && (
         <ReaderReturnChip
-          backTitle={previous && chapters.find((c) => c.index === previous.chapterIndex)?.title}
-          goBack={() => {
-            if (previous) navigate(previous, "back");
-          }}
+          backTitle={returnActions.backTitle}
+          goBack={returnActions.goBack}
+          hidden={!returnHint}
+          dismiss={() => setReturnHint(null)}
         />
       )}
       {selection && (
@@ -1409,6 +1476,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             reader={reader}
             panel={panel}
             chapter={chapter}
+            openBubble={openBubble}
+            returnActions={returnActions}
             openExcerpt={openExcerpt}
             close={closePanel}
             jump={jump}

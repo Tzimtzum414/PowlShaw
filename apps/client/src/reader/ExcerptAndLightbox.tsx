@@ -1,5 +1,7 @@
 import {
   excerptMetadata,
+  excerptDisplayName,
+  safeExcerptText,
   excerptDate,
   excerptPreferenceKey,
   readExcerptPreferences,
@@ -13,6 +15,7 @@ import {
   useContext,
   useLayoutEffect,
   useMemo,
+  useId,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -108,7 +111,8 @@ const SYSTEM_SERIF = '"Songti SC", "SimSun", serif';
 async function loadCardSerif(text: string) {
   try {
     // Load the unicode-range subsets for the actual text before measuring.
-    const [body, title] = await Promise.all([
+    const [, body, title] = await Promise.all([
+      document.fonts.load('400 31px "Zhuque Fangsong"', text).catch(() => []),
       document.fonts.load(`400 34px ${BUNDLED_SERIF}`, text),
       document.fonts.load(`500 24px ${BUNDLED_SERIF}`, text),
       document.fonts.load('500 42px "Newsreader"', "PowlShaw · EX LIBRIS").catch(() => []),
@@ -647,6 +651,9 @@ export interface ExcerptCardModalProps extends CardPngProps {
   readonly quote: string;
   readonly source?: ExcerptSourceAccess;
   readonly note?: string;
+  readonly privateNote?: boolean;
+  readonly personalNote?: boolean;
+  readonly noteAuthor?: string;
   readonly author?: string;
   readonly chapterTitle?: string;
 }
@@ -663,7 +670,7 @@ export function ExcerptCardModal(props: ExcerptCardModalProps) {
         open
         onClose={props.onClose}
         title="书摘图"
-        widthClass="w-[min(460px,calc(100vw-24px))] rounded-[5px]! [&_.ps-touch-btn]:rounded-[5px]!"
+        widthClass="w-[min(460px,calc(100vw-24px))]"
       >
         <p role="alert" className="ps-ui-label text-[14px] text-[var(--ink-secondary)]">
           {error}
@@ -687,6 +694,9 @@ export function ExcerptCardModal(props: ExcerptCardModalProps) {
         props.bookTitle,
         props.author,
         props.chapterTitle,
+        props.privateNote,
+        props.noteAuthor,
+        props.personalNote,
         note,
       ])}
       {...props}
@@ -851,7 +861,22 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
     sourceAuthor: author,
     chapterTitle,
   });
-  const note = options.includeNote ? permittedNote : "";
+  const [consent, setConsent] = useState(false);
+  const [thought, setThought] = useState("");
+  const attach = props.privateNote ? consent : options.includeNote;
+  const attached = attach ? permittedNote : "";
+  const name = excerptDisplayName(props.noteAuthor);
+  const label = attached
+    ? props.personalNote
+      ? "笔记"
+      : name
+        ? "批注 · @" + name
+        : "批注"
+    : "想法";
+  const idea = safeExcerptText(thought);
+  const note = [attached, idea && attached ? "我的想法 · " + idea : idea]
+    .filter(Boolean)
+    .join("\n\n");
   const indent = options.firstLineIndent;
   const follow = options.followReadingFont ? activeFont : undefined;
   const draw = useCallback(
@@ -870,10 +895,13 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       ctx.font = bodyFont;
       const prose = indent ? quote.trim().replace(/^[^\S\r\n]*(?=\S)/gmu, "　　") : quote.trim();
       const lines = wrapKinsokuLines(prose, measure, contentW);
-      const noteFont = `400 31px ${serif}`;
+      const marginalia =
+        getComputedStyle(document.documentElement).getPropertyValue("--font-marginalia").trim() ||
+        '"Zhuque Fangsong", "FangSong"';
+      const noteFont = `400 34px ${marginalia}, ${serif}`;
       ctx.font = noteFont;
       const noteLines = note ? wrapKinsokuLines(note, measure, contentW - 68) : [];
-      const noteHeight = noteLines.length ? 56 + noteLines.length * 52 : 0;
+      const noteHeight = noteLines.length ? 104 + noteLines.length * 52 : 0;
       const titleFont = `500 32px ${serif}`;
       ctx.font = titleFont;
       const titleLines = attribution ? wrapKinsokuLines(attribution, measure, contentW) : [];
@@ -884,7 +912,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
         (titleLines.length || chapterLines.length ? 88 : 0) +
         titleLines.length * 52 +
         chapterLines.length * 44 +
-        (signature ? 88 : 0);
+        88;
       const bodyH = lines.length * lineHeight;
       const height = 172 + bodyH + (noteHeight ? noteHeight + 44 : 0) + footerH + 80;
       if (height > MAX_CARD_HEIGHT) {
@@ -896,11 +924,11 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       canvas.height = height;
       ctx.fillStyle = theme.bg;
       ctx.fillRect(0, 0, width, height);
-      ctx.font = "400 158px Georgia, serif";
+      ctx.fillStyle = theme.border;
+      ctx.fillRect(margin, 82, contentW, 2);
+      ctx.fillRect(margin, 90, contentW, 1);
       ctx.fillStyle = theme.accent;
-      ctx.globalAlpha = 0.38;
-      ctx.fillText("“", margin - 4, 174);
-      ctx.globalAlpha = 1;
+      ctx.fillRect(margin, 78, 48, 16);
       ctx.textBaseline = "middle";
       let y = 172;
       function block(rows: string[], font: string, color: string, step: number, x = margin) {
@@ -918,9 +946,12 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
         ctx.fillStyle = theme.noteBg;
         ctx.fillRect(margin, y, contentW, noteHeight);
         ctx.fillStyle = theme.accent;
-        ctx.fillRect(margin, y, 4, noteHeight);
-        y += 28;
-        block(noteLines, noteFont, theme.muted, 52, margin + 34);
+        ctx.fillRect(margin, y, contentW, 2);
+        ctx.font = detailFont;
+        ctx.fillStyle = theme.muted;
+        ctx.fillText(label, margin + 34, y + 42, contentW - 68);
+        y += 76;
+        block(noteLines, noteFont, theme.fg, 52, margin + 34);
         y += 28;
       }
       if (titleLines.length || chapterLines.length) {
@@ -930,7 +961,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
         block(titleLines, titleFont, theme.fg, 52);
         block(chapterLines, detailFont, theme.muted, 44);
       }
-      if (signature) {
+      {
         ctx.fillStyle = theme.muted;
         ctx.font = detailFont;
         ctx.fillText(signature, margin, y + 68, contentW - 200);
@@ -940,17 +971,17 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       }
       return null;
     },
-    [quote, note, theme, attribution, chapter, signature, indent, follow],
+    [quote, note, label, theme, attribution, chapter, signature, indent, follow],
   );
   const { actions, busy, close, png } = useCardPng(
     "excerpt",
     { ...props, bookTitle: options.includeSource ? bookTitle : "书摘图" },
     draw,
-    [quote, note, attribution, chapter, signature].join(""),
+    [quote, note, label, attribution, chapter, signature].join(""),
     props.scope,
     () => {
       const access = { ...source, quote };
-      return validateExcerptSource(access) === null && (!note || access.canShareNote === true);
+      return validateExcerptSource(access) === null && (!attached || access.canShareNote === true);
     },
     follow,
   );
@@ -959,16 +990,31 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
     ["includeDate", "时间", true],
     ["includeChapter", "章节", !!chapterTitle?.trim()],
     ["includeSource", "出处", !!(bookTitle.trim() || author?.trim())],
-    ["includeNote", "批注", !!permittedNote],
+    ["includeNote", props.personalNote ? "笔记" : "批注", !!permittedNote],
     ["firstLineIndent", "首行缩进", true],
   ];
+  const [editingThought, setEditingThought] = useState(false);
+  const privacyId = useId();
+  const fontLabel = activeFont && options.followReadingFont ? "跟随阅读" : "默认宋体";
+  const summary = [
+    fontLabel,
+    attached && (props.personalNote ? "笔记" : "批注"),
+    idea && "想法",
+    attribution && "出处",
+    options.includeDate && "时间",
+    chapter && "章节",
+    options.includeReader && readerDisplayName && "ID",
+    options.firstLineIndent && "首行缩进",
+  ]
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(" · ");
   const toggle =
-    "ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] px-2 text-[13px] text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)] aria-pressed:shadow-[inset_0_-2px_currentColor]";
-  // Preview first, then paper and type, then optional details. Keep share primary.
+    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 text-[var(--ink-secondary)] underline-offset-[6px] hover:text-[var(--ink-primary)] aria-pressed:text-[var(--accent-vermilion-ink)] aria-pressed:underline disabled:cursor-wait";
   return (
     <WarmDialog open onClose={close} title="书摘图" widthClass="w-[min(864px,calc(100vw-24px))]">
-      <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(268px,38%)]">
-        <div className="max-h-[36dvh] min-h-24 min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] p-2 sm:max-h-[58dvh]">
+      <div className="flex max-h-[max(320px,calc(100dvh-240px))] min-w-0 flex-col gap-3 lg:grid lg:h-[min(58dvh,520px)] lg:grid-cols-[minmax(0,1fr)_minmax(0,38%)] lg:items-center lg:gap-6">
+        <div className="min-h-24 min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] lg:max-h-full">
           {png && (
             <img
               className="block h-auto w-full"
@@ -977,50 +1023,113 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
             />
           )}
         </div>
-        <div className="flex min-w-0 flex-col justify-center gap-4">
+        <div className="min-w-0 shrink-0 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-primary)] lg:max-h-full lg:overflow-y-auto lg:overscroll-contain">
           <CardPaperSelector theme={theme} onChange={setTheme} busy={busy} />
-          {activeFont && (
-            <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="字体">
-              {[false, true].map((value) => (
-                <button
-                  key={String(value)}
-                  type="button"
-                  className={toggle + " rounded-[5px]"}
-                  disabled={busy}
-                  aria-pressed={options.followReadingFont === value}
-                  onClick={() => change("followReadingFont", value)}
+          <details className="group mt-3 border-t border-[var(--border-hair)]">
+            <summary className="flex min-h-[44px] cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
+              <span className="shrink-0 text-[14px]">版式与内容</span>
+              <span className="ml-auto truncate text-[12px] text-[var(--ink-muted)]">
+                {summary}
+              </span>
+              <Icon
+                name="chevron-down"
+                size={14}
+                className="shrink-0 text-[var(--ink-muted)] group-open:rotate-180"
+              />
+            </summary>
+            <div className="max-h-[max(180px,calc(100dvh-480px))] overflow-y-auto overscroll-contain lg:max-h-none lg:overflow-visible">
+              {activeFont && (
+                <div
+                  className="flex items-center gap-4 border-b border-[var(--border-hair)]"
+                  role="group"
+                  aria-label="字体"
                 >
-                  {value ? "跟随阅读字体" : "默认字体"}
-                  <span className="block truncate text-[12px]">
-                    {value ? activeFont.label : "思源宋体"}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="显示选项">
-            {switches.map(
-              ([key, label, visible]) =>
-                visible && (
-                  <button
-                    key={key}
-                    type="button"
-                    className="inline-flex min-h-[44px] min-w-[60px] grow cursor-pointer items-center justify-center gap-1.5 border border-[var(--border-control)] px-2 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:text-[var(--ink-primary)]"
-                    style={{ borderRadius: 999 }}
-                    disabled={busy}
-                    aria-pressed={options[key]}
-                    onClick={() => change(key, !options[key])}
+                  {[false, true].map((value) => (
+                    <button
+                      key={String(value)}
+                      type="button"
+                      className={toggle + " shrink-0"}
+                      disabled={busy}
+                      aria-pressed={options.followReadingFont === value}
+                      onClick={() => change("followReadingFont", value)}
+                    >
+                      {value ? "跟随阅读" : "默认宋体"}
+                    </button>
+                  ))}
+                  <span
+                    className="truncate text-[12px] text-[var(--ink-muted)]"
+                    title={activeFont.label}
                   >
-                    <span
-                      aria-hidden="true"
-                      className={`size-2 shrink-0 border border-current ${options[key] ? "bg-current" : ""}`}
-                      style={{ borderRadius: "50%" }}
-                    />
-                    {label}
+                    {activeFont.label}
+                  </span>
+                </div>
+              )}
+              <div
+                className="flex flex-wrap items-center gap-x-3 py-1"
+                role="group"
+                aria-label="显示选项"
+              >
+                {switches.map(([key, label, visible]) => {
+                  if (!visible) return null;
+                  const isPrivate = key === "includeNote" && props.privateNote;
+                  const checked = key === "includeNote" ? attach : options[key];
+                  const button = (
+                    <button
+                      key={key}
+                      type="button"
+                      className={toggle}
+                      disabled={busy}
+                      aria-pressed={checked}
+                      aria-describedby={isPrivate ? privacyId : undefined}
+                      onClick={() => (isPrivate ? setConsent(!consent) : change(key, !checked))}
+                    >
+                      <Icon name={checked ? "check" : "square"} size={14} />
+                      {label}
+                    </button>
+                  );
+                  return isPrivate ? (
+                    <div key={key} className="flex w-full items-center gap-3">
+                      {button}
+                      <span
+                        id={privacyId}
+                        className="text-[12px] leading-relaxed text-[var(--ink-muted)]"
+                      >
+                        仅自己可见的批注，勾选后会出现在图片里。
+                      </span>
+                    </div>
+                  ) : (
+                    button
+                  );
+                })}
+              </div>
+              <div className="border-t border-[var(--border-hair)]">
+                {editingThought ? (
+                  <textarea
+                    rows={2}
+                    maxLength={140}
+                    className="mt-2 block min-h-[44px] w-full resize-none rounded-none border border-[var(--border-control)] bg-transparent p-2 text-[16px] lg:text-[14px]"
+                    disabled={busy}
+                    placeholder="补充一句想法…"
+                    aria-label="补充一句想法"
+                    value={thought}
+                    onChange={(e) => setThought(e.target.value)}
+                    autoFocus
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className={toggle}
+                    disabled={busy}
+                    onClick={() => setEditingThought(true)}
+                  >
+                    <Icon name="plus" size={15} />
+                    补充一句想法
                   </button>
-                ),
-            )}
-          </div>
+                )}
+                {thought.trim() && !idea && <p role="status">黑幕内容不会写入图片</p>}
+              </div>
+            </div>
+          </details>
         </div>
       </div>
       {actions}
@@ -1172,7 +1281,7 @@ function FinisBookplate(props: FinisBookplateModalProps) {
       onClose={close}
       title="读完藏书票"
       subtitle="竖版 3:4 · 1080 × 1440"
-      widthClass="w-[min(460px,calc(100vw-24px))] rounded-[5px]! [&_.ps-touch-btn]:rounded-[5px]!"
+      widthClass="w-[min(460px,calc(100vw-24px))]"
     >
       <div className="flex flex-col gap-4">
         <svg
