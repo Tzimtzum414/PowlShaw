@@ -2,13 +2,11 @@ import { manuscriptAccess } from "../works/manuscript-access.ts";
 import { hasGrant } from "../auth/management.ts";
 import type { LibsqlClient } from "../../../../../packages/db/src/client";
 import type { SessionActor } from "../auth/session";
-import { readingPublicSql } from "../reading/permissions.ts";
 import { WORK_AUTHOR_SQL } from "../media/access";
 import type { UploadPurpose } from "./jobs";
 
 export type UploadTargetDenial = "target_required" | "target_not_found" | "forbidden";
-export type UploadTargetAuthorization =
-  { ok: true; firstImportOnly?: true } | { ok: false; reason: UploadTargetDenial };
+export type UploadTargetAuthorization = { ok: true } | { ok: false; reason: UploadTargetDenial };
 
 /** Recheck the target and the actor's permissions at presign and commit. */
 export async function authorizeUploadTarget(
@@ -43,9 +41,7 @@ export async function authorizeUploadTarget(
     }
     case "reading_book": {
       const result = await client.execute({
-        sql: `SELECT b.uploaded_by_id, b.status, b.deleted_at, b.total_chapters,
-                     EXISTS (SELECT 1 FROM reading_chapters c WHERE c.book_id = b.id) AS has_chapters
-                FROM reading_books b WHERE b.id = ? AND ${readingPublicSql()} LIMIT 1`,
+        sql: "SELECT uploaded_by_id, status, deleted_at FROM reading_books WHERE id = ? LIMIT 1",
         args: [targetEntityId],
       });
       const row = result.rows[0];
@@ -54,15 +50,11 @@ export async function authorizeUploadTarget(
       if (!row || String(row["status"]) === "taken_down" || row["deleted_at"] !== null) {
         return { ok: false, reason: "target_not_found" };
       }
-      if (await hasGrant(client, actor.id, "reading")) return { ok: true };
-      if (
-        row["uploaded_by_id"] === actor.id &&
-        Number(row["total_chapters"]) === 0 &&
-        Number(row["has_chapters"]) === 0
-      ) {
-        return { ok: true, firstImportOnly: true };
-      }
-      return { ok: false, reason: "forbidden" };
+      // 07 §4 R2 — only an admin/reading manager may upload a reading book, regardless of who
+      // registered the book row.
+      return (await hasGrant(client, actor.id, "reading"))
+        ? { ok: true }
+        : { ok: false, reason: "forbidden" };
     }
     case "reviews_xlsx": {
       const event = await client.execute({

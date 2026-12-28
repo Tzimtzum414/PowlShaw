@@ -1602,6 +1602,7 @@ it("allows active members to submit local books to co-reading, hides unfinished 
   const staged = new Map<string, Uint8Array>();
   const media = new Map<string, Uint8Array>();
   const store: StorageProvider = {
+    mode: "r2",
     async signPutUrl(bucket, key) {
       return `https://r2.test/${bucket}/${key}`;
     },
@@ -1614,13 +1615,14 @@ it("allows active members to submit local books to co-reading, hides unfinished 
     async putObject(bucket, key, body) {
       const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
       (bucket === "staging" ? staged : media).set(key, bytes);
+      return { bucket, key, byteSize: bytes.byteLength, sha256: "0".repeat(64) };
     },
     async getObject(bucket, key) {
       return (bucket === "staging" ? staged : media).get(key) ?? null;
     },
     async headObject(bucket, key) {
       const bytes = (bucket === "staging" ? staged : media).get(key);
-      return bytes ? { contentLength: bytes.byteLength } : null;
+      return bytes ? { byteSize: bytes.byteLength } : null;
     },
     async deleteObject(bucket, key) {
       (bucket === "staging" ? staged : media).delete(key);

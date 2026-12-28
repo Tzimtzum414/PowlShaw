@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 3.0.6)"
+        description: "Release version without leading v (e.g. 3.1.0)"
         required: false
-        default: "3.0.6"
+        default: "3.1.0"
       platform:
         description: "Target platform(s)"
         type: choice
@@ -104,9 +104,19 @@ jobs:
 
           cargo = tauri / "Cargo.toml"
           check(cargo, tomllib.loads(cargo.read_text(encoding="utf-8"))["package"]["version"])
+          lock = tomllib.loads((tauri / "Cargo.lock").read_text(encoding="utf-8"))
+          lock_pkg = [p["version"] for p in lock.get("package", []) if p.get("name") == "powlshaw-client"]
+          if len(lock_pkg) != 1:
+              sys.exit("::error file=apps/client/src-tauri/Cargo.lock::Expected one powlshaw-client version entry")
+          check(tauri / "Cargo.lock", lock_pkg[0])
           config = tauri / "tauri.conf.json"
           check(config, json.loads(config.read_text(encoding="utf-8"))["version"])
           check_literal(tauri / "gen/android/app/build.gradle.kts", r'^\s*versionName\s*=\s*"([^"]+)"\s*$')
+          major, minor, patch = map(int, expected.split("."))
+          expected_code = str(major * 10000 + minor * 100 + patch)
+          codes = re.findall(r'^\s*versionCode\s*=\s*(\d+)\s*$', (tauri / "gen/android/app/build.gradle.kts").read_text(encoding="utf-8"), re.MULTILINE)
+          if codes != [expected_code]:
+              sys.exit(f"::error file=apps/client/src-tauri/gen/android/app/build.gradle.kts::Expected versionCode {expected_code}, found {codes!r}")
           check_literal(client / "src/ports/client-port.ts", r'^\s*const\s+CURRENT_APP_VERSION\s*=\s*"([^"]+)";\s*$')
           PY
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
