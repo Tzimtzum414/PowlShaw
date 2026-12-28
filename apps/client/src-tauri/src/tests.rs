@@ -338,6 +338,14 @@ fn scoped_png_requires_current_account_and_live_reading_access() -> Result<()> {
     let fail = |_: &str, _: Value| -> Result<Value> { panic!("unauthorized delivery") };
     assert!(state.run_media("media_share_png", &args, fail).is_err());
     args["scopeKey"] = json!("user");
+    state.local(|c| {
+        crate::commands::set(c.account.as_ref().unwrap(), "session", &Value::Null)?;
+        assert_eq!(c.shelf(None)?[0]["coReadingScope"], "user");
+        Ok(())
+    })?;
+    args["scopeKey"] = json!("other");
+    assert!(state.run_media("media_copy_png", &args, fail).is_err());
+    args["scopeKey"] = json!("user");
     let prepared = state.run_media("media_share_png", &args, |method, payload| {
         assert_eq!(method, "sharePng");
         Ok(payload)

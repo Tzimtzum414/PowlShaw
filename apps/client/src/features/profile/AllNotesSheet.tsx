@@ -392,15 +392,11 @@ export function AllNotesSheet({
   const sourceBook = excerpt && shelf?.find((item) => item.id === excerpt.bookId);
   // The global notes shortcut only supplies live marks. Revoked books lose
   // their quotes and book IDs in the native reader before reaching the sheet.
-  const available =
-    !!excerpt?.bookId?.trim() &&
-    excerpt.anchorState === "attached" &&
-    (!shelf ||
-      (sourceBook?.bindingStatus === "ready" &&
-        !sourceBook.coReadingTakenDown &&
-        (sourceBook.origin === "local" || session?.authenticated === true)));
   const personalNote =
     sourceBook?.origin === "local" || (!sourceBook && excerpt?.partition === "personal");
+  const available =
+    !sourceBook?.coReadingTakenDown &&
+    (personalNote || (!!excerpt?.bookId?.trim() && (!shelf || !!sourceBook)));
   const canShareNote = available && !!excerpt?.note?.trim();
   const editorRef = useRef<EditorHandle>(null);
   const editorOriginRef = useRef<HTMLButtonElement | null>(null);
@@ -730,8 +726,14 @@ export function AllNotesSheet({
           onClose={() => setSelection(null)}
           quote={excerpt.exact}
           source={{
-            visibility: sourceBook?.origin === "coreading" ? "circle" : "public",
+            visibility: personalNote
+              ? "local"
+              : sourceBook?.origin === "coreading"
+                ? "circle"
+                : "public",
             ...(sourceBook?.origin === "coreading" && {
+              bookId: sourceBook.id,
+              ...(sourceBook.coReadingScope && { bookScope: sourceBook.coReadingScope }),
               bookKey: sourceBook.coReadingBookId || sourceBook.id,
               bookSlug: sourceBook.coReadingSlug ?? "",
             }),
@@ -745,7 +747,7 @@ export function AllNotesSheet({
             },
           }}
           personalNote={personalNote}
-          privateNote={excerpt.visibility === "private_self" && !personalNote}
+          privateNote={excerpt.visibility === "private_self"}
           bookTitle={excerpt.bookTitle}
           author={excerpt.bookAuthor}
           {...(canShareNote && excerpt.note ? { note: excerpt.note } : {})}

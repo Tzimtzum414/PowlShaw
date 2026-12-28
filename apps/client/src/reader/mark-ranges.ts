@@ -144,6 +144,7 @@ export function readerSpansRevealed(
     : [location.paragraphIndex];
   const lines = new Map(chapter.paragraphs.map((paragraph) => [paragraph.index, paragraph]));
   return indexes.every((index) => {
+    if (index === -1) return true; // Standalone chapter heading.
     const paragraph = lines.get(index);
     if (!paragraph) return false;
     if (!paragraph.hasHeimu) return true;

@@ -222,6 +222,9 @@ const rangeSessions = new WeakMap<Range, { location: string; id: number }>();
 
 export interface PendingSelectionState {
   readonly sessionId: number;
+  /** Browser text may include a heading or ruby outside the persisted offsets. */
+  readonly excerptText?: string;
+  readonly excerptOnly?: boolean;
   readonly spans?: readonly MarkSpan[] | undefined;
   readonly paragraphIndex: number;
   readonly startUtf16: number;
@@ -292,10 +295,10 @@ function manualQuoteVisible(
   revealedAtOpen = true,
 ) {
   const lines = paragraphIndexFor(chapter);
-  const guarded = (target.spans ?? [target]).some(
+  const guarded = (target.spans?.length ? target.spans : [target]).filter(
     (span) => lines.get(span.paragraphIndex)?.hasHeimu,
   );
-  if (!guarded) return true;
+  if (!guarded.length) return true;
   if (!revealedAtOpen || typeof document === "undefined") return false;
   const canvas = Array.from(
     document.querySelectorAll<HTMLElement>(".ps-reader-root .reader-canvas"),
@@ -303,7 +306,7 @@ function manualQuoteVisible(
     (el) => el.dataset.readerBook === bookId && el.dataset.readerChapter === String(chapter.index),
   );
   const track = canvas?.querySelector<HTMLElement>(".reader-track");
-  return !!track && readerSpansRevealed(track, chapter, target);
+  return !!track && readerSpansRevealed(track, chapter, { ...target, spans: guarded });
 }
 
 export function quoteIsVisible(bookId: string, chapter: ReaderChapter, target: QuoteRange) {
@@ -319,18 +322,17 @@ export type ReaderExcerptTarget = MarkSpan & {
   readonly mark: Pick<ReaderHighlightMark, "id" | "partition"> | null;
 };
 
-// Resolve against the live book on every preview render. A missing saved
-// highlight must never fall back to an unmarked selection.
+// Keep source ownership live. A stale text offset may disable automatic note
+// matching, but it does not invalidate the reader's actual selection.
 export function readerExcerptProps(
-  { book, chapters, marks, isLoggedIn, coReadingBubbles = [] }: UnifiedReaderViewProps,
+  { book, chapters, marks, coReadingBubbles = [] }: UnifiedReaderViewProps,
   target: ReaderExcerptTarget,
 ) {
   const chapter = chapters.find((item) => item.key === target.chapterKey);
-  const { startUtf16, endUtf16, spans } = target;
-  const whole = !!target.bubbleId && target.paragraphIndex === -1;
-  const valid =
-    !!chapter && (whole ? target.exact === chapter.title : quoteMatches(chapter, target));
+  const { spans } = target;
+  const anchored = !!chapter && quoteMatches(chapter, target);
   const covered = (p: number, start: number, end: number) =>
+    anchored &&
     (spans ?? [target]).some(
       (s) => s.paragraphIndex === p && s.startUtf16 <= start && s.endUtf16 >= end,
     );
@@ -345,9 +347,13 @@ export function readerExcerptProps(
             (b.visibility !== "public" && !b.isMine)
           )
             return false;
-          if (target.bubbleId && target.bubbleId !== b.id) return false;
-          if (whole) return b.paragraphIndex === -1;
-          if (!b.quoteText || (!target.bubbleId && !safeExcerptText(b.body))) return false;
+          if (target.bubbleId)
+            return (
+              target.bubbleId === b.id &&
+              b.paragraphIndex === target.paragraphIndex &&
+              (b.paragraphIndex === -1 || b.quoteText === target.exact)
+            );
+          if (!b.quoteText || !safeExcerptText(b.body)) return false;
           const text = paragraphIndexFor(chapter).get(b.paragraphIndex)?.text;
           const start = b.charOffsetStart ?? text?.indexOf(b.quoteText) ?? -1;
           const end = b.charOffsetEnd ?? start + b.quoteText.length;
@@ -365,34 +371,11 @@ export function readerExcerptProps(
       (item) => item.id === ref.id && item.partition === ref.partition && item.bookId === book.id,
     );
   const available =
-    !!book.id.trim() &&
-    book.bindingStatus === "ready" &&
     !book.coReadingTakenDown &&
-    (book.origin === "local" || (book.origin === "coreading" && isLoggedIn)) &&
-    !!chapter &&
-    valid &&
     !!safeExcerptText(target.exact) &&
     (!target.bubbleId || !!bubble) &&
-    (!ref ||
-      (!!mark &&
-        mark.anchorState === "attached" &&
-        (mark.chapterKey ? mark.chapterKey === chapter.key : mark.chapterIndex === chapter.index) &&
-        mark.exact === target.exact &&
-        mark.paragraphIndex === target.paragraphIndex &&
-        mark.startUtf16 === startUtf16 &&
-        mark.endUtf16 === endUtf16 &&
-        mark.spans?.length === spans?.length &&
-        !spans?.some((span, i) => {
-          const saved = mark.spans?.[i];
-          return (
-            !saved ||
-            saved.paragraphIndex !== span.paragraphIndex ||
-            saved.startUtf16 !== span.startUtf16 ||
-            saved.endUtf16 !== span.endUtf16
-          );
-        })));
-  const isVisible = () =>
-    !!chapter && manualQuoteVisible(book.id, chapter, target, target.revealed);
+    (!ref || !!mark);
+  const isVisible = () => !chapter || manualQuoteVisible(book.id, chapter, target, target.revealed);
   const heimuLocked = !isVisible();
   const selectedMark = target.bubbleId
     ? null
@@ -413,7 +396,7 @@ export function readerExcerptProps(
     excerptAnnotation({ ...bubble, displayName: bubble.authorName, noteText: bubble.body });
   const note = personal || annotation?.noteText;
   const privateNote = personal
-    ? book.origin === "coreading" && selectedMark?.visibility === "private_self"
+    ? selectedMark?.visibility === "private_self"
     : annotation?.privateNote === true;
   const canShareNote =
     available &&
@@ -427,9 +410,10 @@ export function readerExcerptProps(
     ...(book.origin === "coreading" && {
       bookKey: book.coReadingBookId || book.id,
       bookSlug: book.coReadingSlug ?? "",
+      ...(book.coReadingScope && { bookScope: book.coReadingScope }),
     }),
     isVisible,
-    visibility: book.origin === "coreading" ? "circle" : "public",
+    visibility: book.origin === "coreading" ? "circle" : "local",
     available,
     revoked: !!book.coReadingTakenDown,
     heimuLocked,
@@ -529,6 +513,7 @@ function selectedSources(root: HTMLElement, range: Range) {
   const sources = [first];
   const block = first.closest(".reader-paragraph") ?? first;
   for (let next = block.nextElementSibling; next; next = next.nextElementSibling) {
+    if (next.matches(".publisher-flow")) return null;
     const source = next.matches("[data-para-index]")
       ? next
       : next.querySelector("[data-para-index]");
@@ -631,22 +616,69 @@ export function readSelection(
   const selection = window.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const range = selection.getRangeAt(0);
+  if (!root.contains(range.commonAncestorContainer)) return null;
+  const nativeText = selection.toString().trim();
+  const backward =
+    selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+  const anchorFor = (spans: readonly MarkSpan[]) => {
+    // Pointer-up and selectionchange can report the same mutable native range.
+    const location = JSON.stringify([chapter.key, spans, nativeText]);
+    let session = rangeSessions.get(range);
+    if (session?.location !== location) {
+      session = { location, id: ++nextSelectionId };
+      rangeSessions.set(range, session);
+    }
+    return { sessionId: session.id, dockAnchor: { range: range.cloneRange(), backward } };
+  };
   const sources = selectedSources(root, range);
-  if (!sources) return null;
+  // Offset-free selections can cross a synthetic heading, publisher containers
+  // or a footnote. Keep all touched paragraph IDs for live spoiler checks.
+  const fallback = (): PendingSelectionState | null => {
+    if (!nativeText) return null;
+    const touched = Array.from(root.querySelectorAll<HTMLElement>("[data-para-index]")).filter(
+      (node) => range.intersectsNode(node),
+    );
+    if (
+      !touched.length &&
+      !Array.from(root.querySelectorAll(".reader-chapter-title")).some((node) =>
+        range.intersectsNode(node),
+      )
+    )
+      return null;
+    const spans = touched.map((node) => ({
+      paragraphIndex: Number(node.dataset.paraIndex),
+      startUtf16: 0,
+      endUtf16: 0,
+    }));
+    const first = spans[0] ?? { paragraphIndex: -1, startUtf16: 0, endUtf16: 0 };
+    if (!readerSpansRevealed(root, chapter, { ...first, spans })) return null;
+    return {
+      ...first,
+      spans,
+      exact: nativeText,
+      excerptOnly: true,
+      prefix: "",
+      suffix: "",
+      ...anchorFor(spans),
+      activeMark: null,
+      overlappingMarks: [],
+    };
+  };
+  if (!sources) return fallback();
   const paragraphs = paragraphIndexFor(chapter);
   const ranges: MarkSpan[] = [];
   for (const source of sources) {
     if (source.closest('[data-revealed="false"]')) return null;
     const part = clampRangeToSource(range, source);
-    if (!part) return null;
+    if (!part) return fallback();
     const paragraphIndex = Number(source.dataset.paraIndex);
     const startUtf16 = offsetInParagraph(source, part.startContainer, part.startOffset);
     const endUtf16 = offsetInParagraph(source, part.endContainer, part.endOffset);
-    if (startUtf16 === null || endUtf16 === null) return null;
+    if (startUtf16 === null || endUtf16 === null) return fallback();
     ranges.push({ paragraphIndex, startUtf16, endUtf16 });
   }
   const selected = selectionText(paragraphs, ranges);
-  if (!selected) return null;
+  if (!selected) return fallback();
   const spans = selected.spans ?? [selected];
   const selectionByIndex = new Map(spans.map((span) => [span.paragraphIndex, span]));
   const overlapping = new Set<ReaderHighlightMark>();
@@ -664,20 +696,10 @@ export function readSelection(
         m.endUtf16 === selected.endUtf16 &&
         m.exact === selected.exact,
     ) ?? null;
-  const backward =
-    selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
-  // Pointer-up and the debounced selectionchange may report the same range.
-  // Moving a handle can also mutate that Range without replacing the object.
-  const location = JSON.stringify([chapter.key, ranges]);
-  let session = rangeSessions.get(range);
-  if (session?.location !== location) {
-    session = { location, id: ++nextSelectionId };
-    rangeSessions.set(range, session);
-  }
   return {
-    sessionId: session.id,
+    ...anchorFor(ranges),
     ...selected,
-    dockAnchor: { range: range.cloneRange(), backward },
+    ...(nativeText && nativeText !== selected.exact && { excerptText: nativeText }),
     activeMark,
     overlappingMarks,
   };
@@ -710,7 +732,7 @@ function nativeRangeIsValid(anchor: PendingSelectionState["dockAnchor"]) {
   const range = anchor.range;
   const sourceForNode = (node: Node) => {
     const element = node instanceof Element ? node : node.parentElement;
-    return element?.closest<HTMLElement>("[data-para-index]") ?? null;
+    return element?.closest<HTMLElement>(".reader-track") ?? null;
   };
   const start = sourceForNode(range.startContainer);
   const end = sourceForNode(range.endContainer);
@@ -720,7 +742,7 @@ function nativeRangeIsValid(anchor: PendingSelectionState["dockAnchor"]) {
     range.endContainer.isConnected &&
     start &&
     end &&
-    start.closest("[data-reader-chapter]") === end.closest("[data-reader-chapter]") &&
+    start === end &&
     range.toString().trim(),
   );
 }
@@ -916,6 +938,7 @@ function SelectionSession({
         />
       )}
       <PositionedSelectionDock
+        excerptOnly={!!selection.excerptOnly}
         pickingColor={pickingColor}
         onCustomColor={() => {
           // The native picker and HEX field take focus. Keep the validated UTF-16
@@ -941,7 +964,12 @@ function SelectionSession({
             onNotify("划线正在更新，请稍候");
             return;
           }
-          setSelection({ ...selection, ...fromMark(m), sessionId: ++nextSelectionId });
+          setSelection({
+            ...selection,
+            ...fromMark(m),
+            excerptText: m.exact,
+            sessionId: ++nextSelectionId,
+          });
         }}
         onPickHighlight={scheduleHighlight}
         onDeleteHighlight={async () => {
@@ -995,7 +1023,7 @@ function SelectionSession({
           close();
         }}
         onOpenExcerptCard={() => {
-          if (!requireVisible()) return;
+          if (!mounted.current || book.coReadingTakenDown) return;
           excerpt(selection);
           close();
         }}

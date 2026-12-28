@@ -71,7 +71,6 @@ import {
   buildReaderNoteLocation,
   retainReadingAnchor,
   resolveLocation,
-  validateReaderNoteLocation,
   type ReaderLocation,
 } from "./readerAnchor";
 import { readerSpansRevealed } from "./mark-ranges";
@@ -309,7 +308,7 @@ type Overlay =
       initialScale?: number;
       gesture?: import("./ReaderNavigation").ImagePinch;
     }
-  | { excerpt: ReaderExcerptTarget };
+  | { excerpt: ReaderExcerptTarget; useSavedQuote?: boolean };
 const emptyPages: readonly ReaderChapter[] = [];
 
 // Keep drafts above the transient drawer tree without rerendering the book on each keystroke.
@@ -789,81 +788,44 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     [chapter],
   );
   function openBubble(bubble: CoReadingBubbleItem) {
-    const line = chapter.paragraphs.find((p) => p.index === bubble.paragraphIndex);
-    const start = bubble.charOffsetStart ?? line?.text.indexOf(bubble.quoteText) ?? -1;
-    if (bubble.paragraphIndex === -1) {
-      open({
-        excerpt: {
-          chapterKey: chapter.key,
-          paragraphIndex: -1,
-          startUtf16: 0,
-          endUtf16: chapter.title.length,
-          exact: chapter.title,
-          revealed: true,
-          mark: null,
-          bubbleId: bubble.id,
-        },
-      });
-      return;
-    }
-    if (
-      !line ||
-      line.hasHeimu ||
-      start < 0 ||
-      !bubble.quoteText ||
-      line.text.slice(start, start + bubble.quoteText.length) !== bubble.quoteText
-    ) {
-      reader.onNotify("无法分享这段原文");
-      return;
-    }
+    const { paragraphIndex } = bubble;
+    const line = paragraphIndexFor(chapter).get(paragraphIndex);
+    const exact = paragraphIndex === -1 ? chapter.title : bubble.quoteText;
+    const start = bubble.charOffsetStart ?? line?.text.indexOf(exact) ?? 0;
+    const startUtf16 = Math.max(0, start);
     open({
       excerpt: {
         chapterKey: chapter.key,
-        paragraphIndex: line.index,
-        startUtf16: start,
-        endUtf16: start + bubble.quoteText.length,
-        exact: bubble.quoteText,
-        revealed: true,
+        paragraphIndex,
+        startUtf16,
+        endUtf16: startUtf16 + exact.length,
+        exact,
+        revealed: !line?.hasHeimu || isSelectionRevealed({ paragraphIndex }),
         mark: null,
         bubbleId: bubble.id,
       },
     });
   }
   function openExcerpt(target: PendingSelectionState | ReaderHighlightMark) {
+    const selection = "activeMark" in target ? target : null;
     const mark = "activeMark" in target ? target.activeMark : target;
-    const origin =
-      "activeMark" in target
-        ? chapter
-        : chapters.find((item) =>
-            target.chapterKey ? item.key === target.chapterKey : item.index === target.chapterIndex,
-          );
-    if (!origin || (mark && (mark.bookId !== book.id || mark.anchorState !== "attached"))) {
-      reader.onNotify("找不到原文位置，无法制作书摘图");
-      return;
-    }
-    const { paragraphIndex, startUtf16, endUtf16, exact, spans } = target;
+    const origin = selection
+      ? chapter
+      : (chapters.find((item) => item.key === mark?.chapterKey) ??
+        chapters.find((item) => item.index === mark?.chapterIndex));
+    const { paragraphIndex, startUtf16, endUtf16, spans } = target;
     const location = buildReaderNoteLocation({
-      chapterKey: origin.key,
+      chapterKey: origin?.key ?? mark?.chapterKey ?? "",
       paragraphIndex,
       startUtf16,
       endUtf16,
-      exact,
+      exact: selection?.excerptText ?? target.exact,
       ...(spans && { spans }),
     });
-    const valid = origin.deferred ? location : validateReaderNoteLocation(location, origin);
-    if (!valid) {
-      reader.onNotify("找不到原文位置，无法制作书摘图");
-      return;
-    }
-    const hasManualHeimu = (valid.spans ?? [valid]).some(
-      ({ paragraphIndex: index }) => origin.paragraphs.find((p) => p.index === index)?.hasHeimu,
-    );
-    const revealed =
-      !origin.deferred && (!hasManualHeimu || (origin === chapter && isSelectionRevealed(valid)));
     open({
       excerpt: {
-        ...valid,
-        revealed,
+        ...location,
+        revealed: origin === chapter && isSelectionRevealed(location),
         mark: mark && { id: mark.id, ...(mark.partition && { partition: mark.partition }) },
       },
     });
@@ -922,19 +884,19 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     return true;
   };
   const loadingChapter = useRef<number | null>(null);
-  // Notes can refer to an evicted chapter. Hydrate it before checking the
-  // excerpt against live text, without changing the visible chapter or history.
+  // Recover manual spoiler flags when possible. A saved quote remains usable
+  // if a missing original prevents reloading an evicted chapter.
+  const excerptTarget =
+    panel && typeof panel === "object" && "excerpt" in panel && !panel.useSavedQuote
+      ? panel.excerpt
+      : null;
   const excerptSource =
-    panel && typeof panel === "object" && "excerpt" in panel
-      ? chapters.find((item) => item.key === panel.excerpt.chapterKey)
+    excerptTarget && reader.onLoadChapter
+      ? chapters.find((item) => item.key === excerptTarget.chapterKey)
       : undefined;
   const loadExcerpt = useEffectEvent(async (index: number) => {
     const ready = await hydrateChapter(index);
     if (!ready) throw new Error("Excerpt chapter unavailable");
-  });
-  const excerptFailed = useEffectEvent(() => {
-    closePanel();
-    reader.onNotify("书摘原文加载失败，请重试", "error");
   });
   useEffect(() => {
     if (!excerptSource?.deferred) return;
@@ -943,7 +905,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     let cancelled = false;
     void loadExcerpt(excerptSource.index)
       .catch(() => {
-        if (!cancelled && navigation.current === ticket) excerptFailed();
+        if (!cancelled && navigation.current === ticket && excerptTarget)
+          setPanel({ excerpt: excerptTarget, useSavedQuote: true });
       })
       .finally(() => {
         if (loadingChapter.current === ticket) loadingChapter.current = null;
@@ -951,7 +914,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     return () => {
       cancelled = true;
     };
-  }, [excerptSource]);
+  }, [excerptSource, excerptTarget]);
 
   async function prefetchNeighbor(delta: -1 | 1) {
     // The shell publishes the new chapter window through the same callback as

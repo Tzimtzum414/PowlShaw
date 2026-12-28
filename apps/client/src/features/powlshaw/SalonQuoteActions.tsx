@@ -138,9 +138,6 @@ export function SalonQuoteActions({
     !canShareSalonSource(post, isLoggedIn) ||
     !source ||
     !slug ||
-    !bookTitle ||
-    !author ||
-    author === "Anonymous" ||
     !quote ||
     isDeniedWork?.(slug) ||
     /\[\/?黑幕\]|data-heimu|ps-block-heimu/i.test(quote)
@@ -152,8 +149,8 @@ export function SalonQuoteActions({
       key={JSON.stringify([post.id, slug, quote, bookTitle, author])}
       slug={slug}
       quote={quote}
-      bookTitle={bookTitle}
-      author={author}
+      bookTitle={bookTitle ?? ""}
+      author={author === "Anonymous" ? "" : (author ?? "")}
       onSavePng={onSavePng}
       onSharePng={onSharePng}
       onCopyPng={onCopyPng}

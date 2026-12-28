@@ -1,4 +1,10 @@
-import { excerptMetadata, excerptDisplayName, safeExcerptText } from "@powlshaw/reader-core";
+import {
+  clampExcerptQuote,
+  excerptCanvasScale,
+  excerptMetadata,
+  excerptDisplayName,
+  safeExcerptText,
+} from "@powlshaw/reader-core";
 import type { ReadingFont } from "@powlshaw/contracts";
 import {
   ensureReadingFontReadyForText,
@@ -45,15 +51,7 @@ export function getExcerptMaxChars(sourceKind: "reading_book" | "work"): number 
   return sourceKind === "reading_book" ? READING_BOOK_EXCERPT_MAX_CHARS : WORK_EXCERPT_MAX_CHARS;
 }
 
-const MAX_SAFE_CANVAS_PIXELS = 14_000_000;
 const MAX_SAFE_CANVAS_HEIGHT = 12_000;
-
-function pickSafeDpr(logicalWidth: number, logicalHeight: number): number {
-  const area = Math.max(1, logicalWidth * logicalHeight);
-  if (area * 4 <= MAX_SAFE_CANVAS_PIXELS) return 2;
-  if (area * 2.25 <= MAX_SAFE_CANVAS_PIXELS) return 1.5;
-  return 1;
-}
 
 export interface ExcerptCardRenderSummary {
   readonly logicalWidth: number;
@@ -153,18 +151,7 @@ export function clampExcerptText(
   raw: string,
   sourceKind: "reading_book" | "work",
 ): { readonly text: string; readonly truncated: boolean; readonly limit: number } {
-  const normalized = raw.replace(/\r\n?/g, "\n").trim();
-  const limit = getExcerptMaxChars(sourceKind);
-  const chars = Array.from(normalized);
-  if (chars.length <= limit) return { text: normalized, truncated: false, limit };
-  return {
-    text: `${chars
-      .slice(0, limit - 1)
-      .join("")
-      .trimEnd()}…`,
-    truncated: true,
-    limit,
-  };
+  return clampExcerptQuote(raw, getExcerptMaxChars(sourceKind));
 }
 
 function clampByCodePoints(raw: string, maxChars: number): string {
@@ -498,7 +485,7 @@ function drawHorizontalCard(
   const firstLineIndentPx = input.firstLineIndent ? Math.round(quoteFontSize * 2) : 0;
 
   measureCtx.font = `400 ${quoteFontSize}px ${activeFont.family}`;
-  let quoteLines = wrapKinsokuLines((s) => measureCtx.measureText(s).width, quote, quoteMaxW, {
+  const quoteLines = wrapKinsokuLines((s) => measureCtx.measureText(s).width, quote, quoteMaxW, {
     firstLineIndentPx,
   });
 
@@ -586,38 +573,15 @@ function drawHorizontalCard(
     noteLines = capped;
   }
 
-  let noteBlockHeight = measureNoteHeight(noteLines);
-  const maxQuoteBudgetH = Math.max(
-    quoteLineHeight * 4,
-    maxBodyBudgetH - (noteBlockHeight > 0 ? 22 + noteBlockHeight : 0),
-  );
-  if (measureQuoteHeight(quoteLines) > maxQuoteBudgetH) {
-    const capped: WrappedExcerptLine[] = [];
-    let used = 0;
-    for (const l of quoteLines) {
-      const h = l.isSpacer ? Math.round(quoteLineHeight * 0.6) : quoteLineHeight;
-      if (used + h > maxQuoteBudgetH && capped.length > 0) {
-        truncated = true;
-        break;
-      }
-      capped.push(l);
-      used += h;
-    }
-    while (capped.length > 0 && capped[capped.length - 1]!.isSpacer) capped.pop();
-    if (capped.length > 0) {
-      const last = capped[capped.length - 1]!;
-      capped[capped.length - 1] = { ...last, text: `${last.text.replace(/…$/, "")}…` };
-    }
-    quoteLines = capped;
-  }
-
+  // Preserve all selected lines. The bitmap scale, rather than the last
+  // dialogue line, absorbs the physical canvas height limit.
   const quoteBlockHeight = measureQuoteHeight(quoteLines);
-  noteBlockHeight = measureNoteHeight(noteLines);
+  const noteBlockHeight = measureNoteHeight(noteLines);
   const bodyNeededH = quoteBlockHeight + (noteBlockHeight > 0 ? 22 + noteBlockHeight : 0);
   const cardH =
     innerPadTop + headerZoneH + bodyNeededH + (footerZoneH ? 30 : 8) + footerZoneH + innerPadBottom;
-  const logicalHeight = Math.min(MAX_SAFE_CANVAS_HEIGHT, cardH + outerPad * 2);
-  const safeDpr = pickSafeDpr(logicalWidth, logicalHeight);
+  const logicalHeight = cardH + outerPad * 2;
+  const safeDpr = excerptCanvasScale(logicalWidth, logicalHeight);
 
   canvas.width = Math.round(logicalWidth * safeDpr);
   canvas.height = Math.round(logicalHeight * safeDpr);

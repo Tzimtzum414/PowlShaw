@@ -83,6 +83,7 @@ export interface ShelfBook {
   readonly fileSizeBytes: number;
   readonly offlineReady: boolean;
   readonly coReadingBookId?: string;
+  readonly coReadingScope?: string;
   readonly coReadingSlug?: string;
   readonly coReadingTakenDown?: boolean;
   readonly hideAnnotations?: boolean;

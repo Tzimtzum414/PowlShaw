@@ -258,6 +258,10 @@ impl Client {
                     continue;
                 }
                 let mut value = json!(b);
+                // Bind offline exports to the mounted partition, even after token expiry.
+                if let Some(scope) = p.scope.strip_prefix("acct:") {
+                    value["coReadingScope"] = json!(scope);
+                }
                 let key = &b.id;
                 let mut detail = details.remove(key).context("book details")?;
                 value["hideAnnotations"] = detail["hide"].take();

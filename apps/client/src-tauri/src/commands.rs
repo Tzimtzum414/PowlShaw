@@ -267,7 +267,7 @@ impl Client {
             let account = self.account.as_ref().context("account unavailable")?;
             let key = book.context("missing book key")?;
             ensure!(
-                self.cached_session()?["accountScope"] == scope.context("missing scope")?,
+                account.scope.strip_prefix("acct:") == Some(scope.context("missing scope")?),
                 "session changed"
             );
             let id = account.db.query_row(

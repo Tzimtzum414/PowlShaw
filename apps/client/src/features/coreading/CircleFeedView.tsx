@@ -332,11 +332,21 @@ function FeedCard({
   // Only the live, account-scoped feed authorizes the quote. Catalog matches
   // are for navigation and revocation checks, never for filling hidden fields.
   const visibility = entry.visibility ?? (bubble ? "circle" : "unknown");
+  const shelfBook =
+    bubble && book
+      ? view.shelfBooks.find(
+          (item) =>
+            item.origin === "coreading" &&
+            (item.coReadingBookId === book.id || item.coReadingSlug === book.slug),
+        )
+      : undefined;
   const canExcerpt =
     isLoggedIn &&
     (visibility === "public" || visibility === "circle") &&
     !!entry.id.trim() &&
     !!entry.quoteText?.trim() &&
+    !entry.isWithdrawnPlaceholder &&
+    !entry.heimuLocked &&
     (bubble ? !!entry.coReadingSlug && !!book : entry.kind === "local_excerpt") &&
     entry.available !== false &&
     !entry.revoked;
@@ -473,9 +483,15 @@ function FeedCard({
             onClose={close}
             quote={entry.quoteText}
             source={{
-              visibility,
+              visibility: bubble ? "circle" : "public",
+              ...(bubble &&
+                book && {
+                  bookId: shelfBook?.id ?? book.id,
+                  bookKey: shelfBook?.coReadingBookId || book.id,
+                  bookSlug: book.slug,
+                  ...(shelfBook?.coReadingScope && { bookScope: shelfBook.coReadingScope }),
+                }),
               available: canExcerpt,
-              heimuLocked: entry.heimuLocked === true,
               canShareNote: entry.canShareNote === true,
             }}
             {...(entry.canShareNote && entry.commentary ? { note: entry.commentary } : {})}

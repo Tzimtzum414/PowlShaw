@@ -29,6 +29,25 @@ export function safeExcerptText(value?: string | null) {
   return value && !/\[\/?黑幕\]|data-heimu|ps-block-heimu/iu.test(value) ? value.trim() : "";
 }
 
+export function clampExcerptQuote(raw: string, limit = 1500) {
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  const chars: string[] = [];
+  for (const char of normalized) {
+    if (chars.length === limit) {
+      return { text: chars.slice(0, -1).join("").trimEnd() + "…", truncated: true, limit };
+    }
+    chars.push(char);
+  }
+  return { text: normalized, truncated: false, limit };
+}
+
+/** Budget physical pixels after scaling, even for hundreds of short lines. */
+export function excerptCanvasScale(width: number, height: number, preferred = 2) {
+  const ceiling = Math.min(12_000 / height, Math.sqrt(14_000_000 / (width * height)));
+  const scale = ceiling >= 2 ? 2 : ceiling >= 1.5 ? 1.5 : Math.min(1, ceiling);
+  return Math.min(preferred, scale);
+}
+
 export function excerptAnnotation(item: {
   visibility: "private_self" | "co_reading_shared" | "public";
   isMine?: boolean;

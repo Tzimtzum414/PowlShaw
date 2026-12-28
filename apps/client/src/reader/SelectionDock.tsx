@@ -6,6 +6,7 @@ import { HIGHLIGHT_SWATCHES, type HighlightColor, type HighlightStyle } from "@/
 import type { ReaderHighlightMark } from "@/ports/types";
 
 export interface SelectionDockProps {
+  readonly excerptOnly?: boolean;
   readonly isDark: boolean;
   readonly isCoReading: boolean;
   readonly canPublish?: boolean;
@@ -49,6 +50,7 @@ const lineStyles = [
 export function SelectionDock({
   isCoReading,
   canPublish = isCoReading,
+  excerptOnly = false,
   published = false,
   activeMark,
   overlappingMarks,
@@ -139,6 +141,15 @@ export function SelectionDock({
   const showMain = () => setView({ kind: "main" });
 
   function renderControls() {
+    if (excerptOnly) {
+      return (
+        <div className="ps-dock-actions flex justify-center">
+          <button type="button" onClick={onOpenExcerptCard} className={dockButton}>
+            书摘图
+          </button>
+        </div>
+      );
+    }
     if (view.kind === "delete" && activeMark?.id === view.markId) {
       return (
         <>

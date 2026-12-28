@@ -1,4 +1,6 @@
 import {
+  clampExcerptQuote,
+  excerptCanvasScale,
   excerptMetadata,
   excerptDisplayName,
   safeExcerptText,
@@ -88,23 +90,20 @@ const GRAPHEMES =
 
 export interface ExcerptSourceAccess {
   readonly visibility:
-    "public" | "circle" | "private_self" | "private" | "members_only" | "unknown";
+    "public" | "circle" | "local" | "private_self" | "private" | "members_only" | "unknown";
   readonly available: boolean;
   readonly bookId?: string;
   readonly bookKey?: string;
   readonly bookSlug?: string;
+  readonly bookScope?: string;
   readonly isVisible?: () => boolean;
   readonly revoked?: boolean;
   readonly heimuLocked?: boolean;
   readonly canShareNote?: boolean;
-  /** Saved highlights must still identify the book and the exact quoted text. */
+  /** Location metadata is optional for saved quotes that can no longer be located. */
   readonly mark?: Pick<ReaderHighlightMark, "exact" | "bookId" | "anchorState">;
 }
 
-const MAX_QUOTE_LENGTH = 520;
-const MAX_CARD_HEIGHT = 4096;
-const CARD_FIXED_HEIGHT = 388;
-const QUOTE_LINE_HEIGHT = 58;
 const BUNDLED_SERIF = '"Source Han Serif SC"';
 const SYSTEM_SERIF = '"Songti SC", "SimSun", serif';
 
@@ -225,34 +224,17 @@ function CardPaperSelector({
 export function validateExcerptSource(
   source: ExcerptSourceAccess & { readonly quote: string },
 ): string | null {
-  const { mark } = source;
-  if (
-    "mark" in source &&
-    !(
-      mark?.exact?.trim() &&
-      mark.exact === source.quote &&
-      mark.bookId?.trim() &&
-      mark.anchorState !== "detached"
-    )
-  )
-    return excerptUnavailable;
+  if (!source.quote.trim()) return "请选择引文";
   if (
     source.available !== true ||
     source.revoked ||
     source.isVisible?.() === false ||
-    (source.visibility !== "public" && source.visibility !== "circle") ||
+    !["public", "circle", "local", "private"].includes(source.visibility) ||
+    (source.bookId && source.mark?.bookId && source.mark.bookId !== source.bookId) ||
     source.heimuLocked ||
     HIDDEN_TEXT.test(source.quote)
   ) {
     return excerptUnavailable;
-  }
-  if (!source.quote.trim()) return "请选择引文";
-  if (
-    source.quote.length > MAX_QUOTE_LENGTH * 2 ||
-    Array.from(source.quote).length > MAX_QUOTE_LENGTH ||
-    CARD_FIXED_HEIGHT + source.quote.split(/\r\n?|\n/u).length * QUOTE_LINE_HEIGHT > MAX_CARD_HEIGHT
-  ) {
-    return "请缩短引文";
   }
   return null;
 }
@@ -688,6 +670,7 @@ export function ExcerptCardModal(props: ExcerptCardModalProps) {
         source.visibility,
         source.bookId,
         source.bookKey,
+        source.bookScope,
         source.bookSlug,
         source.mark?.bookId,
         props.quote,
@@ -712,13 +695,15 @@ function ExcerptPreview(props: PreviewProps) {
   const { source } = props;
   const bookId = source.bookId ?? source.mark?.bookId;
   // The global notes sheet supplies a mark without the reader's origin.
-  const verify = source.visibility === "circle" || (!source.bookId && !!bookId && isTauriRuntime());
+  const verify =
+    source.visibility === "circle" ||
+    (source.visibility === "public" && !source.bookId && !!bookId && isTauriRuntime());
   if (!verify) return <ReadyExcerpt {...props} />;
   return <CheckedExcerpt {...props} bookId={bookId ?? ""} />;
 }
 
 function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string }) {
-  const { bookKey, bookSlug, visibility } = props.source;
+  const { bookKey, bookSlug, bookScope, visibility } = props.source;
   const [access, setAccess] = useState<ShareScope | "local" | "denied">();
   useLayoutEffect(() => {
     // Each opening owns a single generation across theme and note changes.
@@ -761,35 +746,27 @@ function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string })
     };
     const readBook = async () => {
       const books = await port.listShelfBooks();
-      return books.find(
-        (book) => book.id === bookId && book.bindingStatus === "ready" && !book.coReadingTakenDown,
-      );
+      return books.find((book) => book.id === bookId && !book.coReadingTakenDown);
     };
     const prepare = async () => {
       if (!bookId) return deny();
-      const session = await port.getCachedSession();
-      signal.throwIfAborted();
-      scopeKey = session?.accountScope;
       if (isTauriRuntime()) await subscribe();
       signal.throwIfAborted();
       const book = await readBook();
       if (signal.aborted) return;
       if (book?.origin === "local" && visibility !== "circle") return setAccess("local");
-      if (!session?.authenticated || !scopeKey || book?.origin !== "coreading") return deny();
+      if (book?.origin !== "coreading") return deny();
+      // A downloaded book belongs to its mounted account partition. The network
+      // token may have expired, but changing partitions must invalidate the PNG.
+      const currentScope = async (mounted?: string) =>
+        mounted ?? (await port.getCachedSession())?.accountScope;
+      scopeKey = await currentScope(book.coReadingScope);
+      if (!scopeKey || (bookScope && scopeKey !== bookScope) || signal.aborted) return deny();
       const key = book.coReadingBookId || book.id;
       if (bookKey && bookKey !== key) return deny();
       remoteKey = key;
       aliases.add(key);
       if (book.coReadingSlug) aliases.add(book.coReadingSlug);
-      const sameAccount = async () => {
-        const current = await port.getCachedSession();
-        return (
-          current?.authenticated &&
-          current.accountScope === scopeKey &&
-          current.userId === session.userId
-        );
-      };
-      if (!(await sameAccount()) || signal.aborted) return deny();
       setAccess({
         bookKey: key,
         scopeKey,
@@ -801,7 +778,7 @@ function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string })
             if (
               current?.origin === "coreading" &&
               (current.coReadingBookId || current.id) === key &&
-              (await sameAccount()) &&
+              (await currentScope(current.coReadingScope)) === scopeKey &&
               !signal.aborted
             )
               return true;
@@ -815,7 +792,7 @@ function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string })
     };
     void prepare().catch(deny);
     return () => generation.abort();
-  }, [bookId, bookKey, bookSlug, visibility]);
+  }, [bookId, bookKey, bookSlug, bookScope, visibility]);
 
   if (!access || access === "denied") {
     return (
@@ -828,7 +805,12 @@ function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string })
 }
 
 function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
-  const { quote, source, note: permittedNote, bookTitle, author, chapterTitle, activeFont } = props;
+  const { source, note: permittedNote, bookTitle, author, chapterTitle, activeFont } = props;
+  const {
+    text: quote,
+    truncated,
+    limit,
+  } = useMemo(() => clampExcerptQuote(props.quote), [props.quote]);
   const readerDisplayName = useContext(ReaderDisplayName);
   const [theme, setTheme] = useState(initialCardPaper);
   const [options, setOptions] = useState(() => {
@@ -915,13 +897,10 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
         88;
       const bodyH = lines.length * lineHeight;
       const height = 172 + bodyH + (noteHeight ? noteHeight + 44 : 0) + footerH + 80;
-      if (height > MAX_CARD_HEIGHT) {
-        return noteHeight && height - noteHeight - 44 <= MAX_CARD_HEIGHT
-          ? "请取消附上批注"
-          : "请缩短引文";
-      }
-      canvas.width = width;
-      canvas.height = height;
+      const scale = excerptCanvasScale(width, height, window.devicePixelRatio || 1);
+      canvas.width = Math.floor(width * scale);
+      canvas.height = Math.floor(height * scale);
+      ctx.scale(scale, scale);
       ctx.fillStyle = theme.bg;
       ctx.fillRect(0, 0, width, height);
       ctx.fillStyle = theme.border;
@@ -980,7 +959,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
     [quote, note, label, attribution, chapter, signature].join(""),
     props.scope,
     () => {
-      const access = { ...source, quote };
+      const access = { ...source, quote: props.quote };
       return validateExcerptSource(access) === null && (!attached || access.canShareNote === true);
     },
     follow,
@@ -1013,6 +992,11 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
     "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 text-[var(--ink-secondary)] underline-offset-[6px] hover:text-[var(--ink-primary)] aria-pressed:text-[var(--accent-vermilion-ink)] aria-pressed:underline disabled:cursor-wait";
   return (
     <WarmDialog open onClose={close} title="书摘图" widthClass="w-[min(864px,calc(100vw-24px))]">
+      {truncated && (
+        <p role="status" className="ps-ui-label">
+          引文较长，书摘图已缩至 {limit} 字以内，原文不变。
+        </p>
+      )}
       <div className="flex max-h-[max(320px,calc(100dvh-240px))] min-w-0 flex-col gap-3 lg:grid lg:h-[min(58dvh,520px)] lg:grid-cols-[minmax(0,1fr)_minmax(0,38%)] lg:items-center lg:gap-6">
         <div className="min-h-24 min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] lg:max-h-full">
           {png && (

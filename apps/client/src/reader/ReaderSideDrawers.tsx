@@ -885,37 +885,31 @@ function PersonalMark({
             </Submit>
           </div>
         </>
-      ) : mark.anchorState !== "detached" ? (
+      ) : (
         <div className="flex flex-wrap justify-end gap-2">
-          {mark.anchorState === "attached" &&
-            mark.bookId === reader.book.id &&
+          {mark.bookId === reader.book.id &&
+            !reader.book.coReadingTakenDown &&
             mark.exact.trim() && (
-              <button
-                type="button"
-                className="ps-action-btn"
-                onClick={() => {
-                  if (origin?.paragraphs.length && !quoteIsVisible(reader.book.id, origin, mark)) {
-                    reader.onNotify("请先揭开黑幕或重新选择原文");
-                    return;
-                  }
-                  openExcerpt(mark);
-                }}
-              >
+              <button type="button" className="ps-action-btn" onClick={() => openExcerpt(mark)}>
                 书摘图
               </button>
             )}
-          <button
-            type="button"
-            className="ps-action-btn"
-            onClick={() => setDraft({ text: mark.note, initial: mark.note })}
-          >
-            编辑笔记
-          </button>
-          <Submit reader={reader} run={() => reader.onDeleteMark(mark.id, mark.partition)}>
-            删除
-          </Submit>
+          {mark.anchorState !== "detached" && (
+            <>
+              <button
+                type="button"
+                className="ps-action-btn"
+                onClick={() => setDraft({ text: mark.note, initial: mark.note })}
+              >
+                编辑笔记
+              </button>
+              <Submit reader={reader} run={() => reader.onDeleteMark(mark.id, mark.partition)}>
+                删除
+              </Submit>
+            </>
+          )}
         </div>
-      ) : null}
+      )}
     </article>
   );
 }

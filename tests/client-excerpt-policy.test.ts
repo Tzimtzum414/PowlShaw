@@ -18,7 +18,10 @@ describe("excerpt source policy", () => {
     for (const quote of ["", " \n\t　"]) {
       expect(validateExcerptSource({ ...source, quote })).toBe("请选择引文");
     }
-    for (const visibility of ["private", "private_self", "members_only", "unknown"] as const) {
+    for (const visibility of ["private", "local"] as const) {
+      expect(validateExcerptSource({ ...source, visibility })).toBeNull();
+    }
+    for (const visibility of ["private_self", "members_only", "unknown"] as const) {
       expect(validateExcerptSource({ ...source, visibility })).not.toBeNull();
     }
   });
@@ -36,11 +39,11 @@ describe("excerpt source policy", () => {
     }
   });
 
-  it("counts complete characters and refuses oversized cards instead of truncating", () => {
-    const quote = "𠮷".repeat(520);
+  it("leaves long and multiline quotes to the renderer for fitting", () => {
+    const quote = "𠮷".repeat(1500);
     expect(validateExcerptSource({ ...source, quote })).toBeNull();
-    expect(validateExcerptSource({ ...source, quote: quote + "字" })).toBe("请缩短引文");
-    expect(validateExcerptSource({ ...source, quote: "字\n".repeat(80) })).toBe("请缩短引文");
+    expect(validateExcerptSource({ ...source, quote: quote + "字" })).toBeNull();
+    expect(validateExcerptSource({ ...source, quote: "字\n".repeat(80) })).toBeNull();
   });
 
   it("leaves hidden metadata blank without adding empty brackets or separators", () => {

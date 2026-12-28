@@ -81,12 +81,13 @@ type RequestPlace = {
 // Check the live range before dismissing the selection. A range can cross a
 // concealed span even when both endpoints are in ordinary text.
 function canQuotePassage(frame: HTMLElement | null, text: string) {
-  const prose = frame?.querySelector(".ps-editorial-html");
+  const prose = frame?.querySelector(".ps-work-leaf");
   const selection = window.getSelection();
   if (!prose || selection?.rangeCount !== 1 || selection.toString().trim() !== text) return false;
   const range = selection.getRangeAt(0);
   if (!prose.contains(range.commonAncestorContainer)) return false;
   for (const hidden of prose.querySelectorAll(excludedExcerptContent)) {
+    if (hidden.matches("rt, .ps-editorial-ref, .ps-editorial-link, .ps-editorial-image")) continue;
     if (range.intersectsNode(hidden)) return false;
   }
   return true;

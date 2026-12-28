@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  clampExcerptQuote,
+  excerptCanvasScale,
   excerptMetadata,
   readExcerptPreferences,
   excerptDisplayName,
@@ -17,6 +19,7 @@ import {
   extractCleanTextFromRange,
 } from "../apps/web/src/lib/ui/bubble-anchors";
 import { publicReaderName } from "../apps/client/src/reader/ReaderDisplayName";
+import { readSelection, readerExcerptProps } from "../apps/client/src/reader/ReaderSelection";
 import {
   loadExcerptFont,
   validateExcerptSource,
@@ -24,8 +27,148 @@ import {
 import type { UserSession } from "../apps/client/src/ports/types";
 vi.mock("@/components/primitives", () => ({}));
 vi.mock("@/ports/client-port", () => ({}));
+vi.mock("@/lib/v3-tokens", () => import("../apps/client/src/lib/v3-tokens"));
+vi.mock("@/reader/mark-ranges", () => import("../apps/client/src/reader/mark-ranges"));
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("reader excerpt selection and saved quotes", () => {
+  const chapter = {
+    key: "ch",
+    index: 0,
+    title: "第一章",
+    html: "",
+    wordCount: 7,
+    paragraphs: [
+      { index: 0, id: "p0", text: "好。" },
+      { index: 1, id: "p1", text: "走吧。" },
+      { index: 2, id: "p2", text: "秘密", hasHeimu: true },
+    ],
+  };
+  const target = {
+    chapterKey: "ch",
+    paragraphIndex: 0,
+    startUtf16: 0,
+    endUtf16: 2,
+    exact: "好。",
+    mark: null,
+    revealed: false,
+  };
+  function preview(
+    selection: Parameters<typeof readerExcerptProps>[1],
+    book: Record<string, unknown> = {},
+    marks: unknown[] = [],
+  ) {
+    const result = readerExcerptProps(
+      {
+        book: { origin: "local", id: "book", bindingStatus: "missing", ...book },
+        chapters: [chapter],
+        isLoggedIn: false,
+        marks,
+      } as unknown as Parameters<typeof readerExcerptProps>[0],
+      selection,
+    );
+    return { ...result, error: validateExcerptSource({ ...result.source, quote: result.quote }) };
+  }
+  it("accepts rendered local text and downloaded co-reading text without a login", () => {
+    for (const bindingStatus of ["missing", "unbound", "ready"]) {
+      expect(preview(target, { bindingStatus }).error).toBeNull();
+    }
+    const downloaded = { origin: "coreading", offlineReady: true, coReadingScope: "reader" };
+    expect(preview(target, downloaded)).toMatchObject({
+      error: null,
+      source: { bookScope: "reader" },
+    });
+    expect(preview(target, { ...downloaded, coReadingTakenDown: true }).error).not.toBeNull();
+  });
+  it.each(["第一章", "第一章\n好。\n走吧。", "好。\r\n  走吧。", "好(hǎo)①。\n走吧。"])(
+    "preserves browser text independently of offsets: %s",
+    (exact) => {
+      expect(preview({ ...target, exact })).toMatchObject({ error: null, quote: exact });
+    },
+  );
+  it("retains a detached quote without silently including a personal note", () => {
+    const mark = { id: "old", partition: "personal" as const };
+    const saved = {
+      ...mark,
+      bookId: "book",
+      anchorState: "detached",
+      exact: "旧引文",
+      note: "私密",
+      visibility: "private_self",
+    };
+    expect(preview({ ...target, mark }, {}, [saved])).toMatchObject({
+      error: null,
+      quote: "好。",
+      privateNote: true,
+      personalNote: true,
+    });
+    expect(preview({ ...target, mark }, {}, [{ ...saved, bookId: "other" }]).error).not.toBeNull();
+  });
+  it("builds fallback selections from a title and checks all touched paragraphs", () => {
+    class Heading {
+      closest() {
+        return null;
+      }
+    }
+    vi.stubGlobal("Element", Heading);
+    const startContainer = new Heading();
+    const range = {
+      startContainer,
+      endContainer: startContainer,
+      intersectsNode: () => true,
+      cloneRange: () => range,
+    };
+    let exact = "第一章";
+    vi.stubGlobal("window", {
+      getSelection: () => ({
+        rangeCount: 1,
+        isCollapsed: false,
+        getRangeAt: () => range,
+        toString: () => exact,
+      }),
+    });
+    const touched: { dataset: { paraIndex: string } }[] = [];
+    const root = {
+      contains: () => true,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-para-index]" ? touched : [startContainer],
+      querySelector: () => null,
+    } as unknown as HTMLElement;
+    const read = () => readSelection(root, chapter, []);
+    expect(read()).toMatchObject({ exact, paragraphIndex: -1, excerptOnly: true });
+    touched.push({ dataset: { paraIndex: "0" } }, { dataset: { paraIndex: "1" } });
+    exact += "\n好。\n走吧。";
+    expect(read()?.exact).toBe(exact);
+    expect(read()?.spans?.map((span) => span.paragraphIndex)).toEqual([0, 1]);
+    touched.push({ dataset: { paraIndex: "2" } });
+    expect(read()).toBeNull();
+    expect(
+      preview({ ...target, spans: [target, { ...target, paragraphIndex: 2 }], exact: "好。 秘密" })
+        .error,
+    ).not.toBeNull();
+  });
+  it("fits long dialogue in the physical canvas and clamps only after checking the whole quote", () => {
+    for (const exact of ["行".repeat(1000), "𠮷".repeat(1500), "答\n".repeat(750).trim()]) {
+      expect(preview({ ...target, exact }).error).toBeNull();
+      expect(clampExcerptQuote(exact)).toEqual({ text: exact, limit: 1500, truncated: false });
+    }
+    const long = "𠮷".repeat(1501);
+    expect(preview({ ...target, exact: long }).error).toBeNull();
+    expect(clampExcerptQuote(long)).toEqual({
+      text: "𠮷".repeat(1499) + "…",
+      truncated: true,
+      limit: 1500,
+    });
+    expect(preview({ ...target, exact: long + "[黑幕]" }).error).not.toBeNull();
+    for (const height of [1500, 5400, 8800, 51000, 100000]) {
+      const scale = excerptCanvasScale(1080, height);
+      expect(scale).toBeGreaterThan(0);
+      expect(Math.floor(height * scale)).toBeLessThanOrEqual(12000);
+      expect(Math.floor(height * scale) * Math.floor(1080 * scale)).toBeLessThanOrEqual(14_000_000);
+    }
+  });
+});
 
 const input: ExcerptCardInput = {
   sourceTitle: "书名",
@@ -61,6 +204,11 @@ function paint(data: ExcerptCardInput) {
 }
 
 describe("client and web excerpt options", () => {
+  it("scales tall Web cards without cutting short dialogue below the character limit", () => {
+    const card = paint({ ...input, quoteText: "答\n".repeat(740) + "最后一句" });
+    expect(card.height).toBeGreaterThan(12_000);
+    expect(card.labels).toContain("最后一句");
+  });
   it.each(Array.from({ length: 16 }, (_, mask) => mask))(
     "lays out subset %i without empty rows",
     (mask) => {

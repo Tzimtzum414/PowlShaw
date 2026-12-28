@@ -2036,6 +2036,7 @@ function createZeroDemoWebAdapter(): ClientPort {
       const entry: CircleFeedEntry = {
         id: uid("cex"),
         kind: "local_excerpt",
+        visibility: "public",
         authorName: "我",
         authorAvatarUrl: null,
         createdAt: new Date().toISOString(),
