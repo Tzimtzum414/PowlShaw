@@ -1,6 +1,7 @@
 "use client";
 
 import { ProseFigure } from "@/components/primitives";
+import { formatSiteCopy } from "@/config/site-copy";
 import { useExtraCopy } from "@/lib/ui/site-copy-context";
 
 export interface LongGalleryViewerProps {
@@ -31,10 +32,14 @@ export function LongGalleryViewer({ workSlug, images }: Readonly<LongGalleryView
         <ProseFigure
           key={img.fileName}
           src={`/api/media/works/${encodeURIComponent(workSlug)}/${encodeURIComponent(img.fileName)}`}
-          alt={`图 ${idx + 1} · ${img.fileName}`}
+          alt={
+            formatSiteCopy(p2Work.galleryImageTemplate, { number: idx + 1 }) + " · " + img.fileName
+          }
           width={960}
           height={640}
-          caption={`图 ${String(idx + 1).padStart(2, "0")}`}
+          caption={formatSiteCopy(p2Work.galleryImageTemplate, {
+            number: String(idx + 1).padStart(2, "0"),
+          })}
         />
       ))}
     </div>

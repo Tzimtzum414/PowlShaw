@@ -12,7 +12,6 @@ import {
 import {
   applyPaperToDom,
   applyReadingDayPaperToDom,
-  applyReadingLeadingToDom,
   applyReadingNightPaperToDom,
   READING_DAY_PAPER_OPTIONS,
   READING_LEADING_OPTIONS,
@@ -24,8 +23,8 @@ import {
   type ReadingNightPaperKey,
 } from "@/lib/ui/appearance";
 import { FONT_SIZE_STEPS_PX, useReaderPrefs, writeFontStep } from "@/lib/ui/reader-prefs";
-import { BookLayoutControls } from "./BookLayoutControls";
-import { setBookLayout } from "@/lib/ui/book-layout";
+import { BookLayoutControls, LeadingControl } from "./BookLayoutControls";
+
 import { ReadingFontPicker } from "@/components/primitives/ReadingFontPicker";
 import { extractCustomFontId, resolveReadingFontStack } from "@/lib/ui/reading-fonts";
 
@@ -257,7 +256,7 @@ export function PaperSchemePopover({
                 </span>
               </div>
               <p
-                className="m-0"
+                className="m-0 truncate"
                 style={{
                   fontFamily: resolvedPreviewFont.family,
                   fontSize: `${Math.min(18, Math.max(13.5, Math.round((activeFontSizePx - 1) * resolvedPreviewFont.opticalScale * 10) / 10))}px`,
@@ -368,8 +367,8 @@ export function PaperSchemePopover({
             </div>
 
             {/* Font Size & Leading Controls */}
-            <div className="grid grid-cols-2 gap-3 border-t border-[var(--border-hair)] pt-2 font-[family-name:var(--font-ui)] text-[12px] font-medium [@media(pointer:coarse)]:grid-cols-[repeat(auto-fit,minmax(148px,1fr))]">
-              <div className="space-y-1.5">
+            <div className="grid gap-2 border-t border-[var(--border-hair)] pt-2 font-[family-name:var(--font-ui)] text-[12px] font-medium">
+              <div className="grid grid-cols-2 items-center gap-3">
                 <div className="flex items-center justify-between text-[var(--ink-muted)]">
                   <span>{readingPaperCopy.fontSectionTitle}</span>
                   <span className="font-[family-name:var(--font-mono)] tabular-nums">
@@ -398,39 +397,12 @@ export function PaperSchemePopover({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[var(--ink-muted)]">
-                  <span>{readingPaperCopy.leadingSectionTitle}</span>
-                  <span className="font-[family-name:var(--font-mono)] tabular-nums">
-                    {leadingOverride ?? activeLeadingOption.ratio}
-                  </span>
-                </div>
-                <div className="grid grid-cols-3 gap-1">
-                  {READING_LEADING_OPTIONS.map((opt) => {
-                    const active = !leadingOverride && readingLeading === opt.key;
-                    return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => {
-                          if (bookMode) setBookLayout({ leading: null });
-                          applyReadingLeadingToDom(opt.key, true);
-                        }}
-                        className={`min-h-[34px] cursor-pointer border px-0.5 [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] ${
-                          active
-                            ? "border-[var(--accent-vermilion)] bg-[var(--surface-mark-reading)] text-[var(--accent-vermilion-ink)]"
-                            : "border-[var(--border-control)] bg-[var(--bg-sheet)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                        }`}
-                      >
-                        {readingPaperCopy.leadingLabels[opt.key]}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              <LeadingControl
+                preset={readingLeading}
+                override={bookMode === "standard" ? leadingOverride : undefined}
+              />
             </div>
-
+            <ReadingFontPicker />
             {bookMode && <BookLayoutControls author={bookMode === "author"} />}
             {/* Independent Global Page Ground Section (clearly labeled in both light & dark modes) */}
             <div className="border-t border-[var(--border-hair)] pt-2">
@@ -484,11 +456,6 @@ export function PaperSchemePopover({
                   );
                 })}
               </div>
-            </div>
-
-            {/* Keep the expandable font library below the common appearance controls. */}
-            <div className="border-t border-[var(--border-hair)] pt-2">
-              <ReadingFontPicker />
             </div>
           </div>
         ) : (

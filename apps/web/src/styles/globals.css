@@ -86,6 +86,10 @@ h1[tabindex="-1"]:focus-visible {
   outline: none;
 }
 
+.ps-search-modal-input::-webkit-search-cancel-button {
+  display: none;
+}
+
 /* SearchModal input relies on its parent form's 2px primary-ink focus-within underline */
 .ps-search-modal-input:focus,
 .ps-search-modal-input:focus-visible {
@@ -1583,8 +1587,18 @@ dialog.ps-paper-drawer[open] {
 .ps-paper-popover[data-reading="true"] {
   /* Anchored percentages start at the trigger edge. Fixed positioning supplies the actual top. */
   --ps-paper-room: calc(min(100%, 100dvh) - var(--ps-paper-top, 8px) - 12px);
-  padding-bottom: 1.5rem;
-  scroll-padding-block: 0.75rem 1.5rem;
+  padding: 0.75rem 1rem;
+  scroll-padding-block: 0.75rem;
+}
+
+.ps-leading-control {
+  display: grid;
+  grid-template-columns: auto repeat(3, minmax(44px, 1fr)) minmax(4rem, 4.75rem);
+  align-items: center;
+  gap: 0.25rem;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .ps-swatch-color {
@@ -2427,14 +2441,22 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
 }
 
 [data-reading-current] {
-  box-shadow: -5px 0 0 -4px var(--ink-secondary);
-  background-image: linear-gradient(to right, var(--reading-guide), transparent 65%);
+  position: relative;
+}
+[data-reading-current]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: -0.375rem;
+  inset-block-start: 0.35em;
+  block-size: 1.1em;
+  border-inline-start: 1px solid var(--reading-guide);
+  pointer-events: none;
 }
 .ps-selection-float-bar[data-open="false"] {
   display: none;
 }
 .ps-selection-float-bar[data-above="true"] {
-  top: max(0.75rem, var(--safe-area-top));
+  top: calc(var(--selection-top, 0px) + max(0.75rem, var(--safe-area-top)));
   bottom: auto;
 }
 @media (max-width: 639px) {
@@ -2446,13 +2468,18 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
 .ps-selection-float-bar {
   position: fixed;
   inset: auto;
-  left: 50%;
-  bottom: max(0.75rem, calc(var(--app-bottom-nav-h, 0px) + 0.75rem), var(--safe-area-bottom));
+  left: var(--selection-center, 50%);
+  bottom: calc(
+    var(--selection-bottom, 0px) + var(--selection-dock, 0.75rem) + var(--app-bottom-nav-h, 0px) +
+      var(--safe-area-bottom)
+  );
+  max-block-size: calc(var(--selection-height, 100dvh) - 2rem);
+  overflow: auto;
   margin: 0;
   padding: 0;
   transform: translateX(-50%);
   z-index: var(--z-selection-bar, 140);
-  inline-size: min(calc(100dvw - 1.5rem), 28rem);
+  inline-size: min(calc(var(--selection-width, 100dvw) - 1.5rem), 28rem);
   flex-direction: column;
   align-items: stretch;
   border: 1px solid var(--border-control);
@@ -2487,12 +2514,33 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
   justify-content: space-evenly;
   flex-wrap: wrap;
 }
-.ps-mark-palette :is(button, input) {
+.ps-mark-palette :is(button, input, label) {
   width: 44px;
   height: 44px;
   display: grid;
   place-items: center;
   cursor: pointer;
+}
+.ps-mark-custom {
+  position: relative;
+}
+.ps-mark-custom input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+.ps-mark-custom span {
+  display: grid;
+  place-items: center;
+  line-height: 1;
+  color: var(--ink-primary);
+  background-image: radial-gradient(circle, var(--bg-sheet) 45%, transparent 50%);
+  font-weight: 600;
+}
+.ps-mark-custom:has(:focus-visible) span,
+.ps-mark-palette button:focus-visible span {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 3px;
 }
 .ps-mark-palette span {
   width: 20px;
@@ -2562,7 +2610,7 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
 @media (min-width: 640px) {
   .ps-selection-float-bar {
     inline-size: auto;
-    max-inline-size: calc(100dvw - 2rem);
+    max-inline-size: calc(var(--selection-width, 100dvw) - 2rem);
     flex-direction: row;
     align-items: stretch;
   }
@@ -2601,11 +2649,11 @@ dialog.ps-paper-drawer[data-mobile-bottom="true"] {
 }
 
 html[data-bindery-dock-open="true"] .ps-selection-float-bar {
-  bottom: calc(5.5rem + var(--app-bottom-nav-h, 0px) + var(--safe-area-bottom));
+  --selection-dock: 5.5rem;
 }
 
 html[data-bindery-dock-pill="true"] .ps-selection-float-bar {
-  bottom: calc(4rem + var(--app-bottom-nav-h, 0px) + var(--safe-area-bottom));
+  --selection-dock: 4rem;
 }
 
 .ps-reading-chapter-prose,

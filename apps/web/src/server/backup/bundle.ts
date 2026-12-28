@@ -230,6 +230,19 @@ export async function dumpDatabase(
   client: LibsqlClient,
   now: Date = new Date(),
 ): Promise<DatabaseDump> {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await readDatabaseSnapshot(client, now);
+    } catch (error) {
+      // A rolled-back read transaction cannot be resumed halfway through a dump.
+      if (retries >= 3 || !(error instanceof Error) || !error.message.includes("SQLITE_BUSY"))
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** retries));
+    }
+  }
+}
+
+async function readDatabaseSnapshot(client: LibsqlClient, now: Date): Promise<DatabaseDump> {
   // One read snapshot for all tables, so FK-linked rows cannot be torn
   // between two table reads while uploads are landing.
   const tx = await client.transaction("read");

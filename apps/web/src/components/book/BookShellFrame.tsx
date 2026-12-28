@@ -20,17 +20,15 @@ import { BrandMark } from "@/components/primitives/BrandMark";
 import { DayNightToggle } from "@/components/primitives/DayNightToggle";
 import { Icon } from "@/components/primitives/Icon";
 import { PaperSchemePopover } from "@/components/primitives/PaperSchemePopover";
-import { BookLayoutControls } from "@/components/primitives/BookLayoutControls";
-import { useBookGestures, useBookLayout, setBookLayout } from "@/lib/ui/book-layout";
+import { BookLayoutControls, LeadingControl } from "@/components/primitives/BookLayoutControls";
+import { useBookGestures, useBookLayout } from "@/lib/ui/book-layout";
 import { ReadingFontPicker } from "@/components/primitives/ReadingFontPicker";
 import { PaperDrawer } from "@/components/primitives/overlays";
 import {
   applyPaperToDom,
   applyReadingDayPaperToDom,
-  applyReadingLeadingToDom,
   applyReadingNightPaperToDom,
   READING_DAY_PAPER_OPTIONS,
-  READING_LEADING_OPTIONS,
   READING_NIGHT_PAPER_OPTIONS,
   selectEffectiveTheme,
   useAppearanceState,
@@ -998,9 +996,8 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
             </div>
           ) : null}
 
-          {/* Font Size & Leading Side-by-Side */}
-          <div className="grid grid-cols-2 gap-3 border-b border-[var(--border-hair)] pb-3">
-            <div className="space-y-1.5">
+          <div className="grid gap-2">
+            <div className="grid grid-cols-2 items-center gap-3">
               <div className="flex items-center justify-between text-[var(--ink-muted)]">
                 <span>{readingPaperCopy.fontSectionTitle}</span>
                 <span className="font-[family-name:var(--font-mono)] tabular-nums">
@@ -1029,43 +1026,12 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[var(--ink-muted)]">
-                <span>{readingPaperCopy.leadingSectionTitle}</span>
-                <span className="font-[family-name:var(--font-mono)] tabular-nums">
-                  {(!author && layout.leading) ||
-                    (
-                      READING_LEADING_OPTIONS.find((item) => item.key === readingLeading) ??
-                      READING_LEADING_OPTIONS[1]!
-                    ).ratio}
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-1">
-                {READING_LEADING_OPTIONS.map((opt) => {
-                  const active = (author || !layout.leading) && readingLeading === opt.key;
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => {
-                        setBookLayout({ leading: null });
-                        applyReadingLeadingToDom(opt.key, true);
-                      }}
-                      className={`min-h-[44px] cursor-pointer border px-0.5 text-[12px] ${
-                        active
-                          ? "border-[var(--accent-vermilion)] bg-[var(--surface-mark-reading)] text-[var(--accent-vermilion-ink)]"
-                          : "border-[var(--border-control)] bg-[var(--bg-sheet)] text-[var(--ink-primary)]"
-                      }`}
-                    >
-                      {readingPaperCopy.leadingLabels[opt.key]}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <LeadingControl
+              mobile
+              preset={readingLeading}
+              override={author ? undefined : layout.leading}
+            />
           </div>
-
           <BookLayoutControls author={author} />
 
           {/* Light / Dark + 5 Reading Papers + 4 Global Page Grounds */}
@@ -1168,6 +1134,7 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
               </div>
             </div>
 
+            <ReadingFontPicker compact />
             <div className="flex flex-col gap-1.5">
               <div className="flex items-baseline justify-between font-[family-name:var(--font-ui)] text-[12px] font-medium">
                 <span className="text-[var(--ink-muted)]">{readingPaperCopy.pageSectionTitle}</span>
@@ -1227,7 +1194,6 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
               </Link>
             ))}
           </nav>
-          <ReadingFontPicker compact />
         </div>
       </PaperDrawer>
       <BackToTopButton />

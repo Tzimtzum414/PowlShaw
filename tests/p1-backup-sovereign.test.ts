@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TABLE_NAMES } from "@powlshaw/contracts";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createMemoryDatabase, migrate, type DatabaseHandle } from "../packages/db/src/index.js";
 import {
   SOVEREIGN_FORMAT,
@@ -418,6 +418,37 @@ describe("sovereign cultural archive (01 §4 R8)", () => {
   describe("against a migrated database", () => {
     let handle: DatabaseHandle;
     let root: string;
+
+    it("propagates other snapshot failures without retrying", async () => {
+      const failure = new Error("SQLITE_ERROR: missing table");
+      const start = vi.spyOn(handle.client, "transaction").mockRejectedValue(failure);
+      try {
+        await expect(dumpDatabase(handle.client)).rejects.toBe(failure);
+        expect(start).toHaveBeenCalledTimes(1);
+      } finally {
+        start.mockRestore();
+      }
+    });
+
+    it("restarts the entire read snapshot after transient SQLITE_BUSY", async () => {
+      const first = await handle.client.transaction("read");
+      vi.spyOn(first, "execute").mockRejectedValueOnce(
+        new Error("SQLITE_BUSY: idle transaction rolled back"),
+      );
+      const rollback = vi.spyOn(first, "rollback");
+      const start = vi.spyOn(handle.client, "transaction").mockResolvedValueOnce(first);
+      try {
+        const dump = await dumpDatabase(handle.client);
+        expect(start.mock.calls).toEqual([["read"], ["read"]]);
+        expect(rollback).toHaveBeenCalledOnce();
+        expect(dump.tables.map((table) => table.name)).toEqual([...TABLE_NAMES]);
+        expect(dump.tables.find((table) => table.name === "users")?.rows).toContainEqual(
+          expect.objectContaining({ id: "u1" }),
+        );
+      } finally {
+        start.mockRestore();
+      }
+    });
 
     beforeAll(async () => {
       handle = await createMemoryDatabase();

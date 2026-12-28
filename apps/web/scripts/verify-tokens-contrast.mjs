@@ -2,6 +2,11 @@ import { readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import {
+  resolveCustomMark,
+  normalizeCustomMarkColor,
+} from "../../../packages/contracts/src/mobile/extra-dim.ts";
+import { localMarkHex } from "../../../packages/reader-core/src/local-marks.ts";
 import postcss from "postcss";
 import culori from "culori/require";
 import {
@@ -26,8 +31,8 @@ const V6_PAPERS = [
   {
     key: "washi",
     day: {
-      page: "#f7f6f3",
-      sheet: "#fefdfb",
+      page: "#f8f4ed",
+      sheet: "#fdf9f2",
       whisper: "#f2efe8",
       ink1: "#1b1a18",
       ink2: "#504d47",
@@ -45,8 +50,8 @@ const V6_PAPERS = [
   {
     key: "porcelain",
     day: {
-      page: "#f4f4f2",
-      sheet: "#fdfdfb",
+      page: "#f8f0e5",
+      sheet: "#fbf3e7",
       whisper: "#f0f0ed",
       ink1: "#1b1b19",
       ink2: "#4f4e4a",
@@ -64,8 +69,8 @@ const V6_PAPERS = [
   {
     key: "dawn",
     day: {
-      page: "#f2f4f4",
-      sheet: "#fbfdfd",
+      page: "#eff4f9",
+      sheet: "#f4f8fc",
       whisper: "#edf1f1",
       ink1: "#191c1d",
       ink2: "#4b5255",
@@ -118,7 +123,7 @@ const READING_SURFACE_PAPERS = {
     },
     {
       key: "warm",
-      sheet: "#faf5ea",
+      sheet: "#fcf7ef",
       whisper: "#f2ebdc",
       ink1: "#221e17",
       ink2: "#52493d",
@@ -131,7 +136,7 @@ const READING_SURFACE_PAPERS = {
     },
     {
       key: "sage",
-      sheet: "#eff6f1",
+      sheet: "#eff8f1",
       whisper: "#e4efe7",
       ink1: "#19231d",
       ink2: "#44534a",
@@ -144,7 +149,7 @@ const READING_SURFACE_PAPERS = {
     },
     {
       key: "mist",
-      sheet: "#f1f2f3",
+      sheet: "#f2f4f7",
       whisper: "#e7e9eb",
       ink1: "#1c1e1e",
       ink2: "#4c5050",
@@ -157,7 +162,7 @@ const READING_SURFACE_PAPERS = {
     },
     {
       key: "sepia",
-      sheet: "#f5eee0",
+      sheet: "#fbf2dc",
       whisper: "#ece2cf",
       ink1: "#272017",
       ink2: "#524536",
@@ -1088,6 +1093,48 @@ export async function verifyTokensContrast() {
     }
   };
 
+  // Guard against nearly identical sheets even when every foreground still passes WCAG.
+  for (const papers of [V6_PAPERS.map((p) => p.day), READING_SURFACE_PAPERS.day]) {
+    for (const [index, paper] of papers.entries()) {
+      const a = toOklab(paper.sheet);
+      for (const other of papers.slice(index + 1)) {
+        const b = toOklab(other.sheet);
+        if (Math.hypot(a.l - b.l, a.a - b.a, a.b - b.b) < 0.01)
+          issues.push("Day sheets too close: " + paper.sheet + " / " + other.sheet);
+      }
+    }
+  }
+  let webMarkChecks = 0;
+  const checkWebMarks = (paper, label, dark, tokens) => {
+    const strength = parseFloat(tokens["--local-mark-strength"]);
+    if (!Number.isFinite(strength)) issues.push(label + " missing local mark strength");
+    const presets = ["red", "green", "yellow", "blue"].map((color) =>
+      localMarkHex({ start: 0, end: 1, color }, dark),
+    );
+    for (const color of [
+      ...presets,
+      "#ffffff",
+      "#000000",
+      "#ff0000",
+      "#00ff00",
+      "#0000ff",
+      "#ffff00",
+      "#00ffff",
+      "#ff00ff",
+      paper.sheet,
+      paper.ink1,
+      paper.ink2,
+    ]) {
+      const { fill, stroke } = resolveCustomMark(normalizeCustomMarkColor(color), paper, strength);
+      const name = label + " mark " + color;
+      runContrast(name + " body", wcagContrast(paper.ink1, fill), 4.5);
+      runContrast(name + " quote", wcagContrast(paper.ink2, fill), 4.5);
+      runContrast(name + " underline", wcagContrast(stroke, fill), 3);
+      runContrast(name + " edge", wcagContrast(stroke, paper.sheet), 3);
+      webMarkChecks += 4;
+    }
+  };
+
   for (const p of V6_PAPERS) {
     const paperSelector = p.key === "washi" ? "" : `[data-paper="${p.key}"]`;
     const day = { ...rules.get(":root"), ...rules.get(":root" + paperSelector) };
@@ -1169,6 +1216,10 @@ export async function verifyTokensContrast() {
       const tokens = dark ? night : day;
       const label = p.key + " " + theme;
       checkMobileInterface(mobile, tokens, label, dark);
+      if (dark && p.key === "gallery") {
+        checkWebMarks(palette, label, true, tokens);
+        checkWebMarks({ ...palette, sheet: palette.page }, label + " page", true, tokens);
+      }
       checkPalette(
         tokens,
         {
@@ -1442,7 +1493,11 @@ export async function verifyTokensContrast() {
       const tokens = { ...rules.get(root + target), ...rules.get(specific) };
       const label = "reading " + mode + " " + rp.key;
       checkPalette(tokens, rp, label, issues);
-      checkMobileReading(mobile, rp, label, isNight, issues);
+      checkWebMarks(rp, label, isNight, { ...rules.get(":root"), ...tokens });
+      // Capacitor V2 still uses the original reading sheets.
+      const mobileDay = { warm: "#faf5ea", sage: "#eff6f1", mist: "#f1f2f3", sepia: "#f5eee0" };
+      const mobilePaper = !isNight && mobileDay[rp.key] ? { ...rp, sheet: mobileDay[rp.key] } : rp;
+      checkMobileReading(mobile, mobilePaper, label, isNight, issues);
       checkMarks(tokens, label);
       if (isNight) checkPanel(tokens, label);
       runContrast(label + " chapter-end hover", wcagContrast(rp.sheet, rp.redText), 4.5);
@@ -1640,7 +1695,8 @@ export async function verifyTokensContrast() {
   );
   const totalAssertions = legacyAssertions + v3.assertions;
   if (
-    contrastChecks < 1118 ||
+    contrastChecks - webMarkChecks < 1142 ||
+    webMarkChecks !== 720 ||
     mobileGroups !== 404 ||
     matrixAssertions !== 1732 ||
     running.assertions !== 20 ||
@@ -1666,6 +1722,7 @@ export async function verifyTokensContrast() {
     modesPerPaper: 2,
     surfacesPerMode: 3,
     webContrastChecks: contrastChecks,
+    webMarkChecks,
     contrastChecks: totalContrast + v3.assertions,
     mobileGroups,
     matrixAssertions,

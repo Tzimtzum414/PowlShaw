@@ -40,10 +40,11 @@ export type EffectiveTheme = "light" | "dark";
 export const READING_LEADING_OPTIONS: readonly {
   readonly key: ReadingLeadingKey;
   readonly ratio: string;
+  readonly mobileRatio: string;
 }[] = [
-  { key: "compact", ratio: "1.68" },
-  { key: "normal", ratio: "1.92" },
-  { key: "relaxed", ratio: "2.16" },
+  { key: "compact", ratio: "1.68", mobileRatio: "1.62" },
+  { key: "normal", ratio: "1.92", mobileRatio: "1.78" },
+  { key: "relaxed", ratio: "2.16", mobileRatio: "2.02" },
 ];
 
 export const APPEARANCE_EVENT = "ps-appearance-change";
@@ -79,10 +80,10 @@ export interface ReadingPaperOption<K extends string = string> {
 
 export const READING_DAY_PAPER_OPTIONS: readonly ReadingPaperOption<ReadingDayPaperKey>[] = [
   { key: "default", sheetHex: "#FFFFFF", inkHex: "#1B1A18", lineHex: "#716D65" },
-  { key: "warm", sheetHex: "#FAF5EA", inkHex: "#221E17", lineHex: "#6A6052" },
-  { key: "sage", sheetHex: "#EFF6F1", inkHex: "#19231D", lineHex: "#5B6C62" },
-  { key: "mist", sheetHex: "#F1F2F3", inkHex: "#1C1E1E", lineHex: "#636767" },
-  { key: "sepia", sheetHex: "#F5EEE0", inkHex: "#272017", lineHex: "#665847" },
+  { key: "warm", sheetHex: "#FCF7EF", inkHex: "#221E17", lineHex: "#6A6052" },
+  { key: "sage", sheetHex: "#EFF8F1", inkHex: "#19231D", lineHex: "#5B6C62" },
+  { key: "mist", sheetHex: "#F2F4F7", inkHex: "#1C1E1E", lineHex: "#636767" },
+  { key: "sepia", sheetHex: "#FBF2DC", inkHex: "#272017", lineHex: "#665847" },
 ];
 
 export const READING_NIGHT_PAPER_OPTIONS: readonly ReadingPaperOption<ReadingNightPaperKey>[] = [
@@ -109,21 +110,21 @@ export const V6_PAPERS: readonly V6PaperOption[] = [
     key: "washi",
     label: "paperWashi",
     darkLabel: "paperWashiDark",
-    dayHex: "#F7F6F3",
+    dayHex: "#F8F4ED",
     nightHex: "#161412",
   },
   {
     key: "porcelain",
     label: "paperPorcelain",
     darkLabel: "paperPorcelainDark",
-    dayHex: "#F4F4F2",
+    dayHex: "#F8F0E5",
     nightHex: "#141517",
   },
   {
     key: "dawn",
     label: "paperDawn",
     darkLabel: "paperDawnDark",
-    dayHex: "#F2F4F4",
+    dayHex: "#EFF4F9",
     nightHex: "#10151A",
   },
   {

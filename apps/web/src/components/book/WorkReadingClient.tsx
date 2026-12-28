@@ -591,6 +591,8 @@ export function WorkReadingClient({
     [view.attachments],
   );
 
+  // The viewer key includes chapter and account, never a revision or a layout preset.
+  const markScope = isLoggedIn && !viewerAccountScope ? null : viewerKey;
   const effectivePreset = effectiveStandardPaper ? "classic_book" : view.work.layoutPreset;
   const shouldInjectWorkskinCss = !effectiveStandardPaper && view.compiledScopedCss.length > 0;
   // Sol P0 #6: wrap author workskin CSS in lower-priority `@layer workskin` so unlayered system
@@ -1030,7 +1032,7 @@ export function WorkReadingClient({
       {view.reading.contentHtml.trim().length > 0 ? (
         <SelectionFloatBar
           key={"selection:" + viewerKey}
-          markScope={isLoggedIn && !viewerAccountScope ? null : viewerKey}
+          markScope={markScope}
           revision={view.reading.contentHtml}
           proseRef={proseRef}
           enabled={true}

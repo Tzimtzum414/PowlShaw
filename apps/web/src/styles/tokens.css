@@ -79,7 +79,7 @@
   --z-pull-pill: 150;
   --z-toast: 160;
   --z-nav-progress: 170;
-  --reading-guide: color-mix(in oklab, var(--ink-primary) 5%, transparent);
+  --reading-guide: var(--ink-muted);
   --local-mark-strength: 16%;
   --reading-leading: 1.92;
   --reading-leading-mobile: 1.78;
@@ -89,8 +89,8 @@
 
 :root {
   /* 5. Day · Paper 1 Default: Washi 宣白月晕 (`02 §3.1`, S3-A airy soft paper white) */
-  --bg-page: #f7f6f3;
-  --bg-sheet: #fefdfb;
+  --bg-page: #f8f4ed;
+  --bg-sheet: #fdf9f2;
   --bg-whisper: #f2efe8;
   --bg-editorial: var(--bg-page);
   --bg-book-page: var(--bg-sheet);
@@ -241,10 +241,10 @@
   color-scheme: light;
 }
 
-/* Day · Paper 2: Porcelain 冷素瓷白 (`02 §3.1`, S3-A) */
+/* Day · Paper 2: Porcelain 浅米 (`02 §3.1`, S3-A) */
 :root[data-paper="porcelain"] {
-  --bg-page: #f4f4f2;
-  --bg-sheet: #fdfdfb;
+  --bg-page: #f8f0e5;
+  --bg-sheet: #fbf3e7;
   --bg-whisper: #f0f0ed;
   --ink-primary: #1b1b19;
   --ink-secondary: #4f4e4a;
@@ -253,8 +253,8 @@
 
 /* Day · Paper 3: Dawn 破晓玉白 (`02 §3.1`, S3-A) */
 :root[data-paper="dawn"] {
-  --bg-page: #f2f4f4;
-  --bg-sheet: #fbfdfd;
+  --bg-page: #eff4f9;
+  --bg-sheet: #f4f8fc;
   --bg-whisper: #edf1f1;
   --ink-primary: #191c1d;
   --ink-secondary: #4b5255;
@@ -643,7 +643,7 @@
 }
 
 :root[data-theme="light"][data-reading-paper-day="warm"] [data-reading-surface="true"] {
-  --bg-sheet: #faf5ea;
+  --bg-sheet: #fcf7ef;
   --bg-whisper: #f2ebdc;
   --ink-primary: #221e17;
   --ink-secondary: #52493d;
@@ -657,7 +657,7 @@
 }
 
 :root[data-theme="light"][data-reading-paper-day="sage"] [data-reading-surface="true"] {
-  --bg-sheet: #eff6f1;
+  --bg-sheet: #eff8f1;
   --bg-whisper: #e4efe7;
   --ink-primary: #19231d;
   --ink-secondary: #44534a;
@@ -671,7 +671,7 @@
 }
 
 :root[data-theme="light"][data-reading-paper-day="mist"] [data-reading-surface="true"] {
-  --bg-sheet: #f1f2f3;
+  --bg-sheet: #f2f4f7;
   --bg-whisper: #e7e9eb;
   --ink-primary: #1c1e1e;
   --ink-secondary: #4c5050;
@@ -685,7 +685,7 @@
 }
 
 :root[data-theme="light"][data-reading-paper-day="sepia"] [data-reading-surface="true"] {
-  --bg-sheet: #f5eee0;
+  --bg-sheet: #fbf2dc;
   --bg-whisper: #ece2cf;
   --ink-primary: #272017;
   --ink-secondary: #524536;
@@ -748,7 +748,7 @@
   }
 
   :root:not([data-theme="dark"])[data-reading-paper-day="warm"] [data-reading-surface="true"] {
-    --bg-sheet: #faf5ea;
+    --bg-sheet: #fcf7ef;
     --bg-whisper: #f2ebdc;
     --ink-primary: #221e17;
     --ink-secondary: #52493d;
@@ -762,7 +762,7 @@
   }
 
   :root:not([data-theme="dark"])[data-reading-paper-day="sage"] [data-reading-surface="true"] {
-    --bg-sheet: #eff6f1;
+    --bg-sheet: #eff8f1;
     --bg-whisper: #e4efe7;
     --ink-primary: #19231d;
     --ink-secondary: #44534a;
@@ -776,7 +776,7 @@
   }
 
   :root:not([data-theme="dark"])[data-reading-paper-day="mist"] [data-reading-surface="true"] {
-    --bg-sheet: #f1f2f3;
+    --bg-sheet: #f2f4f7;
     --bg-whisper: #e7e9eb;
     --ink-primary: #1c1e1e;
     --ink-secondary: #4c5050;
@@ -790,7 +790,7 @@
   }
 
   :root:not([data-theme="dark"])[data-reading-paper-day="sepia"] [data-reading-surface="true"] {
-    --bg-sheet: #f5eee0;
+    --bg-sheet: #fbf2dc;
     --bg-whisper: #ece2cf;
     --ink-primary: #272017;
     --ink-secondary: #524536;
@@ -1215,6 +1215,6 @@
 
 :root[data-theme] [data-reading-surface="true"],
 :root:not([data-theme]) [data-reading-surface="true"] {
-  --reading-guide: color-mix(in oklab, var(--ink-primary) 5%, transparent);
+  --reading-guide: var(--ink-muted);
   --sel-bg: color-mix(in oklab, #a5adba 32%, transparent);
 }

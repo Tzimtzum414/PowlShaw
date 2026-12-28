@@ -308,6 +308,11 @@ export function ReadingRoomClient({
   const { book, viewerEnrollment, tocChapters, currentChapter, bubbles, coReaderOptions } =
     workbench;
 
+  // Keep the storage scope stable across HTML revisions, but reset live selections on account changes.
+  const markScope = accountScope
+    ? JSON.stringify(["reading", accountScope, book.slug, currentChapter.chapterIndex])
+    : null;
+
   const reboundParagraphByBubbleRef = useMemo(() => {
     const map = new Map<string, number>();
     if (rebound) {
@@ -1466,12 +1471,8 @@ export function ReadingRoomClient({
 
       {/* Top-Layer `popover="manual"` Safe-Area Floating Selection Bar */}
       <SelectionFloatBar
-        key={currentChapter.chapterIndex}
-        markScope={
-          accountScope
-            ? JSON.stringify(["reading", accountScope, book.slug, currentChapter.chapterIndex])
-            : null
-        }
+        key={markScope ?? currentChapter.chapterIndex}
+        markScope={markScope}
         revision={currentChapter.sanitizedHtml}
         proseRef={proseRef}
         enabled={!isRetiredChapter}

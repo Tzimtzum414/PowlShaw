@@ -41,11 +41,11 @@ export function parseBookLayout(raw: string) {
     gutter: number(data?.gutter, 8, 64),
     gap: number(data?.gap, 0, 3),
     leading: number(data?.leading, 1.2, 3),
-    guide: data?.guide !== false,
+    guide: data?.guide === true,
     turn: data?.turn === true,
   };
 }
-const defaults = { width: null, gutter: null, gap: null, leading: null, guide: true, turn: false };
+const defaults = { width: null, gutter: null, gap: null, leading: null, guide: false, turn: false };
 export function useBookLayout() {
   return parseBookLayout(useSyncExternalStore(subscribe, read, server));
 }
@@ -67,6 +67,9 @@ export function useBookGestures(turn: boolean, guide: boolean, path: string) {
     let current: HTMLElement | null = null;
     let timer = 0;
     const prose = ".ps-reading-chapter-prose, .ps-work-body";
+    const imageFlow = prose + ", .ps-long-gallery-flow";
+    let pendingTap = 0;
+    const cancelTap = () => window.clearTimeout(pendingTap);
     const busy = () =>
       !!document.querySelector(
         'dialog[open], [aria-modal="true"]:not([hidden]), [data-selection-float-bar][data-open="true"]',
@@ -124,6 +127,7 @@ export function useBookGestures(turn: boolean, guide: boolean, path: string) {
       page(e.key === "ArrowRight" ? 1 : -1);
     }
     function tapImage(e: MouseEvent) {
+      cancelTap();
       const image = e.target;
       if (
         !turn ||
@@ -135,15 +139,20 @@ export function useBookGestures(turn: boolean, guide: boolean, path: string) {
         e.altKey ||
         e.shiftKey ||
         !(image instanceof HTMLImageElement) ||
-        !image.closest(prose) ||
-        image.closest('a,button,[role="button"],[contenteditable],.ps-block-heimu,.ps-heimu') ||
+        !image.closest(imageFlow) ||
+        image.closest(
+          'a,button,label,input,select,textarea,summary,[role="button"],[role="link"],[contenteditable],.ps-block-heimu,.ps-heimu',
+        ) ||
         busy()
       )
         return;
       const rect = image.getBoundingClientRect();
       if (rect.width < 88) return;
       const x = (e.clientX - rect.left) / rect.width;
-      if (x < 0.28 || x > 0.72) page(x < 0.28 ? -1 : 1);
+      if (x >= 0.28 && x <= 0.72) return;
+      pendingTap = window.setTimeout(() => {
+        if (image.isConnected && !busy()) page(x < 0.28 ? -1 : 1);
+      }, 220);
     }
     let start: Touch | null = null;
     function begin(e: TouchEvent) {
@@ -168,23 +177,28 @@ export function useBookGestures(turn: boolean, guide: boolean, path: string) {
       if (Math.abs(dx) > Math.max(48, Math.abs(to.clientY - from.clientY) * 1.5))
         page(dx < 0 ? 1 : -1);
     }
+    window.addEventListener("pointerdown", cancelTap, true);
     window.addEventListener("click", tapImage);
     window.addEventListener("keydown", keyboard);
     window.addEventListener("touchstart", begin, { passive: true });
     window.addEventListener("touchend", end, { passive: true });
     window.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule);
+    document.addEventListener("toggle", schedule, true);
     document.addEventListener("selectionchange", schedule);
     schedule();
     return () => {
       clearTimeout(timer);
       current?.removeAttribute("data-reading-current");
+      cancelTap();
+      window.removeEventListener("pointerdown", cancelTap, true);
       window.removeEventListener("click", tapImage);
       window.removeEventListener("keydown", keyboard);
       window.removeEventListener("touchstart", begin);
       window.removeEventListener("touchend", end);
       window.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
+      document.removeEventListener("toggle", schedule, true);
       document.removeEventListener("selectionchange", schedule);
     };
   }, [turn, guide, path]);

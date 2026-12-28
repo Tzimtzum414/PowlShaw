@@ -12,6 +12,25 @@ import {
 } from "@/lib/ui/bubble-anchors";
 
 import { attachLocalMarks, markSwatches } from "@powlshaw/reader-core";
+// Production CSS may shorten #ffffff to #fff. The solver needs six-digit sRGB.
+function markTheme(root: HTMLElement) {
+  const style = getComputedStyle(root);
+  const hex = (key: string) =>
+    style
+      .getPropertyValue(key)
+      .trim()
+      .replace(/^#([a-f0-9])([a-f0-9])([a-f0-9])$/i, "#$1$1$2$2$3$3");
+  const sheet = hex("--bg-sheet");
+  const dark = parseInt(sheet.slice(1, 3), 16) < 128;
+  return {
+    sheet,
+    dark,
+    ink1: hex("--ink-primary"),
+    ink2: hex("--ink-secondary"),
+    strength: parseFloat(style.getPropertyValue("--local-mark-strength")) || (dark ? 10 : 16),
+  };
+}
+
 export interface SelectionFloatBarProps {
   readonly markScope?: string | null;
   readonly revision?: string;
@@ -73,7 +92,7 @@ export function SelectionFloatBar({
   useEffect(() => {
     const root = proseRef.current;
     if (!enabled || !markScope || !root) return;
-    const marks = attachLocalMarks(root, markScope);
+    const marks = attachLocalMarks(root, markScope, () => markTheme(root));
     store.current = marks;
     return () => {
       marks?.dispose();
@@ -81,7 +100,7 @@ export function SelectionFloatBar({
       selectionRange.current = null;
     };
   }, [enabled, markScope, proseRef, revision]);
-  function paint(color: string | null) {
+  function paint(color: string | { customColor: string } | null) {
     const range = selectionRange.current;
     if (!range || !store.current?.save(range, color)) {
       setFailed(true);
@@ -283,19 +302,39 @@ export function SelectionFloatBar({
   useEffect(() => {
     const el = barRef.current;
     if (!el || !shouldShow) return;
+    const viewport = window.visualViewport;
     const place = () => {
       const rect = selectionRange.current?.getBoundingClientRect();
       if (!rect) return;
-      el.dataset.above = String(
-        rect.bottom > innerHeight - el.offsetHeight - 96 && rect.top > el.offsetHeight + 32,
-      );
+      const top = viewport?.offsetTop ?? 0;
+      const height = viewport?.height ?? window.innerHeight;
+      const width = viewport?.width ?? window.innerWidth;
+      const bottom = top + height;
+      const header =
+        document.querySelector(".ps-book-sticky-shell")?.getBoundingClientRect().bottom ?? 0;
+      const upper = Math.max(top, header);
+      el.style.setProperty("--selection-top", upper + "px");
+      el.style.setProperty("--selection-bottom", Math.max(0, window.innerHeight - bottom) + "px");
+      el.style.setProperty("--selection-center", (viewport?.offsetLeft ?? 0) + width / 2 + "px");
+      el.style.setProperty("--selection-width", width + "px");
+      el.style.setProperty("--selection-height", height + "px");
+      const above = rect.top - upper;
+      const below = bottom - rect.bottom;
+      el.dataset.above = String(below < el.offsetHeight + 96 && above > below);
     };
     place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    viewport?.addEventListener("resize", place);
+    viewport?.addEventListener("scroll", place);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, { passive: true });
     return () => {
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place);
+      observer.disconnect();
+      viewport?.removeEventListener("resize", place);
+      viewport?.removeEventListener("scroll", place);
       delete el.dataset.above;
     };
   }, [activeCapture, shouldShow, palette]);
@@ -336,9 +375,9 @@ export function SelectionFloatBar({
       return;
     }
     const getButtons = () =>
-      Array.from(bar.querySelectorAll<HTMLButtonElement>("button:not([disabled])")).filter(
-        (btn) => btn.getClientRects().length > 0,
-      );
+      Array.from(
+        bar.querySelectorAll<HTMLElement>("button:not([disabled]), input[type=color]"),
+      ).filter((btn) => btn.getClientRects().length > 0);
     const syncInitial = () => {
       const buttons = getButtons();
       if (buttons.length === 0) return;
@@ -405,11 +444,11 @@ export function SelectionFloatBar({
       data-open={shouldShow ? "true" : "false"}
       onPointerDown={(e) => {
         pointerDownInBarRef.current = true;
-        e.preventDefault();
+        if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
       }}
       onMouseDown={(e) => {
         pointerDownInBarRef.current = true;
-        e.preventDefault();
+        if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
       }}
       className="ps-selection-float-bar font-[family-name:var(--font-ui)] text-[12px] font-medium"
     >
@@ -443,18 +482,23 @@ export function SelectionFloatBar({
                       type="button"
                       key={key}
                       aria-label={copy.markColors[key as keyof typeof markSwatches]}
-                      onClick={() => paint(color)}
+                      onClick={() => paint(key === "gray" ? "blue" : key)}
                     >
                       <span style={{ backgroundColor: color }} />
                     </button>
                   ))}
-                  <input
-                    type="color"
-                    aria-label={copy.markCustom}
-                    value={custom}
-                    onChange={(e) => setCustom(e.currentTarget.value)}
-                  />
-                  <button type="button" onClick={() => paint(custom)}>
+                  <label className="ps-mark-custom">
+                    <span aria-hidden="true" style={{ backgroundColor: custom }}>
+                      +
+                    </span>
+                    <input
+                      type="color"
+                      aria-label={copy.markCustom}
+                      value={custom}
+                      onChange={(e) => setCustom(e.currentTarget.value)}
+                    />
+                  </label>
+                  <button type="button" onClick={() => paint({ customColor: custom })}>
                     {copy.markApply}
                   </button>
                   <button type="button" onClick={() => paint(null)} aria-label={copy.markRemove}>

@@ -260,7 +260,7 @@ export function SearchModal({ open, onClose }: Readonly<SearchModalProps>) {
             handleClose();
             router.push(searchHref);
           }}
-          className="flex items-center gap-2 border-b border-[var(--border-control)] focus-within:border-b-2 focus-within:border-[var(--ink-primary)]"
+          className="flex items-center gap-2 border-b border-[var(--border-control)] focus-within:border-[var(--ink-primary)] focus-within:shadow-[inset_0_-1px_var(--ink-primary)]"
         >
           <Icon name="search" size={16} className="text-[var(--ink-muted)]" />
           <input
@@ -277,8 +277,21 @@ export function SearchModal({ open, onClose }: Readonly<SearchModalProps>) {
             onKeyDown={handleKeyDown}
             placeholder={modalCopy.inputPlaceholder}
             aria-label={modalCopy.dialogTitle}
-            className="ps-search-modal-input min-h-[44px] w-full border-0 bg-transparent px-0 py-1.5 font-[family-name:var(--font-body-serif)] text-[16px] text-[var(--ink-primary)] focus:outline-none sm:text-[0.95rem]"
+            className="ps-search-modal-input min-h-[44px] min-w-0 flex-1 border-0 bg-transparent px-0 py-1.5 font-[family-name:var(--font-body-serif)] text-[16px] text-[var(--ink-primary)] focus:outline-none sm:text-[0.95rem]"
           />
+          {query && (
+            <button
+              type="button"
+              aria-label={catalog.empty.searchClearAction}
+              className="grid size-[44px] shrink-0 place-items-center text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              onClick={() => {
+                handleQueryChange("");
+                inputRef.current?.focus({ preventScroll: true });
+              }}
+            >
+              <Icon name="x" size={16} />
+            </button>
+          )}
         </form>
 
         {/* Delayed pure-typography loading indicator (zero spinner) */}

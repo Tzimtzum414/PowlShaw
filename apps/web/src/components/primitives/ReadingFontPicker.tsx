@@ -152,11 +152,24 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
     try {
       const list = await queryInstalledLocalFonts();
       setInstalledFonts(list);
-      if (list.length === 0) {
-        setInstalledError(readingPaperCopy.readingFontInstalledDenied);
+      if (!list.length) {
+        // Some browsers resolve to [] even when the user declined access.
+        const permission = await navigator.permissions
+          ?.query({ name: "local-fonts" as PermissionName })
+          .catch(() => null);
+        setInstalledError(
+          permission?.state === "denied"
+            ? readingPaperCopy.readingFontInstalledDenied
+            : readingPaperCopy.readingFontInstalledNone,
+        );
       }
-    } catch {
-      setInstalledError(readingPaperCopy.readingFontInstalledDenied);
+    } catch (error) {
+      const denied = error instanceof Error && error.name === "NotAllowedError";
+      setInstalledError(
+        denied
+          ? readingPaperCopy.readingFontInstalledDenied
+          : readingPaperCopy.readingFontInstalledFailed,
+      );
     } finally {
       setInstalledLoading(false);
     }
@@ -285,13 +298,11 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
       </div>
 
       {/* Device-Local Custom Fonts (IndexedDB, zero upload) */}
-      <div className="space-y-1.5 border-t border-dashed border-[var(--border-hair)] pt-2">
-        <div className="flex items-center justify-between gap-2 text-[var(--ink-muted)]">
-          <span>{readingPaperCopy.readingFontCustomSectionTitle}</span>
-          <span className="font-[family-name:var(--font-mono)] text-[11px] tabular-nums">
-            {customFonts.length}/{MAX_CUSTOM_READING_FONTS}
-          </span>
-        </div>
+      <details className="border-t border-dashed border-[var(--border-hair)]">
+        <summary className="min-h-[36px] cursor-pointer leading-[36px] text-[var(--ink-secondary)] [@media(pointer:coarse)]:leading-[44px]">
+          {readingPaperCopy.readingFontCustomSectionTitle} · {customFonts.length}/
+          {MAX_CUSTOM_READING_FONTS}
+        </summary>
 
         {customFonts.length > 0 ? (
           <div className="flex flex-col gap-1">
@@ -383,7 +394,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
         </p>
 
         {feedback ? <StatusNotice variant={feedback.variant}>{feedback.text}</StatusNotice> : null}
-      </div>
+      </details>
 
       {/* Desktop Chromium Installed OS Font Picker Dialog */}
       {supportsLocalFonts ? (
