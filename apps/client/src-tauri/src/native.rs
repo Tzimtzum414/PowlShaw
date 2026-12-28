@@ -263,16 +263,93 @@ pub(crate) fn pending_oauth_metadata(p: &ps_db::Partition) -> Result<Option<V>> 
     Ok(Some(json!({"nonce": nonce, "expiresAtMs": expires_at_ms})))
 }
 
+fn valid_external_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '<' | '>'))
+        && (url.starts_with("https://powlshaw.com/")
+            || url.starts_with("https://github.com/Tzimtzum414/PowlShaw/")
+            || url.starts_with("https://accounts.google.com/o/oauth2/"))
+}
+
+#[cfg(target_os = "windows")]
+fn encode_wide_z(value: &str) -> Result<Vec<u16>> {
+    ensure!(!value.contains('\0'));
+    Ok(value.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+#[cfg(target_os = "windows")]
+fn build_shell_execute_info(
+    verb: &[u16],
+    target: &[u16],
+) -> windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW {
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: target.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_external_url_windows_with<F>(url: &str, launch: F) -> Result<()>
+where
+    F: FnOnce(&mut windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW) -> Result<()>,
+{
+    let verb = encode_wide_z("open")?;
+    let target = encode_wide_z(url)?;
+    let mut info = build_shell_execute_info(&verb, &target);
+    launch(&mut info)
+}
+
+#[cfg(target_os = "windows")]
+fn open_external_url_windows(url: &str) -> Result<()> {
+    use windows_sys::Win32::Foundation::{GetLastError, S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteExW;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Paired with a successful CoInitializeEx on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    // SAFETY: ShellExecuteExW may activate COM shell handlers; initialize STA on this
+    // blocking worker thread and pass SEE_MASK_NOASYNC before CoUninitialize runs.
+    let com = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let _com_guard = ComGuard(com == S_OK || com == S_FALSE);
+
+    open_external_url_windows_with(url, |info| {
+        // SAFETY: `info.lpVerb` and `info.lpFile` point to NUL-terminated UTF-16 buffers
+        // kept alive in `open_external_url_windows_with` for the duration of the call.
+        let ok = unsafe { ShellExecuteExW(info) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            anyhow::bail!("shell_execute_failed:{code}");
+        }
+        Ok(())
+    })
+}
+
 pub fn open_external_url(app: &AppHandle, url: &str) -> Result<V> {
-    ensure!(
-        url.starts_with("https://")
-            && !url.chars().any(|c| c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '\'' | '"' | '<' | '>'))
-            && (url.starts_with("https://powlshaw.com/")
-                || url.starts_with("https://github.com/Tzimtzum414/PowlShaw/")
-                || url.starts_with("https://accounts.google.com/o/oauth2/"))
-    );
+    ensure!(valid_external_url(url));
     #[cfg(not(mobile))]
     let _ = app;
     #[cfg(mobile)]
@@ -280,9 +357,7 @@ pub fn open_external_url(app: &AppHandle, url: &str) -> Result<V> {
         call(app, "openUrl", json!({"key": url}))
     }
     #[cfg(target_os = "windows")]
-    std::process::Command::new("explorer.exe")
-        .arg(url)
-        .spawn()?;
+    open_external_url_windows(url)?;
     #[cfg(target_os = "macos")]
     std::process::Command::new("open").arg(url).spawn()?;
     #[cfg(target_os = "linux")]
@@ -1738,6 +1813,89 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(asset, relative);
+        Ok(())
+    }
+
+    #[test]
+    fn external_url_validation_accepts_long_google_oauth_url_and_blocks_unsafe_input() {
+        let oauth = concat!(
+            "https://accounts.google.com/o/oauth2/v2/auth?",
+            "client_id=123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com",
+            "&redirect_uri=https%3A%2F%2Fpowlshaw.com%2Fapi%2Fmobile%2Fbyos%2Fgdrive%2Fcallback",
+            "&response_type=code",
+            "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file",
+            "&access_type=offline&prompt=consent",
+            "&code_challenge=0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
+            "&code_challenge_method=S256",
+            "&state=v1.0123456789abcdef0123456789abcdef.aHR0cDovLzEyNy4wLjAuMTo1NDMyMS9vYXV0aC9nZHJpdmU"
+        );
+        assert!(oauth.len() > 450);
+        assert!(valid_external_url(oauth));
+        assert!(valid_external_url("https://powlshaw.com/changelog"));
+        assert!(valid_external_url(
+            "https://github.com/Tzimtzum414/PowlShaw/releases"
+        ));
+        assert!(!valid_external_url(
+            "http://accounts.google.com/o/oauth2/v2/auth"
+        ));
+        assert!(!valid_external_url("https://evil.example/o/oauth2/v2/auth"));
+        assert!(!valid_external_url(&format!("{oauth} extra")));
+        assert!(!valid_external_url(&format!("{oauth}\0")));
+        assert!(!valid_external_url(&format!("{oauth}\"")));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_external_url_uses_shellexecute_for_long_oauth_urls_and_reports_failures()
+    -> Result<()> {
+        use windows_sys::Win32::UI::Shell::{
+            SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        unsafe fn wide_to_string(ptr: *const u16) -> Result<String> {
+            assert!(!ptr.is_null());
+            let mut len = 0;
+            while unsafe { *ptr.add(len) } != 0 {
+                len += 1;
+            }
+            Ok(String::from_utf16(unsafe {
+                std::slice::from_raw_parts(ptr, len)
+            })?)
+        }
+
+        let oauth = concat!(
+            "https://accounts.google.com/o/oauth2/v2/auth?",
+            "client_id=123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com",
+            "&redirect_uri=https%3A%2F%2Fpowlshaw.com%2Fapi%2Fmobile%2Fbyos%2Fgdrive%2Fcallback",
+            "&response_type=code",
+            "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file",
+            "&access_type=offline&prompt=consent",
+            "&code_challenge=0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
+            "&code_challenge_method=S256",
+            "&state=v1.0123456789abcdef0123456789abcdef.aHR0cDovLzEyNy4wLjAuMTo1NDMyMS9vYXV0aC9nZHJpdmU"
+        );
+        assert!(oauth.len() > 450);
+        assert!(encode_wide_z("bad\0url").is_err());
+
+        let mut seen = false;
+        open_external_url_windows_with(oauth, |info| {
+            seen = true;
+            assert_eq!(info.cbSize, std::mem::size_of::<SHELLEXECUTEINFOW>() as u32);
+            assert_eq!(info.fMask, SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI);
+            assert_eq!(info.nShow, SW_SHOWNORMAL);
+            assert!(info.lpParameters.is_null());
+            assert!(info.lpDirectory.is_null());
+            assert_eq!(unsafe { wide_to_string(info.lpVerb)? }, "open");
+            assert_eq!(unsafe { wide_to_string(info.lpFile)? }, oauth);
+            Ok(())
+        })?;
+        assert!(seen);
+
+        let err =
+            open_external_url_windows_with(oauth, |_| anyhow::bail!("shell_execute_failed:1155"))
+                .unwrap_err();
+        assert_eq!(err.to_string(), "shell_execute_failed:1155");
         Ok(())
     }
 }
