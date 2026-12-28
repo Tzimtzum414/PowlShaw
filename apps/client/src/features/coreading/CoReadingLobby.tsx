@@ -12,7 +12,13 @@ import {
   readingPercent,
   shelfBookFor,
 } from "./CoReadingBook";
-import { LoadingPlate, readingPrimary, readingTag, readingWish } from "./CommunityControls";
+import {
+  control,
+  LoadingPlate,
+  readingPrimary,
+  readingTag,
+  readingWish,
+} from "./CommunityControls";
 
 // Cards can sit open for a long time. WishAction reads only the key until
 // selection, so fix the timestamp when the provider first uses the record.
@@ -43,58 +49,70 @@ export function CoReadingLobby({
     .filter(({ book, shelf }) => book.status !== "taken_down" && !shelf?.coReadingTakenDown);
   const current = books.find(({ book }) => book.id === bookId)?.book;
   if (bookId !== null && !current) setBookId(null);
-  if (!books.length) {
-    if (loading) return <LoadingPlate>正在加载共读书目…</LoadingPlate>;
-    if (failed) return null;
+  const sections = [
+    {
+      status: "active",
+      group: books.filter(
+        ({ book }) => book.status === "active" || (book.status as string) === "recruiting",
+      ),
+    },
+    { status: "concluded", group: books.filter(({ book }) => book.status === "concluded") },
+  ].filter(({ group }) => group.length > 0);
+
+  if (!sections.length && loading) return <LoadingPlate>正在加载共读书目…</LoadingPlate>;
+  if (!sections.length && failed) return null;
+
+  const launch = view.onOpenSubmitBook ? (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      className={sections.length ? "ps-bracket-btn ps-bracket-btn--compact" : "ps-bracket-btn"}
+      onClick={() => (view.isLoggedIn ? view.onOpenSubmitBook?.() : view.onRequireLogin())}
+    >
+      <Icon name="book-marked" size={16} />
+      发起共读
+    </button>
+  ) : null;
+
+  if (!sections.length) {
+    const refreshBtn = (
+      <button type="button" className={control} onClick={refresh}>
+        刷新书目
+      </button>
+    );
+    const loginBtn = (
+      <button type="button" className={readingPrimary} onClick={view.onRequireLogin}>
+        登录破晓账号
+      </button>
+    );
     return (
       <EmptyPlate
         title="暂无共读书目"
         description={
           view.isLoggedIn ? "有新书时会显示在这里。" : "登录后可加入共读，和书友交流批注与长评。"
         }
-        primaryAction={
-          <div className="flex flex-wrap items-center justify-center gap-2.5">
-            {view.isLoggedIn && view.onOpenSubmitBook ? (
-              <button type="button" className={readingPrimary} onClick={view.onOpenSubmitBook}>
-                发起共读
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className={
-                view.isLoggedIn && view.onOpenSubmitBook
-                  ? "ps-cta ps-cta--quiet ps-cta--compact"
-                  : readingPrimary
-              }
-              onClick={view.isLoggedIn ? refresh : view.onRequireLogin}
-            >
-              {view.isLoggedIn ? "刷新书目" : "登录破晓账号"}
-            </button>
-          </div>
-        }
+        primaryAction={view.isLoggedIn ? (launch ?? refreshBtn) : loginBtn}
+        secondaryActions={view.isLoggedIn ? (launch ? refreshBtn : null) : launch}
       />
     );
   }
   return (
     <div className="w-full min-w-0 space-y-8">
-      {(["active", "concluded"] as const).map((status) => {
-        const group = books.filter(({ book }) =>
-          status === "active"
-            ? book.status === "active" || (book.status as string) === "recruiting"
-            : book.status === "concluded",
-        );
-        if (!group.length) return null;
+      {sections.map(({ status, group }, index) => {
         const active = status === "active";
         return (
-          <section key={status}>
+          <section key={status} className="@container">
             <EditorialSectionHeader
               eyebrow={active ? "01 / NOW READING" : "02 / PAST READINGS"}
               title={active ? "当期共读" : "往期共读"}
-              className="mb-3 [&_.ps-latin-eyebrow]:hidden sm:[&_.ps-latin-eyebrow]:block"
+              className="ps-reading-heading mb-3 [&_.ps-latin-eyebrow]:hidden sm:[&_.ps-latin-eyebrow]:block"
               action={
-                <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
-                  {active ? `共 ${group.length} 本` : "结营后仍可补报名"}
-                </span>
+                <>
+                  <span className="ps-ui-label text-[12px] text-[var(--ink-muted)] tabular-nums">
+                    {active ? `共 ${group.length} 本` : "结营后仍可补报名"}
+                  </span>
+                  {index === 0 && launch}
+                </>
               }
             />
             {active ? (
@@ -270,7 +288,7 @@ function PastBookRow({
   return (
     <article className="flex min-w-0 flex-col gap-3 px-4 py-4 transition-colors hover:bg-[color-mix(in_oklab,var(--bg-whisper)_45%,var(--bg-sheet))] sm:flex-row sm:items-center sm:gap-5 sm:px-5">
       <div className="flex min-w-0 flex-1 items-start gap-3.5 sm:items-center">
-        <div className="w-[56px] shrink-0 [&>.ps-book-cover]:w-[56px]!">
+        <div className="ps-past-book-cover shrink-0">
           <CoReadingCover book={book} {...(shelf ? { shelf } : {})} />
         </div>
         <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">

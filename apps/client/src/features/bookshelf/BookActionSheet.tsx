@@ -1,4 +1,4 @@
-import { AsyncActionButton, WarmDrawer } from "@/components/primitives";
+import { AsyncActionButton, Icon, WarmDrawer } from "@/components/primitives";
 import { readingDownloadFailure } from "@/features/coreading/readingDownloadFailure";
 import type { CoReadingDownloadProgress, ShelfBook } from "@/ports/types";
 
@@ -6,6 +6,7 @@ export type BookActionHandlers = Readonly<{
   onEditMetadata: () => void;
   onManageGroups: () => void;
   onSubmitToCoReading?: () => void;
+  hideSubmitToCoReading?: boolean;
   onDownload: () => Promise<void>;
   onRelink: () => void;
   onToggleFinished: () => void;
@@ -29,6 +30,38 @@ const rowProps = {
     lineHeight: 1.35,
   },
 } as const;
+
+export function isCoReadingSubmissionEligible(book: ShelfBook) {
+  return (
+    book.origin !== "coreading" &&
+    (book.format === "EPUB" || book.format === "TXT" || book.format === "MD")
+  );
+}
+
+function CoReadingLaunchButton({
+  onClick,
+  disabled,
+}: Readonly<{
+  onClick: () => void;
+  disabled: boolean;
+}>) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="ps-bracket-btn ps-bracket-btn--row w-full min-w-0"
+    >
+      <Icon name="book-marked" size={16} className="shrink-0" />
+      <span className="min-w-0">
+        <span className="ps-ui-label block text-[14px] text-[var(--ink-primary)]">发起共读</span>
+        <span className="ps-ui-label mt-0.5 block text-[12px] text-[var(--ink-secondary)]">
+          分享到共读室与书友同读
+        </span>
+      </span>
+    </button>
+  );
+}
 
 function ActionRow({
   label,
@@ -83,6 +116,7 @@ export function BookActions({
   onEditMetadata,
   onManageGroups,
   onSubmitToCoReading,
+  hideSubmitToCoReading,
   onDownload,
   onRelink,
   onToggleFinished,
@@ -97,10 +131,9 @@ export function BookActions({
     downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
   }>) {
   const coreading = book.origin === "coreading";
-  const canSubmitCoReading =
-    !coreading &&
-    (book.format === "EPUB" || book.format === "TXT" || book.format === "MD") &&
-    Boolean(onSubmitToCoReading);
+  const canSubmitCoReading = isCoReadingSubmissionEligible(book) && Boolean(onSubmitToCoReading);
+  const showCoReadingFormatHint =
+    !coreading && !isCoReadingSubmissionEligible(book) && Boolean(onSubmitToCoReading);
   const downloadState = coreading ? downloadStateFor(book, downloadStates) : undefined;
   const progressLabel = downloadLabel(downloadState);
   const downloadActive =
@@ -115,11 +148,13 @@ export function BookActions({
       className="m-0 flex min-w-0 flex-col border-0 p-0"
     >
       {onOpenDetail && <ActionRow label="书籍详情" onClick={onOpenDetail} />}
+      {canSubmitCoReading && !hideSubmitToCoReading && onSubmitToCoReading ? (
+        <div className="border-b border-[var(--border-hair)] py-2.5">
+          <CoReadingLaunchButton onClick={onSubmitToCoReading} disabled={removeBusy} />
+        </div>
+      ) : null}
       <ActionRow label="编辑书籍信息" onClick={onEditMetadata} />
       <ActionRow label="管理分组" onClick={onManageGroups} />
-      {canSubmitCoReading && onSubmitToCoReading && (
-        <ActionRow label="提交至共读" onClick={onSubmitToCoReading} />
-      )}
       {coreading && (
         <AsyncActionButton
           action={onDownload}
@@ -149,6 +184,11 @@ export function BookActions({
           {coreading ? "清除离线内容" : "从书架移除"}
         </span>
       </AsyncActionButton>
+      {showCoReadingFormatHint ? (
+        <p className="ps-ui-label m-0 px-3 pt-2.5 pb-1 text-[12px] leading-relaxed text-[var(--ink-muted)]">
+          仅 EPUB、TXT、MD 本地书可发起共读
+        </p>
+      ) : null}
     </fieldset>
   );
 }

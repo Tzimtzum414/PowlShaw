@@ -102,6 +102,14 @@
   --ps-cta-rule: var(--accent-vermilion);
   --ps-cta-quiet-edge: var(--ink-muted);
 
+  /* Editorial launch frame, tuned to the active paper in both schemes. */
+  --ps-bracket-edge: color-mix(in oklab, var(--ink-primary) 12%, var(--border-control));
+  --ps-bracket-mark: var(--ps-mark-red);
+  --ps-bracket-hover: color-mix(in oklab, var(--ink-primary) 4%, var(--bg-sheet));
+  --ps-bracket-active: color-mix(in oklab, var(--ink-primary) 7%, var(--bg-sheet));
+  --ps-bracket-hover-edge: var(--ink-muted);
+  --ps-bracket-active-edge: var(--ink-secondary);
+
   /* Reader overlay scrim (light enough that live text remains readable behind drawers) */
   --ps-reader-scrim: rgba(0, 0, 0, 0.02);
   --ps-drawer-reading-shadow:

@@ -447,7 +447,7 @@ export function App() {
   const [appearance, setAppearance] = useState<AppearancePrefs>(DEFAULT_APPEARANCE_PREFS);
   const [typography, setTypography] = useState<ReaderTypographyPrefs>(DEFAULT_TYPOGRAPHY_PREFS);
 
-  // Domain state (STRICTLY ZERO DEMO DATA on clean install!)
+  // Domain state starts empty on a clean install.
   const [books, setBooks] = useState<readonly ShelfBook[]>([]);
   const [shelfLoadState, setShelfLoadState] = useState<"loading" | "error" | "ready">("loading");
   const [groups, setGroups] = useState<readonly ShelfGroup[]>([]);
@@ -3400,6 +3400,13 @@ export function App() {
                     }
                   }}
                   onDownloadCoReading={onDownloadBook}
+                  onOpenSubmitCoReading={() => {
+                    if (!session?.authenticated) {
+                      setAuthModalOpen(true);
+                      return;
+                    }
+                    setSubmitCoReading({ open: true, book: null });
+                  }}
                   onSubmitToCoReading={(book) => {
                     if (!session?.authenticated) {
                       setAuthModalOpen(true);

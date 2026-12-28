@@ -10,7 +10,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
-import { EmptyPlate, SearchField, OfflineBanner } from "@/components/primitives";
+import { EmptyPlate, Icon, SearchField, OfflineBanner } from "@/components/primitives";
 import { isTauriRuntime, useBackHandler } from "@/ports/client-port";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
 import type {
@@ -74,6 +74,7 @@ export interface BookshelfViewProps {
   readonly onRelinkFile: (bookId: string) => Promise<void>;
   readonly onDownloadCoReading: (bookId: string) => Promise<void>;
   readonly onSubmitToCoReading?: (book: ShelfBook) => void;
+  readonly onOpenSubmitCoReading?: () => void;
   readonly onOpenGlobalSearch: () => void;
   readonly onGoCoReading: () => void;
   readonly onGoByosRestore: () => void;
@@ -106,6 +107,7 @@ export function BookshelfView({
   onRelinkFile,
   onDownloadCoReading,
   onSubmitToCoReading,
+  onOpenSubmitCoReading,
   onGoCoReading,
   onOpenGlobalSearch,
   onGoByosRestore,
@@ -213,6 +215,7 @@ export function BookshelfView({
     [books],
   );
   const continueBook = filter === "all" && !hasSearchConditions ? recentBooks[0] : null;
+  const coreadingFilter = filter === "coreading" && !selecting && !hasSearchConditions;
   const visibleSelection = useMemo(
     () => pruneSelection(selectedIds, visibleBooks),
     [selectedIds, visibleBooks],
@@ -690,31 +693,85 @@ export function BookshelfView({
             />
           ) : null}
 
-          {visibleBooks.length === 0 ? (
-            <EmptyPlate
-              icon={filter === "coreading" ? "users" : "search"}
-              title="没有符合条件的书"
-              description={
-                hasSearchConditions ? "试试其他关键词、作者或格式。" : "清除筛选即可查看全部书籍。"
-              }
-              primaryAction={
+          {coreadingFilter && visibleBooks.length > 0 ? (
+            <div className="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hair)] pb-3">
+              <span className="ps-ui-label min-w-0 truncate text-[12px] text-[var(--ink-secondary)]">
+                共读书目
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
-                  className="ps-action-btn ps-focus-inset ps-pressable"
-                  onClick={() => {
-                    if (hasSearchConditions) {
-                      changeSearch(EMPTY_SEARCH);
-                      searchRef.current?.focus();
-                      return;
-                    }
-                    changePreferences({ filter: "all" });
-                    closeSearch();
-                  }}
+                  className="ps-touch-btn ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer border-0 bg-transparent px-1 text-[12px] text-[var(--ink-secondary)] underline decoration-[var(--border-control)] underline-offset-4 hover:text-[var(--ink-primary)]"
+                  onClick={onGoCoReading}
                 >
-                  {hasSearchConditions ? "清除搜索" : "清除筛选"}
+                  前往共读室 <span aria-hidden="true">→</span>
                 </button>
-              }
-            />
+                {onOpenSubmitCoReading ? (
+                  <button
+                    type="button"
+                    className="ps-bracket-btn ps-bracket-btn--compact"
+                    onClick={onOpenSubmitCoReading}
+                  >
+                    <Icon name="book-marked" size={16} />
+                    发起共读
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {visibleBooks.length === 0 ? (
+            coreadingFilter ? (
+              <EmptyPlate
+                icon="users"
+                title="书架里还没有共读书"
+                description="去共读室加入当期书目，或将本地书发起共读。"
+                primaryAction={
+                  <button type="button" className="ps-cta" onClick={onGoCoReading}>
+                    去共读室看看
+                  </button>
+                }
+                secondaryActions={
+                  onOpenSubmitCoReading ? (
+                    <button
+                      type="button"
+                      className="ps-bracket-btn"
+                      onClick={onOpenSubmitCoReading}
+                    >
+                      <Icon name="book-marked" size={16} />
+                      发起共读
+                    </button>
+                  ) : null
+                }
+              />
+            ) : (
+              <EmptyPlate
+                icon={filter === "coreading" ? "users" : "search"}
+                title="没有符合条件的书"
+                description={
+                  hasSearchConditions
+                    ? "试试其他关键词、作者或格式。"
+                    : "清除筛选即可查看全部书籍。"
+                }
+                primaryAction={
+                  <button
+                    type="button"
+                    className="ps-action-btn ps-focus-inset ps-pressable"
+                    onClick={() => {
+                      if (hasSearchConditions) {
+                        changeSearch(EMPTY_SEARCH);
+                        searchRef.current?.focus();
+                        return;
+                      }
+                      changePreferences({ filter: "all" });
+                      closeSearch();
+                    }}
+                  >
+                    {hasSearchConditions ? "清除搜索" : "清除筛选"}
+                  </button>
+                }
+              />
+            )
           ) : (
             <div
               ref={cardsRef}

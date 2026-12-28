@@ -219,7 +219,7 @@ export function CoReadingSubmitDrawer({
   }
 
   const segmentBtn = (active: boolean) =>
-    `ps-ui-label ps-focus-inset ps-pressable min-h-11 flex-1 cursor-pointer rounded-[var(--ps-radius-control)] border px-3 text-[13px] transition-colors ${
+    `ps-ui-label ps-focus-inset ps-pressable min-h-[44px] min-w-[44px] flex-1 cursor-pointer rounded-[var(--ps-radius-control)] border px-1 py-2 text-[13px] text-balance motion-safe:transition-colors ${
       active
         ? "border-[var(--accent-vermilion)] bg-[color-mix(in_oklab,var(--accent-vermilion)_8%,var(--bg-sheet))] text-[var(--accent-vermilion-ink)]"
         : "border-[var(--border-hair)] bg-[var(--bg-sheet)] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)]"
@@ -235,7 +235,7 @@ export function CoReadingSubmitDrawer({
     >
       <div className="relative">
         <TopProgressThread active={submitting} />
-        <form onSubmit={(event) => void handleSubmit(event)} className="space-y-5 pb-4">
+        <form onSubmit={(event) => void handleSubmit(event)} className="space-y-5 pb-1">
           <div className="ps-double-rule pt-4">
             <p className="ps-marginalia m-0 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
               上传一本本地 EPUB、TXT 或 MD 电子书到共读室（上限 {MAX_MB} MB，每日最多提交 3
@@ -367,7 +367,7 @@ export function CoReadingSubmitDrawer({
                   <span className="ps-display-title line-clamp-3 text-[12px] leading-snug text-[var(--ink-primary)]">
                     {title.trim() || "共读新书"}
                   </span>
-                  <span className="ps-ui-label truncate text-[11px] text-[var(--ink-muted)]">
+                  <span className="ps-ui-label truncate text-[12px] text-[var(--ink-muted)]">
                     {bookAuthor.trim() || "作者"}
                   </span>
                 </div>
@@ -462,7 +462,11 @@ export function CoReadingSubmitDrawer({
               <span className="ps-ui-label block text-[12px] text-[var(--ink-secondary)]">
                 版权来源声明
               </span>
-              <div className="grid grid-cols-3 gap-2" role="group" aria-label="版权来源声明">
+              <div
+                className="grid grid-cols-[1.4fr_0.8fr_1fr] gap-1.5"
+                role="group"
+                aria-label="版权来源声明"
+              >
                 {(
                   [
                     ["club_internal_study", "社团内部研读"],
@@ -536,17 +540,17 @@ export function CoReadingSubmitDrawer({
           )}
           <Feedback error={error} />
 
-          <div className="flex items-center gap-2.5 border-t border-[var(--border-hair)] pt-4">
+          <div className="grid grid-cols-[minmax(64px,1fr)_minmax(0,2.5fr)] items-center gap-3 border-t border-[var(--border-hair)] pt-3">
             <button
               type="button"
               disabled={submitting}
               onClick={handleClose}
-              className="ps-cta ps-cta--quiet flex-1"
+              className="ps-ui-label ps-focus-inset ps-pressable min-h-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[13px] text-[var(--ink-secondary)] enabled:hover:bg-[var(--bg-whisper)] disabled:cursor-default disabled:text-[var(--ink-muted)]"
             >
               取消
             </button>
-            <button type="submit" disabled={!canSubmit} className="ps-cta flex-[2]">
-              {submitting ? STAGE_LABELS[stage ?? "preparing"] : "提交到共读室"}
+            <button type="submit" disabled={!canSubmit} className="ps-cta w-full">
+              {submitting ? "正在提交…" : "发起共读"}
             </button>
           </div>
         </form>

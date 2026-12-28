@@ -1,6 +1,10 @@
 import { lazy, Suspense } from "react";
-import { WarmDialog } from "@/components/primitives";
-import { BookActions, type BookActionHandlers } from "./BookActionSheet";
+import { Icon, WarmDialog } from "@/components/primitives";
+import {
+  BookActions,
+  isCoReadingSubmissionEligible,
+  type BookActionHandlers,
+} from "./BookActionSheet";
 import type { BookJourneyActions } from "./BookJourney";
 import { HardcoverCover } from "./HardcoverCover";
 import type { ShelfBook } from "@/ports/types";
@@ -48,6 +52,9 @@ export function BookDetailSheet({
         ],
       ] as const)
     : [];
+  const canSubmitCoReading = Boolean(
+    book && actions.onSubmitToCoReading && isCoReadingSubmissionEligible(book),
+  );
   return (
     <WarmDialog
       open={Boolean(book)}
@@ -85,9 +92,22 @@ export function BookDetailSheet({
             ))}
           </dl>
 
-          <button type="button" onClick={() => onOpenBook(book)} className="ps-cta w-full">
-            {started && !book.isFinished ? "继续阅读" : "开始阅读"}
-          </button>
+          <div className="flex flex-col gap-2.5">
+            <button type="button" onClick={() => onOpenBook(book)} className="ps-cta w-full">
+              {started && !book.isFinished ? "继续阅读" : "开始阅读"}
+            </button>
+            {canSubmitCoReading ? (
+              <button
+                type="button"
+                onClick={() => actions.onSubmitToCoReading?.()}
+                disabled={actions.removeBusy}
+                className="ps-bracket-btn w-full"
+              >
+                <Icon name="book-marked" size={16} />
+                发起共读
+              </button>
+            ) : null}
+          </div>
 
           <Suspense
             fallback={
@@ -114,7 +134,7 @@ export function BookDetailSheet({
             </p>
           ) : null}
 
-          <BookActions book={book} {...actions} />
+          <BookActions book={book} {...actions} hideSubmitToCoReading={canSubmitCoReading} />
         </div>
       ) : null}
     </WarmDialog>

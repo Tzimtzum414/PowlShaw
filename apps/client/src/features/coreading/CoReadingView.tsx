@@ -20,7 +20,10 @@ import type {
 import { CoReadingLobby } from "./CoReadingLobby";
 import { CircleFeedView, type CircleFilter } from "./CircleFeedView";
 import { CircleComposers } from "./CircleComposers";
-import { control, RetryBanner, usePendingAction } from "./CommunityControls";
+import { RetryBanner, usePendingAction } from "./CommunityControls";
+
+const headerAction =
+  "ps-ui-label ps-pressable inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-[5px] border-0 bg-transparent p-0 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] disabled:cursor-default disabled:text-[var(--ink-muted)]";
 
 export interface CoReadingViewProps {
   readonly isLoading?: boolean;
@@ -202,14 +205,14 @@ export function CoReadingView(props: CoReadingViewProps) {
   }
   useBackHandler(mode === "choose", closeComposer);
   return (
-    <div className="mx-auto w-full min-w-0 max-w-[980px] px-4 pt-3 pb-8 sm:px-7">
+    <div className="mx-auto w-full min-w-0 max-w-[980px] px-[16px] pt-3 pb-8 sm:px-7">
       <div className="@container sticky top-[var(--ps-shell-sticky-top)] z-20 mb-3 bg-[var(--bg-page)]">
         <TopProgressThread active={refreshing} />
-        <header className="grid h-[56px] grid-cols-[minmax(0,1fr)_auto_minmax(88px,1fr)] items-center border-0!">
+        <header className="ps-coreading-header grid min-h-[56px] grid-cols-[minmax(0,1fr)_auto_minmax(88px,1fr)] items-center border-0">
           <h1 className="ps-display-title m-0 text-[25px] leading-none tracking-[0.02em] whitespace-nowrap lg:text-[28px]">
             共读
           </h1>
-          <div className="w-[clamp(104px,100cqi_-_176px,140px)] sm:w-[176px]">
+          <div className="w-[clamp(120px,100cqi_-_176px,140px)] @min-[560px]:w-[176px] [&_button]:px-[2px]">
             <SlidingSegmentedControl
               variant="flat"
               options={sections}
@@ -218,28 +221,17 @@ export function CoReadingView(props: CoReadingViewProps) {
               ariaLabel="共读分区"
             />
           </div>
-          <div className="flex items-center justify-end gap-0.5">
-            {section === "room" && props.onOpenSubmitBook && (
-              <button
-                type="button"
-                aria-haspopup="dialog"
-                className="ps-ui-label ps-pressable inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-[5px] border-0 bg-transparent px-1.5 text-[13px] text-[var(--accent-vermilion-ink)] hover:bg-[var(--bg-whisper)]"
-                onClick={() => (isLoggedIn ? props.onOpenSubmitBook?.() : props.onRequireLogin())}
-              >
-                <Icon name="plus" size={15} />
-                <span className="whitespace-nowrap">发起共读</span>
-              </button>
-            )}
+          <div className="flex items-center justify-end">
             {props.onOpenWishDrawer && (
               <button
                 type="button"
                 aria-haspopup="dialog"
-                className="ps-ui-label ps-pressable inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1 rounded-[5px] border-0 bg-transparent p-0 text-[13px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
-                onClick={() => props.onOpenWishDrawer?.()}
+                className={headerAction}
+                onClick={props.onOpenWishDrawer}
               >
                 想读
                 {props.wishCount != null && props.wishCount > 0 && (
-                  <span className="ps-tabular sr-only max-w-11 truncate text-[12px] @min-[400px]:not-sr-only">
+                  <span className="sr-only max-w-[40px] truncate tabular-nums text-[12px] @min-[400px]:not-sr-only">
                     {props.wishCount}
                   </span>
                 )}
@@ -250,7 +242,7 @@ export function CoReadingView(props: CoReadingViewProps) {
               aria-label={section === "room" ? "刷新共读大厅" : "刷新书友圈"}
               aria-busy={refreshing}
               disabled={refreshing}
-              className={control + " w-11 rounded-[5px]!"}
+              className={headerAction}
               onClick={refresh.reload}
             >
               <Icon name="refresh" size={18} className={refreshing ? "ps-spin-smooth" : ""} />

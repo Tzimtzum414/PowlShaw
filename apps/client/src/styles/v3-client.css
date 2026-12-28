@@ -107,9 +107,10 @@ button,
  * Typography Helpers (layered in `@layer components` so Tailwind utilities
  * like `text-[14px]` or `leading-relaxed` override cleanly when composed)
  * -------------------------------------------------------------------------- */
-/* Include the four tab headings without styling the in-reader book masthead. */
+/* The reading masthead and the co-reading tabs provide their own separation. */
 .ps-page-header,
-.ps-tab-content :where(header:has(h1.ps-display-title):not(.ps-work-masthead)) {
+.ps-tab-content
+  :where(header:has(h1.ps-display-title):not(.ps-work-masthead):not(.ps-coreading-header)) {
   min-height: 56px;
   border-bottom: 1px solid var(--border-hair);
 }
@@ -988,7 +989,54 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   background: var(--bg-whisper);
 }
 
-/* Keep the existing shelf toolbar selector as an alias for the bracket frame. */
+.ps-past-book-cover > .ps-book-cover {
+  width: 56px;
+}
+
+/* Only the launch button creates an extra grid column. Keep the caption
+ * under the title until the section has room for a single line. */
+.ps-reading-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 2px 12px;
+}
+
+.ps-reading-heading > div:last-child {
+  display: contents;
+}
+
+.ps-reading-heading > div > span {
+  grid-column: 1;
+}
+
+.ps-reading-heading .ps-bracket-btn {
+  grid-area: 1 / 2 / 3 / 3;
+}
+
+@container (min-width: 352px) {
+  .ps-reading-heading {
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: end;
+  }
+
+  .ps-reading-heading > div > span {
+    grid-column: 2;
+    align-self: end;
+    margin-bottom: 2px;
+  }
+
+  .ps-reading-heading > div > span:only-child {
+    justify-self: end;
+  }
+
+  .ps-reading-heading .ps-bracket-btn {
+    grid-area: 1 / 3;
+    align-self: end;
+  }
+}
+
+/* The shelf toolbar has room for exterior crops. Launch frames fit flush in a drawer. */
 .ps-shelf-import-btn,
 .ps-bracket-btn {
   position: relative;
@@ -1011,47 +1059,105 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   cursor: pointer;
 }
 
+.ps-shelf-import-btn {
+  --ps-crop-inset: -4px;
+  --ps-crop-color: var(--accent-vermilion);
+}
+
 .ps-shelf-import-btn > span {
   color: inherit;
 }
 
+.ps-bracket-btn {
+  --ps-crop-inset: 4px;
+  --ps-crop-color: var(--ps-bracket-mark);
+  box-sizing: border-box;
+  max-width: 100%;
+  gap: 6px;
+  padding: 8px 16px;
+  border-color: var(--ps-bracket-edge);
+  border-radius: var(--ps-radius-control);
+}
+
+.ps-bracket-btn--compact {
+  gap: 4px;
+  padding-inline: 12px;
+}
+
+.ps-bracket-btn--row {
+  justify-content: flex-start;
+  text-align: left;
+  padding: 10px 14px;
+  min-height: 58px;
+  gap: 10px;
+}
+
+.ps-bracket-btn > .ps-icon-stroke {
+  color: var(--accent-vermilion-ink, var(--ps-bracket-mark));
+}
+
+.ps-bracket-btn > .ps-icon-stroke > * {
+  vector-effect: non-scaling-stroke;
+}
+
 .ps-shelf-import-btn::before,
-.ps-bracket-btn::before {
+.ps-shelf-import-btn::after,
+.ps-bracket-btn::before,
+.ps-bracket-btn::after {
   content: "";
   position: absolute;
-  top: -4px;
-  left: -4px;
   width: 7px;
   height: 7px;
-  border-top: 1.35px solid var(--accent-vermilion);
-  border-left: 1.35px solid var(--accent-vermilion);
+  border: solid var(--ps-crop-color);
   pointer-events: none;
+}
+
+.ps-shelf-import-btn::before,
+.ps-bracket-btn::before {
+  top: var(--ps-crop-inset);
+  left: var(--ps-crop-inset);
+  border-width: 1.35px 0 0 1.35px;
 }
 
 .ps-shelf-import-btn::after,
 .ps-bracket-btn::after {
-  content: "";
-  position: absolute;
-  right: -4px;
-  bottom: -4px;
-  width: 7px;
-  height: 7px;
-  border-right: 1.35px solid var(--accent-vermilion);
-  border-bottom: 1.35px solid var(--accent-vermilion);
-  pointer-events: none;
+  right: var(--ps-crop-inset);
+  bottom: var(--ps-crop-inset);
+  border-width: 0 1.35px 1.35px 0;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .ps-shelf-import-btn:hover:enabled,
-  .ps-bracket-btn:hover:enabled {
-    background-color: color-mix(in oklab, var(--ink-primary) 4%, var(--bg-sheet));
+@media (prefers-reduced-motion: no-preference) {
+  .ps-bracket-btn {
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease;
   }
 }
 
-.ps-shelf-import-btn:focus-visible,
-.ps-bracket-btn:focus-visible {
+@media (hover: hover) and (pointer: fine) {
+  .ps-shelf-import-btn:hover:enabled {
+    background-color: color-mix(in oklab, var(--ink-primary) 4%, var(--bg-sheet));
+  }
+
+  .ps-bracket-btn:hover:enabled {
+    background-color: var(--ps-bracket-hover);
+    border-color: var(--ps-bracket-hover-edge);
+  }
+}
+
+.ps-bracket-btn:active:enabled {
+  background-color: var(--ps-bracket-active);
+  border-color: var(--ps-bracket-active-edge);
+}
+
+.ps-shelf-import-btn:focus-visible {
   outline: 2px solid var(--ink-primary);
   outline-offset: 5px;
+}
+
+.ps-bracket-btn:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: -3px;
 }
 
 .ps-shelf-import-btn:disabled,
