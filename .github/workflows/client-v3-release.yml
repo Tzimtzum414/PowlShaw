@@ -71,7 +71,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
             if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
               PLATFORM="all"
-              MACOS_RUNNER="macos-latest"
+              MACOS_RUNNER="macos-15"
               SHOULD_RELEASE="true"
             fi
           else
@@ -566,19 +566,11 @@ jobs:
       needs.gates.result == 'success' &&
       needs.prepare.outputs.should_release == 'true' &&
       (
-        (needs.prepare.outputs.platform == 'android' && needs.build-android.result == 'success') ||
-        (needs.prepare.outputs.platform == 'windows' && needs.build-windows.result == 'success') ||
-        (needs.prepare.outputs.platform == 'macos' && needs.build-macos.result == 'success') ||
-        (needs.prepare.outputs.platform == 'linux' && needs.build-linux.result == 'success') ||
-        (needs.prepare.outputs.platform == 'ios' && needs.build-ios.result == 'success') ||
-        (needs.prepare.outputs.platform == 'apple' &&
-          needs.build-macos.result == 'success' && needs.build-ios.result == 'success') ||
-        (needs.prepare.outputs.platform == 'all' &&
-          needs.build-android.result == 'success' &&
-          needs.build-windows.result == 'success' &&
-          needs.build-macos.result == 'success' &&
-          needs.build-linux.result == 'success' &&
-          needs.build-ios.result == 'success')
+        needs.build-android.result == 'success' ||
+        needs.build-windows.result == 'success' ||
+        needs.build-macos.result == 'success' ||
+        needs.build-linux.result == 'success' ||
+        needs.build-ios.result == 'success'
       )
     runs-on: ubuntu-latest
     steps:
@@ -598,28 +590,26 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          # Require every selected download and record the full manifest for promotion.
+          # Record the full manifest for Latest promotion, and collect every
+          # non-empty asset produced by whichever platform jobs succeeded.
           echo SHA256SUMS.txt > expected-assets.txt
-          require_asset() {
+          collect_asset() {
             local file="downloaded-artifacts/powlshaw-v3-$1/PowlShaw-v${VERSION}-$2"
             echo "${file##*/}" >> expected-assets.txt
-            if [[ "$PLATFORM" != all && "$PLATFORM" != "$1" ]]; then
-              [[ "$PLATFORM" == apple && ( "$1" == macos || "$1" == ios ) ]] || return 0
+            if [[ -f "$file" && -s "$file" ]]; then
+              cp "$file" release-assets/
+            else
+              echo "Skipping absent platform asset (will preserve existing or upload later): ${file##*/}"
             fi
-            if [[ ! -f "$file" || ! -s "$file" ]]; then
-              echo "::error::Missing or empty release asset: $file" >&2
-              exit 1
-            fi
-            cp "$file" release-assets/
           }
-          require_asset android android-arm64-release.apk
-          require_asset android android-release.apk
-          require_asset android android-release.aab
-          require_asset windows windows-x64-setup.exe
-          require_asset linux linux-amd64.deb
-          require_asset macos macos-arm64.zip
-          require_asset macos macos-x64.zip
-          require_asset ios ios-unsigned.ipa
+          collect_asset android android-arm64-release.apk
+          collect_asset android android-release.apk
+          collect_asset android android-release.aab
+          collect_asset windows windows-x64-setup.exe
+          collect_asset linux linux-amd64.deb
+          collect_asset macos macos-arm64.zip
+          collect_asset macos macos-x64.zip
+          collect_asset ios ios-unsigned.ipa
           test -n "$(ls -A release-assets)"
           ls -lh release-assets
           if compgen -G 'release-assets/*debug*' >/dev/null; then
@@ -629,27 +619,26 @@ jobs:
           (cd release-assets && sha256sum *) > SHA256SUMS.txt
           if gh release view "$TAG" --json assets > existing-release.json; then
             echo "existing=true" >> "$GITHUB_OUTPUT"
-            if [[ "$PLATFORM" != all ]]; then
-              # Keep only live assets not replaced by this run. Older uploads may lack a GitHub digest.
-              jq -r '.assets[] | select(.name != "SHA256SUMS.txt") | [.name, .digest] | @tsv' \
-                existing-release.json > existing-assets.tsv
-              while IFS=$'\t' read -r name digest; do
-                [[ -f "release-assets/$name" ]] && continue
-                if [[ "$digest" == sha256:* ]]; then
-                  hash="${digest#sha256:}"
-                else
-                  if [[ ! -f previous-sums.txt ]]; then
-                    gh release download "$TAG" --pattern SHA256SUMS.txt --output previous-sums.txt
-                  fi
-                  hash="$(awk -v name="$name" 'substr($0, 67) == name { print $1 }' previous-sums.txt)"
+            # Always merge existing release assets not replaced in this run so
+            # partial per-platform publishing never drops another platform's sum.
+            jq -r '.assets[] | select(.name != "SHA256SUMS.txt") | [.name, .digest] | @tsv' \
+              existing-release.json > existing-assets.tsv
+            while IFS=$'\t' read -r name digest; do
+              [[ -f "release-assets/$name" ]] && continue
+              if [[ "$digest" == sha256:* ]]; then
+                hash="${digest#sha256:}"
+              else
+                if [[ ! -f previous-sums.txt ]]; then
+                  gh release download "$TAG" --pattern SHA256SUMS.txt --output previous-sums.txt
                 fi
-                if [[ ! "$hash" =~ ^[[:xdigit:]]{64}$ ]]; then
-                  echo "::error::Missing or invalid SHA-256 for retained asset $name" >&2
-                  exit 1
-                fi
-                printf '%s  %s\n' "$hash" "$name" >> SHA256SUMS.txt
-              done < existing-assets.tsv
-            fi
+                hash="$(awk -v name="$name" 'substr($0, 67) == name { print $1 }' previous-sums.txt)"
+              fi
+              if [[ ! "$hash" =~ ^[[:xdigit:]]{64}$ ]]; then
+                echo "::error::Missing or invalid SHA-256 for retained asset $name" >&2
+                exit 1
+              fi
+              printf '%s  %s\n' "$hash" "$name" >> SHA256SUMS.txt
+            done < existing-assets.tsv
           fi
           LC_ALL=C sort -k2 SHA256SUMS.txt > release-assets/SHA256SUMS.txt
 
@@ -739,7 +728,7 @@ jobs:
                       if asset["size"] > 0 and asset["state"].lower() == "uploaded"}
           missing = expected - uploaded
           selected = {path.name for path in Path("release-assets").iterdir() if path.is_file()}
-          failed = missing if sys.argv[2] == "all" else selected - uploaded
+          failed = selected - uploaded
           if failed:
               sys.exit("::error::Missing uploaded assets: " + ", ".join(sorted(failed)))
           if missing or published["isDraft"] or published["isPrerelease"]:
