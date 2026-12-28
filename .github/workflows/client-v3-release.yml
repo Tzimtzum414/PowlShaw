@@ -554,194 +554,162 @@ jobs:
           path: ${{ runner.temp }}/ios-out/*-ios-unsigned.ipa
           if-no-files-found: error
 
-  release:
-    needs: [prepare, gates, build-android, build-windows, build-macos, build-linux, build-ios]
-    # Serialize both same-tag updates and the repository-wide latest decision.
-    concurrency: client-v3-publish
+  publish-android:
+    needs: [prepare, gates, build-android]
+    concurrency:
+      group: client-v3-publish-${{ needs.prepare.outputs.tag }}-android
+      cancel-in-progress: false
     permissions:
       contents: write
     if: >-
-      always() && !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.gates.result == 'success' &&
       needs.prepare.outputs.should_release == 'true' &&
-      (
-        needs.build-android.result == 'success' ||
-        needs.build-windows.result == 'success' ||
-        needs.build-macos.result == 'success' ||
-        needs.build-linux.result == 'success' ||
-        needs.build-ios.result == 'success'
-      )
+      needs.build-android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Download distributable platform artifacts only
-        uses: actions/download-artifact@v4
+      - uses: actions/setup-node@v4
         with:
-          pattern: "powlshaw-v3-{android,windows,macos,linux,ios}"
-          path: downloaded-artifacts
-      - name: Assemble release assets, SHA-256 checksums, and release notes
-        id: assets
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: powlshaw-v3-android
+          path: downloaded-artifacts/powlshaw-v3-android
+      - name: Publish Android assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          PLATFORM: ${{ needs.prepare.outputs.platform }}
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets
-          # Record the full manifest for Latest promotion, and collect every
-          # non-empty asset produced by whichever platform jobs succeeded.
-          echo SHA256SUMS.txt > expected-assets.txt
-          collect_asset() {
-            local file="downloaded-artifacts/powlshaw-v3-$1/PowlShaw-v${VERSION}-$2"
-            echo "${file##*/}" >> expected-assets.txt
-            if [[ -f "$file" && -s "$file" ]]; then
-              cp "$file" release-assets/
-            else
-              echo "Skipping absent platform asset (will preserve existing or upload later): ${file##*/}"
-            fi
-          }
-          collect_asset android android-arm64-release.apk
-          collect_asset android android-release.apk
-          collect_asset android android-release.aab
-          collect_asset windows windows-x64-setup.exe
-          collect_asset linux linux-amd64.deb
-          collect_asset macos macos-arm64.zip
-          collect_asset macos macos-x64.zip
-          collect_asset ios ios-unsigned.ipa
-          test -n "$(ls -A release-assets)"
-          ls -lh release-assets
-          if compgen -G 'release-assets/*debug*' >/dev/null; then
-            echo "::error::Refusing to publish debug artifact in GitHub Release" >&2
-            exit 1
-          fi
-          (cd release-assets && sha256sum *) > SHA256SUMS.txt
-          if gh release view "$TAG" --json assets > existing-release.json; then
-            echo "existing=true" >> "$GITHUB_OUTPUT"
-            # Always merge existing release assets not replaced in this run so
-            # partial per-platform publishing never drops another platform's sum.
-            jq -r '.assets[] | select(.name != "SHA256SUMS.txt") | [.name, .digest] | @tsv' \
-              existing-release.json > existing-assets.tsv
-            while IFS=$'\t' read -r name digest; do
-              [[ -f "release-assets/$name" ]] && continue
-              if [[ "$digest" == sha256:* ]]; then
-                hash="${digest#sha256:}"
-              else
-                if [[ ! -f previous-sums.txt ]]; then
-                  gh release download "$TAG" --pattern SHA256SUMS.txt --output previous-sums.txt
-                fi
-                hash="$(awk -v name="$name" 'substr($0, 67) == name { print $1 }' previous-sums.txt)"
-              fi
-              if [[ ! "$hash" =~ ^[[:xdigit:]]{64}$ ]]; then
-                echo "::error::Missing or invalid SHA-256 for retained asset $name" >&2
-                exit 1
-              fi
-              printf '%s  %s\n' "$hash" "$name" >> SHA256SUMS.txt
-            done < existing-assets.tsv
-          fi
-          LC_ALL=C sort -k2 SHA256SUMS.txt > release-assets/SHA256SUMS.txt
+        run: >-
+          node scripts/publish-client-release-assets.mjs
+          --version "$VERSION" --tag "$TAG" --platform android
+          --artifacts-dir downloaded-artifacts --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
 
-          # Only describe exact, versioned filenames in the merged inventory.
-          node <<'NODE' > install-notes.md
-          const sums = require('node:fs').readFileSync('release-assets/SHA256SUMS.txt', 'utf8');
-          const files = new Set([...sums.matchAll(/^[a-f0-9]{64}  (.+)$/gim)].map(match => match[1]));
-          function note(suffix, platform, instructions) {
-            const filename = `PowlShaw-v${process.env.VERSION}-${suffix}`;
-            if (files.has(filename)) console.log(`- **${platform}** \`${filename}\` ${instructions}`);
-          }
-          note('android-arm64-release.apk', 'Android ARM64', '现代手机优先选择此正式签名包，支持 16 KiB 页对齐和覆盖升级。');
-          note('android-release.apk', 'Android 通用包', '架构不确定时选择此正式签名包，支持 16 KiB 页对齐和覆盖升级。');
-          note('android-release.aab', 'Android 应用商店', '仅供商店分发。');
-          note('windows-x64-setup.exe', 'Windows x64', '运行 NSIS 安装程序。');
-          note('linux-amd64.deb', 'Linux amd64', '使用系统软件包管理器安装。');
-          note('macos-arm64.zip', 'macOS Apple Silicon', '解压后将应用移入「应用程序」。');
-          note('macos-x64.zip', 'macOS Intel', '解压后将应用移入「应用程序」。');
-          note('ios-unsigned.ipa', 'iOS / iPadOS', '未签名 IPA，需使用 AltStore、SideStore 或 Sideloadly 签名侧载。');
-          NODE
-
-          cat <<EOF > release-notes.md
-          ## 破晓 PowlShaw 全平台阅读器 v${VERSION}（Tauri v2）
-
-          - **线上站点**：\`https://powlshaw.com\`
-          - **应用包名**：\`com.powlshaw.app\`
-          $(cat install-notes.md)
-
-          ### 核心更新亮点（v${VERSION}）
-          $(node -e 'const r = require("./apps/web/src/config/mobile-releases/" + process.env.VERSION + ".json"); for (const line of r.highlights) console.log("- " + line)')
-
-          [完整更新日志](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md)
-
-          ### 文件校验（SHA-256）
-          \`\`\`
-          $(cat release-assets/SHA256SUMS.txt)
-          \`\`\`
-          EOF
-      - name: Publish or update GitHub Release
+  publish-windows:
+    needs: [prepare, gates, build-windows]
+    concurrency:
+      group: client-v3-publish-${{ needs.prepare.outputs.tag }}-windows
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.gates.result == 'success' &&
+      needs.prepare.outputs.should_release == 'true' &&
+      needs.build-windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: powlshaw-v3-windows
+          path: downloaded-artifacts/powlshaw-v3-windows
+      - name: Publish Windows assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          EXISTING_RELEASE: ${{ steps.assets.outputs.existing }}
-          PLATFORM: ${{ needs.prepare.outputs.platform }}
-          TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          # Only a new branch release may create a tag. Peel annotated tags to their commit.
-          tag_ref="refs/tags/$TAG"
-          remote_tag="$(git ls-remote --refs origin "$tag_ref")"
-          if [[ -n "$remote_tag" || "$EXISTING_RELEASE" == true || "$GITHUB_REF_TYPE" == tag ]]; then
-            git fetch --no-tags --depth=1 origin "$tag_ref"
-            tag_sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
-            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
-              echo "::error::$TAG points to $tag_sha, but this build is $GITHUB_SHA" >&2
-              exit 1
-            fi
-          fi
-          if [[ "$EXISTING_RELEASE" == true ]]; then
-            gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "破晓 PowlShaw App v${VERSION}" --notes-file release-notes.md
-          else
-            gh release create "${TAG}" --target "$GITHUB_SHA" release-assets/* \
-              --title "破晓 PowlShaw App v${VERSION}" \
-              --notes-file release-notes.md \
-              --latest=false
-          fi
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: >-
+          node scripts/publish-client-release-assets.mjs
+          --version "$VERSION" --tag "$TAG" --platform windows
+          --artifacts-dir downloaded-artifacts --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
 
-          # A partial upload can complete a previous run. Check the actual published set.
-          gh release view "$TAG" --json assets,isDraft,isPrerelease > published.json
-          gh release list --limit 100 --json tagName,isLatest > releases.json
-          promote="$(python3 - "$TAG" "$PLATFORM" <<'PY'
-          import json
-          import re
-          import sys
-          from pathlib import Path
+  publish-macos:
+    needs: [prepare, gates, build-macos]
+    concurrency:
+      group: client-v3-publish-${{ needs.prepare.outputs.tag }}-macos
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.gates.result == 'success' &&
+      needs.prepare.outputs.should_release == 'true' &&
+      needs.build-macos.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: powlshaw-v3-macos
+          path: downloaded-artifacts/powlshaw-v3-macos
+      - name: Publish macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: >-
+          node scripts/publish-client-release-assets.mjs
+          --version "$VERSION" --tag "$TAG" --platform macos
+          --artifacts-dir downloaded-artifacts --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
 
-          def version(tag):
-              match = re.fullmatch(r"(?:app-)?v?(\d+)\.(\d+)\.(\d+)", tag)
-              if not match:
-                  sys.exit("::error::Cannot compare release versions safely")
-              return tuple(map(int, match.groups()))
+  publish-linux:
+    needs: [prepare, gates, build-linux]
+    concurrency:
+      group: client-v3-publish-${{ needs.prepare.outputs.tag }}-linux
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.gates.result == 'success' &&
+      needs.prepare.outputs.should_release == 'true' &&
+      needs.build-linux.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: powlshaw-v3-linux
+          path: downloaded-artifacts/powlshaw-v3-linux
+      - name: Publish Linux assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: >-
+          node scripts/publish-client-release-assets.mjs
+          --version "$VERSION" --tag "$TAG" --platform linux
+          --artifacts-dir downloaded-artifacts --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
 
-          published = json.loads(Path("published.json").read_text())
-          expected = set(Path("expected-assets.txt").read_text().splitlines())
-          uploaded = {asset["name"] for asset in published["assets"]
-                      if asset["size"] > 0 and asset["state"].lower() == "uploaded"}
-          missing = expected - uploaded
-          selected = {path.name for path in Path("release-assets").iterdir() if path.is_file()}
-          failed = selected - uploaded
-          if failed:
-              sys.exit("::error::Missing uploaded assets: " + ", ".join(sorted(failed)))
-          if missing or published["isDraft"] or published["isPrerelease"]:
-              sys.exit(0)
-          releases = json.loads(Path("releases.json").read_text())
-          current = next((entry["tagName"] for entry in releases if entry["isLatest"]), None)
-          if current is None and len(releases) == 100:
-              sys.exit("::error::Cannot determine latest from the release list")
-          candidate = version(sys.argv[1])
-          if current is None or candidate > version(current):
-              print("yes")
-          PY
-          )"
-          if [[ "$promote" == yes ]]; then
-            gh release edit "$TAG" --latest
-          fi
+  publish-ios:
+    needs: [prepare, gates, build-ios]
+    concurrency:
+      group: client-v3-publish-${{ needs.prepare.outputs.tag }}-ios
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.gates.result == 'success' &&
+      needs.prepare.outputs.should_release == 'true' &&
+      needs.build-ios.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: powlshaw-v3-ios
+          path: downloaded-artifacts/powlshaw-v3-ios
+      - name: Publish iOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: >-
+          node scripts/publish-client-release-assets.mjs
+          --version "$VERSION" --tag "$TAG" --platform ios
+          --artifacts-dir downloaded-artifacts --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
