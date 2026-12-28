@@ -38,7 +38,7 @@ import { delayedSave, legacySize, resolveTypography } from "@/lib/typography";
 import { useBookTypography } from "@/lib/useBookTypography";
 import { useWishList } from "@/lib/useWishList";
 import type { UnifiedReaderViewProps } from "@/reader/UnifiedReaderView";
-import type { TypographyPage } from "@/reader/ReaderTypographyDrawer";
+
 import {
   deriveEffectiveTheme,
   ensureOptionalReadingFontsLoaded,
@@ -103,40 +103,6 @@ const PrivacyLockCurtain = lazy(() =>
 const AllNotesSheet = lazy(() =>
   import("@/features/profile/AllNotesSheet").then((m) => ({ default: m.AllNotesSheet })),
 );
-const PaperSwitcher = lazy(async () => {
-  const { ReaderTypographyDrawer, readingFonts, ReaderFontFaces } =
-    await import("@/reader/ReaderTypographyDrawer");
-  return {
-    default: function PaperSwitcher({
-      reader,
-      onClose,
-    }: {
-      reader: UnifiedReaderViewProps;
-      onClose: () => void;
-    }) {
-      const [page, setPage] = useState<TypographyPage>("main");
-      const fonts = readingFonts(reader.customFonts, reader.prefs.fontKey);
-      const close = () => (page === "main" ? onClose() : setPage("main"));
-      useBackHandler(true, close);
-      return (
-        <>
-          {!!reader.customFonts?.length && <ReaderFontFaces fonts={reader.customFonts} />}
-          <ReaderTypographyDrawer
-            reader={reader}
-            fonts={fonts}
-            activeFont={fonts.find((font) => font.key === reader.prefs.fontKey) ?? fonts[0]!}
-            page={page}
-            setPage={setPage}
-            direction={null}
-            setDirection={() => {}}
-            close={close}
-          />
-        </>
-      );
-    },
-  };
-});
-
 const LazyCoReadingView = lazy(() =>
   import("@/features/coreading/CoReadingView").then(({ CoReadingView }) => ({
     default: CoReadingView,
@@ -696,7 +662,7 @@ export function App() {
   const searchRequest = useRef(0);
   const searchHitBooks = useRef(new Set<string>());
   const [searchVersion, setSearchVersion] = useState(0);
-  const [paperOpen, setPaperOpen] = useState(false);
+  const displayAction = useRef<(() => void) | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [importingNote, setImportingNote] = useState<string | null>(null);
   const importBusy = useRef(false);
@@ -1533,7 +1499,6 @@ export function App() {
       reader.current = null;
       mountedReaderId.current = null;
       clearBookTypography();
-      setPaperOpen(false);
       setOpenBookId(null);
       setOpenTarget(null);
       setOpenChapters([]);
@@ -1546,7 +1511,6 @@ export function App() {
   const resetOverlays = useCallback(() => {
     setRevocationGeneration(++overlayGeneration.current);
     setGlobalSearchOpen(false);
-    setPaperOpen(false);
     setNotesOpen(false);
     resetWishes();
     setCircleDraftQuote(null);
@@ -2026,7 +1990,6 @@ export function App() {
     !isAppLocked &&
     !backgroundMaskActive &&
     !globalSearchOpen &&
-    !paperOpen &&
     !wishes.open &&
     !notesOpen &&
     !authModalOpen,
@@ -2688,7 +2651,6 @@ export function App() {
     !changingSession.current &&
     !globalSearchOpen &&
     !authModalOpen &&
-    !paperOpen &&
     !notesOpen &&
     !wishes.open &&
     !wishes.source &&
@@ -2739,33 +2701,12 @@ export function App() {
     if (currentSession.current?.authenticated) wishes.show();
     else setAuthModalOpen(true);
   }
-  function showComicDisplay() {
+  function showReaderDisplay() {
     if (!activeBook || !sameView() || privateScreen || reader.current?.book.id !== activeBook.id)
       return;
-    // Direction and spread position belong to the mounted reader. Use its HUD
-    // action so this command and the reader toolbar edit the same live state.
     flushSync(() => setGlobalSearchOpen(false));
-    const stage = document.querySelector<HTMLElement>(".ps-reader-root .reader-stage");
-    const surface = stage?.closest(".ps-reader-root");
-    const displayAction = () =>
-      Array.from(
-        surface?.querySelectorAll<HTMLButtonElement>('nav[aria-label="阅读工具"] button') ?? [],
-      ).find((button) => button.textContent?.trim() === "显示");
-    if (stage && !displayAction()) {
-      // A center tap opens the hidden tools without turning the page.
-      flushSync(() => {
-        stage.dispatchEvent(
-          new MouseEvent("click", {
-            bubbles: true,
-            cancelable: true,
-            clientX: window.innerWidth / 2,
-          }),
-        );
-      });
-    }
-    const action = displayAction();
-    if (action) action.click();
-    else notify("暂时无法打开漫画显示设置，请轻点页面中央后选择“显示”");
+    if (displayAction.current) displayAction.current();
+    else notify("暂时无法打开阅读设置，请稍后重试");
   }
 
   const { palette, openAtLocation, jumpRequest } = useAppCommands({
@@ -2782,8 +2723,8 @@ export function App() {
     leaveReader,
     selectTab,
     toggleTheme: toggleDarkQuick,
-    showPaper: () => setPaperOpen(true),
-    showComicDisplay,
+    showPaper: showReaderDisplay,
+    showComicDisplay: showReaderDisplay,
     showWishes,
     showNotes: () => {
       if (!activeBook) selectTab("profile");
@@ -3656,7 +3597,7 @@ export function App() {
       {readerProps ? (
         <Suspense fallback={<ReaderSurfaceFallback />}>
           <ReaderSurfaceErrorBoundary key={openTarget?.key} onClose={closeReader}>
-            <LazyUnifiedReaderView {...readerProps} />
+            <LazyUnifiedReaderView {...readerProps} displayAction={displayAction} />
           </ReaderSurfaceErrorBoundary>
         </Suspense>
       ) : null}
@@ -3672,12 +3613,6 @@ export function App() {
           else event.preventDefault();
         }}
       >
-        {readerProps && paperOpen && !privateScreen && (
-          <Suspense fallback={null}>
-            <PaperSwitcher reader={readerProps} onClose={() => setPaperOpen(false)} />
-          </Suspense>
-        )}
-
         {notesOpen && !privateScreen && (
           <Suspense fallback={null}>
             <AllNotesSheet

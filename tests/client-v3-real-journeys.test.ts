@@ -937,11 +937,13 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     const footer = canvas.match(/<footer\s+className="reader-finis"([\s\S]*?)<\/footer>/)?.[1];
     expect(footer).toContain("inert={!showFinis}");
     expect(footer).toContain("isLastChapter ? onFinish : onNext");
-    expect(footer).toContain("reader-finis-kicker");
+    expect(footer).not.toContain("reader-finis-kicker");
     expect(footer).toContain('isLastChapter ? "读完" : "下一章"');
     expect(footer).toContain("reader-finis-title");
-    expect(footer).toContain('isLastChapter ? "生成藏书票" : nextTitle ||');
-    expect(footer).not.toMatch(/<(Fleuron|Icon|svg)\b/);
+    expect(footer).toContain('isLastChapter ? "check" : "arrow-right"');
+    expect(footer).toContain("onDiscuss([-1])");
+    expect(canvas).toContain("!atChapterEnd &&");
+    expect(reader).toContain("--reader-finis-h: 44px");
   });
 
   it("defaults WarmDrawer to browsing height and lifts the sheet above the keyboard", () => {

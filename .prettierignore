@@ -1,4 +1,5 @@
 node_modules/
+.codegraph/
 .next/
 apps/*/.next/
 .next-stale-*/

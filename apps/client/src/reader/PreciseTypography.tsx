@@ -189,11 +189,13 @@ function Numeric({
 }
 
 export function PreciseTypography({
+  section,
   value,
   apply,
   reset,
   local,
 }: {
+  section: "precision" | "paragraph" | "margins";
   value: ReaderTypographyV2;
   apply: (patch: TypographyOverride) => void;
   reset: (keys: TypographyField[]) => void;
@@ -210,89 +212,97 @@ export function PreciseTypography({
       <p className="ps-ui-label">
         {local ? "仅本书 · 重置后继承全局排版" : "全局排版 · 重置后使用初始值"}
       </p>
-      {groups.map(([title, fields]) => (
-        <fieldset key={title}>
-          <legend>{title}</legend>
-          {title === "字体" && (
-            <p className="ps-ui-label">
-              按字体支持的字重显示，不模拟粗体。保留原书样式时优先使用书中指定的排版。
-            </p>
-          )}
-          {title === "页边距" && (
-            <>
-              <WarmSwitch label="左右联动" checked={linked} onCheckedChange={setLinked} />
+      {groups
+        .filter(
+          ([name]) =>
+            section === "precision" ||
+            (section === "paragraph" ? ["字体", "段落"] : ["页边距", "版面", "翻页"]).includes(
+              name,
+            ),
+        )
+        .map(([title, fields]) => (
+          <fieldset key={title}>
+            <legend>{title}</legend>
+            {title === "字体" && (
               <p className="ps-ui-label">
-                不含安全区。开启页眉页脚时会预留位置，空间不足时临时缩小边距。
+                按字体支持的字重显示，不模拟粗体。保留原书样式时优先使用书中指定的排版。
               </p>
-            </>
-          )}
-          {fields.map((field) => {
-            const v = fieldValue(value, field);
-            const clear = () => reset([field]);
-            if (field === "family" || field === "publisherMode")
-              return (
-                <button type="button" key={field} onClick={clear}>
-                  {field === "family" ? "重置字体选择" : "重置原书排版"}
-                </button>
-              );
-            if (field in choices) {
-              const [label, options] = choices[field as keyof typeof choices];
-              return (
-                <div className="type-choice" key={field}>
-                  <label>
-                    {label}
-                    <select value={v} onChange={(e) => adjust(field, e.target.value)}>
-                      {Object.entries(options).map(([k, text]) => (
-                        <option key={k} value={k}>
-                          {text}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button type="button" aria-label={"重置" + label} onClick={clear}>
-                    重置
+            )}
+            {title === "页边距" && (
+              <>
+                <WarmSwitch label="左右联动" checked={linked} onCheckedChange={setLinked} />
+                <p className="ps-ui-label">
+                  不含安全区。开启页眉页脚时会预留位置，空间不足时临时缩小边距。
+                </p>
+              </>
+            )}
+            {fields.map((field) => {
+              const v = fieldValue(value, field);
+              const clear = () => reset([field]);
+              if (field === "family" || field === "publisherMode")
+                return (
+                  <button type="button" key={field} onClick={clear}>
+                    {field === "family" ? "重置字体选择" : "重置原书排版"}
                   </button>
-                </div>
-              );
-            }
-            return (
-              <div key={field}>
-                {field === "maxLineWidth" && (
-                  <div className="type-choice">
+                );
+              if (field in choices) {
+                const [label, options] = choices[field as keyof typeof choices];
+                return (
+                  <div className="type-choice" key={field}>
                     <label>
-                      行宽模式
-                      <select
-                        value={typeof v === "number" ? "number" : v}
-                        onChange={(e) =>
-                          adjust(field, e.target.value === "number" ? 39 : e.target.value)
-                        }
-                      >
-                        <option value="number">指定宽度</option>
-                        <option value="auto">自动</option>
-                        <option value="unlimited">不限</option>
+                      {label}
+                      <select value={v} onChange={(e) => adjust(field, e.target.value)}>
+                        {Object.entries(options).map(([k, text]) => (
+                          <option key={k} value={k}>
+                            {text}
+                          </option>
+                        ))}
                       </select>
                     </label>
-                    <button type="button" aria-label="重置行宽模式" onClick={clear}>
+                    <button type="button" aria-label={"重置" + label} onClick={clear}>
                       重置
                     </button>
                   </div>
-                )}
-                {typeof v === "number" && (
-                  <Numeric
-                    name={field as Scale}
-                    value={v}
-                    change={(n) => adjust(field, n)}
-                    reset={clear}
-                  />
-                )}
-              </div>
-            );
-          })}
-          <button type="button" onClick={() => reset(fields)}>
-            重置{title}组
-          </button>
-        </fieldset>
-      ))}
+                );
+              }
+              return (
+                <div key={field}>
+                  {field === "maxLineWidth" && (
+                    <div className="type-choice">
+                      <label>
+                        行宽模式
+                        <select
+                          value={typeof v === "number" ? "number" : v}
+                          onChange={(e) =>
+                            adjust(field, e.target.value === "number" ? 39 : e.target.value)
+                          }
+                        >
+                          <option value="number">指定宽度</option>
+                          <option value="auto">自动</option>
+                          <option value="unlimited">不限</option>
+                        </select>
+                      </label>
+                      <button type="button" aria-label="重置行宽模式" onClick={clear}>
+                        重置
+                      </button>
+                    </div>
+                  )}
+                  {typeof v === "number" && (
+                    <Numeric
+                      name={field as Scale}
+                      value={v}
+                      change={(n) => adjust(field, n)}
+                      reset={clear}
+                    />
+                  )}
+                </div>
+              );
+            })}
+            <button type="button" onClick={() => reset(fields)}>
+              重置{title}组
+            </button>
+          </fieldset>
+        ))}
       <button type="button" onClick={() => reset(groups.flatMap(([, fields]) => fields))}>
         {local ? "恢复全局排版" : "恢复初始排版"}
       </button>

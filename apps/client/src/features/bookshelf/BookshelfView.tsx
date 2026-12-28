@@ -104,8 +104,8 @@ export function BookshelfView({
   onRemoveBooks,
   onRelinkFile,
   onDownloadCoReading,
-  onOpenGlobalSearch,
   onGoCoReading,
+  onOpenGlobalSearch,
   onGoByosRestore,
 }: BookshelfViewProps) {
   const [preferences, setPreferences] = useState(loadShelfPreferences);
@@ -356,6 +356,11 @@ export function BookshelfView({
       return;
     }
 
+    if (target === searchRef.current && event.key === "Enter" && query.trim()) {
+      event.preventDefault();
+      cardsRef.current?.querySelector<HTMLButtonElement>(BOOK_BUTTON)?.click();
+      return;
+    }
     if (!event.key.startsWith("Arrow") || !cardsRef.current) return;
     if (target === searchRef.current && event.key === "ArrowDown") {
       event.preventDefault();
@@ -637,34 +642,44 @@ export function BookshelfView({
           {searchOpen ? (
             <div className="mb-3">
               <div className="flex min-h-[44px] items-center gap-2 border-b border-[var(--border-hair)] bg-transparent px-1">
-                <Icon name="search" size={16} className="text-[var(--ink-muted)]" />
+                <label className="sr-only" htmlFor="shelf-search">
+                  搜索书架
+                </label>
+                <Icon name="search" size={20} className="text-[var(--ink-muted)]" />
                 <input
                   ref={searchRef}
+                  id="shelf-search"
+                  aria-keyshortcuts="/"
                   type="search"
                   aria-label="筛选书名、作者或简介"
                   value={query}
                   onChange={(event) => changeSearch({ ...search, query: event.target.value })}
-                  placeholder="筛选书名、作者或简介"
-                  className="ps-ui-label min-h-[44px] min-w-[44px] flex-1 rounded-[5px] border-0 bg-transparent px-1 text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-primary)]"
+                  placeholder="搜索书架…"
+                  className="ps-ui-label [&::-webkit-search-cancel-button]:hidden min-h-[44px] min-w-[44px] flex-1 rounded-[5px] border-0 bg-transparent px-1 text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-primary)]"
                   autoFocus
                 />
+                {query && (
+                  <button
+                    type="button"
+                    className="ps-touch-btn"
+                    aria-label="清空搜索"
+                    onClick={() => {
+                      changeSearch({ ...search, query: "" });
+                      searchRef.current?.focus();
+                    }}
+                  >
+                    <Icon name="x" size={20} />
+                  </button>
+                )}
+              </div>
+              <div className="-mx-1 flex min-w-0 flex-nowrap gap-x-3 overflow-x-auto overscroll-x-contain p-1 empty:hidden [&>select]:shrink-0 [&>select]:basis-auto">
                 <button
                   type="button"
-                  aria-label="收起搜索"
-                  onClick={closeSearch}
-                  className="ps-focus-inset ps-touch-btn ps-ui-label min-h-[44px] min-w-[44px] rounded-[5px] border-0 bg-transparent text-[12px] text-[var(--ink-secondary)] cursor-pointer"
-                >
-                  收起
-                </button>
-                <button
-                  type="button"
+                  className="ps-touch-btn ps-ui-label shrink-0 sm:hidden"
                   onClick={onOpenGlobalSearch}
-                  className="ps-focus-inset ps-ui-label min-h-[44px] min-w-[44px] shrink-0 rounded-[5px] border-0 bg-transparent px-1.5 text-[12px] text-[var(--accent-vermilion-ink)] cursor-pointer"
                 >
                   全库搜索
                 </button>
-              </div>
-              <div className="-mx-1 flex min-w-0 flex-nowrap gap-x-3 overflow-x-auto overscroll-x-contain p-1 empty:hidden [&>select]:shrink-0 [&>select]:basis-auto">
                 <ShelfFacetSelect
                   label="作者"
                   options={authors}

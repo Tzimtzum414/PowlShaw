@@ -1,10 +1,10 @@
+import { DisplayOptions, type ReaderDisplay } from "@/reader/ReaderDisplay";
 import { useEffect, useRef, useState } from "react";
 import {
   Icon,
   MoonWindowAvatar,
   SlidingSegmentedControl,
   WarmDrawer,
-  WarmSwitch,
 } from "@/components/primitives";
 import type { LibraryWorkContent } from "@/ports/types";
 import { getClientPort } from "@/ports/client-port";
@@ -62,34 +62,16 @@ export function BookTitleBlock({ work, authors }: { work: LibraryWorkContent; au
 
 export function ChapterEnd({
   work,
-  onChapter,
   onRead,
 }: {
   work: LibraryWorkContent;
-  onChapter: (slug: string) => void;
   onRead: (work: WorkTarget) => void;
 }) {
-  const { prev, next } = neighbours(work);
+  const { next } = neighbours(work);
   const adjacent = work.adjacent;
-  if (!prev && !next && !adjacent?.prev && !adjacent?.next) return null;
+  if (next || (!adjacent?.prev && !adjacent?.next)) return null;
   return (
     <footer className="ps-work-finis">
-      {(prev || next) && (
-        <nav aria-label="相邻章节">
-          {prev && (
-            <button type="button" onClick={() => onChapter(prev)}>
-              <Icon name="chevron-left" size={15} />
-              上一章
-            </button>
-          )}
-          {next && (
-            <button type="button" onClick={() => onChapter(next)}>
-              下一章
-              <Icon name="chevron-right" size={15} />
-            </button>
-          )}
-        </nav>
-      )}
       {!next && (adjacent?.prev || adjacent?.next) && (
         <div className="ps-adjacent-works">
           {(["prev", "next"] as const).map((key) => {
@@ -119,7 +101,7 @@ export function LibraryReaderDrawers({
   returnPoint,
   onFollow,
   onExcerpt,
-  chrome,
+  display,
 }: {
   panel: Exclude<LibraryPanel, "type">;
   work: LibraryWorkContent;
@@ -134,7 +116,7 @@ export function LibraryReaderDrawers({
   } | null;
   onFollow: FollowLink;
   onExcerpt: () => void;
-  chrome: import("@/reader/useReaderChrome").ReaderChrome;
+  display: ReaderDisplay;
 }) {
   const tabs = [
     { value: "aside", label: "边注", count: work.sidenotes.length },
@@ -308,26 +290,13 @@ export function LibraryReaderDrawers({
       )}
       {panel === "more" && (
         <div className="ps-work-list ps-work-more">
+          <h3>阅读显示</h3>
+          <DisplayOptions display={display} />
+          <h3>内容操作</h3>
           <button type="button" className={control} onClick={onExcerpt}>
-            <Icon name="image" size={16} />
+            <Icon name="image" size={20} />
             生成书摘图
           </button>
-          <WarmSwitch
-            className="border-b border-[var(--border-hair)] px-1 py-1"
-            label={chrome.fullscreen ? "全屏阅读" : "隐藏状态栏"}
-            checked={chrome.preferred}
-            onCheckedChange={chrome.setPreferred}
-          />
-          {chrome.retry && (
-            <button
-              type="button"
-              className={control}
-              disabled={!chrome.available}
-              onClick={() => void chrome.request(chrome.preferred)}
-            >
-              {chrome.retryLabel}
-            </button>
-          )}
         </div>
       )}
     </WarmDrawer>

@@ -17,6 +17,7 @@ const { values } = parseArgs({
     url: { type: "string" },
     "out-dir": { type: "string" },
     "library-only": { type: "boolean" },
+    "reader-only": { type: "boolean" },
   },
 });
 const target = new URL(values.url ?? process.env.CLIENT_URL ?? "about:blank");
@@ -972,7 +973,7 @@ async function journeys(browser, width, height, dark) {
     await dismiss(page);
   }
 
-  async function inspectFinis(page, root, name, next, withFooter) {
+  async function inspectFinis(page, root, name, next) {
     const marker = root.locator(
       '.reader-canvas[data-reader-ready="true"] .reader-finis[data-visible="true"]',
     );
@@ -982,67 +983,48 @@ async function journeys(browser, width, height, dark) {
       const canvas = el.closest(".reader-canvas");
       const box = el.getBoundingClientRect();
       const frame = canvas.querySelector(".reader-frame").getBoundingClientRect();
-      const action = el.querySelector("button");
+      const action = el.querySelector("button:last-child");
       const button = action.getBoundingClientRect();
-      const kicker = action.querySelector(".reader-finis-kicker");
       const title = action.querySelector(".reader-finis-title");
-      const rule = getComputedStyle(action, "::before");
-      const footer = canvas.querySelector(".reader-running.reader-folio");
-      const running = footer?.getBoundingClientRect();
       return {
         outside:
           !el.closest(".reader-track") && !canvas.querySelector(".reader-track .reader-finis"),
-        graphics: el.querySelectorAll("svg").length,
-        rule: [rule.width, rule.height],
-        kicker: kicker.innerText.trim(),
+        label: action.getAttribute("aria-label"),
         title: title.innerText.trim(),
+        graphics: action.querySelectorAll("svg").length,
+        single:
+          getComputedStyle(title).whiteSpace === "nowrap" &&
+          action.innerText.trim() === title.innerText.trim(),
         aligned:
-          getComputedStyle(action).textAlign === "right" &&
-          [kicker, title, action].every(
-            (node) => Math.abs(node.getBoundingClientRect().right - box.right) <= 1,
-          ) &&
-          Math.abs(button.bottom - box.bottom) <= 1,
+          Math.abs(button.right - box.right) <= 1 && Math.abs(button.bottom - box.bottom) <= 1,
         right: button.right,
         bottom: button.bottom,
         top: button.top,
-        frameTop: frame.top,
         frameBottom: frame.bottom,
         frameRatio: frame.height / innerHeight,
-        markerTop: box.top,
-        markerBottom: box.bottom,
-        footerTop: running?.top,
-        running:
-          !!running &&
-          running.height > 0 &&
-          running.bottom <= innerHeight + 1 &&
-          getComputedStyle(footer).visibility === "visible" &&
-          Number(getComputedStyle(footer).opacity) > 0,
+        folio: !!canvas.querySelector(".reader-folio"),
       };
     });
     result.measurements[name] = metrics;
     check(
-      "Pure Type C chapter marker outside reader track",
+      "single line chapter marker outside reader track",
       metrics.outside &&
-        !metrics.graphics &&
-        metrics.rule[0] === "20px" &&
-        metrics.rule[1] === "1px" &&
-        metrics.kicker === (next ? "下一章 →" : "读完 →") &&
-        (next ? metrics.title.endsWith(next) : metrics.title === "生成藏书票"),
+        metrics.graphics === 1 &&
+        metrics.single &&
+        !metrics.folio &&
+        metrics.title === (next ? "下一章" : "读完") &&
+        metrics.label.includes(next || "生成藏书票"),
       metrics,
     );
     check(
-      "bottom-right marker clears running footer and preserves maximized reading area",
+      "bottom-right action clears text and preserves reading area",
       metrics.aligned &&
         metrics.right > width * 0.65 &&
         metrics.right <= width &&
         metrics.bottom > height * 0.8 &&
         metrics.bottom <= height &&
         metrics.frameRatio >= 0.88 &&
-        metrics.markerTop <= metrics.top &&
-        metrics.bottom <= metrics.markerBottom + 0.5 &&
-        metrics.markerBottom <= metrics.frameBottom + 0.5 &&
-        metrics.running === withFooter &&
-        (!withFooter || metrics.markerBottom <= metrics.footerTop + 0.5),
+        metrics.top >= metrics.frameBottom - 0.5,
       metrics,
     );
     await capture(page, name);
@@ -1116,7 +1098,7 @@ async function journeys(browser, width, height, dark) {
       const prefix = "reader-" + layout;
       const frame = root.locator(".reader-frame");
       const marker = root.locator(".reader-finis");
-      await inspectFinis(page, root, prefix + "-next", "再访", false);
+      await inspectFinis(page, root, prefix + "-next", "再访");
       await marker.locator("button").click();
       await root.locator(".reader-chapter-title").filter({ hasText: "再访" }).waitFor();
       await toggle(false);
@@ -1144,11 +1126,11 @@ async function journeys(browser, width, height, dark) {
           el.scrollTo({ left: -el.scrollWidth, top: el.scrollHeight, behavior: "instant" }),
         );
       }
-      await inspectFinis(page, root, prefix + "-chapter-end", "归途", true);
+      await inspectFinis(page, root, prefix + "-chapter-end", "归途");
       await marker.locator("button").click();
       await root.locator(".reader-chapter-title").filter({ hasText: "归途" }).waitFor();
       await toggle(false);
-      await inspectFinis(page, root, prefix + "-book-end", null, true);
+      await inspectFinis(page, root, prefix + "-book-end", null);
       await marker.locator("button").click();
       await modal(page).locator(".reader-bookplate").waitFor();
       await capture(page, prefix + "-bookplate");
@@ -1175,10 +1157,10 @@ async function journeys(browser, width, height, dark) {
       .count();
     check("hidden HUD leaves no ghost elements", ghosts === 0, ghosts);
     check(
-      "no quiet hairline",
-      (await root.locator('.reader-filament,[data-quiet="true"]').count()) === 0,
+      "one optional quiet progress line",
+      (await root.locator('.reader-filament[data-quiet="true"]').count()) === 1,
     );
-    await inspectFinis(page, root, prefix + "reader", "再访", false);
+    await inspectFinis(page, root, prefix + "reader", "再访");
     await toggle(true);
     const buttons = root.locator(".reader-scrubber-step");
     await buttons.first().waitFor();
@@ -1305,7 +1287,7 @@ async function journeys(browser, width, height, dark) {
     await dismiss(page);
     await toggle(true);
     await root.getByRole("button", { name: "更多阅读选项", exact: true }).click();
-    await root.getByRole("button", { name: "读完藏书票", exact: true }).click();
+    await root.getByRole("button", { name: "生成藏书票", exact: true }).click();
     const finisDialog = await inspectModal(page);
     const bookplate = finisDialog.locator("svg.reader-bookplate");
     const bookplateMetrics = await bookplate.evaluate((svg) => ({
@@ -1969,7 +1951,7 @@ async function journeys(browser, width, height, dark) {
       await assertShelfHasNoFocusOutlines(page);
     });
     for (const book of fixtures) await step(page, "read-" + book.ext, () => read(page, book));
-    await step(page, "circle", () => circle(page));
+    if (!values["reader-only"]) await step(page, "circle", () => circle(page));
   });
 
   // Exercise all four layout engines in both themes without changing the immersive journeys.
@@ -1998,6 +1980,13 @@ async function journeys(browser, width, height, dark) {
       },
     },
   );
+
+  if (values["reader-only"]) {
+    check("page errors", pageErrors === 0, pageErrors);
+    check("console errors", consoleErrors === 0, consoleErrors);
+    check("external requests", external === 0, external);
+    return result;
+  }
 
   const settingsItems = [
     "导出本地备份",
@@ -2336,14 +2325,12 @@ async function journeys(browser, width, height, dark) {
 
 await mkdir(output, { recursive: true });
 const report = {
-  sources: values["library-only"]
-    ? { fixtureIpc: ["library"] }
-    : {
+  sources: values["reader-only"]
+    ? {
         browser: [
           "shelf",
           "txt",
           "md",
-          "circle",
           "reader-toc",
           "reader-search-ime",
           "reader-search-viewport",
@@ -2352,20 +2339,37 @@ const report = {
           "paged",
           "spread",
         ],
-        fixtureIpc: [
-          "salon",
-          "library",
-          "profile",
-          "interface-papers",
-          "sync",
-          "notes",
-          "report",
-          "about",
-          "backup",
-          "member-profile",
-          "offline-download",
-        ],
-      },
+      }
+    : values["library-only"]
+      ? { fixtureIpc: ["library"] }
+      : {
+          browser: [
+            "shelf",
+            "txt",
+            "md",
+            "circle",
+            "reader-toc",
+            "reader-search-ime",
+            "reader-search-viewport",
+            "scroll",
+            "vertical",
+            "paged",
+            "spread",
+          ],
+          fixtureIpc: [
+            "salon",
+            "library",
+            "profile",
+            "interface-papers",
+            "sync",
+            "notes",
+            "report",
+            "about",
+            "backup",
+            "member-profile",
+            "offline-download",
+          ],
+        },
   runs: [],
   complete: false,
 };

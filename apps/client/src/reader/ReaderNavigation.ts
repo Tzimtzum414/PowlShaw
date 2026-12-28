@@ -130,6 +130,7 @@ interface InputOptions extends ReaderScope {
   swipe: boolean;
   volume: boolean;
   oneHand: boolean;
+  zone?: "narrow" | "normal" | "wide";
   turn: (delta: -1 | 1) => void;
   back: () => void;
   toggle: () => void;
@@ -250,7 +251,7 @@ export function useReaderInputs(options: InputOptions) {
       return;
     }
     // Wait only on images. A second tap must not turn the page underneath the viewer.
-    const delta = tapTurn(x, stage.getBoundingClientRect(), rtl, oneHand);
+    const delta = tapTurn(x, stage.getBoundingClientRect(), rtl, oneHand, options.zone);
     const timer = window.setTimeout(() => {
       pendingTap.current = null;
       if (!image.isConnected || window.getSelection()?.isCollapsed === false) return;
@@ -286,6 +287,22 @@ export function useReaderInputs(options: InputOptions) {
         }
         return;
       }
+      if (
+        e.key === "Enter" &&
+        !e.altKey &&
+        !turnBlocked(e.target instanceof Element ? e.target : null)
+      ) {
+        e.preventDefault();
+        toggle();
+        requestAnimationFrame(() =>
+          document
+            .querySelector<HTMLButtonElement>(
+              ".reader-top button, .ps-work-hud[data-visible=true] .ps-work-top button",
+            )
+            ?.focus({ preventScroll: true }),
+        );
+        return;
+      }
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         e.preventDefault();
         turn((e.key === "ArrowLeft") === rtl ? 1 : -1);
@@ -308,7 +325,7 @@ export function useReaderInputs(options: InputOptions) {
       window.removeEventListener("keydown", keyDown);
       if (volume) window.removeEventListener("ps-native-volume-key", volumeKey);
     };
-  }, [active, back, blocked, bookmark, ownerDialog, rtl, search, turn, volume, cancelTap]);
+  }, [active, back, blocked, bookmark, ownerDialog, rtl, search, turn, toggle, volume, cancelTap]);
   function end(e: ReactPointerEvent<HTMLDivElement>, cancel: boolean) {
     const drag = pointer.current;
     if (!drag || e.pointerId !== drag.id) return;
@@ -436,7 +453,13 @@ export function useReaderInputs(options: InputOptions) {
       const target = e.target as Element;
       if (!active || e.altKey || target.closest(interactive)) return;
       if (dismissSelection() || blocked || turnBlocked(target)) return;
-      const delta = tapTurn(e.clientX, e.currentTarget.getBoundingClientRect(), rtl, oneHand);
+      const delta = tapTurn(
+        e.clientX,
+        e.currentTarget.getBoundingClientRect(),
+        rtl,
+        oneHand,
+        options.zone,
+      );
       if (delta) turn(delta);
       else toggle();
     },

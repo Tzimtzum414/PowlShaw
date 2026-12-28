@@ -258,7 +258,7 @@ export function BookshelfToolbar({
                 onClick={onToggleSearch}
                 className={TOOLBAR_ICON_CLASS}
               >
-                <Icon name="search" size={18} />
+                <Icon name="search" size={20} />
               </button>
               <div ref={viewMenu} className="relative">
                 <button

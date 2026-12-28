@@ -202,7 +202,7 @@ try {
       const more = page.getByRole("button", { name: "更多阅读选项" });
       if (!(await more.isVisible())) await page.mouse.click(x, 600);
       await more.click();
-      await page.getByRole("button", { name: "全屏阅读", exact: true }).click();
+      await page.getByRole("switch", { name: "全屏阅读", exact: true }).click();
       await page.waitForFunction(() => document.fullscreenElement?.matches(".ps-reader-root"));
       await page.evaluate(() => document.exitFullscreen());
       assert.equal(
@@ -210,7 +210,7 @@ try {
         "on",
       );
       if (!(await more.isVisible())) await page.mouse.click(x, 600);
-      await more.click();
+      if ((await more.getAttribute("aria-expanded")) !== "true") await more.click();
       await page.getByRole("button", { name: "尚未全屏，点此重试" }).click();
       await page.waitForFunction(() => document.fullscreenElement?.matches(".ps-reader-root"));
     }

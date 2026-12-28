@@ -152,8 +152,8 @@ try {
         .evaluate((el) => getComputedStyle(el).backdropFilter);
     assert.equal(await filter(".reader-hud"), "blur(12px)");
     await button("排版").click();
-    assert.equal(await filter(".reader-preview-sheet"), "blur(10px)");
-    const drawer = page.locator(".reader-preview-sheet");
+    assert.equal(await filter(".reader-quick-sheet"), "blur(10px)");
+    const drawer = page.locator(".reader-quick-sheet");
     const same = drawer.locator('.reader-paper[aria-label*="应用底色"]');
     await same.click();
     await button("恢复跟随应用").click();
@@ -173,6 +173,7 @@ try {
         path: join(tmpdir(), "ps2e-papers.png"),
       });
     }
+    await button("阅读显示与操作").click();
     const focus = page.getByRole("group", { name: "当前段引导" });
     assert.equal(
       await focus.getByRole("button", { name: "轻提示" }).getAttribute("aria-pressed"),
@@ -189,18 +190,26 @@ try {
     await guide.waitFor();
     await page.mouse.click(width / 2, 420);
     await button("排版").click();
-    await button("详细排版").click();
+    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
     await page.getByRole("switch", { name: "左右联动" }).click();
     await edit("左页边距 px", "160");
     assert.equal(await input("右页边距 px").inputValue(), "160");
     await button("重置页边距组").click();
     assert.equal(await input("右页边距 px").inputValue(), "26");
     await page.getByRole("switch", { name: "左右联动" }).click();
+    const chooseGroup = async (name) => {
+      if (width >= 640) {
+        await button("返回排版与纸色").click();
+        await button(name).click();
+      }
+    };
+    await chooseGroup("字体与段落");
     await edit("字号 px", "28.5");
     await input("字号 px").press("ArrowUp");
     await input("字号 px").press("Enter");
     await edit("段后距 em", "1.35");
     await edit("字距 em", "-0.03");
+    await chooseGroup("页边距与栏距");
     await edit("左页边距 px", "74");
     await page.waitForFunction(
       () => getComputedStyle(document.querySelector(".reader-track")).fontSize === "29px",
@@ -213,8 +222,9 @@ try {
     await page.screenshot({ path: join(tmpdir(), "wp04-" + width + ".png") });
     await button("返回排版与纸色").click();
     await page.getByRole("switch", { name: "只对本书生效" }).click();
-    await button("详细排版").click();
+    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
     await edit("右页边距 px", "109");
+    await chooseGroup("字体与段落");
     await edit("行高", "2.15");
     await button("重置行高").click();
     assert.equal(await input("行高").inputValue(), "1.85");
@@ -225,7 +235,7 @@ try {
         .map(([, v]) => JSON.parse(v)),
     );
     assert.deepEqual(saved, [{ version: 2, layout: { margins: { right: 109 } } }]);
-    await button("详细排版").click();
+    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
     await button("恢复全局排版").click();
     await page.waitForFunction(() =>
       Object.entries(localStorage).some(

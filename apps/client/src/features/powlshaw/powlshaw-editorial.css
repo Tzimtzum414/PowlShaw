@@ -295,10 +295,7 @@
       var(--ps-safe-top) + min(max(var(--meta-top, 0px), var(--type-top)), max(0px, 50% - 72px))
     )
     calc(var(--ps-safe-right) + min(var(--type-right), max(0px, 50% - 80px)))
-    calc(
-      var(--ps-safe-bottom) +
-        min(max(var(--meta-bottom, 0px), var(--type-bottom)), max(0px, 50% - 72px))
-    )
+    calc(var(--ps-safe-bottom) + min(max(44px, var(--type-bottom)), max(0px, 50% - 72px)))
     calc(var(--ps-safe-left) + min(var(--type-left), max(0px, 50% - 80px)));
   max-width: var(--type-width);
   margin-inline: auto;
@@ -423,15 +420,6 @@
   user-select: none;
   font-family: var(--font-display-serif);
 }
-.ps-work-finis nav {
-  display: flex;
-  justify-content: center;
-  gap: 32px;
-  margin-top: 12px;
-}
-.ps-work-finis nav button {
-  font-size: 16px;
-}
 .ps-adjacent-works {
   display: flex;
   align-items: flex-start;
@@ -496,14 +484,14 @@
   right: 0;
   color: var(--ink-primary);
   pointer-events: auto;
-  padding-inline: calc(10px + var(--ps-safe-left)) calc(10px + var(--ps-safe-right));
+  padding-inline: calc(16px + var(--ps-safe-left)) calc(16px + var(--ps-safe-right));
 }
 .ps-work-top {
   top: 0;
   display: flex;
   align-items: center;
   padding-top: var(--ps-safe-top);
-  height: calc(56px + var(--ps-safe-top));
+  height: calc(52px + var(--ps-safe-top));
   border-bottom: 1px solid var(--border-hair);
 }
 .ps-work-top > span {
@@ -522,9 +510,7 @@
 }
 .ps-work-bottom {
   bottom: 0;
-  max-width: 800px;
-  margin: auto;
-  padding-bottom: calc(8px + var(--ps-safe-bottom));
+  padding-bottom: var(--ps-safe-bottom);
   border-top: 1px solid var(--border-hair);
   color: var(--ink-secondary);
 }
@@ -549,6 +535,7 @@
 }
 .ps-leaf-meta .ps-tabular {
   align-self: flex-end;
+  margin-top: auto;
 }
 .ps-work-list {
   max-width: 650px;
@@ -1515,10 +1502,14 @@
     padding-inline: calc(20px + var(--ps-safe-left)) calc(20px + var(--ps-safe-right));
   }
   .ps-work-bottom {
-    padding-inline: 32px;
-    border-radius: var(--ps-radius-card) var(--ps-radius-card) 0 0;
-    box-shadow: var(--ps-shadow-float);
+    padding-inline: 20px;
   }
+}
+.ps-library-surface {
+  --reader-folio-edge: var(--leaf-margin, 20px);
+}
+.ps-leaf-meta .ps-tabular {
+  line-height: 36px;
 }
 .ps-work-canvas .ps-work-frame[data-spread] {
   max-width: max(min(84em, 1380px), calc(36em + var(--leaf-gap)));

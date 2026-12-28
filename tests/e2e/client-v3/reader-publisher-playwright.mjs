@@ -203,6 +203,7 @@ try {
     await page.screenshot({ path: join(tmpdir(), "wp03-" + width + ".png") });
     await page.mouse.click(width / 2, height / 2);
     await page.getByRole("button", { name: "排版", exact: true }).click();
+    await page.getByRole("button", { name: "原书样式", exact: true }).click();
     const select = page.getByLabel("原书排版", { exact: true });
     await select.selectOption("body");
     await installed(0);
@@ -216,8 +217,9 @@ try {
     await page.screenshot({ path: join(tmpdir(), "wp03-drawer-" + width + ".png") });
     await page.keyboard.press("Escape");
     await select.waitFor({ state: "hidden" });
-    if (await page.getByRole("button", { name: "排版", exact: true }).isVisible())
-      await page.mouse.click(width / 2, height / 2);
+    await page.getByRole("button", { name: "关闭排版与纸色" }).click();
+    await page.mouse.click(width / 2, height / 2);
+
     await page
       .getByRole("button", { name: /下一章/ })
       .first()

@@ -1,3 +1,4 @@
+import { useReaderDisplay, useReaderIdle, useReadingMinutes } from "./ReaderDisplay";
 import { sampleSentence, useReaderFont } from "../lib/local-fonts";
 import { useReaderChrome, type ReaderChrome, type ReaderChromeController } from "./useReaderChrome";
 import { useLocalChoice } from "@/lib/use-local-choice";
@@ -153,6 +154,7 @@ const ImageLightbox = lazy(() =>
 );
 
 export interface UnifiedReaderViewProps {
+  readonly displayAction?: import("react").Ref<() => void>;
   readonly book: ShelfBook;
   readonly chapters: readonly ReaderChapter[];
   readonly marks: readonly ReaderHighlightMark[];
@@ -566,6 +568,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     (immersiveHideStatusBar) => reader.onUpdatePrefs({ immersiveHideStatusBar }),
     reader.onNotify,
   );
+  const display = useReaderDisplay(chrome, prefs.showHeaderFooterMeta);
+  const minutes = useReadingMinutes();
   const controls = {
     ...reader,
     prefs,
@@ -620,13 +624,16 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const [selection, setSelection] = useState<PendingSelectionState | null>(null);
   const nextEditorId = useRef(0);
   const [note, setNote] = useState<{ editorInstanceId: number; target: NoteTarget } | null>(null);
-  const temporary = !!(panel || note || selection || menu || footnoteOpen);
+  const [pinType, setPinType] = useState(false);
+  const typePinned = panel === "typography" && pinType && canPin && !side;
+  const modalPanel = !!panel && !typePinned;
+  const temporary = !!(modalPanel || note || selection || menu || footnoteOpen);
   const blocked = temporary || (!!side && !pinned);
   // The selection dock replaces Android ActionMode and must keep it suppressed.
   useReaderSelectionMenu(
     surface,
     reader.onSelectionMenuSuppressed,
-    !!(panel || note || (side && !pinned) || menu || footnoteOpen),
+    !!(modalPanel || note || (side && !pinned) || menu || footnoteOpen),
   );
   const rest = useReadingRestClock({ minutes: restMinutes, active: true, paused: blocked });
   const onScrollPause = useEffectEvent(() => {
@@ -682,6 +689,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     setHud(false);
     setMenu(false);
   }, []);
+  useReaderIdle(surface, hud, blocked || !!side || typePinned, hideHud);
   const openFootnote = useCallback(() => {
     hideHud();
     setFootnoteOpen(true);
@@ -760,6 +768,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       setPanel(value);
     },
     [hideHud, pinned, canPin, pinRequested, beforeReflow],
+  );
+  useImperativeHandle(
+    reader.displayAction,
+    () => () => {
+      if (!blocked) open("typography");
+    },
+    [open, blocked],
   );
   const openImage = useCallback((src: string, alt: string) => open({ src, alt }), [open]);
   const openFinis = useCallback(() => {
@@ -860,6 +875,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   // An asynchronous action can finish after the reader opens another panel.
   const closePanel = () => {
     navigation.current++;
+    if (typePinned) beforeReflow();
     setPanel((current) => (current === panel ? null : current));
   };
   const closeTypography = () => (typePage === "main" ? closePanel() : setTypePage("main"));
@@ -909,7 +925,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       loadingChapter.current !== null ||
       document.hidden ||
       comic ||
-      panel ||
+      modalPanel ||
       !reader.onLoadChapter
     )
       return false;
@@ -964,7 +980,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       if (mode === "back") setHistory((stack) => stack.slice(0, -1));
       if (mode !== "strip") {
         hideHud();
-        closePanel();
+        if (!typePinned) closePanel();
         if (!pinned) setSide(null);
         if (footnoteOpen) closeFootnote();
         dismissSelection();
@@ -1013,6 +1029,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     const index = delta > 0 ? after : before;
     const target = index === undefined ? undefined : chapters[index];
     if (target) {
+      hideHud();
       rest.onPageTurn();
       navigate(
         {
@@ -1064,6 +1081,9 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const back = (native = false) => {
     if (note) return;
     if (footnoteOpen) closeFootnote();
+    else if (typePinned && dismissSelection()) return;
+    else if (typePinned && menu) setMenu(false);
+    else if (typePinned && hud) hideHud();
     else if (panel === "typography") closeTypography();
     else if (panel) closePanel();
     else if (dismissSelection()) return;
@@ -1108,12 +1128,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       : prefs.pageTurnMode !== "scroll" && prefs.writingDirection !== "vertical-rl",
     volume: prefs.volumeKeyTurn,
     oneHand: prefs.oneHandNextOnly,
+    zone: display.zone,
     turn,
     // The drawer and dialog primitives handle Escape themselves.
     back: () => {
       const dialog = document.querySelector('dialog[open], [aria-modal="true"]');
       if (dialog && !surface.current?.contains(dialog)) return;
-      if (image || (!panel && (!side || pinned || temporary))) back();
+      if (image || typePinned || (!panel && (!side || pinned || temporary))) back();
     },
     toggle: () => setHud((value) => !value),
     dismissSelection,
@@ -1130,7 +1151,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     <div
       ref={surface}
       data-reading-surface="true"
-      data-pane-pinned={pinned || undefined}
+      data-pane-pinned={pinned || typePinned || undefined}
+      data-type-pinned={typePinned || undefined}
       className="ps-reader-root fixed inset-0 z-40 overflow-hidden bg-[var(--bg-sheet)] text-[var(--ink-primary)]"
       style={getReadingSurfaceCssVars(palette) as CSSProperties}
     >
@@ -1175,6 +1197,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           />
         ) : (
           <ReaderCanvas
+            display={display}
             key={chapter.key}
             reader={controls}
             readingFocus={readingFocus}
@@ -1238,6 +1261,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       />
       {hud && (
         <ReaderHud
+          display={display}
+          minutes={minutes}
+          readingFocus={readingFocus}
+          setReadingFocus={setReadingFocus}
           reader={controls}
           viewport={viewport}
           ordinal={ordinal}
@@ -1253,7 +1280,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           openFinis={openFinis}
           leave={leave}
           bookmark={bookmark}
-          backTitle={undefined}
+          backTitle={previous && chapters.find((c) => c.index === previous.chapterIndex)?.title}
           goBack={() => {
             if (previous) navigate(previous, "back");
           }}
@@ -1266,12 +1293,14 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           ]}
         />
       )}
-      <ReaderReturnChip
-        backTitle={previous && chapters.find((c) => c.index === previous.chapterIndex)?.title}
-        goBack={() => {
-          if (previous) navigate(previous, "back");
-        }}
-      />
+      {!hud && !blocked && (
+        <ReaderReturnChip
+          backTitle={previous && chapters.find((c) => c.index === previous.chapterIndex)?.title}
+          goBack={() => {
+            if (previous) navigate(previous, "back");
+          }}
+        />
+      )}
       {selection && (
         <ReaderSelection
           reader={{
@@ -1319,6 +1348,19 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       <Suspense fallback={loading}>
         {panel === "typography" ? (
           <ReaderTypographyDrawer
+            pin={
+              canPin && !side
+                ? {
+                    active: typePinned,
+                    blocked: !!(note || selection || menu || footnoteOpen),
+                    toggle: () => {
+                      beforeReflow();
+                      setPinType(!typePinned);
+                    },
+                  }
+                : undefined
+            }
+            display={display}
             reader={controls}
             page={typePage}
             setPage={setTypePage}

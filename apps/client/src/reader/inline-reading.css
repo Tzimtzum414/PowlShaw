@@ -192,8 +192,10 @@
 .reader-canvas[data-gesture-hint] .reader-folio {
   visibility: hidden;
 }
-.reader-canvas[data-gesture-hint] .reader-finis {
-  bottom: calc(var(--reader-inset-bottom) + 34px);
+.reader-canvas[data-gesture-hint]:has(.reader-finis[data-visible="true"])::after {
+  top: var(--reader-inset-top);
+  bottom: auto;
+  background: var(--bg-sheet);
 }
 .reader-canvas[data-hint-fading]::after {
   opacity: 0;

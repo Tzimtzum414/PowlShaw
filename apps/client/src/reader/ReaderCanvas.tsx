@@ -1,3 +1,5 @@
+import type { ReaderDisplay } from "./ReaderDisplay";
+import { ReaderFilament } from "./ReaderHud";
 import { typographyVars } from "../lib/typography";
 import { readingPercent } from "./reading-progress";
 import {
@@ -55,6 +57,7 @@ import "./inline-reading.css";
 const readerTextStyle = { fontFamily: "var(--ps-reader-font)" } as const;
 
 type CanvasProps = {
+  display: ReaderDisplay;
   reader: UnifiedReaderViewProps;
   chapter: ReaderChapter;
   ordinal: number;
@@ -372,49 +375,6 @@ const Paragraph = memo(function Paragraph({
 
 const noMarks: readonly ReaderHighlightMark[] = [];
 
-function formatRunningTime(date: Date) {
-  return date.toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function RunningClock() {
-  const [time, setTime] = useState(() => formatRunningTime(new Date()));
-
-  useEffect(() => {
-    let timer: number | undefined;
-    const clearTimer = () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      timer = undefined;
-    };
-    const schedule = () => {
-      clearTimer();
-      if (document.hidden) return;
-      const delay = 60_000 - (Date.now() % 60_000) + 1;
-      timer = window.setTimeout(() => {
-        setTime(formatRunningTime(new Date()));
-        schedule();
-      }, delay);
-    };
-    const handleVisibility = () => {
-      clearTimer();
-      if (!document.hidden) {
-        setTime(formatRunningTime(new Date()));
-        schedule();
-      }
-    };
-    schedule();
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      clearTimer();
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, []);
-
-  return <span className="ps-tabular">{time}</span>;
-}
-
 function selectionIntersectsConcealed(track: HTMLElement, selection: Selection | null) {
   if (!selection || selection.rangeCount === 0) return null;
   const ranges = Array.from({ length: selection.rangeCount }, (_, index) =>
@@ -479,6 +439,7 @@ function sanitizedSelectionText(track: HTMLElement, selection: Selection | null)
 
 // Keep scroll updates local to the running header while the toolbar is out of sight.
 function RunningHeader({
+  display,
   frame,
   paged,
   vertical,
@@ -488,7 +449,7 @@ function RunningHeader({
   reader,
   hudVisible,
   onProgress,
-}: Pick<CanvasProps, "reader" | "ordinal" | "chapter" | "hudVisible" | "onProgress"> &
+}: Pick<CanvasProps, "display" | "reader" | "ordinal" | "chapter" | "hudVisible" | "onProgress"> &
   Pick<ReturnType<typeof useReaderLayout>, "frame" | "paged" | "vertical" | "layout">) {
   const [scrolled, setScrolled] = useState(0);
   // The frame is a later sibling, so attach after its ref and initial scroll
@@ -532,10 +493,12 @@ function RunningHeader({
   }, [onProgress, hudVisible, overallPercent]);
   return (
     <>
-      {reader.prefs.showHeaderFooterMeta && (
+      {display.line.enabled && !hudVisible && (
+        <ReaderFilament overallPercent={overallPercent} quiet />
+      )}
+      {display.showHeader && (
         <div className="reader-running ps-ui-label" aria-hidden={hudVisible}>
           <span className="truncate">{chapter.title}</span>
-          <span className="ps-tabular">{Math.round(overallPercent)}%</span>
         </div>
       )}
     </>
@@ -558,7 +521,7 @@ export function ReaderCanvas(props: CanvasProps) {
   return (
     <div
       className="reader-canvas grid place-items-center"
-      data-meta-visible={prefs.showHeaderFooterMeta ? "true" : "false"}
+      data-meta-visible={props.display.showHeader ? "true" : "false"}
       style={{ fontSize }}
     >
       <div className="reader-chapter-status" role={chapterState === "failed" ? "alert" : "status"}>
@@ -579,6 +542,7 @@ export function ReaderCanvas(props: CanvasProps) {
 }
 
 function ReadyReaderCanvas({
+  display,
   reader,
   chapter: sourceChapter,
   ordinal,
@@ -779,7 +743,7 @@ function ReadyReaderCanvas({
     <div
       className="reader-canvas"
       data-reader-ready="true"
-      data-meta-visible={prefs.showHeaderFooterMeta ? "true" : "false"}
+      data-meta-visible={display.showHeader ? "true" : "false"}
       data-reader-book={book.id}
       data-reader-chapter={chapter.index}
       style={style}
@@ -806,6 +770,7 @@ function ReadyReaderCanvas({
         />
       )}
       <RunningHeader
+        display={display}
         frame={frame}
         paged={paged}
         vertical={vertical}
@@ -898,48 +863,39 @@ function ReadyReaderCanvas({
         aria-hidden={!showFinis}
         inert={!showFinis}
       >
+        {book.origin === "coreading" && (
+          <button
+            type="button"
+            className="reader-chapter-notes"
+            data-reader-interactive="true"
+            onClick={() => onDiscuss([-1])}
+          >
+            整章批注
+          </button>
+        )}
         <button
           type="button"
           data-reader-interactive="true"
+          aria-label={
+            isLastChapter
+              ? "读完，生成藏书票"
+              : "下一章 · " + (nextTitle || "第 " + (ordinal + 2) + " 章")
+          }
+          title={isLastChapter ? "生成藏书票" : nextTitle}
           onClick={isLastChapter ? onFinish : onNext}
         >
-          <span className="reader-finis-kicker">
-            {isLastChapter ? "读完" : "下一章"}
-            <span aria-hidden="true"> →</span>
-          </span>
-          <span className="reader-finis-title">
-            {isLastChapter ? "生成藏书票" : nextTitle || `第 ${ordinal + 2} 章`}
-          </span>
+          <span className="reader-finis-title">{isLastChapter ? "读完" : "下一章"}</span>
+          <Icon name={isLastChapter ? "check" : "arrow-right"} size={20} />
         </button>
       </footer>
-      {prefs.showHeaderFooterMeta &&
-        (layout.spread ? (
-          <div
-            className="reader-running reader-folio reader-leaves ps-ui-label"
-            aria-hidden={hudVisible}
-          >
-            <span aria-label={`左页 ${layout.page * 2 + 1}`}>
-              左页 <bdi className="ps-tabular">{layout.page * 2 + 1}</bdi>
-            </span>
-            {layout.page * 2 + 2 <= layout.leaves && (
-              <span aria-label={`右页 ${layout.page * 2 + 2}`}>
-                右页 <bdi className="ps-tabular">{layout.page * 2 + 2}</bdi>
-              </span>
-            )}
-          </div>
-        ) : (
-          <div className="reader-running reader-folio ps-ui-label" aria-hidden={hudVisible}>
-            <span>
-              第 {ordinal + 1} / {chapters.length} 章
-            </span>
-            {paged && (
-              <span className="ps-tabular">
-                {layout.page + 1} / {layout.total} 页
-              </span>
-            )}
-            <RunningClock />
-          </div>
-        ))}
+      {display.folio.enabled && !atChapterEnd && paged && (
+        <div
+          className="reader-running reader-folio ps-ui-label ps-tabular"
+          aria-hidden={hudVisible}
+        >
+          {layout.page + 1} / {layout.total}
+        </div>
+      )}
     </div>
   );
 }

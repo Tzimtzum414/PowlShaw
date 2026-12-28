@@ -1,3 +1,6 @@
+import type { ComponentProps } from "react";
+import { DisplayOptions, type ReaderDisplay } from "./ReaderDisplay";
+import { typographyScales } from "@powlshaw/contracts";
 import { LocalFontPicker } from "../components/reading/LocalFontPicker";
 import { ensureFace, sampleSentence } from "../lib/local-fonts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -25,7 +28,8 @@ import { FontComparison } from "./FontComparison";
 
 export { ReaderFontFaces, readingFonts } from "../components/reading/ReaderFontFaces";
 
-export type TypographyPage = "main" | "fonts" | "layout" | "precision";
+export type TypographyPage =
+  "main" | "fonts" | "display" | "precision" | "publisher" | "margins" | "paragraph";
 
 // Only these fields have a per-book representation. Paper, dimming and device
 // controls always go through the original global writer, even in a mixed patch.
@@ -97,7 +101,10 @@ function updateTypography(reader: UnifiedReaderViewProps, patch: Partial<ReaderT
   if (Object.keys(global).length) reader.onUpdatePrefs(global);
 }
 
+type Pin = { active: boolean; toggle: () => void; blocked: boolean };
 type Props = {
+  pin?: Pin | undefined;
+  display: ReaderDisplay;
   reader: UnifiedReaderViewProps;
   page: TypographyPage;
   setPage: (page: TypographyPage) => void;
@@ -116,14 +123,13 @@ type Props = {
 
 const modes = [
   ["cover", "覆盖"],
-  ["slide", "平滑"],
+  ["slide", "平移"],
   ["none", "无动画"],
-  ["scroll", "上下滚动"],
+  ["scroll", "滚动"],
 ] as const;
 
 const flatRowClass = "flex min-h-11 items-center gap-1 border-b border-[var(--border-hair)]";
 const flatChoiceButton = "reader-action reader-choice";
-
 function LayoutOptions({
   reader,
   direction,
@@ -134,7 +140,8 @@ function LayoutOptions({
   const [narrow, setNarrow] = useState(false);
   useLayoutEffect(() => {
     if (direction) return;
-    const frame = document.querySelector(".ps-work-frame, .reader-frame");
+    const frame =
+      document.querySelector(".ps-work-frame") ?? document.querySelector(".reader-frame");
     if (!frame) return;
     const read = () => setNarrow(frame.hasAttribute("data-columns-narrow"));
     read();
@@ -145,41 +152,42 @@ function LayoutOptions({
   const vertical = !direction && prefs.writingDirection === "vertical-rl";
   return (
     <>
-      {vertical ? (
-        <p className="ps-ui-label">竖排时左右滚动</p>
-      ) : (
-        <div className={flatRowClass}>
-          {direction
-            ? (
-                [
-                  ["rtl", "从右向左"],
-                  ["ltr", "从左向右"],
-                  ["strip", "条漫长卷"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  type="button"
-                  key={key}
-                  className={flatChoiceButton}
-                  aria-pressed={direction === key}
-                  onClick={() => setDirection(key)}
-                >
-                  {label}
-                </button>
-              ))
-            : modes.map(([key, label]) => (
-                <button
-                  type="button"
-                  key={key}
-                  className={flatChoiceButton}
-                  aria-pressed={prefs.pageTurnMode === key}
-                  onClick={() => update({ pageTurnMode: key })}
-                >
-                  {label}
-                </button>
-              ))}
-        </div>
-      )}
+      <div
+        className="reader-quick-row"
+        role="group"
+        aria-label={direction ? "漫画方向" : "翻页方式"}
+      >
+        {!direction && <span>翻页</span>}
+        {direction
+          ? (
+              [
+                ["rtl", "从右向左"],
+                ["ltr", "从左向右"],
+                ["strip", "条漫长卷"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                type="button"
+                key={key}
+                className={flatChoiceButton}
+                aria-pressed={direction === key}
+                onClick={() => setDirection(key)}
+              >
+                {label}
+              </button>
+            ))
+          : modes.map(([key, label]) => (
+              <button
+                type="button"
+                key={key}
+                className={flatChoiceButton}
+                aria-pressed={prefs.pageTurnMode === key}
+                onClick={() => update({ pageTurnMode: key })}
+              >
+                {label}
+              </button>
+            ))}
+      </div>{" "}
       {direction && direction !== "strip" && comicDisplay && (
         <>
           <div className={flatRowClass} role="group" aria-label="每屏页数">
@@ -223,90 +231,99 @@ function LayoutOptions({
           )}
         </>
       )}
-      <div>
-        {!direction && (
-          <>
-            <WarmSwitch
-              className={flatRowClass}
-              label="竖排阅读（从右至左）"
-              checked={vertical}
-              onCheckedChange={(value) =>
-                update({ writingDirection: value ? "vertical-rl" : "horizontal" })
-              }
-            />
-            {!vertical && prefs.pageTurnMode !== "scroll" && (
-              <>
-                <div className={flatRowClass} role="group" aria-label="宽屏双栏">
-                  {(
-                    [
-                      ["auto", "自动"],
-                      ["single", "单栏"],
-                      ["double", "双栏"],
-                    ] as const
-                  ).map(([columns, label]) => (
-                    <button
-                      type="button"
-                      key={columns}
-                      className={flatChoiceButton}
-                      aria-pressed={readerColumns(prefs) === columns}
-                      onClick={() =>
-                        update({
-                          twoColumnDesktop: columns !== "single",
-                          typographyV2: { version: 2, layout: { columns } },
-                        })
-                      }
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                {narrow && <p className="ps-ui-label">当前可用宽度不足，暂时使用单栏。</p>}
-              </>
-            )}
-            {reader.onUpdateBookTypography && <p className="ps-ui-label">所有书共用</p>}
-            <WarmSwitch
-              className={flatRowClass}
-              label="显示章名和页码"
-              checked={prefs.showHeaderFooterMeta}
-              onCheckedChange={(showHeaderFooterMeta) => update({ showHeaderFooterMeta })}
-            />
-          </>
-        )}
-        <WarmSwitch
-          className={flatRowClass}
-          label="单手模式（点两侧都翻到下一页）"
-          checked={prefs.oneHandNextOnly}
-          onCheckedChange={(oneHandNextOnly) => update({ oneHandNextOnly })}
-        />
-        <WarmSwitch
-          className={flatRowClass}
-          label={reader.chrome?.fullscreen ? "全屏阅读" : "隐藏状态栏"}
-          checked={reader.chrome?.preferred ?? prefs.immersiveHideStatusBar}
-          onCheckedChange={
-            reader.chrome?.setPreferred ??
-            ((immersiveHideStatusBar) => update({ immersiveHideStatusBar }))
-          }
-        />
-        {reader.chrome?.retry && (
-          <button
-            type="button"
-            className={flatRowClass}
-            disabled={!reader.chrome.available}
-            onClick={() => void reader.chrome?.request(reader.chrome.preferred)}
-          >
-            {reader.chrome.retryLabel}
-          </button>
-        )}
-        {isTauriRuntime() && /\bAndroid\b/i.test(navigator.userAgent) && (
-          <WarmSwitch
-            className={flatRowClass}
-            label="音量键翻页"
-            checked={prefs.volumeKeyTurn}
-            onCheckedChange={(volumeKeyTurn) => update({ volumeKeyTurn })}
-          />
-        )}
-      </div>
+      {!direction && (
+        <>
+          <div role="group" aria-label="布局" className="reader-quick-row">
+            <span>布局</span>
+            {(
+              [
+                ["auto", "自动"],
+                ["single", "单栏"],
+                ["double", "双栏"],
+              ] as const
+            ).map(([columns, label]) => (
+              <button
+                type="button"
+                className={flatChoiceButton}
+                aria-label={label}
+                key={columns}
+                aria-pressed={readerColumns(prefs) === columns}
+                onClick={() => update({ typographyV2: { version: 2, layout: { columns } } })}
+              >
+                <span>
+                  {label}
+                  {columns === "double" &&
+                    narrow &&
+                    !vertical &&
+                    prefs.pageTurnMode !== "scroll" && (
+                      <span className="ps-ui-label block text-[12px] sm:hidden">宽度不足</span>
+                    )}
+                </span>
+              </button>
+            ))}
+            <button
+              type="button"
+              className={flatChoiceButton}
+              aria-pressed={vertical}
+              onClick={() => update({ writingDirection: vertical ? "horizontal" : "vertical-rl" })}
+            >
+              竖排
+            </button>
+          </div>
+          {vertical || prefs.pageTurnMode === "scroll" ? (
+            <p className="ps-ui-label" role="status">
+              {vertical ? "竖排时左右滚动" : "滚动时使用单栏"}，保留栏数设置。
+            </p>
+          ) : (
+            narrow && (
+              <p className="ps-ui-label hidden sm:block" role="status">
+                当前可用宽度不足，暂时使用单栏。
+              </p>
+            )
+          )}
+        </>
+      )}
     </>
+  );
+}
+
+function Stepper({
+  name,
+  value,
+  change,
+}: {
+  name: "size" | "lineHeight" | "left";
+  value: number;
+  change: (n: number) => void;
+}) {
+  const [min, max, step] = typographyScales[name];
+  const label = { size: "字号", lineHeight: "行距", left: "边距" }[name];
+  const size = name === "size";
+  const adjust = (by: number) =>
+    change(Number(Math.max(min, Math.min(max, (Math.round(value / step) + by) * step)).toFixed(2)));
+  return (
+    <div className="reader-step" role="group" aria-label={label}>
+      <span className={size ? "reader-size-label" : ""}>{label}</span>
+      <button
+        type="button"
+        className="reader-action"
+        aria-label={"减小" + label}
+        disabled={value <= min}
+        onClick={() => adjust(-1)}
+      >
+        {size ? "A−" : "−"}
+      </button>
+      <output className="ps-tabular">{value}</output>
+      <button
+        type="button"
+        className="reader-action"
+        aria-label={"增大" + label}
+        disabled={value >= max}
+        onClick={() => adjust(1)}
+      >
+        {size ? "A＋" : "＋"}
+      </button>
+    </div>
   );
 }
 
@@ -582,6 +599,60 @@ function FontList({
   );
 }
 
+function TypographySurface({
+  pin,
+  ...props
+}: ComponentProps<typeof WarmDrawer> & { pin: Pin | undefined }) {
+  const { title, headerRight, headerLeft, onClose, children, maxHeightClass } = props;
+  const toggle = pin && (
+    <button type="button" className="reader-action" aria-pressed={pin.active} onClick={pin.toggle}>
+      {pin.active ? "取消固定" : "固定"}
+    </button>
+  );
+  const aside = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (pin?.active) aside.current?.focus({ preventScroll: true });
+  }, [pin?.active, title]);
+  if (!pin?.active)
+    return (
+      <WarmDrawer
+        {...props}
+        headerRight={
+          <>
+            {toggle}
+            {headerRight}
+          </>
+        }
+      />
+    );
+  return (
+    <aside
+      ref={aside}
+      className={"reader-pinned-pane reader-type-pinned " + maxHeightClass}
+      aria-label={title}
+      tabIndex={-1}
+      inert={pin.blocked}
+      data-reader-interactive="true"
+    >
+      <header>
+        {headerLeft}
+        <h2 className="ps-display-title truncate">{title}</h2>
+        {toggle}
+        {headerRight}
+        <button
+          className="reader-action"
+          aria-label={"关闭" + title}
+          type="button"
+          onClick={onClose}
+        >
+          <Icon name="x" size={20} />
+        </button>
+      </header>
+      <div className="ps-drawer-scroll px-4">{children}</div>
+    </aside>
+  );
+}
+
 export function ReaderTypographyDrawer(props: Props) {
   useEffect(() => {
     ensureOptionalReadingFontsLoaded();
@@ -604,19 +675,33 @@ export function ReaderTypographyDrawer(props: Props) {
   const local = reader.bookTypographyOverride != null && !!onUpdateBookTypography;
   const update = (patch: Partial<ReaderTypographyPrefs>) => updateTypography(reader, patch);
   const controls = { ...reader, onUpdatePrefs: update };
-  // reader-preview-sheet caps the main page at 54dvh and --ps-overlay-available.
   const main = !direction && page === "main";
   const title = direction
     ? "漫画显示设置"
-    : page === "fonts"
-      ? "选择阅读字体"
-      : page === "precision"
-        ? "详细排版"
-        : page === "layout"
-          ? "翻页与布局"
-          : "排版与纸色";
+    : {
+        main: "排版与纸色",
+        precision: "详细排版",
+        fonts: "选择阅读字体",
+        publisher: "原书样式",
+        display: "阅读显示与操作",
+        paragraph: "字体与段落",
+        margins: "页边距与栏距",
+      }[page];
+  const value = typographyValue(prefs);
+  const { display } = props;
+  const drill = (target: TypographyPage, label: string, variant = "") => (
+    <button
+      type="button"
+      className={"reader-action reader-drill " + variant}
+      onClick={() => setPage(target)}
+    >
+      {label}
+      <Icon name="chevron-right" size={20} />
+    </button>
+  );
   return (
-    <WarmDrawer
+    <TypographySurface
+      pin={props.pin}
       open
       onClose={close}
       title={title}
@@ -626,7 +711,7 @@ export function ReaderTypographyDrawer(props: Props) {
       autoHeightDesktop
       maxHeightClass={
         main
-          ? "reader-drawer reader-type-sheet reader-preview-sheet"
+          ? "reader-drawer reader-type-sheet reader-quick-sheet"
           : "reader-drawer reader-type-sheet max-h-[85dvh]"
       }
       headerLeft={
@@ -637,31 +722,139 @@ export function ReaderTypographyDrawer(props: Props) {
             aria-label="返回排版与纸色"
             onClick={() => setPage("main")}
           >
-            <Icon name="chevron-left" size={18} />
+            <Icon name="chevron-left" size={20} />
           </button>
         )
       }
       headerRight={
         main &&
-        !isEpub(reader) && (
+        onUpdateBookTypography && (
           <button
             type="button"
-            className="reader-action"
-            aria-pressed={prefs.usePublisherStyles}
-            onClick={() => update({ usePublisherStyles: !prefs.usePublisherStyles })}
+            role="switch"
+            aria-label="只对本书生效"
+            aria-checked={local}
+            className="reader-action reader-scope"
+            title="纸色和操作习惯由所有书共用"
+            onClick={() => void onUpdateBookTypography(local ? null : {})}
           >
-            默认衬线字体
+            {local ? "仅本书" : "全局"}
+            <Icon name={local ? "check" : "chevron-right"} size={20} />
           </button>
         )
       }
     >
       <div ref={panel} className="reader-type">
         {!direction && bookTypographyError && <p role="alert">{bookTypographyError}</p>}
-        {direction || page === "layout" ? (
-          <LayoutOptions {...props} reader={controls} />
-        ) : page === "precision" ? (
+        {direction || page === "display" ? (
+          <>
+            {direction && <LayoutOptions {...props} reader={controls} />}
+            <DisplayOptions display={display} />
+            {props.onReadingFocusChange && (
+              <div className={flatRowClass} role="group" aria-label="当前段引导">
+                <span className="ps-ui-label reader-type-label">当前段引导</span>
+                {focusModes.map((mode) => (
+                  <button
+                    type="button"
+                    key={mode}
+                    className={flatChoiceButton}
+                    aria-pressed={mode === props.readingFocus}
+                    onClick={() => props.onReadingFocusChange?.(mode)}
+                  >
+                    {{ off: "关闭", hint: "轻提示", soft: "柔和高亮" }[mode]}
+                  </button>
+                ))}
+              </div>
+            )}
+            {props.onResumeCueChange && !direction && (
+              <WarmSwitch
+                label="打开书时标出上次读到的那句"
+                checked={!!props.resumeCue}
+                onCheckedChange={props.onResumeCueChange}
+              />
+            )}{" "}
+            <WarmSwitch
+              className={flatRowClass}
+              label="单手模式（点两侧都翻到下一页）"
+              checked={prefs.oneHandNextOnly}
+              onCheckedChange={(oneHandNextOnly) => update({ oneHandNextOnly })}
+            />{" "}
+            {isTauriRuntime() && /\bAndroid\b/i.test(navigator.userAgent) && (
+              <WarmSwitch
+                className={flatRowClass}
+                label="音量键翻页"
+                checked={prefs.volumeKeyTurn}
+                onCheckedChange={(volumeKeyTurn) => update({ volumeKeyTurn })}
+              />
+            )}
+            <label className="reader-rest-setting">
+              两侧翻页区域
+              <select
+                value={display.zone}
+                onChange={(e) => display.setZone(e.target.value as typeof display.zone)}
+              >
+                <option value="narrow">窄</option>
+                <option value="normal">标准</option>
+                <option value="wide">宽</option>
+              </select>
+            </label>
+            {!direction && (
+              <label className="reader-rest-setting">
+                翻页速度
+                <select
+                  value={value.navigation.motionSpeed}
+                  onChange={(e) =>
+                    update({
+                      typographyV2: {
+                        version: 2,
+                        navigation: {
+                          motionSpeed: e.target.value as typeof value.navigation.motionSpeed,
+                        },
+                      },
+                    })
+                  }
+                >
+                  <option value="fast">快</option>
+                  <option value="standard">标准</option>
+                  <option value="slow">慢</option>
+                </select>
+              </label>
+            )}
+            {isDark && (
+              <div className={flatRowClass}>
+                <span className="ps-ui-label reader-type-label">极暗夜读</span>
+                {([0, 15, 30, 45] as const).map((level) => (
+                  <button
+                    type="button"
+                    key={level}
+                    aria-label={level === 0 ? "关闭极暗夜读" : `极暗夜读 ${level}%`}
+                    className={flatChoiceButton}
+                    aria-pressed={prefs.extraDim === level}
+                    onClick={() => update({ extraDim: level })}
+                  >
+                    {level === 0 ? "关" : `${level}%`}
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
+        ) : page === "publisher" ? (
+          <PublisherOptions reader={controls} />
+        ) : page === "fonts" ? (
+          <>
+            {!isEpub(reader) && (
+              <WarmSwitch
+                label="默认衬线字体"
+                checked={prefs.usePublisherStyles}
+                onCheckedChange={(usePublisherStyles) => update({ usePublisherStyles })}
+              />
+            )}
+            <FontList {...props} reader={controls} local={local} />
+          </>
+        ) : page !== "main" ? (
           <PreciseTypography
-            value={typographyValue(prefs)}
+            section={page}
+            value={value}
             local={local}
             apply={(typographyV2) => update({ typographyV2 })}
             reset={(fields) => {
@@ -669,101 +862,50 @@ export function ReaderTypographyDrawer(props: Props) {
               else update({ typographyV2: defaultFields(fields) });
             }}
           />
-        ) : page === "fonts" ? (
-          <FontList {...props} reader={controls} local={local} />
         ) : (
           <>
-            {isEpub(reader) && <PublisherOptions reader={controls} />}
-            <div className={`${flatRowClass} reader-size`}>
-              <span className="ps-ui-label reader-type-label">字号</span>
-              <div role="group" aria-label="字号">
-                <button
-                  type="button"
-                  className="reader-action"
-                  aria-label="减小字号"
-                  disabled={prefs.fontSizePx <= 12}
-                  onClick={() => update({ fontSizePx: prefs.fontSizePx - 0.5 })}
-                >
-                  A−
-                </button>
-                <output className="ps-tabular">{prefs.fontSizePx}</output>
-                <button
-                  type="button"
-                  className="reader-action"
-                  aria-label="增大字号"
-                  disabled={prefs.fontSizePx >= 48}
-                  onClick={() => update({ fontSizePx: prefs.fontSizePx + 0.5 })}
-                >
-                  A+
-                </button>
-              </div>
+            <div className="reader-quick-pair">
               <button
                 type="button"
-                className="reader-action"
-                aria-label={isDark ? "切换到日间模式" : "切换到夜间模式"}
-                aria-pressed={isDark}
-                onClick={() => {
-                  if (isDark && prefs.extraDim !== 0) update({ extraDim: 0 });
-                  onToggleDark();
-                }}
+                className="reader-action reader-drill"
+                onClick={() => setPage("fonts")}
               >
-                <Icon name={isDark ? "sun" : "moon"} size={18} />
-                <span className="ps-ui-label">{isDark ? "夜间" : "日间"}</span>
+                字体
+                <span className="ps-ui-label min-w-0 truncate">
+                  {isEpub(reader)
+                    ? publisherMode(prefs) === "preserve"
+                      ? "原书字体"
+                      : activeFont.label
+                    : prefs.usePublisherStyles
+                      ? "默认衬线字体"
+                      : activeFont.label}
+                </span>
+                <Icon name="chevron-right" size={16} />
               </button>
+              <Stepper
+                name="size"
+                value={value.font.size}
+                change={(fontSizePx) => update({ fontSizePx })}
+              />
             </div>
-            <div className={flatRowClass}>
-              <span className="ps-ui-label reader-type-label">行距</span>
-              {(
-                [
-                  [1.65, "紧凑"],
-                  [1.85, "标准"],
-                  [prefs.lineHeight === 2.08 ? 2.08 : 2.1, "宽松"],
-                ] as const
-              ).map(([lineHeight, label]) => (
-                <button
-                  type="button"
-                  key={lineHeight}
-                  className={flatChoiceButton}
-                  aria-pressed={prefs.lineHeight === lineHeight}
-                  onClick={() => update({ lineHeight })}
-                >
-                  {label}
-                </button>
-              ))}
+            <LayoutOptions {...props} reader={controls} />
+            <div className="reader-quick-pair reader-spacing">
+              <Stepper
+                name="lineHeight"
+                value={value.paragraph.lineHeight}
+                change={(lineHeight) => update({ lineHeight })}
+              />
+              <Stepper
+                name="left"
+                value={value.layout.margins.left}
+                change={(n) =>
+                  update({
+                    typographyV2: { version: 2, layout: { margins: { left: n, right: n } } },
+                  })
+                }
+              />
             </div>
-            <div className={flatRowClass}>
-              <span className="ps-ui-label reader-type-label">边距</span>
-              {(
-                [
-                  ["compact", "窄"],
-                  ["standard", "适中"],
-                  ["wide", "宽"],
-                ] as const
-              ).map(([marginPreset, label]) => (
-                <button
-                  type="button"
-                  key={marginPreset}
-                  className={flatChoiceButton}
-                  aria-pressed={["left", "right"].every(
-                    (side) =>
-                      typographyValue(prefs).layout.margins[side as "left" | "right"] ===
-                      marginWidths[marginPreset],
-                  )}
-                  onClick={() => update({ marginPreset })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              className="reader-action reader-drill"
-              onClick={() => setPage("precision")}
-            >
-              详细排版
-              <Icon name="chevron-right" size={16} />
-            </button>
-            <section aria-label="纸色" className="border-b border-[var(--border-hair)] py-2.5">
+            <section aria-label="纸色">
               {(() => {
                 const appPaper = reader.interfacePaper ?? "washi";
                 const followingApp = isFollowingAppPaper(isDark, prefs.dayPaper, prefs.nightPaper);
@@ -777,7 +919,24 @@ export function ReaderTypographyDrawer(props: Props) {
                 return (
                   <>
                     <div className="reader-papers-header">
-                      <span className="ps-ui-label text-[var(--ink-secondary)]">阅读底色</span>
+                      <span className="ps-ui-label text-[var(--ink-secondary)]">纸色</span>
+                      <div className="flex" role="group" aria-label="日夜模式">
+                        {[false, true].map((dark) => (
+                          <button
+                            type="button"
+                            key={String(dark)}
+                            className="reader-action reader-choice"
+                            aria-pressed={dark === isDark}
+                            onClick={() => {
+                              if (isDark === dark) return;
+                              if (!dark && prefs.extraDim !== 0) update({ extraDim: 0 });
+                              onToggleDark();
+                            }}
+                          >
+                            {dark ? "夜间" : "日间"}
+                          </button>
+                        ))}
+                      </div>
                       {followingApp ? (
                         <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
                           已同步应用底色
@@ -845,13 +1004,7 @@ export function ReaderTypographyDrawer(props: Props) {
                                 }}
                               />
                             ) : null}
-                            <span
-                              aria-hidden="true"
-                              className="reader-paper-sample"
-                              style={{ color: selected ? palette.redDisplay : palette.ink1 }}
-                            >
-                              {selected ? <Icon name="check" size={16} /> : "文"}
-                            </span>
+                            {selected && <Icon name="check" size={16} />}
                             <span>{paper.label}</span>
                           </button>
                         );
@@ -861,97 +1014,16 @@ export function ReaderTypographyDrawer(props: Props) {
                 );
               })()}
             </section>
-            {isDark && (
-              <div className={flatRowClass}>
-                <span className="ps-ui-label reader-type-label">极暗夜读</span>
-                {([0, 15, 30, 45] as const).map((level) => (
-                  <button
-                    type="button"
-                    key={level}
-                    aria-label={level === 0 ? "关闭极暗夜读" : `极暗夜读 ${level}%`}
-                    className={flatChoiceButton}
-                    aria-pressed={prefs.extraDim === level}
-                    onClick={() => update({ extraDim: level })}
-                  >
-                    {level === 0 ? "关" : `${level}%`}
-                  </button>
-                ))}
-              </div>
-            )}
-            <button
-              type="button"
-              className="reader-action reader-drill"
-              onClick={() => setPage("fonts")}
-            >
-              字体
-              <span className="ps-ui-label min-w-0 truncate">
-                {isEpub(reader)
-                  ? publisherMode(prefs) === "preserve"
-                    ? "原书字体"
-                    : activeFont.label
-                  : prefs.usePublisherStyles
-                    ? "默认衬线字体"
-                    : activeFont.label}
-              </span>
-              <Icon name="chevron-right" size={16} />
-            </button>
-            <button
-              type="button"
-              className="reader-action reader-drill"
-              onClick={() => setPage("layout")}
-            >
-              翻页与布局
-              <Icon name="chevron-right" size={16} />
-            </button>
-            {onUpdateBookTypography && (
-              <div className="reader-type-scope">
-                <WarmSwitch
-                  label="只对本书生效"
-                  checked={local}
-                  onCheckedChange={(enabled) => void onUpdateBookTypography(enabled ? {} : null)}
-                />
-                {local && (
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <span className="ps-ui-label">
-                      字体、字号、行距、边距和翻页布局只对本书生效。纸色、亮度和操作习惯由所有书共用。
-                    </span>
-                    <button
-                      type="button"
-                      className="ps-action-btn"
-                      onClick={() => void onUpdateBookTypography(null)}
-                    >
-                      恢复全局排版
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-            {props.onReadingFocusChange && (
-              <div className={flatRowClass} role="group" aria-label="当前段引导">
-                <span className="ps-ui-label reader-type-label">当前段引导</span>
-                {focusModes.map((mode) => (
-                  <button
-                    type="button"
-                    key={mode}
-                    className={flatChoiceButton}
-                    aria-pressed={mode === props.readingFocus}
-                    onClick={() => props.onReadingFocusChange?.(mode)}
-                  >
-                    {{ off: "关闭", hint: "轻提示", soft: "柔和高亮" }[mode]}
-                  </button>
-                ))}
-              </div>
-            )}
-            {props.onResumeCueChange && !direction && (
-              <WarmSwitch
-                label="打开书时标出上次读到的那句"
-                checked={!!props.resumeCue}
-                onCheckedChange={props.onResumeCueChange}
-              />
-            )}
+            <nav className="reader-more-type">
+              {drill("precision", "详细排版", "reader-mobile-only")}
+              {drill("paragraph", "字体与段落", "reader-desktop-only")}
+              {drill("margins", "页边距与栏距", "reader-desktop-only")}
+              {isEpub(reader) && drill("publisher", "原书样式")}
+              {drill("display", "阅读显示与操作")}
+            </nav>
           </>
         )}
       </div>
-    </WarmDrawer>
+    </TypographySurface>
   );
 }

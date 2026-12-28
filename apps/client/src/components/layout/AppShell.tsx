@@ -8,7 +8,7 @@ import type { WorkTarget } from "@/features/powlshaw/libraryHistory";
 import { useWishContext } from "@/features/wishlist/WishProvider";
 import type { WishDrawerProps } from "@/features/wishlist/WishDrawer";
 import type { WishSource } from "@/lib/useWishList";
-import { desktopOs, formatShortcut, useBackHandler } from "@/ports/client-port";
+import { desktopOs, useBackHandler } from "@/ports/client-port";
 
 export type PrimaryTab = "shelf" | "coreading" | "powlshaw" | "profile";
 
@@ -196,7 +196,6 @@ export function AppShell({
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const themeAction = isDark ? "切换到日间模式" : "切换到夜间模式";
   const isMacDesktop = isDesktopTauri && desktopOs() === "macos";
-  const searchShortcut = formatShortcut("K");
 
   return (
     <div
@@ -316,17 +315,13 @@ export function AppShell({
             className={`ps-touch-btn flex items-center justify-center gap-2 rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] cursor-pointer transition-colors hover:bg-[color-mix(in_oklab,var(--bg-sheet)_52%,transparent)] hover:text-[var(--ink-primary)] ${
               sidebarExpanded ? "px-2 lg:hidden" : "px-2"
             }`}
-            aria-label="搜索与快捷操作"
+            aria-label="搜索"
             aria-keyshortcuts="Control+k Meta+k"
-            title={`搜索与快捷操作 · ${searchShortcut}`}
           >
-            <Icon name="search" size={17} />
+            <Icon name="search" size={20} />
             {sidebarExpanded ? (
               <span className="ps-ui-label hidden items-center gap-2 text-[13px] lg:flex">
                 搜索
-                <kbd className="ps-tabular pointer-coarse:hidden rounded-[2px] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
-                  {searchShortcut}
-                </kbd>
               </span>
             ) : null}
           </button>
@@ -369,11 +364,8 @@ export function AppShell({
               className="ps-focus-inset ps-touch-btn group flex items-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-muted)] cursor-pointer hover:text-[var(--ink-primary)]"
             >
               <span className="ps-ui-label flex h-8 items-center gap-2.5 rounded-[var(--ps-radius-control)] border border-[var(--ps-border-card)] bg-[var(--bg-sheet)] px-3.5 text-[12.5px] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] group-hover:border-[var(--border-control)]">
-                <Icon name="search" size={13} />
-                搜索与快捷操作
-                <kbd className="ps-tabular pointer-coarse:hidden rounded-[2px] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[11px] text-[var(--ink-muted)]">
-                  {searchShortcut}
-                </kbd>
+                <Icon name="search" size={20} />
+                搜索
               </span>
             </button>
           </div>

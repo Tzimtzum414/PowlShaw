@@ -883,6 +883,7 @@ function trapModalTab(event: KeyboardEvent) {
 }
 
 export function WarmDialog({
+  hideHeader = false,
   open,
   onClose,
   title,
@@ -894,6 +895,7 @@ export function WarmDialog({
   onClose: () => void;
   title: string;
   subtitle?: string;
+  hideHeader?: boolean;
   widthClass?: string;
   children: ReactNode;
 }>) {
@@ -990,26 +992,28 @@ export function WarmDialog({
         className={`ps-dialog-panel flex flex-col overflow-hidden rounded-[var(--ps-radius-modal)] border border-[var(--ps-border-card-strong)] ps-surface-mist shadow-[var(--ps-shadow-float)] ${widthClass}`}
         style={{ maxHeight: "calc(var(--ps-overlay-available) - 24px)" }}
       >
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hair)] px-5 py-3">
-          <div className="min-w-0">
-            <h2 className="ps-display-title m-0 truncate text-[20px] leading-snug text-[var(--ink-primary)]">
-              {title}
-            </h2>
-            {subtitle ? (
-              <p className="mt-1 mb-0 line-clamp-2 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-relaxed text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
-                {subtitle}
-              </p>
-            ) : null}
+        {!hideHeader && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hair)] px-5 py-3">
+            <div className="min-w-0">
+              <h2 className="ps-display-title m-0 truncate text-[20px] leading-snug text-[var(--ink-primary)]">
+                {title}
+              </h2>
+              {subtitle ? (
+                <p className="mt-1 mb-0 line-clamp-2 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-relaxed text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+                  {subtitle}
+                </p>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              aria-label={`关闭${title}`}
+              onClick={onClose}
+              className="ps-touch-btn -mr-2 flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
+            >
+              <Icon name="x" size={18} />
+            </button>
           </div>
-          <button
-            type="button"
-            aria-label={`关闭${title}`}
-            onClick={onClose}
-            className="ps-touch-btn -mr-2 flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
-          >
-            <Icon name="x" size={18} />
-          </button>
-        </div>
+        )}
         <div className="ps-drawer-scroll px-5 py-4">{children}</div>
       </div>
     </dialog>
@@ -1229,7 +1233,7 @@ export function WarmDrawer({
           </div>
 
           <div
-            className={`flex items-center justify-between gap-2 border-b border-[var(--border-hair)] py-2.5 ${
+            className={`ps-drawer-heading flex items-center justify-between gap-2 border-b border-[var(--border-hair)] py-2.5 ${
               isReading ? "px-4 sm:px-6" : "px-4"
             }`}
           >

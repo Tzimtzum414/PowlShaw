@@ -7,6 +7,20 @@ it("measures edge zones relative to the stage with a pinned pane", () => {
   expect(tapTurn(379, stage, true, false)).toBe(1);
   expect(tapTurn(379, stage, false, true)).toBe(1);
 });
+it("changes both tap zones without moving the HUD center or losing the pinned offset", () => {
+  const stage = { left: 100, width: 1000 };
+  for (const [zone, offset] of [
+    ["narrow", 200],
+    ["normal", 280],
+    ["wide", 360],
+  ] as const) {
+    const left = stage.left + offset;
+    const right = stage.left + stage.width - offset;
+    expect(
+      [left - 1, left, 600, right, right + 1].map((x) => tapTurn(x, stage, false, false, zone)),
+    ).toEqual([-1, 0, 0, 0, 1]);
+  }
+});
 it("locks an image drag only beyond 12px and keeps native scroll vertical", () => {
   const tap = gestureStart(false, false, false);
   expect(moveGesture(tap, 12, 0, false)).toBe(tap);

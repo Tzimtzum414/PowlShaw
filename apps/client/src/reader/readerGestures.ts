@@ -28,9 +28,11 @@ export function tapTurn(
   stage: Pick<DOMRect, "left" | "width">,
   rtl: boolean,
   oneHand: boolean,
+  zone: "narrow" | "normal" | "wide" = "normal",
 ): 1 | -1 | 0 {
   const ratio = (x - stage.left) / Math.max(1, stage.width);
-  if (ratio >= 0.28 && ratio <= 0.72) return 0;
-  const left = ratio < 0.28;
+  const edge = zone === "narrow" ? 0.2 : zone === "wide" ? 0.36 : 0.28;
+  if (ratio >= edge && ratio <= 1 - edge) return 0;
+  const left = ratio < edge;
   return oneHand || left === rtl ? 1 : -1;
 }

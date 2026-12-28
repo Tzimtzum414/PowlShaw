@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { WarmDialog } from "@/components/primitives";
+import { Icon, WarmDialog } from "@/components/primitives";
 import { formatShortcut } from "@/ports/client-port";
 import type { ReaderHighlightMark, SearchHit, ShelfBook } from "@/ports/types";
 import {
@@ -48,7 +48,7 @@ export interface CommandPaletteProps {
 }
 
 const fieldClass =
-  "min-h-[44px] w-full rounded-[5px] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 py-2.5 text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-secondary)] placeholder:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--ink-primary)]";
+  "ps-ui-label min-h-11 min-w-0 flex-1 border-0 bg-transparent px-2 text-[15px] [&::-webkit-search-cancel-button]:hidden";
 
 function HighlightedText({ text, term }: Readonly<{ text: string; term: string }>) {
   const cleanTerm = term.trim();
@@ -78,6 +78,7 @@ function getGeneralShortcuts(): readonly (readonly [string, string])[] {
     ["搜索与快捷操作", formatShortcut("K")],
     ["切换书架 / 共读 / 破晓 / 我的", `${formatShortcut("1")} – 4`],
     ["打开设置", formatShortcut(",")],
+    ["搜索书架", "/"],
     ["快捷键", "?"],
     ["选择搜索结果", "↑ ↓"],
     ["打开所选结果", "Enter"],
@@ -87,6 +88,7 @@ function getGeneralShortcuts(): readonly (readonly [string, string])[] {
 
 function getReaderShortcuts(): readonly (readonly [string, string])[] {
   return [
+    ["显示或隐藏阅读工具", "Enter"],
     ["上一页", "Page Up"],
     ["下一页", "Page Down"],
     ["按阅读方向翻页", "← →"],
@@ -145,7 +147,8 @@ export function CommandPalette({
   const toggleRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const [query, setQuery] = useState("");
-  const normalizedQuery = query.trim();
+  const [ime, setIme] = useState(false);
+  const normalizedQuery = ime ? "" : query.trim();
   // The shell replaces the immutable shelf snapshot even for same-size refreshes.
   const bookCount = books?.length ?? 0;
   const [completed, setCompleted] = useState<{
@@ -215,6 +218,7 @@ export function CommandPalette({
     setQuery("");
     setCompleted(null);
     composing.current = false;
+    setIme(false);
     setSelectedId(null);
     setExpandedSections(new Set());
     sequence.current.begin();
@@ -259,7 +263,7 @@ export function CommandPalette({
   }, [open, showShortcuts, normalizedQuery, books, bookCount, hasSearched]);
 
   const sections = useMemo(() => {
-    if (showShortcuts) return [];
+    if (showShortcuts || ime || !query.trim()) return [];
     return buildPaletteSections({
       query,
       ...(hits && { hits }),
@@ -273,6 +277,7 @@ export function CommandPalette({
     });
   }, [
     showShortcuts,
+    ime,
     query,
     books,
     bookCount,
@@ -336,10 +341,16 @@ export function CommandPalette({
     onClose();
   }
 
+  const move = (by: number) => {
+    setSelectedId(
+      flatResults[(selectedIndex + by + flatResults.length) % flatResults.length]?.id ?? null,
+    );
+    inputRef.current?.focus({ preventScroll: true });
+  };
   const searchView = !showShortcuts && (
     <>
       <form
-        className="mb-3"
+        className="flex items-center gap-1"
         onSubmit={(event) => {
           event.preventDefault();
           if (
@@ -350,17 +361,27 @@ export function CommandPalette({
           activate(activeResult);
         }}
       >
+        <Icon name="search" size={20} />
+        <label className="sr-only" htmlFor="powlshaw-command-query">
+          全局搜索
+        </label>
         <input
+          aria-keyshortcuts="Control+k Meta+k"
           id="powlshaw-command-query"
           ref={inputRef}
           type="search"
           value={query}
-          onChange={(event) => updateQuery(event.target.value)}
+          onChange={(event) => {
+            if (composing.current) setQuery(event.target.value);
+            else updateQuery(event.target.value);
+          }}
           onCompositionStart={() => {
             composing.current = true;
+            setIme(true);
           }}
           onCompositionEnd={(event) => {
             composing.current = false;
+            setIme(false);
             updateQuery(event.currentTarget.value);
           }}
           onKeyDown={(event) => {
@@ -375,11 +396,10 @@ export function CommandPalette({
             }
             if (event.key === "ArrowDown" && flatResults.length) {
               event.preventDefault();
-              setSelectedId(flatResults[(selectedIndex + 1) % flatResults.length]?.id ?? null);
+              move(1);
             } else if (event.key === "ArrowUp" && flatResults.length) {
               event.preventDefault();
-              const previous = selectedIndex > 0 ? selectedIndex - 1 : flatResults.length - 1;
-              setSelectedId(flatResults[previous]?.id ?? null);
+              move(-1);
             } else if (event.key === "Enter" && activeResult) {
               event.preventDefault();
               activate(activeResult);
@@ -390,29 +410,44 @@ export function CommandPalette({
           aria-autocomplete="list"
           aria-expanded={flatResults.length > 0}
           role="combobox"
-          placeholder="书名、作者、章节、笔记或操作"
+          placeholder="搜索书籍、正文或笔记…"
           className={fieldClass}
           autoFocus
         />
+        {query && (
+          <button
+            className="ps-touch-btn"
+            type="button"
+            aria-label="清空搜索"
+            onClick={() => {
+              updateQuery("");
+              inputRef.current?.focus();
+            }}
+          >
+            <Icon name="x" size={20} />
+          </button>
+        )}
+        <button type="button" className="sr-only focus:not-sr-only" onClick={onClose}>
+          关闭搜索
+        </button>
       </form>
-
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-1">
-        <p className="ps-ui-label m-0 text-[12px] text-[var(--ink-muted)]" aria-live="polite">
-          {!normalizedQuery
-            ? "常用操作"
-            : busy
-              ? "正在搜索"
-              : searchFailed && !visibleCount
-                ? ""
-                : totalCount > visibleCount
-                  ? `共 ${totalCount} 项，已显示 ${visibleCount} 项`
-                  : `找到 ${visibleCount} 项`}
-        </p>
-        <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
-          ↑ ↓ 选择 · Enter 打开 · Esc 关闭
-        </span>
-      </div>
-
+      {normalizedQuery && (
+        <div className="ps-ui-label flex items-center gap-3 border-t border-[var(--border-hair)] text-[13px]">
+          <span aria-live="polite" className="mr-auto">
+            {busy ? "正在搜索" : totalCount + " 个结果"}
+          </span>
+          {!!visibleCount && (
+            <>
+              <button type="button" className="ps-touch-btn" onClick={() => move(-1)}>
+                上一个
+              </button>
+              <button type="button" className="ps-touch-btn" onClick={() => move(1)}>
+                下一个
+              </button>
+            </>
+          )}
+        </div>
+      )}
       {searchFailed ? (
         <div role="alert" className="mb-2">
           <button
@@ -472,16 +507,13 @@ export function CommandPalette({
                         </span>
                       ) : null}
                     </span>
-                    <span className="ps-ui-label shrink-0 text-[12px] text-[var(--ink-muted)]">
-                      ↵
-                    </span>
                   </button>
                 );
               })}
             </div>
           </section>
         ))}
-        {!sections.length && !searchFailed ? (
+        {normalizedQuery && !busy && !sections.length && !searchFailed ? (
           <p className="ps-ui-label py-10 text-center text-[13px] text-[var(--ink-muted)]">
             {busy ? "正在搜索" : "没有找到匹配内容"}
           </p>
@@ -496,27 +528,25 @@ export function CommandPalette({
       onClose={() => {
         if (!composing.current) onClose();
       }}
-      title={showShortcuts ? "快捷键" : "搜索与快捷操作"}
-      subtitle={showShortcuts ? "" : "搜索章节、书架、笔记与常用操作"}
+      title={showShortcuts ? "快捷键" : "搜索"}
+      hideHeader={!showShortcuts}
       widthClass="w-[min(620px,calc(100vw-24px))]"
     >
-      <div className="ps-ui-label mb-2 flex items-center justify-between gap-3 text-[13px] text-[var(--ink-secondary)]">
-        {showShortcuts ? (
-          <h3 className="ps-ui-label m-0 text-[13px]">通用</h3>
-        ) : (
-          <label htmlFor="powlshaw-command-query">输入关键词</label>
-        )}
-        <button
-          type="button"
-          ref={toggleRef}
-          className="ps-touch-btn ps-ui-label cursor-pointer rounded-[5px] border border-[var(--border-control)] bg-transparent px-2 text-[13px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--ink-primary)]"
-          onClick={() => {
-            if (!composing.current) setShowShortcuts((visible) => !visible);
-          }}
-        >
-          {showShortcuts ? "返回搜索" : "快捷键"}
-        </button>
-      </div>
+      {showShortcuts && (
+        <div className="ps-ui-label flex items-center justify-between">
+          <h3>通用</h3>
+          <button
+            type="button"
+            ref={toggleRef}
+            className="ps-touch-btn ps-ui-label cursor-pointer rounded-[5px] border border-[var(--border-control)] bg-transparent px-2 text-[13px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--ink-primary)]"
+            onClick={() => {
+              if (!composing.current) setShowShortcuts((visible) => !visible);
+            }}
+          >
+            返回搜索
+          </button>
+        </div>
+      )}
       {showShortcuts ? (
         <>
           <ShortcutList rows={getGeneralShortcuts()} />

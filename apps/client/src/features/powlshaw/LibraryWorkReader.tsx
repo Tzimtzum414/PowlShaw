@@ -1,3 +1,11 @@
+import {
+  useReaderDisplay,
+  useReaderIdle,
+  useReadingMinutes,
+  HudStats,
+} from "@/reader/ReaderDisplay";
+import { ReaderFilament } from "@/reader/ReaderHud";
+import { useCallback } from "react";
 import { sampleSentence, useReaderFont } from "../../lib/local-fonts";
 import { typographyVars, resolveTypography, typographyValue } from "../../lib/typography";
 import { ReaderOverlayHost } from "@/reader/ReaderOverlayHost";
@@ -313,6 +321,30 @@ function LibraryReaderSession(props: Props) {
     (immersiveHideStatusBar) => update({ immersiveHideStatusBar }),
     notify,
   );
+  const display = useReaderDisplay(chrome, prefs.showHeaderFooterMeta);
+  const minutes = useReadingMinutes();
+  const hideHud = useCallback(() => setHud(false), []);
+  useReaderIdle(surface, hud && !!work, blocked || !!passage || busy || !!failure, hideHud);
+  const [atEnd, setAtEnd] = useState(false);
+  useLayoutEffect(() => {
+    const el = frame.current;
+    if (!el || layout.paged) return;
+    const measure = () =>
+      setAtEnd(
+        layout.vertical
+          ? el.scrollWidth - el.clientWidth + el.scrollLeft <= 1
+          : el.scrollHeight - el.clientHeight - el.scrollTop <= 1,
+      );
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    if (article.current) observer.observe(article.current);
+    el.addEventListener("scroll", measure);
+    measure();
+    return () => {
+      observer.disconnect();
+      el.removeEventListener("scroll", measure);
+    };
+  }, [frame, article, layout.paged, layout.vertical, work]);
   function update(patch: Partial<ReaderTypographyPrefs>) {
     pages.retain();
     setLocalPrefs((old) => ({ ...old, ...patch }));
@@ -405,7 +437,10 @@ function LibraryReaderSession(props: Props) {
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && frame.current?.contains(selection.anchorNode))
       return false;
-    if (pages.step(delta)) return false;
+    if (pages.step(delta)) {
+      hideHud();
+      return false;
+    }
     const slug = delta > 0 ? next : prev;
     if (!slug) {
       setHud(true);
@@ -474,6 +509,7 @@ function LibraryReaderSession(props: Props) {
     swipe: layout.paged,
     volume,
     oneHand: prefs.oneHandNextOnly,
+    zone: display.zone,
     turn,
     back,
     toggle: () => setHud((value) => !value),
@@ -509,6 +545,7 @@ function LibraryReaderSession(props: Props) {
   }
   const pct = Math.round(ratio * 100);
   const scrubValue = Math.round(ratio * 1000);
+  const lastPage = layout.paged ? pages.pages === 1 || ratio >= 1 : atEnd;
   const shown = (hud || !work) && !passage && !blocked;
   const actions = [
     { key: "toc", label: "目录", icon: "list" },
@@ -544,7 +581,7 @@ function LibraryReaderSession(props: Props) {
               className="ps-work-canvas"
               inert={blocked}
               data-mode={layout.vertical ? "vertical" : layout.paged ? "paged" : "scroll"}
-              data-meta-visible={prefs.showHeaderFooterMeta ? "true" : "false"}
+              data-meta-visible={display.showHeader ? "true" : "false"}
               data-motion={prefs.pageTurnMode}
               style={{ "--leaf-gap": pages.gap + "px" } as CSSProperties}
             >
@@ -565,7 +602,7 @@ function LibraryReaderSession(props: Props) {
                     onMedia={setMedia}
                     onRead={onRead}
                   />
-                  <ChapterEnd work={work} onChapter={chapter} onRead={onRead} />
+                  <ChapterEnd work={work} onRead={onRead} />
                 </article>
               </div>
               {layout.paged && !shown && !blocked && (
@@ -605,28 +642,51 @@ function LibraryReaderSession(props: Props) {
                 </>
               )}
             </div>
-            {!shown && !blocked && prefs.showHeaderFooterMeta && (
-              <div className="ps-leaf-meta ps-ui-label" aria-hidden="true">
-                <span className="truncate">{title}</span>
-                <span className="ps-tabular">
-                  {layout.paged
-                    ? Math.round(ratio * (pages.pages - 1)) + 1 + " / " + pages.pages
-                    : pct + "%"}
-                </span>
-              </div>
+            {!shown && !blocked && (
+              <>
+                {display.line.enabled && <ReaderFilament overallPercent={pct} quiet />}
+                <div className="ps-leaf-meta ps-ui-label" aria-hidden="true">
+                  {display.showHeader && <span className="truncate">{title}</span>}
+                  {!lastPage && display.folio.enabled && (
+                    <span className="ps-tabular">
+                      {layout.paged
+                        ? Math.round(ratio * (pages.pages - 1)) + 1 + " / " + pages.pages
+                        : pct + "%"}
+                    </span>
+                  )}
+                </div>
+                {lastPage && (
+                  <div className="reader-finis" data-visible="true">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      title={
+                        next ? work.toc.find((item) => item.slug === next)?.title : "读完并返回"
+                      }
+                      onClick={() => (next ? chapter(next) : onClose())}
+                    >
+                      <span className="reader-finis-title">{next ? "下一章" : "读完"}</span>
+                      <Icon name={next ? "arrow-right" : "check"} size={20} />
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
-        <div
-          className="ps-work-hud [&_button]:rounded-[var(--ps-radius-control)]!"
-          data-visible={shown}
-          inert={!shown}
-        >
+        <div className="ps-work-hud" data-visible={shown} inert={!shown}>
           <header className="ps-work-top gap-2">
             <button type="button" className={control} onClick={onClose} aria-label="返回">
-              <Icon name="arrow-left" size={19} />
+              <Icon name="arrow-left" size={20} />
             </button>
-            <span className="ps-ui-label min-w-0 flex-1 truncate text-center">{title}</span>
+            <span className="ps-ui-label min-w-0 flex-1 truncate text-center">
+              {title}
+              {display.showTime && (
+                <small className="ps-ui-label block truncate">
+                  <HudStats minutes={minutes} />
+                </small>
+              )}
+            </span>
             {work && (
               <button
                 type="button"
@@ -634,13 +694,13 @@ function LibraryReaderSession(props: Props) {
                 aria-label="更多"
                 onClick={() => openPanel("more")}
               >
-                <Icon name="more-horizontal" size={19} />
+                <Icon name="more-horizontal" size={20} />
               </button>
             )}
           </header>
           {work && (
-            <footer className="ps-work-bottom max-w-none! rounded-none! shadow-none!">
-              <div className="mx-auto flex min-h-11 max-w-[760px] items-center gap-2">
+            <footer className="ps-work-bottom">
+              <div className="mx-auto flex min-h-12 max-w-[760px] items-center gap-2">
                 {multi && (
                   <button
                     className={control}
@@ -686,7 +746,7 @@ function LibraryReaderSession(props: Props) {
                       }
                     >
                       <span className="relative">
-                        <Icon name={action.icon} size={18} />
+                        <Icon name={action.icon} size={20} />
                         {action.key === "related" && count > 0 && (
                           <span className="ps-work-count translate-x-full">
                             {count > 99 ? "99+" : count}
@@ -739,6 +799,7 @@ function LibraryReaderSession(props: Props) {
         {/* The shared drawer only reads title and author from its book preview. */}
         {work && panel === "type" && (
           <ReaderTypographyDrawer
+            display={display}
             reader={controls as TypographyReader}
             page={typePage}
             setPage={setTypePage}
@@ -747,7 +808,7 @@ function LibraryReaderSession(props: Props) {
             activeFont={font}
             direction={null}
             setDirection={() => {}}
-            close={() => openPanel(null)}
+            close={() => (typePage === "main" ? openPanel(null) : setTypePage("main"))}
           />
         )}
         {work && panel && panel !== "type" && (
@@ -770,7 +831,7 @@ function LibraryReaderSession(props: Props) {
             }
             onFollow={onFollow}
             onExcerpt={generate}
-            chrome={chrome}
+            display={display}
           />
         )}
         {media && <EditorialMediaOverlay media={media} onClose={() => setMedia(null)} />}

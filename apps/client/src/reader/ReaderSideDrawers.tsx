@@ -533,6 +533,7 @@ function BookSearch({
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState(lookup ?? "");
   const [composing, setComposing] = useState(false);
+  const [cursor, setCursor] = useState(0);
   const [submitCount, setSubmitCount] = useState(0);
   const [showLater, setShowLater] = useState(false);
   const term = composing ? "" : query.trim();
@@ -547,6 +548,7 @@ function BookSearch({
   }, []);
   function editQuery(value: string) {
     setQuery(value);
+    setCursor(0);
     setSubmitCount(0);
   }
   function submitSearch() {
@@ -584,18 +586,28 @@ function BookSearch({
       window.clearTimeout(timer);
     };
   }, [term, lookup, submitCount]);
+  const hits = result?.term === term ? result.hits : [];
+  function visit(hit: SearchHit) {
+    jump({
+      chapterIndex: hit.chapterIndex,
+      paragraphIndex: hit.paragraphIndex,
+      matchTerm: hit.matchTerm.trim() || term,
+    });
+  }
+  function move(delta: number) {
+    const index = (cursor + delta + hits.length) % hits.length;
+    setCursor(index);
+    input.current?.focus({ preventScroll: true });
+    document.getElementById("book-hit-" + index)?.scrollIntoView({ block: "nearest" });
+  }
   const row = (hit: SearchHit, i: number) => (
     <button
       type="button"
-      key={`${hit.chapterIndex}-${hit.paragraphIndex}-${i}`}
-      className={`reader-row reader-entry${lookup ? "" : " scroll-mt-16"}`}
-      onClick={() => {
-        jump({
-          chapterIndex: hit.chapterIndex,
-          paragraphIndex: hit.paragraphIndex,
-          matchTerm: hit.matchTerm.trim() || term,
-        });
-      }}
+      key={i}
+      id={lookup ? undefined : "book-hit-" + i}
+      aria-current={!lookup && i === cursor ? "true" : undefined}
+      className="reader-row reader-entry scroll-mt-24"
+      onClick={() => visit(hit)}
     >
       <strong>
         {hit.chapterTitle} · 第 {hit.paragraphIndex + 1} 段
@@ -624,54 +636,69 @@ function BookSearch({
           <h3 className="mt-5">此前出现</h3>
         </div>
       ) : (
-        <div role="search" className="reader-search-sticky flex items-center gap-1">
-          <input
-            ref={input}
-            type="search"
-            enterKeyHint="search"
-            className="reader-field flex-1 [&::-webkit-search-cancel-button]:hidden"
-            autoFocus
-            aria-label="书内关键词"
-            placeholder="输入书内关键词…"
-            value={query}
-            onChange={(event) => editQuery(event.target.value)}
-            onCompositionStart={() => setComposing(true)}
-            onCompositionEnd={(event) => {
-              setComposing(false);
-              editQuery(event.currentTarget.value);
-            }}
-            onKeyDown={(event) => {
-              if (
-                event.key === "Enter" &&
-                !event.nativeEvent.isComposing &&
-                event.keyCode !== 229
-              ) {
-                event.preventDefault();
-                submitSearch();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="reader-action"
-            aria-label="清空搜索"
-            disabled={!query}
-            onClick={() => {
-              editQuery("");
-              input.current?.focus({ preventScroll: true });
-            }}
-          >
-            <Icon name="x" size={17} />
-          </button>
-          <button
-            type="button"
-            className="reader-action"
-            aria-label="搜索"
-            disabled={!term}
-            onClick={submitSearch}
-          >
-            <Icon name="search" size={17} />
-          </button>
+        <div role="search" className="reader-search-sticky">
+          <div className="flex items-center gap-1">
+            <Icon name="search" size={20} />
+            <label className="sr-only" htmlFor="book-search">
+              书内关键词
+            </label>
+            <input
+              ref={input}
+              type="search"
+              enterKeyHint="search"
+              className="reader-field flex-1 [&::-webkit-search-cancel-button]:hidden"
+              autoFocus
+              aria-label="书内关键词"
+              id="book-search"
+              aria-keyshortcuts="Control+f Meta+f"
+              placeholder="搜索本书…"
+              value={query}
+              onChange={(event) => editQuery(event.target.value)}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={(event) => {
+                setComposing(false);
+                editQuery(event.currentTarget.value);
+              }}
+              onKeyDown={(event) => {
+                if (composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  const hit = hits[cursor];
+                  if (hit) visit(hit);
+                  else submitSearch();
+                } else if (hits.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+                  event.preventDefault();
+                  move(event.key === "ArrowDown" ? 1 : -1);
+                }
+              }}
+            />
+            {query && (
+              <button
+                type="button"
+                className="reader-action"
+                aria-label="清空搜索"
+                onClick={() => {
+                  editQuery("");
+                  input.current?.focus({ preventScroll: true });
+                }}
+              >
+                <Icon name="x" size={20} />
+              </button>
+            )}
+          </div>
+          {hits.length > 0 && (
+            <div className="ps-ui-label flex items-center">
+              <span className="mr-auto" aria-live="polite">
+                {hits.length} 个结果
+              </span>
+              <button type="button" className="reader-action" onClick={() => move(-1)}>
+                上一个
+              </button>
+              <button type="button" className="reader-action" onClick={() => move(1)}>
+                下一个
+              </button>
+            </div>
+          )}
         </div>
       )}
       {term && (
@@ -1396,7 +1423,9 @@ export function ReaderSideDrawers(props: Props) {
           ? "书内搜索"
           : "term" in panel
             ? "查词"
-            : "段落批注";
+            : panel.paragraphs.length === 1 && panel.paragraphs[0] === -1
+              ? "整章批注"
+              : "段落批注";
   const paragraphs =
     typeof panel === "object" && "paragraphs" in panel && panel.chapterKey === props.chapter.key
       ? panel.paragraphs
@@ -1438,7 +1467,11 @@ export function ReaderSideDrawers(props: Props) {
       title={title}
       onClose={close}
       mobileHeight="browse"
-      maxHeightClass="reader-drawer max-h-[78dvh]"
+      maxHeightClass={
+        panel === "search"
+          ? "reader-drawer reader-search-sheet max-h-[78dvh]"
+          : "reader-drawer max-h-[78dvh]"
+      }
     >
       {body}
     </WarmDrawer>

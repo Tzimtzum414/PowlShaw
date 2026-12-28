@@ -1,3 +1,5 @@
+import { DisplayOptions, HudStats, type ReaderDisplay } from "./ReaderDisplay";
+import { focusModes, type ReadingFocusMode } from "./useReadingFocus";
 import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { Icon } from "@/components/primitives";
 import type { ReaderViewport } from "./ReaderNavigation";
@@ -106,6 +108,10 @@ export function bookmarkAtPosition(
 }
 
 interface HudProps {
+  display: ReaderDisplay;
+  minutes: () => number;
+  readingFocus: ReadingFocusMode;
+  setReadingFocus: (v: ReadingFocusMode) => void;
   reader: UnifiedReaderViewProps;
   viewport: RefObject<ReaderViewport | null>;
   ordinal: number;
@@ -146,7 +152,12 @@ function ReaderScrubber({
   const { chapters } = reader;
   const last = chapters.length - 1;
   const value = Math.min(last, preview ?? ordinal);
-  const pct = last > 0 ? (100 * value) / last : (overallPercent ?? 0);
+  const pct =
+    preview === null && overallPercent !== undefined
+      ? overallPercent
+      : last > 0
+        ? (100 * value) / last
+        : (overallPercent ?? 0);
   const progress = `${Math.round(pct)}%`;
   const chapter = chapters[value]!;
   const group = comic && comicGroup ? comicGroup(value) : [value];
@@ -187,7 +198,7 @@ function ReaderScrubber({
         disabled={!canStep[0]}
         onClick={() => step(-1)}
       >
-        <Icon name="chevron-left" size={16} />
+        <Icon name="chevron-left" size={20} />
         {comic ? "上一页" : "上一章"}
       </button>
       <input
@@ -226,7 +237,7 @@ function ReaderScrubber({
         onClick={() => step(1)}
       >
         {comic ? "下一页" : "下一章"}
-        <Icon name="chevron-right" size={16} />
+        <Icon name="chevron-right" size={20} />
       </button>
     </div>
   );
@@ -289,7 +300,7 @@ export function ReaderHud(props: HudProps) {
     reader;
   const chapter = chapters[ordinal]!;
   const isCoReading = book.origin === "coreading";
-  const showChapterSubtitle = chapter.title.trim() !== book.title.trim();
+  const { display } = props;
   const { viewport, overallPercent } = props;
   const [paragraphIndex, setParagraphIndex] = useState<number>();
   useLayoutEffect(() => {
@@ -302,40 +313,11 @@ export function ReaderHud(props: HudProps) {
     chapter.paragraphs.find((p) => !p.hasHeimu && p.text.trim())?.text ?? "",
     140,
   );
-  const actions: { label: string; run: () => void }[] = [
-    { label: "全书备忘", run: openMemo },
-    { label: "读完藏书票", run: openFinis },
-  ];
-  if (book.format === "TXT" && reader.onReloadWithEncoding) {
-    actions.push({ label: "文本编码", run: () => openDrawer("encoding") });
-  }
-  if (quote && !isCoReading) {
-    actions.push({
-      label: "分享书摘到书友圈",
-      run: () => onShareExcerptToCircle(quote, chapter.title),
-    });
-    if (onSendExcerptToSalon && reader.isLoggedIn)
-      actions.push({
-        label: "发到展厅随笔",
-        run: () => onSendExcerptToSalon(quote),
-      });
-  }
-  const chrome = reader.chrome;
-  if (chrome) {
-    actions.push({
-      label: chrome.fullscreen
-        ? chrome.preferred
-          ? chrome.effective
-            ? "退出全屏"
-            : "关闭全屏偏好"
-          : "全屏阅读"
-        : chrome.preferred
-          ? "显示状态栏"
-          : "隐藏状态栏",
-      run: () => chrome.setPreferred(!chrome.preferred),
-    });
-    if (chrome.retry && chrome.available)
-      actions.push({ label: chrome.retryLabel, run: () => void chrome.request(chrome.preferred) });
+  const format = book.format === "TXT" && reader.onReloadWithEncoding;
+  const menuButton = useRef<HTMLButtonElement>(null);
+  function run(action: () => void) {
+    setMenu(false);
+    action();
   }
   return (
     <>
@@ -352,10 +334,18 @@ export function ReaderHud(props: HudProps) {
           <Icon name="arrow-left" size={20} />
         </button>
         <div className="min-w-0 flex-1 px-1 text-center">
-          <div className="ps-display-title truncate text-[15px]">{book.title}</div>
-          {showChapterSubtitle ? (
-            <div className="ps-ui-label truncate text-[var(--ink-secondary)]">{chapter.title}</div>
-          ) : null}
+          <div className="truncate text-[15px]" title={chapter.title || book.title}>
+            {chapter.title || book.title}
+          </div>
+          <div className="ps-ui-label truncate text-[var(--ink-secondary)]">
+            {ordinal + 1} / {chapters.length}
+            {display.showTime && (
+              <>
+                {" "}
+                · <HudStats minutes={props.minutes} compact />
+              </>
+            )}
+          </div>
         </div>
         <button
           type="button"
@@ -364,7 +354,7 @@ export function ReaderHud(props: HudProps) {
           aria-pressed={bookmarked}
           onClick={bookmark}
         >
-          <Icon name="bookmark" size={19} filled={bookmarked} />
+          <Icon name="bookmark" size={20} filled={bookmarked} />
         </button>
         {isCoReading && (
           <button
@@ -375,13 +365,14 @@ export function ReaderHud(props: HudProps) {
             aria-pressed={book.hideAnnotations}
             onClick={() => onToggleHideAnnotations(!book.hideAnnotations)}
           >
-            <Icon name={book.hideAnnotations ? "eye-off" : "eye"} size={19} />
+            <Icon name={book.hideAnnotations ? "eye-off" : "eye"} size={20} />
             <span className="ps-ui-label hidden sm:inline">{toggleLabel}</span>
           </button>
         )}
         <button
           type="button"
           className="ps-action-btn"
+          ref={menuButton}
           aria-label="更多阅读选项"
           aria-expanded={menuOpen}
           onClick={() => setMenu(!menuOpen)}
@@ -391,12 +382,55 @@ export function ReaderHud(props: HudProps) {
         {menuOpen && (
           <div
             className="reader-menu reader-float"
-            style={{
-              width: "min(280px, calc(100vw - 16px))",
-              maxWidth: "calc(100vw - 16px)",
-              boxSizing: "border-box",
+            role="region"
+            aria-label="更多阅读选项"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setMenu(false);
+                menuButton.current?.focus();
+              }
             }}
           >
+            {display.showTime && (
+              <div className="ps-ui-label pt-3 sm:hidden">
+                <HudStats minutes={props.minutes} />
+              </div>
+            )}
+            <h3>阅读显示</h3>
+            <DisplayOptions display={display} />
+            {!comic && (
+              <label className="reader-rest-setting">
+                当前段引导
+                <select
+                  value={props.readingFocus}
+                  onChange={(e) => props.setReadingFocus(e.target.value as ReadingFocusMode)}
+                >
+                  {focusModes.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {{ off: "关闭", hint: "轻提示", soft: "柔和高亮" }[mode]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <h3>阅读工具</h3>
+            <details>
+              <summary>书籍详情</summary>
+              <p>
+                {book.title} · {book.author} · {book.format} · {chapters.length}{" "}
+                {comic ? "页" : "章"}
+              </p>
+            </details>
+            <button type="button" onClick={() => run(openMemo)}>
+              全书备忘
+            </button>
+            <details>
+              <summary>阅读手势</summary>
+              <p>
+                轻点中央呼出菜单，轻点两侧翻页。{!comic && "长按文字划线记笔记。"}按回车可切换菜单。
+              </p>
+            </details>
             <label className="reader-rest-setting">
               休息提醒
               <select
@@ -412,33 +446,53 @@ export function ReaderHud(props: HudProps) {
                 <option value={45}>45 分钟</option>
               </select>
             </label>
-            {actions.map(({ label, run }) => (
-              <button
-                type="button"
-                className="ps-action-btn"
-                key={label}
-                onClick={() => {
-                  setMenu(false);
-                  run();
-                }}
-              >
-                {label}
-              </button>
-            ))}
+            <h3>内容操作</h3>
+            <button type="button" onClick={() => run(openFinis)}>
+              生成藏书票
+            </button>
+            {quote && !isCoReading && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => run(() => onShareExcerptToCircle(quote, chapter.title))}
+                >
+                  分享书摘到书友圈
+                </button>
+                {onSendExcerptToSalon && reader.isLoggedIn && (
+                  <button type="button" onClick={() => run(() => onSendExcerptToSalon(quote))}>
+                    发到展厅随笔
+                  </button>
+                )}
+              </>
+            )}
+            {(format || comic) && (
+              <>
+                <h3>格式专属</h3>
+                {format && (
+                  <button type="button" onClick={() => openDrawer("encoding")}>
+                    文本编码
+                  </button>
+                )}
+                {comic && (
+                  <button type="button" onClick={() => openDrawer("typography")}>
+                    漫画显示与方向
+                  </button>
+                )}
+              </>
+            )}
           </div>
         )}
-        <ReaderFilament
-          overallPercent={props.overallPercent ?? ((ordinal + 1) * 100) / chapters.length}
-        />
+        {display.line.enabled && (
+          <ReaderFilament
+            overallPercent={props.overallPercent ?? ((ordinal + 1) * 100) / chapters.length}
+          />
+        )}
       </header>
       <footer className="reader-hud reader-bottom ps-hud-bottom">
         <div className="relative mx-auto max-w-[760px]">
           <ReaderReturnChip backTitle={backTitle} goBack={goBack} />
           <ReaderScrubber {...props} />
-          <nav
-            aria-label="阅读工具"
-            className="grid grid-cols-4 border-t border-[var(--border-hair)]"
-          >
+          <nav aria-label="阅读工具" className="grid grid-cols-4">
             {(
               [
                 ["toc", "目录", "list"],
@@ -453,7 +507,7 @@ export function ReaderHud(props: HudProps) {
                 className="ps-action-btn"
                 onClick={() => openDrawer(kind)}
               >
-                <Icon name={icon} size={18} />
+                <Icon name={icon} size={20} />
                 {label}
               </button>
             ))}
