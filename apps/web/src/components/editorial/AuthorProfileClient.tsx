@@ -10,7 +10,7 @@ import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
  */
 
 import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { Avatar } from "@/components/primitives/Avatar";
 import type { AccountHome } from "@/server/auth/author-profile";
 import type { AuthorOwnershipDto } from "@powlshaw/contracts";

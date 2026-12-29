@@ -4,7 +4,7 @@ import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
 import type { SiteCopyCatalog } from "@powlshaw/contracts";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import type { ReadingBookOverviewDto, ReadingProgressMatrixPrivateDto } from "@powlshaw/contracts";
 import {

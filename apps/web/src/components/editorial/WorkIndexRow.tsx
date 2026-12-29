@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { hasVisibleText } from "@powlshaw/contracts";
 import type { TrackVariant } from "@powlshaw/contracts";
 import { Hairline } from "@/components/primitives/Hairline";

@@ -1,7 +1,14 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
+import {
+  canRefreshInBackground,
+  constrainedNetwork,
+  hasNavigationBudget,
+  noteBackgroundFailure,
+} from "@/lib/ui/background-requests";
+import { clockNeedsQuote } from "@/lib/ui/literary-clock-schedule";
 import type { LiteraryClockQuoteDto } from "@powlshaw/contracts";
 
 /**
@@ -16,9 +23,13 @@ function loadClockQuotes(hhmm: string): Promise<readonly LiteraryClockQuoteDto[]
   const promise = (async () => {
     const clockInit: RequestInit & { priority?: "high" | "low" | "auto" } = {
       priority: "low",
+      credentials: "omit",
     };
     const res = await fetch(`/api/literary-clock?hhmm=${encodeURIComponent(hhmm)}`, clockInit);
-    if (!res.ok) throw new Error(`Literary clock request failed with ${res.status}`);
+    if (!res.ok) {
+      if (res.status === 429 || res.status >= 500) noteBackgroundFailure(res);
+      throw new Error(`Literary clock request failed with ${res.status}`);
+    }
     const payload = (await res.json()) as { quotes?: readonly LiteraryClockQuoteDto[] };
     return payload.quotes ?? ([] as readonly LiteraryClockQuoteDto[]);
   })();
@@ -62,7 +73,7 @@ function pickSiteWorkQuote(quotes: readonly LiteraryClockQuoteDto[]): LiteraryCl
 
 /**
  * Pure-Whitespace Literary Clock (`09 §2.2`, `09 §3 R1`):
- * - Queries `GET /api/literary-clock?hhmm=HHMM` on client mount and every minute boundary.
+ * - Only refresh visible quotes. In conservation mode resume on activity without replaying missed minutes.
  * - Strictly displays published in-site works only (exact ±15 min match first, otherwise a random in-site work).
  * - Never displays off-site fallback lines; keeps a stable row when the visible site corpus is empty.
  */
@@ -73,6 +84,7 @@ export function LiteraryClockWidget({ initialQuote }: Readonly<LiteraryClockWidg
   const [clockDisplay, setClockDisplay] = useState<string>(validInitial?.timeLabel ?? "");
   const quoteStateRef = useRef<LiteraryClockQuoteDto | null>(quote);
   const quoteRef = useRef<HTMLParagraphElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     quoteStateRef.current = quote;
@@ -125,22 +137,69 @@ export function LiteraryClockWidget({ initialQuote }: Readonly<LiteraryClockWidg
       }
     };
 
+    const section = sectionRef.current;
+    let inView = !section || typeof IntersectionObserver === "undefined";
+    let lastActivity = Date.now();
+    let lastRequest: number | null = null;
+    let pending = false;
     const schedule = () => {
+      if (!active) return;
       if (timeoutId !== null) window.clearTimeout(timeoutId);
-      if (document.visibilityState === "hidden") return;
+      timeoutId = null;
+      if (!inView || document.hidden || navigator.onLine === false) return;
       const now = Date.now();
-      const current = Math.floor(now / 60_000);
-      if (minute !== current) {
-        minute = current;
-        void syncClock(current);
+      const conserve = constrainedNetwork() || !hasNavigationBudget(now);
+      if (
+        !pending &&
+        clockNeedsQuote({
+          now,
+          lastActivity,
+          lastRequest,
+          conserve,
+          visible: inView,
+          online: canRefreshInBackground(now),
+        })
+      ) {
+        lastRequest = now;
+        minute = Math.floor(now / 60_000);
+        pending = true;
+        void syncClock(minute).finally(() => {
+          pending = false;
+        });
       }
-      timeoutId = window.setTimeout(schedule, 60_000 - (now % 60_000) + 50);
+      if (!conserve || now - lastActivity < 120_000) {
+        timeoutId = window.setTimeout(schedule, 60_000 - (now % 60_000) + 50);
+      }
     };
+    const wake = () => {
+      lastActivity = Date.now();
+      if (timeoutId === null) schedule();
+    };
+    const onVisibility = () => {
+      if (!document.hidden) lastActivity = Date.now();
+      schedule();
+    };
+    const observer = inView
+      ? null
+      : new IntersectionObserver(([entry]) => {
+          inView = Boolean(entry?.isIntersecting);
+          if (inView) lastActivity = Date.now();
+          schedule();
+        });
+    if (section) observer?.observe(section);
     schedule();
-    document.addEventListener("visibilitychange", schedule);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onVisibility);
+    window.addEventListener("offline", schedule);
+    const events = ["pointerdown", "keydown", "scroll", "focus"] as const;
+    for (const event of events) window.addEventListener(event, wake, { passive: true });
     return () => {
       active = false;
-      document.removeEventListener("visibilitychange", schedule);
+      observer?.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onVisibility);
+      window.removeEventListener("offline", schedule);
+      for (const event of events) window.removeEventListener(event, wake);
       if (timeoutId !== null) window.clearTimeout(timeoutId);
     };
   }, []);
@@ -154,7 +213,12 @@ export function LiteraryClockWidget({ initialQuote }: Readonly<LiteraryClockWidg
         : "正在载入引句…";
 
   return (
-    <section aria-label="当刻引句" data-clock-state={loadState} className="relative z-[10]">
+    <section
+      ref={sectionRef}
+      aria-label="当刻引句"
+      data-clock-state={loadState}
+      className="relative z-[10]"
+    >
       <div aria-hidden="true" className="ps-pierced-hairline-1px w-full" />
       <div className="ps-home-track py-5">
         <blockquote className="m-0 grid min-h-[4.2rem] grid-cols-[auto_minmax(0,1fr)] items-center gap-4 px-4 sm:grid-cols-[8.5rem_minmax(0,1fr)_8.5rem] sm:gap-x-4">

@@ -11,7 +11,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { BinderyDock } from "@/components/bindery/BinderyDock";
 import { BackToTopButton } from "@/components/editorial/BackToTopButton";

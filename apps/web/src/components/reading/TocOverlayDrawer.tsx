@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { ReadingTocChapterDto } from "@powlshaw/contracts";
 import {
   EmptyState,

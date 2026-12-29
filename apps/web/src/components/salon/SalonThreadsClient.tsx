@@ -2,7 +2,7 @@
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { PublicSignature } from "@/components/editorial/PublicSignature";
 import { useRouter } from "next/navigation";
 import type { SalonThreadsViewDto } from "@powlshaw/contracts";

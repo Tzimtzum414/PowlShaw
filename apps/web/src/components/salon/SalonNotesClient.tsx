@@ -2,7 +2,7 @@
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useId, useRef, useState, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import type { SalonNotesViewDto, SalonPostListItemDto } from "@powlshaw/contracts";
 import type { ViewerAuthorOption } from "@/app/(editorial)/reading/_data";

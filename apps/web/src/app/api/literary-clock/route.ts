@@ -19,6 +19,13 @@ import {
 export const CLOCK_CACHE_CONTROL = "public, s-maxage=60, stale-while-revalidate=300";
 
 export async function GET(request: Request): Promise<Response> {
+  // Public GET only. Keep the dual-credential rejection when skipping the page proxy.
+  if (request.headers.has("cookie") && request.headers.has("authorization")) {
+    return new NextResponse(null, {
+      status: 401,
+      headers: { "Cache-Control": "private, no-store" },
+    });
+  }
   const hhmm = new URL(request.url).searchParams.get("hhmm");
   if (hhmm !== null && !isValidClockValue(hhmm)) {
     return NextResponse.json(
