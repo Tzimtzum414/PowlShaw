@@ -36,9 +36,18 @@ jobs:
             echo "::error::EVENTS_TICK_URL and CRON_SECRET must be configured"
             exit 1
           fi
-          response="$(curl --fail-with-body --silent --show-error \
-            --retry 3 --retry-all-errors --max-time 30 \
+          # Never forward a bearer to a redirect or accept a redirect page as a successful run.
+          output="${RUNNER_TEMP}/events-tick.json"
+          code="$(curl --fail --silent --show-error --output "$output" --write-out '%{http_code}' \
+            --retry 2 --retry-max-time 70 --connect-timeout 10 --max-time 60 \
             --request GET \
             --header "Authorization: Bearer ${CRON_SECRET}" \
             "${EVENTS_TICK_URL%/}/api/internal/cron/events-tick")"
-          printf '%s\n' "${response}"
+          if [ "$code" != "200" ]; then
+            echo "::error::Expected HTTP 200 from events tick, received $code. Check the configured origin."
+            exit 1
+          fi
+          response="$(cat "$output")"
+          jq -e '.ok == true and (.reindexedWorks | type == "number") and (.cacheTags | type == "array")' <<<"${response}" >/dev/null \
+            || { echo "::error::Unexpected events tick response"; exit 1; }
+          printf '%s\n' "${response}" | jq '{ok, writingReminders, reviewReminders, reindexedWorks, tags: (.cacheTags | length)}'

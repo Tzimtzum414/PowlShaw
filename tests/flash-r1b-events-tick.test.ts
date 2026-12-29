@@ -28,7 +28,11 @@ describe("events-tick workflow contract (M12)", () => {
     expect(workflow).not.toContain("--request POST");
     expect(workflow).toContain('"${EVENTS_TICK_URL%/}/api/internal/cron/events-tick"');
     expect(workflow).toContain('--header "Authorization: Bearer ${CRON_SECRET}"');
-    // A workflow that hides the response gives operators nothing to diagnose.
+    expect(workflow).toContain('if [ "$code" != "200" ]');
+    expect(workflow).toContain(".ok == true");
+    expect(workflow).toContain('.cacheTags | type == "array"');
+    expect(workflow).not.toContain("--location");
+    // Only record aggregate counters after validation.
     expect(workflow).toContain("printf '%s\\n' \"${response}\"");
   });
 });

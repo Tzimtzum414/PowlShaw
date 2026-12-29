@@ -34,14 +34,21 @@ jobs:
             exit 1
           fi
           for pass in 1 2; do
-            response="$(curl --fail-with-body --silent --show-error \
-              --retry 3 --retry-all-errors --max-time 30 \
+            # Never forward a bearer to a redirect or accept a redirect page as a successful run.
+            output="${RUNNER_TEMP}/cache-drain.json"
+            code="$(curl --fail --silent --show-error --output "$output" --write-out '%{http_code}' \
+              --retry 2 --retry-max-time 70 --connect-timeout 10 --max-time 60 \
               --request POST \
               --header "Authorization: Bearer ${REVALIDATE_SECRET}" \
               --header "Content-Type: application/json" \
               --data '{}' \
               "${REVALIDATE_URL%/}/api/internal/revalidate")"
-            jq -e '(.remaining | type == "array") and (((.remaining | length) + (.bulkRemaining // 0)) <= 1500)' <<<"${response}" >/dev/null \
+            if [ "$code" != "200" ]; then
+              echo "::error::Expected HTTP 200 from cache drain, received $code. Check the configured origin."
+              exit 1
+            fi
+            response="$(cat "$output")"
+            jq -e '(.failed == []) and (.revalidated | type == "array") and (.remaining | type == "array") and (((.remaining | length) + (.bulkRemaining // 0)) <= 1500)' <<<"${response}" >/dev/null \
               || { echo "::error::pending tag queue plus durable overflow is above 1500 entries or response is invalid"; exit 1; }
             jq '{remaining: (.remaining | length), bulkRemaining, confirmed: (.revalidated | length)}' <<<"${response}"
             if [ "${pass}" = 2 ] || ! jq -e '(.dispatched + .deferred) | length > 0' <<<"${response}" >/dev/null; then
