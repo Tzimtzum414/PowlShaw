@@ -1,0 +1,176 @@
+name: Client V3 Apple Build (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      target_os:
+        description: "Apple target platform (macos or ios)"
+        type: string
+        required: true
+      runner:
+        description: "GitHub macOS hosted runner label"
+        type: string
+        required: true
+      version:
+        description: "Release version without leading v"
+        type: string
+        required: true
+      source_sha:
+        description: "Exact git commit SHA to check out and build"
+        type: string
+        required: true
+      artifact_name:
+        description: "Uploaded artifact name"
+        type: string
+        required: true
+    outputs:
+      acquired:
+        description: "Whether a runner was acquired and began executing steps"
+        value: ${{ jobs.build-macos.outputs.acquired || jobs.build-ios.outputs.acquired || 'false' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    if: inputs.target_os == 'macos'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 65
+    outputs:
+      acquired: ${{ steps.mark.outputs.acquired }}
+    steps:
+      - id: mark
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.19.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Cache Cargo registry and dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
+      - run: pnpm install --frozen-lockfile
+      - name: Build separate Apple Silicon and Intel apps and verify Zero-Demo
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @powlshaw/client build
+          node scripts/verify-v3-zero-demo.mjs apps/client/dist
+          mkdir -p "${RUNNER_TEMP}/macos-out"
+          for arch in arm64 x64; do
+            case "$arch" in
+              arm64) target=aarch64-apple-darwin ;;
+              x64) target=x86_64-apple-darwin ;;
+            esac
+            pnpm --filter @powlshaw/client tauri build --target "$target" --bundles app
+            apps=(apps/client/src-tauri/target/"$target"/release/bundle/macos/*.app)
+            test "${#apps[@]}" -eq 1
+            test -d "${apps[0]}"
+            ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "${RUNNER_TEMP}/macos-out/PowlShaw-v${VERSION}-macos-${arch}.zip"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/macos-out/*
+          if-no-files-found: error
+
+  build-ios:
+    if: inputs.target_os == 'ios'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    outputs:
+      acquired: ${{ steps.mark.outputs.acquired }}
+    env:
+      pnpm_config_enable_global_virtual_store: "false"
+      pnpm_config_verify_deps_before_run: "false"
+    steps:
+      - id: mark
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.19.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Cache Cargo registry and dependency sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
+      - run: pnpm install --frozen-lockfile
+      - name: Build Client Dist & Unsigned iOS IPA
+        env:
+          VERSION: ${{ inputs.version }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          # Xcode's Build Rust Code phase can drop the job's pnpm environment.
+          sed -i '.ios-ci' -e '/^verifyDepsBeforeRun:/d' -e '/^enableGlobalVirtualStore:/d' pnpm-workspace.yaml
+          trap 'mv pnpm-workspace.yaml.ios-ci pnpm-workspace.yaml' EXIT
+          printf '\nverifyDepsBeforeRun: false\nenableGlobalVirtualStore: false\n' >> pnpm-workspace.yaml
+          pnpm --filter @powlshaw/client build
+          node scripts/verify-v3-zero-demo.mjs apps/client/dist
+          pnpm --filter @powlshaw/client tauri ios init --ci
+          pnpm --filter @powlshaw/client tauri ios build --ci --no-sign --target aarch64
+          mkdir -p "${RUNNER_TEMP}/ios-out"
+          ipa_src="$(find apps/client/src-tauri/gen/apple/build -name '*.ipa' | head -n 1)"
+          if [[ -z "$ipa_src" || ! -s "$ipa_src" ]]; then
+            echo "::error::Tauri iOS build produced no unsigned IPA" >&2
+            exit 1
+          fi
+          ipa="${RUNNER_TEMP}/ios-out/PowlShaw-v${VERSION}-ios-unsigned.ipa"
+          cp "$ipa_src" "$ipa"
+          unpack="$(mktemp -d)"
+          unzip -q "$ipa" -d "$unpack"
+          python3 - "$unpack" <<'PY'
+          import plistlib
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          apps = list(Path(sys.argv[1], "Payload").glob("*.app"))
+          if len(apps) != 1:
+              sys.exit("::error::Expected exactly one app in the IPA")
+          app = apps[0]
+          with (app / "Info.plist").open("rb") as stream:
+              info = plistlib.load(stream)
+          schemes = [scheme for entry in info.get("CFBundleURLTypes", [])
+                     for scheme in entry.get("CFBundleURLSchemes", [])]
+          if "com.powlshaw.app" not in schemes:
+              sys.exit("::error::Missing com.powlshaw.app URL scheme in IPA")
+          executable = info["CFBundleExecutable"]
+          binary = app / executable
+          if Path(executable).name != executable or not binary.is_file() or binary.is_symlink():
+              sys.exit("::error::Invalid IPA executable")
+          subprocess.run(["xcrun", "lipo", str(binary), "-verify_arch", "arm64"], check=True)
+          PY
+          test -s "$ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/ios-out/*-ios-unsigned.ipa
+          if-no-files-found: error
