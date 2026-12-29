@@ -642,10 +642,8 @@
       <section class="hero" aria-labelledby="hero-title" style="margin-top: 0">
         <div class="eyebrow-row">
           <span class="eyebrow">PowlShaw Five-Platform Reader</span>
-          <span class="stamp" id="release-version-badge">v3.2.0</span>
-          <span class="section-meta" id="release-date-label"
-            >Android · iOS · Windows · macOS · Linux</span
-          >
+          <span class="stamp" id="release-version-badge">v3.3.0</span>
+          <span class="section-meta" id="release-date-label">发布于 2026-12-29</span>
         </div>
         <h1 id="hero-title">一册可以随身携带的破晓</h1>
         <p class="lead">
@@ -698,7 +696,7 @@
                 class="dl-btn"
                 data-primary="true"
                 data-asset="android-arm64-release.apk"
-                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.3.0/PowlShaw-v3.3.0-android-arm64-release.apk"
                 rel="noopener"
               >
                 <span>Android ARM64 APK</span>
@@ -707,15 +705,20 @@
               <a
                 class="dl-btn"
                 data-asset="android-release.apk"
-                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.3.0/PowlShaw-v3.3.0-android-release.apk"
                 rel="noopener"
               >
                 <span>Android 通用 APK</span>
                 <span class="dl-size" data-size="android-release.apk">全架构</span>
               </a>
-              <a class="dl-btn" aria-disabled="true" id="domestic-android-link" rel="noopener">
+              <a
+                class="dl-btn"
+                id="domestic-android-link"
+                href="https://powlshaw.com/api/app/download/app-v3.3.0/android"
+                rel="noopener"
+              >
                 <span>国内直连下载</span>
-                <span class="dl-size">通用包 · powlshaw.com</span>
+                <span class="dl-size">powlshaw.com</span>
               </a>
             </div>
           </article>
@@ -733,7 +736,7 @@
                 class="dl-btn"
                 data-primary="true"
                 data-asset="windows-x64-setup.exe"
-                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.3.0/PowlShaw-v3.3.0-windows-x64-setup.exe"
                 rel="noopener"
               >
                 <span>Windows x64 安装包 (.exe)</span>
@@ -755,7 +758,7 @@
                 class="dl-btn"
                 data-primary="true"
                 data-asset="macos-arm64.zip"
-                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.3.0/PowlShaw-v3.3.0-macos-arm64.zip"
                 rel="noopener"
               >
                 <span>macOS Apple Silicon (M 系列)</span>
@@ -764,7 +767,7 @@
               <a
                 class="dl-btn"
                 data-asset="macos-x64.zip"
-                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.3.0/PowlShaw-v3.3.0-macos-x64.zip"
                 rel="noopener"
               >
                 <span>macOS Intel (.zip)</span>
@@ -787,13 +790,18 @@
                 class="dl-btn"
                 data-primary="true"
                 data-asset="ios-unsigned.ipa"
-                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.3.0/PowlShaw-v3.3.0-ios-unsigned.ipa"
                 rel="noopener"
               >
                 <span>iOS / iPadOS IPA</span>
                 <span class="dl-size" data-size="ios-unsigned.ipa">侧载</span>
               </a>
-              <a class="dl-btn" aria-disabled="true" id="domestic-ios-link" rel="noopener">
+              <a
+                class="dl-btn"
+                id="domestic-ios-link"
+                href="https://powlshaw.com/api/app/download/app-v3.3.0/ios"
+                rel="noopener"
+              >
                 <span>国内直连下载</span>
                 <span class="dl-size">powlshaw.com</span>
               </a>
@@ -813,7 +821,7 @@
                 class="dl-btn"
                 data-primary="true"
                 data-asset="linux-amd64.deb"
-                href="https://github.com/Tzimtzum414/PowlShaw/releases/latest"
+                href="https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.3.0/PowlShaw-v3.3.0-linux-amd64.deb"
                 rel="noopener"
               >
                 <span>Linux amd64 (.deb)</span>
@@ -883,30 +891,19 @@
       <section class="double-rule" aria-labelledby="changelog-title">
         <div class="section-head">
           <h2 class="section-title" id="changelog-title">最新版本亮点</h2>
-          <span class="section-meta" id="highlights-tag">app-v3.2.0</span>
+          <span class="section-meta" id="highlights-tag">app-v3.3.0</span>
         </div>
         <ul class="highlights" id="highlights-list">
           <li>
-            共读室 8 格式全量对等与国内弱网直连加速：共读提交扩展至全部 8 种阅读器格式（EPUB /
-            固定版式 EPUB / TXT / MD / CBZ / ZIP / MOBI / AZW3，不含 PDF），单书上限提升至 100
-            MB；App 与 Web 管理台全面统一为同源 2 MiB 并发断点分片上传 + 防超时分批解析，下载侧新增
-            3.5 MiB 同源二进制批量媒体打包，并支持 App 原生漫画共读与 Web 全宽漫画批注。
+            跨设备云同步支持并发分块传输和断点续传，可实时查看进度或取消传输。在管理台，书籍可逐本或批量管理，还可核查云端空间、清理未完成的上传分块、查看同步历史并批量处理冲突。
           </li>
           <li>
-            阅读界面默认全书页码与三段式切换：分页阅读器默认以动态排版校准展示全书页码（翻页稳步
-            +1，兼容双栏真实单页计数），并在共享「阅读显示」（位于「排版 → 阅读显示与操作」与「顶栏
-            ⋯ → 阅读显示」）将页码升级为单行「全书 | 本章 | 关」三段式选择。
+            五端均可在应用内更新。启动时自动检查新版，短时间内只检查一次。破晓风格的更新弹窗提供自动更新开关。安装包采用流式下载，完成后自动校验完整性。Windows
+            和 Android 可直接唤起系统安装程序。
           </li>
           <li>
-            五端阅读上下留白精算优化：移除 60px 顶部与 44px 章末全局硬下限，为
-            iOS、Android、Windows、macOS、Linux 五端分别精定书卷留白幅度（移动释放约 66–68px / +2
-            行正文，桌面释放
-            46–52px），同步覆盖统一阅读器与破晓文库阅读器并让用户自定义上下边距生效。
-          </li>
-          <li>
-            设置主站直达与「我的」页精简：在「设置 →
-            关于破晓」新增「前往破晓主站（powlshaw.com）」跳转入口，并移除「我的」页面 ID
-            后的「破晓成员」标识。
+            为让主站在免费额度内服务 50–100 名用户，后台减少了轮询，切页时优先读取缓存，并用弱 ETag
+            条件请求复用未变的内容。安装包改为直连下载，日常更省流量。共读内容因版权问题下架时，访问权限仍会立即收回。
           </li>
         </ul>
       </section>

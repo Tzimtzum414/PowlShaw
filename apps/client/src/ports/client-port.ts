@@ -24,13 +24,21 @@ import type {
   NotesExportResult,
   PngSaveResult,
   AppLockConfig,
+  AppUpdateDownloadProgress,
+  AppUpdateDownloadResult,
   AppUpdateInfo,
+  AppUpdateInstallResult,
+  AppUpdatePrefs,
   AppearancePrefs,
   BookJourneySummary,
   BookTypographyOverride,
   BookTypographyPatch,
+  ByosCloudAudit,
   ByosGdriveAuthStart,
+  ByosHistoryResult,
+  ByosOrphanPruneReport,
   ByosSyncPolicy,
+  ByosSyncProgress,
   ByosContentInventory,
   ByosSyncConfigInput,
   ByosStatus,
@@ -524,7 +532,26 @@ export interface ClientPort {
   takePendingOAuthUrl(): Promise<string | null>;
   configureByos(input: ByosSyncConfigInput): Promise<ByosStatus>;
   testByosConnection(input: ByosSyncConfigInput): Promise<ByosConnectionTestResult>;
-  triggerByosSync(): Promise<ByosStatus>;
+  triggerByosSync(trigger?: "manual" | "auto_launch" | "auto_debounced"): Promise<ByosStatus>;
+  cancelByosSync?(): Promise<{ readonly cancelled: boolean }>;
+  syncByosBook?(bookId: string): Promise<{
+    readonly status: ByosStatus;
+    readonly inventory: ByosContentInventory;
+  }>;
+  batchUpdateByosBooks?(
+    bookIds: readonly string[],
+    action: "include" | "exclude" | "delete_cloud",
+  ): Promise<ByosContentInventory>;
+  auditByosCloud?(): Promise<ByosCloudAudit>;
+  pruneByosOrphans?(): Promise<{
+    readonly report: ByosOrphanPruneReport;
+    readonly audit: ByosCloudAudit;
+  }>;
+  listByosHistory?(): Promise<ByosHistoryResult>;
+  resolveAllByosConflicts?(
+    resolution: "keep_both" | "keep_local" | "keep_remote",
+  ): Promise<ByosStatus>;
+  onByosSyncProgress?(listener: (progress: ByosSyncProgress) => void): () => void;
   resolveByosConflict(
     conflictId: string,
     resolution: "keep_both" | "keep_local" | "keep_remote",
@@ -542,6 +569,19 @@ export interface ClientPort {
   verifyAppLockPin(pin: string): Promise<boolean>;
   setAppLockState(state: AppLockState): Promise<boolean>;
   checkForAppUpdate(fresh?: boolean): Promise<AppUpdateInfo>;
+  getAppUpdatePrefs?(): Promise<AppUpdatePrefs>;
+  saveAppUpdatePrefs?(prefs: Partial<AppUpdatePrefs>): Promise<AppUpdatePrefs>;
+  downloadAppUpdate?(input: {
+    readonly downloadUrl: string;
+    readonly version: string;
+    readonly fileName: string;
+    readonly sha256?: string | null;
+    readonly byteSize?: number | null;
+  }): Promise<AppUpdateDownloadResult>;
+  cancelAppUpdateDownload?(): Promise<{ readonly cancelled: boolean }>;
+  installAppUpdate?(savedPath?: string | null): Promise<AppUpdateInstallResult>;
+  onAppUpdateProgress?(listener: (progress: AppUpdateDownloadProgress) => void): () => void;
+  setAppForegroundState?(active: boolean): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
 }
 
@@ -549,7 +589,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.2.0";
+const CURRENT_APP_VERSION = "3.3.0";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -1316,6 +1356,25 @@ function previewOrigin(input: string | null): ApiOriginInfo {
   return { origin, defaultOrigin: DEFAULT_API_ORIGIN, isCustom: origin !== DEFAULT_API_ORIGIN };
 }
 
+function previewUpdatePrefs(patch: Partial<AppUpdatePrefs> = {}): AppUpdatePrefs {
+  const prefs = { ...lsGet<Partial<AppUpdatePrefs>>("app_update_prefs", {}), ...patch };
+  const text = (value: unknown) => (typeof value === "string" ? value : null);
+  return {
+    autoCheckOnLaunch: prefs.autoCheckOnLaunch !== false,
+    autoUpdateEnabled: prefs.autoUpdateEnabled === true,
+    checkIntervalHours:
+      typeof prefs.checkIntervalHours === "number" && prefs.checkIntervalHours > 0
+        ? prefs.checkIntervalHours
+        : 24,
+    lastCheckedAtMs: typeof prefs.lastCheckedAtMs === "number" ? prefs.lastCheckedAtMs : 0,
+    ignoredVersion: text(prefs.ignoredVersion),
+    lastDownloadedVersion: text(prefs.lastDownloadedVersion),
+    lastDownloadedFileName: text(prefs.lastDownloadedFileName),
+    lastDownloadedPath: text(prefs.lastDownloadedPath),
+    lastDownloadedSha256: text(prefs.lastDownloadedSha256),
+  };
+}
+
 function createZeroDemoWebAdapter(): ClientPort {
   let apiOrigin = previewOrigin(null);
   const fonts = browserFonts();
@@ -1350,6 +1409,19 @@ function createZeroDemoWebAdapter(): ClientPort {
     lastSyncAt: null,
     pendingOps: 0,
     conflicts: [],
+  });
+  const previewAudit = (): ByosCloudAudit => ({
+    journalSegmentCount: 0,
+    bookCount: 0,
+    completeBookCount: 0,
+    orphanBookCount: 0,
+    orphanChunkCount: 0,
+    stalePendingDeletions: 0,
+    totalBookChunks: 0,
+    estimatedBookBytes: 0,
+    estimatedOrphanBytes: 0,
+    auditedAt: null,
+    books: [],
   });
   const previewInventory = (): ByosContentInventory => {
     const books = lsGet<ShelfBook[]>("books", [])
@@ -2282,7 +2354,30 @@ function createZeroDemoWebAdapter(): ClientPort {
       return null;
     },
     configureByos: nativeOnly,
-    triggerByosSync: nativeOnly,
+    triggerByosSync: previewByosStatus,
+    async cancelByosSync() {
+      return { cancelled: false };
+    },
+    async syncByosBook() {
+      return { status: await previewByosStatus(), inventory: previewInventory() };
+    },
+    async batchUpdateByosBooks() {
+      return previewInventory();
+    },
+    async auditByosCloud() {
+      return previewAudit();
+    },
+    async pruneByosOrphans() {
+      return {
+        report: { removedChunks: 0, removedMarkers: 0, freedEstimatedBytes: 0, skippedActive: 0 },
+        audit: previewAudit(),
+      };
+    },
+    async listByosHistory() {
+      return { entries: [], lastAudit: null };
+    },
+    resolveAllByosConflicts: previewByosStatus,
+    onByosSyncProgress: () => () => undefined,
     async testByosConnection() {
       return { ok: false, message: "请在客户端中测试云盘连接", latencyMs: 0 };
     },
@@ -2388,6 +2483,33 @@ function createZeroDemoWebAdapter(): ClientPort {
       }
       return true;
     },
+    async getAppUpdatePrefs() {
+      return previewUpdatePrefs();
+    },
+    async saveAppUpdatePrefs(prefs) {
+      const next = previewUpdatePrefs(prefs);
+      lsSet("app_update_prefs", next);
+      return next;
+    },
+    async downloadAppUpdate({ version, fileName }) {
+      return {
+        downloaded: false,
+        version,
+        fileName,
+        savedPath: "",
+        byteSize: 0,
+        sha256: "",
+        sha256Verified: false,
+      };
+    },
+    async cancelAppUpdateDownload() {
+      return { cancelled: false };
+    },
+    async installAppUpdate() {
+      return { launched: false };
+    },
+    onAppUpdateProgress: () => () => undefined,
+    async setAppForegroundState() {},
     async checkForAppUpdate(fresh = false) {
       if (isStaticLoopbackPreview()) return emptyAppUpdateInfo();
       try {
@@ -2421,6 +2543,9 @@ function createZeroDemoWebAdapter(): ClientPort {
         return {
           currentVersion: CURRENT_APP_VERSION,
           latestVersion,
+          platform,
+          canInAppDownload: false,
+          canDirectInstall: false,
           status,
           hasUpdate: status === "available",
           tagName: typeof payload.tagName === "string" ? payload.tagName : `app-v${latestVersion}`,
@@ -2603,13 +2728,22 @@ async function readCacheAware<T>(
   }
 }
 
-function subscribeCoReadingDownloadProgress(
-  listener: (progress: CoReadingDownloadProgress) => void,
+let tauriEventModule: Promise<typeof import("@tauri-apps/api/event")> | null = null;
+function loadTauriEvent() {
+  return (tauriEventModule ??= import("@tauri-apps/api/event"));
+}
+
+function subscribeProgress<T>(
+  listener: (progress: T) => void,
+  register: (
+    listen: typeof import("@tauri-apps/api/event").listen,
+    receive: (event: { payload: T }) => void,
+  ) => Promise<() => void>,
 ) {
   let active = true;
-  const subscription = import("@tauri-apps/api/event")
+  const subscription = loadTauriEvent()
     .then(({ listen }) =>
-      listen<CoReadingDownloadProgress>("ps-coreading-download-progress", ({ payload }) => {
+      register(listen, ({ payload }) => {
         if (active) listener(payload);
       }),
     )
@@ -2841,7 +2975,10 @@ function createTauriClientAdapter(): ClientPort {
     setApiOrigin: (origin) => tauriInvoke("api_origin_set", { origin }),
     probeApiOrigin: (origin) => tauriInvoke("api_origin_probe", { origin: origin ?? null }),
     subscribeListCache,
-    onCoReadingDownloadProgress: subscribeCoReadingDownloadProgress,
+    onCoReadingDownloadProgress: (listener) =>
+      subscribeProgress(listener, (listen, receive) =>
+        listen<CoReadingDownloadProgress>("ps-coreading-download-progress", receive),
+      ),
     getCoReadingDownloadStates: async () => {
       try {
         return await tauriInvoke<Readonly<Record<string, CoReadingDownloadProgress>>>(
@@ -3046,7 +3183,21 @@ function createTauriClientAdapter(): ClientPort {
     takePendingOAuthUrl: async () => (await byosGdriveTakePendingCallback()).url,
     configureByos: (input) => tauriInvoke("byos_configure", { input }),
     testByosConnection: (input) => tauriInvoke("byos_test_connection", { input }),
+    // The native command accepts no arguments, including for scheduled syncs.
     triggerByosSync: () => tauriInvoke("byos_trigger_sync"),
+    cancelByosSync: () => tauriInvoke("byos_cancel_sync"),
+    syncByosBook: (bookId) => tauriInvoke("byos_sync_book", { bookId }),
+    batchUpdateByosBooks: (bookIds, action) =>
+      tauriInvoke("byos_batch_update_books", { bookIds, action }),
+    auditByosCloud: () => tauriInvoke("byos_audit_cloud"),
+    pruneByosOrphans: () => tauriInvoke("byos_prune_orphans"),
+    listByosHistory: () => tauriInvoke("byos_list_history"),
+    resolveAllByosConflicts: (resolution) =>
+      tauriInvoke("byos_resolve_all_conflicts", { resolution }),
+    onByosSyncProgress: (listener) =>
+      subscribeProgress(listener, (listen, receive) =>
+        listen<ByosSyncProgress>("ps-byos-sync-progress", receive),
+      ),
     resolveByosConflict: (conflictId, resolution) =>
       tauriInvoke("byos_resolve_conflict", { conflictId, resolution }),
     disconnectByos: () => tauriInvoke("byos_disconnect"),
@@ -3074,6 +3225,17 @@ function createTauriClientAdapter(): ClientPort {
         return emptyAppUpdateInfo();
       }
     },
+    getAppUpdatePrefs: () => tauriInvoke("app_get_update_prefs"),
+    saveAppUpdatePrefs: (prefs) => tauriInvoke("app_save_update_prefs", { prefs }),
+    downloadAppUpdate: (input) => tauriInvoke("app_download_update", { input }),
+    cancelAppUpdateDownload: () => tauriInvoke("app_cancel_update_download"),
+    installAppUpdate: (savedPath) =>
+      tauriInvoke("app_install_update", { savedPath: savedPath ?? null }),
+    onAppUpdateProgress: (listener) =>
+      subscribeProgress(listener, (listen, receive) =>
+        listen<AppUpdateDownloadProgress>("ps-app-update-progress", receive),
+      ),
+    setAppForegroundState: (active) => tauriInvoke("app_set_foreground_state", { active }),
     openExternalUrl: (url) => tauriInvoke("app_open_external_url", { url }),
   };
 }

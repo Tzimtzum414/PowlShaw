@@ -373,6 +373,72 @@ pub fn open_external_url(app: &AppHandle, url: &str) -> Result<V> {
     Ok(V::Null)
 }
 
+pub fn updates_cache_dir(app: &AppHandle, personal_dir: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "android")]
+    let dir = {
+        let _ = personal_dir;
+        app.path().cache_dir()?.join("updates")
+    };
+    #[cfg(not(target_os = "android"))]
+    let dir = {
+        let _ = app;
+        personal_dir.join("updates")
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub fn open_local_installer(app: &AppHandle, path: &Path) -> Result<V> {
+    ensure!(path.symlink_metadata()?.is_file());
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    ensure!(matches!(ext.as_str(), "exe" | "apk" | "zip" | "deb"));
+    let canonical = path.canonicalize()?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        let target = canonical.to_str().context("installer path")?;
+        open_external_url_windows(target)?;
+        Ok(json!({ "launched": true, "needsPermission": false, "mode": "installer" }))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let target = canonical.to_str().context("installer path")?;
+        let mut result = call(app, "installApk", json!({ "path": target }))?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.entry("mode".to_owned())
+                .or_insert_with(|| json!("installer"));
+        }
+        Ok(result)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&canonical)
+            .spawn()?;
+        Ok(json!({ "launched": true, "needsPermission": false, "mode": "reveal" }))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        let dir = canonical.parent().unwrap_or(&canonical);
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+        Ok(json!({ "launched": true, "needsPermission": false, "mode": "reveal" }))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (app, canonical);
+        Ok(
+            json!({ "launched": false, "needsPermission": false, "sideloadRequired": true, "mode": "sideload" }),
+        )
+    }
+}
+
 #[cfg(desktop)]
 #[derive(Default)]
 pub struct DesktopChrome {

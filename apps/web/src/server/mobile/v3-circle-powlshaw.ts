@@ -42,7 +42,7 @@ import { createSalonReply } from "../salon/write";
 import { plainText } from "../works/adjacent";
 import { isPublicWorkSlug } from "../works/ids";
 import { loadWorkReadingView } from "../works/reading";
-import { mobileGzipPrivateJson, mobileJson, mobilePublicJson } from "./anthology";
+import { mobileJson, mobilePrivateConditionalJson, mobilePublicJson } from "./anthology";
 import { validateCircle } from "./circle";
 import { postSalonNote } from "./salon-notes";
 import { withDevice } from "./session";
@@ -160,14 +160,26 @@ function endpoint<I extends MobileV3EndpointId>(
       if (!parsed.success) fail(400, "invalid_input");
       const data = await run(ctx, parsed.data as MobileV3Request<I>, request);
       const output = spec.output.parse({ version: "v3", ok: true, data });
-      if (id === "GET powlshaw/salon/list") return mobileGzipPrivateJson(output, request);
       const publicRoute =
         id === "GET powlshaw/bulletins" ||
         id === "GET powlshaw/library/catalog" ||
         id === "GET powlshaw/library/work";
-      if (publicRoute && !request.headers.has("authorization") && !request.headers.has("cookie"))
-        return mobilePublicJson(output, 60, 600, request);
-      if (publicRoute) return mobileGzipPrivateJson(output, request);
+      if (
+        publicRoute &&
+        request.method === "GET" &&
+        !request.headers.has("authorization") &&
+        !request.headers.has("cookie")
+      )
+        return mobilePublicJson(output, 180, 1800, request);
+      if (
+        publicRoute ||
+        id === "GET powlshaw/salon/list" ||
+        id === "GET powlshaw/salon/detail" ||
+        id === "GET circle/feed" ||
+        id === "GET inbox/list" ||
+        id === "GET inbox/summary"
+      )
+        return mobilePrivateConditionalJson(output, request);
       return mobileJson(output);
     }
     try {
@@ -733,7 +745,6 @@ async function feedInteractions(db: DB, visible: Row[], user: string) {
     string,
     { likeCount: number; viewerLiked: boolean; replyCount: number; replies: unknown[] }
   >();
-  if (!visible.length) return byEntry;
   const ids = (kind: string) =>
     JSON.stringify(visible.filter((r) => r.kind === kind).map((r) => String(r.ref)));
   const listKeys = JSON.stringify(
@@ -773,11 +784,10 @@ async function feedInteractions(db: DB, visible: Row[], user: string) {
     UNION ALL SELECT kind,ref,0,0,id,author,body,stamp,total,actor FROM ranked WHERE pos<=20 ORDER BY stamp,id`,
     args: [listKeys, ids("bubble"), ids("excerpt"), ids("bubble"), ids("excerpt"), user],
   });
-  const badges = await loadPublicAccountBadges(
-    db,
-    rows.map((row) => (row.actor ? String(row.actor) : null)),
-  );
-  for (const row of [...visible, ...rows]) {
+  const entries = [...visible, ...rows];
+  const actors = new Set(entries.flatMap((row) => (row.actor ? [String(row.actor)] : [])));
+  const badges = await loadPublicAccountBadges(db, [...actors]);
+  for (const row of entries) {
     const key = `${row.kind}:${row.ref}`;
     const entry = byEntry.get(key) ?? {
       likeCount: 0,
@@ -801,7 +811,7 @@ async function feedInteractions(db: DB, visible: Row[], user: string) {
     }
     byEntry.set(key, entry);
   }
-  return byEntry;
+  return { interactions: byEntry, badges };
 }
 
 const feedKeys =
@@ -827,16 +837,12 @@ export const feedV3 = device("GET circle/feed", async ({ db, user }, input) => {
   const { rows, nextCursor } = await page(
     db,
     input,
-    `SELECT ${feedKeys} ${visibleFeed} AND (? IS NULL OR f.kind=?)`,
-    [...gateArgs, input.kind ?? null, input.kind ?? null],
+    `SELECT ${feedKeys} ${visibleFeed}${input.kind ? " AND f.kind=?" : ""}`,
+    [...gateArgs, ...(input.kind ? [input.kind] : [])],
     true,
   );
   if (!rows.length) return { items: [], nextCursor };
-  const interactions = await feedInteractions(db, rows, user);
-  const badges = await loadPublicAccountBadges(
-    db,
-    rows.map((row) => String(row.actor)),
-  );
+  const { interactions, badges } = await feedInteractions(db, rows, user);
   // Reapply the same gates to this page after enrichment. Read list children and
   // the final projection in one snapshot so a withdrawn share cannot leak either.
   const listIds = rows.filter((row) => row.kind === "list").map((row) => String(row.ref));
@@ -1508,12 +1514,7 @@ function previewHtml(raw: string, maxLength = 600): string {
   return result.slice(0, maxLength);
 }
 
-async function salonRichRows(
-  db: DB,
-  rows: readonly Row[],
-  user: string | null,
-  detail = false,
-): Promise<Map<string, SalonRich>> {
+async function salonRichRows(db: DB, rows: readonly Row[], user: string | null, detail = false) {
   const works = user ? "IN ('published','members_only')" : "='published'";
   const sourceIds = rows.map((row) => String(row.source_work_id ?? "")).filter(Boolean);
   const references = rows.map((row) => {
@@ -1538,8 +1539,10 @@ async function salonRichRows(
           })
         ).rows;
   const byId = new Map(workRows.map((row) => [String(row.id), row]));
-  const slugs = workRows.map((row) => String(row.slug));
-  const names = await penNames(db, slugs);
+  // Resolve official folios and referenced works in a single byline query.
+  const slugs = new Set(workRows.map((row) => String(row.slug)));
+  for (const row of rows) if (row.slug) slugs.add(String(row.slug));
+  const names = await penNames(db, [...slugs]);
   const penName = (slug: string) => (names.get(slug) ?? []).join(" / ") || "Anonymous";
   const prefixes = rows.map((row) => ({ id: row.ref, prefix: salonLikePrefix(String(row.ref)) }));
   const likes = rows.length
@@ -1617,7 +1620,12 @@ async function salonRichRows(
       viewerLiked: !!likesById.get(row.ref)?.liked,
     });
   }
-  return rich;
+  return { rich, names };
+}
+
+async function salonBadges(db: DB, rows: readonly Row[]) {
+  const authors = new Set(rows.flatMap((row) => (row.user_id ? [String(row.user_id)] : [])));
+  return authors.size ? loadPublicAccountBadges(db, [...authors]) : null;
 }
 
 function postCard(
@@ -1666,22 +1674,16 @@ function postCard(
 }
 export const salonListV3 = endpoint("GET powlshaw/salon/list", async ({ db, user }, input) => {
   const { rows, nextCursor } = await salonPage(db, user, input);
-  const names = await penNames(
-    db,
-    rows.filter((r) => r.slug).map((r) => String(r.slug)),
-  );
-  const rich = await salonRichRows(db, rows, user, false);
-  const badges = await loadPublicAccountBadges(
-    db,
-    rows.map((row) => String(row.user_id ?? "")),
-  );
+  if (!rows.length) return { items: [], nextCursor };
+  const { rich, names } = await salonRichRows(db, rows, user);
+  const badges = await salonBadges(db, rows);
   return {
     items: rows.map((row) =>
       postCard(
         row,
         names,
         rich.get(String(row.ref))!,
-        badges.get(String(row.user_id ?? "")),
+        badges?.get(String(row.user_id ?? "")),
         false,
       ),
     ),
@@ -1697,11 +1699,9 @@ export const salonDetailV3 = endpoint("GET powlshaw/salon/detail", async (ctx, i
   const { db, user } = ctx;
   const row = (await db.execute(salonByRef(user, input.postRef, true))).rows[0] ?? missing();
   if (row.slug) {
-    const names = await penNames(db, [String(row.slug)]);
-    const rich = (await salonRichRows(db, [row], user, true)).get(String(row.ref))!;
-    const badge = await loadPublicAccountBadges(db, [String(row.user_id ?? "")]);
+    const { names, rich } = await salonRichRows(db, [row], user, true);
     return {
-      ...postCard(row, names, rich, badge.get(String(row.user_id ?? "")), true),
+      ...postCard(row, names, rich.get(String(row.ref))!, undefined, true),
       replies: { items: [], nextCursor: null },
     };
   }
@@ -1714,14 +1714,11 @@ export const salonDetailV3 = endpoint("GET powlshaw/salon/detail", async (ctx, i
     FROM salon_replies r WHERE r.post_id=?`,
     [input.postRef],
   );
-  const rich = (await salonRichRows(db, [row], user, true)).get(String(row.ref))!;
-  const badges = await loadPublicAccountBadges(
-    db,
-    rows.map((r) => String(r.user_id ?? "")),
-  );
-  const postBadge = await loadPublicAccountBadges(db, [String(row.user_id ?? "")]);
+  const { rich: details, names } = await salonRichRows(db, [row], user, true);
+  const rich = details.get(String(row.ref))!;
+  const badges = await salonBadges(db, [row, ...rows]);
   return {
-    ...postCard(row, new Map(), rich, postBadge.get(String(row.user_id ?? "")), true),
+    ...postCard(row, names, rich, badges?.get(String(row.user_id ?? "")), true),
     author: view.item.post.displayName,
     bodyMarkdown: rich.bodyMarkdown || (view.item.post.quote?.quoteText ?? ""),
     replies: {
@@ -1729,7 +1726,7 @@ export const salonDetailV3 = endpoint("GET powlshaw/salon/detail", async (ctx, i
         replyRef: r.ref,
         parentRef: r.parent_reply_id,
         author: r.display_name || "Member",
-        authorAvatarUrl: badges.get(String(r.user_id ?? ""))?.avatarUrl ?? null,
+        authorAvatarUrl: badges?.get(String(r.user_id ?? ""))?.avatarUrl ?? null,
         bodyMarkdown: plainText(String(r.content_html)),
         createdAt: r.sort_key,
       })),
@@ -1800,7 +1797,7 @@ export const inboxV3 = device("GET inbox/list", async ({ db, user }, input) => {
   if (input.authorSlug) {
     const row = (
       await db.execute({
-        sql: "SELECT id FROM authors WHERE slug=? AND claimed_by_user_id=?",
+        sql: "SELECT id FROM authors WHERE slug=? AND claimed_by_user_id=? LIMIT 1",
         args: [input.authorSlug, user],
       })
     ).rows[0];
@@ -1816,11 +1813,14 @@ export const inboxV3 = device("GET inbox/list", async ({ db, user }, input) => {
     n.excerpt,n.read_at,a.slug,a.display_name,CASE WHEN EXISTS(SELECT 1 FROM users u WHERE u.username=n.actor_display)
       THEN '成员' ELSE n.actor_display END actor_display
     FROM notifications n LEFT JOIN authors a ON a.id=n.recipient_author_id AND a.claimed_by_user_id=n.recipient_user_id
-    WHERE n.recipient_user_id=? AND (?='all' OR n.read_at IS NULL) AND (? IS NULL OR n.recipient_author_id=?)
+    WHERE n.recipient_user_id=?
+      ${input.filter === "unread" ? "AND n.read_at IS NULL" : ""}
+      ${authorId !== null ? "AND n.recipient_author_id=?" : ""}
     AND ${notificationAccess()} AND (n.target_type<>'bubble' OR EXISTS(
       SELECT 1 FROM margin_bubbles mb WHERE mb.id=n.target_id AND mb.note_text<>?
+      AND (mb.visibility<>'private_self' OR mb.user_id=n.recipient_user_id)
       AND (mb.target_type<>'book_chapter' OR ${readingNotificationSql()})))`,
-    [user, input.filter ?? "all", authorId, authorId, WITHDRAWN_BUBBLE_PLACEHOLDER],
+    [user, ...(authorId !== null ? [authorId] : []), WITHDRAWN_BUBBLE_PLACEHOLDER],
   );
   return {
     ...(await loadInboxSummary(db, user)),

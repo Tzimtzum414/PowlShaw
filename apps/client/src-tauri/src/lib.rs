@@ -8,6 +8,7 @@ mod remote;
 mod runtime;
 mod sync;
 mod system_fonts;
+mod updater;
 use ps_reader_host::ReaderHost;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,7 @@ struct State {
     sync: Mutex<()>,
     drive_auth: sync::DriveAuth,
     personal_only: Mutex<bool>,
+    last_foreground: Mutex<Option<std::time::Instant>>,
     host: Arc<ReaderHost>,
 }
 
@@ -132,6 +134,12 @@ async fn dispatch(
         }
         if name == "back_intercept_set" {
             return native::back_intercept(&app, args["enabled"].as_bool().unwrap_or(false));
+        }
+        if name == "byos_cancel_sync" {
+            return sync::cancel_active();
+        }
+        if name == "app_cancel_update_download" {
+            return updater::cancel_active();
         }
         if matches!(name, "volume_turn_set" | "selection_menu_set") {
             let enabled = args["enabled"]

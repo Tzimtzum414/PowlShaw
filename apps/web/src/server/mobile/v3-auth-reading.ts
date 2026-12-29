@@ -83,6 +83,7 @@ import { resolveBookMedia } from "../media/access";
 import { getStorageProvider } from "../storage";
 import { issueSubscription, retryRevocations } from "../reading/revocation-push";
 import { publicCoverUrlFromSetting } from "../reading/covers";
+import { mobilePrivateConditionalJson } from "./anthology";
 
 type Device = NonNullable<Awaited<ReturnType<typeof getLiveDevice>>>;
 type Row = Record<string, unknown>;
@@ -90,12 +91,11 @@ type Db = LibsqlClient;
 type SqlArgs = (string | number | null)[];
 const headers = {
   "Cache-Control": "private, no-store",
-  Vary: "Authorization, Cookie",
+  Vary: "Authorization, Cookie, Accept-Encoding",
   "X-Content-Type-Options": "nosniff",
 };
 const bookHeaders = {
   ...headers,
-  Vary: "Authorization, Cookie, Accept-Encoding",
   "Content-Type": "application/json; charset=utf-8",
 };
 
@@ -220,6 +220,17 @@ type RouteId = Exclude<
 >;
 type AuthId = Extract<RouteId, `POST auth/${string}`>;
 type Operation = { [K in RouteId]: { id: K; input: MobileV3Request<K> } }[RouteId];
+const conditionalReads = new Set<RouteId>([
+  "GET profile/get",
+  "GET reading/lobby",
+  "GET reading/overview",
+  "GET reading/matrix",
+  "GET reading/bubbles",
+  "GET reading/essays",
+  "GET reading/essays/detail",
+  "GET session/devices",
+]);
+
 export function routeV3(id: RouteId) {
   const endpoint = MOBILE_V3_ENDPOINTS.find((entry) => entry.id === id)!;
   return async (request: Request): Promise<Response> => {
@@ -273,7 +284,16 @@ export function routeV3(id: RouteId) {
               )
             : await dispatch(db, operation, device, request, afterCommit);
         if (data instanceof Response) return data;
-        return endpoint.output.parse({ version: "v3", ok: true, data });
+        const result = endpoint.output.parse({ version: "v3", ok: true, data });
+        if (id === "POST reading/status" && "data" in result && "subscription" in result.data) {
+          return Response.json(result, {
+            headers: {
+              ...headers,
+              "X-PowlShaw-Poll-Hint": result.data.subscription === null ? "300" : "0",
+            },
+          });
+        }
+        return result;
       };
       const input = parsed.data;
       const output =
@@ -288,6 +308,7 @@ export function routeV3(id: RouteId) {
       )
         schedulePendingTagDrain();
       if (output instanceof Response) return output;
+      if (conditionalReads.has(id)) return mobilePrivateConditionalJson(output, request);
       return id === "POST reading/book"
         ? bookResponse(request, output)
         : Response.json(output, { headers });
@@ -918,15 +939,22 @@ function chapterBody(bookRef: string, bookSlug: string, html: string) {
 
 async function status(db: Db, device: Device, input: MobileV3Request<"POST reading/status">) {
   const refs = input.books.map((b) => b.bookRef);
-  // A Hub retry may wait for the network. Read the authoritative states last.
-  await retryRevocations(db, refs);
+  // Probe the outbox by key in the same snapshot as the live access check.
+  // Keep missing refs until after scheduling retries for pending takedowns.
   const rows = (
     await db.execute({
-      sql: `SELECT b.id,b.status,b.deleted_at,b.content_revision,${readingLiveSql} AS live,${readingBodySql()} AS readable,enr.id AS membership FROM json_each(?) j JOIN reading_books b ON b.id=j.value ${viewerJoin} ORDER BY j.key`,
+      sql: `SELECT b.id,b.status,b.deleted_at,b.content_revision,${readingLiveSql} AS live,
+                   ${readingBodySql()} AS readable,enr.id AS membership,
+                   pending.key IS NOT NULL AS has_pending
+            FROM json_each(?) j LEFT JOIN reading_books b ON b.id=j.value ${viewerJoin}
+            LEFT JOIN site_settings pending ON pending.key='mobile.revocation.'||j.value
+            ORDER BY j.key`,
       args: [JSON.stringify(refs), device.actor.id],
     })
   ).rows;
-  if (rows.length !== refs.length) missing();
+  // retryRevocations schedules delivery after the response and owns the cooldown.
+  if (rows.some((row) => row["has_pending"])) await retryRevocations(db, refs);
+  if (rows.length !== refs.length || rows.some((row) => row["id"] === null)) missing();
   const books = rows.map((row) => {
     const base = { bookRef: row["id"], revision: row["content_revision"] };
     return row["live"]
@@ -1163,6 +1191,7 @@ async function matrix(db: Db, uid: string, input: MobileV3Request<"GET reading/m
     (r) => r,
     true,
   );
+  if (!result.items.length) return result;
   const badges = await loadPublicAccountBadges(
     db,
     result.items.map((r) => String(r.user_id)),
@@ -1266,6 +1295,8 @@ async function bubbles(db: Db, uid: string, input: MobileV3Request<"GET reading/
     }
   >();
   for (const b of bubbles) {
+    // Exclude the entire private thread, including its replies, for non-owners.
+    if (b.visibility === "private_self" && !b.isMine) continue;
     const anchor = {
       visibility: b.visibility,
       paragraphIndex: b.anchor.paragraphIndex,
@@ -1402,6 +1433,7 @@ async function essays(db: Db, uid: string | null, input: MobileV3Request<"GET re
     args.push(uid, draftScope(uid) + "*", input.bookSlug);
   }
   const result = await page(db, input, sql, args, (r) => r, true);
+  if (!result.items.length) return result;
   const badges = await loadPublicAccountBadges(
     db,
     result.items.map((r) => (r.owner ? String(r.owner) : null)),
@@ -1602,8 +1634,7 @@ async function dispatch(
       return media(db, device, input, request);
     case "GET reading/lobby": {
       const activeViewer = device?.actor.status === "active" ? device.actor.id : null;
-      const managesReading = activeViewer !== null && (await hasGrant(db, activeViewer, "reading"));
-      return page(
+      const result = await page(
         db,
         input,
         `SELECT b.created_at AS sk, b.id AS rid, ${summaryColumns},
@@ -1611,9 +1642,18 @@ async function dispatch(
            ${readingLobbyFrom} ${viewerJoin}
           WHERE ${readingLobbyVisible} ${input.status ? "AND b.status=?" : ""}`,
         [WITHDRAWN_BUBBLE_PLACEHOLDER, viewer, ...(input.status ? [input.status] : [])],
-        (row) => ({ ...summary(row), ...readingLobbyFields(row, activeViewer, managesReading) }),
+        (row) => row,
         true,
       );
+      if (!result.items.length) return result;
+      const managesReading = activeViewer !== null && (await hasGrant(db, activeViewer, "reading"));
+      return {
+        ...result,
+        items: result.items.map((row) => ({
+          ...summary(row),
+          ...readingLobbyFields(row, activeViewer, managesReading),
+        })),
+      };
     }
     case "GET reading/overview":
       return overview(db, viewer, input);

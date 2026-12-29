@@ -157,7 +157,7 @@ describe("GET /api/app/version", () => {
       .mockRejectedValue(new Error("offline"));
     const { GET } = await import("../apps/web/src/app/api/app/version/route");
     expect(await (await GET()).json()).toMatchObject({ source: "github" });
-    now.mockReturnValue(32000);
+    now.mockReturnValue(302_000);
     const failed = await GET();
     expect(await failed.json()).toMatchObject({ source: "fallback" });
     expect(failed.headers.get("cache-control")).toContain("no-store");
@@ -264,7 +264,7 @@ describe("GET /api/app/version", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("expires latest and exact tag targets after the same 30 seconds", async () => {
+  it("expires latest and exact tag targets after the same 5 minutes", async () => {
     const tag = "app-v0.2.8";
     const now = vi.spyOn(Date, "now").mockReturnValue(1000);
     const fetchMock = vi
@@ -276,10 +276,10 @@ describe("GET /api/app/version", () => {
       await import("../apps/web/src/lib/server/app-release");
     await fetchLatestAppRelease(false);
     for (const [time, id] of [
-      [30999, 1],
-      [31000, 2],
-      [60999, 2],
-      [61000, 3],
+      [300_999, 1],
+      [301_000, 2],
+      [600_999, 2],
+      [601_000, 3],
     ] as const) {
       now.mockReturnValue(time);
       expect((await resolveTaggedAssetTarget(tag, "android"))?.fingerprint).toBe(
@@ -339,9 +339,9 @@ describe("GET /api/app/version", () => {
     const json = (await response.json()) as Record<string, unknown>;
     expect(json["source"]).toBe("fallback");
     expect(json["latestVersion"]).toBe(clientPkg.version);
-    expect(json["latestVersion"]).toBe("3.2.0");
-    expect(json["tagName"]).toBe("app-v3.2.0");
-    const release = (await import("../apps/web/src/config/mobile-releases/3.2.0.json")).default;
+    expect(json["latestVersion"]).toBe("3.3.0");
+    expect(json["tagName"]).toBe("app-v3.3.0");
+    const release = (await import("../apps/web/src/config/mobile-releases/3.3.0.json")).default;
     expect(json["notesSummary"]).toEqual(release.highlights);
     expect(json["releaseUrl"]).toBe("https://github.com/Tzimtzum414/PowlShaw/releases/latest");
   });

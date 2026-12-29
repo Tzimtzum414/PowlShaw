@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -22,7 +23,7 @@ import { parseArgs } from "node:util";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
-const PLATFORM_FILES = {
+export const PLATFORM_FILES = {
   android: ["android-arm64-release.apk", "android-release.apk", "android-release.aab"],
   windows: ["windows-x64-setup.exe"],
   linux: ["linux-amd64.deb"],
@@ -76,34 +77,53 @@ function isGreaterSemver(candidate, current) {
   return false;
 }
 
-function runGh(args, { repo, allowFailure = false } = {}) {
-  const fullArgs = repo ? [...args, "--repo", repo] : args;
-  try {
-    return {
-      ok: true,
-      stdout: execFileSync("gh", fullArgs, {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      }),
-      stderr: "",
-    };
-  } catch (error) {
-    const stdout = String(error?.stdout ?? "");
-    const stderr = String(error?.stderr ?? error?.message ?? "");
-    if (!allowFailure) {
-      throw new Error(`gh ${fullArgs.join(" ")} failed:\n${stderr || stdout}`);
+class PublishRace extends Error {}
+
+async function retry(operation) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return operation();
+    } catch (error) {
+      if (!(error instanceof PublishRace) || attempt === 6) throw error;
+      console.warn(`[publish-release] Retrying after attempt ${attempt}: ${error.message}`);
+      await sleep(1000 * 2 ** (attempt - 1) + Math.floor(Math.random() * 1000));
     }
-    return { ok: false, stdout, stderr };
+  }
+}
+
+function runGh(args, repo) {
+  try {
+    return execFileSync("gh", [...args, "--repo", repo], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    const detail = String(error.stderr || error.stdout || error.message);
+    const status = /\bHTTP\s+(\d{3})\b/i.exec(detail)?.[1];
+    if (
+      args[1] === "view" &&
+      (status === "404" || (!status && /release not found/i.test(detail)))
+    ) {
+      return null;
+    }
+    const message = `gh release ${args[1]} failed${status ? ` (HTTP ${status})` : ""}`;
+    if (
+      /^(404|409|422|429|5\d\d)$/.test(status) ||
+      /already exists|already_exists|no assets|timed? ?out|connection reset/i.test(detail)
+    ) {
+      throw new PublishRace(message);
+    }
+    throw new Error(message);
   }
 }
 
 function readReleaseView(tag, repo) {
-  const res = runGh(["release", "view", tag, "--json", "assets,isDraft,isPrerelease,tagName"], {
-    repo,
-    allowFailure: true,
-  });
-  if (!res.ok) return null;
-  return JSON.parse(res.stdout);
+  const view = runGh(["release", "view", tag, "--json", "assets,body,isDraft,isPrerelease"], repo);
+  if (view === null) return null;
+  const release = JSON.parse(view);
+  release.assets ??= [];
+  release.body = release.body?.replace(/\r\n/g, "\n").trimEnd();
+  return release;
 }
 
 function parseChecksums(text) {
@@ -190,14 +210,70 @@ function findArtifactFile(artifactsDir, platform, filename) {
   return candidates.find((p) => existsSync(p) && statSync(p).isFile() && statSync(p).size > 0);
 }
 
+export function expectedReleaseAssets(version) {
+  return [
+    ...Object.values(PLATFORM_FILES)
+      .flat()
+      .map((suffix) => `PowlShaw-v${version}-${suffix}`),
+    "SHA256SUMS.txt",
+  ];
+}
+
+function isUploaded(asset) {
+  return asset?.size > 0 && asset.state?.toLowerCase() === "uploaded";
+}
+
+function digestOf(asset) {
+  return /^sha256:([a-f0-9]{64})$/i.exec(asset?.digest)?.[1].toLowerCase();
+}
+
 function assetSnapshotKey(release) {
-  return (release.assets ?? [])
-    .filter(
-      (a) => a.name !== "SHA256SUMS.txt" && a.size > 0 && a.state?.toLowerCase() === "uploaded",
-    )
-    .map((a) => `${a.name}:${a.size}:${a.digest ?? ""}`)
+  return release.assets
+    .filter((a) => a.name !== "SHA256SUMS.txt" && isUploaded(a))
+    .map((a) => [a.name, a.id, a.updatedAt, a.size, a.digest].join(":"))
     .sort()
     .join("|");
+}
+
+export function mergeChecksums(assets, localFiles, previousText, hashRemote) {
+  const previous = parseChecksums(previousText);
+  const merged = new Map();
+  const sums = assets.find((a) => a.name === "SHA256SUMS.txt");
+  for (const asset of assets) {
+    const { name } = asset;
+    if (name === "SHA256SUMS.txt" || !isUploaded(asset)) continue;
+    const local = localFiles.get(name)?.sha256;
+    const remote = digestOf(asset);
+    if (local && remote && local !== remote) {
+      throw new PublishRace(`Uploaded digest differs for ${name}`);
+    }
+    // A replaced installer may be newer than the last manifest on older GitHub servers.
+    const replaced = asset.updatedAt && sums?.updatedAt && asset.updatedAt >= sums.updatedAt;
+    const prior = replaced ? undefined : previous.get(name);
+    const hash = remote ?? local ?? prior ?? hashRemote(name);
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error(`Invalid SHA-256 for ${name}`);
+    merged.set(name, hash);
+  }
+  // A sibling's --clobber can briefly remove a file. Never publish a truncated manifest.
+  for (const name of [...previous.keys(), ...localFiles.keys()]) {
+    if (!merged.has(name)) throw new PublishRace(`Waiting for uploaded asset ${name}`);
+  }
+  return [...merged.keys()]
+    .sort()
+    .map((name) => `${merged.get(name)}  ${name}\n`)
+    .join("");
+}
+
+function promoteIfNewer(tag, repo) {
+  const args = ["release", "list", "--limit", "100", "--json", "tagName,isLatest"];
+  const releases = JSON.parse(runGh(args, repo));
+  const currentLatest = releases.find((entry) => entry.isLatest)?.tagName ?? null;
+  if (!currentLatest && releases.length === 100) {
+    throw new Error("Cannot determine latest release from truncated release list");
+  }
+  if (currentLatest && !isGreaterSemver(parseSemver(tag), parseSemver(currentLatest))) return;
+  runGh(["release", "edit", tag, "--latest"], repo);
+  console.log(`[publish-release] Promoted ${tag} to Latest.`);
 }
 
 async function main() {
@@ -223,6 +299,10 @@ async function main() {
 
   if (!version || !tag || !platformArg) {
     throw new Error("Required arguments: --version, --tag, --platform, --artifacts-dir");
+  }
+
+  if (!/^3\.\d+\.\d+$/.test(version) || tag !== `app-v${version}`) {
+    throw new Error("Expected matching Client V3 version and release tag");
   }
 
   const selectedPlatforms = resolvePlatforms(platformArg);
@@ -251,18 +331,9 @@ async function main() {
       }
     }
 
-    const expectedAllAssets = new Set(["SHA256SUMS.txt"]);
-    for (const suffixes of Object.values(PLATFORM_FILES)) {
-      for (const suffix of suffixes) {
-        expectedAllAssets.add(`PowlShaw-v${version}-${suffix}`);
-      }
-    }
-
+    const expectedAllAssets = expectedReleaseAssets(version);
     const localFiles = new Map(); // filename -> { path, sha256 }
-    execFileSync("node", [
-      "-e",
-      `require("node:fs").mkdirSync(${JSON.stringify(stagingDir)}, { recursive: true })`,
-    ]);
+    mkdirSync(stagingDir);
 
     for (const platform of selectedPlatforms) {
       for (const suffix of PLATFORM_FILES[platform]) {
@@ -280,186 +351,113 @@ async function main() {
       }
     }
 
-    const localPaths = [...localFiles.values()].map((entry) => entry.path);
     console.log(
       `[publish-release] Staging ${localFiles.size} asset(s) for [${selectedPlatforms.join(", ")}] -> ${tag}`,
     );
 
-    // Ensure the release exists; handle concurrent creation gracefully.
-    let existing = readReleaseView(tag, repo);
-    if (!existing) {
-      const createArgs = [
-        "release",
-        "create",
-        tag,
-        ...localPaths,
-        "--title",
-        `破晓 PowlShaw App v${version}`,
-        "--notes",
-        `正在发布破晓 PowlShaw v${version} 平台产物…`,
-        "--latest=false",
-      ];
-      if (expectedSha) createArgs.push("--target", expectedSha);
-      const created = runGh(createArgs, { repo, allowFailure: true });
-      if (!created.ok) {
-        // Another platform job may have created the release in the same instant.
-        existing = readReleaseView(tag, repo);
-        if (!existing) {
-          throw new Error(`Failed to create release ${tag}:\n${created.stderr || created.stdout}`);
-        }
-        runGh(["release", "upload", tag, ...localPaths, "--clobber"], { repo });
-      }
-    } else {
-      runGh(["release", "upload", tag, ...localPaths, "--clobber"], { repo });
-    }
-
-    // Converge merged SHA256SUMS.txt & release notes even if sibling platforms upload concurrently.
-    let published = null;
-    for (let attempt = 1; attempt <= 6; attempt++) {
-      const before = readReleaseView(tag, repo);
-      if (!before) throw new Error(`Release ${tag} disappeared during publish`);
-      const beforeKey = assetSnapshotKey(before);
-
-      const merged = new Map();
-      for (const [name, info] of localFiles.entries()) {
-        merged.set(name, info.sha256);
-      }
-
-      let previousSums = null;
-      for (const asset of before.assets ?? []) {
-        if (asset.name === "SHA256SUMS.txt") continue;
-        if (asset.size <= 0 || asset.state?.toLowerCase() !== "uploaded") continue;
-        if (merged.has(asset.name)) continue;
-        if (typeof asset.digest === "string" && asset.digest.startsWith("sha256:")) {
-          merged.set(asset.name, asset.digest.slice("sha256:".length).toLowerCase());
-          continue;
-        }
-        if (previousSums === null) {
-          const prevFile = join(workDir, `previous-sums-${attempt}.txt`);
-          const dl = runGh(
-            [
-              "release",
-              "download",
-              tag,
-              "--pattern",
-              "SHA256SUMS.txt",
-              "--output",
-              prevFile,
-              "--clobber",
-            ],
-            { repo, allowFailure: true },
-          );
-          previousSums =
-            dl.ok && existsSync(prevFile)
-              ? parseChecksums(readFileSync(prevFile, "utf8"))
-              : new Map();
-        }
-        const hash = previousSums.get(asset.name);
-        if (!hash || !/^[a-f0-9]{64}$/i.test(hash)) {
-          throw new Error(`Missing or invalid SHA-256 for retained asset ${asset.name}`);
-        }
-        merged.set(asset.name, hash);
-      }
-
-      const sortedNames = [...merged.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      const checksumsText =
-        sortedNames.map((name) => `${merged.get(name)}  ${name}`).join("\n") + "\n";
-      const checksumsPath = join(stagingDir, "SHA256SUMS.txt");
-      writeFileSync(checksumsPath, checksumsText, "utf8");
-
-      const notesPath = join(workDir, "release-notes.md");
-      writeFileSync(
-        notesPath,
-        buildReleaseNotes({
-          version,
-          tag,
-          repo,
-          checksumsText,
-          presentFiles: new Set(sortedNames),
-        }),
-        "utf8",
-      );
-
-      const upSum = runGh(["release", "upload", tag, checksumsPath, "--clobber"], {
-        repo,
-        allowFailure: true,
-      });
-      const editNotes = runGh(
-        [
+    // Re-read after a competing create (422) or a partially successful batch upload.
+    await retry(() => {
+      const existing = readReleaseView(tag, repo);
+      if (!existing) {
+        const createArgs = [
           "release",
-          "edit",
+          "create",
           tag,
           "--title",
           `破晓 PowlShaw App v${version}`,
-          "--notes-file",
-          notesPath,
-        ],
-        { repo, allowFailure: true },
-      );
+          "--notes",
+          `正在发布破晓 PowlShaw v${version} 平台产物…`,
+          "--latest=false",
+        ];
+        if (expectedSha) createArgs.push("--target", expectedSha);
+        runGh(createArgs, repo);
+      }
 
-      if (!upSum.ok || !editNotes.ok) {
-        if (attempt === 6) {
-          throw new Error(
-            `Failed to publish SHA256SUMS/notes:\n${upSum.stderr}\n${editNotes.stderr}`,
-          );
-        }
-        await sleep(1500 + Math.floor(Math.random() * 2500));
-        continue;
+      // --clobber deletes first, so leave already verified installers in place.
+      const pending = [];
+      for (const [name, file] of localFiles) {
+        const remote = existing?.assets.find((a) => a.name === name && isUploaded(a));
+        if (digestOf(remote) !== file.sha256) pending.push(file.path);
+      }
+      if (pending.length) runGh(["release", "upload", tag, ...pending, "--clobber"], repo);
+    });
+
+    const checksumsPath = join(stagingDir, "SHA256SUMS.txt");
+    const notesPath = join(workDir, "release-notes.md");
+    function download(name) {
+      const file = join(workDir, "remote-asset");
+      runGh(["release", "download", tag, "--pattern", name, "--output", file, "--clobber"], repo);
+      return file;
+    }
+
+    // Retry the whole read/merge/write cycle, never just a stale manifest upload.
+    await retry(() => {
+      const before = readReleaseView(tag, repo);
+      if (!before) throw new PublishRace("Waiting for release");
+      const sums = before.assets.find((a) => a.name === "SHA256SUMS.txt");
+      const previousText = isUploaded(sums) ? readFileSync(download(sums.name), "utf8") : "";
+      const checksumsText = mergeChecksums(before.assets, localFiles, previousText, (name) =>
+        sha256File(download(name)),
+      );
+      const notes = buildReleaseNotes({
+        version,
+        tag,
+        repo,
+        checksumsText,
+        presentFiles: new Set(before.assets.filter(isUploaded).map((a) => a.name)),
+      });
+      if (checksumsText !== previousText) {
+        writeFileSync(checksumsPath, checksumsText, "utf8");
+        runGh(["release", "upload", tag, checksumsPath, "--clobber"], repo);
+      }
+      if (before.body !== notes.trimEnd()) {
+        writeFileSync(notesPath, notes, "utf8");
+        runGh(
+          [
+            "release",
+            "edit",
+            tag,
+            "--title",
+            `破晓 PowlShaw App v${version}`,
+            "--notes-file",
+            notesPath,
+          ],
+          repo,
+        );
       }
 
       const after = readReleaseView(tag, repo);
-      if (after && assetSnapshotKey(after) === beforeKey) {
-        published = after;
-        break;
+      if (!after || assetSnapshotKey(after) !== assetSnapshotKey(before)) {
+        throw new PublishRace("Platform assets changed during publication");
       }
+      const uploadedSums = after.assets.find((a) => a.name === "SHA256SUMS.txt");
+      if (
+        !isUploaded(uploadedSums) ||
+        readFileSync(download(uploadedSums.name), "utf8") !== checksumsText ||
+        after.body !== notes.trimEnd()
+      ) {
+        throw new PublishRace("Checksums or release notes changed during publication");
+      }
+      const uploaded = new Set(after.assets.filter(isUploaded).map((a) => a.name));
+      const missing = expectedAllAssets.filter((name) => !uploaded.has(name)).sort();
+      const count = expectedAllAssets.length - missing.length;
       console.log(
-        `[publish-release] Concurrent platform upload detected on attempt ${attempt}; re-converging SHA256SUMS.txt`,
+        `[publish-release] ${tag} now has ${count}/${expectedAllAssets.length} assets.` +
+          (missing.length ? ` Pending: ${missing.join(", ")}` : " Complete!"),
       );
-      await sleep(1500 + Math.floor(Math.random() * 2500));
-    }
 
-    if (!published) {
-      throw new Error(`Could not converge SHA256SUMS.txt for ${tag} after 6 attempts`);
-    }
-
-    const uploaded = new Set(
-      (published.assets ?? [])
-        .filter((a) => a.size > 0 && a.state?.toLowerCase() === "uploaded")
-        .map((a) => a.name),
-    );
-    for (const name of [...localFiles.keys(), "SHA256SUMS.txt"]) {
-      if (!uploaded.has(name)) {
-        throw new Error(`Uploaded asset verification failed for ${name}`);
+      if (missing.length === 0 && !after.isDraft && !after.isPrerelease) {
+        promoteIfNewer(tag, repo);
       }
-    }
-
-    const missing = [...expectedAllAssets].filter((name) => !uploaded.has(name)).sort();
-    console.log(
-      `[publish-release] ${tag} now has ${uploaded.size}/${expectedAllAssets.size} assets.` +
-        (missing.length ? ` Pending: ${missing.join(", ")}` : " Complete!"),
-    );
-
-    if (missing.length === 0 && !published.isDraft && !published.isPrerelease) {
-      const listRes = runGh(["release", "list", "--limit", "100", "--json", "tagName,isLatest"], {
-        repo,
-      });
-      const releases = JSON.parse(listRes.stdout);
-      const currentLatest = releases.find((entry) => entry.isLatest)?.tagName ?? null;
-      if (!currentLatest && releases.length === 100) {
-        throw new Error("Cannot determine latest release from truncated release list");
-      }
-      const candidate = parseSemver(tag);
-      if (!currentLatest || isGreaterSemver(candidate, parseSemver(currentLatest))) {
-        runGh(["release", "edit", tag, "--latest"], { repo });
-        console.log(`[publish-release] Promoted ${tag} to Latest.`);
-      }
-    }
+    });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

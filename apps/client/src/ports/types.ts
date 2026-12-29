@@ -664,6 +664,53 @@ export interface AppUpdateInfo {
   readonly publishedAt: string | null;
   readonly downloadUrl: string | null;
   readonly releaseUrl: string | null;
+  readonly platform?: string;
+  readonly fileName?: string | null;
+  readonly byteSize?: number | null;
+  readonly sha256?: string | null;
+  readonly canInAppDownload?: boolean;
+  readonly canDirectInstall?: boolean;
+}
+
+export interface AppUpdatePrefs {
+  readonly autoCheckOnLaunch: boolean;
+  readonly autoUpdateEnabled: boolean;
+  readonly checkIntervalHours: number;
+  readonly lastCheckedAtMs: number;
+  readonly ignoredVersion: string | null;
+  readonly lastDownloadedVersion: string | null;
+  readonly lastDownloadedFileName: string | null;
+  readonly lastDownloadedPath: string | null;
+  readonly lastDownloadedSha256: string | null;
+}
+
+export interface AppUpdateDownloadProgress {
+  readonly phase: "downloading" | "verifying" | "ready" | "cancelled" | "error";
+  readonly version: string;
+  readonly downloadedBytes: number;
+  readonly totalBytes: number;
+  readonly bytesPerSec: number;
+  readonly sha256Verified?: boolean;
+  readonly fileName?: string | null;
+  readonly savedPath?: string | null;
+  readonly errorCode?: string | null;
+}
+
+export interface AppUpdateDownloadResult {
+  readonly downloaded: boolean;
+  readonly version: string;
+  readonly fileName: string;
+  readonly savedPath: string;
+  readonly byteSize: number;
+  readonly sha256: string;
+  readonly sha256Verified: boolean;
+}
+
+export interface AppUpdateInstallResult {
+  readonly launched: boolean;
+  readonly needsPermission?: boolean;
+  readonly sideloadRequired?: boolean;
+  readonly mode?: "installer" | "reveal" | "sideload";
 }
 
 export interface ByosConnectionTestResult {
@@ -806,12 +853,92 @@ export interface ByosGdriveAuthStart {
   readonly expiresAtMs: number;
 }
 
+export type ByosAutoSyncMode = "off" | "launch" | "smart";
+
 export interface ByosSyncPolicy {
   readonly syncReadingData: boolean;
   readonly syncNotes: boolean;
   readonly syncPreferences: boolean;
   readonly syncBookFiles: boolean;
   readonly excludedBookIds: readonly string[];
+  readonly autoSyncMode?: ByosAutoSyncMode;
+  readonly syncConcurrency?: number;
+}
+
+export type ByosSyncPhase =
+  | "preparing"
+  | "metadataUpload"
+  | "metadataDownload"
+  | "originalsUpload"
+  | "originalsDownload"
+  | "auditing"
+  | "pruning"
+  | "completed"
+  | "cancelled";
+
+export interface ByosSyncProgress {
+  readonly phase: ByosSyncPhase;
+  readonly bookId?: string | null;
+  readonly bookTitle?: string | null;
+  readonly completedItems: number;
+  readonly totalItems: number;
+  readonly completedBytes: number;
+  readonly totalBytes: number;
+  readonly bytesPerSec: number;
+  readonly message: string;
+}
+
+export interface ByosSyncHistoryEntry {
+  readonly id: string;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  readonly trigger: "manual" | "auto_launch" | "auto_debounced" | "book" | "prune";
+  readonly outcome: "success" | "partial" | "cancelled" | "error";
+  readonly uploadedBooks: number;
+  readonly downloadedBooks: number;
+  readonly bytesTransferred: number;
+  readonly conflictsCount: number;
+  readonly omittedCount: number;
+  readonly errorSummary?: string | null;
+}
+
+export interface ByosCloudBookEntry {
+  readonly hash: string;
+  readonly complete: boolean;
+  readonly chunkCount: number;
+  readonly estimatedBytes: number;
+  readonly hasDeletionMarker: boolean;
+  readonly hasPendingDelete: boolean;
+  readonly isOrphan: boolean;
+  readonly bookId?: string | null;
+  readonly title?: string | null;
+}
+
+export interface ByosCloudAudit {
+  readonly journalSegmentCount: number;
+  readonly bookCount: number;
+  readonly completeBookCount: number;
+  readonly orphanBookCount: number;
+  readonly orphanChunkCount: number;
+  readonly stalePendingDeletions: number;
+  readonly totalBookChunks: number;
+  readonly estimatedBookBytes: number;
+  readonly estimatedOrphanBytes: number;
+  readonly auditedAt?: string | null;
+  readonly books: readonly ByosCloudBookEntry[];
+}
+
+export interface ByosOrphanPruneReport {
+  readonly removedChunks: number;
+  readonly removedMarkers: number;
+  readonly freedEstimatedBytes: number;
+  readonly skippedActive: number;
+}
+
+export interface ByosHistoryResult {
+  readonly entries: readonly ByosSyncHistoryEntry[];
+  readonly lastAudit: ByosCloudAudit | null;
 }
 
 export type ByosOmissionReason =

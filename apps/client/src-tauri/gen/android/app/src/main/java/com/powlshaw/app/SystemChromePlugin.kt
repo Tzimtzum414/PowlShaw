@@ -21,6 +21,7 @@ import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Base64
 import android.util.Log
 import android.view.View
@@ -819,6 +820,48 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             invoke.resolve(JSObject().apply { put("value", value) })
         } catch (_: Exception) {
             invoke.reject("Vault unavailable. Please retry.")
+        }
+    }
+
+    @Command
+    fun installApk(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(BackupArgs::class.java)
+            val apk = File(args.path).canonicalFile
+            val updatesDir = File(appContext.cacheDir, "updates").canonicalFile
+            require(updatesDir == File(appContext.cacheDir.canonicalFile, "updates"))
+            require(apk.parentFile == updatesDir && apk.isFile &&
+                apk.extension.equals("apk", ignoreCase = true) && apk.length() >= 1024L)
+
+            val needsPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !appContext.packageManager.canRequestPackageInstalls()
+            val intent = if (needsPermission) {
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${appContext.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } else {
+                val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", apk)
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            mainHandler.post {
+                try {
+                    appContext.startActivity(intent)
+                } catch (_: Exception) {
+                    // Some devices have no per-app settings screen. Permission is still required.
+                    if (!needsPermission) {
+                        invoke.reject("无法打开安装程序")
+                        return@post
+                    }
+                }
+                invoke.resolve(JSObject().apply {
+                    put("launched", !needsPermission)
+                    put("needsPermission", needsPermission)
+                })
+            }
+        } catch (_: Exception) {
+            invoke.reject("无法安装此更新")
         }
     }
 

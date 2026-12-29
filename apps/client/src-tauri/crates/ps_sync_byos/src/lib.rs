@@ -24,7 +24,11 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
-pub use transport::*;
+pub use transport::{
+    Cloud, CloudBackend, CloudObjectMissing, Credentials, GoogleDrive, OneDrive, Remote,
+    SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate, read_cloud_response,
+    safe_cloud_path, send_cloud_request,
+};
 
 /// Successful WebDAV/S3 probe. IPC serializes the elapsed time as latencyMs.
 #[derive(Debug, Serialize)]

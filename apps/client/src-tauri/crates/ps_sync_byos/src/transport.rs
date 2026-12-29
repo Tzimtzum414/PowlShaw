@@ -7,9 +7,77 @@ use reqwest::{
 };
 use std::{
     collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use time::{OffsetDateTime, macros::format_description};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncPhase {
+    Preparing,
+    MetadataUpload,
+    MetadataDownload,
+    OriginalsUpload,
+    OriginalsDownload,
+    Auditing,
+    Pruning,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgressUpdate {
+    pub phase: SyncPhase,
+    pub book_id: Option<String>,
+    pub book_title: Option<String>,
+    pub completed_items: usize,
+    pub total_items: usize,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub struct SyncCancelled;
+
+impl std::fmt::Display for SyncCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sync cancelled")
+    }
+}
+
+impl std::error::Error for SyncCancelled {}
+
+#[derive(Clone, Default)]
+pub struct SyncControl {
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Option<Arc<dyn Fn(SyncProgressUpdate) + Send + Sync>>,
+}
+
+impl SyncControl {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(SyncCancelled.into());
+        }
+        Ok(())
+    }
+
+    pub fn emit(&self, update: SyncProgressUpdate) {
+        if let Some(callback) = &self.progress {
+            callback(update);
+        }
+    }
+}
 
 pub trait Cloud {
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
@@ -141,7 +209,33 @@ fn throttling_has_a_finite_budget_and_respects_retry_after() {
     assert_eq!(retry_delay(0, Some(&"120".parse().unwrap())), None);
 }
 
-/// Limit retries to explicit throttling and timeouts on idempotent reads.
+fn response_retry_delay(
+    status: u16,
+    read: bool,
+    attempt: u32,
+    retry_after: Option<&reqwest::header::HeaderValue>,
+) -> Option<Duration> {
+    match status {
+        429 if read || (attempt == 0 && retry_after.is_some()) => retry_delay(attempt, retry_after),
+        502..=504 if read => retry_delay(attempt, retry_after),
+        _ => None,
+    }
+}
+
+#[test]
+fn gateway_errors_retry_only_reads_and_writes_require_explicit_throttling() {
+    for status in 502..=504 {
+        assert!(response_retry_delay(status, true, 0, None).is_some());
+        assert!(response_retry_delay(status, true, 2, None).is_none());
+        assert!(response_retry_delay(status, false, 0, None).is_none());
+    }
+    let after = reqwest::header::HeaderValue::from_static("1");
+    assert!(response_retry_delay(429, false, 0, None).is_none());
+    assert!(response_retry_delay(429, false, 0, Some(&after)).is_some());
+    assert!(response_retry_delay(429, false, 1, Some(&after)).is_none());
+}
+
+/// Retry gateway failures and timeouts only on idempotent reads.
 /// Never repeat an ambiguous create. Leave long Retry-After waits to a later sync.
 pub fn send_cloud_request(request: RequestBuilder, read: bool) -> Result<Response> {
     let mut attempt = 0;
@@ -151,12 +245,12 @@ pub fn send_cloud_request(request: RequestBuilder, read: bool) -> Result<Respons
             .context("unrepeatable cloud request")?
             .send();
         let delay = match &result {
-            Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                retry_delay(
-                    attempt,
-                    response.headers().get(reqwest::header::RETRY_AFTER),
-                )
-            }
+            Ok(response) => response_retry_delay(
+                response.status().as_u16(),
+                read,
+                attempt,
+                response.headers().get(reqwest::header::RETRY_AFTER),
+            ),
             Err(e) if read && e.is_timeout() => retry_delay(attempt, None),
             _ => None,
         };
@@ -203,7 +297,8 @@ impl Remote {
                     &[],
                     OffsetDateTime::now_utc(),
                 )?
-                .send()?
+                .send()
+                .map_err(reqwest::Error::without_url)?
                 .status();
             ensure!(
                 status.is_success() || status.as_u16() == 405,
@@ -422,9 +517,10 @@ impl Cloud for Remote {
     }
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
         ensure!(body.len() <= MAX_SEGMENT);
-        let response = self
-            .request(Method::PUT, key, "", body, OffsetDateTime::now_utc())?
-            .send()?;
+        let response = send_cloud_request(
+            self.request(Method::PUT, key, "", body, OffsetDateTime::now_utc())?,
+            false,
+        )?;
         if response.status().as_u16() == 412 {
             ensure!(self.get(key)? == body, "cloud conflict");
         } else {

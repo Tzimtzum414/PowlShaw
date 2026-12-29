@@ -3,25 +3,42 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 const webRequire = createRequire(new URL("./apps/web/package.json", import.meta.url));
+const clientRequire = createRequire(new URL("./apps/client/package.json", import.meta.url));
 
 export default defineConfig({
   resolve: {
-    alias: {
-      // Tests run from the workspace root; Next is declared by the web package.
-      "next/server": webRequire.resolve("next/server"),
-      "@powlshaw/contracts": fileURLToPath(
-        new URL("./packages/contracts/src/index.ts", import.meta.url),
-      ),
-      "@powlshaw/reader-core": fileURLToPath(
-        new URL("./packages/reader-core/src/index.ts", import.meta.url),
-      ),
-      "@powlshaw/reader-foliate": fileURLToPath(
-        new URL("./packages/reader-foliate/src/index.ts", import.meta.url),
-      ),
-      "@powlshaw/asset-pipeline": fileURLToPath(
-        new URL("./tools/asset-pipeline/src/index.ts", import.meta.url),
-      ),
-    },
+    alias: [
+      // Tests run from the workspace root; Next is declared by the web package,
+      // and React / Tauri APIs are declared by the client package.
+      { find: /^next\/server$/, replacement: webRequire.resolve("next/server") },
+      { find: /^react$/, replacement: clientRequire.resolve("react") },
+      {
+        find: /^@tauri-apps\/api\/core$/,
+        replacement: clientRequire.resolve("@tauri-apps/api/core"),
+      },
+      {
+        find: /^@tauri-apps\/api\/event$/,
+        replacement: clientRequire.resolve("@tauri-apps/api/event"),
+      },
+      {
+        find: "@powlshaw/contracts",
+        replacement: fileURLToPath(new URL("./packages/contracts/src/index.ts", import.meta.url)),
+      },
+      {
+        find: "@powlshaw/reader-core",
+        replacement: fileURLToPath(new URL("./packages/reader-core/src/index.ts", import.meta.url)),
+      },
+      {
+        find: "@powlshaw/reader-foliate",
+        replacement: fileURLToPath(
+          new URL("./packages/reader-foliate/src/index.ts", import.meta.url),
+        ),
+      },
+      {
+        find: "@powlshaw/asset-pipeline",
+        replacement: fileURLToPath(new URL("./tools/asset-pipeline/src/index.ts", import.meta.url)),
+      },
+    ],
   },
   test: {
     include: ["tests/**/*.test.ts", "packages/**/*.test.ts", "tools/**/*.test.ts"],

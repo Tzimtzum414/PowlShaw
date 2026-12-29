@@ -16,6 +16,7 @@ import type {
   ApiConnectionProbeResult,
   ApiOriginInfo,
   AppLockConfig,
+  AppUpdatePrefs,
   CustomReadingFont,
   ByosRestoreResult,
   LocalBackupPreview,
@@ -51,6 +52,11 @@ type UpdateProps = Pick<
   Dashboard,
   | "updateInfo"
   | "updateIgnoredVersion"
+  | "updatePrefs"
+  | "onUpdateUpdatePrefs"
+  | "onOpenUpdateModal"
+  | "updateDownloadedVersion"
+  | "onInstallDownloadedUpdate"
   | "onCheckUpdate"
   | "onDownloadUpdate"
   | "onIgnoreUpdateVersion"
@@ -66,14 +72,45 @@ function releaseDate(iso?: string | null) {
 function ReleaseCard({
   info,
   onDownloadUpdate,
+  onOpenUpdateModal,
+  onInstall,
   onDismiss,
 }: {
   onDownloadUpdate: UpdateProps["onDownloadUpdate"];
+  onOpenUpdateModal: UpdateProps["onOpenUpdateModal"];
+  onInstall: UpdateProps["onInstallDownloadedUpdate"];
   info: ProfileUpdateInfo;
   onDismiss: () => void;
 }) {
   const { busy, run, status } = useProfileAction();
   const published = releaseDate(info.publishedAt);
+  const heading = (
+    <>
+      <h3 className="ps-display-title text-[18px]">最新版本 {version(info.latestVersion)}</h3>
+      {published && <p className="profile-hint mt-1">{published} 发布</p>}
+    </>
+  );
+  if (onInstall || onOpenUpdateModal) {
+    return (
+      <section className="profile-release" aria-label="版本更新">
+        {heading}
+        <button
+          className="profile-button ps-tap-44 mt-3 w-full"
+          type="button"
+          disabled={busy}
+          aria-busy={busy}
+          onClick={
+            onInstall
+              ? () => void run("正在打开安装包…", "", "未能打开安装包，请重试。", onInstall)
+              : onOpenUpdateModal
+          }
+        >
+          {onInstall ? `安装已下载的 ${version(info.latestVersion)}` : "查看更新详情"}
+        </button>
+        {status}
+      </section>
+    );
+  }
   const notes =
     info.notesSummary?.map((note) => note.trim()).filter((note) => note && readerCopy(note)) ?? [];
   const url = [info.downloadUrl, info.releaseUrl].find(
@@ -81,8 +118,7 @@ function ReleaseCard({
   );
   return (
     <section className="profile-release" aria-label="版本更新">
-      <h3 className="ps-display-title text-[18px]">最新版本 {version(info.latestVersion)}</h3>
-      {published && <p className="profile-hint mt-1">{published} 发布</p>}
+      {heading}
       {notes.length > 0 && (
         <ul className="my-3 list-disc space-y-1 pl-5">
           {notes.map((note, index) => (
@@ -265,6 +301,11 @@ function NetworkSettings() {
 function About({
   updateInfo,
   updateIgnoredVersion,
+  updatePrefs,
+  onUpdateUpdatePrefs,
+  onOpenUpdateModal,
+  updateDownloadedVersion,
+  onInstallDownloadedUpdate,
   onCheckUpdate,
   onIgnoreUpdateVersion,
   onDownloadUpdate,
@@ -272,24 +313,37 @@ function About({
   onNotify,
 }: UpdateProps & Pick<Dashboard, "onOpenExternalUrl" | "onNotify">) {
   const check = useProfileAction();
-  const [manual, setManual] = useState<string | null>(null);
+  const [revealedVersion, setRevealedVersion] = useState<string | null>(null);
   const release = newRelease(
     updateInfo,
-    manual === updateInfo?.latestVersion ? null : updateIgnoredVersion,
+    revealedVersion === updateInfo?.latestVersion ? null : updateIgnoredVersion,
   );
+  const isIos = nativePlatform() === "ios";
+
+  async function savePreferences(patch: Partial<AppUpdatePrefs>) {
+    try {
+      await onUpdateUpdatePrefs?.(patch);
+    } catch {
+      onNotify("未能保存更新设置，请重试。", "error");
+    }
+  }
+
   async function checkNow() {
     if (!onCheckUpdate) return;
     await check.run(
       "正在检查…",
       (result) => ({
         state: "success",
-        message: result.hasUpdate ? `发现新版本 ${version(result.latestVersion)}` : "已是最新版本",
+        message: result.hasUpdate ? "" : "已是最新版本",
       }),
       "检查更新失败，请检查网络连接后重试。",
       async () => {
         const result = await onCheckUpdate(true);
         if (!result) throw new Error();
-        setManual(result.latestVersion);
+        // A fresh check can reveal a previously ignored release. A new dismissal still wins.
+        setRevealedVersion(
+          result.latestVersion === updateIgnoredVersion ? result.latestVersion : null,
+        );
         return result;
       },
     );
@@ -317,12 +371,35 @@ function About({
           key={release.latestVersion}
           info={release}
           onDownloadUpdate={onDownloadUpdate}
+          onOpenUpdateModal={onOpenUpdateModal}
+          onInstall={
+            !isIos && updateDownloadedVersion === release.latestVersion
+              ? onInstallDownloadedUpdate
+              : undefined
+          }
           onDismiss={() => {
             check.clear();
-            setManual(null);
+            setRevealedVersion(null);
             onIgnoreUpdateVersion?.(release.latestVersion);
           }}
         />
+      )}
+      {onUpdateUpdatePrefs && (
+        <SettingsGroup title="自动更新设置">
+          <ProfileSwitch
+            label="启动时自动检查更新"
+            checked={updatePrefs?.autoCheckOnLaunch ?? true}
+            onChange={(autoCheckOnLaunch) => void savePreferences({ autoCheckOnLaunch })}
+          />
+          {!isIos && (
+            <ProfileSwitch
+              label="发现新版本自动下载更新"
+              hint="在后台下载并校验安装包，完成后提醒安装"
+              checked={updatePrefs?.autoUpdateEnabled ?? false}
+              onChange={(autoUpdateEnabled) => void savePreferences({ autoUpdateEnabled })}
+            />
+          )}
+        </SettingsGroup>
       )}
       <p>书库和笔记保存在本机。你可以导出备份，也可以用个人云盘同步阅读进度和笔记。</p>
       <ProfileRow
@@ -1317,14 +1394,21 @@ function SettingsIndex({
   onImportBackup,
   updateInfo,
   updateIgnoredVersion,
+  updateDownloadedVersion,
   onOpen,
 }: Pick<
   Dashboard,
-  "storage" | "appLock" | "onImportBackup" | "updateInfo" | "updateIgnoredVersion"
+  | "storage"
+  | "appLock"
+  | "onImportBackup"
+  | "updateInfo"
+  | "updateIgnoredVersion"
+  | "updateDownloadedVersion"
 > & {
   onOpen: (page: SettingsPage) => void;
 }) {
   const titles = settingsTitles();
+  const platform = nativePlatform();
   const release = newRelease(updateInfo, updateIgnoredVersion);
   const used =
     storage.localBooksBytes +
@@ -1354,7 +1438,7 @@ function SettingsIndex({
         />
         <ProfileRow
           title={titles.storage}
-          hint={`已用 ${formatBytes(used)} · ${nativePlatform() === "desktop" ? "管理书库文件夹和缓存" : "管理缓存"}`}
+          hint={`已用 ${formatBytes(used)} · ${platform === "desktop" ? "管理书库文件夹和缓存" : "管理缓存"}`}
           onClick={() => onOpen("storage")}
         />
       </SettingsGroup>
@@ -1370,7 +1454,9 @@ function SettingsIndex({
           hint={
             release ? (
               <span className="profile-pill" data-tone="update">
-                发现新版本 {version(release.latestVersion)}
+                {platform !== "ios" && updateDownloadedVersion === release.latestVersion
+                  ? `已下载 ${version(release.latestVersion)} 待安装`
+                  : `发现新版本 ${version(release.latestVersion)}`}
               </span>
             ) : (
               currentVersion(updateInfo)

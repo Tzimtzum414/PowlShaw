@@ -3,10 +3,11 @@
 use super::*;
 use std::sync::{Weak, atomic::AtomicU64};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(55);
+const POLL_INTERVAL: Duration = Duration::from_secs(300);
 
-#[derive(Default)]
 pub(super) struct Queue {
+    backgrounded: bool,
+    poll_interval: Duration,
     running: bool,
     repeat: bool,
     checked: Option<Instant>,
@@ -14,8 +15,62 @@ pub(super) struct Queue {
     failures: u8,
     worker: Option<std::thread::Thread>,
 }
+impl Default for Queue {
+    fn default() -> Self {
+        let mut queue = Self {
+            backgrounded: false,
+            poll_interval: Duration::ZERO,
+            running: false,
+            repeat: false,
+            checked: None,
+            due: None,
+            failures: 0,
+            worker: None,
+        };
+        queue.set_poll_hint(POLL_INTERVAL.as_secs());
+        queue
+    }
+}
+
 impl Queue {
+    pub(super) fn set_poll_hint(&mut self, seconds: u64) {
+        let interval = Duration::from_secs(seconds.clamp(60, 600));
+        // Keep the original check as the anchor. A hint must never move a
+        // failure retry, which uses a separate backoff.
+        if self.failures == 0
+            && let Some(due) = self.due
+        {
+            self.due = Some(due - self.poll_interval + interval);
+            if let Some(worker) = &self.worker {
+                worker.unpark();
+            }
+        }
+        self.poll_interval = interval;
+    }
+
+    fn set_foreground(&mut self, active: bool) -> bool {
+        let backgrounded = !active;
+        if self.backgrounded == backgrounded {
+            return false;
+        }
+        self.backgrounded = backgrounded;
+        if active {
+            return self.start(true);
+        }
+        self.due = None;
+        self.repeat = false;
+        // Keep the worker registered until it exits under the account lock.
+        // A quick resume must not spawn a second worker during an HTTP read.
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
+        false
+    }
+
     fn start(&mut self, force: bool) -> bool {
+        if self.backgrounded {
+            return false;
+        }
         if self.running {
             self.repeat |= force;
             return false;
@@ -40,19 +95,29 @@ impl Queue {
     }
 
     fn retry(&mut self) {
+        if self.backgrounded {
+            return;
+        }
         let seconds = (5u64 << self.failures).min(120);
         self.failures = (self.failures + 1).min(5);
         self.due = Some(Instant::now() + Duration::from_secs(seconds));
     }
 
     fn poll(&mut self, checked: Instant) {
+        if self.backgrounded {
+            return;
+        }
         // A long-lived socket that just disconnected needs a check now.
         // A rejected handshake must not cause a tight reconnect loop.
-        let due = checked + POLL_INTERVAL;
+        let due = checked + self.poll_interval;
         self.due = Some(self.due.map_or(due, |prior| prior.min(due)));
     }
 
     fn next(&mut self, cooldown: Option<Instant>) -> Option<Duration> {
+        if self.backgrounded {
+            self.running = false;
+            return None;
+        }
         if !self.running {
             let due = self.due?;
             let wait = cooldown
@@ -64,6 +129,9 @@ impl Queue {
             }
             self.running = true;
         }
+        // This read covers every request made before dequeue. Only requests
+        // arriving after we release the account lock need a follow-up read.
+        self.repeat = false;
         self.due = None;
         Some(Duration::ZERO)
     }
@@ -71,6 +139,9 @@ impl Queue {
     // Called with the account lock held, including publication of the thread
     // handle. A concurrent open or socket failure can only wake this worker.
     pub(super) fn wake(&mut self, app: &AppHandle, access: &SharedAccess) {
+        if self.backgrounded {
+            return;
+        }
         if let Some(worker) = &self.worker {
             worker.unpark();
         } else {
@@ -89,6 +160,13 @@ impl Queue {
         if let Some(worker) = self.worker.take() {
             worker.unpark();
         }
+    }
+}
+
+pub(crate) fn set_foreground(app: &AppHandle, access: &SharedAccess, active: bool) {
+    let mut gate = access.lock().unwrap();
+    if !gate.closed && gate.refresh.set_foreground(active) {
+        gate.refresh.wake(app, access);
     }
 }
 
@@ -236,7 +314,7 @@ mod tests {
         queue.poll(now);
         queue.poll(now + Duration::from_secs(1));
         assert_eq!(queue.due, Some(now + POLL_INTERVAL));
-        let cooldown = now + Duration::from_secs(120);
+        let cooldown = now + POLL_INTERVAL + Duration::from_secs(120);
         assert!(queue.next(Some(cooldown)).unwrap() > POLL_INTERVAL);
         assert!(queue.start(true));
         assert_eq!(queue.next(None), Some(Duration::ZERO));
@@ -251,6 +329,64 @@ mod tests {
         assert_eq!(queue.failures, 0);
         queue.stop();
         assert_eq!(queue.next(None), None);
+    }
+
+    #[test]
+    fn fallback_defaults_to_five_minutes_and_bounds_hints() {
+        let mut queue = Queue::default();
+        let now = Instant::now();
+        queue.poll(now);
+        assert_eq!(queue.due, Some(now + Duration::from_secs(300)));
+        for (hint, seconds) in [(0, 60), (60, 60), (127, 127), (600, 600), (u64::MAX, 600)] {
+            queue.set_poll_hint(hint);
+            assert_eq!(queue.due, Some(now + Duration::from_secs(seconds)));
+        }
+        queue.retry();
+        let retry = queue.due;
+        queue.set_poll_hint(90);
+        assert_eq!(queue.due, retry);
+    }
+
+    #[test]
+    fn background_disarms_poll_and_resume_forces_one_d94_check() {
+        let mut queue = Queue::default();
+        queue.finish(true);
+        queue.poll(Instant::now());
+        assert!(!queue.set_foreground(false));
+        assert!(queue.due.is_none());
+        queue.poll(Instant::now());
+        queue.retry();
+        assert!(!queue.start(true));
+        assert_eq!(queue.next(None), None);
+        assert!(queue.due.is_none());
+        assert!(queue.set_foreground(true));
+        assert!(!queue.set_foreground(true));
+        assert_eq!(queue.next(None), Some(Duration::ZERO));
+        assert!(!queue.finish(true));
+        assert_eq!(queue.next(None), None);
+    }
+
+    #[test]
+    fn resume_before_worker_picks_up_request() {
+        let mut queue = Queue::default();
+        assert!(queue.start(false));
+        queue.set_foreground(false);
+        queue.set_foreground(true);
+        assert_eq!(queue.next(None), Some(Duration::ZERO));
+        assert!(!queue.finish(true));
+        assert_eq!(queue.next(None), None);
+    }
+
+    #[test]
+    fn resume_during_a_read_reuses_the_worker() {
+        let mut queue = Queue::default();
+        assert!(queue.start(false));
+        assert_eq!(queue.next(None), Some(Duration::ZERO));
+        assert!(!queue.set_foreground(false));
+        assert!(!queue.set_foreground(true));
+        assert!(queue.finish(true));
+        assert_eq!(queue.next(None), Some(Duration::ZERO));
+        assert!(!queue.finish(true));
     }
 
     #[test]
@@ -283,6 +419,10 @@ mod tests {
         std::thread::scope(|scope| -> Result<()> {
             let waiter = scope.spawn(|| stream.read(&mut [0; 1]));
             let mut gate = session.lock().unwrap();
+            gate.refresh.set_foreground(false);
+            assert_eq!(gate.refresh.next(None), None);
+            assert!(gate.refresh.set_foreground(true));
+            assert_eq!(active.load(SeqCst), 0);
             assert_eq!(gate.sockets.len(), 1);
             shutdown_sockets(gate.retire_sockets());
             assert!(gate.sockets.is_empty());

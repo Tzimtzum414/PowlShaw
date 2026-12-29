@@ -146,12 +146,14 @@ async function call<I extends Id>(
   const publicGuest = publicIds.has(id) && token === "" && !cookie && status === 200;
   if (publicGuest) {
     expect(response.headers.get("cache-control")).toBe(
-      "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
+      "public, max-age=0, s-maxage=180, stale-while-revalidate=1800",
     );
     expect(response.headers.get("etag")).toMatch(/^W\/"[0-9a-f]{16}(?:-gz)?"$/);
   } else {
     expect(response.headers.get("cache-control")).toContain("private, no-store");
-    expect(response.headers.has("etag")).toBe(false);
+    if (spec.method !== "GET" || status !== 200) {
+      expect(response.headers.has("etag")).toBe(false);
+    }
   }
   expect(JSON.stringify(raw)).not.toContain("reviewer_user_id");
   const result = spec.output.parse(raw) as MobileV3Response<Id>;
@@ -528,10 +530,9 @@ it.each([
   });
   await seedBubbleWithInteractions("0-bubble");
   const load = publicBadges.loadPublicAccountBadges;
-  // The reply badges load first. Revoke only after the feed author's badge has loaded.
+  // Reply and feed author badges load together in one batched query; revoke during enrichment.
   const badges = vi
     .spyOn(publicBadges, "loadPublicAccountBadges")
-    .mockImplementationOnce(load)
     .mockImplementationOnce(async (...args) => {
       const result = await load(...args);
       await db.execute({
@@ -541,7 +542,7 @@ it.each([
       return result;
     });
   const page = await ok("GET circle/feed", { limit: 1 });
-  expect(badges).toHaveBeenCalledTimes(2);
+  expect(badges).toHaveBeenCalledTimes(1);
   expect(page.items).toEqual([]);
   expect(page.nextCursor).not.toBeNull();
   expect(page.nextCursor?.id).not.toBe("0-bubble");
@@ -646,7 +647,7 @@ it("uses public validators only for credential-free bulletins and delegates comp
   expect(response.status).toBe(200);
   expect(response.headers.has("content-encoding")).toBe(false);
   expect(response.headers.get("cache-control")).toBe(
-    "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
+    "public, max-age=0, s-maxage=180, stale-while-revalidate=1800",
   );
   expect(response.headers.get("vary")).toBe("Authorization, Cookie, Accept-Encoding");
   const etag = response.headers.get("etag");
@@ -666,7 +667,11 @@ it("uses public validators only for credential-free bulletins and delegates comp
   ] as const) {
     const privateResponse = await rawCall("GET powlshaw/bulletins", {}, token, cookie);
     expect(privateResponse.headers.get("cache-control")).toBe("private, no-store");
-    expect(privateResponse.headers.has("etag")).toBe(false);
+    if (privateResponse.status !== 200) {
+      expect(privateResponse.headers.has("etag")).toBe(false);
+    } else {
+      expect(privateResponse.headers.get("vary")).toContain("Cookie");
+    }
   }
 });
 

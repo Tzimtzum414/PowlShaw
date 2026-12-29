@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Mutex, PoisonError, RwLock},
     time::Duration,
 };
@@ -184,8 +184,9 @@ pub struct GoogleDriveRemote {
     access_token: RwLock<String>,
     refresher: Option<Refresher>,
     root: RwLock<Option<String>>,
-    ids: RwLock<HashMap<String, String>>,
-    creating: Mutex<()>,
+    ids: RwLock<BTreeMap<String, String>>,
+    // Lock stripes keep each key's live lookup and create/delete together.
+    creating: Box<[Mutex<()>; 32]>,
 }
 
 impl GoogleDriveRemote {
@@ -233,7 +234,7 @@ impl GoogleDriveRemote {
             refresher,
             root: RwLock::default(),
             ids: RwLock::default(),
-            creating: Mutex::new(()),
+            creating: Box::new(std::array::from_fn(|_| Mutex::new(()))),
         })
     }
 
@@ -398,12 +399,35 @@ impl GoogleDriveRemote {
         Ok(())
     }
 
+    fn mutation_lock(&self, key: &str) -> &Mutex<()> {
+        &self.creating[usize::from(Sha256::digest(key)[0]) % self.creating.len()]
+    }
+
     fn remember(&self, key: &str, id: String) -> Result<()> {
         let mut ids = self.ids.write().map_err(poisoned)?;
-        if ids.len() >= MAX_KEYS {
+        if ids.len() >= MAX_KEYS && !ids.contains_key(key) {
             ids.clear();
         }
         ids.insert(key.to_owned(), id);
+        Ok(())
+    }
+
+    fn cache_listing(&self, prefix: &str, listing: HashMap<String, String>) -> Result<()> {
+        let mut ids = self.ids.write().map_err(poisoned)?;
+        // Invalidate stale names in this prefix without scanning unrelated books.
+        let stale: Vec<_> = ids
+            .range(prefix.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .filter(|(key, _)| !listing.contains_key(*key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            ids.remove(&key);
+        }
+        ids.extend(listing);
+        if ids.len() > MAX_KEYS {
+            ids.retain(|key, _| key.starts_with(prefix));
+        }
         Ok(())
     }
 
@@ -440,7 +464,7 @@ impl Cloud for GoogleDriveRemote {
     }
     fn delete(&self, key: &str) -> Result<()> {
         ensure!(valid_key(key), "invalid Drive key");
-        let _guard = self.creating.lock().map_err(poisoned)?;
+        let _guard = self.mutation_lock(key).lock().map_err(poisoned)?;
         let parent = literal(&self.ensure_root_folder()?);
         let query = format!(
             "{parent} in parents and name={} and trashed=false",
@@ -491,7 +515,7 @@ impl Cloud for GoogleDriveRemote {
         let mut keys: Vec<_> = ids.keys().cloned().collect();
         keys.sort_unstable();
         // Publish only a complete listing. A cycle or failed page cannot poison the cache.
-        *self.ids.write().map_err(poisoned)? = ids;
+        self.cache_listing(prefix, ids)?;
         Ok(keys)
     }
 
@@ -513,7 +537,7 @@ impl Cloud for GoogleDriveRemote {
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
         ensure!(valid_key(key), "invalid Drive key");
         ensure!(body.len() <= MAX_SEGMENT, "Drive segment too large");
-        let _guard = self.creating.lock().map_err(poisoned)?;
+        let _guard = self.mutation_lock(key).lock().map_err(poisoned)?;
         // A cached id can still serve bytes after a move, rename or trash.
         // Verify the live parent and name before acknowledging a write.
         if let Some(existing) = self.find_by_name(key)? {
@@ -533,4 +557,20 @@ impl Cloud for GoogleDriveRemote {
         check_id(&file.id)?;
         self.remember(key, file.id)
     }
+}
+
+#[test]
+fn completed_listings_replace_only_their_own_prefix() -> Result<()> {
+    let drive = GoogleDriveRemote::loopback(0, "<REDACTED>".into(), None)?;
+    drive.remember("vault/journals/a", "keep".into())?;
+    drive.remember("vault/books/a/0", "gone".into())?;
+    drive.cache_listing(
+        "vault/books/a/",
+        HashMap::from([("vault/books/a/1".into(), "current".into())]),
+    )?;
+    let ids = drive.ids.read().map_err(poisoned)?;
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids["vault/journals/a"], "keep");
+    assert_eq!(ids["vault/books/a/1"], "current");
+    Ok(())
 }

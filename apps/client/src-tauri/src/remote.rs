@@ -20,7 +20,7 @@ use tauri::{AppHandle, Emitter, Manager};
 mod comic_upload;
 mod media_bundle;
 mod refresh;
-pub(crate) use refresh::refresh_later;
+pub(crate) use refresh::{refresh_later, set_foreground};
 
 type BookIds = HashMap<String, (String, Option<String>)>;
 
@@ -154,102 +154,26 @@ pub(crate) fn response(r: reqwest::blocking::Response) -> Result<V> {
     Ok(body["data"].take())
 }
 
-fn app_platform() -> &'static str {
-    #[cfg(target_os = "android")]
-    return "android";
-    #[cfg(target_os = "ios")]
-    return "ios";
-    #[cfg(target_os = "macos")]
-    return "macos";
-    #[cfg(target_os = "linux")]
-    return "linux";
-    #[cfg(target_os = "windows")]
-    return "windows";
-    #[allow(unreachable_code)]
-    "windows"
-}
-
-fn semver_tuple(value: &str) -> Option<[u64; 3]> {
-    let mut parts = value.split('.');
-    let mut result = [0; 3];
-    for n in &mut result {
-        let part = parts.next()?;
-        if (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *n = part.parse().ok()?;
-        if *n > 9_007_199_254_740_991 {
-            return None;
-        }
-    }
-    parts.next().is_none().then_some(result)
-}
-
 fn app_update(origin: &str, fresh: bool) -> V {
     let load = || -> Result<V> {
         let mut request = client(None, origin)?
             .request("GET", "/api/app/version")?
-            .query(&[("platform", app_platform())]);
+            .query(&[("platform", crate::updater::update_asset_platform())]);
         if fresh {
             request = request.query(&[("fresh", "1")]);
         }
         send_get_with_retry(request, |reply| read_json(reply, 1 << 20))
     };
-    update_info(&load().unwrap_or_default(), env!("CARGO_PKG_VERSION"))
+    crate::updater::parse_update_info(
+        &load().unwrap_or_default(),
+        env!("CARGO_PKG_VERSION"),
+        origin,
+    )
 }
 
+#[cfg(test)]
 fn update_info(payload: &V, current: &str) -> V {
-    let latest = payload["latestVersion"].as_str().unwrap_or_default();
-    let comparison = semver_tuple(latest).zip(semver_tuple(current));
-    let trusted = payload["unavailable"] != true
-        && payload["status"] != "unavailable"
-        && matches!(payload["source"].as_str(), Some("github" | "atom"))
-        && payload["tagName"] == format!("app-v{latest}")
-        && payload["title"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
-        && payload["releaseUrl"]
-            .as_str()
-            .and_then(|s| reqwest::Url::parse(s).ok())
-            .is_some_and(|url| url.scheme() == "https" && url.host_str().is_some())
-        && (payload["publishedAt"].is_null() || payload["publishedAt"].is_string())
-        && payload["notesSummary"]
-            .as_array()
-            .is_some_and(|items| items.iter().all(V::is_string));
-    let Some((latest_version, installed)) = comparison.filter(|_| trusted) else {
-        return json!({"status":"unavailable","currentVersion":current,"latestVersion":"",
-            "hasUpdate":false,"title":"","tagName":"","notesSummary":[],
-            "releaseUrl":null,"publishedAt":null,"downloadUrl":null});
-    };
-    let has_update = latest_version > installed;
-    let candidate = match app_platform() {
-        "android" => payload["directAndroidApkUrl"]
-            .as_str()
-            .or(payload["androidApkUrl"].as_str()),
-        "ios" => payload["directIosIpaUrl"]
-            .as_str()
-            .or(payload["iosIpaUrl"].as_str()),
-        _ => None,
-    };
-    let download_url = candidate.map(|url| {
-        if url.starts_with('/') {
-            format!("https://powlshaw.com{url}")
-        } else {
-            url.to_owned()
-        }
-    });
-    json!({
-        "status": if has_update { "available" } else { "current" },
-        "currentVersion": current,
-        "latestVersion": latest,
-        "hasUpdate": has_update,
-        "tagName": payload["tagName"],
-        "title": payload["title"],
-        "notesSummary": payload["notesSummary"],
-        "publishedAt": payload["publishedAt"],
-        "downloadUrl": download_url,
-        "releaseUrl": payload["releaseUrl"]
-    })
+    crate::updater::parse_update_info(payload, current, DEFAULT_BASE_URL)
 }
 fn submission_id(args: &V) -> Result<uuid::Uuid> {
     let operation_id: Option<String> = args

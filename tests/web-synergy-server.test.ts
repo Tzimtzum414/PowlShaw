@@ -501,7 +501,7 @@ it("keeps live mobile reads and unavailable covers out of shared caches", async 
     const guest = await read(new Request("https://example.test/api/mobile/" + path));
     expect(guest.status, path).toBe(200);
     expect(guest.headers.get("cache-control"), path).toBe(
-      "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
+      "public, max-age=0, s-maxage=180, stale-while-revalidate=1800",
     );
     expect(guest.headers.has("etag"), path).toBe(true);
 
@@ -510,7 +510,7 @@ it("keeps live mobile reads and unavailable covers out of shared caches", async 
     );
     expect(cookie.status, path).toBe(200);
     expect(cookie.headers.get("cache-control"), path).toBe("private, no-store");
-    expect(cookie.headers.has("etag"), path).toBe(false);
+    expect(cookie.headers.get("vary"), path).toContain("Cookie");
   }
 });
 

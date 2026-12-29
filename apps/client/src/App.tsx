@@ -39,6 +39,7 @@ import { delayedSave, legacySize, publisherEdits, storedTypography } from "@/lib
 import { publisherMessages } from "./reader/publisherStyles";
 import { useBookTypography } from "@/lib/useBookTypography";
 import { useWishList } from "@/lib/useWishList";
+import { useAppUpdater } from "@/features/update/useAppUpdater";
 import type { UnifiedReaderViewProps } from "@/reader/UnifiedReaderView";
 
 import {
@@ -61,7 +62,6 @@ import {
 } from "@/ports/client-port";
 import type {
   AppLockConfig,
-  AppUpdateInfo,
   AppearancePrefs,
   ByosStatus,
   CircleFeedEntry,
@@ -124,6 +124,9 @@ const LazyProfileDashboardView = lazy(() =>
   import("@/features/profile/ProfileDashboardView").then(({ ProfileDashboardView }) => ({
     default: ProfileDashboardView,
   })),
+);
+const LazyAppUpdateModal = lazy(() =>
+  import("@/features/update/AppUpdateModal").then((m) => ({ default: m.AppUpdateModal })),
 );
 const LazyUnifiedReaderView = lazy(() =>
   import("@/reader/UnifiedReaderView").then(({ UnifiedReaderView }) => ({
@@ -271,7 +274,12 @@ function coalesce(
   return result;
 }
 
-const ignoredVersionKey = "ps_v3_ignored_update_version";
+const SESSION_FOCUS_COOLDOWN_MS = 10 * 60 * 1000;
+const FEED_FRESHNESS_MS = {
+  coreading: 3 * 60 * 1000,
+  powlshaw: 5 * 60 * 1000,
+  profile: 3 * 60 * 1000,
+};
 
 function importErrorMessage(error: unknown, fallback: string) {
   const code =
@@ -456,6 +464,8 @@ export function App() {
   // Undefined means the native partition is still unknown. Null is a verified guest.
   const currentSession = useRef<UserSession | null | undefined>(undefined);
   const sessionRequest = useRef(0);
+  const lastSessionVerifiedAtRef = useRef(0);
+  const feedFetchedAtRef = useRef<Record<string, number>>({});
   const sessionWriteInFlight = useRef(false);
   const changingSession = useRef(false);
   const [sessionIssue, setSessionIssue] = useState<"logout" | "session" | null>(null);
@@ -590,9 +600,17 @@ export function App() {
   const [library, setLibrary] = useState(emptyLibrary);
   const { works: libraryWorks, ...editionState } = library;
   const [inbox, setInbox] = useState<readonly InboxMessage[]>([]);
+  // Committing a feed must not retrigger the tab-switch effect.
+  const feedDataRef = useRef({ lobbyBooks, salonByKind, inbox });
+  useEffect(() => {
+    feedDataRef.current = { lobbyBooks, salonByKind, inbox };
+  }, [lobbyBooks, salonByKind, inbox]);
   const [stats, setStats] = useState<ReadingStatsSummary>(emptyStats);
   const statsRead = useRef({ dirty: true, version: 0 });
   const byosConnectionGeneration = useRef(0);
+  const lastAutoSyncAtRef = useRef(0);
+  const byosDebounceRef = useRef<number | null>(null);
+  const smartByosEnabled = useRef(false);
   const syncInFlight = useRef<{
     account: number;
     connection: number;
@@ -629,15 +647,6 @@ export function App() {
   });
   const [watchRoots, setWatchRoots] = useState<readonly WatchRootItem[]>([]);
   const [customFonts, setCustomFonts] = useState<readonly CustomReadingFont[]>([]);
-  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
-  const [ignoredUpdateVersion, setIgnoredUpdateVersion] = useState(() => {
-    try {
-      return localStorage.getItem(ignoredVersionKey);
-    } catch {
-      return null;
-    }
-  });
-  const updateGeneration = useRef(0);
 
   // Active reader state
   const [openBookId, setOpenBookId] = useState<string | null>(null);
@@ -760,6 +769,20 @@ export function App() {
       setToasts((prev) => prev.filter((item) => item.id !== id));
     }, 3200);
   }, []);
+
+  const updater = useAppUpdater({
+    port,
+    onNotify: notify,
+    onOpenExternalUrl: (url) => port.openExternalUrl(url),
+    enabled: appLockLoaded === "ready" && !isAppLocked,
+  });
+  const updateControls = {
+    updatePrefs: updater.prefs,
+    onUpdateUpdatePrefs: updater.updatePrefs,
+    onOpenUpdateModal: () => updater.setModalOpen(true),
+    updateDownloadedVersion: updater.downloadedVersion,
+    onInstallDownloadedUpdate: updater.installDownloaded,
+  };
 
   const { loadBookTypography, clearBookTypography, ...bookType } = useBookTypography(
     port,
@@ -996,14 +1019,33 @@ export function App() {
       !changingSession.current;
   }, []);
 
+  const cancelSmartByosSync = useCallback(() => {
+    if (byosDebounceRef.current !== null) window.clearTimeout(byosDebounceRef.current);
+    byosDebounceRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const mode = byos.syncPolicy?.autoSyncMode ?? (byos.autoSyncOnLaunch ? "smart" : "off");
+    smartByosEnabled.current = byos.connected && !byos.conflicts.length && mode === "smart";
+    if (!smartByosEnabled.current) cancelSmartByosSync();
+  }, [byos, cancelSmartByosSync]);
+  useEffect(
+    () => () => {
+      smartByosEnabled.current = false;
+      cancelSmartByosSync();
+    },
+    [cancelSmartByosSync],
+  );
+
   const invalidateByosConnection = useCallback(() => {
+    cancelSmartByosSync();
     ++byosConnectionGeneration.current;
     requests.current.delete("cloudStatus");
     const pending = driveAttempt.current;
     driveAttempt.current = null;
     setToasts((prev) => prev.filter((item) => !["sync", "cloud", "cloudStatus"].includes(item.id)));
     if (pending) void port.byosGdriveCancelAuth(pending.nonce).catch(() => {});
-  }, [port]);
+  }, [cancelSmartByosSync, port]);
 
   const refreshCloudStatus = useCallback(
     () =>
@@ -1250,6 +1292,7 @@ export function App() {
       const { kind, month, sort } = query;
       const previous = salonQuery.current.query;
       if (previous.kind !== kind || previous.month !== month || previous.sort !== sort) {
+        delete feedFetchedAtRef.current.powlshaw;
         salonQuery.current = timeline(query);
         older = false;
         setSalonHasMore((prev) => ({ ...prev, [kind]: undefined }));
@@ -1307,49 +1350,64 @@ export function App() {
     [port, read],
   );
 
-  const warmLobbyCache = useCallback(async () => {
-    try {
-      const cached = await port.listCoReadingLobby({ cacheOnly: true });
-      if (cached !== null && !changingSession.current) commitLobbyBooks(cached);
-    } catch {
-      // A cache miss must leave the last committed lobby rows in place.
-    }
-  }, [commitLobbyBooks, port]);
+  const warmLobbyCache = useCallback(
+    async (canCommit: () => boolean) => {
+      try {
+        const cached = await port.listCoReadingLobby({ cacheOnly: true });
+        if (!canCommit()) return;
+        if (cached !== null && !feedDataRef.current.lobbyBooks.length) commitLobbyBooks(cached);
+      } catch {
+        // A cache miss must leave the last committed lobby rows in place.
+      }
+    },
+    [commitLobbyBooks, port],
+  );
 
-  const warmSalonCache = useCallback(async () => {
-    const query = salonQuery.current.query;
-    const queryKey = JSON.stringify(query);
-    try {
-      const page = await port.listSalonPosts(
-        query.kind,
-        query.month || undefined,
-        1,
-        query.sort,
-        null,
-        { cacheOnly: true },
-      );
-      if (!page || changingSession.current || JSON.stringify(salonQuery.current.query) !== queryKey)
-        return;
+  const warmSalonCache = useCallback(
+    async (canCommit: () => boolean) => {
       const state = salonQuery.current;
-      setSalonByKind((previous) => ({ ...previous, [query.kind]: page.items }));
-      setSalonHasMore((previous) => ({
-        ...previous,
-        [query.kind]: commitTimelinePage(state, 1, null, page.nextCursor, page.hasMore),
-      }));
-      if (page.cache) recordListCache("salon", page.cache);
-    } catch {
-      // A cache miss must leave the last committed salon rows in place.
-    }
-  }, [port, recordListCache]);
+      const { query } = state;
+      try {
+        const page = await port.listSalonPosts(
+          query.kind,
+          query.month || undefined,
+          1,
+          query.sort,
+          null,
+          { cacheOnly: true },
+        );
+        if (
+          !page ||
+          !canCommit() ||
+          state !== salonQuery.current ||
+          feedDataRef.current.salonByKind[query.kind].length
+        )
+          return;
+        setSalonByKind((previous) => ({ ...previous, [query.kind]: page.items }));
+        setSalonHasMore((previous) => ({
+          ...previous,
+          [query.kind]: commitTimelinePage(state, 1, null, page.nextCursor, page.hasMore),
+        }));
+        if (page.cache) recordListCache("salon", page.cache);
+      } catch {
+        // A cache miss must leave the last committed salon rows in place.
+      }
+    },
+    [port, recordListCache],
+  );
 
-  const warmBulletinsCache = useCallback(async () => {
-    try {
-      const cached = await port.listBulletins({ cacheOnly: true });
-      if (cached !== null && !changingSession.current) setBulletins(cached);
-    } catch {
-      // A cache miss must leave the last committed bulletin rows in place.
-    }
-  }, [port]);
+  const warmBulletinsCache = useCallback(
+    async (canCommit: () => boolean) => {
+      try {
+        const cached = await port.listBulletins({ cacheOnly: true });
+        if (!canCommit()) return;
+        if (cached !== null) setBulletins((previous) => (previous.length ? previous : cached));
+      } catch {
+        // A cache miss must leave the last committed bulletin rows in place.
+      }
+    },
+    [port],
+  );
 
   const warmLibraryCache = useCallback(
     async (edition = libraryRequest.current.requested) => {
@@ -1389,38 +1447,52 @@ export function App() {
     return worksOk && editionsOk;
   }, [libraryEditions.length, port, read, refreshLibrary, warmLibraryCache]);
 
-  const refreshOnlineFeeds = useCallback(async () => {
-    if (changingSession.current) return;
-    if (activeTab === "coreading") {
-      await warmLobbyCache();
-      await refreshLobby();
-      return;
-    }
-    if (activeTab === "powlshaw") {
-      await Promise.all([warmSalonCache(), warmBulletinsCache()]);
-      await Promise.all([
-        loadSalon(undefined, false),
-        read("bulletins", "公告刷新失败", () => port.listBulletins(), setBulletins),
-      ]);
-      return;
-    }
-    if (activeTab === "profile" && currentSession.current?.authenticated) {
-      await read("inbox", "消息刷新失败", () => port.listInbox(), setInbox);
-    }
-  }, [
-    activeTab,
-    loadSalon,
-    port,
-    read,
-    refreshLobby,
-    warmBulletinsCache,
-    warmLobbyCache,
-    warmSalonCache,
-  ]);
+  const refreshOnlineFeeds = useCallback(
+    async (force = false, query?: SalonQuery): Promise<boolean> => {
+      const tab = activeTabRef.current;
+      if (changingSession.current || tab === "shelf") return false;
+      const fetchedAt = feedFetchedAtRef.current;
+      const { lobbyBooks, salonByKind, inbox } = feedDataRef.current;
+      const loaded =
+        tab === "coreading"
+          ? lobbyBooks.length > 0
+          : tab === "powlshaw"
+            ? salonByKind[salonQuery.current.query.kind].length > 0
+            : inbox.length > 0;
+      // Cache reads never block a refresh or overwrite a newer network result.
+      let refreshed = false;
+      const current = () => !changingSession.current && fetchedAt === feedFetchedAtRef.current;
+      const canCommit = () => current() && !refreshed;
+      if (tab === "coreading") void warmLobbyCache(canCommit);
+      if (tab === "powlshaw") {
+        void warmSalonCache(canCommit);
+        void warmBulletinsCache(canCommit);
+      }
+      const lastFetch = fetchedAt[tab];
+      if (!force && loaded && lastFetch !== undefined) {
+        const age = Date.now() - lastFetch;
+        if (age >= 0 && age < FEED_FRESHNESS_MS[tab]) return true;
+      }
+
+      if (tab === "coreading") refreshed = await refreshLobby();
+      else if (tab === "powlshaw") {
+        const pending = loadSalon(query, true);
+        const selection = salonQuery.current;
+        refreshed = await pending;
+        if (selection !== salonQuery.current) return refreshed;
+      } else if (currentSession.current?.authenticated)
+        refreshed = await read("inbox", "消息刷新失败", () => port.listInbox(), setInbox);
+      else return false;
+      if (!current()) return false;
+      if (refreshed) fetchedAt[tab] = Date.now();
+      return refreshed;
+    },
+    [loadSalon, port, read, refreshLobby, warmBulletinsCache, warmLobbyCache, warmSalonCache],
+  );
 
   useEffect(() => {
     void refreshOnlineFeeds();
-  }, [refreshOnlineFeeds]);
+  }, [activeTab, refreshOnlineFeeds]);
 
   const applyCoReadingDownloadProgress = useEffectEvent((progress: CoReadingDownloadProgress) => {
     if (changingSession.current) return;
@@ -1494,19 +1566,57 @@ export function App() {
     return read("devices", "设备列表刷新失败", () => port.listDevices(), setDevices);
   }, [port, read]);
 
-  const checkUpdate = useCallback(
-    async (fresh = true) => {
-      const generation = ++updateGeneration.current;
-      const info: AppUpdateInfo =
-        "checkAppUpdate" in port && typeof port.checkAppUpdate === "function"
-          ? await port.checkAppUpdate(fresh)
-          : await port.checkForAppUpdate(fresh);
-      if (generation === updateGeneration.current) setUpdateInfo(info);
-      if (fresh && info.status === "unavailable") throw new Error("暂时无法检查更新");
-      return info;
+  const syncCloud = useCallback(
+    (quiet = false) => {
+      const current = captureByosOwner();
+      if (!current()) return Promise.resolve();
+      const account = accountGeneration.current;
+      const connection = byosConnectionGeneration.current;
+      const pending = syncInFlight.current;
+      if (pending?.account === account && pending.connection === connection) return pending.result;
+      const result = port
+        .triggerByosSync()
+        .then((next) => {
+          if (!current()) return;
+          requests.current.delete("cloudStatus");
+          setByos(withSyncPreference(next));
+          void refreshAllLocal();
+          if (quiet) return next;
+          if (next.conflicts.length) {
+            notify("云盘同步完成，有冲突待处理", "neutral");
+          } else if (next.omittedBookFiles && next.omittedBookFiles > 0) {
+            notify(`同步完成，有 ${next.omittedBookFiles} 份原书未同步`, "neutral");
+          } else {
+            notify("云盘同步完成", "success");
+          }
+          return next;
+        })
+        .catch((error: unknown) => {
+          if (current()) throw error;
+        })
+        .finally(() => {
+          if (syncInFlight.current?.result === result) syncInFlight.current = null;
+        });
+      syncInFlight.current = { account, connection, result };
+      return result;
     },
-    [port],
+    [captureByosOwner, notify, port, refreshAllLocal],
   );
+
+  const scheduleSmartByosSync = useCallback(() => {
+    const current = captureByosOwner();
+    const eligible = () => current() && smartByosEnabled.current && navigator.onLine;
+    if (!eligible()) return;
+    cancelSmartByosSync();
+    byosDebounceRef.current = window.setTimeout(() => {
+      byosDebounceRef.current = null;
+      if (!eligible() || syncInFlight.current) return;
+      const now = Date.now();
+      if (now - lastAutoSyncAtRef.current < 3 * 60 * 1000) return;
+      lastAutoSyncAtRef.current = now;
+      void syncCloud(true).catch(() => {});
+    }, 20_000);
+  }, [cancelSmartByosSync, captureByosOwner, syncCloud]);
 
   const closeReader = useCallback(
     (keepPendingOpen = false) => {
@@ -1515,6 +1625,7 @@ export function App() {
       requests.current.delete("bubbles");
       requests.current.delete("bookmarks");
       setToasts((prev) => prev.filter((item) => item.id !== "bubbles" && item.id !== "bookmarks"));
+      if (reader.current?.book.origin === "local") scheduleSmartByosSync();
       reader.current?.window.close();
       reader.current = null;
       mountedReaderId.current = null;
@@ -1525,7 +1636,7 @@ export function App() {
       setOpenBookmarks([]);
       setOpenBubbles([]);
     },
-    [cancelPendingOpen, clearBookTypography],
+    [cancelPendingOpen, clearBookTypography, scheduleSmartByosSync],
   );
 
   const resetOverlays = useCallback(() => {
@@ -1551,6 +1662,8 @@ export function App() {
       setSessionIssue(null);
       if (!changed) return false;
 
+      lastSessionVerifiedAtRef.current = 0;
+      feedFetchedAtRef.current = {};
       setAccountVersion(++accountGeneration.current);
       coReadingDownloadsRef.current = {};
       downloadReadyNotified.current.clear();
@@ -1566,6 +1679,8 @@ export function App() {
       }
       resetWishAccount(!!next?.authenticated);
       if (reader.current || pendingBook.current) closeReader();
+      cancelSmartByosSync();
+      lastAutoSyncAtRef.current = 0;
       setBooks((prev) => prev.filter((book) => book.origin === "local"));
       setMarks([]);
       setStats(emptyStats);
@@ -1601,12 +1716,12 @@ export function App() {
       );
       return true;
     },
-    [closeReader, invalidateByosConnection, resetOverlays, resetWishAccount],
+    [cancelSmartByosSync, closeReader, invalidateByosConnection, resetOverlays, resetWishAccount],
   );
 
   const refreshAccount = useCallback(() => {
     void refreshPartition();
-    void refreshOnlineFeeds();
+    void refreshOnlineFeeds(true);
   }, [refreshOnlineFeeds, refreshPartition]);
 
   const verifySession = useCallback(
@@ -1619,9 +1734,10 @@ export function App() {
         const firstResolution = currentSession.current === undefined;
         const expired = currentSession.current?.authenticated && !user?.authenticated;
         const changed = applySession(user);
+        lastSessionVerifiedAtRef.current = Date.now();
         if (expired) notify("登录已失效，请重新登录", "error");
         if (firstResolution || changed || reload) refreshAccount();
-        else if (localReady) void refreshOnlineFeeds();
+        else if (localReady) void refreshOnlineFeeds(true);
         return user;
       } catch (error) {
         if (request !== sessionRequest.current) return null;
@@ -1742,39 +1858,6 @@ export function App() {
     }
   }
 
-  const syncCloud = useCallback(() => {
-    const current = captureByosOwner();
-    if (!current()) return Promise.resolve();
-    const account = accountGeneration.current;
-    const connection = byosConnectionGeneration.current;
-    const pending = syncInFlight.current;
-    if (pending?.account === account && pending.connection === connection) return pending.result;
-    const result = port
-      .triggerByosSync()
-      .then((next) => {
-        if (!current()) return;
-        requests.current.delete("cloudStatus");
-        setByos(withSyncPreference(next));
-        void refreshAllLocal();
-        if (next.conflicts.length) {
-          notify("云盘同步完成，有冲突待处理", "neutral");
-        } else if (next.omittedBookFiles && next.omittedBookFiles > 0) {
-          notify(`同步完成，有 ${next.omittedBookFiles} 份原书未同步`, "neutral");
-        } else {
-          notify("云盘同步完成", "success");
-        }
-        return next;
-      })
-      .catch((error: unknown) => {
-        if (current()) throw error;
-      })
-      .finally(() => {
-        if (syncInFlight.current?.result === result) syncInFlight.current = null;
-      });
-    syncInFlight.current = { account, connection, result };
-    return result;
-  }, [captureByosOwner, notify, port, refreshAllLocal]);
-
   const startCloud = useCallback(
     async function start() {
       const current = captureByosOwner();
@@ -1792,6 +1875,7 @@ export function App() {
         }
         try {
           await syncCloud();
+          if (current()) lastAutoSyncAtRef.current = Date.now();
         } catch {
           if (current()) offerRetry("sync", "云盘自动同步失败", retry);
         }
@@ -1829,11 +1913,9 @@ export function App() {
           if (connection === byosConnectionGeneration.current) void startCloud();
         });
       });
-    void checkUpdate(false).catch(() => {});
   }, [
     appLockLoaded,
     isAppLocked,
-    checkUpdate,
     refreshAllLocal,
     startCloud,
     verifySession,
@@ -1851,7 +1933,13 @@ export function App() {
     };
     const onOffline = () => setIsOffline(true);
     const onFocus = () => {
-      if (navigator.onLine && currentSession.current?.authenticated) void verifySession(false);
+      if (
+        navigator.onLine &&
+        currentSession.current?.authenticated &&
+        (sessionIssue !== null ||
+          Date.now() - lastSessionVerifiedAtRef.current >= SESSION_FOCUS_COOLDOWN_MS)
+      )
+        void verifySession(false);
     };
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
@@ -1861,7 +1949,16 @@ export function App() {
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("focus", onFocus);
     };
-  }, [verifySession]);
+  }, [sessionIssue, verifySession]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      void port.setAppForegroundState?.(document.visibilityState === "visible").catch(() => {});
+    };
+    if (document.visibilityState === "hidden") onVisibilityChange();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [port]);
 
   const refreshBubbles = useCallback(
     async (book: ShelfBook, chapterIndex?: number) => {
@@ -2520,7 +2617,7 @@ export function App() {
         : port.importBrowserFiles(await pickBrowserFiles(), "copy"),
     );
 
-  const readingTools = {
+  const profileReadingTools = {
     customFonts,
     onCustomFontsChange,
     onImportCustomFontFile: importCustomFontFile,
@@ -2530,6 +2627,9 @@ export function App() {
     onSavePng: savePng,
     onSharePng: sharePng,
     onCopyPng: copyPng,
+  } satisfies Partial<ProfileDashboardViewProps>;
+  const readingTools = {
+    ...profileReadingTools,
     onSelectionMenuSuppressed: setSelectionMenuSuppressed,
   };
 
@@ -2778,8 +2878,9 @@ export function App() {
     const timer = window.setTimeout(() => ensureOptionalReadingFontsLoaded(), 120);
     return () => window.clearTimeout(timer);
   }, []);
-  async function refreshAfterMarkWrite() {
+  async function refreshAfterMarkWrite(partition: ReaderHighlightMark["partition"]) {
     if (!sameView() || changingSession.current) return;
+    if (partition !== "account") scheduleSmartByosSync();
     invalidateStats();
     await Promise.all([refreshMarks(), refreshCloudStatus()]);
   }
@@ -2787,13 +2888,13 @@ export function App() {
   const noteActions: Pick<ProfileDashboardViewProps, "onUpdateMark" | "onDeleteMark"> = {
     onUpdateMark: async (mark, patch) => {
       if (!sameView() || changingSession.current) return;
-      await port.upsertMark({ ...mark, ...patch });
-      await refreshAfterMarkWrite();
+      const saved = await port.upsertMark({ ...mark, ...patch });
+      await refreshAfterMarkWrite(saved.partition ?? mark.partition);
     },
     onDeleteMark: async (markId, partition) => {
       if (!sameView() || changingSession.current) return;
       await port.deleteMark(markId, partition);
-      await refreshAfterMarkWrite();
+      await refreshAfterMarkWrite(partition ?? marks.find((mark) => mark.id === markId)?.partition);
     },
   };
 
@@ -2849,7 +2950,7 @@ export function App() {
     circleHasMore,
     onLoadOlderCircle: () => requireRefresh(refreshCircle(true)),
     onRequireLogin: () => setAuthModalOpen(true),
-    onRefreshLobby: () => requireRefresh(refreshLobby()),
+    onRefreshLobby: () => requireRefresh(refreshOnlineFeeds(true)),
     onEnrollBook: async (bookId) => {
       await port.enrollCoReadingBook(bookId);
       if (!sameOverlay() || deniedBooks.current.has(readingKey(bookId))) return;
@@ -2893,16 +2994,12 @@ export function App() {
     refreshSpace = false,
   ) => {
     const previous = salonQuery.current.query;
-    return requireRefresh(
-      loadSalon(
-        {
-          kind,
-          month: month ?? (previous.kind === kind ? previous.month : ""),
-          sort: sort ?? previous.sort,
-        },
-        refreshSpace,
-      ),
-    );
+    const query = {
+      kind,
+      month: month ?? (previous.kind === kind ? previous.month : ""),
+      sort: sort ?? previous.sort,
+    };
+    return requireRefresh(refreshSpace ? refreshOnlineFeeds(true, query) : loadSalon(query));
   };
   const space: PowlshawSpaceViewProps = {
     listCache: spaceListCache,
@@ -3182,7 +3279,9 @@ export function App() {
         onUpsertMark: async (mark) => {
           if (!sameView() || changingSession.current) throw new Error("暂时无法保存");
           const saved = await port.upsertMark(mark);
-          await refreshAfterMarkWrite();
+          await refreshAfterMarkWrite(
+            saved.partition ?? (activeBook.origin === "local" ? "personal" : "account"),
+          );
           return saved;
         },
         onDeleteMark: noteActions.onDeleteMark,
@@ -3192,6 +3291,7 @@ export function App() {
             bookId: activeBook.id,
             ...input,
           });
+          if (sameView() && activeBook.origin === "local") scheduleSmartByosSync();
           if (current && current === reader.current) await refreshBookmarks(activeBook.id);
           return added;
         },
@@ -3575,7 +3675,7 @@ export function App() {
                     setByos((prev) => ({ ...prev, autoSyncOnLaunch: enabled }));
                   }}
                   onTestByosConnection={(input) => port.testByosConnection(input)}
-                  onTriggerByosSync={syncCloud}
+                  onTriggerByosSync={() => syncCloud()}
                   onUpdateByosPolicy={async (policy) => {
                     if (!sameView() || changingSession.current) return;
                     const current = captureByosOwner();
@@ -3626,20 +3726,14 @@ export function App() {
                         },
                       }
                     : {})}
-                  {...readingTools}
-                  updateInfo={updateInfo}
-                  updateIgnoredVersion={ignoredUpdateVersion}
-                  onCheckUpdate={checkUpdate}
+                  {...profileReadingTools}
+                  {...updateControls}
+                  updateInfo={updater.info}
+                  updateIgnoredVersion={updater.prefs.ignoredVersion}
+                  onCheckUpdate={(fresh) => updater.checkForUpdate(fresh)}
                   onOpenExternalUrl={(url) => port.openExternalUrl(url)}
                   onDownloadUpdate={(url) => port.openExternalUrl(url)}
-                  onIgnoreUpdateVersion={(version) => {
-                    setIgnoredUpdateVersion(version);
-                    try {
-                      localStorage.setItem(ignoredVersionKey, version);
-                    } catch {
-                      notify("仅在本次使用期间忽略此版本");
-                    }
-                  }}
+                  onIgnoreUpdateVersion={(ver) => void updater.ignoreVersion(ver)}
                   onClearCache={async () => {
                     const usage = await port.clearCache();
                     if (sameView()) setStorage(usage);
@@ -3802,6 +3896,11 @@ export function App() {
           </Suspense>
         )}
       </div>
+      {updater.modalOpen && updater.info && !privateScreen && (
+        <Suspense fallback={null}>
+          <LazyAppUpdateModal updater={updater} />
+        </Suspense>
+      )}
       {privateScreen && (
         <Suspense
           fallback={

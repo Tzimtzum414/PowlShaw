@@ -14,14 +14,7 @@ import { parseSalonReferenceIds } from "../salon/references";
 import { isPublicWorkSlug } from "../works/ids";
 
 export function mobileJson(value: unknown, status = 200) {
-  return Response.json(value, {
-    status,
-    headers: {
-      "Cache-Control": "private, no-store",
-      Vary: "Authorization, Cookie",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+  return Response.json(value, { status, headers: privateJsonHeaders() });
 }
 
 function jsonBytes(value: unknown): Uint8Array {
@@ -45,30 +38,57 @@ export function acceptsGzip(request?: Request): boolean {
   return (gzipQ ?? wildcardQ ?? 0) > 0;
 }
 
-function privateJsonHeaders(request?: Request): Headers {
-  const headers = new Headers({
+function privateJsonHeaders(): Headers {
+  return new Headers({
     "Cache-Control": "private, no-store",
-    Vary: request ? "Authorization, Cookie, Accept-Encoding" : "Authorization, Cookie",
+    Vary: "Authorization, Cookie, Accept-Encoding",
     "X-Content-Type-Options": "nosniff",
     "Content-Type": "application/json; charset=utf-8",
   });
-  return headers;
 }
 
 // Leave transport compression to Next.js / Vercel / Cloudflare so Route Handlers
 // never emit double-gzipped bodies behind edge proxies.
-export function mobileGzipPrivateJson(data: unknown, request?: Request, status = 200): Response {
+export function mobileGzipPrivateJson(data: unknown, _request?: Request, status = 200): Response {
   const raw = jsonBytes(data);
-  const headers = privateJsonHeaders(request);
+  const headers = privateJsonHeaders();
   return new Response(raw as unknown as BodyInit, { status, headers });
 }
 
-function matchesWeakEtag(header: string | null, etag: string): boolean {
+export function matchesWeakEtag(header: string | null, etag: string): boolean {
   if (!header) return false;
-  return header
-    .split(",")
-    .map((value) => value.trim())
-    .some((value) => value === "*" || value.replace(/^W\//i, "") === etag.replace(/^W\//i, ""));
+  if (header.trim() === "*") return true;
+  // Commas and asterisks inside a quoted opaque tag are literal characters.
+  const target = etag.replace(/^W\//i, "");
+  const tags = /(?:^|,)\s*(?:W\/)?("[^"]*")\s*(?=,|$)/gi;
+  for (const [, candidate] of header.matchAll(tags)) {
+    if (candidate === target) return true;
+  }
+  return false;
+}
+
+function weakJsonEtag(raw: Uint8Array): string {
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return `W/"${digest}"`;
+}
+
+export function mobilePrivateConditionalJson(
+  data: unknown,
+  request?: Request,
+  status = 200,
+): Response {
+  const raw = jsonBytes(data);
+  const etag = weakJsonEtag(raw);
+  const headers = privateJsonHeaders();
+  headers.set("ETag", etag);
+  if (
+    status === 200 &&
+    request?.method === "GET" &&
+    matchesWeakEtag(request.headers.get("if-none-match"), etag)
+  )
+    return new Response(null, { status: 304, headers });
+  if (status === 204 || status === 205) return new Response(null, { status, headers });
+  return new Response(raw as unknown as BodyInit, { status, headers });
 }
 
 export function mobilePublicJson(
@@ -77,9 +97,16 @@ export function mobilePublicJson(
   swrSec: number,
   request?: Request,
 ): Response {
+  if (
+    request &&
+    (request.method !== "GET" ||
+      request.headers.has("authorization") ||
+      request.headers.has("cookie"))
+  )
+    return mobileJson(data);
+
   const raw = jsonBytes(data);
-  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
-  const etag = `W/"${digest}"`;
+  const etag = weakJsonEtag(raw);
   const headers = new Headers({
     "Cache-Control": `public, max-age=0, s-maxage=${maxAgeSec}, stale-while-revalidate=${swrSec}`,
     Vary: "Authorization, Cookie, Accept-Encoding",
@@ -414,9 +441,7 @@ async function content(tx: LibsqlClient, items: Item[]) {
   });
   const body = JSON.stringify({ items: result });
   if (Buffer.byteLength(body) > MAX_BYTES) return failure(413, "content_too_large");
-  return new Response(body, {
-    headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" },
-  });
+  return new Response(body, { headers: privateJsonHeaders() });
 }
 
 export function anthologyRequest(request: Request, operation: "pack" | "validate") {

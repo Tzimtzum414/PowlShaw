@@ -28,6 +28,54 @@ import {
   triggerAnchorDownload,
 } from "@/lib/ui/app-download";
 
+interface DownloadOption {
+  readonly platform: keyof NonNullable<AppVersionPayload["platformAssets"]>;
+  readonly url: string | null;
+  readonly label: string;
+  readonly sizeLabel: string | null;
+}
+
+function SecondaryDownloadButton({
+  option,
+  onDownload,
+}: Readonly<{
+  option: DownloadOption;
+  onDownload: (option: DownloadOption) => void;
+}>) {
+  if (!option.url) return null;
+  return (
+    <PaperButton type="button" variant="secondary" onClick={() => onDownload(option)}>
+      <Icon name="download" size={13} />
+      <span>
+        {option.label}
+        {option.sizeLabel ? `（${option.sizeLabel}）` : ""}
+      </span>
+    </PaperButton>
+  );
+}
+
+const DESKTOP_BUILDS = [
+  { platform: "windows", label: "Windows x64" },
+  { platform: "macos-arm64", label: "macOS Apple 芯片" },
+  { platform: "macos-x64", label: "macOS Intel" },
+  { platform: "linux", label: "Linux amd64 DEB" },
+] as const;
+
+function preferredDesktopBuild(
+  userAgent: string,
+  assets: NonNullable<AppVersionPayload["platformAssets"]>,
+): DownloadOption["platform"] | null {
+  if (/Windows/i.test(userAgent)) return "windows";
+  if (/Macintosh|Mac OS X/i.test(userAgent)) {
+    // Browsers can report Intel on Apple Silicon, so keep both builds within reach.
+    const preferIntel = /Intel|x86_64|x64/i.test(userAgent) && !/arm64|aarch64/i.test(userAgent);
+    if (preferIntel && assets["macos-x64"]?.directUrl) return "macos-x64";
+    return assets["macos-arm64"]?.directUrl ? "macos-arm64" : "macos-x64";
+  }
+  if (/Linux/i.test(userAgent)) return "linux";
+  return null;
+}
+
 export interface AppUpdateDialogProps {
   readonly paper: PaperKey;
   readonly effectiveTheme: EffectiveTheme;
@@ -107,28 +155,47 @@ export function AppUpdateDialog({
   };
 
   const platform = getNativePlatform();
-  const isAndroid =
-    platform === "android" ||
-    (platform === "web" &&
-      typeof navigator !== "undefined" &&
-      /Android/i.test(navigator.userAgent));
+  const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent;
+  const isAndroid = platform === "android" || (platform === "web" && /Android/i.test(userAgent));
   const isIos =
     platform === "ios" ||
     (platform === "web" &&
-      typeof navigator !== "undefined" &&
-      /iPhone|iPad|iPod/i.test(navigator.userAgent));
+      (/iPhone|iPad|iPod/i.test(userAgent) ||
+        (/Macintosh/i.test(userAgent) && navigator.maxTouchPoints > 1)));
   const isNative = isCapacitorNative();
-  const androidTarget = release?.directAndroidApkUrl ?? release?.androidApkUrl ?? null;
-  const iosTarget = release?.directIosIpaUrl ?? release?.iosIpaUrl ?? null;
-  const primaryDownloadUrl = isAndroid ? androidTarget : isIos ? iosTarget : androidTarget;
-  const secondaryDirectUrl = !isAndroid && !isIos ? iosTarget : null;
-  const primarySizeLabel = formatDownloadByteSize(
-    isIos ? release?.iosIpaSizeBytes : release?.androidApkSizeBytes,
-  );
-  const secondarySizeLabel = formatDownloadByteSize(release?.iosIpaSizeBytes);
-  const canonicalPrimaryUrl = primaryDownloadUrl
-    ? resolveCanonicalDownloadUrl(primaryDownloadUrl)
-    : null;
+  const isDesktop = !isAndroid && !isIos;
+  const assets = isDesktop ? release?.platformAssets : undefined;
+  const android: DownloadOption = {
+    platform: "android",
+    url:
+      release?.directAndroidApkUrl ?? assets?.android?.directUrl ?? release?.androidApkUrl ?? null,
+    label: mobileAppCopy.updateDialogDownloadAndroid,
+    sizeLabel: formatDownloadByteSize(release?.androidApkSizeBytes ?? assets?.android?.byteSize),
+  };
+  const ios: DownloadOption = {
+    platform: "ios",
+    url: release?.directIosIpaUrl ?? assets?.ios?.directUrl ?? release?.iosIpaUrl ?? null,
+    label: mobileAppCopy.updateDialogDownloadIos,
+    sizeLabel: formatDownloadByteSize(release?.iosIpaSizeBytes ?? assets?.ios?.byteSize),
+  };
+  const desktopDownloads: DownloadOption[] = [];
+  if (assets) {
+    for (const build of DESKTOP_BUILDS) {
+      const asset = assets[build.platform];
+      if (!asset?.directUrl) continue;
+      desktopDownloads.push({
+        platform: build.platform,
+        url: asset.directUrl,
+        label: `国内直连下载 ${build.label}`,
+        sizeLabel: formatDownloadByteSize(asset.byteSize),
+      });
+    }
+  }
+  const preferred = assets ? preferredDesktopBuild(userAgent, assets) : null;
+  const desktop = desktopDownloads.find((option) => option.platform === preferred);
+  const otherBuilds = desktopDownloads.filter((option) => option !== desktop);
+  const primary = desktop ?? (isIos ? ios : android);
+  const canonicalPrimaryUrl = primary.url ? resolveCanonicalDownloadUrl(primary.url) : null;
 
   const openWebPage = (url: string) => {
     const absoluteUrl = resolveCanonicalDownloadUrl(url);
@@ -141,13 +208,16 @@ export function AppUpdateDialog({
     }
   };
 
-  const startDirectDownload = async (targetUrl: string, targetPlatform: "android" | "ios") => {
+  const startDirectDownload = async (option: DownloadOption) => {
+    const { platform: targetPlatform, url: targetUrl } = option;
+    if (!targetUrl || !release) return;
     const canonicalUrl = resolveCanonicalDownloadUrl(targetUrl);
-    const defaultFileName = release
-      ? targetPlatform === "android"
-        ? `PowlShaw-v${release.latestVersion}-android-release.apk`
-        : `PowlShaw-v${release.latestVersion}-ios-unsigned.ipa`
-      : undefined;
+    let defaultFileName = assets?.[targetPlatform]?.fileName;
+    if (!defaultFileName && targetPlatform === "android") {
+      defaultFileName = `PowlShaw-v${release.latestVersion}-android-release.apk`;
+    } else if (!defaultFileName && targetPlatform === "ios") {
+      defaultFileName = `PowlShaw-v${release.latestVersion}-ios-unsigned.ipa`;
+    }
 
     if (!isDirectDownloadApiPath(targetUrl)) {
       openWebPage(canonicalUrl);
@@ -227,11 +297,9 @@ export function AppUpdateDialog({
 
   const primaryActionText = preparing
     ? mobileAppCopy.updateDialogPreparingAction
-    : !primaryDownloadUrl
-      ? mobileAppCopy.updateDialogOpenReleaseIos
-      : isIos
-        ? mobileAppCopy.updateDialogDownloadIos
-        : mobileAppCopy.updateDialogDownloadAndroid;
+    : primary.url
+      ? primary.label
+      : mobileAppCopy.updateDialogOpenReleaseIos;
 
   return (
     <PaperDialog
@@ -295,36 +363,47 @@ export function AppUpdateDialog({
               tone="zone"
               disabled={preparing}
               onClick={() => {
-                if (primaryDownloadUrl) {
-                  void startDirectDownload(primaryDownloadUrl, isIos ? "ios" : "android");
+                if (primary.url) {
+                  void startDirectDownload(primary);
                 } else {
                   openWebPage(release.releaseUrl);
                 }
               }}
             >
               <span className="inline-flex items-center gap-1.5">
-                <Icon name={primaryDownloadUrl ? "download" : "arrow-up-right"} size={14} />
+                <Icon name={primary.url ? "download" : "arrow-up-right"} size={14} />
                 <span>
                   {primaryActionText}
-                  {!preparing && primaryDownloadUrl && primarySizeLabel
-                    ? `（${primarySizeLabel}）`
-                    : ""}
+                  {!preparing && primary.url && primary.sizeLabel ? `（${primary.sizeLabel}）` : ""}
                 </span>
               </span>
             </ArictiaButton>
 
-            {secondaryDirectUrl ? (
-              <PaperButton
-                type="button"
-                variant="secondary"
-                onClick={() => void startDirectDownload(secondaryDirectUrl, "ios")}
-              >
-                <Icon name="download" size={13} />
-                <span>
-                  {mobileAppCopy.updateDialogDownloadIos}
-                  {secondarySizeLabel ? `（${secondarySizeLabel}）` : ""}
-                </span>
-              </PaperButton>
+            {desktop ? (
+              <SecondaryDownloadButton
+                option={android}
+                onDownload={(opt) => void startDirectDownload(opt)}
+              />
+            ) : null}
+            {isDesktop ? (
+              <SecondaryDownloadButton
+                option={ios}
+                onDownload={(opt) => void startDirectDownload(opt)}
+              />
+            ) : null}
+            {otherBuilds.length > 0 ? (
+              <details>
+                <summary className="min-h-11 min-w-11 cursor-pointer py-3">其他桌面版本</summary>
+                <div className="flex flex-col gap-2.5">
+                  {otherBuilds.map((option) => (
+                    <SecondaryDownloadButton
+                      key={option.platform}
+                      option={option}
+                      onDownload={(opt) => void startDirectDownload(opt)}
+                    />
+                  ))}
+                </div>
+              </details>
             ) : null}
 
             {canonicalPrimaryUrl ? (

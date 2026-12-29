@@ -311,6 +311,20 @@ impl Client {
         };
         let null = V::Null;
         match name {
+            "app_get_update_prefs"
+            | "app_save_update_prefs"
+            | "app_download_update"
+            | "app_install_update" => crate::updater::execute(self, name, a, app),
+            "app_set_foreground_state" => {
+                let active = a["active"].as_bool().context("active")?;
+                if self.account.is_some() {
+                    remote::set_foreground(app, &self.reconciler, active);
+                    if !active {
+                        crate::reading_sync::flush_pending(self, None);
+                    }
+                }
+                Ok(json!({ "active": active }))
+            }
             "notes_export_markdown" => {
                 let name = format!("powlshaw-notes-{}.md", &now()[..10]);
                 let markdown = text(a, "markdown")?;
@@ -553,7 +567,12 @@ impl Client {
                     .unwrap_or(V::Null))
             }
             "reader_release_window" => {
+                let had_session = !self.sessions.is_empty();
                 self.release_window(book, text(a, "windowId")?);
+                // Replacing one window while another is open is not a book close.
+                if had_session && self.sessions.is_empty() {
+                    crate::reading_sync::flush_pending(self, Some(book));
+                }
                 Ok(V::Null)
             }
             "reader_load_window" | "reader_load_chapters" => {

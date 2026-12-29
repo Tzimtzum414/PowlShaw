@@ -6,7 +6,10 @@ use ps_keystore::KeyStore;
 use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, Credentials, DestinationKind, GoogleDriveRemote,
     Journal, MAX_BACKUP_EXPANDED, MAX_BACKUP_INPUT, MAX_BACKUP_RATIO, MAX_SEGMENT, Remote, Segment,
+    SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate,
 };
+pub(crate) mod management;
+pub use management::cancel_active;
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value as V, json};
@@ -406,6 +409,8 @@ struct SyncPolicy {
     sync_preferences: bool,
     sync_book_files: bool,
     excluded_book_ids: std::collections::BTreeSet<String>,
+    auto_sync_mode: String,
+    sync_concurrency: u8,
 }
 
 impl Default for SyncPolicy {
@@ -416,6 +421,8 @@ impl Default for SyncPolicy {
             sync_preferences: true,
             sync_book_files: true,
             excluded_book_ids: Default::default(),
+            auto_sync_mode: management::DEFAULT_AUTO_SYNC_MODE.to_owned(),
+            sync_concurrency: management::DEFAULT_SYNC_CONCURRENCY,
         }
     }
 }
@@ -467,6 +474,11 @@ fn update_policy(p: &ps_db::Partition, mut status: V, input: &V) -> Result<V> {
         }
     }
     let mut policy: SyncPolicy = serde_json::from_value(policy)?;
+    policy.auto_sync_mode = management::validate_auto_sync_mode(&policy.auto_sync_mode)?.to_owned();
+    policy.sync_concurrency = management::clamp_concurrency(u64::from(policy.sync_concurrency));
+    if input.get("autoSyncMode").is_some() && input.get("autoSyncOnLaunch").is_none() {
+        status["autoSyncOnLaunch"] = json!(policy.auto_sync_mode != "off");
+    }
     ensure!(
         policy
             .excluded_book_ids
@@ -1351,13 +1363,17 @@ fn verified_original(
 mod deletions;
 use deletions::Deletion;
 
-fn publish_original(
-    remote: &impl Cloud,
-    identity: &str,
-    mut file: impl Read,
+fn publish_original_controlled(
+    remote: &(impl Cloud + Sync),
+    book: &Original,
+    source_path: &std::path::Path,
     tokens: &[String],
+    concurrency: usize,
+    control: &SyncControl,
 ) -> Result<bool> {
     use ps_sync_byos::originals::{begin_restore, discard_stale, restore_original, upload_allowed};
+    control.check_cancelled()?;
+    let identity = &book.identity;
     let (hash, size) = book_identity(identity).context("invalid original identity")?;
     let prefix = format!("vault/books/{hash}/");
     remote.collection(&prefix)?;
@@ -1367,14 +1383,15 @@ fn publish_original(
             return Ok(false);
         }
     }
-    let mut buf = vec![0; MAX_SEGMENT];
-    for (index, start) in (0..size).step_by(MAX_SEGMENT).enumerate() {
-        let bytes = &mut buf[..(size - start).min(MAX_SEGMENT)];
-        file.read_exact(bytes)?;
-        remote.put_new(&format!("{prefix}{index}"), bytes)?;
-    }
-    // The initial reconciliation can be many chunks (or books) out of date.
-    // A delete can also complete during the PUT itself.
+    let info = management::BookTransferInfo {
+        book_id: &book.id,
+        title: &book.title,
+        hash,
+        size,
+        concurrency,
+    };
+    management::upload_original_resumable(remote, source_path, &info, control)?;
+    control.check_cancelled()?;
     if upload_allowed(remote, hash, tokens)? {
         remote.put_new(&format!("{prefix}complete"), identity.as_bytes())?;
         if upload_allowed(remote, hash, tokens)? {
@@ -1397,18 +1414,57 @@ fn publish_original(
     Ok(false)
 }
 
+struct SyncOriginalsReport {
+    omissions: Omissions,
+    uploaded_books: usize,
+    downloaded_books: usize,
+    bytes_transferred: u64,
+}
+
+#[cfg(test)]
 fn sync_originals(
     p: &mut ps_db::Partition,
     open: impl Fn(&str) -> Result<std::fs::File>,
-    remote: &impl Cloud,
+    remote: &(impl Cloud + Sync),
     device: &str,
     destination: &str,
 ) -> Result<Omissions> {
+    Ok(sync_originals_controlled(
+        p,
+        open,
+        remote,
+        device,
+        destination,
+        None,
+        &SyncControl::default(),
+    )?
+    .omissions)
+}
+
+fn sync_originals_controlled(
+    p: &mut ps_db::Partition,
+    open: impl Fn(&str) -> Result<std::fs::File>,
+    remote: &(impl Cloud + Sync),
+    device: &str,
+    destination: &str,
+    only_book_id: Option<&str>,
+    control: &SyncControl,
+) -> Result<SyncOriginalsReport> {
     let policy = SyncPolicy::load(p)?;
+    let concurrency = usize::from(management::clamp_concurrency(u64::from(
+        policy.sync_concurrency,
+    )));
     let mut deletions = deletions::reconcile(p, remote, destination)?;
     remote.collection("vault/books/")?;
     let mut omissions = Omissions::default();
-    'books: for book in originals(p)? {
+    let mut uploaded_books = 0;
+    let mut downloaded_books = 0;
+    let mut bytes_transferred = 0_u64;
+    for book in originals(p)? {
+        control.check_cancelled()?;
+        if only_book_id.is_some_and(|target| book.id != target) {
+            continue;
+        }
         let deletion = book_identity(&book.identity).and_then(|(hash, _)| deletions.get(hash));
         if deletion.is_some_and(Deletion::pending) {
             omissions.add(&book, "cleanup_failed");
@@ -1429,7 +1485,7 @@ fn sync_originals(
         let prefix = format!("vault/books/{hash}/");
         let completed = format!("uploaded:{destination}:{device}:{hash}");
         if !matches!(book.source, Source::Missing) {
-            if get(p, &completed, V::Null)? == true {
+            if only_book_id.is_none() && get(p, &completed, V::Null)? == true {
                 continue;
             }
             let Some(source) = verified_original(p, &book, &mut omissions, &open)? else {
@@ -1453,11 +1509,13 @@ fn sync_originals(
                 Some(Deletion::Restoring(tokens)) => tokens.as_slice(),
                 _ => &[],
             };
-            if !publish_original(
+            if !publish_original_controlled(
                 remote,
-                identity,
-                std::fs::File::open(source.path())?,
+                &book,
+                source.path(),
                 tokens,
+                concurrency,
+                control,
             )? {
                 deletions = deletions::reconcile(p, remote, destination)?;
                 if deletions.get(hash).is_some_and(Deletion::pending) {
@@ -1469,6 +1527,8 @@ fn sync_originals(
                 deletions::forget(p, destination, hash)?;
             }
             set(p, &completed, &json!(true))?;
+            uploaded_books += 1;
+            bytes_transferred = bytes_transferred.saturating_add(size as u64);
         } else {
             let format = book.format.as_str();
             let missing = |omissions: &mut Omissions| -> Result<()> {
@@ -1485,26 +1545,37 @@ fn sync_originals(
             } else {
                 format
             };
-            let mut tmp = tempfile::Builder::new()
+            let dest_tmp = tempfile::Builder::new()
                 .suffix(&format!(".{ext}"))
-                .tempfile_in(&p.dir)?;
-            let mut digest = Sha256::new();
-            for (index, start) in (0..size).step_by(MAX_SEGMENT).enumerate() {
-                let Some(bytes) = object_if_present(remote.get(&format!("{prefix}{index}")))?
-                else {
+                .tempfile_in(&p.dir)?
+                .into_temp_path();
+            let info = management::BookTransferInfo {
+                book_id: &book.id,
+                title: &book.title,
+                hash,
+                size,
+                concurrency,
+            };
+            match management::download_original_resumable(remote, &dest_tmp, &info, control) {
+                Ok(()) => {}
+                Err(error) if error.is::<CloudObjectMissing>() => {
                     missing(&mut omissions)?;
-                    continue 'books;
-                };
-                ensure!(bytes.len() == (size - start).min(MAX_SEGMENT));
-                digest.update(&bytes);
-                tmp.write_all(&bytes)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-            ensure!(format!("{:x}", digest.finalize()) == hash);
-            ps_importer::import_background(p, tmp.path(), ps_importer::Mode::Copy)?;
+            ps_importer::import_background(p, &dest_tmp, ps_importer::Mode::Copy)?;
             set(p, &completed, &json!(true))?;
+            downloaded_books += 1;
+            bytes_transferred = bytes_transferred.saturating_add(size as u64);
         }
     }
-    Ok(omissions)
+    Ok(SyncOriginalsReport {
+        omissions,
+        uploaded_books,
+        downloaded_books,
+        bytes_transferred,
+    })
 }
 // Inventory uses the active account/folder's last known generation. No
 // credential access, network call, file grant or hashing is needed here.
@@ -1953,13 +2024,39 @@ fn transfer_listed(
     Ok(())
 }
 
+fn local_book_summaries(p: &ps_db::Partition) -> Result<Vec<management::LocalBookSummary>> {
+    Ok(originals(p)?
+        .into_iter()
+        .filter_map(|book| {
+            let (hash, _) = book_identity(&book.identity)?;
+            Some(management::LocalBookSummary {
+                book_id: book.id,
+                title: book.title,
+                hash: hash.to_owned(),
+            })
+        })
+        .collect())
+}
+
 fn upload(
     p: &mut ps_db::Partition,
     app: &AppHandle,
     remote: &CloudBackend,
     status: &mut V,
     destination: &str,
-) -> Result<()> {
+    control: &SyncControl,
+) -> Result<SyncOriginalsReport> {
+    control.emit(SyncProgressUpdate {
+        phase: SyncPhase::Preparing,
+        book_id: None,
+        book_title: None,
+        completed_items: 0,
+        total_items: 0,
+        completed_bytes: 0,
+        total_bytes: 0,
+        bytes_per_sec: 0,
+        message: "正在准备同步".into(),
+    });
     Journal::open(&p.db)?;
     pending_schema(p)?;
     let device = get(p, "device", json!(id()))?;
@@ -1969,6 +2066,7 @@ fn upload(
     let stream_device = get(p, &stream_device_key, json!(stream_id(device, destination)))?;
     set(p, &stream_device_key, &stream_device)?;
     let stream_device = stream_device.as_str().context("stream device")?;
+    control.check_cancelled()?;
     let (stream_device, listing) = match remote {
         CloudBackend::GoogleDrive(_) => {
             let (stream, keys) = drive_generation(p, remote, destination, stream_device)?;
@@ -1983,25 +2081,39 @@ fn upload(
     ] {
         remote.collection(dir)?;
     }
+    control.emit(SyncProgressUpdate {
+        phase: SyncPhase::MetadataUpload,
+        book_id: None,
+        book_title: None,
+        completed_items: 0,
+        total_items: 0,
+        completed_bytes: 0,
+        total_bytes: 0,
+        bytes_per_sec: 0,
+        message: "正在同步进度与笔记".into(),
+    });
+    control.check_cancelled()?;
     transfer_listed(p, remote, &stream_device, destination, listing)?;
     set(p, ORIGINALS_DESTINATION, &json!(destination))?;
-    let omissions = {
+    let report = {
         let generation = if repair_parent(&stream_device).is_some() {
             stream_device.as_str()
         } else {
             device
         };
-        sync_originals(
+        sync_originals_controlled(
             p,
             |uri| open_link(app, uri),
             remote,
             generation,
             destination,
+            None,
+            control,
         )?
     };
-    omissions.report(status);
+    report.omissions.report(status);
     status["lastSyncAt"] = json!(now());
-    Ok(())
+    Ok(report)
 }
 // Connection-local triggers participate in the restore's own transactions and
 // validation savepoints. Rolled-back probes, other writers, and untouched rows
@@ -2388,7 +2500,52 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
         }
         "byos_update_policy" => return journal_status(p, update_policy(p, status, &a["policy"])?),
         "byos_list_content" => return content_inventory(p, &status),
-        "byos_trigger_sync" | "byos_delete_cloud_book" => {
+        "byos_list_history" => return management::list_history(p),
+        "byos_resolve_all_conflicts" => {
+            management::resolve_all_conflicts(p, text(a, "resolution")?)?;
+            return journal_status(p, status);
+        }
+        "byos_batch_update_books" => {
+            let (book_ids, action) = management::parse_batch_book_ids(a)?;
+            if action == "include" || action == "exclude" {
+                let mut policy = SyncPolicy::load(p)?;
+                for book_id in &book_ids {
+                    if action == "exclude" {
+                        policy.excluded_book_ids.insert(book_id.clone());
+                    } else {
+                        policy.excluded_book_ids.remove(book_id);
+                    }
+                }
+                let updated = update_policy(
+                    p,
+                    status,
+                    &json!({ "excludedBookIds": policy.excluded_book_ids }),
+                )?;
+                return content_inventory(p, &updated);
+            }
+            let config = stored_config(&c.vault)?;
+            let account_key = destination_id(&config)?;
+            let remote = cloud(c, app, &config)?;
+            let checkpoint_key = match &remote {
+                CloudBackend::GoogleDrive(drive) => {
+                    let folder_id = drive.ensure_root_folder()?;
+                    drive_checkpoint_key(&account_key, &folder_id)
+                }
+                CloudBackend::WebDavOrS3(_) => account_key,
+            };
+            let known = originals(p)?;
+            for book_id in book_ids {
+                if let Some(book) = known.iter().find(|item| item.id == book_id) {
+                    deletions::begin(p, &remote, &checkpoint_key, &book.identity)?;
+                }
+            }
+            return content_inventory(p, &status);
+        }
+        "byos_trigger_sync"
+        | "byos_delete_cloud_book"
+        | "byos_sync_book"
+        | "byos_audit_cloud"
+        | "byos_prune_orphans" => {
             let config = stored_config(&c.vault)?;
             let account_key = destination_id(&config)?;
             let remote = cloud(c, app, &config)?;
@@ -2402,7 +2559,211 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             if name == "byos_delete_cloud_book" {
                 return delete_cloud_book(p, &remote, &checkpoint_key, status, text(a, "bookId")?);
             }
-            upload(&mut c.personal, app, &remote, &mut status, &checkpoint_key)?;
+            let (_guard, control) = management::begin_sync_control(app);
+            if name == "byos_audit_cloud" {
+                let books = local_book_summaries(p)?;
+                return management::audit_cloud(p, &remote, &books, &control);
+            }
+            if name == "byos_prune_orphans" {
+                let books = local_book_summaries(p)?;
+                return management::prune_orphans(p, &remote, &books, &control);
+            }
+            let started_at = now();
+            let started = std::time::Instant::now();
+            if name == "byos_sync_book" {
+                let target_book_id = text(a, "bookId")?;
+                let device = get(&c.personal, "device", json!(id()))?;
+                set(&c.personal, "device", &device)?;
+                let device = device.as_str().context("device")?;
+                let stream_device = get(
+                    &c.personal,
+                    &state_key(&checkpoint_key, "streamDevice"),
+                    json!(stream_id(device, &checkpoint_key)),
+                )?;
+                let generation = stream_device
+                    .as_str()
+                    .filter(|s| repair_parent(s).is_some())
+                    .unwrap_or(device)
+                    .to_owned();
+                set(&c.personal, ORIGINALS_DESTINATION, &json!(&checkpoint_key))?;
+                let outcome = sync_originals_controlled(
+                    &mut c.personal,
+                    |uri| open_link(app, uri),
+                    &remote,
+                    &generation,
+                    &checkpoint_key,
+                    Some(target_book_id),
+                    &control,
+                );
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match outcome {
+                    Ok(report) => {
+                        let omitted = report.omissions.books.len();
+                        let _ = management::append_history(
+                            &c.personal,
+                            management::SyncHistoryEntry {
+                                id: id(),
+                                started_at,
+                                finished_at: now(),
+                                duration_ms,
+                                trigger: "book".into(),
+                                outcome: if omitted > 0 { "partial" } else { "success" }.into(),
+                                uploaded_books: report.uploaded_books,
+                                downloaded_books: report.downloaded_books,
+                                bytes_transferred: report.bytes_transferred,
+                                conflicts_count: 0,
+                                omitted_count: omitted,
+                                error_summary: None,
+                            },
+                        );
+                        control.emit(SyncProgressUpdate {
+                            phase: SyncPhase::Completed,
+                            book_id: Some(target_book_id.to_owned()),
+                            book_title: None,
+                            completed_items: 1,
+                            total_items: 1,
+                            completed_bytes: report.bytes_transferred,
+                            total_bytes: report.bytes_transferred,
+                            bytes_per_sec: 0,
+                            message: "单本同步完成".into(),
+                        });
+                        if let Some(items) = status["omittedBooks"].as_array() {
+                            let mut kept = Omissions::default();
+                            for item in items {
+                                if item["bookId"].as_str() != Some(target_book_id) {
+                                    kept.books.push(item.clone());
+                                }
+                            }
+                            for item in report.omissions.books {
+                                kept.books.push(item);
+                            }
+                            kept.report(&mut status);
+                        }
+                        status["lastSyncAt"] = json!(now());
+                        set(&c.personal, "byos", &status)?;
+                        let next_status = journal_status(&c.personal, status)?;
+                        let next_inventory = content_inventory(&c.personal, &next_status)?;
+                        return Ok(json!({ "status": next_status, "inventory": next_inventory }));
+                    }
+                    Err(error) => {
+                        let cancelled = error.is::<SyncCancelled>();
+                        let _ = management::append_history(
+                            &c.personal,
+                            management::SyncHistoryEntry {
+                                id: id(),
+                                started_at,
+                                finished_at: now(),
+                                duration_ms,
+                                trigger: "book".into(),
+                                outcome: if cancelled { "cancelled" } else { "error" }.into(),
+                                uploaded_books: 0,
+                                downloaded_books: 0,
+                                bytes_transferred: 0,
+                                conflicts_count: 0,
+                                omitted_count: 0,
+                                error_summary: Some(management::sanitize_error_summary(&error)),
+                            },
+                        );
+                        if cancelled {
+                            control.emit(SyncProgressUpdate {
+                                phase: SyncPhase::Cancelled,
+                                book_id: Some(target_book_id.to_owned()),
+                                book_title: None,
+                                completed_items: 0,
+                                total_items: 0,
+                                completed_bytes: 0,
+                                total_bytes: 0,
+                                bytes_per_sec: 0,
+                                message: "已取消同步".into(),
+                            });
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            let result = upload(
+                &mut c.personal,
+                app,
+                &remote,
+                &mut status,
+                &checkpoint_key,
+                &control,
+            );
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match result {
+                Ok(report) => {
+                    let next_status = journal_status(&c.personal, status.clone())?;
+                    let conflicts_count = next_status["conflicts"].as_array().map_or(0, Vec::len);
+                    let omitted_count = report.omissions.books.len();
+                    let _ = management::append_history(
+                        &c.personal,
+                        management::SyncHistoryEntry {
+                            id: id(),
+                            started_at,
+                            finished_at: now(),
+                            duration_ms,
+                            trigger: "manual".into(),
+                            outcome: if omitted_count > 0 || conflicts_count > 0 {
+                                "partial"
+                            } else {
+                                "success"
+                            }
+                            .into(),
+                            uploaded_books: report.uploaded_books,
+                            downloaded_books: report.downloaded_books,
+                            bytes_transferred: report.bytes_transferred,
+                            conflicts_count,
+                            omitted_count,
+                            error_summary: None,
+                        },
+                    );
+                    control.emit(SyncProgressUpdate {
+                        phase: SyncPhase::Completed,
+                        book_id: None,
+                        book_title: None,
+                        completed_items: report.uploaded_books + report.downloaded_books,
+                        total_items: report.uploaded_books + report.downloaded_books,
+                        completed_bytes: report.bytes_transferred,
+                        total_bytes: report.bytes_transferred,
+                        bytes_per_sec: 0,
+                        message: "同步已完成".into(),
+                    });
+                }
+                Err(error) => {
+                    let cancelled = error.is::<SyncCancelled>();
+                    let _ = management::append_history(
+                        &c.personal,
+                        management::SyncHistoryEntry {
+                            id: id(),
+                            started_at,
+                            finished_at: now(),
+                            duration_ms,
+                            trigger: "manual".into(),
+                            outcome: if cancelled { "cancelled" } else { "error" }.into(),
+                            uploaded_books: 0,
+                            downloaded_books: 0,
+                            bytes_transferred: 0,
+                            conflicts_count: 0,
+                            omitted_count: 0,
+                            error_summary: Some(management::sanitize_error_summary(&error)),
+                        },
+                    );
+                    if cancelled {
+                        control.emit(SyncProgressUpdate {
+                            phase: SyncPhase::Cancelled,
+                            book_id: None,
+                            book_title: None,
+                            completed_items: 0,
+                            total_items: 0,
+                            completed_bytes: 0,
+                            total_bytes: 0,
+                            bytes_per_sec: 0,
+                            message: "已取消同步".into(),
+                        });
+                    }
+                    return Err(error);
+                }
+            }
         }
         "byos_resolve_conflict" => {
             let key = text(a, "conflictId")?;
@@ -3065,9 +3426,19 @@ mod tests {
         Ok(())
     }
     #[derive(Default)]
+    struct SyncCell<T>(std::sync::Mutex<T>);
+    impl<T> SyncCell<T> {
+        fn borrow(&self) -> std::sync::MutexGuard<'_, T> {
+            self.0.lock().unwrap()
+        }
+        fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> {
+            self.0.lock().unwrap()
+        }
+    }
+    #[derive(Default)]
     struct TestCloud(
-        std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>,
-        std::cell::RefCell<Option<String>>,
+        SyncCell<std::collections::BTreeMap<String, Vec<u8>>>,
+        SyncCell<Option<String>>,
     );
     impl Cloud for TestCloud {
         fn list(&self, _: &str) -> Result<Vec<String>> {

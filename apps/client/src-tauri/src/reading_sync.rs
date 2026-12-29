@@ -10,7 +10,7 @@ use serde_json::{Value as V, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering::SeqCst},
     },
     time::Duration,
@@ -21,6 +21,21 @@ const TIME: &str = "reading/time";
 const MARK: &str = "reading/bookmarks";
 const OVERVIEW: &str = "reading/overview";
 const PAGE_SIZE: usize = 100;
+const POSITION_INTERVAL: Duration = Duration::from_secs(60);
+const TIME_BATCH_SECONDS: i64 = 300;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Flush {
+    Scheduled,
+    #[default]
+    Immediate,
+}
+
+impl Flush {
+    fn time_due(self, first_start: i64, now: i64) -> bool {
+        self == Self::Immediate || now.saturating_sub(first_start) >= TIME_BATCH_SECONDS
+    }
+}
 
 #[derive(Debug, PartialEq)]
 struct Book {
@@ -286,7 +301,7 @@ fn record_time(p: &Partition, b: &Book, end: i64, seconds: i64) -> Result<()> {
     )?;
     let mut start = (end - seconds).max(last);
     while start < end {
-        let length = (end - start).min(300);
+        let length = (end - start).min(TIME_BATCH_SECONDS);
         let session = id();
         p.record_session(&session, &b.key, start * 1000, length as u32)?;
         p.db.execute(
@@ -382,6 +397,32 @@ pub(crate) fn toggle_account(
     Ok(add)
 }
 
+// Five minutes of one-second page saves can fit in a single span. Bound
+// the wire intervals and aggregate seconds, not just the number of saves.
+fn time_spans(rows: &[(String, i64, i64)]) -> (usize, Vec<(i64, i64)>) {
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    let mut remaining = 3600;
+    for (index, &(_, start, end)) in rows.iter().enumerate() {
+        if let Some(prev) = spans.last_mut()
+            && start <= prev.1
+        {
+            let extra = (end - prev.1).max(0);
+            if extra > remaining {
+                return (index, spans);
+            }
+            remaining -= extra;
+            prev.1 = prev.1.max(end);
+        } else {
+            if spans.len() == 24 || end - start > remaining {
+                return (index, spans);
+            }
+            remaining -= end - start;
+            spans.push((start, end));
+        }
+    }
+    (rows.len(), spans)
+}
+
 // A bounded time batch is frozen before any HTTP I/O.
 fn seal_time(p: &Partition, b: &Book, access: &SyncAccess) -> Result<()> {
     let tx = write_transaction(p)?;
@@ -389,14 +430,12 @@ fn seal_time(p: &Partition, b: &Book, access: &SyncAccess) -> Result<()> {
     if !pending(p, b, TIME, 1)?.is_empty() {
         return Ok(());
     }
-    // Each ps_db session is at most 300s. Twelve fit both the 3600s
-    // aggregate and 24-interval limits, even without unioning overlaps.
     let rows = tx
         .prepare(
             "SELECT id,started_at/1000,ended_at/1000 FROM reading_sessions
         WHERE book_id=? AND scope_key=? AND sync_state IN ('pending',?)
         AND started_at>=0 AND ended_at-started_at BETWEEN 1000 AND 300000
-        ORDER BY started_at,id LIMIT 12",
+        ORDER BY started_at,id LIMIT 300",
         )?
         .query_map(
             params![b.key, p.scope, format!("reading:{}", b.revision)],
@@ -409,19 +448,18 @@ fn seal_time(p: &Partition, b: &Book, access: &SyncAccess) -> Result<()> {
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if rows.is_empty() {
+    let Some(&(_, first_start, _)) = rows.first() else {
+        return Ok(());
+    };
+    // Start the clock at the oldest durable interval. Flips cannot postpone
+    // the batch, and a sealed operation above is always eligible for replay.
+    if !access.flush.time_due(
+        first_start,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    ) {
         return Ok(());
     }
-    let mut spans: Vec<(i64, i64)> = Vec::new();
-    for &(_, start, end) in &rows {
-        if let Some(prev) = spans.last_mut()
-            && start <= prev.1
-        {
-            prev.1 = prev.1.max(end);
-        } else {
-            spans.push((start, end));
-        }
-    }
+    let (included, spans) = time_spans(&rows);
     let spans: Vec<_> = spans
         .into_iter()
         .map(|(start, end)| json!({"startSec":start,"endSec":end}))
@@ -429,7 +467,7 @@ fn seal_time(p: &Partition, b: &Book, access: &SyncAccess) -> Result<()> {
     // The compatible time-only endpoint returns the actor's absolute
     // seconds AND resume state. V3's creditedSeconds is a delta, not a total.
     let batch = b.queue(p, TIME, "time", json!({"spans":spans}))?;
-    for (session, _, _) in rows {
+    for (session, _, _) in rows.into_iter().take(included) {
         tx.execute(
             "UPDATE reading_sessions SET sync_state=? WHERE id=?",
             params![batch, session],
@@ -669,6 +707,7 @@ struct SyncAccess {
     epoch: Arc<AtomicU64>,
     generation: u64,
     live: SharedAccess,
+    flush: Flush,
 }
 
 impl SyncAccess {
@@ -913,11 +952,39 @@ impl Job {
 // One running job and one replaceable wakeup. During an outage there is
 // no periodic poll: the next foreground event retries the durable outbox.
 static JOBS: Mutex<(bool, Option<Job>)> = Mutex::new((false, None));
+static FLUSH: Condvar = Condvar::new();
+
+// Only accelerate an already queued save for this account. A visibility
+// change alone must not start a book scan or bypass a server retry delay.
+pub(crate) fn flush_pending(c: &Client, book: Option<&str>) {
+    let Ok(mut jobs) = JOBS.lock() else { return };
+    if let Some(job) = &mut jobs.1
+        && job
+            .preferred
+            .as_deref()
+            .is_some_and(|key| book.is_none_or(|id| key == id))
+        && Arc::ptr_eq(&job.access.live, &c.reconciler)
+        && job.access.current()
+    {
+        job.access.flush = Flush::Immediate;
+        FLUSH.notify_one();
+    }
+}
 
 pub(crate) fn schedule(c: &Client, book: Option<&str>) {
     let Some(p) = c.account.as_ref() else { return };
     let Ok(api) = c.api() else { return };
     let Ok(mut jobs) = JOBS.lock() else { return };
+    // A rotating foreground scan must not displace a pending book save.
+    if jobs.0
+        && let Some(job) = &jobs.1
+        && Arc::ptr_eq(&job.access.live, &c.reconciler)
+        && job.access.current()
+        && job.preferred.is_some()
+        && (book.is_none() || job.preferred.as_deref() == book)
+    {
+        return;
+    }
     jobs.1 = Some(Job {
         api,
         scope: p.scope.clone(),
@@ -927,6 +994,7 @@ pub(crate) fn schedule(c: &Client, book: Option<&str>) {
             epoch: c.epoch.clone(),
             generation: c.epoch.load(SeqCst),
             live: c.reconciler.clone(),
+            flush: Flush::Scheduled,
         },
     });
     if jobs.0 {
@@ -945,15 +1013,28 @@ pub(crate) fn schedule(c: &Client, book: Option<&str>) {
                     };
                     job
                 };
-                let delay = match job.run() {
-                    Ok(()) => 15,
-                    Err(err) => err
+                if let Err(err) = job.run() {
+                    let delay = err
                         .downcast_ref::<HttpFailure>()
                         .and_then(|e| e.retry_after_sec)
                         .unwrap_or(60)
-                        .max(60),
-                };
-                std::thread::sleep(Duration::from_secs(delay));
+                        .max(60);
+                    std::thread::sleep(Duration::from_secs(delay));
+                    continue;
+                }
+                // One fixed trailing window, measured from completion. New
+                // saves update SQLite without pushing the deadline forward.
+                let Ok(jobs) = JOBS.lock() else { return };
+                if FLUSH
+                    .wait_timeout_while(jobs, POSITION_INTERVAL, |(_, pending)| {
+                        pending
+                            .as_ref()
+                            .is_none_or(|job| job.access.flush == Flush::Scheduled)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
             }
         })
         .is_err()
@@ -1028,6 +1109,79 @@ mod tests {
             ),
             _ => anyhow::bail!("unexpected operation"),
         }
+    }
+
+    #[test]
+    fn scheduled_flushes_bound_position_and_time_traffic() {
+        assert_eq!(POSITION_INTERVAL, Duration::from_secs(60));
+        assert!(!Flush::Scheduled.time_due(100, 99));
+        assert!(!Flush::Scheduled.time_due(100, 399));
+        assert!(Flush::Scheduled.time_due(100, 400));
+        assert!(Flush::Immediate.time_due(100, 101));
+    }
+
+    #[test]
+    fn short_intervals_coalesce_without_acknowledging_overflow() {
+        let pages: Vec<_> = (0..300).map(|i| (String::new(), i, i + 1)).collect();
+        assert_eq!(time_spans(&pages), (300, vec![(0, 300)]));
+        let long: Vec<_> = (0..13)
+            .map(|i| (String::new(), i * 300, (i + 1) * 300))
+            .collect();
+        assert_eq!(time_spans(&long), (12, vec![(0, 3600)]));
+        let gaps: Vec<_> = (0..25).map(|i| (String::new(), i * 2, i * 2 + 1)).collect();
+        let (included, spans) = time_spans(&gaps);
+        assert_eq!((included, spans.len()), (24, 24));
+        assert_eq!(time_spans(&gaps[included..]), (1, vec![(48, 49)]));
+    }
+
+    #[test]
+    fn rapid_flips_keep_latest_position_despite_a_late_receipt() -> Result<()> {
+        let (_dir, p, b) = fixture()?;
+        let mut page = input();
+        page["elapsedSeconds"] = json!(0);
+        save(&p, &b.key, &page)?;
+        let sent = pending(&p, &b, POSITION, 1)?.pop().unwrap();
+        for offset in 10..=100 {
+            page["offsetUtf16"] = json!(offset);
+            save(&p, &b.key, &page)?;
+        }
+        page["offsetUtf16"] = json!(42);
+        save(&p, &b.key, &page)?;
+        ack(&p, &b, POSITION, &sent, &respond("POST", POSITION, &sent)?)?;
+        let pending = pending(&p, &b, POSITION, 2)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["currentLocator"], locator(1, 2, 42));
+        assert_eq!(pending[0]["furthestLocator"], locator(1, 2, 100));
+        assert_eq!(pending[0]["chapterCompletions"], json!([1]));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_time_survives_position_sync_and_replays_after_sealing() -> Result<()> {
+        let (_dir, p, b) = fixture()?;
+        let mut page = input();
+        page["elapsedSeconds"] = json!(30);
+        save(&p, &b.key, &page)?;
+        let scheduled = SyncAccess {
+            flush: Flush::Scheduled,
+            ..Default::default()
+        };
+        sync_book(&p, &b, &scheduled, |method, path, body| {
+            assert_ne!(path, TIME);
+            respond(method, path, body)
+        })?;
+        assert!(pending(&p, &b, POSITION, 1)?.is_empty());
+        assert_eq!(p.progress(&b.key)?.credited_seconds, 30);
+        seal_time(&p, &b, &SyncAccess::default())?;
+        let batch = pending(&p, &b, TIME, 1)?.pop().unwrap();
+        sync_book(&p, &b, &scheduled, |method, path, body| {
+            if path == TIME {
+                assert_eq!(body, &batch);
+            }
+            respond(method, path, body)
+        })?;
+        assert!(pending(&p, &b, TIME, 1)?.is_empty());
+        Ok(())
     }
 
     #[test]

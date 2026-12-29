@@ -235,6 +235,41 @@ pub fn send_get_with_retry<T>(
     send_read_with_retry(builder, Method::GET, read)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConditionalGet<T> {
+    NotModified,
+    Modified { value: T, etag: Option<String> },
+}
+
+/// Revalidate a cached GET without decoding a body on a cache hit.
+/// Preserve the validator verbatim, including quotes and weak tags.
+pub fn send_get_conditional<T>(
+    builder: RequestBuilder,
+    etag: Option<&str>,
+    mut read: impl FnMut(Response) -> Result<T>,
+) -> Result<ConditionalGet<T>> {
+    let builder = match etag.map(str::trim).filter(|tag| !tag.is_empty()) {
+        Some(tag) => builder.header(reqwest::header::IF_NONE_MATCH, tag),
+        None => builder,
+    };
+    send_get_with_retry(builder, |response| {
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(ConditionalGet::NotModified);
+        }
+        let response = checked_response(response)?;
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|tag| tag.to_str().ok())
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned);
+        Ok(ConditionalGet::Modified {
+            value: read(response)?,
+            etag,
+        })
+    })
+}
+
 // The status query is the only read carried by POST that may be replayed here.
 fn send_read_with_retry<T>(
     builder: RequestBuilder,
@@ -961,6 +996,78 @@ mod tests {
             "https://example.org/api/app/version"
         );
         assert!(!request.headers().contains_key("authorization"));
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_get_revalidates_without_decoding_a_304() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("http://{}/test", listener.local_addr()?);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            for (expected, status, headers, body) in [
+                (None, "200 OK", "ETag: W/\"v1\"\r\n", "first"),
+                (Some("W/\"v1\""), "503 Service Unavailable", "", ""),
+                (Some("W/\"v1\""), "304 Not Modified", "", ""),
+                (None, "200 OK", "", "second"),
+            ] {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut validator = None;
+                for line in BufReader::new(&socket).lines() {
+                    let line = line?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("if-none-match")
+                    {
+                        validator = Some(value.trim().to_owned());
+                    }
+                }
+                assert_eq!(validator.as_deref(), expected);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+            Ok(())
+        });
+        let first = send_get_conditional(client.get(&url), None, |r| Ok(r.text()?))?;
+        let ConditionalGet::Modified { value, etag } = first else {
+            panic!("missing initial response");
+        };
+        assert_eq!(value, "first");
+        assert_eq!(etag.as_deref(), Some("W/\"v1\""));
+        let hit = send_get_conditional(client.get(&url), etag.as_deref(), |_| -> Result<()> {
+            panic!("unexpected decoder call");
+        })?;
+        assert_eq!(hit, ConditionalGet::NotModified);
+        let next = send_get_conditional(client.get(&url), Some("  "), |r| Ok(r.text()?))?;
+        assert_eq!(
+            next,
+            ConditionalGet::Modified {
+                value: "second".to_owned(),
+                etag: None
+            }
+        );
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn conditional_get_rejects_unsafe_requests_before_io() -> Result<()> {
+        let client = Client::builder().no_proxy().build()?;
+        let url = "http://127.0.0.1:0/test";
+        for request in [client.post(url), client.get(url).body("body")] {
+            assert!(send_get_conditional(request, None, |_| Ok(())).is_err());
+        }
         Ok(())
     }
 

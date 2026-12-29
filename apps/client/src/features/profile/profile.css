@@ -163,6 +163,12 @@
   font-variant-numeric: tabular-nums;
   white-space: normal;
 }
+.profile-pill[data-tone="sync"] {
+  align-self: center;
+  padding: 2px 7px;
+  background: var(--bg-whisper);
+  color: var(--ink-secondary);
+}
 .profile-sync-conflict {
   max-width: 100%;
   padding: 2px 7px;
@@ -694,6 +700,133 @@
   color: var(--zone-salon-ink, var(--ink-primary));
   flex-shrink: 0;
 }
+.ps-sync-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border-hair);
+  border-radius: 5px;
+  background: var(--bg-whisper);
+}
+.ps-sync-tabs button {
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 4px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  cursor: pointer;
+}
+.ps-sync-tabs button:is([aria-selected="true"], [aria-pressed="true"]) {
+  background: var(--bg-sheet);
+  border-color: var(--border-control);
+  color: var(--ink-primary);
+}
+.ps-sync-tabs button:focus-visible {
+  outline: 2px solid var(--accent-vermilion-ink);
+  outline-offset: 1px;
+}
+
+.ps-sync-progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0 solid;
+  outline: 1px solid var(--border-hair);
+  border-radius: 3px;
+  overflow: clip;
+  background-color: var(--bg-whisper);
+  color: var(--accent-vermilion);
+}
+.ps-sync-progress::-webkit-progress-bar {
+  background: transparent;
+}
+.ps-sync-progress::-webkit-progress-value {
+  background-color: var(--accent-vermilion);
+}
+.ps-sync-progress::-moz-progress-bar {
+  background-color: var(--accent-vermilion);
+}
+.ps-sync-progress:indeterminate {
+  background-image: linear-gradient(var(--accent-vermilion), var(--accent-vermilion));
+  background-size: 32% 100%;
+  background-repeat: no-repeat;
+  animation: ps-sync-sweep 2s ease-in-out infinite alternate;
+}
+.ps-sync-progress:indeterminate::-moz-progress-bar {
+  background: transparent;
+}
+@keyframes ps-sync-sweep {
+  from {
+    background-position: left center;
+  }
+  to {
+    background-position: right center;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ps-sync-progress:indeterminate {
+    animation-duration: 10s;
+  }
+}
+
+.ps-sync-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.ps-sync-metrics-grid > * {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border-hair);
+  border-radius: 2px;
+  background: var(--bg-sheet);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.ps-sync-metrics-grid :is(dd, strong) {
+  display: block;
+  margin: 3px 0 0;
+  color: var(--ink-primary);
+  font-size: 16px;
+  font-weight: 500;
+}
+@media (min-width: 640px) {
+  .ps-sync-metrics-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.ps-sync-batch-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 4px 10px;
+  border-block: 1px solid var(--border-hair);
+  background: var(--bg-sheet);
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+.ps-sync-batch-bar button {
+  min-height: 44px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .profile-presets {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

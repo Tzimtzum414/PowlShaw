@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
 import { getClientPort, isTauriRuntime, useBackHandler } from "@/ports/client-port";
 import type {
   ByosBookSyncItem,
+  ByosCloudAudit,
   ByosContentInventory,
   ByosOmissionReason,
   ByosStatus,
+  ByosSyncHistoryEntry,
   ByosSyncPolicy,
+  ByosSyncProgress,
   SyncConflictItem,
 } from "@/ports/types";
 import type { ProfileDashboardViewProps } from "./ProfileDashboardView";
 import {
+  Choices,
   formatBytes,
   formatTime,
   ProfileRow,
@@ -36,6 +40,10 @@ import {
 } from "./cloudPresets";
 import { conflictPreview, normalizeSyncTime } from "./conflictPreview";
 import { wordDiff, type TextRun } from "./wordDiff";
+import { SyncProgressPanel } from "./SyncProgressPanel";
+import { CloudStoragePanel } from "./CloudStoragePanel";
+import { SyncHistoryPanel } from "./SyncHistoryPanel";
+import { BatchConflictBar } from "./BatchConflictBar";
 
 type Props = Pick<
   ProfileDashboardViewProps,
@@ -56,6 +64,7 @@ type Props = Pick<
   | "onDeleteByosCloudBook"
   | "isDark"
 > & {
+  onSyncStatusChange?: (status: ByosStatus) => void;
   onClose: () => void;
   action: ReturnType<typeof useProfileAction>;
   driveExchange: DriveExchange | null;
@@ -151,329 +160,476 @@ function bookSyncStateLabel(item: ByosBookSyncItem): string {
   }
 }
 
-type BookInventoryFilter = "all" | "attention" | "synced" | "excluded";
+const tabs = [
+  ["policy", "同步与策略"],
+  ["books", "原书管理"],
+  ["storage", "空间与记录"],
+] as const;
+type SyncTab = (typeof tabs)[number][0];
+type PolicyPatch = Partial<ByosSyncPolicy> & { autoSyncOnLaunch?: boolean };
+type BatchAction = "include" | "exclude" | "delete_cloud";
 
-function SyncContentManager({
-  byos,
-  auto,
-  busy,
-  inventory,
-  loading,
-  error,
-  onReload,
-  onUpdatePolicy,
-  onDeleteCloudBook,
-  onTriggerSync,
+function SyncTabs({
+  active,
+  onChange,
+  attentionCount,
+  children,
 }: {
-  byos: Props["byos"];
-  auto: ReturnType<typeof useAutoSync>;
-  busy: boolean;
-  inventory: ByosContentInventory | null;
-  loading: boolean;
-  error: string;
-  onReload: () => void;
-  onUpdatePolicy: (
-    patch: Partial<ByosSyncPolicy> & { autoSyncOnLaunch?: boolean },
-  ) => Promise<void>;
-  onDeleteCloudBook: (bookId: string) => Promise<void>;
-  onTriggerSync: () => void;
+  active: SyncTab;
+  onChange: (tab: SyncTab) => void;
+  attentionCount: number;
+  children: ReactNode;
 }) {
-  const [filter, setFilter] = useState<BookInventoryFilter>("all");
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [bookBusyId, setBookBusyId] = useState<string | null>(null);
-  const [policyBusy, setPolicyBusy] = useState(false);
+  const id = useId();
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      <div
+        role="tablist"
+        aria-label="云同步管理"
+        className="flex min-w-0 rounded-[var(--ps-radius-control)] bg-[var(--bg-whisper)] p-1"
+      >
+        {tabs.map(([key, label], index) => (
+          <button
+            type="button"
+            key={key}
+            role="tab"
+            id={`${id}-tab-${key}`}
+            aria-controls={`${id}-panel-${key}`}
+            aria-selected={active === key}
+            tabIndex={active === key ? 0 : -1}
+            className="ps-ui-label flex min-h-[44px] min-w-[44px] flex-auto flex-wrap items-center justify-center gap-x-1 rounded-[var(--ps-radius-control)] border-0 bg-transparent px-0.5 text-[13px] text-[var(--ink-secondary)] aria-selected:bg-[var(--bg-sheet)] aria-selected:font-semibold aria-selected:text-[var(--ink-primary)]"
+            onClick={() => onChange(key)}
+            onKeyDown={(event) => {
+              const positions: Record<string, number> = {
+                ArrowLeft: (index + tabs.length - 1) % tabs.length,
+                ArrowRight: (index + 1) % tabs.length,
+                Home: 0,
+                End: tabs.length - 1,
+              };
+              const next = positions[event.key];
+              if (next === undefined) return;
+              const tab = tabs[next];
+              if (!tab) return;
+              event.preventDefault();
+              onChange(tab[0]);
+              document.getElementById(`${id}-tab-${tab[0]}`)?.focus();
+            }}
+          >
+            <span className="min-w-0 whitespace-normal">{label}</span>
+            {key === "books" && attentionCount > 0 && (
+              <span className="ps-tabular text-[12px] text-[var(--accent-vermilion-ink)]">
+                <span aria-hidden="true">{attentionCount > 99 ? "99+" : attentionCount}</span>
+                <span className="sr-only">有 {attentionCount} 本需处理</span>
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+      {tabs.map(([key]) => (
+        <div
+          key={key}
+          role="tabpanel"
+          className="min-w-0 [overflow-wrap:anywhere]"
+          id={`${id}-panel-${key}`}
+          aria-labelledby={`${id}-tab-${key}`}
+          hidden={key !== active}
+        >
+          {key === active && children}
+        </div>
+      ))}
+    </div>
+  );
+}
 
-  const policy: ByosSyncPolicy = inventory?.policy ??
-    byos.syncPolicy ?? {
-      ...DEFAULT_SYNC_POLICY,
-      syncBookFiles: byos.syncBookFiles,
-    };
-  const counts = inventory?.counts;
-  const books = inventory?.books ?? [];
-  const attentionCount = books.filter(
-    (b) => b.state === "error" || b.state === "pending_upload" || b.state === "pending_download",
-  ).length;
-  const filteredBooks = books.filter((item) => {
-    if (filter === "attention") {
-      return (
-        item.state === "error" ||
-        item.state === "pending_upload" ||
-        item.state === "pending_download"
-      );
-    }
-    if (filter === "synced") return item.state === "synced";
-    if (filter === "excluded") return item.state === "excluded";
-    return true;
-  });
+const categories = [
+  ["syncBookFiles", "原书文件"],
+  ["syncReadingData", "阅读进度与书架分组"],
+  ["syncNotes", "划线、笔记与书签"],
+  ["syncPreferences", "阅读排版偏好"],
+] as const;
+const modes = [
+  ["off", "关闭"],
+  ["launch", "仅启动时"],
+  ["smart", "智能自动"],
+] as const;
+const lanes = [
+  ["1", "1 路"],
+  ["2", "2 路"],
+  ["3", "3 路"],
+  ["4", "4 路"],
+] as const;
 
-  const [mutationError, setMutationError] = useState("");
-  const mutating = busy || policyBusy || bookBusyId !== null;
-  const inventoryReady = Boolean(inventory) && !loading;
+function SyncPolicySettings({
+  policy,
+  autoOnLaunch,
+  disabled,
+  onUpdate,
+}: {
+  policy: ByosSyncPolicy;
+  autoOnLaunch: boolean;
+  disabled: boolean;
+  onUpdate: (patch: PolicyPatch) => void;
+}) {
+  const mode = policy.autoSyncMode ?? (autoOnLaunch ? "launch" : "off");
+  const concurrency = lanes.find(([key]) => Number(key) === policy.syncConcurrency)?.[0] ?? "2";
+  return (
+    <div className="flex min-w-0 flex-col gap-5 [&_.profile-choices]:flex [&_.profile-choices]:w-full [&_.profile-choices]:flex-wrap [&_.profile-choices_button]:flex-1 [&_.profile-choices_button]:whitespace-normal">
+      <div className="divide-y divide-[var(--border-hair)]">
+        {categories.map(([key, label]) => (
+          <WarmSwitch
+            key={key}
+            className="min-h-[44px] py-2"
+            label={label}
+            checked={policy[key]}
+            disabled={disabled}
+            onCheckedChange={(checked) => onUpdate({ [key]: checked })}
+          />
+        ))}
+      </div>
+      <div className="flex flex-col gap-2">
+        <h3 className="ps-display-title m-0 text-[15px]">自动同步</h3>
+        <Choices
+          label="自动同步"
+          options={modes}
+          value={mode}
+          disabled={disabled}
+          onChange={(autoSyncMode) =>
+            onUpdate({ autoSyncMode, autoSyncOnLaunch: autoSyncMode !== "off" })
+          }
+        />
+        <p className="profile-hint m-0">智能自动会在启动应用及结束阅读后自动同步</p>
+      </div>
+      <div className="flex flex-col gap-2">
+        <h3 className="ps-display-title m-0 text-[15px]">并行传输</h3>
+        <Choices
+          label="并行传输"
+          options={lanes}
+          value={concurrency}
+          disabled={disabled}
+          onChange={(value) => onUpdate({ syncConcurrency: Number(value) })}
+        />
+        <p className="profile-hint m-0">大文件分块并行传输，弱网可调低至 1–2 路</p>
+      </div>
+    </div>
+  );
+}
 
-  async function patchPolicy(patch: Partial<ByosSyncPolicy> & { autoSyncOnLaunch?: boolean }) {
-    if (mutating || !inventoryReady) return;
-    setPolicyBusy(true);
-    setMutationError("");
-    try {
-      await onUpdatePolicy(patch);
-    } catch {
-      setMutationError("同步设置更新失败，已保留原状态，请重试。");
-      onReload();
-    } finally {
-      setPolicyBusy(false);
-    }
+const filters = [
+  ["all", "全部"],
+  ["attention", "需处理"],
+  ["synced", "已同步"],
+  ["pending", "待处理"],
+  ["excluded", "已排除"],
+] as const;
+type BookFilter = (typeof filters)[number][0];
+type BookView = { query: string; filter: BookFilter };
+
+function bookFilter(item: ByosBookSyncItem): BookFilter {
+  if (item.state === "error") return "attention";
+  if (item.state === "pending_upload" || item.state === "pending_download") return "pending";
+  return item.state;
+}
+
+function filterBooks(books: readonly ByosBookSyncItem[], filter: BookFilter, search: string) {
+  const query = search.trim().toLowerCase();
+  return books.filter(
+    (item) =>
+      (filter === "all" || bookFilter(item) === filter) &&
+      (!query ||
+        item.title.toLowerCase().includes(query) ||
+        item.author.toLowerCase().includes(query)),
+  );
+}
+
+const linkClass = "profile-link min-h-[44px] min-w-[44px] text-[13px]";
+
+function ClearOriginals({
+  count,
+  busy,
+  confirming,
+  onConfirm,
+  onCancel,
+  onClear,
+}: {
+  count: number;
+  busy: boolean;
+  confirming: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+  onClear: () => void;
+}) {
+  return confirming ? (
+    <div className="flex w-full flex-wrap items-center justify-end gap-x-3">
+      <span className="profile-hint mr-auto">仅清除 {count} 本云端原书，保留本机书籍。</span>
+      <button type="button" className={linkClass} disabled={busy} onClick={onCancel}>
+        取消
+      </button>
+      <button
+        type="button"
+        className={`${linkClass} text-[var(--accent-vermilion-ink)]`}
+        disabled={busy || !count}
+        onClick={onClear}
+      >
+        确认清除
+      </button>
+    </div>
+  ) : (
+    <button type="button" className={linkClass} disabled={busy || !count} onClick={onConfirm}>
+      清除云端原书
+    </button>
+  );
+}
+
+function BookManager({
+  inventory,
+  view: { query, filter },
+  onViewChange,
+  busy,
+  canBatch,
+  canSyncBook,
+  onRefresh,
+  onUpdate,
+  onSync,
+  onDelete,
+  onBatch,
+}: {
+  inventory: ByosContentInventory;
+  view: BookView;
+  onViewChange: (view: BookView) => void;
+  busy: boolean;
+  canBatch: boolean;
+  canSyncBook: boolean;
+  onRefresh: () => void;
+  onUpdate: (patch: PolicyPatch) => void;
+  onSync: (item: ByosBookSyncItem) => void;
+  onDelete: (bookId: string) => void;
+  onBatch: (ids: string[], action: BatchAction) => Promise<boolean>;
+}) {
+  const { books, policy } = inventory;
+  const [batch, setBatch] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [confirm, setConfirm] = useState<{
+    inventory: ByosContentInventory;
+    bookId: string | null;
+  } | null>(null);
+  const visible = useMemo(() => filterBooks(books, filter, query), [books, filter, query]);
+  const chosen = visible.filter((book) => selected.has(book.bookId));
+  const remote = chosen.filter((book) => book.remoteStored);
+  const allSelected = visible.length > 0 && chosen.length === visible.length;
+
+  function select(ids: string[]) {
+    setConfirm(null);
+    setSelected(new Set(ids));
   }
 
-  async function toggleBookOriginal(book: ByosBookSyncItem, include: boolean) {
-    if (mutating || !inventoryReady) return;
-    setBookBusyId(book.bookId);
-    setMutationError("");
-    try {
-      const excluded = new Set(policy.excludedBookIds);
-      if (include) excluded.delete(book.bookId);
-      else excluded.add(book.bookId);
-      await onUpdatePolicy({ excludedBookIds: [...excluded] });
-    } catch {
-      setMutationError("更新单本同步设置失败，请重试。");
-      onReload();
-    } finally {
-      setBookBusyId(null);
-    }
+  async function applyBatch(action: BatchAction) {
+    const targets = action === "delete_cloud" ? remote : chosen;
+    if (busy || !targets.length) return;
+    setConfirm(null);
+    if (
+      await onBatch(
+        targets.map((book) => book.bookId),
+        action,
+      )
+    )
+      select([]);
   }
 
-  async function deleteCloudBook(bookId: string) {
-    if (mutating) return;
-    setBookBusyId(bookId);
-    setMutationError("");
-    try {
-      await onDeleteCloudBook(bookId);
-      setConfirmDeleteId(null);
-    } catch {
-      setMutationError("清除云端原书失败，请稍后重试。");
-      onReload();
-    } finally {
-      setBookBusyId(null);
-    }
+  function toggleOriginal(bookId: string, include: boolean) {
+    const excluded = new Set(policy.excludedBookIds);
+    if (include) excluded.delete(bookId);
+    else excluded.add(bookId);
+    setConfirm(null);
+    onUpdate({ excludedBookIds: [...excluded] });
+  }
+
+  function clearButton(bookId: string | null) {
+    return (
+      <ClearOriginals
+        count={bookId === null ? remote.length : 1}
+        busy={busy}
+        confirming={confirm?.inventory === inventory && confirm.bookId === bookId}
+        onConfirm={() => setConfirm({ inventory, bookId })}
+        onCancel={() => setConfirm(null)}
+        onClear={() => {
+          setConfirm(null);
+          if (bookId === null) void applyBatch("delete_cloud");
+          else onDelete(bookId);
+        }}
+      />
+    );
   }
 
   return (
-    <section
-      aria-label="同步内容管理"
-      className="flex flex-col gap-4 border-t border-[var(--border-hair)] pt-4"
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <h3 className="ps-display-title m-0 text-[17px] text-[var(--ink-primary)]">
-            同步内容管理
-          </h3>
-          <p className="profile-hint mt-0.5">
-            默认同步全部内容与原书文件，你可以按分类或单本书精细控制。
-          </p>
-        </div>
+    <div className="flex min-w-0 flex-col gap-2">
+      <input
+        type="search"
+        aria-label="按书名或作者筛选"
+        placeholder="按书名或作者筛选"
+        className="box-border min-h-[44px] w-full rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[16px] text-[var(--ink-primary)]"
+        value={query}
+        onChange={(event) => {
+          onViewChange({ query: event.currentTarget.value, filter });
+          select([]);
+        }}
+      />
+      <div className="flex flex-wrap gap-1" role="group" aria-label="筛选原书状态">
+        {filters.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={filter === key}
+            className="ps-ui-label min-h-[44px] min-w-[44px] flex-auto rounded-[var(--ps-radius-control)] border-0 bg-transparent px-1 text-[13px] text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:font-semibold aria-pressed:text-[var(--ink-primary)]"
+            onClick={() => {
+              if (key === filter) return;
+              onViewChange({ query, filter: key });
+              select([]);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-x-3">
+        <span className="profile-hint mr-auto" role="status">
+          {batch ? `已选 ${chosen.length} 本` : `共 ${visible.length} 本`}
+        </span>
+        <button type="button" className={linkClass} disabled={busy} onClick={onRefresh}>
+          刷新清单
+        </button>
         <button
           type="button"
-          className="profile-link shrink-0"
-          disabled={loading || busy}
-          onClick={onReload}
+          className={linkClass}
+          disabled={busy || !canBatch || !books.length}
+          aria-pressed={batch}
+          onClick={() => {
+            select([]);
+            setBatch(!batch);
+          }}
         >
-          {loading ? "读取中…" : "刷新清单"}
+          {batch ? "退出批量" : "批量管理"}
         </button>
       </div>
-
-      {/* Layer 1: Sync categories */}
-      <div className="rounded-[var(--ps-radius-card)] border border-[var(--border-hair)] bg-[var(--bg-whisper)]/35 px-3.5 py-1">
-        <WarmSwitch
-          className="border-b border-[var(--border-hair)] py-1.5"
-          label="原书文件"
-          description={
-            counts
-              ? `已同步 ${counts.syncedOriginals} 本 · 待处理 ${counts.pendingOriginals + counts.errorOriginals} 本 · 已排除 ${counts.excludedOriginals} 本`
-              : "同步导入的本地电子书原文件（支持单本控制）"
-          }
-          checked={policy.syncBookFiles}
-          disabled={mutating || !inventoryReady}
-          onCheckedChange={(syncBookFiles) => void patchPolicy({ syncBookFiles })}
-        />
-        <WarmSwitch
-          className="border-b border-[var(--border-hair)] py-1.5"
-          label="阅读进度与书架分组"
-          description={
-            counts
-              ? `${counts.books} 本本地书 · ${counts.groups} 个分组`
-              : "书籍记录、阅读位置与书架分类"
-          }
-          checked={policy.syncReadingData}
-          disabled={mutating || !inventoryReady}
-          onCheckedChange={(syncReadingData) => void patchPolicy({ syncReadingData })}
-        />
-        <WarmSwitch
-          className="border-b border-[var(--border-hair)] py-1.5"
-          label="划线、笔记与书签"
-          description={
-            counts
-              ? `${counts.marks} 条划线/笔记 · ${counts.bookmarks} 个书签`
-              : "个人划线与书摘笔记"
-          }
-          checked={policy.syncNotes}
-          disabled={mutating || !inventoryReady}
-          onCheckedChange={(syncNotes) => void patchPolicy({ syncNotes })}
-        />
-        <WarmSwitch
-          className="border-b border-[var(--border-hair)] py-1.5"
-          label="阅读排版偏好"
-          description="字体、字号、纸色与翻页习惯"
-          checked={policy.syncPreferences}
-          disabled={mutating || !inventoryReady}
-          onCheckedChange={(syncPreferences) => void patchPolicy({ syncPreferences })}
-        />
-        <WarmSwitch
-          className="py-1.5"
-          label="打开应用自动同步"
-          description="启动应用时自动拉取并上传最新变动"
-          checked={auto.checked}
-          disabled={mutating || auto.pending}
-          onCheckedChange={(next) => void auto.toggle(next)}
-        />
-      </div>
-
-      {/* Layer 2: Per-book original file manifest */}
-      <div className="flex flex-col gap-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="ps-ui-label m-0 text-[13px] text-[var(--ink-secondary)]">
-            本地书籍原文件（{books.length}）
-          </h4>
-          {books.length > 0 && (
-            <div className="flex flex-wrap gap-1" role="group" aria-label="筛选书籍同步状态">
-              {(
-                [
-                  ["all", `全部 ${books.length}`],
-                  ["attention", `需处理 ${attentionCount}`],
-                  ["synced", `已同步 ${counts?.syncedOriginals ?? 0}`],
-                  ["excluded", `已排除 ${counts?.excludedOriginals ?? 0}`],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={filter === key}
-                  className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border border-transparent bg-transparent px-2.5 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] aria-pressed:border-[var(--border-control)] aria-pressed:bg-[var(--bg-sheet)] aria-pressed:text-[var(--ink-primary)]"
-                  onClick={() => setFilter(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
+      {!policy.syncBookFiles && (
+        <p className="profile-hint m-0">在「同步与策略」开启原书文件后，即可同步原书。</p>
+      )}
+      {batch && (
+        <div
+          role="group"
+          aria-label="批量管理原书"
+          className="flex flex-wrap items-center justify-between gap-x-3 rounded-[var(--ps-radius-control)] bg-[var(--bg-whisper)] px-3 py-1"
+        >
+          <button
+            type="button"
+            className={linkClass}
+            disabled={busy || !visible.length}
+            onClick={() => select(allSelected ? [] : visible.map((book) => book.bookId))}
+          >
+            {allSelected ? "取消全选" : "全选当前"}
+          </button>
+          <button
+            type="button"
+            className={linkClass}
+            disabled={busy || !chosen.length || !policy.syncBookFiles}
+            onClick={() => void applyBatch("include")}
+          >
+            纳入同步
+          </button>
+          <button
+            type="button"
+            className={linkClass}
+            disabled={busy || !chosen.length || !policy.syncBookFiles}
+            onClick={() => void applyBatch("exclude")}
+          >
+            仅同步进度
+          </button>
+          {clearButton(null)}
         </div>
-
-        {(mutationError || error) && (
-          <p role="alert" className="profile-status" data-state="error">
-            {mutationError || error}
-          </p>
-        )}
-
-        {loading && !inventory ? (
-          <p role="status" className="profile-hint">
-            正在读取本地书库与同步状态…
-          </p>
-        ) : !books.length ? (
-          <p className="profile-hint">当前书架暂无本地电子书，导入书籍后可在此逐本管理云端同步。</p>
-        ) : !filteredBooks.length ? (
-          <p className="profile-hint">当前筛选下没有书籍。</p>
-        ) : (
-          <div className="divide-y divide-[var(--border-hair)] rounded-[var(--ps-radius-card)] border border-[var(--border-hair)] bg-[var(--bg-sheet)]">
-            {filteredBooks.map((item) => {
-              const rowBusy = mutating;
-              const isError = item.state === "error";
-              return (
-                <div key={item.bookId} className="flex flex-col gap-2 px-3.5 py-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <p className="ps-display-title m-0 truncate text-[15px] text-[var(--ink-primary)]">
-                        {item.title}
-                      </p>
-                      <p className="ps-ui-label mt-1 mb-0 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-[var(--ink-muted)]">
-                        {item.author && <span className="truncate">{item.author}</span>}
-                        <span>{item.format}</span>
-                        {item.fileSizeBytes > 0 && (
-                          <span className="ps-tabular">{formatBytes(item.fileSizeBytes)}</span>
-                        )}
-                        <span>{item.storageMode === "link" ? "关联原文件" : "本机副本"}</span>
-                      </p>
-                      <p
-                        className={`ps-ui-label mt-1 mb-0 text-[12px] ${
-                          isError
-                            ? "text-[var(--accent-vermilion-ink)]"
-                            : item.state === "synced"
-                              ? "text-[var(--zone-salon-ink)]"
-                              : "text-[var(--ink-secondary)]"
-                        }`}
-                      >
-                        {bookSyncStateLabel(item)}
-                      </p>
-                    </div>
-                    <WarmSwitch
-                      checked={policy.syncBookFiles && item.includeOriginal}
-                      disabled={rowBusy || !policy.syncBookFiles}
-                      onCheckedChange={(checked) => void toggleBookOriginal(item, checked)}
-                    />
-                  </div>
-                  {(item.remoteStored || isError || item.state === "pending_upload") && (
-                    <div className="flex flex-wrap items-center justify-end gap-3">
-                      {(isError || item.state === "pending_upload") &&
-                        policy.syncBookFiles &&
-                        item.includeOriginal && (
-                          <button
-                            type="button"
-                            className="profile-link text-[12px]"
-                            disabled={rowBusy}
-                            onClick={onTriggerSync}
-                          >
-                            重新同步
-                          </button>
-                        )}
-                      {item.remoteStored &&
-                        (confirmDeleteId === item.bookId ? (
-                          <span className="flex items-center gap-2">
-                            <span className="ps-ui-label text-[12px] text-[var(--ink-secondary)]">
-                              仅删云端副本，保留本机书籍
-                            </span>
-                            <button
-                              type="button"
-                              className="profile-link text-[12px] text-[var(--accent-vermilion-ink)]"
-                              disabled={rowBusy}
-                              onClick={() => void deleteCloudBook(item.bookId)}
-                            >
-                              确认清除
-                            </button>
-                            <button
-                              type="button"
-                              className="profile-link text-[12px]"
-                              disabled={rowBusy}
-                              onClick={() => setConfirmDeleteId(null)}
-                            >
-                              取消
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="profile-link text-[12px]"
-                            disabled={rowBusy}
-                            onClick={() => setConfirmDeleteId(item.bookId)}
-                          >
-                            清除云端原书
-                          </button>
-                        ))}
-                    </div>
-                  )}
+      )}
+      {!visible.length && (
+        <p className="profile-hint py-4 text-center">
+          {books.length ? "没有符合条件的书籍。" : "导入本地书籍后，可在这里管理原书。"}
+        </p>
+      )}
+      <div className="divide-y divide-[var(--border-hair)]">
+        {visible.map((item) => {
+          const included = policy.syncBookFiles && item.includeOriginal;
+          const checked = selected.has(item.bookId);
+          return (
+            <article key={item.bookId} className="py-3">
+              <div className="flex items-start gap-3">
+                {batch && (
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-label={`选择《${item.title}》`}
+                    aria-checked={checked}
+                    className="flex size-[44px] shrink-0 items-center justify-center border-0 bg-transparent"
+                    disabled={busy}
+                    onClick={() => {
+                      const next = new Set(selected);
+                      if (checked) next.delete(item.bookId);
+                      else next.add(item.bookId);
+                      select([...next]);
+                    }}
+                  >
+                    <span className="flex size-5 items-center justify-center rounded border border-[var(--border-control)] text-[var(--ink-primary)]">
+                      {checked && <Icon name="check" size={16} />}
+                    </span>
+                  </button>
+                )}
+                <div className="min-w-0 flex-1">
+                  <h3 className="ps-display-title m-0 truncate text-[15px]">{item.title}</h3>
+                  <p className="profile-hint mt-1 mb-0 break-words">
+                    {[
+                      item.author,
+                      item.format,
+                      item.fileSizeBytes > 0 && formatBytes(item.fileSizeBytes),
+                      item.storageMode === "link" ? "关联原文件" : "本机副本",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                  <p
+                    className="profile-hint mt-1 mb-0"
+                    style={
+                      item.state === "error" ? { color: "var(--accent-vermilion-ink)" } : undefined
+                    }
+                  >
+                    {bookSyncStateLabel(item)}
+                  </p>
                 </div>
-              );
-            })}
-          </div>
-        )}
+                {!batch && (
+                  <WarmSwitch
+                    className="min-h-[44px] shrink-0"
+                    label="同步原书"
+                    checked={included}
+                    disabled={busy || !policy.syncBookFiles}
+                    onCheckedChange={(next) => toggleOriginal(item.bookId, next)}
+                  />
+                )}
+              </div>
+              {!batch && (
+                <div className="flex flex-wrap items-center justify-end gap-x-4">
+                  <button
+                    type="button"
+                    className={linkClass}
+                    disabled={busy || !included || !canSyncBook}
+                    onClick={() => {
+                      setConfirm(null);
+                      onSync(item);
+                    }}
+                  >
+                    立即同步
+                  </button>
+                  {item.remoteStored && clearButton(item.bookId)}
+                </div>
+              )}
+            </article>
+          );
+        })}
       </div>
-    </section>
+    </div>
   );
 }
 
@@ -655,7 +811,7 @@ function CloudForm({
           typeof latencyMs === "number" && Number.isFinite(latencyMs) && latencyMs >= 0
             ? latencyMs
             : performance.now() - started;
-        setResult({ ok, message: `${ok ? "连接成功" : fallback}（${Math.round(elapsed)} ms）` });
+        setResult({ ok, message: `${ok ? "连接成功" : fallback}（${Math.round(elapsed)} 毫秒）` });
       } else {
         const saved = await action.run(
           "正在保存配置…",
@@ -671,7 +827,7 @@ function CloudForm({
         if (saved) form.reset();
       }
     } catch {
-      const timing = mode === "test" ? `（${Math.round(performance.now() - started)} ms）` : "";
+      const timing = mode === "test" ? `（${Math.round(performance.now() - started)} 毫秒）` : "";
       setResult({ ok: false, message: fallback + timing });
     } finally {
       inFlight.current = false;
@@ -713,7 +869,7 @@ function CloudForm({
           </label>
         )}
         <label className="profile-field">
-          {nut ? "坚果云邮箱" : s3 ? "Access Key ID" : "用户名"}
+          {nut ? "坚果云邮箱" : s3 ? "访问密钥编号" : "用户名"}
           <input
             name="account"
             type={nut ? "email" : "text"}
@@ -724,7 +880,7 @@ function CloudForm({
           />
         </label>
         <label className="profile-field">
-          {nut ? "应用密码" : s3 ? "Secret Key" : "密码"}
+          {nut ? "应用密码" : s3 ? "访问密钥内容" : "密码"}
           <input
             name="secret"
             type="password"
@@ -1092,9 +1248,115 @@ function GoogleDriveConnectPanel({
   );
 }
 
+function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | null) {
+  const [entries, setEntries] = useState<readonly ByosSyncHistoryEntry[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [audit, setAudit] = useState<ByosCloudAudit | null>(null);
+  const [operation, setOperation] = useState<"audit" | "prune" | null>(null);
+  const [error, setError] = useState("");
+  const request = useRef(0);
+  const working = useRef(false);
+
+  const refresh = useCallback(async () => {
+    const id = ++request.current;
+    setLoading(true);
+    setHistoryError("");
+    try {
+      const result = await port.listByosHistory?.();
+      if (id !== request.current) return;
+      if (!result) throw new Error();
+      setEntries(result.entries);
+      // A history snapshot can predate an audit started while it was loading.
+      setAudit((current) => current ?? result.lastAudit);
+    } catch {
+      if (id === request.current) setHistoryError("未能读取同步记录，请刷新重试。");
+    } finally {
+      if (id === request.current) setLoading(false);
+    }
+  }, [port]);
+
+  useEffect(() => {
+    if (tab === "storage") void refresh();
+    if (!tab) {
+      // A newly configured drive must never inherit the previous drive's records.
+      request.current++;
+      setEntries(null);
+      setAudit(null);
+      setError("");
+      setHistoryError("");
+      setLoading(false);
+    }
+  }, [tab, refresh]);
+
+  async function manageSpace(kind: "audit" | "prune") {
+    if (working.current) return;
+    working.current = true;
+    setOperation(kind);
+    setError("");
+    try {
+      const next =
+        kind === "audit" ? await port.auditByosCloud?.() : (await port.pruneByosOrphans?.())?.audit;
+      if (!next) throw new Error();
+      setAudit(next);
+    } catch {
+      setError(
+        kind === "audit" ? "未能检查云端空间，请重试。" : "清理未完成，请重新检查云端空间。",
+      );
+    } finally {
+      working.current = false;
+      setOperation(null);
+      if (kind === "prune") void refresh();
+    }
+  }
+
+  return { entries, loading, historyError, refresh, audit, operation, error, manageSpace };
+}
+
+function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["onListByosContent"]) {
+  const [inventory, setInventory] = useState<ByosContentInventory | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef(0);
+
+  const replace = useCallback((next: ByosContentInventory) => {
+    request.current++;
+    setInventory(next);
+    setError("");
+    setLoading(false);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    const id = ++request.current;
+    setLoading(true);
+    setError("");
+    try {
+      const next = await (list ? list() : getClientPort().listByosContent());
+      if (id === request.current) replace(next);
+    } catch {
+      if (id === request.current) {
+        setInventory(null);
+        setError("未能读取同步清单，请刷新重试。");
+        setLoading(false);
+      }
+    }
+  }, [list, replace]);
+
+  useEffect(() => {
+    if (enabled) void refresh();
+    else setInventory(null);
+    return () => {
+      request.current++;
+    };
+  }, [enabled, byos.provider, byos.endpointLabel, byos.lastSyncAt, byos.syncBookFiles, refresh]);
+
+  return { inventory, loading, error, refresh, replace };
+}
+
 export function ByosSyncSheet(props: Props) {
   const {
-    byos,
+    action,
+    setSyncing,
     onConfigureByos,
     onTriggerByosSync,
     onDisconnectByos,
@@ -1102,17 +1364,30 @@ export function ByosSyncSheet(props: Props) {
     onClose,
     isDark,
   } = props;
+  const port = getClientPort();
+  // Some hosts publish the new status later, or only handle full syncs.
+  const [updated, setUpdated] = useState<{ source: Props["byos"]; status: ByosStatus } | null>(
+    null,
+  );
+  const byos = updated?.source === props.byos ? updated.status : props.byos;
+  function publish(status: ByosStatus) {
+    setUpdated({ source: props.byos, status });
+    props.onSyncStatusChange?.(status);
+  }
+
   const [selectedPreset, setPreset] = useState<CloudPreset>(() =>
     props.driveExchange ? "gdrive" : currentPreset(byos),
   );
   const [selected, setSelected] = useState<string | null>(null);
   const [configuring, setConfiguring] = useState(false);
   const [disconnect, setDisconnect] = useState(false);
-  const [inventory, setInventory] = useState<ByosContentInventory | null>(null);
-  const [inventoryLoading, setInventoryLoading] = useState(false);
-  const [inventoryError, setInventoryError] = useState("");
-  const { action, syncing, setSyncing } = props;
-  const auto = useAutoSync(props);
+  const [tab, setTab] = useState<SyncTab>("policy");
+  const [bookView, setBookView] = useState<BookView>({ query: "", filter: "all" });
+  const [syncProgress, setSyncProgress] = useState<ByosSyncProgress | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState("");
+  const cancellation = useRef<{ cancelled: boolean } | null>(null);
+  const auto = useAutoSync({ ...props, byos });
   const conflicts = (Array.isArray(byos.conflicts) ? byos.conflicts : []).filter(
     (item): item is SyncConflictItem => Boolean(item && typeof item === "object"),
   );
@@ -1121,72 +1396,86 @@ export function ByosSyncSheet(props: Props) {
   const hasConflicts = conflicts.length > 0;
   const available = canSync(byos);
   const lastSyncAt = normalizeSyncTime(byos.lastSyncAt);
-  const omitted =
-    "omittedBookFiles" in byos && typeof byos.omittedBookFiles === "number"
-      ? byos.omittedBookFiles
-      : 0;
   const omittedBooks = byos.omittedBooks ?? [];
-  const loadInventory = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    setInventoryLoading(true);
-    setInventoryError("");
-    try {
-      const next = props.onListByosContent
-        ? await props.onListByosContent()
-        : await getClientPort().listByosContent();
-      setInventory(next);
-    } catch {
-      setInventoryError("未能读取同步内容清单，请重试。");
-    } finally {
-      setInventoryLoading(false);
-    }
-  }, [props.onListByosContent]);
-
-  useEffect(() => {
-    if (byos.connected && available) void loadInventory();
-  }, [byos.connected, available, byos.lastSyncAt, byos.syncBookFiles, loadInventory]);
-
-  const handleUpdatePolicy = useCallback(
-    async (patch: Partial<ByosSyncPolicy> & { autoSyncOnLaunch?: boolean }) => {
-      const base: ByosSyncPolicy = inventory?.policy ??
-        byos.syncPolicy ?? {
-          ...DEFAULT_SYNC_POLICY,
-          syncBookFiles: byos.syncBookFiles,
-        };
-      const nextPolicy = {
-        ...base,
-        ...patch,
-      };
-      if (props.onUpdateByosPolicy) {
-        await props.onUpdateByosPolicy(nextPolicy);
-      } else {
-        await getClientPort().updateByosPolicy(nextPolicy);
-      }
-      await loadInventory();
-    },
-    [
-      byos.syncBookFiles,
-      byos.syncPolicy,
-      inventory?.policy,
-      loadInventory,
-      props.onUpdateByosPolicy,
-    ],
-  );
-
-  const handleDeleteCloudBook = useCallback(
-    async (bookId: string) => {
-      const next = props.onDeleteByosCloudBook
-        ? await props.onDeleteByosCloudBook(bookId)
-        : await getClientPort().deleteByosCloudBook(bookId);
-      setInventory(next);
-    },
-    [props.onDeleteByosCloudBook],
-  );
+  const omitted = Math.max(byos.omittedBookFiles ?? 0, omittedBooks.length);
   const auth = useGoogleDriveAuth(props, () => setConfiguring(false));
   const showForm =
     !auth.exchanging &&
     !hasConflicts &&
     (!byos.connected || configuring || auth.pending || !!auth.error);
+  const connected = byos.connected && !showForm && !disconnect && !hasConflicts && !auth.exchanging;
+  const ready = connected && available && byos.available !== false && isTauriRuntime();
+  const content = useSyncInventory(ready, byos, props.onListByosContent);
+  const records = useCloudRecords(port, ready ? tab : null);
+  const { inventory } = content;
+  const policy = inventory?.policy ??
+    byos.syncPolicy ?? {
+      ...DEFAULT_SYNC_POLICY,
+      syncBookFiles: byos.syncBookFiles,
+    };
+  const attentionCount = useMemo(
+    () => inventory?.books.filter((item) => bookFilter(item) === "attention").length ?? 0,
+    [inventory],
+  );
+  const syncing =
+    props.syncing ||
+    Boolean(
+      syncProgress &&
+      syncProgress.phase !== "completed" &&
+      syncProgress.phase !== "cancelled" &&
+      syncProgress.phase !== "auditing" &&
+      syncProgress.phase !== "pruning",
+    );
+  const busy = action.busy || syncing || records.operation !== null;
+  const bookBusy = busy || content.loading || !!content.error;
+
+  useEffect(() => {
+    if (!isTauriRuntime() || byos.available === false) return;
+    return port.onByosSyncProgress?.((progress) => {
+      if (progress.phase === "cancelled" && cancellation.current) {
+        cancellation.current.cancelled = true;
+      }
+      setSyncProgress(progress);
+    });
+  }, [port, byos.available]);
+
+  useEffect(() => {
+    // The owner can settle while the sheet is closed and reopened mid-transfer.
+    if (!props.syncing) setSyncProgress(null);
+  }, [props.syncing]);
+
+  useEffect(() => {
+    if (!syncProgress || syncing || records.operation) return;
+    const timer = window.setTimeout(() => setSyncProgress(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [syncProgress, syncing, records.operation]);
+
+  async function cancelSync() {
+    if (!syncing || cancellation.current || !port.cancelByosSync) return;
+    const attempt = { cancelled: false };
+    cancellation.current = attempt;
+    setCancelling(true);
+    setCancelError("");
+    try {
+      const result = await port.cancelByosSync();
+      if (attempt !== cancellation.current) return;
+      if (!result.cancelled) throw new Error();
+      attempt.cancelled = true;
+    } catch {
+      if (attempt !== cancellation.current) return;
+      cancellation.current = null;
+      setCancelling(false);
+      setCancelError("未能取消同步，请重试。");
+    }
+  }
+
+  useEffect(() => {
+    if (syncing) return;
+    cancellation.current = null;
+    setCancelling(false);
+    setCancelError("");
+  }, [syncing]);
+
   const googleDriveAvailable = auth.enabled && !auth.unavailable;
   const preset =
     selectedPreset === "gdrive" && !googleDriveAvailable ? "jianguoyun" : selectedPreset;
@@ -1227,34 +1516,112 @@ export function ByosSyncSheet(props: Props) {
   }
   useBackHandler(!conflict, () => guardedClose(onClose));
 
-  async function sync() {
-    if (!available || hasConflicts || action.busy || auth.exchanging) return;
+  async function sync(item?: ByosBookSyncItem) {
+    if (!ready || busy || (item && (!port.syncByosBook || bookBusy))) return;
+    let wasCancelled = false;
     props.setDriveExchange(null);
     await action.run(
       "正在同步…",
-      (latest) => {
-        const nextOmitted =
-          latest && typeof latest === "object" && "omittedBookFiles" in latest
-            ? Number(latest.omittedBookFiles ?? 0)
-            : 0;
-        if (nextOmitted > 0) {
+      (latest: ByosStatus | void) => {
+        if (wasCancelled) return { state: "neutral", message: "已取消同步。" };
+        if (latest && latest.conflicts.length) {
+          return { state: "neutral", message: "请核对两个版本，再继续同步。" };
+        }
+        if (latest && latest.omittedBookFiles) {
           return {
             state: "neutral",
-            message: `同步已完成，但有 ${nextOmitted} 份原书文件未同步，请在下方清单查看原因。`,
+            message: `有 ${latest.omittedBookFiles} 份原书文件未同步，请在「原书管理」查看。`,
           };
         }
-        return { state: "success", message: "已与云盘完成全量同步。" };
+        return { state: "success", message: item ? "这本书已同步。" : "已与云盘同步。" };
       },
       "同步失败，请检查网络和云盘配置后重试。",
       async () => {
+        setSyncProgress(null);
         setSyncing(true);
         try {
-          const result = await onTriggerByosSync();
-          await loadInventory();
-          return result;
+          if (item) {
+            const result = await port.syncByosBook?.(item.bookId);
+            if (!result) throw new Error();
+            content.replace(result.inventory);
+            publish(result.status);
+            return result.status;
+          }
+          const status = await onTriggerByosSync();
+          if (status) publish(status);
+          return status;
+        } catch (error) {
+          if (!cancellation.current?.cancelled) throw error;
         } finally {
+          wasCancelled = cancellation.current?.cancelled ?? false;
+          cancellation.current = null;
+          setCancelling(false);
+          setCancelError("");
           setSyncing(false);
+          setSyncProgress(null);
+          if (!item || wasCancelled) void content.refresh();
+          void records.refresh();
         }
+      },
+    );
+  }
+
+  function updatePolicy(patch: PolicyPatch) {
+    if (!ready || bookBusy || !inventory) return;
+    const next = { ...policy, ...patch };
+    void action.run("正在保存…", "已保存同步设置。", "未能保存同步设置，请重试。", async () => {
+      try {
+        const status = props.onUpdateByosPolicy
+          ? await props.onUpdateByosPolicy(next)
+          : await port.updateByosPolicy(next);
+        if (status) publish(status);
+      } finally {
+        await content.refresh();
+      }
+    });
+  }
+
+  async function changeBooks(
+    kind: BatchAction,
+    apply: () => Promise<ByosContentInventory> | undefined,
+  ) {
+    if (!ready || bookBusy) return false;
+    const deleting = kind === "delete_cloud";
+    return action.run(
+      deleting ? "正在清除云端原书…" : "正在更新原书设置…",
+      deleting ? "已清除云端原书，本机书籍已保留。" : "已更新原书设置。",
+      deleting ? "清除未完成，请刷新清单后重试。" : "未能更新原书设置，请重试。",
+      async () => {
+        try {
+          const next = await apply();
+          if (!next) throw new Error();
+          content.replace(next);
+        } catch (error) {
+          void content.refresh();
+          throw error;
+        }
+      },
+    );
+  }
+
+  async function resolveAll(resolution: Resolution) {
+    if (!hasConflicts || busy || auth.exchanging || !port.resolveAllByosConflicts) return;
+    const copyOnly =
+      resolution !== "keep_both" && conflicts.some((item) => conflictPreview(item).copyOnly);
+    await action.run(
+      "正在处理所有版本…",
+      (status: ByosStatus) =>
+        status.conflicts.length
+          ? { state: "neutral", message: "还有版本需要逐项核对。" }
+          : { state: "success", message: "已处理所有版本。" },
+      copyOnly ? "部分记录只能保留两版，请逐项核对或选择保留两版。" : "未能处理所有版本，请重试。",
+      async () => {
+        if (copyOnly) throw new Error();
+        const status = await port.resolveAllByosConflicts?.(resolution);
+        if (!status) throw new Error();
+        publish(status);
+        setSelected(null);
+        return status;
       },
     );
   }
@@ -1304,56 +1671,40 @@ export function ByosSyncSheet(props: Props) {
       onClose={() => guardedClose(onClose)}
       maxHeightClass="max-h-[92dvh]"
     >
-      <div className="profile-stack py-4" style={{ gap: 20 }}>
-        <section
-          className="profile-cloud-status"
-          style={{
-            border: 0,
-            borderTop: "1px solid var(--border-hair)",
-            borderRadius: 0,
-            padding: 0,
-            paddingTop: 16,
-            background: "transparent",
-          }}
-        >
+      <div
+        className="profile-stack min-w-0 max-w-full py-4 [overflow-wrap:anywhere] [&_button]:min-h-[44px] [&_button]:min-w-[44px] [&_input]:min-h-[44px] [&_input]:min-w-[44px] [&_input]:max-w-full [&_summary]:min-h-[44px] [&_summary]:min-w-[44px]"
+        style={{ gap: 20 }}
+      >
+        <section className="flex flex-col gap-2">
           {available ? (
             <>
-              <span className="profile-pill" data-tone="success">
-                <Icon name="check" size={14} />
-                {connectionStatus(byos)}
-              </span>
-              <p className="profile-hint">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <span
+                  className="profile-pill min-w-0 max-w-full whitespace-normal"
+                  data-tone="success"
+                >
+                  <Icon name="check" size={14} />
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{connectionStatus(byos)}</span>
+                </span>
+                <span className="profile-hint ps-tabular">待同步 {byos.pendingOps} 条</span>
+              </div>
+              <p className="profile-hint m-0">
                 {lastSyncAt ? "上次同步 " + formatTime(lastSyncAt) : "还没有同步记录"}
               </p>
-              <p className="profile-hint">
-                待同步 {byos.pendingOps} 条 · {byos.syncBookFiles ? "包含原书文件" : "不含原书文件"}
-              </p>
-              {byos.syncBookFiles && omitted > 0 && (
+              {omitted > 0 && (
                 <div role="status" className="profile-status">
-                  <p className="m-0">
-                    有 {omitted} 份原书文件未同步，可在下方「同步内容管理」中逐本查看原因或排除。
-                  </p>
-                  {omittedBooks.length > 0 && (
-                    <ul className="mt-1.5 mb-0 list-disc pl-4 text-[12px]">
-                      {omittedBooks.slice(0, 4).map((b) => (
-                        <li key={b.bookId}>
-                          《{b.title}》：{omissionReasonLabel(b.reason)}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  有 {omitted} 份原书文件未同步，可在「原书管理」查看原因。
                 </div>
               )}
-              {!showForm && !disconnect && !auth.exchanging && (
+              {ready && !syncing && (
                 <button
                   type="button"
                   className="profile-button ps-tap-44 mt-2 min-h-12 w-full"
                   data-tone="accent"
-                  disabled={action.busy || hasConflicts}
-                  aria-busy={syncing}
+                  disabled={busy}
                   onClick={() => void sync()}
                 >
-                  {syncing ? <ProgressLabel>正在同步…</ProgressLabel> : "一键同步"}
+                  一键同步
                 </button>
               )}
             </>
@@ -1371,6 +1722,19 @@ export function ByosSyncSheet(props: Props) {
               />
               <p>选择你的个人云盘，在多台设备间同步进度、划线与笔记</p>
             </div>
+          )}
+          {(syncing || syncProgress) && (
+            <SyncProgressPanel
+              progress={syncProgress}
+              syncing={syncing && syncProgress?.phase !== "cancelled"}
+              cancelling={cancelling && syncProgress?.phase !== "cancelled"}
+              {...(port.cancelByosSync && { onCancel: () => void cancelSync() })}
+            />
+          )}
+          {cancelError && (
+            <p role="alert" className="profile-status" data-state="error">
+              {cancelError}
+            </p>
           )}
           {auth.phase === "syncing-initial" && (
             <ProgressLabel>已连接 Google Drive，正在首次同步。关闭此页不会中断同步。</ProgressLabel>
@@ -1393,7 +1757,12 @@ export function ByosSyncSheet(props: Props) {
         {hasConflicts && (
           <section>
             <h3 className="ps-display-title">待处理的版本（{conflicts.length}）</h3>
-            <p className="profile-hint my-2">请逐项对照两个版本，再选择要保留的内容。</p>
+            <p className="profile-hint my-2">可一起处理，也可逐项对照两个版本。</p>
+            <BatchConflictBar
+              count={conflicts.length}
+              busy={busy || auth.exchanging || !port.resolveAllByosConflicts}
+              onResolveAll={(resolution) => void resolveAll(resolution)}
+            />
             {conflicts.map((item) => {
               const { title, label, local, remote } = conflictPreview(item);
               const summary =
@@ -1405,7 +1774,7 @@ export function ByosSyncSheet(props: Props) {
                   hint={[title !== label && label, summary.slice(0, 60)]
                     .filter(Boolean)
                     .join(" · ")}
-                  disabled={action.busy || auth.exchanging}
+                  disabled={busy || auth.exchanging}
                   onClick={() => {
                     action.clear();
                     setSelected(item.id);
@@ -1415,26 +1784,105 @@ export function ByosSyncSheet(props: Props) {
             })}
           </section>
         )}
-        {byos.connected && !showForm && !disconnect && !hasConflicts && !auth.exchanging && (
+        {connected && (
           <>
-            {available && (
-              <SyncContentManager
-                byos={byos}
-                auto={auto}
-                busy={action.busy || syncing}
-                inventory={inventory}
-                loading={inventoryLoading}
-                error={inventoryError}
-                onReload={() => void loadInventory()}
-                onUpdatePolicy={handleUpdatePolicy}
-                onDeleteCloudBook={handleDeleteCloudBook}
-                onTriggerSync={() => void sync()}
-              />
+            {ready && (
+              <SyncTabs active={tab} onChange={setTab} attentionCount={attentionCount}>
+                {tab !== "storage" && content.error && (
+                  <div className="flex flex-wrap items-center justify-between gap-2" role="alert">
+                    <span className="profile-hint">{content.error}</span>
+                    <button
+                      type="button"
+                      className={linkClass}
+                      disabled={busy || content.loading}
+                      onClick={() => void content.refresh()}
+                    >
+                      刷新清单
+                    </button>
+                  </div>
+                )}
+                {tab === "policy" && (
+                  <SyncPolicySettings
+                    policy={policy}
+                    autoOnLaunch={props.autoSyncOnLaunch ?? byos.autoSyncOnLaunch ?? auto.checked}
+                    disabled={bookBusy || !inventory || auto.pending}
+                    onUpdate={updatePolicy}
+                  />
+                )}
+                {tab === "books" &&
+                  (inventory ? (
+                    <BookManager
+                      inventory={inventory}
+                      view={bookView}
+                      onViewChange={setBookView}
+                      busy={bookBusy}
+                      canBatch={!!port.batchUpdateByosBooks}
+                      canSyncBook={!!port.syncByosBook}
+                      onRefresh={() => void content.refresh()}
+                      onUpdate={updatePolicy}
+                      onSync={(item) => void sync(item)}
+                      onDelete={(id) =>
+                        void changeBooks("delete_cloud", () =>
+                          props.onDeleteByosCloudBook
+                            ? props.onDeleteByosCloudBook(id)
+                            : port.deleteByosCloudBook(id),
+                        )
+                      }
+                      onBatch={(ids, kind) =>
+                        changeBooks(kind, () => port.batchUpdateByosBooks?.(ids, kind))
+                      }
+                    />
+                  ) : (
+                    !content.error && <ProgressLabel>正在读取原书清单…</ProgressLabel>
+                  ))}
+                {tab === "storage" && (
+                  <div className="flex min-w-0 flex-col gap-5">
+                    <CloudStoragePanel
+                      audit={records.audit}
+                      auditing={records.operation === "audit"}
+                      pruning={records.operation === "prune"}
+                      busy={busy}
+                      error={records.error}
+                      onAudit={() => {
+                        if (!busy) void records.manageSpace("audit");
+                      }}
+                      onPrune={() => {
+                        if (!busy) void records.manageSpace("prune");
+                      }}
+                    />
+                    {records.historyError && (
+                      <p className="profile-status" role="alert" data-state="error">
+                        {records.historyError}
+                      </p>
+                    )}
+                    {!records.loading && !records.historyError && records.entries?.length === 0 ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p role="status" className="profile-hint m-0">
+                          还没有同步记录。
+                        </p>
+                        <button
+                          type="button"
+                          className={linkClass}
+                          onClick={() => void records.refresh()}
+                        >
+                          刷新记录
+                        </button>
+                      </div>
+                    ) : (
+                      <SyncHistoryPanel
+                        entries={records.entries ?? []}
+                        loading={records.loading || (!records.entries && !records.historyError)}
+                        onRefresh={() => void records.refresh()}
+                      />
+                    )}
+                  </div>
+                )}
+              </SyncTabs>
             )}
             <div className="flex justify-between border-t border-[var(--border-hair)] pt-3">
               <button
                 className="profile-link"
-                disabled={action.busy || auth.exchanging}
+                disabled={busy}
                 onClick={() => {
                   action.clear();
                   props.setDriveExchange(null);
@@ -1446,7 +1894,7 @@ export function ByosSyncSheet(props: Props) {
               </button>
               <button
                 className="profile-link"
-                disabled={action.busy || auth.exchanging}
+                disabled={busy}
                 onClick={() => {
                   action.clear();
                   props.setDriveExchange(null);

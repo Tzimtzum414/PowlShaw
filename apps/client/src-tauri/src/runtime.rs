@@ -4,7 +4,11 @@ use crate::{State, commands::Client, native, remote, sync};
 use anyhow::{Context, Result, ensure};
 use ps_db::Partition;
 use serde_json::Value;
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tauri::{AppHandle, Manager};
 
 pub fn fits_request(value: &Value, limit: usize) -> bool {
@@ -66,6 +70,12 @@ fn personal_only(name: &str) -> bool {
         "byos_gdrive_cancel_auth"
             | "byos_gdrive_take_pending_callback"
             | "byos_test_connection"
+            | "byos_list_history"
+            | "app_get_update_prefs"
+            | "app_save_update_prefs"
+            | "app_download_update"
+            | "app_install_update"
+            | "app_set_foreground_state"
             | "fonts_list_system"
             | "fonts_import_custom"
             | "fonts_import_picker"
@@ -97,11 +107,19 @@ fn lane(name: &str) -> Lane {
         | "fonts_import_from_path"
         | "fonts_import_chunk"
         | "app_open_external_url" => Lane::Library,
-        "api_origin_get" | "api_origin_set" | "api_origin_probe" => Lane::Personal,
+        "api_origin_get"
+        | "api_origin_set"
+        | "api_origin_probe"
+        | "app_download_update"
+        | "app_install_update" => Lane::Personal,
         "auth_logout" | "auth_get_cached_session" | "reading_get_download_states" => Lane::Local,
         "app_check_update" => Lane::Remote,
         "backup_export_local" | "backup_import_local" => Lane::Sync,
-        "byos_get_status" => Lane::Local,
+        "byos_get_status"
+        | "byos_list_history"
+        | "app_get_update_prefs"
+        | "app_save_update_prefs"
+        | "app_set_foreground_state" => Lane::Local,
         n if n.starts_with("byos_") => Lane::Sync,
         n if matches!(
             n.split('_').next(),
@@ -407,6 +425,16 @@ impl State {
     }
 }
 
+// Native focus changes include Alt-Tab and dialogs. Visibility IPC handles
+// actual resumes independently, including those inside this cooldown.
+fn foreground_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|prior| now.duration_since(prior) < Duration::from_secs(60)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 pub fn foreground(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -414,10 +442,13 @@ pub fn foreground(app: &AppHandle) {
         if state.init(&app).is_err() {
             return;
         }
+        if !foreground_due(&mut state.last_foreground.lock().unwrap(), Instant::now()) {
+            return;
+        }
         if let Ok(Some(session)) =
             state.local(|c| Ok(c.account.as_ref().map(|_| c.reconciler.clone())))
         {
-            remote::refresh_later(&app, &session, true);
+            remote::refresh_later(&app, &session, false);
         }
         #[cfg(desktop)]
         let _ = state.rescan(&app);
@@ -427,6 +458,61 @@ pub fn foreground(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focus_flicker_does_not_extend_the_cooldown() {
+        let mut last = None;
+        let start = Instant::now();
+        assert!(foreground_due(&mut last, start));
+        assert!(!foreground_due(&mut last, start + Duration::from_secs(59)));
+        assert!(foreground_due(&mut last, start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn v33_ipc_argument_names() {
+        for (name, args) in [
+            ("byos_cancel_sync", &[] as &[&str]),
+            ("byos_sync_book", &["bookId"]),
+            ("byos_batch_update_books", &["bookIds", "action"]),
+            ("byos_audit_cloud", &[]),
+            ("byos_prune_orphans", &[]),
+            ("byos_list_history", &[]),
+            ("byos_resolve_all_conflicts", &["resolution"]),
+            ("app_get_update_prefs", &[]),
+            ("app_save_update_prefs", &["prefs"]),
+            ("app_download_update", &["input"]),
+            ("app_cancel_update_download", &[]),
+            ("app_install_update", &["savedPath"]),
+            ("app_set_foreground_state", &["active"]),
+        ] {
+            assert_eq!(crate::fields(name), Some(args), "{name}");
+        }
+    }
+
+    #[test]
+    fn update_visibility_and_byos_lanes() {
+        for (name, expected) in [
+            ("byos_list_history", Lane::Local),
+            ("app_get_update_prefs", Lane::Local),
+            ("app_save_update_prefs", Lane::Local),
+            ("app_set_foreground_state", Lane::Local),
+            ("app_download_update", Lane::Personal),
+            ("app_install_update", Lane::Personal),
+        ] {
+            assert!(personal_only(name), "{name}");
+            assert_eq!(lane(name), expected, "{name}");
+        }
+        for name in [
+            "byos_sync_book",
+            "byos_batch_update_books",
+            "byos_audit_cloud",
+            "byos_prune_orphans",
+            "byos_resolve_all_conflicts",
+        ] {
+            assert!(!personal_only(name), "{name}");
+            assert_eq!(lane(name), Lane::Sync, "{name}");
+        }
+    }
+
     #[test]
     fn exact_json_budget_handles_escaping_and_utf8() {
         let input = serde_json::json!({"value":["中文\n", 403, "\"\\", null]});

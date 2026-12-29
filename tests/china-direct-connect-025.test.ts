@@ -87,8 +87,8 @@ describe("Mainland China direct-connection infrastructure (v0.2.5)", () => {
     const { GET } = await import("../apps/web/src/app/api/app/version/route");
     const res = await GET(new Request("https://powlshaw.com/api/app/version"));
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toContain("s-maxage=60");
-    expect(res.headers.get("cache-control")).toContain("stale-while-revalidate=300");
+    expect(res.headers.get("cache-control")).toContain("s-maxage=600");
+    expect(res.headers.get("cache-control")).toContain("stale-while-revalidate=3600");
     const json = (await res.json()) as Record<string, unknown>;
     expect(json["directAndroidApkUrl"]).toBe("/api/app/download/app-v0.2.5/android");
     expect(json["directIosIpaUrl"]).toBeNull();

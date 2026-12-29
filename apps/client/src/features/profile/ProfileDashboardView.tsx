@@ -11,6 +11,7 @@ import type {
   ApiConnectionProbeResult,
   ApiOriginInfo,
   AppLockConfig,
+  AppUpdatePrefs,
   LocalBackupExportResult,
   LocalBackupPreview,
   LocalBackupImportResult,
@@ -100,6 +101,8 @@ export interface ProfileDashboardViewProps {
   readonly byos: Omit<ByosStatus, "autoSyncOnLaunch"> & {
     readonly autoSyncOnLaunch?: boolean;
   };
+  readonly byosSyncing?: boolean;
+  readonly onByosStatusSync?: (next: ByosStatus) => void;
   readonly storage: StorageUsageBreakdown;
   readonly appLock: AppLockConfig;
   readonly watchRoots: readonly WatchRootItem[];
@@ -206,6 +209,11 @@ export interface ProfileDashboardViewProps {
   readonly probeApiOrigin?: (origin?: string | null) => Promise<ApiConnectionProbeResult>;
   readonly updateInfo?: ProfileUpdateInfo | null;
   readonly updateIgnoredVersion?: string | null;
+  readonly updatePrefs?: AppUpdatePrefs;
+  readonly onUpdateUpdatePrefs?: (patch: Partial<AppUpdatePrefs>) => Promise<void>;
+  readonly onOpenUpdateModal?: () => void;
+  readonly updateDownloadedVersion?: string | null;
+  readonly onInstallDownloadedUpdate?: () => Promise<void>;
   readonly onCheckUpdate?: (fresh: boolean) => Promise<ProfileUpdateInfo | null>;
   readonly onOpenExternalUrl: (url: string) => Promise<void>;
   readonly onDownloadUpdate?: (url: string) => Promise<void>;
@@ -342,12 +350,20 @@ export function newRelease(info?: ProfileUpdateInfo | null, ignored?: string | n
   return info?.hasUpdate && info.latestVersion !== ignored ? info : null;
 }
 
+const syncModeLabels = { smart: "智能同步", launch: "启动同步", off: "手动同步" };
+
 function SyncCard({
   byos,
+  byosSyncing,
+  autoSyncOnLaunch,
   onOpen,
-}: Pick<ProfileDashboardViewProps, "byos"> & { onOpen: () => void }) {
+}: Pick<ProfileDashboardViewProps, "byos" | "byosSyncing" | "autoSyncOnLaunch"> & {
+  onOpen: () => void;
+}) {
   const available = isTauriRuntime() && byos.available !== false;
   const status = available ? connectionStatus(byos) : "请在 PowlShaw 客户端中连接和同步云盘";
+  const launch = byos.autoSyncOnLaunch ?? autoSyncOnLaunch;
+  const mode = byos.syncPolicy?.autoSyncMode ?? (launch ? "launch" : "off");
   return (
     <PaperCard className="profile-sync-card">
       <button type="button" aria-haspopup="dialog" onClick={onOpen}>
@@ -358,13 +374,16 @@ function SyncCard({
         />
         <span className="min-w-0 flex-1">
           <span className="block">跨设备云同步</span>
-          <span className="profile-hint mt-1 flex flex-wrap gap-x-3 gap-y-1" role="status">
+          <span className="profile-hint mt-1 flex flex-wrap gap-x-2 gap-y-1" role="status">
             <span>{status}</span>
+            {available && byos.connected && (
+              <span className="profile-pill" data-tone="sync">
+                {byosSyncing ? "正在同步…" : syncModeLabels[mode]}
+              </span>
+            )}
             {byos.pendingOps > 0 && <span>待同步 {byos.pendingOps} 条</span>}
             {byos.conflicts.length > 0 && (
-              <span className="profile-sync-conflict">
-                有 {byos.conflicts.length} 处同步冲突需要处理
-              </span>
+              <span className="profile-sync-conflict">待处理冲突 {byos.conflicts.length} 处</span>
             )}
           </span>
         </span>
@@ -382,7 +401,12 @@ function useUpdates(props: ProfileDashboardViewProps) {
     source: ProfileDashboardViewProps["updateInfo"];
     result: ProfileUpdateInfo;
   } | null>(null);
-  const { updateInfo, updateIgnoredVersion, onCheckUpdate, onIgnoreUpdateVersion } = props;
+  const {
+    updateInfo,
+    updateIgnoredVersion = props.updatePrefs?.ignoredVersion,
+    onCheckUpdate,
+    onIgnoreUpdateVersion,
+  } = props;
   const [dismissed, setDismissed] = useState<string | null>(() => {
     if (onIgnoreUpdateVersion || updateIgnoredVersion !== undefined) return null;
     try {
@@ -397,6 +421,7 @@ function useUpdates(props: ProfileDashboardViewProps) {
     ...(onCheckUpdate && {
       async onCheckUpdate(fresh: boolean) {
         const result = await onCheckUpdate(fresh);
+        if (result && "status" in result && result.status === "unavailable") return null;
         if (result) setChecked({ source: updateInfo, result });
         return result;
       },
@@ -473,7 +498,11 @@ function ProfileSession(props: ProfileDashboardViewProps) {
         </div>
         <div className="profile-desk-secondary flex min-w-0 flex-col gap-5">
           <AppearanceCard {...props} onOpen={setPage} />
-          <SyncCard byos={props.byos} onOpen={() => setPage("sync")} />
+          <SyncCard
+            {...props}
+            byosSyncing={syncing || props.byosSyncing === true}
+            onOpen={() => setPage("sync")}
+          />
         </div>
       </div>
       {page === "notes" && (

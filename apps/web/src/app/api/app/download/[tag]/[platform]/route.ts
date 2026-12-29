@@ -1,21 +1,27 @@
 import { connection, NextResponse } from "next/server";
 import {
+  APP_DOWNLOAD_PLATFORMS,
   APP_TAG_RE,
+  SAFE_ASSET_FILENAME_RE,
   buildDirectDownloadPath,
   fetchLatestAppRelease,
+  fetchReleaseFile,
+  readBoundedBody,
   resolveCanonicalDirectOrigin,
   resolveTaggedAssetTarget,
+  safeTaggedAssetDownloadUrl,
   sanitizeFingerprint,
   type AppDownloadPlatform,
+  type AppDownloadResolution,
   type TaggedAssetTarget,
 } from "../../../../../../lib/server/app-release";
 import { getStorageProvider, type StorageProvider } from "../../../../../../server/storage";
 
-/** Allow slow cellular streaming relays without prematurely terminating Fluid Compute invocations. */
+/** Allow slow cellular relays to finish within the function timeout. */
 export const maxDuration = 120;
 
-const MAX_BINARY_BYTES = 64 * 1024 * 1024;
-/** Buffer-and-mirror cap for R2 caching; larger assets fall back cleanly to direct streaming relay. */
+const MAX_BINARY_BYTES = 96 * 1024 * 1024;
+/** Larger assets bypass R2 and download directly from GitHub unless relay is requested. */
 const MAX_R2_MIRROR_BYTES = 32 * 1024 * 1024;
 const R2_DOWNLOAD_URL_TTL_SECONDS = 15 * 60;
 const RELAY_CONNECT_TIMEOUT_MS = 15_000;
@@ -29,8 +35,22 @@ const ALLOWED_BINARY_MIME_TYPES = new Set([
   "application/vnd.android.package-archive",
   "application/zip",
   "application/x-ios-app",
+  "application/x-msdownload",
+  "application/vnd.microsoft.portable-executable",
+  "application/x-dosexec",
+  "application/vnd.debian.binary-package",
+  "application/x-debian-package",
   "binary/octet-stream",
 ]);
+
+const PLATFORM_CONTENT_TYPES: Record<AppDownloadPlatform, string> = {
+  android: "application/vnd.android.package-archive",
+  ios: "application/octet-stream",
+  windows: "application/x-msdownload",
+  "macos-arm64": "application/zip",
+  "macos-x64": "application/zip",
+  linux: "application/vnd.debian.binary-package",
+};
 
 interface ParsedByteRange {
   readonly kind: "explicit" | "suffix";
@@ -47,25 +67,21 @@ interface MirroredAsset {
 const mirroredAssets = new Map<string, MirroredAsset>();
 const inFlightMirrors = new Map<string, Promise<MirroredAsset | null>>();
 
-function parseRequestedRange(raw: string | undefined): ParsedByteRange | null {
+function parseRequestedRange(raw: string | undefined, maxBytes: number): ParsedByteRange | null {
   if (!raw) return null;
   const match = SAFE_RANGE_RE.exec(raw);
   if (!match) return null;
   if (match[3] !== undefined) {
     const suffixLength = Number.parseInt(match[3], 10);
-    if (
-      !Number.isSafeInteger(suffixLength) ||
-      suffixLength <= 0 ||
-      suffixLength > MAX_BINARY_BYTES
-    ) {
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0 || suffixLength > maxBytes) {
       return null;
     }
     return { kind: "suffix", start: 0, end: null, suffixLength };
   }
   const start = Number.parseInt(match[1] ?? "", 10);
   const end = match[2] ? Number.parseInt(match[2], 10) : null;
-  if (!Number.isSafeInteger(start) || start < 0 || start >= MAX_BINARY_BYTES) return null;
-  if (end !== null && (!Number.isSafeInteger(end) || end < start || end >= MAX_BINARY_BYTES)) {
+  if (!Number.isSafeInteger(start) || start < 0 || start >= maxBytes) return null;
+  if (end !== null && (!Number.isSafeInteger(end) || end < start || end >= maxBytes)) {
     return null;
   }
   return { kind: "explicit", start, end, suffixLength: 0 };
@@ -100,22 +116,20 @@ function isValidContentRange(
     if (requested.end !== null && end > requested.end) return false;
     return true;
   }
-  return end === total - 1 && contentLength <= requested.suffixLength;
+  return end === total - 1 && contentLength === Math.min(total, requested.suffixLength);
 }
 
 function parsePlatform(raw: string): AppDownloadPlatform | null {
   const lowered = raw.trim().toLowerCase();
-  if (lowered === "android" || lowered === "ios") return lowered;
-  return null;
+  return APP_DOWNLOAD_PLATFORMS.find((platform) => platform === lowered) ?? null;
 }
 
 function contentTypeForPlatform(platform: AppDownloadPlatform): string {
-  return platform === "android"
-    ? "application/vnd.android.package-archive"
-    : "application/octet-stream";
+  return PLATFORM_CONTENT_TYPES[platform];
 }
 
-function contentDispositionForFile(fileName: string): string {
+function contentDispositionForFile(fileName: string): string | null {
+  if (!SAFE_ASSET_FILENAME_RE.test(fileName)) return null;
   return `attachment; filename="${fileName}"`;
 }
 
@@ -132,15 +146,77 @@ function hasAllowedBinaryMime(headers: Headers): boolean {
   return ALLOWED_BINARY_MIME_TYPES.has(mime);
 }
 
-/** Both Android APK and iOS IPA packages are ZIP archives beginning with `PK\x03\x04`. */
-function isZipPackageMagic(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength >= 4 &&
-    bytes[0] === 0x50 &&
-    bytes[1] === 0x4b &&
-    bytes[2] === 0x03 &&
-    bytes[3] === 0x04
-  );
+function packageMagic(platform: AppDownloadPlatform): string {
+  if (platform === "windows") return "MZ";
+  if (platform === "linux") return "!<arch>\n";
+  return "PK\x03\x04";
+}
+
+function isValidPlatformPackageMagic(platform: AppDownloadPlatform, bytes: Uint8Array): boolean {
+  const magic = packageMagic(platform);
+  for (let i = 0; i < magic.length; i += 1) {
+    if (bytes[i] !== magic.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/** Replay the signature bytes and cap the actual stream, including resumed ranges. */
+async function validatedRelayStream(
+  platform: AppDownloadPlatform,
+  body: ReadableStream<Uint8Array>,
+  length: number,
+  checkMagic: boolean,
+): Promise<ReadableStream<Uint8Array> | null> {
+  const reader = body.getReader();
+  let remaining = length;
+  async function readChunk(): Promise<Uint8Array | null> {
+    const { done, value } = await reader.read();
+    if (done) {
+      if (remaining !== 0) throw new Error("truncated_asset");
+      return null;
+    }
+    if (value.byteLength > remaining) {
+      void reader.cancel().catch(() => undefined);
+      throw new Error("invalid_asset_size");
+    }
+    remaining -= value.byteLength;
+    return value;
+  }
+
+  const chunks: Uint8Array[] = [];
+  if (checkMagic) {
+    const prefix = new Uint8Array(packageMagic(platform).length);
+    let offset = 0;
+    try {
+      while (offset < prefix.length) {
+        const chunk = await readChunk();
+        if (!chunk) return null;
+        if (!chunk.byteLength) continue;
+        chunks.push(chunk);
+        prefix.set(chunk.subarray(0, prefix.length - offset), offset);
+        offset += chunk.byteLength;
+      }
+    } catch {
+      return null;
+    }
+    if (!isValidPlatformPackageMagic(platform, prefix)) {
+      void reader.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+    },
+    async pull(controller) {
+      const chunk = await readChunk();
+      if (chunk) controller.enqueue(chunk);
+      else controller.close();
+    },
+    cancel(reason: unknown) {
+      return reader.cancel(reason);
+    },
+  });
 }
 
 function errorJson(status: number, error: string): NextResponse {
@@ -156,6 +232,15 @@ function errorJson(status: number, error: string): NextResponse {
   );
 }
 
+function resolutionJson(data: AppDownloadResolution): NextResponse {
+  return NextResponse.json(data, {
+    headers: {
+      "cache-control": "private, no-store, max-age=0",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
 function tryGetR2Storage(): StorageProvider | null {
   try {
     const provider = getStorageProvider();
@@ -165,41 +250,47 @@ function tryGetR2Storage(): StorageProvider | null {
   }
 }
 
+function binaryHeaders(range?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "user-agent": "PowlShaw-App-Download-Relay",
+    accept: "application/octet-stream, application/vnd.android.package-archive, */*",
+  };
+  if (range) headers["range"] = range;
+  return headers;
+}
+
 /**
  * Fetch upstream headers with a bounded connect/response timeout that is cleared as soon
  * as headers arrive, preventing Node/undici `AbortSignal.timeout()` from terminating a
  * slow Mainland China download body stream mid-transfer.
  */
 async function fetchWithHeaderTimeout(
-  url: string,
-  init: Omit<RequestInit, "signal">,
+  tag: string,
+  fileName: string,
+  method: "GET" | "HEAD",
   timeoutMs: number,
+  range?: string,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetchReleaseFile(tag, fileName, {
+      method,
+      headers: binaryHeaders(range),
+      signal: controller.signal,
+    });
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function resolveMirrorFingerprint(target: TaggedAssetTarget): Promise<string | null> {
-  if (target.fingerprint) return target.fingerprint;
+async function resolveMirrorFingerprint(
+  tag: string,
+  target: TaggedAssetTarget,
+): Promise<string | null> {
+  if (target.fingerprint && target.byteSize !== null) return target.fingerprint;
   try {
-    const probe = await fetchWithHeaderTimeout(
-      target.url,
-      {
-        method: "HEAD",
-        headers: {
-          "user-agent": "PowlShaw-App-Download-Relay",
-          accept: "application/octet-stream, application/vnd.android.package-archive, */*",
-        },
-        redirect: "follow",
-        cache: "no-store",
-      },
-      6_000,
-    );
+    const probe = await fetchWithHeaderTimeout(tag, target.fileName, "HEAD", 6_000);
     if (probe.status !== 200 || !hasAllowedBinaryMime(probe.headers)) return null;
     const byteSize = parsePositiveLength(probe.headers.get("content-length"), MAX_R2_MIRROR_BYTES);
     const etag = sanitizeFingerprint(probe.headers.get("etag") ?? "");
@@ -215,46 +306,47 @@ async function ensureR2Mirror(input: {
   readonly tag: string;
   readonly platform: AppDownloadPlatform;
   readonly target: TaggedAssetTarget;
+  readonly contentDisposition: string;
   readonly allowPopulate: boolean;
 }): Promise<MirroredAsset | null> {
   const { storage, tag, platform, target, allowPopulate } = input;
   if (target.byteSize !== null && target.byteSize > MAX_R2_MIRROR_BYTES) {
     return null;
   }
-  const fingerprint = await resolveMirrorFingerprint(target);
+  const fingerprint = await resolveMirrorFingerprint(tag, target);
   if (!fingerprint) return null;
 
   const mirrorKey = `app-releases/${tag}/${platform}/${fingerprint}/${target.fileName}`;
   const warm = mirroredAssets.get(mirrorKey);
   if (warm) return warm;
 
-  try {
-    const existing = await storage.headObject("media", mirrorKey);
-    if (existing && existing.byteSize > 0) {
-      const hit: MirroredAsset = { key: mirrorKey, byteSize: existing.byteSize };
-      mirroredAssets.set(mirrorKey, hit);
-      return hit;
-    }
-  } catch {
-    return null;
-  }
-
-  if (!allowPopulate) return null;
-
-  const pending = inFlightMirrors.get(mirrorKey);
+  // Share cold metadata probes too. A HEAD miss must never suppress a concurrent GET upload.
+  const requestKey = `${allowPopulate ? "GET" : "HEAD"}:${mirrorKey}`;
+  const pending = inFlightMirrors.get(requestKey);
   if (pending) return pending;
 
-  const populate = (async (): Promise<MirroredAsset | null> => {
+  const lookup = (async (): Promise<MirroredAsset | null> => {
     try {
-      const upstream = await fetch(target.url, {
+      const existing = await storage.headObject("media", mirrorKey);
+      if (existing) {
+        if (
+          !Number.isSafeInteger(existing.byteSize) ||
+          existing.byteSize <= 0 ||
+          existing.byteSize > MAX_R2_MIRROR_BYTES ||
+          (target.byteSize !== null && target.byteSize !== existing.byteSize)
+        ) {
+          return null;
+        }
+        const hit: MirroredAsset = { key: mirrorKey, byteSize: existing.byteSize };
+        mirroredAssets.set(mirrorKey, hit);
+        return hit;
+      }
+      if (!allowPopulate) return null;
+
+      const upstream = await fetchReleaseFile(tag, target.fileName, {
         method: "GET",
-        headers: {
-          "user-agent": "PowlShaw-App-Download-Relay",
-          accept: "application/octet-stream, application/vnd.android.package-archive, */*",
-        },
-        redirect: "follow",
+        headers: binaryHeaders(),
         signal: AbortSignal.timeout(MIRROR_TRANSFER_TIMEOUT_MS),
-        cache: "no-store",
       });
       if (upstream.status !== 200 || !hasAllowedBinaryMime(upstream.headers)) {
         await upstream.body?.cancel().catch(() => undefined);
@@ -264,18 +356,21 @@ async function ensureR2Mirror(input: {
         upstream.headers.get("content-length"),
         MAX_R2_MIRROR_BYTES,
       );
-      if (declaredLength === null) {
+      if (
+        declaredLength === null ||
+        (target.byteSize !== null && target.byteSize !== declaredLength)
+      ) {
         await upstream.body?.cancel().catch(() => undefined);
         return null;
       }
-      const bytes = new Uint8Array(await upstream.arrayBuffer());
-      if (bytes.byteLength !== declaredLength || !isZipPackageMagic(bytes)) {
+      const bytes = await readBoundedBody(upstream, declaredLength);
+      if (bytes?.byteLength !== declaredLength || !isValidPlatformPackageMagic(platform, bytes)) {
         return null;
       }
       await storage.putObject("media", mirrorKey, bytes, {
         contentType: contentTypeForPlatform(platform),
         contentLength: bytes.byteLength,
-        contentDisposition: contentDispositionForFile(target.fileName),
+        contentDisposition: input.contentDisposition,
         cacheControl: "public, max-age=86400, immutable",
       });
       const stored: MirroredAsset = { key: mirrorKey, byteSize: bytes.byteLength };
@@ -286,12 +381,12 @@ async function ensureR2Mirror(input: {
     }
   })();
 
-  inFlightMirrors.set(mirrorKey, populate);
+  inFlightMirrors.set(requestKey, lookup);
   try {
-    return await populate;
+    return await lookup;
   } finally {
-    if (inFlightMirrors.get(mirrorKey) === populate) {
-      inFlightMirrors.delete(mirrorKey);
+    if (inFlightMirrors.get(requestKey) === lookup) {
+      inFlightMirrors.delete(requestKey);
     }
   }
 }
@@ -301,7 +396,6 @@ async function handleDownload(
   context: { params: Promise<{ tag: string; platform: string }> },
   isHead: boolean,
 ): Promise<Response> {
-  await connection();
   const { tag: rawTag, platform: rawPlatform } = await context.params;
   const platform = parsePlatform(rawPlatform);
   if (!platform) return errorJson(400, "invalid_platform");
@@ -337,13 +431,21 @@ async function handleDownload(
   }
 
   const incomingRange = request.headers.get("range")?.trim();
-  const parsedRange = parseRequestedRange(incomingRange);
-  if (incomingRange && !parsedRange) {
+  // Direct downloads can resume beyond the relay's own transfer limit.
+  const parsedRange = parseRequestedRange(
+    incomingRange,
+    relayMode ? MAX_BINARY_BYTES : Number.MAX_SAFE_INTEGER,
+  );
+  if (incomingRange !== undefined && !parsedRange) {
     return errorJson(416, "invalid_range");
   }
 
   const target = await resolveTaggedAssetTarget(tag, platform);
-  if (!target) {
+  if (!target) return errorJson(404, "asset_not_found");
+
+  const assetUrl = safeTaggedAssetDownloadUrl(tag, target.url);
+  const contentDisposition = contentDispositionForFile(target.fileName);
+  if (!assetUrl || !contentDisposition || !assetUrl.endsWith(`/${target.fileName}`)) {
     return errorJson(404, "asset_not_found");
   }
 
@@ -353,18 +455,23 @@ async function handleDownload(
   ).toString();
   const canonicalRelayUrl = `${canonicalDirectUrl}?relay=1`;
   const contentType = contentTypeForPlatform(platform);
-  const contentDisposition = contentDispositionForFile(target.fileName);
+  const info = {
+    directUrl: canonicalDirectUrl,
+    relayUrl: canonicalRelayUrl,
+    fileName: target.fileName,
+    sha256: target.sha256,
+  };
 
-  // Primary delivery: serve from Cloudflare R2 presigned URL so clients receive an authoritative
-  // `Content-Length` (bypassing Next.js 16.4.5+ FORBIDDEN_HEADERS stripping), native Range/206
-  // resume, zero Function body timeout, and native Android `Intent.ACTION_VIEW` handoff.
-  const r2Storage = !relayMode ? tryGetR2Storage() : null;
+  // R2 supplies Content-Length and native Range support without a function body stream.
+  const r2Storage =
+    !relayMode && (target.byteSize ?? 0) <= MAX_R2_MIRROR_BYTES ? tryGetR2Storage() : null;
   if (r2Storage) {
     const mirrored = await ensureR2Mirror({
       storage: r2Storage,
       tag,
       platform,
       target,
+      contentDisposition,
       allowPopulate: !isHead,
     });
     if (mirrored) {
@@ -388,7 +495,7 @@ async function handleDownload(
             });
           }
         } else {
-          // Do not sign `Range` so mobile browsers & download managers can freely issue 206 resume requests.
+          // Leave Range unsigned so clients can resume their downloads.
           const signedGet = await r2Storage.signGetUrl(
             "media",
             mirrored.key,
@@ -399,23 +506,12 @@ async function handleDownload(
             },
           );
           if (resolveJson) {
-            return NextResponse.json(
-              {
-                url: signedGet,
-                directUrl: canonicalDirectUrl,
-                relayUrl: canonicalRelayUrl,
-                fileName: target.fileName,
-                byteSize: mirrored.byteSize,
-                delivery: "r2",
-              },
-              {
-                status: 200,
-                headers: {
-                  "cache-control": "private, no-store, max-age=0",
-                  "x-content-type-options": "nosniff",
-                },
-              },
-            );
+            return resolutionJson({
+              ...info,
+              url: signedGet,
+              byteSize: mirrored.byteSize,
+              delivery: "r2",
+            });
           }
           return new NextResponse(null, {
             status: 307,
@@ -429,77 +525,71 @@ async function handleDownload(
           });
         }
       } catch {
-        // Fall through to streaming relay below if R2 presigning fails.
+        // Fall back to the release asset if R2 presigning fails.
       }
     }
   }
+
+  const isMobilePlatform = platform === "android" || platform === "ios";
+  const oversizedForRelay = target.byteSize !== null && target.byteSize > MAX_R2_MIRROR_BYTES;
+  const shouldRedirectGithubDirect = !relayMode && (!isMobilePlatform || oversizedForRelay);
 
   if (resolveJson) {
     let byteSize = target.byteSize;
     if (byteSize === null) {
       try {
         const probe = await fetchWithHeaderTimeout(
-          target.url,
-          {
-            method: "HEAD",
-            headers: {
-              "user-agent": "PowlShaw-App-Download-Relay",
-              accept: "application/octet-stream, application/vnd.android.package-archive, */*",
-            },
-            redirect: "follow",
-            cache: "no-store",
-          },
+          tag,
+          target.fileName,
+          "HEAD",
           RELAY_HEAD_TIMEOUT_MS,
         );
         if (probe.status === 404) {
           return errorJson(404, "asset_not_found");
         }
         if (probe.status === 200 && hasAllowedBinaryMime(probe.headers)) {
-          byteSize = parsePositiveLength(probe.headers.get("content-length"), MAX_BINARY_BYTES);
+          byteSize = parsePositiveLength(
+            probe.headers.get("content-length"),
+            Number.MAX_SAFE_INTEGER,
+          );
         }
       } catch {
-        // Keep byteSize null and still return canonical relay URL.
+        // Keep the download available even when the size probe fails.
       }
     }
-    return NextResponse.json(
-      {
-        url: relayMode ? canonicalRelayUrl : canonicalDirectUrl,
-        directUrl: canonicalDirectUrl,
-        relayUrl: canonicalRelayUrl,
-        fileName: target.fileName,
-        byteSize,
-        delivery: "relay",
-      },
-      {
-        status: 200,
-        headers: {
-          "cache-control": "private, no-store, max-age=0",
-          "x-content-type-options": "nosniff",
-        },
-      },
-    );
+    const directGithub = !relayMode && (!isMobilePlatform || (byteSize ?? 0) > MAX_R2_MIRROR_BYTES);
+    return resolutionJson({
+      ...info,
+      url: relayMode ? canonicalRelayUrl : directGithub ? assetUrl : canonicalDirectUrl,
+      byteSize,
+      delivery: directGithub ? "github-direct" : "relay",
+    });
   }
 
-  const upstreamHeaders: Record<string, string> = {
-    "user-agent": "PowlShaw-App-Download-Relay",
-    accept: "application/octet-stream, application/vnd.android.package-archive, */*",
-  };
+  if (shouldRedirectGithubDirect) {
+    return new NextResponse(null, {
+      status: 307,
+      headers: {
+        location: assetUrl,
+        "cache-control": "public, max-age=300, s-maxage=1800",
+        "x-content-type-options": "nosniff",
+        "x-powlshaw-download-relay": "github-direct",
+      },
+    });
+  }
+
+  if (target.byteSize !== null && target.byteSize > MAX_BINARY_BYTES) {
+    return errorJson(502, "invalid_asset_size");
+  }
   const hasRange = parsedRange !== null;
-  if (hasRange && incomingRange) {
-    upstreamHeaders["range"] = incomingRange;
-  }
-
   let upstream: Response;
   try {
     upstream = await fetchWithHeaderTimeout(
-      target.url,
-      {
-        method: isHead ? "HEAD" : "GET",
-        headers: upstreamHeaders,
-        redirect: "follow",
-        cache: "no-store",
-      },
+      tag,
+      target.fileName,
+      isHead ? "HEAD" : "GET",
       isHead ? RELAY_HEAD_TIMEOUT_MS : RELAY_CONNECT_TIMEOUT_MS,
+      incomingRange,
     );
   } catch {
     return errorJson(502, "upstream_unreachable");
@@ -563,7 +653,17 @@ async function handleDownload(
     headers.set("etag", etag);
   }
 
-  return new NextResponse(isHead ? null : upstream.body, {
+  let body: ReadableStream<Uint8Array> | null = null;
+  if (!isHead) {
+    if (!upstream.body) return errorJson(502, "unexpected_upstream_content");
+    // A resume or short range probe can omit part or all of the signature.
+    const checkMagic =
+      !isPartial ||
+      (/^bytes 0+-/.test(contentRange ?? "") && parsedLength >= packageMagic(platform).length);
+    body = await validatedRelayStream(platform, upstream.body, parsedLength, checkMagic);
+    if (!body) return errorJson(502, "unexpected_upstream_content");
+  }
+  return new NextResponse(body, {
     status: isPartial ? 206 : 200,
     headers,
   });
@@ -573,6 +673,7 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ tag: string; platform: string }> },
 ): Promise<Response> {
+  await connection();
   return handleDownload(request, context, false);
 }
 
@@ -580,5 +681,6 @@ export async function HEAD(
   request: Request,
   context: { params: Promise<{ tag: string; platform: string }> },
 ): Promise<Response> {
+  await connection();
   return handleDownload(request, context, true);
 }
