@@ -624,3 +624,421 @@ fn resume_directories_are_safely_named_and_purged_on_takedown_and_logout() -> Re
     assert!(!account.resume_root().exists());
     Ok(())
 }
+
+#[test]
+fn failed_final_chunk_restores_secure_delete_and_can_retry() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    managed_book(&p)?;
+    p.stage_remove_books(&["a"], RemoveMode::RemoveEntry)?;
+    p.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_final BEFORE DELETE ON local_books
+         BEGIN SELECT RAISE(ABORT,'purge failed'); END;",
+    )?;
+    let error = p.drain_pending_purges_chunk(256).unwrap_err();
+    assert!(error.to_string().contains("purge failed"));
+    assert_secure_delete(&p)?;
+    assert!(p.has_pending_purges()?);
+    assert!(p.dir.join("originals/a").exists());
+    assert!(p.db.query_row(
+        "SELECT count(*)=130 FROM chapter_fts WHERE book_id='a'",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    p.db.execute_batch("DROP TRIGGER fail_final")?;
+    assert!(!p.drain_pending_purges_chunk(256)?);
+    assert_secure_delete(&p)
+}
+
+#[test]
+fn denial_during_purge_retires_remote_records_without_clearing_the_denial() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "acct:reader")?;
+    p.db.execute_batch(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at,remote_ref)
+         VALUES('a','reading_book','a','Book','TXT',1,'remote');
+         INSERT INTO remote_cache(kind,remote_ref,root_ref,payload_json)
+         VALUES('test','chapter','remote','{}'),('test','other','other','{}');",
+    )?;
+    p.stage_remove_books(&["a"], RemoveMode::RemoveEntry)?;
+    p.denial_writer()?.record_taken_down("remote")?;
+    assert!(!p.drain_pending_purges_chunk(64)?);
+    assert!(p.is_book_denied("remote")?);
+    assert!(p.db.query_row(
+        "SELECT count(*)=1 AND min(root_ref)='other' FROM remote_cache",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    assert_secure_delete(&p)?;
+    p.purge_taken_down_book("remote")?;
+    assert!(!p.is_book_denied("remote")?);
+    Ok(())
+}
+
+fn managed_book(p: &Partition) -> Result<()> {
+    p.db.execute_batch(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+         VALUES('a','local','a','Book','TXT',1);
+         INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+         VALUES('ch','a',0,'chapter','chapter',1,'[\"needle\"]');
+         INSERT INTO file_bindings(book_id,uri,fingerprint) VALUES('a','originals/a','x');
+         INSERT INTO assets(id,book_id,kind,relative_path,size,digest,mime,state)
+         VALUES('src','a','source_book','originals/a',1,'x','text/plain','ready'),
+               ('art','a','cover','covers/art',1,'x','image/png','ready');
+         INSERT INTO cover_variants VALUES('a',240,300,'covers/small');
+         INSERT INTO marks(id,book_id,kind,quote,note,updated_at)
+         VALUES('m','a','note','excerpt','note',0);
+         INSERT INTO bookmarks VALUES('bm','a',0,'chapter','Chapter','excerpt',1);
+         INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('book','a','size','12');",
+    )?;
+    for path in ["originals/a", "covers/small", "covers/art"] {
+        std::fs::write(p.dir.join(path), b"x")?;
+    }
+    p.save_group("group", "Group", 0)?;
+    p.membership("group", "a", true)?;
+    p.navigate("a", 0, 1)?;
+    p.complete("a", "chapter", true)?;
+    p.override_metadata("a", Some("Override"), None, None, Some("art"))?;
+    index_chapter(&p.db, "a", 0, &vec!["needle".to_owned(); 130])?;
+    Ok(())
+}
+
+#[test]
+fn staged_removal_detaches_now_and_purges_in_bounded_chunks_after_reopen() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    managed_book(&p)?;
+    p.db.execute_batch(
+        r#"CREATE TABLE client_settings(key TEXT PRIMARY KEY,value TEXT);
+           INSERT INTO client_settings VALUES('memo:a','"memo"'),('finished:a','true');
+           INSERT INTO marks(id,book_id,kind,note,owned,updated_at)
+           VALUES('blank','a','note',' ',1,0),('other','a','note','other',0,0);
+           INSERT INTO golden_kv(key,value_json) VALUES('state_v1','{"books":[{"id":"a"}]}');"#,
+    )?;
+    assert_eq!(p.stats_counts()?.0, 1);
+    assert_eq!(
+        serde_json::to_value(&p.books()?[0])?["localFileReleased"],
+        false
+    );
+    assert_eq!(p.search(None, "needle")?.len(), 130);
+    std::fs::create_dir_all(p.resume_book_dir("a"))?;
+    p.queue_deferred_fts("a")?;
+    let staged = p.stage_remove_books(&["unknown", "a", "a"], RemoveMode::RemoveEntry)?;
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].title, "Book");
+    assert_eq!(serde_json::to_value(&staged[0])?["mode"], "remove_entry");
+    assert!(!p.resume_book_dir("a").exists());
+    assert!(p.has_pending_purges()?);
+    assert!(!p.is_book_fts_pending("a")?);
+    assert!(p.books()?.is_empty());
+    assert_eq!(p.groups()?[0].book_count, 0);
+    assert_eq!(p.stats_counts()?, (0, 2));
+    assert!(p.search(None, "needle")?.is_empty());
+    assert!(p.search(Some("a"), "ne")?.is_empty());
+    assert!(p.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_books WHERE id='a')
+            AND (SELECT count(*) FROM chapter_fts)=130
+            AND EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id='a')
+            AND NOT EXISTS(SELECT 1 FROM client_settings)
+            AND (SELECT json_array_length(value_json,'$.books') FROM golden_kv)=0
+            AND (SELECT count(*) FROM marks)=2
+            AND (SELECT count(*) FROM marks WHERE book_id IS NULL AND quote IS NULL
+                 AND visibility='private_self' AND anchor_state='detached' AND origin_label='Book'
+                 AND note IN ('note','memo'))=2",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    assert!(p.drain_pending_purges_chunk(1)?);
+    assert_secure_delete(&p)?;
+    assert_eq!(
+        p.db.query_row("SELECT count(*) FROM chapter_fts", [], |r| r
+            .get::<_, usize>(0))?,
+        66
+    );
+    drop(p);
+
+    let mut p = Partition::open(root.path(), "device")?;
+    assert!(p.drain_pending_purges_chunk(66)?);
+    assert!(p.dir.join("originals/a").exists());
+    assert!(!p.drain_pending_purges_chunk(64)?);
+    assert!(!p.drain_pending_purges_chunk(64)?);
+    assert_secure_delete(&p)?;
+    assert!(p.db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM local_books)
+            AND NOT EXISTS(SELECT 1 FROM chapter_fts)
+            AND NOT EXISTS(SELECT 1 FROM pending_unlinks)
+            AND EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id='a')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    for path in ["originals/a", "covers/small", "covers/art"] {
+        assert!(!p.dir.join(path).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn release_copy_preserves_the_card_and_reader_data() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    managed_book(&p)?;
+    p.queue_deferred_fts("a")?;
+    p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)?;
+    assert_eq!(p.pending_fts_count()?, 0);
+    let card = &p.books()?[0];
+    assert!(card.local_file_released && !card.offline_ready);
+    assert_eq!(card.binding_status, "missing");
+    assert_eq!(serde_json::to_value(card)?["localFileReleased"], true);
+    assert!(p.db.query_row(
+        "SELECT count(*)=1 AND min(relative_path)='originals/a' FROM pending_unlinks",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    let mut worker = Partition::attach(root.path(), "device")?;
+    assert!(!worker.drain_pending_purges_chunk(256)?);
+    assert_secure_delete(&worker)?;
+    let card = &p.books()?[0];
+    assert_eq!(card.title, "Override");
+    assert_eq!(card.cover_url.as_deref(), Some("cover:art"));
+    assert_eq!(card.completed_chapter_keys, ["chapter"]);
+    assert_eq!(card.group_ids, ["group"]);
+    assert_eq!(card.total_chapters, 0);
+    assert!(card.local_file_released && !card.offline_ready);
+    assert!(!p.dir.join("originals/a").exists());
+    assert!(p.dir.join("covers/small").exists());
+    assert!(p.dir.join("covers/art").exists());
+    assert!(p.db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM chapter_fts)
+            AND NOT EXISTS(SELECT 1 FROM assets WHERE kind='source_book')
+            AND EXISTS(SELECT 1 FROM file_bindings WHERE status='missing')
+            AND EXISTS(SELECT 1 FROM cover_variants)
+            AND EXISTS(SELECT 1 FROM reading_progress WHERE furthest_offset=1)
+            AND EXISTS(SELECT 1 FROM bookmarks)
+            AND EXISTS(SELECT 1 FROM marks WHERE book_id='a' AND quote='excerpt')
+            AND EXISTS(SELECT 1 FROM preferences WHERE key='size')
+            AND NOT EXISTS(SELECT 1 FROM removed_from_shelf)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    Ok(())
+}
+
+#[test]
+fn remove_entry_upgrades_a_queued_release_and_includes_both_covers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    managed_book(&p)?;
+    p.db.execute_batch(
+        r#"CREATE TABLE client_settings(key TEXT PRIMARY KEY,value TEXT);
+           INSERT INTO client_settings VALUES('memo:a','"memo"');"#,
+    )?;
+    let release = p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)?;
+    assert_eq!(release.len(), 1);
+    assert_eq!(release[0].mode, RemoveMode::ReleaseCopy);
+    assert!(p.books()?[0].local_file_released);
+    assert!(p.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM marks WHERE book_id='a' AND quote='excerpt')
+            AND EXISTS(SELECT 1 FROM client_settings WHERE key='memo:a')
+            AND (SELECT count(*) FROM pending_unlinks)=1",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+
+    let upgraded = p.stage_remove_books(&["a"], RemoveMode::RemoveEntry)?;
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(upgraded[0].mode, RemoveMode::RemoveEntry);
+    assert!(p.books()?.is_empty());
+    assert!(
+        p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)?
+            .is_empty()
+    );
+    assert!(p.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_book_purges WHERE book_id='a' AND mode='remove_entry')
+            AND EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id='a')
+            AND NOT EXISTS(SELECT 1 FROM client_settings)
+            AND (SELECT count(*) FROM marks WHERE book_id IS NULL AND quote IS NULL
+                AND anchor_state='detached' AND visibility='private_self'
+                AND note IN ('note','memo'))=2
+            AND (SELECT count(*) FROM pending_unlinks WHERE book_id='a'
+                AND relative_path IN ('originals/a','covers/small','covers/art'))=3
+            AND (SELECT count(*) FROM chapter_fts)=130",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    assert_secure_delete(&p)?;
+    assert!(p.drain_pending_purges_chunk(64)?);
+    assert_secure_delete(&p)?;
+    assert!(!p.drain_pending_purges_chunk(128)?);
+    assert_secure_delete(&p)?;
+    assert!(p.db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM local_books)
+            AND NOT EXISTS(SELECT 1 FROM pending_unlinks)
+            AND NOT EXISTS(SELECT 1 FROM chapter_fts)
+            AND EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id='a')
+            AND (SELECT count(*) FROM marks)=2",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    for path in ["originals/a", "covers/small", "covers/art"] {
+        assert!(!p.dir.join(path).try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_release_is_a_no_op_and_ready_flags_cannot_override_release() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    managed_book(&p)?;
+    let ids = ["a".to_owned()];
+    let before = &p.books_filtered(Some(&ids))?[0];
+    assert!(before.offline_ready && !before.local_file_released);
+    assert_eq!(
+        p.stage_remove_books(&["a", "a"], RemoveMode::ReleaseCopy)?
+            .len(),
+        1
+    );
+    assert!(
+        p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)?
+            .is_empty()
+    );
+    assert!(!p.drain_pending_purges_chunk(256)?);
+    p.db.execute_batch(
+        "UPDATE local_books SET availability='ready' WHERE id='a';
+         UPDATE file_bindings SET status='ready' WHERE book_id='a';",
+    )?;
+    assert!(
+        p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)?
+            .is_empty()
+    );
+    assert!(!p.has_pending_purges()?);
+    let after = &p.books_filtered(Some(&ids))?[0];
+    assert!(after.local_file_released && !after.offline_ready);
+    assert_eq!(after.binding_status, "missing");
+    assert_eq!(serde_json::to_value(after)?["localFileReleased"], true);
+    assert_eq!(serde_json::to_value(after)?["offlineReady"], false);
+    assert_secure_delete(&p)
+}
+
+#[test]
+fn empty_fts_purge_restores_secure_delete_even_when_release_rolls_back() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    managed_book(&p)?;
+    p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)?;
+    assert!(p.drain_pending_purges_chunk(130)?);
+    assert_secure_delete(&p)?;
+    p.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_release BEFORE DELETE ON spine_items
+         BEGIN SELECT RAISE(ABORT,'release failed'); END;",
+    )?;
+    let error = p.drain_pending_purges_chunk(0).unwrap_err();
+    assert!(error.to_string().contains("release failed"));
+    assert_secure_delete(&p)?;
+    assert!(p.has_pending_purges()?);
+    p.db.execute_batch("DROP TRIGGER fail_release")?;
+    assert!(!p.drain_pending_purges_chunk(0)?);
+    assert!(!p.has_pending_purges()?);
+    assert!(!p.drain_pending_purges_chunk(0)?);
+    assert_secure_delete(&p)
+}
+
+#[test]
+fn quarantined_removals_never_sync_and_invalid_releases_roll_back_the_batch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    p.db.execute_batch(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at,availability,storage_mode)
+         VALUES('q','local','q','Q','TXT',1,'quarantine','copy'),
+               ('m','local','m','M','TXT',1,'missing','link');
+         UPDATE local_books SET title=CAST(x'FF' AS TEXT) WHERE id='q';
+         INSERT INTO quarantine(book_id,reason) VALUES('m','bad');
+         CREATE TABLE client_settings(key TEXT PRIMARY KEY,value TEXT);
+         INSERT INTO client_settings VALUES('memo:q',CAST(x'FF' AS TEXT));",
+    )?;
+    assert!(
+        p.stage_remove_books(&["q", "m"], RemoveMode::ReleaseCopy)
+            .is_err()
+    );
+    assert!(!p.has_pending_purges()?);
+    assert_eq!(
+        p.stage_remove_books(&["q", "m"], RemoveMode::RemoveEntry)?
+            .len(),
+        2
+    );
+    assert!(p.drain_pending_purges_chunk(64)?);
+    assert!(!p.drain_pending_purges_chunk(64)?);
+    assert!(p.db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM quarantine) AND NOT EXISTS(SELECT 1 FROM local_books)
+            AND NOT EXISTS(SELECT 1 FROM removed_from_shelf)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    Ok(())
+}
+
+#[test]
+fn flush_before_reimport_only_finishes_the_requested_book() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    p.db.execute_batch(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+         VALUES('first','local','first','First','TXT',1),('b','local','b','Book','TXT',1);",
+    )?;
+    index_chapter(&p.db, "b", 0, &vec!["old".into(); 513])?;
+    p.stage_remove_books(&["first", "b"], RemoveMode::RemoveEntry)?;
+    p.queue_deferred_fts("b")?;
+    p.flush_purge_for_book("b")?;
+    assert!(p.has_pending_purges()?);
+    assert!(!p.is_book_fts_pending("b")?);
+    p.db.execute_batch(
+        "UPDATE preferences SET value_json='false' WHERE target_id='b' AND key='shelf.removed';
+         INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+         VALUES('b','local','b','New','TXT',2);",
+    )?;
+    p.flush_purge_for_book("b")?;
+    assert!(!p.drain_pending_purges_chunk(64)?);
+    assert_eq!(p.books()?[0].title, "New");
+    assert_eq!(
+        p.db.query_row("SELECT count(*) FROM chapter_fts", [], |r| r
+            .get::<_, usize>(0))?,
+        0
+    );
+    assert_secure_delete(&p)
+}
+
+#[test]
+fn account_staging_hides_without_a_tombstone_and_takedown_supersedes_both_queues() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "acct:reader")?;
+    p.db.execute_batch(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at,enrolled,remote_ref)
+         VALUES('a','reading_book','a','Book','TXT',1,1,'remote');
+         INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+         VALUES('ch','a',0,'chapter','chapter',1,'[\"needle\"]');
+         CREATE TEMP TRIGGER protect_account BEFORE DELETE ON local_books
+         WHEN (SELECT secure_delete FROM pragma_secure_delete)<>1
+         BEGIN SELECT RAISE(ABORT,'account secure_delete disabled'); END;",
+    )?;
+    p.save_group("g", "Group", 1)?;
+    p.membership("g", "a", true)?;
+    p.complete("a", "chapter", true)?;
+    index_chapter(&p.db, "a", 0, &["needle".into()])?;
+    assert_eq!(p.stats_counts()?.0, 1);
+    assert!(
+        p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)
+            .is_err()
+    );
+    p.stage_remove_books(&["a"], RemoveMode::RemoveEntry)?;
+    assert!(p.books()?.is_empty());
+    assert_eq!(p.groups()?[0].book_count, 0);
+    assert_eq!(p.stats_counts()?.0, 0);
+    assert!(p.search(Some("a"), "ne")?.is_empty());
+    assert!(p.search(None, "needle")?.is_empty());
+    p.queue_deferred_fts("a")?;
+    p.purge_taken_down_book("remote")?;
+    assert!(!p.has_pending_purges()?);
+    assert_eq!(p.pending_fts_count()?, 0);
+    assert!(!p.is_book_denied("remote")?);
+    assert_secure_delete(&p)
+}

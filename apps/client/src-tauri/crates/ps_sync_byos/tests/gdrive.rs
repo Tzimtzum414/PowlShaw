@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use ps_sync_byos::{
-    Cloud, CloudBackend, CloudObjectMissing, GoogleDrive, Journal, MAX_SEGMENT, Operation, Segment,
-    read_cloud_response, safe_cloud_path, send_cloud_request,
+    Cloud, CloudBackend, CloudObjectMissing, ConnectionTestError, GoogleDrive, Journal,
+    MAX_SEGMENT, NetworkConfig, Operation, ProxyMode, Segment, SyncCancelled, SyncControl,
+    apply_network_config, default_network_config, proxy_failure, read_cloud_response,
+    safe_cloud_path, send_cloud_request, send_cloud_request_controlled, set_default_network_config,
+    with_active_control,
 };
-use reqwest::Url;
+use reqwest::{Method, Url, blocking::Client};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -25,6 +28,7 @@ mod gdrive;
 use gdrive::GoogleDriveRemote;
 
 type Reply = (u16, Vec<u8>);
+const DROP_CONNECTION: u16 = 0;
 
 fn ok(value: Value) -> Reply {
     (200, value.to_string().into_bytes())
@@ -100,7 +104,8 @@ impl Request {
         let mut start = line.split_whitespace();
         let method = start.next().context("missing method")?.to_owned();
         let path = start.next().context("missing target")?;
-        let url = Url::parse(&format!("http://127.0.0.1{path}"))?;
+        // HTTP proxy requests use an absolute target, direct requests use a path.
+        let url = Url::parse("http://127.0.0.1/")?.join(path)?;
         let mut headers = HashMap::new();
         loop {
             line.clear();
@@ -173,6 +178,14 @@ impl Request {
 }
 
 fn exchange(replies: Vec<Reply>, run: impl FnOnce(u16) -> Result<()>) -> Result<Vec<Request>> {
+    exchange_observed(replies, || None, run)
+}
+
+fn exchange_observed(
+    replies: Vec<Reply>,
+    mut retry_after: impl FnMut() -> Option<u64> + Send + 'static,
+    run: impl FnOnce(u16) -> Result<()>,
+) -> Result<Vec<Request>> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -198,9 +211,15 @@ fn exchange(replies: Vec<Reply>, run: impl FnOnce(u16) -> Result<()>) -> Result<
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             requests.push(Request::read(&stream)?);
+            if status == DROP_CONNECTION {
+                continue;
+            }
+            let header = retry_after()
+                .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+                .unwrap_or_default();
             write!(
                 stream,
-                "HTTP/1.1 {status} Mock\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 {status} Mock\r\nConnection: close\r\n{header}Content-Length: {}\r\n\r\n",
                 body.len()
             )?;
             stream.write_all(&body)?;
@@ -211,6 +230,211 @@ fn exchange(replies: Vec<Reply>, run: impl FnOnce(u16) -> Result<()>) -> Result<
     let requests = server.join().unwrap();
     result?;
     requests
+}
+
+#[test]
+fn idempotent_requests_replay_the_same_bytes_after_transient_failures() -> Result<()> {
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    for (method, status) in [
+        (Method::GET, 503),
+        (Method::PUT, DROP_CONNECTION),
+        (Method::DELETE, 429),
+    ] {
+        let requests = exchange(vec![(status, vec![]), (200, vec![])], |port| {
+            let mut request =
+                client.request(method.clone(), format!("http://127.0.0.1:{port}/object"));
+            if method == Method::PUT {
+                request = request.header("If-None-Match", "*").body("immutable");
+            }
+            let response = send_cloud_request_controlled(request, true, None)?;
+            assert_eq!(response.status(), 200);
+            Ok(())
+        })?;
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.method, method.as_str());
+            assert_eq!(request.url.path(), "/object");
+            if method == Method::PUT {
+                assert_eq!(request.headers["if-none-match"], "*");
+                assert_eq!(request.body, b"immutable");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_posts_are_not_replayed() -> Result<()> {
+    let client = Client::builder().no_proxy().build()?;
+    for status in [503, 429, DROP_CONNECTION] {
+        let requests = exchange(vec![(status, vec![])], |port| {
+            let request = client.post(format!("http://127.0.0.1:{port}/create"));
+            let result = send_cloud_request(request, false);
+            if status == DROP_CONNECTION {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?.status(), status);
+            }
+            Ok(())
+        })?;
+        assert_eq!(requests.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn weak_network_waits_for_short_retry_after_and_returns_long_throttles() -> Result<()> {
+    struct Restore(NetworkConfig);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_default_network_config(self.0.clone()).unwrap();
+        }
+    }
+    let _restore = Restore(default_network_config());
+    let config = NetworkConfig {
+        proxy_mode: ProxyMode::Direct,
+        weak_network_mode: true,
+        ..NetworkConfig::default()
+    };
+    let client = apply_network_config(Client::builder(), &config)?.build()?;
+    set_default_network_config(config)?;
+    let mut delays = [1, 120].into_iter();
+    let requests = exchange_observed(
+        vec![(429, vec![]), (503, vec![])],
+        move || delays.next(),
+        |port| {
+            let request = client.get(format!("http://127.0.0.1:{port}/object"));
+            let control = SyncControl::default();
+            // Bound the test itself if the 120-second delay ever slips through.
+            let cancel = control.cancel.clone();
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let watchdog = thread::spawn(move || {
+                if wait.recv_timeout(Duration::from_secs(4)).is_err() {
+                    cancel.store(true, Ordering::Release);
+                }
+            });
+            let started = Instant::now();
+            let response = send_cloud_request_controlled(request, true, Some(&control));
+            let elapsed = started.elapsed();
+            let _ = done.send(());
+            watchdog.join().unwrap();
+            assert_eq!(response?.status(), 503);
+            assert!(elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(4));
+            Ok(())
+        },
+    )?;
+    assert_eq!(requests.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn dropped_proxy_connection_omits_proxy_target_and_authorization_from_errors() -> Result<()> {
+    let requests = exchange(vec![(DROP_CONNECTION, vec![])], |port| {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let config = NetworkConfig {
+            proxy_mode: ProxyMode::Custom,
+            proxy_url: Some(proxy_url.clone()),
+            weak_network_mode: true,
+        };
+        let client = apply_network_config(Client::builder(), &config)?.build()?;
+        let request = client
+            .post("http://127.0.0.1:1/private-target")
+            .bearer_auth("<REDACTED>");
+        let error = send_cloud_request_controlled(request, false, None).unwrap_err();
+        let transport = error
+            .downcast_ref::<reqwest::Error>()
+            .context("missing transport error")?;
+        assert!(transport.url().is_none());
+        let diagnostic = format!("{error:#} {error:?}");
+        assert!(!diagnostic.contains(&proxy_url));
+        assert!(!diagnostic.contains("private-target"));
+        assert!(!diagnostic.contains("<REDACTED>"));
+        Ok(())
+    })?;
+    assert_eq!(requests[0].url.path(), "/private-target");
+    assert!(requests[0].headers.contains_key("authorization"));
+    Ok(())
+}
+
+#[test]
+fn explicit_control_overrides_the_scope_and_stops_before_retry() -> Result<()> {
+    let active = SyncControl::default();
+    active.cancel.store(true, Ordering::Release);
+    let explicit = SyncControl::default();
+    let cancel = explicit.cancel.clone();
+    let requests = exchange_observed(
+        vec![(503, vec![])],
+        move || {
+            cancel.store(true, Ordering::Release);
+            Some(1)
+        },
+        |port| {
+            with_active_control(&active, || {
+                let client = Client::builder().no_proxy().build()?;
+                let request = client.get(format!("http://127.0.0.1:{port}/object"));
+                let error =
+                    send_cloud_request_controlled(request, true, Some(&explicit)).unwrap_err();
+                assert!(error.is::<SyncCancelled>());
+                Ok(())
+            })
+        },
+    )?;
+    assert_eq!(requests.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn drive_retries_media_and_delete_and_honors_scoped_cancellation() -> Result<()> {
+    let key = "vault/books/hash/complete";
+    let listing = ok(json!({"files":[{"name":key,"id":"obj"}]}));
+    let requests = exchange(
+        vec![
+            root(),
+            listing.clone(),
+            (503, vec![]),
+            (200, b"book".to_vec()),
+            listing,
+            (429, vec![]),
+            (204, vec![]),
+        ],
+        |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+            let control = SyncControl::default();
+            control.cancel.store(true, Ordering::Release);
+            with_active_control(&control, || {
+                assert!(drive.get(key).unwrap_err().is::<SyncCancelled>());
+                assert!(drive.delete(key).unwrap_err().is::<SyncCancelled>());
+            });
+            assert_eq!(drive.get(key)?, b"book");
+            drive.delete(key)
+        },
+    )?;
+    for (start, method) in [(2, "GET"), (5, "DELETE")] {
+        for request in &requests[start..start + 2] {
+            assert_eq!(request.method, method);
+            assert_eq!(request.url.path(), "/drive/v3/files/obj");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn drive_reports_proxy_failures_without_echoing_the_response() -> Result<()> {
+    exchange(vec![(407, b"private diagnostic".to_vec())], |port| {
+        let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+        let error = drive
+            .test_connection()
+            .unwrap_err()
+            .downcast::<ConnectionTestError>()?;
+        assert_eq!(error.error_code, "proxy_error");
+        assert_eq!(error.detail, "代理连接失败，请检查代理地址和端口");
+        assert_eq!(error.status, Some(407));
+        Ok(())
+    })?;
+    Ok(())
 }
 
 #[test]

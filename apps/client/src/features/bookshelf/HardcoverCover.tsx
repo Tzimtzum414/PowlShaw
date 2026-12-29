@@ -134,7 +134,7 @@ export function HardcoverCover({
       ) : null}
 
       {hasBindingIssue && !thumb ? (
-        <span className="ps-ui-label absolute bottom-1.5 left-[10%] z-10 inline-flex items-center gap-1 rounded-[4px] bg-[var(--bg-sheet)] px-1 py-0.5 text-[12px] text-[var(--ink-primary)] shadow-none">
+        <span className="ps-ui-label absolute bottom-2 right-2 z-10 inline-flex items-center gap-1 rounded-[4px] bg-[var(--bg-sheet)] px-1.5 py-0.5 text-[12px] text-[var(--ink-primary)] shadow-none">
           <Icon name="link" size={10} />
           需重连
         </span>

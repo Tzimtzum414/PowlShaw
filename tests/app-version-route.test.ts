@@ -21,6 +21,22 @@ function androidRelease(tag: string, id = 1) {
   return { tag_name: tag, assets: [asset(tag, "release.apk", id)] };
 }
 
+const testPlatformSuffixes = {
+  android: "-android-release.apk",
+  ios: "-ios-unsigned.ipa",
+  windows: "-windows-x64-setup.exe",
+  "macos-arm64": "-macos-arm64.zip",
+  "macos-x64": "-macos-x64.zip",
+  linux: "-linux-amd64.deb",
+} as const;
+const testPlatforms = Object.keys(testPlatformSuffixes) as Array<keyof typeof testPlatformSuffixes>;
+
+type TestPlatform = (typeof testPlatforms)[number];
+
+function releaseAsset(tag: string, platform: TestPlatform, id: number) {
+  return asset(tag, "PowlShaw-v" + tag.replace("app-v", "") + testPlatformSuffixes[platform], id);
+}
+
 describe("GET /api/app/version", () => {
   beforeEach(() => {
     // A depleted one-shot mock must never fall through to the real network.
@@ -339,11 +355,109 @@ describe("GET /api/app/version", () => {
     const json = (await response.json()) as Record<string, unknown>;
     expect(json["source"]).toBe("fallback");
     expect(json["latestVersion"]).toBe(clientPkg.version);
-    expect(json["latestVersion"]).toBe("3.3.0");
-    expect(json["tagName"]).toBe("app-v3.3.0");
-    const release = (await import("../apps/web/src/config/mobile-releases/3.3.0.json")).default;
+    expect(json["latestVersion"]).toBe("3.4.0");
+    expect(json["tagName"]).toBe("app-v3.4.0");
+    const release = (await import("../apps/web/src/config/mobile-releases/3.4.0.json")).default;
     expect(json["notesSummary"]).toEqual(release.highlights);
     expect(json["releaseUrl"]).toBe("https://github.com/Tzimtzum414/PowlShaw/releases/latest");
+  });
+
+  it("keeps a staged v3.4.0 release filtered by available platform", async () => {
+    const currentTag = "app-v3.4.0";
+    const previousTag = "app-v3.3.9";
+    const currentAssets = [
+      releaseAsset(currentTag, "android", 1),
+      releaseAsset(currentTag, "windows", 2),
+      releaseAsset(currentTag, "linux", 3),
+    ];
+    const previousAssets = testPlatforms.map((platform, index) =>
+      releaseAsset(previousTag, platform, index + 10),
+    );
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json([
+        { tag_name: currentTag, assets: currentAssets },
+        { tag_name: previousTag, assets: previousAssets },
+      ]),
+    );
+    const { GET } = await import("../apps/web/src/app/api/app/version/route");
+    const defaultResponse = await GET(new Request("https://powlshaw.com/api/app/version?fresh=1"));
+    const defaultJson = (await defaultResponse.json()) as Record<string, unknown>;
+    expect(defaultJson["tagName"]).toBe(previousTag);
+    const androidResponse = await GET(
+      new Request("https://powlshaw.com/api/app/version?platform=android&fresh=1"),
+    );
+    const androidJson = (await androidResponse.json()) as Record<string, unknown>;
+    expect(androidJson["tagName"]).toBe(currentTag);
+    expect(androidJson["androidApkUrl"]).toContain("PowlShaw-v3.4.0-android-release.apk");
+    const iosResponse = await GET(
+      new Request("https://powlshaw.com/api/app/version?platform=ios&fresh=1"),
+    );
+    const iosJson = (await iosResponse.json()) as Record<string, unknown>;
+    expect(iosJson["tagName"]).toBe(previousTag);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves all v3.4.0 platform assets and SHA256SUMS entries", async () => {
+    const tag = "app-v3.4.0";
+    const canonicalAssets = testPlatforms.map((platform, index) =>
+      releaseAsset(tag, platform, index + 1),
+    );
+    const arm64Asset = asset(tag, "PowlShaw-v3.4.0-android-arm64-release.apk", 20);
+    const checksumEntries = [...canonicalAssets, arm64Asset].map(
+      (item, index) => String(index + 1).repeat(64) + "  " + item.name,
+    );
+    const checksumBody = checksumEntries.join("\n");
+    const checksumAsset = { ...asset(tag, "SHA256SUMS.txt", 30), size: checksumBody.length };
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        Response.json([
+          {
+            tag_name: tag,
+            name: "PowlShaw App v3.4.0",
+            html_url: "https://github.com/Tzimtzum414/PowlShaw/releases/tag/" + tag,
+            assets: [...canonicalAssets, arm64Asset, checksumAsset],
+          },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        new Response(checksumBody, {
+          status: 200,
+          headers: { "content-length": String(checksumBody.length) },
+        }),
+      );
+    const { GET } = await import("../apps/web/src/app/api/app/version/route");
+    const response = await GET(new Request("https://powlshaw.com/api/app/version?fresh=1"));
+    const json = (await response.json()) as Record<string, unknown>;
+    const platformAssets = json["platformAssets"] as Record<string, Record<string, unknown>>;
+    expect(json["tagName"]).toBe(tag);
+    expect(Object.keys(platformAssets).sort()).toEqual([...testPlatforms].sort());
+    expect(platformAssets["android"]?.["fileName"]).toBe(
+      "PowlShaw-v3.4.0-android-arm64-release.apk",
+    );
+    for (const [index, platform] of testPlatforms.entries()) {
+      expect(platformAssets[platform]?.["directUrl"]).toBe(
+        "/api/app/download/" + tag + "/" + platform,
+      );
+      const expectedChecksumDigit = platform === "android" ? testPlatforms.length + 1 : index + 1;
+      expect(platformAssets[platform]?.["sha256"]).toBe(String(expectedChecksumDigit).repeat(64));
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps v3.4.0 fallback highlights non-empty and plain Chinese", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
+    const release = (await import("../apps/web/src/config/mobile-releases/3.4.0.json")).default;
+    const { fetchLatestAppRelease } = await import("../apps/web/src/lib/server/app-release");
+    const payload = await fetchLatestAppRelease(true);
+    expect(payload.source).toBe("fallback");
+    expect(payload.notesSummary).toEqual(release.highlights);
+    expect(payload.notesSummary.length).toBeGreaterThan(0);
+    expect(
+      payload.notesSummary.every(
+        (highlight) => /[\u3400-\u9fff]/u.test(highlight) && !/[<>{}]/.test(highlight),
+      ),
+    ).toBe(true);
   });
 
   it("prefers the slim arm64-v8a Android APK when both arm64 and universal APKs are published", async () => {

@@ -1,4 +1,4 @@
-use crate::{native, reader, remote, sync};
+use crate::{library_ops, native, reader, remote, sync};
 use anyhow::{Context, Result, ensure};
 use ps_db::Partition;
 use ps_keystore::KeyStore;
@@ -118,6 +118,7 @@ impl Client {
         let (root, vault) = native::init(app)?;
         let personal = Partition::open(&root.join("personal"), "device")?;
         prepare(&personal)?;
+        sync::management::load_and_apply_network_prefs(&personal);
         Ok(Self {
             personal,
             account: None,
@@ -135,6 +136,7 @@ impl Client {
         let (root, vault) = native::init(app)?;
         let personal = Partition::open(&root.join("personal"), "device")?;
         prepare(&personal)?;
+        sync::management::load_and_apply_network_prefs(&personal);
         let mut c = Self {
             personal,
             account: None,
@@ -230,6 +232,10 @@ impl Client {
         }
         Ok(result)
     }
+
+    // The remote cleanup tests exercise the synchronous delete path directly.
+    // Library IPC always stages removals on its own worker.
+    #[cfg(all(test, desktop))]
     pub(super) fn remove_library_book(&mut self, b: &str) -> Result<()> {
         let personal = self.part(b)?.scope == "device";
         self.close_book(b);
@@ -246,19 +252,6 @@ impl Client {
             }
             result => result,
         }
-    }
-
-    fn local_book_exists(&self, id: &str) -> Result<bool> {
-        for partition in self.parts() {
-            if partition.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM local_books WHERE id=?)",
-                [id],
-                |row| row.get::<_, bool>(0),
-            )? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     pub(crate) fn prepare_png(&self, args: &V, filename: &str, generation: u64) -> Result<V> {
@@ -285,7 +278,7 @@ impl Client {
         Ok(payload)
     }
 
-    fn imported_books(&mut self, ids: &[String], failures: Vec<V>) -> Result<V> {
+    pub(crate) fn imported_books(&mut self, ids: &[String], failures: Vec<V>) -> Result<V> {
         let books = if ids.is_empty() {
             json!([])
         } else {
@@ -301,6 +294,16 @@ impl Client {
     pub fn execute(&mut self, name: &str, a: &V, app: &AppHandle) -> Result<V> {
         let p = &self.personal;
         let book = a["bookId"].as_str().unwrap_or("");
+        if !book.is_empty()
+            && matches!(
+                name,
+                "reader_load_window" | "reader_load_chapters" | "reader_search_fts"
+            )
+            && p.is_book_fts_pending(book).unwrap_or(false)
+        {
+            let _ = p.prioritize_fts_book(book);
+            library_ops::wake_fts_worker(app, p.dir.clone());
+        }
         let ids = || -> Result<Vec<&str>> {
             a["bookIds"]
                 .as_array()
@@ -358,6 +361,9 @@ impl Client {
             "fonts_import_chunk" => crate::media::fonts_import_chunk(self, a),
             "library_import_bytes" => {
                 let batch = crate::media::import_files(&mut self.personal, &a["files"])?;
+                if !batch.ids.is_empty() {
+                    library_ops::wake_fts_worker(app, self.personal.dir.clone());
+                }
                 self.imported_books(&batch.ids, batch.failures)
             }
             "prefs_get_appearance" | "prefs_get_typography" => {
@@ -488,36 +494,13 @@ impl Client {
                 p.clear_progress(book)?;
                 Ok(null)
             }
-            "library_remove_books" => {
-                let mut removed_book_ids = Vec::new();
-                let mut failed_book_ids = Vec::new();
-                for b in ids()? {
-                    if !self.local_book_exists(b)? {
-                        failed_book_ids.push(b.to_owned());
-                        continue;
-                    }
-                    match self.remove_library_book(b) {
-                        Ok(()) => removed_book_ids.push(b.to_owned()),
-                        Err(_) if !self.local_book_exists(b)? => {
-                            // The database deletion may have committed before a
-                            // cleanup/checkpoint error was reported.
-                            removed_book_ids.push(b.to_owned());
-                        }
-                        Err(_) => failed_book_ids.push(b.to_owned()),
-                    }
-                }
-                let partial = !failed_book_ids.is_empty();
-                Ok(json!({
-                    "removedBookIds": removed_book_ids,
-                    "failedBookIds": failed_book_ids,
-                    "partial": partial,
-                }))
-            }
+            "library_scan_folder_preview" => library_ops::scan_folder_preview(self, app),
+            "library_commit_folder_scan" => library_ops::commit_folder_scan(self, app, a),
+            "library_import_paths" => library_ops::import_paths(self, app, a),
+            "library_fts_status" => library_ops::fts_status(p),
+            "library_import_picker" => library_ops::import_picker(self, app, a),
             "reading_submit_pick_file" => native::pick_coreading_source(app, &self.personal.dir),
-            "library_import_picker"
-            | "library_import_folder"
-            | "library_add_watch_root"
-            | "library_relink_file" => {
+            "library_import_folder" | "library_add_watch_root" | "library_relink_file" => {
                 let folder = matches!(name, "library_import_folder" | "library_add_watch_root");
                 let relink = name == "library_relink_file";
                 let native::Picked {
@@ -686,6 +669,8 @@ impl Client {
                 Ok(api_origin_info(&origin))
             }
             "api_origin_probe" => remote::probe_api_origin(self, optional_origin(a)?),
+            "byos_get_network_prefs" => sync::management::get_network_prefs(p),
+            "byos_save_network_prefs" => sync::management::save_network_prefs(p, &a["prefs"]),
             n if n.starts_with("byos_")
                 || matches!(n, "backup_export_local" | "backup_import_local") =>
             {

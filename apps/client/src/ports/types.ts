@@ -29,6 +29,76 @@ export type TxtEncoding = "auto" | "utf-8" | "gb18030" | "big5" | "shift_jis";
 export type StorageMode = "copy" | "link";
 export type FileBindingStatus = "ready" | "missing" | "permission_lost" | "changed" | "offline";
 
+export type BookRemoveMode = "remove_entry" | "release_copy" | "delete_with_file";
+
+export interface BookRemoveOptions {
+  readonly mode: BookRemoveMode;
+  readonly deleteDiskFile?: boolean;
+  readonly deleteCloudCopy?: boolean;
+}
+
+export interface BookRemoveDiskResult {
+  readonly bookId: string;
+  readonly title: string;
+  readonly status:
+    "deleted" | "trashed" | "permission_denied" | "unsupported" | "not_found" | "skipped";
+  readonly reason?: string;
+}
+
+export interface BookRemoveResult {
+  readonly removedBookIds: readonly string[];
+  readonly releasedBookIds: readonly string[];
+  readonly failedBookIds: readonly string[];
+  readonly failedDetails?: readonly {
+    readonly bookId: string;
+    readonly title?: string;
+    readonly reason: string;
+  }[];
+  readonly diskFileResults?: readonly BookRemoveDiskResult[];
+  readonly partial: boolean;
+}
+
+export interface FolderScanSubfolder {
+  readonly name: string;
+  readonly count: number;
+}
+
+export interface FolderScanPreview {
+  readonly scanId: string;
+  readonly rootPath: string;
+  readonly rootName: string;
+  readonly totalFound: number;
+  readonly newCount: number;
+  readonly alreadyImportedCount: number;
+  readonly skippedCount: number;
+  readonly truncated: boolean;
+  readonly subfolders: readonly FolderScanSubfolder[];
+  readonly canWatch: boolean;
+}
+
+export interface FolderCommitOptions {
+  readonly mode: StorageMode;
+  readonly groupBySubfolder: boolean;
+  readonly watchFolder?: boolean;
+}
+
+export interface LibraryOpProgress {
+  readonly opId?: string;
+  readonly kind: "scan" | "import" | "remove";
+  readonly phase: "scanning" | "importing" | "removing" | "done" | "cancelled";
+  readonly completed: number;
+  readonly total: number;
+  readonly currentTitle?: string;
+  readonly importedCount?: number;
+  readonly failedCount?: number;
+  readonly cancellable?: boolean;
+}
+
+export interface LibraryFtsStatus {
+  readonly pendingBooks: number;
+  readonly indexing: boolean;
+}
+
 export interface TextLocator {
   readonly chapterIndex: number;
   readonly chapterKey?: string;
@@ -88,6 +158,7 @@ export interface ShelfBook {
   readonly importedAt: string;
   readonly fileSizeBytes: number;
   readonly offlineReady: boolean;
+  readonly localFileReleased?: boolean;
   readonly coReadingBookId?: string;
   readonly coReadingScope?: string;
   readonly coReadingSlug?: string;
@@ -855,6 +926,14 @@ export interface ByosGdriveAuthStart {
 
 export type ByosAutoSyncMode = "off" | "launch" | "smart";
 
+export type ByosProxyMode = "system" | "direct" | "custom";
+
+export interface ByosNetworkPrefs {
+  readonly proxyMode: ByosProxyMode;
+  readonly proxyUrl?: string | null;
+  readonly weakNetworkMode: boolean;
+}
+
 export interface ByosSyncPolicy {
   readonly syncReadingData: boolean;
   readonly syncNotes: boolean;
@@ -876,6 +955,18 @@ export type ByosSyncPhase =
   | "completed"
   | "cancelled";
 
+export const BYOS_SYNC_PHASES: readonly ByosSyncPhase[] = [
+  "preparing",
+  "metadataUpload",
+  "metadataDownload",
+  "originalsUpload",
+  "originalsDownload",
+  "auditing",
+  "pruning",
+  "completed",
+  "cancelled",
+];
+
 export interface ByosSyncProgress {
   readonly phase: ByosSyncPhase;
   readonly bookId?: string | null;
@@ -886,6 +977,11 @@ export interface ByosSyncProgress {
   readonly totalBytes: number;
   readonly bytesPerSec: number;
   readonly message: string;
+}
+
+export interface ByosActiveSyncState {
+  readonly syncing: boolean;
+  readonly progress: ByosSyncProgress | null;
 }
 
 export interface ByosSyncHistoryEntry {

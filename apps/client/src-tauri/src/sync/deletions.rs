@@ -2,6 +2,7 @@
 //! A peer only observes the markers. It never executes a remote delete request.
 use super::*;
 use ps_sync_byos::originals::{book_deletions, finish_delete, reserve_delete};
+use ps_sync_byos::{SyncControl, SyncPhase, SyncProgressUpdate};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize, serde::Serialize, PartialEq)]
@@ -73,27 +74,57 @@ fn finish(
     token: &str,
     published: bool,
 ) -> Result<()> {
+    let control = crate::sync::management::active_control();
+    let cancelled = || control.as_ref().is_some_and(SyncControl::is_cancelled);
+    if cancelled() {
+        return Ok(());
+    }
     let (hash, size) = book_identity(identity).context("invalid original identity")?;
-    // A provider failure leaves the intent (and uploaded bit) intact. Inventory
-    // projects the durable pending state as a retryable cleanup error.
-    if !published {
-        if reserve_delete(remote, hash, token).is_err() {
+    let report = |completed_items| {
+        if let Some(ctrl) = &control {
+            ctrl.emit(SyncProgressUpdate {
+                completed_items,
+                total_items: 1,
+                ..crate::sync::management::sync_progress(SyncPhase::Pruning, "正在清理云端原书")
+            });
+        }
+    };
+    // Provider failures and cancellation leave the intent and uploaded bit intact.
+    let delete = || -> Result<()> {
+        report(0);
+        if cancelled() {
             return Ok(());
         }
-        set(
-            p,
-            &key(destination, hash),
-            &json!(Deletion::Pending {
-                identity: identity.into(),
-                token: token.into(),
-                published: true
-            }),
-        )?;
+        if !published {
+            if reserve_delete(remote, hash, token).is_err() {
+                return Ok(());
+            }
+            // Save the reservation even if cancellation arrived during the request.
+            set(
+                p,
+                &key(destination, hash),
+                &json!(Deletion::Pending {
+                    identity: identity.into(),
+                    token: token.into(),
+                    published: true
+                }),
+            )?;
+        }
+        if cancelled() {
+            return Ok(());
+        }
+        if let Ok(markers) = finish_delete(remote, hash, size, token)
+            && !cancelled()
+        {
+            confirm(p, destination, hash, &Deletion::Deleted(markers))?;
+            report(1);
+        }
+        Ok(())
+    };
+    match &control {
+        Some(ctrl) => ps_sync_byos::with_active_control(ctrl, delete),
+        None => delete(),
     }
-    if let Ok(markers) = finish_delete(remote, hash, size, token) {
-        confirm(p, destination, hash, &Deletion::Deleted(markers))?;
-    }
-    Ok(())
 }
 
 pub(super) fn begin(
@@ -127,7 +158,11 @@ pub(super) fn reconcile(
     remote: &impl Cloud,
     destination: &str,
 ) -> Result<Records> {
+    let cancelled = || crate::sync::management::active_control().is_some_and(|c| c.is_cancelled());
     for (_, record) in load(p, destination)? {
+        if cancelled() {
+            return load(p, destination);
+        }
         if let Deletion::Pending {
             identity,
             token,
@@ -138,11 +173,17 @@ pub(super) fn reconcile(
         }
     }
     let mut local = load(p, destination)?;
+    if cancelled() {
+        return Ok(local);
+    }
     let cloud = book_deletions(remote)?;
     // A missing tombstone alone could also mean the folder was wiped.
     // Require a completed re-upload before releasing a local exclusion.
     if local.keys().any(|hash| !cloud.contains_key(hash)) {
         for book in originals(p)? {
+            if cancelled() {
+                return load(p, destination);
+            }
             let Some((hash, _)) = book_identity(&book.identity) else {
                 continue;
             };
@@ -160,6 +201,9 @@ pub(super) fn reconcile(
         }
     }
     for (hash, remote) in cloud {
+        if cancelled() {
+            return load(p, destination);
+        }
         let current = local.remove(&hash);
         if matches!(current, Some(Deletion::Pending { .. })) {
             continue;

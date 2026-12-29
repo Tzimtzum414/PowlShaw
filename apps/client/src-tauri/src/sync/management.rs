@@ -1,7 +1,8 @@
 use crate::commands::{get, id, now, set};
 use anyhow::{Context, Result, ensure};
 use ps_sync_byos::{
-    Cloud, CloudObjectMissing, Journal, SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate,
+    Cloud, CloudObjectMissing, Journal, NetworkConfig, ProxyMode, SyncCancelled, SyncControl,
+    SyncPhase, SyncProgressUpdate,
     originals::{self, ChunkTransferParams},
 };
 use rusqlite::{OptionalExtension, params};
@@ -18,7 +19,23 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+#[derive(Default)]
+struct ActiveSyncState {
+    control: Option<SyncControl>,
+    progress: Option<SyncProgressUpdate>,
+}
+
+impl ActiveSyncState {
+    fn owns(&self, flag: &Arc<AtomicBool>) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| Arc::ptr_eq(&control.cancel, flag))
+    }
+}
+
+// Publish and clear both slots while holding ACTIVE_CANCEL, always locking it first.
 static ACTIVE_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+static ACTIVE_SYNC_STATE: OnceLock<Mutex<ActiveSyncState>> = OnceLock::new();
 
 const HISTORY_KEY: &str = "byos_sync_history";
 const AUDIT_KEY: &str = "byos_last_audit";
@@ -31,9 +48,7 @@ pub struct ActiveSyncGuard {
 
 impl Drop for ActiveSyncGuard {
     fn drop(&mut self) {
-        let Some(active) = ACTIVE_CANCEL.get() else {
-            return;
-        };
+        let active = ACTIVE_CANCEL.get_or_init(Mutex::default);
         let mut current = recover_lock(active);
         if current
             .as_ref()
@@ -41,6 +56,7 @@ impl Drop for ActiveSyncGuard {
         {
             *current = None;
         }
+        clear_active_sync_state(&self.flag);
     }
 }
 
@@ -56,8 +72,38 @@ fn recover_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn active_cancel() -> &'static Mutex<Option<Arc<AtomicBool>>> {
-    ACTIVE_CANCEL.get_or_init(|| Mutex::new(None))
+fn active_state() -> std::sync::MutexGuard<'static, ActiveSyncState> {
+    recover_lock(ACTIVE_SYNC_STATE.get_or_init(Mutex::default))
+}
+
+fn clear_active_sync_state(flag: &Arc<AtomicBool>) {
+    let mut state = active_state();
+    if state.owns(flag) {
+        *state = ActiveSyncState::default();
+    }
+}
+
+pub fn current_sync_state() -> Result<V> {
+    let state = active_state();
+    Ok(json!({ "syncing": state.control.is_some(), "progress": state.progress }))
+}
+
+pub fn active_control() -> Option<SyncControl> {
+    active_state().control.clone()
+}
+
+pub(super) fn sync_progress(phase: SyncPhase, message: &str) -> SyncProgressUpdate {
+    SyncProgressUpdate {
+        phase,
+        book_id: None,
+        book_title: None,
+        completed_items: 0,
+        total_items: 0,
+        completed_bytes: 0,
+        total_bytes: 0,
+        bytes_per_sec: 0,
+        message: message.into(),
+    }
 }
 
 fn is_terminal(phase: SyncPhase) -> bool {
@@ -79,35 +125,130 @@ fn should_emit(throttle: &mut ProgressThrottle, update: &SyncProgressUpdate) -> 
 }
 
 pub fn begin_sync_control(app: &AppHandle) -> (ActiveSyncGuard, SyncControl) {
-    let flag = Arc::new(AtomicBool::new(false));
-    *recover_lock(active_cancel()) = Some(Arc::clone(&flag));
-
     let app = app.clone();
-    let throttle = Arc::new(Mutex::new(ProgressThrottle::default()));
+    begin_sync_with_emitter(move |update| {
+        let _ = app.emit_to("main", "ps-byos-sync-progress", update);
+    })
+}
+
+fn begin_sync_with_emitter(
+    emit: impl Fn(&SyncProgressUpdate) + Send + Sync + 'static,
+) -> (ActiveSyncGuard, SyncControl) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let callback_flag = Arc::clone(&flag);
+    let throttle = Mutex::new(ProgressThrottle::default());
     let progress = Arc::new(move |update: SyncProgressUpdate| {
+        let mut state = active_state();
+        if !state.owns(&callback_flag) {
+            return;
+        }
+        state.progress = Some(update.clone());
+        drop(state);
         if should_emit(&mut recover_lock(&throttle), &update) {
-            let _ = app.emit_to("main", "ps-byos-sync-progress", &update);
+            emit(&update);
         }
     });
     let control = SyncControl {
         cancel: Arc::clone(&flag),
         progress: Some(progress),
     };
+    let mut current = recover_lock(ACTIVE_CANCEL.get_or_init(Mutex::default));
+    *current = Some(Arc::clone(&flag));
+    *active_state() = ActiveSyncState {
+        control: Some(control.clone()),
+        progress: Some(sync_progress(SyncPhase::Preparing, "正在准备同步")),
+    };
     (ActiveSyncGuard { flag }, control)
 }
 
 pub fn cancel_active() -> Result<V> {
-    let cancelled = ACTIVE_CANCEL
-        .get()
-        .map(recover_lock)
-        .and_then(|active| {
-            active.as_ref().map(|flag| {
-                flag.store(true, Ordering::Release);
-                true
-            })
-        })
-        .unwrap_or(false);
-    Ok(json!({ "cancelled": cancelled }))
+    let current = recover_lock(ACTIVE_CANCEL.get_or_init(Mutex::default));
+    if let Some(flag) = current.as_ref() {
+        flag.store(true, Ordering::Release);
+    }
+    Ok(json!({ "cancelled": current.is_some() }))
+}
+
+const NETWORK_PREFS_KEY: &str = "byos_network_prefs";
+
+fn parse_network_prefs(prefs: &V) -> Result<(NetworkConfig, V)> {
+    let mode = prefs["proxyMode"].as_str().context("代理模式无效")?;
+    let proxy_mode = match mode {
+        "system" => ProxyMode::System,
+        "direct" => ProxyMode::Direct,
+        "custom" => ProxyMode::Custom,
+        _ => anyhow::bail!("代理模式无效"),
+    };
+    let weak_network_mode = prefs["weakNetworkMode"]
+        .as_bool()
+        .context("弱网模式必须为布尔值")?;
+    let proxy_url = if mode == "custom" {
+        let url = prefs["proxyUrl"]
+            .as_str()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .context("请填写代理地址")?;
+        ps_sync_byos::validate_proxy_url(url)
+            .map_err(|_| anyhow::anyhow!("请输入有效的 HTTP 或 HTTPS 代理地址"))?;
+        Some(url.to_owned())
+    } else {
+        None
+    };
+    let normalized = json!({
+        "proxyMode": mode,
+        "proxyUrl": proxy_url,
+        "weakNetworkMode": weak_network_mode,
+    });
+    Ok((
+        NetworkConfig {
+            proxy_mode,
+            proxy_url,
+            weak_network_mode,
+        },
+        normalized,
+    ))
+}
+
+fn stored_network_prefs(p: &ps_db::Partition) -> Result<(NetworkConfig, V)> {
+    let stored =
+        p.db.query_row(
+            "SELECT value FROM client_settings WHERE key=?",
+            [NETWORK_PREFS_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(raw) = stored
+        && let Ok(value) = serde_json::from_str(&raw)
+        && let Ok(prefs) = parse_network_prefs(&value)
+    {
+        return Ok(prefs);
+    }
+    parse_network_prefs(&json!({
+        "proxyMode": "system", "proxyUrl": null, "weakNetworkMode": false
+    }))
+}
+
+pub fn get_network_prefs(p: &ps_db::Partition) -> Result<V> {
+    stored_network_prefs(p).map(|(_, value)| value)
+}
+
+pub fn save_network_prefs(p: &ps_db::Partition, prefs: &V) -> Result<V> {
+    let (config, normalized) = parse_network_prefs(prefs)?;
+    let tx = p.db.unchecked_transaction()?;
+    set(p, NETWORK_PREFS_KEY, &normalized)?;
+    let previous = ps_sync_byos::default_network_config();
+    ps_sync_byos::set_default_network_config(config)?;
+    if let Err(error) = tx.commit() {
+        let _ = ps_sync_byos::set_default_network_config(previous);
+        return Err(error.into());
+    }
+    Ok(normalized)
+}
+
+pub fn load_and_apply_network_prefs(p: &ps_db::Partition) {
+    if let Ok((cfg, _)) = stored_network_prefs(p) {
+        let _ = ps_sync_byos::set_default_network_config(cfg);
+    }
 }
 
 pub const DEFAULT_AUTO_SYNC_MODE: &str = "smart";
@@ -156,7 +297,16 @@ pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
         .map(|cause| cause.to_string().to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
-    if detail.contains("401") || detail.contains("unauthorized") {
+    if detail.contains("407") || detail.contains("proxy") {
+        "代理连接失败，请检查代理设置".into()
+    } else if ["tls", "ssl", "certificate", "unknownissuer"]
+        .iter()
+        .any(|term| detail.contains(term))
+    {
+        "安全连接失败，请检查代理或系统时间".into()
+    } else if detail.contains("dns") || detail.contains("resolve") || detail.contains("enotfound") {
+        "无法解析云盘域名，请检查网络或代理".into()
+    } else if detail.contains("401") || detail.contains("unauthorized") {
         "云端认证失败".into()
     } else if detail.contains("403") || detail.contains("forbidden") {
         "云端权限不足".into()
@@ -169,7 +319,6 @@ pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
         "云端请求超时".into()
     } else if detail.contains("network")
         || detail.contains("connection")
-        || detail.contains("dns")
         || detail.contains("broken pipe")
     {
         "网络连接失败".into()
@@ -407,31 +556,237 @@ mod tests {
         Ok((root, partition))
     }
 
-    fn install_guard(flag: Arc<AtomicBool>) -> ActiveSyncGuard {
-        *recover_lock(active_cancel()) = Some(Arc::clone(&flag));
-        ActiveSyncGuard { flag }
-    }
+    static SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn cancel_guard_does_not_clear_a_newer_sync() -> Result<()> {
-        let old_flag = Arc::new(AtomicBool::new(false));
-        let old_guard = install_guard(old_flag.clone());
-        let new_flag = Arc::new(AtomicBool::new(false));
-        let new_guard = install_guard(new_flag.clone());
-
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (old_guard, old) = begin_sync_with_emitter(|_| panic!("stale progress emitted"));
+        let (new_guard, new) = begin_sync_with_emitter(|_| {});
         drop(old_guard);
-        assert!(
-            recover_lock(active_cancel())
-                .as_ref()
-                .is_some_and(|flag| Arc::ptr_eq(flag, &new_flag))
-        );
+        old.emit(sync_progress(SyncPhase::Completed, "stale"));
+        assert_eq!(current_sync_state()?["progress"]["phase"], "preparing");
+        assert!(Arc::ptr_eq(&active_control().unwrap().cancel, &new.cancel));
         assert_eq!(cancel_active()?, json!({ "cancelled": true }));
-        assert!(new_flag.load(Ordering::Acquire));
-
+        assert!(new.is_cancelled());
+        assert!(!old.is_cancelled());
         drop(new_guard);
-        assert!(recover_lock(active_cancel()).is_none());
+        assert!(active_control().is_none());
         assert_eq!(cancel_active()?, json!({ "cancelled": false }));
         Ok(())
+    }
+
+    #[test]
+    fn dropping_cancelled_sync_clears_progress_and_cancellation_flag() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (guard, control) = begin_sync_with_emitter(|_| {});
+        assert_eq!(cancel_active()?, json!({ "cancelled": true }));
+        assert!(control.is_cancelled());
+
+        drop(guard);
+        assert_eq!(
+            current_sync_state()?,
+            json!({ "syncing": false, "progress": null })
+        );
+        assert_eq!(cancel_active()?, json!({ "cancelled": false }));
+        Ok(())
+    }
+
+    #[test]
+    fn current_sync_state_tracks_each_update_until_drop() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let idle = json!({ "syncing": false, "progress": null });
+        assert_eq!(current_sync_state()?, idle);
+        let (guard, control) = begin_sync_with_emitter(|update| {
+            assert_eq!(current_sync_state().unwrap()["progress"], json!(update));
+        });
+        let initial = current_sync_state()?;
+        assert_eq!(initial["syncing"], true);
+        assert_eq!(initial["progress"]["phase"], "preparing");
+        assert_eq!(initial["progress"]["message"], "正在准备同步");
+
+        let mut update = sync_progress(SyncPhase::OriginalsUpload, "上传中");
+        update.total_items = 2;
+        control.emit(update.clone());
+        update.completed_items = 1;
+        control.emit(update.clone());
+        assert_eq!(current_sync_state()?["progress"], json!(update));
+        drop(guard);
+        control.emit(sync_progress(SyncPhase::Completed, "late"));
+        assert_eq!(current_sync_state()?, idle);
+        Ok(())
+    }
+
+    #[test]
+    fn active_control_shares_cancellation_only_while_guard_is_alive() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        assert!(active_control().is_none());
+        let (guard, control) = begin_sync_with_emitter(|_| {});
+        let active = active_control().context("missing control")?;
+        assert!(!active.is_cancelled());
+        cancel_active()?;
+        assert!(active.is_cancelled());
+        assert!(control.is_cancelled());
+        drop(guard);
+        assert!(active_control().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_reconciliation_leaves_pending_intents_untouched() -> Result<()> {
+        use crate::sync::deletions::{Deletion, reconcile};
+
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (_root, partition) = test_partition()?;
+        let remote = MemoryCloud::new([]);
+        for (hash, published) in [("a", false), ("b", true)] {
+            let record = Deletion::Pending {
+                identity: hash.into(),
+                token: "<REDACTED>".into(),
+                published,
+            };
+            set(
+                &partition,
+                &format!("byos_delete:test:{hash}"),
+                &json!(record),
+            )?;
+        }
+        let (_guard, _) = begin_sync_with_emitter(|_| panic!("cancelled deletion started"));
+        cancel_active()?;
+        let records = reconcile(&partition, &remote, "test")?;
+        assert_eq!(records.len(), 2);
+        assert!(matches!(
+            records["a"],
+            Deletion::Pending {
+                published: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            records["b"],
+            Deletion::Pending {
+                published: true,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn network_preferences_validate_persist_and_apply() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (_root, p) = test_partition()?;
+        let previous = ps_sync_byos::default_network_config();
+        let defaults = json!({"proxyMode":"system","proxyUrl":null,"weakNetworkMode":false});
+        assert_eq!(get_network_prefs(&p)?, defaults);
+        assert_eq!(save_network_prefs(&p, &defaults)?, defaults);
+        let direct = json!({"proxyMode":"direct","proxyUrl":null,"weakNetworkMode":true});
+        let mut input = direct.clone();
+        input["proxyUrl"] = json!("unused");
+        assert_eq!(save_network_prefs(&p, &input)?, direct);
+        assert_eq!(get_network_prefs(&p)?, direct);
+        let cfg = ps_sync_byos::default_network_config();
+        assert!(matches!(cfg.proxy_mode, ProxyMode::Direct));
+        assert!(cfg.proxy_url.is_none());
+        assert!(cfg.weak_network_mode);
+
+        let url = "http://127.0.0.1:7890";
+        let custom = json!({"proxyMode":"custom","proxyUrl":url,"weakNetworkMode":true});
+        let mut input = custom.clone();
+        input["proxyUrl"] = json!(format!(" {url} "));
+        assert_eq!(save_network_prefs(&p, &input)?, custom);
+        for bad in [
+            json!("socks5://127.0.0.1:7890"),
+            json!(""),
+            json!("  "),
+            V::Null,
+        ] {
+            input["proxyUrl"] = bad;
+            assert!(save_network_prefs(&p, &input).is_err());
+        }
+        for bad in [
+            json!({"proxyMode":"invalid","weakNetworkMode":false}),
+            json!({"proxyMode":"system","weakNetworkMode":"false"}),
+        ] {
+            assert!(save_network_prefs(&p, &bad).is_err());
+        }
+        assert_eq!(get_network_prefs(&p)?, custom);
+        assert!(matches!(
+            ps_sync_byos::default_network_config().proxy_mode,
+            ProxyMode::Custom
+        ));
+        ps_sync_byos::set_default_network_config(parse_network_prefs(&defaults)?.0)?;
+        load_and_apply_network_prefs(&p);
+        let cfg = ps_sync_byos::default_network_config();
+        assert!(matches!(cfg.proxy_mode, ProxyMode::Custom));
+        assert_eq!(cfg.proxy_url.as_deref(), Some(url));
+        assert!(cfg.weak_network_mode);
+
+        p.db.execute(
+            "UPDATE client_settings SET value='{' WHERE key=?",
+            [NETWORK_PREFS_KEY],
+        )?;
+        load_and_apply_network_prefs(&p);
+        assert_eq!(get_network_prefs(&p)?, defaults);
+        let cfg = ps_sync_byos::default_network_config();
+        assert!(matches!(cfg.proxy_mode, ProxyMode::System));
+        assert!(!cfg.weak_network_mode);
+        ps_sync_byos::set_default_network_config(previous)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_commit_restores_live_network_config() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (_root, p) = test_partition()?;
+        let previous = ps_sync_byos::default_network_config();
+        p.db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TEMP TABLE prefs_parent(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE prefs_child(id INTEGER REFERENCES prefs_parent(id)
+                 DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER fail_prefs_commit AFTER INSERT ON client_settings
+             BEGIN INSERT INTO prefs_child VALUES(1); END;",
+        )?;
+        let prefs = json!({"proxyMode":"direct","weakNetworkMode":!previous.weak_network_mode});
+        assert!(save_network_prefs(&p, &prefs).is_err());
+        assert_eq!(
+            ps_sync_byos::default_network_config().weak_network_mode,
+            previous.weak_network_mode
+        );
+        assert_eq!(get_network_prefs(&p)?["proxyMode"], "system");
+        Ok(())
+    }
+
+    #[test]
+    fn network_error_summaries_hide_request_details() {
+        for (cause, expected) in [
+            ("407", "代理连接失败，请检查代理设置"),
+            ("proxy connection failed", "代理连接失败，请检查代理设置"),
+            (
+                "TLS certificate UnknownIssuer",
+                "安全连接失败，请检查代理或系统时间",
+            ),
+            (
+                "SSL connection failed",
+                "安全连接失败，请检查代理或系统时间",
+            ),
+            ("DNS lookup failed", "无法解析云盘域名，请检查网络或代理"),
+            ("resolve ENOTFOUND", "无法解析云盘域名，请检查网络或代理"),
+            ("connection timed out", "云端请求超时"),
+            ("403", "云端权限不足"),
+            ("429", "云端请求过于频繁"),
+            ("409", "云端数据冲突"),
+            ("503", "云端服务暂时不可用"),
+            ("broken pipe", "网络连接失败"),
+        ] {
+            let error = anyhow::anyhow!("{cause}").context("https://example.invalid/<REDACTED>");
+            assert_eq!(sanitize_error_summary(&error), expected);
+        }
+        let cancelled = anyhow::Error::new(SyncCancelled).context("proxy <REDACTED>");
+        assert_eq!(sanitize_error_summary(&cancelled), "已取消同步");
+        let missing = anyhow::Error::new(CloudObjectMissing).context("DNS <REDACTED>");
+        assert_eq!(sanitize_error_summary(&missing), "云端文件缺失");
     }
 
     #[test]

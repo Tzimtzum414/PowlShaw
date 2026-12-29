@@ -858,3 +858,221 @@ fn detach_and_delete_cleans_bookmark_locator_and_locator_offset_saturates() -> R
     assert_eq!(rem_b2, 1);
     Ok(())
 }
+
+#[test]
+fn deferred_index_searches_the_whole_spine_and_resumes_at_a_chapter_boundary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    seed_book(&p, "b", "local", "Book", 0, "active", "ready", None)?;
+    p.override_metadata("b", Some("Override"), None, None, None)?;
+    for (ordinal, kind, lines) in [
+        (0, "chapter", vec!["Needle"; 65]),
+        (2, "comic_page", vec![" ", "needle caption"]),
+        (3, "chapter", vec!["final needle"]),
+    ] {
+        p.db.execute(
+            "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,fts_rowid,paragraphs_json)
+             VALUES(?1,'b',?2,?3,?1,?1,?2+1,?4)",
+            params![
+                format!("ch-{ordinal}"),
+                ordinal,
+                kind,
+                serde_json::to_string(&lines)?
+            ],
+        )?;
+    }
+    p.queue_deferred_fts("b")?;
+    assert_eq!(p.pending_fts_count()?, 1);
+    assert!(p.is_book_fts_pending("b")?);
+    assert!(p.search_page(None, "needle", None)?.hits.is_empty());
+    let before = p.search_page(Some("b"), "needle", None)?;
+    assert_eq!(before.hits.len(), 67);
+    assert_eq!(before.hits[0].book_title, "Override");
+    assert_eq!(p.drain_pending_fts_chunk(1)?, (65, true));
+    assert_eq!(p.search(None, "needle")?.len(), 65);
+    drop(p);
+
+    let mut p = Partition::attach(dir.path(), "device")?;
+    let cursor = Some(SearchCursor {
+        chapter_index: 0,
+        paragraph_index: 64,
+        direction: SearchDirection::Later,
+    });
+    let rest = p.search_page(Some("b"), "needle", cursor)?;
+    assert_eq!(rest.hits.len(), 2);
+    assert_eq!(rest.hits[0].chapter_index, 2);
+    assert_eq!(rest.hits[0].paragraph_index, 1);
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (2, false));
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (0, false));
+    assert!(!p.is_book_fts_pending("b")?);
+    let after = p.search_page(None, "needle", None)?;
+    assert_eq!(hits_tuple(&after.hits), hits_tuple(&before.hits));
+    // Requeueing replaces existing paragraphs and preserves comic offsets.
+    p.queue_deferred_fts("b")?;
+    assert_eq!(p.drain_pending_fts_chunk(67)?, (67, false));
+    assert_eq!(
+        p.db.query_row("SELECT count(*) FROM chapter_fts", [], |r| r
+            .get::<_, usize>(0))?,
+        67
+    );
+    Ok(())
+}
+
+#[test]
+fn deferred_jobs_skip_missing_pending_and_taken_down_books() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    seed_book(&p, "gone", "local", "Gone", 0, "active", "ready", None)?;
+    seed_book(&p, "td", "local", "Denied", 0, "taken_down", "ready", None)?;
+    p.stage_remove_books(&["gone"], RemoveMode::RemoveEntry)?;
+    for id in ["gone", "td"] {
+        p.db.execute(
+            "INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+             VALUES(?1,?1,0,'chapter',?1,1,'[\"needle\"]')",
+            [id],
+        )?;
+        p.queue_deferred_fts(id)?;
+        assert!(p.search(Some(id), "needle")?.is_empty());
+    }
+    p.queue_deferred_fts("missing")?;
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (0, true));
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (0, true));
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (0, false));
+    assert_eq!(
+        p.db.query_row("SELECT count(*) FROM chapter_fts", [], |r| r
+            .get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn prioritizing_a_newer_book_preserves_progress_and_leaves_other_jobs_queued() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    for id in ["old", "new"] {
+        seed_book(&p, id, "local", id, 0, "active", "ready", None)?;
+        p.db.execute(
+            "INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+             VALUES(?1,?1,0,'chapter',?1,1,'[\"needle\"]')",
+            [id],
+        )?;
+        p.queue_deferred_fts(id)?;
+    }
+    // Force distinct ages even when the imports share a clock tick.
+    p.db.execute_batch(
+        "UPDATE pending_fts_index SET queued_at=CASE book_id WHEN 'old' THEN 1 ELSE 2 END;
+         INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+         VALUES('more','new',1,'chapter','more',2,'[\"next needle\"]');",
+    )?;
+    p.db.execute(
+        "UPDATE spine_items SET paragraphs_json=? WHERE id='new'",
+        [serde_json::to_string(&["needle"; 64][..])?],
+    )?;
+    assert!(!p.prioritize_fts_book("absent")?);
+    assert!(p.prioritize_fts_book("new")?);
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (64, true));
+    assert_eq!(p.search(None, "needle")?[0].book_id, "new");
+    assert!(p.prioritize_fts_book("new")?);
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (1, true));
+    assert!(!p.prioritize_fts_book("new")?);
+    assert!(p.is_book_fts_pending("old")?);
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (1, false));
+    assert_eq!(p.search(None, "needle")?.len(), 66);
+    Ok(())
+}
+
+#[test]
+fn zero_chapters_empty_text_and_blank_comics_each_finish_in_one_chunk() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    for id in ["empty", "text", "comic"] {
+        seed_book(&p, id, "local", id, 0, "active", "ready", None)?;
+    }
+    p.db.execute_batch(
+        r#"INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+           VALUES('t','text',0,'chapter','t',1,'[]'),
+                 ('a','comic',0,'comic_page','a',1,'[""," ","\t"]'),
+                 ('b','comic',4,'comic_page','b',2,'[]');"#,
+    )?;
+    for id in ["empty", "text", "comic"] {
+        p.queue_deferred_fts(id)?;
+        assert_eq!(p.drain_pending_fts_chunk(0)?, (0, false));
+        assert!(!p.is_book_fts_pending(id)?);
+    }
+    assert_eq!(p.pending_fts_count()?, 0);
+    assert!(
+        p.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM chapter_fts)", [], |r| r
+            .get::<_, bool>(
+            0
+        ))?
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_cache_cannot_block_valid_chapters_or_the_next_book() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    for id in ["mixed", "other"] {
+        seed_book(&p, id, "local", id, 0, "active", "ready", None)?;
+        p.queue_deferred_fts(id)?;
+    }
+    p.db.execute_batch(
+        r#"INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+           VALUES('a','mixed',0,'chapter','a',1,'["needle"'),
+                 ('b','mixed',1,'comic_page','b',2,'["needle",false]'),
+                 ('c','mixed',2,'chapter','c',3,CAST(x'FF' AS TEXT)),
+                 ('d','mixed',3,'chapter','d',4,'["valid needle"]'),
+                 ('e','other',0,'chapter','e',1,'["another needle"]');"#,
+    )?;
+    index_chapter(&p.db, "mixed", 0, &["stale".to_owned()])?;
+    assert!(p.prioritize_fts_book("mixed")?);
+    let hits = p.search(Some("mixed"), "needle")?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].chapter_index, 3);
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (1, true));
+    assert!(!p.is_book_fts_pending("mixed")?);
+    assert!(p.search(None, "stale")?.is_empty());
+    assert_eq!(p.drain_pending_fts_chunk(64)?, (1, false));
+    assert_eq!(p.search(None, "needle")?.len(), 2);
+    // With no readable chapters left, the job must still retire in one call.
+    p.db.execute(
+        "UPDATE spine_items SET paragraphs_json='{' WHERE book_id='mixed'",
+        [],
+    )?;
+    p.queue_deferred_fts("mixed")?;
+    assert_eq!(p.drain_pending_fts_chunk(0)?, (0, false));
+    let remaining = p.search(None, "needle")?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].book_id, "other");
+    assert_eq!(p.pending_fts_count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn v3_queue_upgrade_and_worker_pragmas_are_partition_specific() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (scope, synchronous) in [("device", 1), ("acct:reader", 2)] {
+        let p = Partition::open(dir.path(), scope)?;
+        p.db.execute_batch("DROP TABLE pending_book_purges; DROP TABLE pending_fts_index;")?;
+        initialize(&p.db, scope)?;
+        p.queue_deferred_fts("job")?;
+        initialize(&p.db, scope)?;
+        let worker = Partition::attach(dir.path(), scope)?;
+        for connection in [&p, &worker] {
+            assert_eq!(connection.pending_fts_count()?, 1);
+            for (key, expected) in [
+                ("user_version", 3),
+                ("busy_timeout", 8000),
+                ("synchronous", synchronous),
+                ("foreign_keys", 1),
+                ("secure_delete", 1),
+            ] {
+                let value: i64 = connection.db.pragma_query_value(None, key, |r| r.get(0))?;
+                assert_eq!(value, expected, "{scope} {key}");
+            }
+        }
+    }
+    Ok(())
+}

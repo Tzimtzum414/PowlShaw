@@ -1,6 +1,9 @@
 use anyhow::Result;
 use ps_db::Partition;
-use ps_importer::{Mode, import, scan};
+use ps_importer::{
+    ImportOptions, Mode, discover_folder, expand_dropped_paths, import, import_with_options, scan,
+    scan_report,
+};
 use std::{
     fs,
     io::{Cursor, Write},
@@ -868,6 +871,62 @@ fn epub_non_linear_fallback_requires_no_readable_primary_chapter() -> Result<()>
 }
 
 #[test]
+fn epub_illustrations_check_headers_without_decoding_pixels() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let path = t.path().join("illustrated.epub");
+    let good = png()?;
+    // A structurally valid PNG with an invalid zlib stream distinguishes the
+    // reader's header checks from a full decode of every illustration.
+    let mut header_only = good.clone();
+    let idat = header_only
+        .windows(4)
+        .position(|chunk| chunk == b"IDAT")
+        .unwrap();
+    header_only[idat + 4] = 0;
+    ps_reader_host::validate_image(&header_only)?;
+    assert!(image::load_from_memory(&header_only).is_err());
+    let mut oversized = good.clone();
+    oversized[16..20].copy_from_slice(&(ps_reader_host::MAX_IMAGE_DIMENSION + 1).to_be_bytes());
+
+    let opf = b"<package><manifest>
+        <item id='cover' href='cover.png' media-type='image/png' properties='cover-image'/>
+        <item id='page' href='page.xhtml'/>
+        <item id='photo' href='good.png' media-type='image/png'/>
+        <item id='broken' href='broken.png' media-type='image/png'/>
+        <item id='large' href='large.png' media-type='image/png'/>
+        <item id='wrong' href='wrong.png' media-type='image/jpeg'/>
+        <item id='art' href='art.png' media-type='image/png'/>
+        </manifest><spine><itemref idref='page'/></spine></package>";
+    let page = b"<body>Story<img src='good.png'/><img src='broken.png'/>
+        <img src='large.png'/><img src='wrong.png'/><img src='art.png'/></body>";
+    fs::write(
+        &path,
+        pack(&[
+            ("book.opf", opf),
+            ("page.xhtml", page),
+            ("cover.png", &good),
+            ("good.png", &good),
+            ("broken.png", &good[..24]),
+            ("large.png", &oversized),
+            ("wrong.png", &good),
+            ("art.png", &header_only),
+        ])?,
+    )?;
+    let id = import(&mut p, &path, Mode::Link)?;
+    assert_cover(&p, &id, 40, 60)?;
+    let bindings =
+        p.db.prepare("SELECT ordinal,href FROM spine_images ORDER BY ordinal")?
+            .query_map([], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        bindings,
+        [(0, "good.png".to_owned()), (4, "art.png".to_owned())]
+    );
+    Ok(())
+}
+
+#[test]
 fn later_broken_epub_images_never_make_blank_chapters() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut p = Partition::open(&root.path().join("personal"), "device")?;
@@ -1413,6 +1472,356 @@ fn east_asian_text_and_boms_preserve_exact_characters() -> Result<()> {
             text,
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn folder_discovery_groups_nested_books_and_ignores_junk() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let root = t.path().join("library");
+    let nested = root.join("Fiction/Series/Volume");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir(root.join("art"))?;
+    for dir in [".git", "__MACOSX", "Node_Modules", "Fiction/.Trash"] {
+        fs::create_dir_all(root.join(dir))?;
+        fs::write(root.join(dir).join("ignored.txt"), "ignored")?;
+    }
+    for junk in ["cover.jpg", "data.dat", "file.bin", "README", "index.ini"] {
+        fs::write(nested.join(junk), "not a book")?;
+    }
+    fs::write(root.join("empty.txt"), [])?;
+    fs::write(root.join("z.TXT"), "last")?;
+    fs::write(root.join("Alpha.md"), "# First")?;
+    fs::write(root.join("art/Sketch.CBZ"), "candidate")?;
+    fs::write(root.join("Fiction/story.epub"), "candidate")?;
+    let known = nested.join("book.Markdown");
+    fs::write(&known, "# Title\nText")?;
+    let id = import(&mut p, &known, Mode::Link)?;
+    assert_eq!(p.books()?[0].format, "MD");
+
+    let mut progress = Vec::new();
+    let result = discover_folder(&p, &root, None, |n, skipped| progress.push((n, skipped)))?;
+    assert_eq!(result.root, root.canonicalize()?);
+    assert!(!result.truncated);
+    assert_eq!(result.skipped_count, 1);
+    assert_eq!(result.already_imported_count, 1);
+    assert_eq!(progress.last(), Some(&(5, 1)));
+    let paths: Vec<_> = result
+        .files
+        .iter()
+        .map(|f| (f.relative_path.as_str(), f.top_subfolder.as_deref()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("Alpha.md", None),
+            ("z.TXT", None),
+            ("art/Sketch.CBZ", Some("art")),
+            ("Fiction/story.epub", Some("Fiction")),
+            ("Fiction/Series/Volume/book.Markdown", Some("Fiction")),
+        ]
+    );
+    let book = &result.files[4];
+    assert!(book.already_imported);
+    assert_eq!(book.path, known.canonicalize()?);
+    assert_eq!(book.name, "book.Markdown");
+    assert_eq!(book.size_bytes, known.metadata()?.len());
+    p.db.execute(
+        "UPDATE file_bindings SET modified_ns=NULL WHERE book_id=?",
+        [&id],
+    )?;
+    assert_eq!(
+        discover_folder(&p, &root, None, |_, _| {})?.already_imported_count,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_drops_deduplicate_overlaps_and_keep_explicit_files() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let root = t.path().join("collection");
+    let nested = root.join("Series/One");
+    let ignored = root.join("__MACOSX");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir(&ignored)?;
+    let known = nested.join("novel.TXT");
+    fs::write(&known, "A linked book")?;
+    import(&mut p, &known, Mode::Link)?;
+    fs::write(ignored.join("hidden.txt"), "hidden")?;
+    fs::write(root.join("junk.dat"), "ignored")?;
+    fs::write(root.join("junk"), "ignored")?;
+    let direct = root.join("no-extension");
+    fs::write(&direct, "A direct drop")?;
+    let other = t.path().join("other");
+    fs::create_dir(&other)?;
+    fs::write(other.join("second.md"), "# More")?;
+    let mut paths = vec![
+        direct.clone(),
+        root.clone(),
+        nested,
+        known.clone(),
+        direct,
+        ignored,
+        other,
+        root.join("absent.epub"),
+    ];
+    let mut skipped = 1;
+    let link = t.path().join("alias.txt");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&known, &link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&known, &link);
+    match linked {
+        Ok(()) => {
+            paths.push(link);
+            skipped += 1;
+        }
+        // Windows can require the Create symbolic links privilege.
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(1314) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut progress = Vec::new();
+    let result = expand_dropped_paths(&p, &paths, None, |n, k| progress.push((n, k)))?;
+    assert!(!result.truncated);
+    assert_eq!(result.skipped_count, skipped);
+    assert_eq!(result.already_imported_count, 1);
+    assert_eq!(progress, [(3, skipped)]);
+    let files: Vec<_> = result
+        .files
+        .iter()
+        .map(|f| {
+            (
+                f.relative_path.as_str(),
+                f.top_subfolder.as_deref(),
+                f.already_imported,
+            )
+        })
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("no-extension", None, false),
+            ("Series/One/novel.TXT", Some("Series"), true),
+            ("second.md", None, false),
+        ]
+    );
+    assert_eq!(result.files[1].path, known.canonicalize()?);
+    Ok(())
+}
+
+#[test]
+fn discovery_uses_the_binding_timestamp_and_scan_refreshes_it() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let root = t.path().join("library");
+    fs::create_dir_all(root.join("Series"))?;
+    let path = root.join("Series/book.txt");
+    fs::write(&path, "The same contents")?;
+    let id = import(&mut p, &path, Mode::Link)?;
+    let before = discover_folder(&p, &root, None, |_, _| {})?;
+    assert_eq!(before.already_imported_count, 1);
+    assert!(before.files[0].already_imported);
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800))?;
+    let after = discover_folder(&p, &root, None, |_, _| {})?;
+    assert_ne!(before.files[0].modified_ns, after.files[0].modified_ns);
+    assert_eq!(after.already_imported_count, 0);
+    assert!(!after.files[0].already_imported);
+    assert_eq!(scan_report(&mut p, &root, false)?.imported, [id]);
+    assert!(!scan_report(&mut p, &root, false)?.changed);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_legacy_binding_paths_match_and_recover_after_removal() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let root = t.path().join("books");
+    fs::create_dir_all(root.join("Group/Series"))?;
+    let path = root.join("Group/Series/title.txt");
+    fs::write(&path, "Linked text")?;
+    let id = import(&mut p, &path, Mode::Link)?;
+    let canonical = path.canonicalize()?;
+    let uri = canonical.to_str().unwrap();
+    let plain = uri.trim_start_matches(r"\\?\");
+    for variant in [
+        plain.to_owned(),
+        uri.replace('\\', "/"),
+        plain.replace('\\', "/"),
+    ] {
+        p.db.execute(
+            "UPDATE file_bindings SET uri=? WHERE book_id=?",
+            rusqlite::params![variant, id],
+        )?;
+        let result = discover_folder(&p, &root, None, |_, _| {})?;
+        assert_eq!(result.already_imported_count, 1);
+        assert_eq!(result.files[0].relative_path, "Group/Series/title.txt");
+        assert_eq!(result.files[0].top_subfolder.as_deref(), Some("Group"));
+        assert!(!scan_report(&mut p, &root, false)?.changed);
+    }
+    let saved = root.join("saved");
+    fs::rename(&path, &saved)?;
+    assert!(scan_report(&mut p, &root, false)?.changed);
+    assert_eq!(p.books()?[0].binding_status, "missing");
+    fs::rename(&saved, &path)?;
+    assert_eq!(scan_report(&mut p, &root, false)?.imported, [id]);
+    assert_eq!(p.books()?[0].binding_status, "ready");
+    assert!(!scan_report(&mut p, &root, false)?.changed);
+    Ok(())
+}
+
+#[test]
+fn deferred_restore_reinstates_a_released_missing_book() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let path = t.path().join("released.txt");
+    fs::write(&path, "Chapter 1\nOriginal text")?;
+    let id = import(&mut p, &path, Mode::Copy)?;
+    p.db.execute(
+        "UPDATE local_books SET availability='missing',local_file_released=1 WHERE id=?",
+        [&id],
+    )?;
+    let restored = import_with_options(
+        &mut p,
+        &path,
+        ImportOptions {
+            mode: Mode::Link,
+            explicit: true,
+            defer_fts: true,
+        },
+    )?;
+    assert_eq!(restored.as_ref(), Some(&id));
+    let ready: bool = p.db.query_row(
+        "SELECT availability='ready' AND local_file_released=0 AND storage_mode='link'
+         AND EXISTS(SELECT 1 FROM pending_fts_index WHERE book_id=?1 AND next_ordinal=0)
+         AND NOT EXISTS(SELECT 1 FROM chapter_fts WHERE book_id=?1)
+         FROM local_books WHERE id=?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert!(ready);
+    assert_eq!(chapters(&p, &id)?[0].1, ["Chapter 1", "Original text"]);
+    Ok(())
+}
+
+#[test]
+fn recursive_scan_tracks_missing_links_only_under_its_root() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let root = t.path().join("books");
+    let series = root.join("Novels/Series");
+    fs::create_dir_all(&series)?;
+    let nested = series.join("volume.txt");
+    fs::write(&nested, "Chapter 1\nNested story")?;
+    fs::write(root.join("other.md"), "# Other\nMore text")?;
+    let sibling = t.path().join("books-extra");
+    fs::create_dir(&sibling)?;
+    let other = sibling.join("outside.txt");
+    fs::write(&other, "Outside story")?;
+    let outside_id = import(&mut p, &other, Mode::Link)?;
+    fs::remove_file(other)?;
+
+    let first = scan_report(&mut p, &root, true)?;
+    assert!(first.changed && first.failures.is_empty());
+    assert_eq!(first.imported.len(), 2);
+    let id = &first.imported[1];
+    assert_eq!(p.search(Some(id), "Nested")?.len(), 1);
+    assert!(!scan_report(&mut p, &root, true)?.changed);
+    let status = |p: &Partition, book: &str| {
+        p.db.query_row(
+            "SELECT status FROM file_bindings WHERE book_id=?",
+            [book],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    fs::rename(&nested, series.join("saved"))?;
+    let removed = scan_report(&mut p, &root, true)?;
+    assert!(removed.changed && removed.imported.is_empty() && removed.failures.is_empty());
+    assert_eq!(status(&p, id)?, "missing");
+    assert_eq!(status(&p, &outside_id)?, "ready");
+    fs::rename(series.join("saved"), nested)?;
+    assert_eq!(scan(&mut p, &root)?, std::slice::from_ref(id));
+    assert_eq!(status(&p, id)?, "ready");
+    Ok(())
+}
+
+#[test]
+fn deferred_import_queues_the_spine_and_inline_restore_clears_the_queue() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let path = t.path().join("novel.txt");
+    fs::write(&path, "Chapter 1\nOpening\nChapter 2\nEnding")?;
+    let options = ImportOptions {
+        mode: Mode::Link,
+        explicit: true,
+        defer_fts: true,
+    };
+    let id = import_with_options(&mut p, &path, options)?.unwrap();
+    let counts = |p: &Partition, book: &str| {
+        p.db.query_row(
+            "SELECT (SELECT count(*) FROM chapter_fts WHERE book_id=?1),
+                    (SELECT count(*) FROM pending_fts_index WHERE book_id=?1 AND next_ordinal=0 AND queued_at>0),
+                    (SELECT local_file_released FROM local_books WHERE id=?1)",
+            [book],
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?, r.get::<_, bool>(2)?)),
+        )
+    };
+    assert_eq!(chapters(&p, &id)?.len(), 2);
+    assert_eq!(counts(&p, &id)?, (0, 1, false));
+
+    let inline = t.path().join("immediate.txt");
+    fs::write(&inline, "Immediate search")?;
+    let other = import(&mut p, &inline, Mode::Copy)?;
+    assert_eq!(counts(&p, &other)?, (1, 0, false));
+
+    p.db.execute(
+        "UPDATE local_books SET availability='missing' WHERE id=?",
+        [&id],
+    )?;
+    assert_eq!(import(&mut p, &path, Mode::Link)?, id);
+    assert_eq!(counts(&p, &id)?, (4, 0, false));
+    p.db.execute(
+        "UPDATE local_books SET local_file_released=1 WHERE id=?",
+        [&id],
+    )?;
+    assert_eq!(import_with_options(&mut p, &path, options)?.unwrap(), id);
+    assert_eq!(counts(&p, &id)?, (0, 1, false));
+    assert_eq!(counts(&p, &other)?, (1, 0, false));
+    Ok(())
+}
+
+#[test]
+fn failed_deferred_queue_insert_rolls_back_the_whole_import() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let mut p = Partition::open(&t.path().join("personal"), "device")?;
+    let path = t.path().join("rollback.txt");
+    fs::write(&path, "Rollback test")?;
+    p.db.execute_batch(
+        "CREATE TEMP TRIGGER reject_queue BEFORE INSERT ON pending_fts_index
+         BEGIN SELECT RAISE(ABORT, 'queue rejected'); END;",
+    )?;
+    let options = ImportOptions {
+        mode: Mode::Copy,
+        explicit: true,
+        defer_fts: true,
+    };
+    let error = import_with_options(&mut p, &path, options).unwrap_err();
+    assert!(error.to_string().contains("queue rejected"));
+    assert!(p.books()?.is_empty());
+    assert_eq!(fs::read_dir(p.dir.join("originals"))?.count(), 0);
+    assert_eq!(
+        p.db.query_row("SELECT count(*) FROM spine_items", [], |r| r
+            .get::<_, usize>(0))?,
+        0
+    );
     Ok(())
 }
 

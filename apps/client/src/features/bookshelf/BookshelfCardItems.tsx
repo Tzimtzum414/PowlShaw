@@ -13,7 +13,19 @@ import { authorIsKnown, formatBookLabel, progressLabel } from "./bookshelf-state
 
 const BOOK_ACTION_CLASS =
   "ps-focus-inset ps-pressable flex size-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)] active:bg-[var(--bg-whisper)]";
-const STATUS_CLASS = "ps-ui-label shrink-0 text-[12px] tabular-nums text-[var(--ink-secondary)]";
+const STATUS_CLASS =
+  "ps-ui-label min-w-0 truncate text-[12px] tabular-nums text-[var(--ink-secondary)]";
+
+function ReleasedCopyNotice() {
+  return (
+    <span
+      className="mt-1 block w-full min-w-0 truncate font-[family-name:var(--font-ui)] text-[12px] font-medium leading-snug text-[var(--ink-muted)]"
+      title="阅读进度和笔记已保留，可重新关联文件或从云端恢复。"
+    >
+      已释放本机副本
+    </span>
+  );
+}
 
 function useLongPress(onLongPress: () => void, enabled: boolean) {
   const timerRef = useRef<{ timer: number; pointerId: number } | null>(null);
@@ -139,7 +151,7 @@ export function BookGridTile({
         data-shelf-book=""
         aria-pressed={selecting ? selected : undefined}
         onClick={() => (selecting ? onToggleSelect(book.id) : onOpenBook(book))}
-        className="flex w-full min-w-0 grow flex-col border-0 bg-transparent p-0 text-left cursor-pointer"
+        className="flex min-h-[44px] w-full min-w-[44px] grow flex-col border-0 bg-transparent p-0 text-left cursor-pointer"
       >
         <HardcoverCover book={book} size="grid" selecting={selecting} selected={selected} />
         {book.coverUrl ? (
@@ -162,6 +174,7 @@ export function BookGridTile({
             </span>
           </div>
         )}
+        {book.localFileReleased && <ReleasedCopyNotice />}
       </button>
       <div className="mt-auto flex min-h-[44px] items-center justify-between gap-1">
         <span className={STATUS_CLASS}>{progressLabel(book)}</span>
@@ -208,7 +221,7 @@ export function BookListRow({
         data-shelf-book=""
         aria-pressed={selecting ? selected : undefined}
         onClick={() => (selecting ? onToggleSelect(book.id) : onOpenBook(book))}
-        className="flex min-w-0 flex-1 items-center gap-3.5 border-0 bg-transparent p-0 text-left cursor-pointer"
+        className="flex min-h-[44px] min-w-[44px] flex-1 items-center gap-3.5 border-0 bg-transparent p-0 text-left cursor-pointer"
       >
         <div className="w-[42px] shrink-0">
           <HardcoverCover book={book} size="thumb" selected={selected} selecting={selecting} />
@@ -232,6 +245,7 @@ export function BookListRow({
               {book.currentChapterTitle ? ` · ${book.currentChapterTitle}` : ""}
             </span>
           </div>
+          {book.localFileReleased && <ReleasedCopyNotice />}
           <div className="mt-2 flex items-center gap-2.5">
             <div className="h-[1.5px] flex-1 overflow-hidden bg-[var(--border-hair)]">
               <div

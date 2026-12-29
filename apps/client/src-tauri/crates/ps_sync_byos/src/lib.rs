@@ -25,10 +25,15 @@ use std::{
     path::Path,
 };
 pub use transport::{
-    Cloud, CloudBackend, CloudObjectMissing, Credentials, GoogleDrive, OneDrive, Remote,
-    SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate, read_cloud_response,
-    safe_cloud_path, send_cloud_request,
+    Cloud, CloudBackend, CloudObjectMissing, Credentials, GoogleDrive, NetworkConfig, OneDrive,
+    ProxyMode, Remote, SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate,
+    default_network_config, is_transient_transport_error, read_cloud_response, safe_cloud_path,
+    send_cloud_request, send_cloud_request_controlled, set_default_network_config,
+    sleep_cancellable, validate_proxy_url, with_active_control,
 };
+// The Drive integration target compiles the production adapter against this crate.
+#[doc(hidden)]
+pub use transport::{apply_network_config, proxy_failure};
 
 /// Successful WebDAV/S3 probe. IPC serializes the elapsed time as latencyMs.
 #[derive(Debug, Serialize)]

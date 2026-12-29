@@ -1,5 +1,8 @@
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, Error as SqliteError, ErrorCode, OptionalExtension, params};
+use rusqlite::{
+    Connection, Error as SqliteError, ErrorCode, OptionalExtension, Transaction,
+    TransactionBehavior, params,
+};
 use serde::Serialize;
 use std::{
     fs,
@@ -90,7 +93,26 @@ impl Library {
     }
 }
 
-const BUSY_TIMEOUT: &str = "PRAGMA busy_timeout = 3000";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveMode {
+    RemoveEntry,
+    ReleaseCopy,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedBookRemoval {
+    pub book_id: String,
+    pub title: String,
+    pub storage_mode: String,
+    pub linked_uri: Option<String>,
+    pub remote_ref: Option<String>,
+    pub slug: Option<String>,
+    pub mode: RemoveMode,
+}
+
+const BUSY_TIMEOUT: &str = "PRAGMA busy_timeout = 8000";
 const SQLITE_BUSY_SNAPSHOT: i32 = 517;
 
 /// Cleanup committed, but the WAL still needs a truncating checkpoint.
@@ -137,6 +159,7 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
             .get::<_, bool>(0))?
     );
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL;")?;
+    configure_durability(db, scope)?;
     for key in ["foreign_keys", "secure_delete"] {
         ensure!(db.pragma_query_value(None, key, |r| r.get::<_, i64>(0))? == 1);
     }
@@ -175,6 +198,12 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
             |r| r.get::<_, bool>(0),
         )
     };
+    if !has_column("local_file_released")? {
+        tx.execute_batch(
+            "ALTER TABLE local_books ADD COLUMN local_file_released INTEGER NOT NULL
+             DEFAULT 0 CHECK(local_file_released IN (0,1))",
+        )?;
+    }
     if !has_column("installed_revision")? {
         tx.execute_batch(
             "ALTER TABLE local_books ADD COLUMN installed_revision INTEGER
@@ -239,16 +268,37 @@ pub fn index_chapter_fresh(
     ordinal: usize,
     text: &[String],
 ) -> Result<()> {
+    insert_paragraphs(db, id, ordinal, text.iter().enumerate())?;
+    Ok(())
+}
+
+fn insert_paragraphs<'a>(
+    db: &Connection,
+    id: &str,
+    ordinal: usize,
+    lines: impl Iterator<Item = (usize, &'a String)>,
+) -> Result<usize> {
     let mut st = db.prepare_cached("INSERT INTO chapter_fts VALUES(?,?,?,?)")?;
-    for (i, s) in text.iter().enumerate() {
+    let mut indexed = 0;
+    for (i, s) in lines {
         st.execute(params![id, ordinal, i, s])?;
+        indexed += 1;
     }
+    Ok(indexed)
+}
+
+fn clear_chapter_index(db: &Connection, id: &str, ordinal: usize) -> Result<()> {
+    // Both FTS metadata columns are UNINDEXED. Use the V3 content index.
+    db.prepare_cached(
+        "DELETE FROM chapter_fts WHERE rowid IN
+         (SELECT id FROM chapter_fts_content WHERE c0=?1 AND c1=?2)",
+    )?
+    .execute(params![id, ordinal])?;
     Ok(())
 }
 
 pub fn index_chapter(db: &Connection, id: &str, ordinal: usize, text: &[String]) -> Result<()> {
-    db.prepare_cached("DELETE FROM chapter_fts WHERE book_id=? AND ordinal=?")?
-        .execute(params![id, ordinal])?;
+    clear_chapter_index(db, id, ordinal)?;
     index_chapter_fresh(db, id, ordinal, text)
 }
 #[derive(Debug, Serialize)]
@@ -296,7 +346,19 @@ impl SearchPage {
 }
 
 pub fn detach_and_delete(db: &Connection, id: &str) -> Result<()> {
-    db.execute("INSERT OR IGNORE INTO pending_unlinks SELECT book_id,relative_path FROM assets WHERE book_id=?1 UNION SELECT book_id,relative_path FROM cover_variants WHERE book_id=?1",[id])?;
+    detach_metadata_without_deleting_row(db, id)?;
+    db.execute("DELETE FROM pending_book_purges WHERE book_id=?", [id])?;
+    db.execute("DELETE FROM local_books WHERE id=?", [id])?;
+    Ok(())
+}
+
+fn detach_metadata_without_deleting_row(db: &Connection, id: &str) -> Result<()> {
+    db.prepare_cached(
+        "INSERT OR IGNORE INTO pending_unlinks
+         SELECT book_id,relative_path FROM assets WHERE book_id=?1
+         UNION ALL SELECT book_id,relative_path FROM cover_variants WHERE book_id=?1",
+    )?
+    .execute([id])?;
     if db.table_exists(None, "client_settings")? {
         let key = format!("memo:{id}");
         // A corrupt setting must not block a takedown, even for invalid UTF-8.
@@ -339,15 +401,19 @@ pub fn detach_and_delete(db: &Connection, id: &str) -> Result<()> {
             [id],
         )?;
     }
-    db.execute(
+    db.prepare_cached(
         "DELETE FROM marks WHERE book_id=? AND (owned=0 OR trim(coalesce(note,''))='')",
-        [id],
-    )?;
-    db.execute("UPDATE marks SET book_id=NULL,anchor_state='detached',detached_at=unixepoch()*1000,origin_label=(SELECT title FROM local_books WHERE id=?1),quote=NULL,locator_json=NULL,canonical_work_slug=NULL,canonical_chapter_slug=NULL,visibility='private_self' WHERE book_id=?1",[id])?;
-    db.execute(
-        "DELETE FROM preferences WHERE target_kind='book' AND target_id=?",
-        [id],
-    )?;
+    )?
+    .execute([id])?;
+    db.prepare_cached(
+        "UPDATE marks SET book_id=NULL,anchor_state='detached',detached_at=unixepoch()*1000,
+         origin_label=(SELECT title FROM local_books WHERE id=?1),quote=NULL,locator_json=NULL,
+         canonical_work_slug=NULL,canonical_chapter_slug=NULL,visibility='private_self'
+         WHERE book_id=?1",
+    )?
+    .execute([id])?;
+    db.prepare_cached("DELETE FROM preferences WHERE target_kind='book' AND target_id=?")?
+        .execute([id])?;
     // The legacy mirror may embed both the chapter bodies and quotation text.
     if let Some(raw) = db
         .query_row(
@@ -374,8 +440,10 @@ pub fn detach_and_delete(db: &Connection, id: &str) -> Result<()> {
             [state.to_string()],
         )?;
     }
-    db.execute("DELETE FROM quarantine WHERE book_id=?", [id])?;
-    db.execute("DELETE FROM local_books WHERE id=?", [id])?;
+    db.prepare_cached("DELETE FROM quarantine WHERE book_id=?")?
+        .execute([id])?;
+    db.prepare_cached("DELETE FROM pending_fts_index WHERE book_id=?")?
+        .execute([id])?;
     Ok(())
 }
 
@@ -402,6 +470,58 @@ impl Drop for RestoreSecureDelete<'_> {
     }
 }
 
+fn retire_remote_records(db: &Connection, id: &str, reference: &str) -> Result<()> {
+    for sql in [
+        "DELETE FROM remote_cache WHERE root_ref=?1 OR remote_ref=?1",
+        "DELETE FROM sync_outbox WHERE root_ref=?1",
+        "DELETE FROM publications WHERE book_ref=?1",
+    ] {
+        for key in [id, reference] {
+            db.execute(sql, [key])?;
+        }
+    }
+    Ok(())
+}
+
+fn configure_durability(db: &Connection, scope: &str) -> Result<()> {
+    db.execute_batch(if scope == "device" {
+        "PRAGMA synchronous=NORMAL"
+    } else {
+        "PRAGMA synchronous=FULL"
+    })?;
+    Ok(())
+}
+
+fn with_delete_settings(
+    db: &Connection,
+    personal: bool,
+    delete: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut restore = RestoreSecureDelete(personal.then_some(db));
+    if personal {
+        db.execute_batch("PRAGMA main.secure_delete=OFF")?;
+    }
+    let deletion = delete();
+    if let Err(error) = restore.restore() {
+        if let Err(deletion_error) = deletion {
+            return Err(
+                deletion_error.context(format!("secure_delete restoration failed: {error}"))
+            );
+        }
+        return Err(error);
+    }
+    deletion
+}
+
+fn record_shelf_removal(db: &Connection, id: &str) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO preferences(target_kind,target_id,key,value_json)
+         VALUES('book',?,'shelf.removed','true')",
+    )?
+    .execute([id])?;
+    Ok(())
+}
+
 impl Partition {
     /// A worker may attach to an initialized partition without running
     /// migration or pending file cleanup on every network request.
@@ -418,6 +538,7 @@ impl Partition {
         )?;
         db.execute_batch(BUSY_TIMEOUT)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        configure_durability(&db, scope)?;
         ensure!(
             db.query_row(
                 "SELECT scope FROM partition_identity WHERE singleton=1",
@@ -427,7 +548,7 @@ impl Partition {
         );
         Ok(Self {
             db,
-            dir: dir.to_path_buf(),
+            dir: dir.canonicalize()?,
             scope: scope.to_owned(),
         })
     }
@@ -466,7 +587,8 @@ impl Partition {
         // connection's WAL. A durable denial also covers a prior busy checkpoint
         // after all rows and pending_unlinks had already been removed.
         let needs_cleanup: bool = p.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_unlinks)
+            "SELECT EXISTS(SELECT 1 FROM pending_unlinks u
+                WHERE NOT EXISTS(SELECT 1 FROM pending_book_purges p WHERE p.book_id=u.book_id))
              OR EXISTS(SELECT 1 FROM local_books WHERE status='taken_down')
              OR EXISTS(SELECT 1 FROM denied_books WHERE account_scope=? AND reason='taken_down')",
             [&p.scope],
@@ -477,6 +599,106 @@ impl Partition {
         }
         Ok(p)
     }
+    pub fn queue_deferred_fts(&self, book_id: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO pending_fts_index(book_id,queued_at,next_ordinal)
+             VALUES(?1,unixepoch()*1000,0)",
+            [book_id],
+        )?;
+        Ok(())
+    }
+
+    /// Move an existing job ahead of ordinary imports without resetting its
+    /// chapter cursor. Returns false if the job has already finished or is absent.
+    pub fn prioritize_fts_book(&self, book_id: &str) -> Result<bool> {
+        let changed = self.db.execute(
+            "UPDATE pending_fts_index SET queued_at=0 WHERE book_id=?1",
+            [book_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn pending_fts_count(&self) -> Result<usize> {
+        Ok(self
+            .db
+            .query_row("SELECT count(*) FROM pending_fts_index", [], |r| r.get(0))?)
+    }
+
+    pub fn is_book_fts_pending(&self, book_id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_fts_index WHERE book_id=?)")?
+            .query_row([book_id], |r| r.get(0))?)
+    }
+
+    pub fn drain_pending_fts_chunk(&mut self, max_paragraphs: usize) -> Result<(usize, bool)> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some((id, start)) = tx
+            .query_row(
+                "SELECT book_id,next_ordinal FROM pending_fts_index ORDER BY queued_at LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok((0, false));
+        };
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_books b WHERE b.id=?1 AND b.status!='taken_down'
+             AND NOT EXISTS(SELECT 1 FROM pending_book_purges WHERE book_id=b.id)
+             AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id AND d.reason='taken_down'))",
+            [&id],
+            |r| r.get(0),
+        )?;
+        let mut indexed = 0;
+        let mut next = None;
+        if eligible {
+            let mut chapters = tx.prepare(
+                "SELECT ordinal,kind,paragraphs_json FROM spine_items
+                 WHERE book_id=?1 AND ordinal>=?2 AND paragraphs_json IS NOT NULL ORDER BY ordinal",
+            )?;
+            let mut rows = chapters.query(params![id, start])?;
+            while let Some(row) = rows.next()? {
+                let ordinal: usize = row.get(0)?;
+                // Look ahead one row so an exact-size last chapter completes
+                // immediately and gaps in the spine do not skip any chapters.
+                if indexed >= max_paragraphs.max(64) {
+                    next = Some(ordinal);
+                    break;
+                }
+                let lines = cached_paragraphs(row.get_ref(2)?, None);
+                if row.get_ref(1)?.as_str()? == "comic_page" {
+                    clear_chapter_index(&tx, &id, ordinal)?;
+                    // Enumerate first: captions must keep their spine locators.
+                    indexed += insert_paragraphs(
+                        &tx,
+                        &id,
+                        ordinal,
+                        lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, line)| !line.trim().is_empty()),
+                    )?;
+                } else {
+                    index_chapter(&tx, &id, ordinal, &lines)?;
+                    indexed += lines.len();
+                }
+            }
+        }
+        if let Some(ordinal) = next {
+            tx.execute(
+                "UPDATE pending_fts_index SET next_ordinal=?2 WHERE book_id=?1",
+                params![id, ordinal],
+            )?;
+        } else {
+            tx.execute("DELETE FROM pending_fts_index WHERE book_id=?", [&id])?;
+        }
+        tx.commit()?;
+        Ok((indexed, self.pending_fts_count()? > 0))
+    }
+
     pub fn search(&self, book: Option<&str>, term: &str) -> Result<Vec<SearchHit>> {
         Ok(self.search_page(book, term, None)?.hits)
     }
@@ -495,9 +717,11 @@ impl Partition {
         );
         ensure!(!term.is_empty() && term.len() <= 512);
         let short = term.chars().count() < 3;
-        // Trigrams cannot narrow a one- or two-character query. Limit those
-        // searches to this book's spine, with the same access rules as FTS.
-        if let Some(id) = book.filter(|_| short) {
+        // Trigrams cannot narrow short queries. A book being indexed also
+        // needs a complete source of matches, including chapters not yet indexed.
+        if let Some(id) = book
+            && (short || self.is_book_fts_pending(id)?)
+        {
             let tx = self
                 .db
                 .is_autocommit()
@@ -511,6 +735,7 @@ impl Partition {
                  FROM local_books b LEFT JOIN book_metadata_overrides o ON o.book_id=b.id
                  WHERE b.id=?1 AND b.status!='taken_down' AND b.availability!='quarantine'
                  AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
+                 AND NOT EXISTS(SELECT 1 FROM pending_book_purges pbp WHERE pbp.book_id=b.id AND pbp.mode='remove_entry')
                  AND (b.source_kind IN ('local','personal_cloud') OR
                  (b.source_kind='reading_book' AND b.enrolled=1
                   AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id)))",
@@ -549,6 +774,7 @@ impl Partition {
              AND (?4 IS NULL OR (f.ordinal,f.paragraph) {comparison} (?4,?5))
              AND b.status!='taken_down' AND b.availability!='quarantine'
              AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
+             AND NOT EXISTS(SELECT 1 FROM pending_book_purges pbp WHERE pbp.book_id=b.id AND pbp.mode='remove_entry')
              AND (b.source_kind IN ('local','personal_cloud') OR (b.source_kind='reading_book'
                   AND b.enrolled=1 AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id)))
              ORDER BY b.id,f.ordinal {order},f.paragraph {order},f.rowid {order} LIMIT ?6"
@@ -603,11 +829,7 @@ impl Partition {
         while let Some(r) = rows.next()? {
             let ordinal: usize = r.get(0)?;
             let chapter_title: String = r.get(1)?;
-            let raw_json: String = r.get(2)?;
-            if !matcher.may_match_json(&raw_json) {
-                continue;
-            }
-            let paragraphs: Vec<String> = serde_json::from_str(&raw_json)?;
+            let paragraphs = cached_paragraphs(r.get_ref(2)?, Some(&matcher));
             let here = cursor.filter(|c| c.chapter_index == ordinal);
             let len = paragraphs.len();
             let range = match here {
@@ -682,6 +904,216 @@ impl Partition {
         Ok(())
     }
 
+    /// Detach user metadata and hide entries atomically. The worker owns all
+    /// FTS deletes, cascades and managed file removal.
+    ///
+    /// Only newly staged or upgraded entries are returned. Releasing an
+    /// already released copy is a no-op, even after its purge finishes.
+    /// RemoveEntry supersedes ReleaseCopy and cannot be downgraded.
+    pub fn stage_remove_books(
+        &mut self,
+        ids: &[&str],
+        mode: RemoveMode,
+    ) -> Result<Vec<StagedBookRemoval>> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut staged = Vec::new();
+        let mut lookup = tx.prepare(
+            "SELECT CAST(b.title AS BLOB),b.storage_mode,f.uri,b.remote_ref,b.slug,
+                    b.source_kind IN ('local','personal_cloud') AND b.availability!='quarantine'
+                    AND NOT EXISTS(SELECT 1 FROM quarantine WHERE book_id=b.id),p.mode,b.local_file_released
+             FROM local_books b LEFT JOIN file_bindings f ON f.book_id=b.id
+             LEFT JOIN pending_book_purges p ON p.book_id=b.id WHERE b.id=?1",
+        )?;
+        for &id in ids {
+            let Some((book, sync_removal, pending, released)) = lookup
+                .query_row([id], |r| {
+                    Ok((
+                        StagedBookRemoval {
+                            book_id: id.to_owned(),
+                            // A corrupt display title must not block quarantine cleanup.
+                            title: String::from_utf8_lossy(r.get_ref(0)?.as_blob()?).into_owned(),
+                            storage_mode: r.get(1)?,
+                            linked_uri: r.get(2)?,
+                            remote_ref: r.get(3)?,
+                            slug: r.get(4)?,
+                            mode,
+                        },
+                        r.get::<_, bool>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, bool>(7)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            // A second request must not downgrade a removal or turn a
+            // previously quarantined identity into a syncable tombstone.
+            if pending.as_deref() == Some("remove_entry")
+                || (pending.is_some() && mode == RemoveMode::ReleaseCopy)
+            {
+                continue;
+            }
+            let queued_mode = match mode {
+                RemoveMode::ReleaseCopy => {
+                    ensure!(
+                        self.scope == "device" && book.storage_mode == "copy",
+                        "only a managed personal copy can be released"
+                    );
+                    if released {
+                        continue;
+                    }
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO pending_unlinks
+                         SELECT book_id,relative_path FROM assets
+                         WHERE book_id=? AND relative_path LIKE 'originals/%'",
+                    )?
+                    .execute([id])?;
+                    tx.prepare_cached(
+                        "UPDATE local_books SET local_file_released=1,availability='missing' WHERE id=?",
+                    )?
+                    .execute([id])?;
+                    tx.prepare_cached("UPDATE file_bindings SET status='missing' WHERE book_id=?")?
+                        .execute([id])?;
+                    tx.prepare_cached("DELETE FROM pending_fts_index WHERE book_id=?")?
+                        .execute([id])?;
+                    "release_copy"
+                }
+                RemoveMode::RemoveEntry => {
+                    detach_metadata_without_deleting_row(&tx, id)?;
+                    if self.scope == "device" && sync_removal {
+                        record_shelf_removal(&tx, id)?;
+                    }
+                    "remove_entry"
+                }
+            };
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO pending_book_purges(book_id,mode,requested_at)
+                 VALUES(?1,?2,unixepoch()*1000)",
+            )?
+            .execute(params![id, queued_mode])?;
+            staged.push(book);
+        }
+        drop(lookup);
+        tx.commit()?;
+        for book in &staged {
+            for key in [
+                Some(book.book_id.as_str()),
+                book.remote_ref.as_deref(),
+                book.slug.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let _ = self.purge_resume(key);
+            }
+        }
+        Ok(staged)
+    }
+
+    pub fn has_pending_purges(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_book_purges)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn drain_pending_purges_chunk(&mut self, max_fts_rows: usize) -> Result<bool> {
+        self.purge_chunk(None, max_fts_rows)
+    }
+
+    pub fn flush_purge_for_book(&mut self, id: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM pending_fts_index WHERE book_id=?", [id])?;
+        while self.purge_chunk(Some(id), 512)? {}
+        Ok(())
+    }
+
+    // Select the job under the same writer lock as its deletes. In particular,
+    // a stale worker must never purge a replacement import of the same id.
+    fn purge_chunk(&self, only: Option<&str>, max_fts_rows: usize) -> Result<bool> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let sql = if only.is_some() {
+            "SELECT book_id,mode FROM pending_book_purges WHERE book_id=?"
+        } else {
+            "SELECT book_id,mode FROM pending_book_purges ORDER BY requested_at LIMIT 1"
+        };
+        let Some((id, mode)) = tx
+            .query_row(sql, rusqlite::params_from_iter(only), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let limit = max_fts_rows.max(64).min(i64::MAX as usize);
+        let changed = tx.execute(
+            "DELETE FROM chapter_fts WHERE rowid IN
+             (SELECT id FROM chapter_fts_content WHERE c0=?1 LIMIT ?2)",
+            params![id, limit],
+        )?;
+        if changed >= limit {
+            tx.commit()?;
+            return Ok(true);
+        }
+
+        let personal = self.scope == "device";
+        // A denial can arrive after staging. Retire the same records as
+        // finish_cleanup before losing this identity, without draining other books.
+        let takedown = if personal {
+            None
+        } else {
+            tx.query_row(
+                "SELECT coalesce(remote_ref,id),slug FROM local_books b WHERE b.id=?1
+                 AND (b.status='taken_down' OR EXISTS(
+                    SELECT 1 FROM denied_local_books d WHERE d.id=b.id AND d.reason='taken_down'))",
+                [&id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+        };
+        with_delete_settings(&self.db, personal, || {
+            if let Some((reference, _)) = &takedown {
+                retire_remote_records(&tx, &id, reference)?;
+                detach_and_delete(&tx, &id)?;
+            } else {
+                if mode == "release_copy" {
+                    ensure!(personal, "invalid account copy release");
+                    tx.execute("DELETE FROM spine_items WHERE book_id=?", [&id])?;
+                    tx.execute(
+                        "DELETE FROM assets WHERE book_id=? AND kind='source_book'",
+                        [&id],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM local_books WHERE id=?", [&id])?;
+                }
+                tx.execute("DELETE FROM pending_book_purges WHERE book_id=?", [&id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        if let Some((reference, slug)) = takedown {
+            self.purge_resume(&id)?;
+            self.purge_resume(&reference)?;
+            if let Some(slug) = slug {
+                self.purge_resume(&slug)?;
+            }
+        }
+        self.unlink_pending(Some(&id))?;
+        if personal {
+            self.db
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        } else if let Err(error) = self.truncate_wal()
+            && !error.is::<WalCheckpointBusy>()
+        {
+            return Err(error);
+        }
+        Ok(only.is_none() && self.has_pending_purges()?)
+    }
+
     pub fn delete_book(&mut self, id: &str) -> Result<()> {
         let resume_keys: Option<(Option<String>, Option<String>)> = self
             .db
@@ -707,31 +1139,14 @@ impl Partition {
             None
         };
         let personal = sync_removal.is_some();
-        let mut restore = RestoreSecureDelete(personal.then_some(&self.db));
-        let deletion = (|| -> Result<()> {
-            if personal {
-                tx.execute_batch("PRAGMA main.secure_delete=OFF")?;
-            }
+        with_delete_settings(&self.db, personal, || {
             detach_and_delete(&tx, id)?;
             if sync_removal == Some(true) {
-                tx.execute(
-                    "INSERT INTO preferences(target_kind,target_id,key,value_json)
-                     VALUES('book',?,'shelf.removed','true')",
-                    [id],
-                )?;
+                record_shelf_removal(&tx, id)?;
             }
             tx.commit()?;
             Ok(())
-        })();
-        if let Err(error) = restore.restore() {
-            if let Err(deletion_error) = deletion {
-                return Err(
-                    deletion_error.context(format!("secure_delete restoration failed: {error}"))
-                );
-            }
-            return Err(error);
-        }
-        deletion?;
+        })?;
         let _ = self.purge_resume(id);
         if let Some((remote_ref, slug)) = resume_keys {
             if let Some(r) = remote_ref.as_deref() {
@@ -859,15 +1274,7 @@ impl Partition {
                     if let Some(s) = slug {
                         resume_keys_to_purge.push(s);
                     }
-                    for sql in [
-                        "DELETE FROM remote_cache WHERE root_ref=?1 OR remote_ref=?1",
-                        "DELETE FROM sync_outbox WHERE root_ref=?1",
-                        "DELETE FROM publications WHERE book_ref=?1",
-                    ] {
-                        for key in [&id, &reference] {
-                            tx.execute(sql, [key])?;
-                        }
-                    }
+                    retire_remote_records(&tx, &id, &reference)?;
                     detach_and_delete(&tx, &id)?;
                 }
                 tx.commit()?;
@@ -887,6 +1294,10 @@ impl Partition {
             self.purge_resume(&key)?;
         }
         self.unlink_pending(None)?;
+        self.truncate_wal()
+    }
+
+    fn truncate_wal(&self) -> Result<()> {
         let busy: i64 = self
             .db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -900,7 +1311,9 @@ impl Partition {
         let sql = if book_id.is_some() {
             "SELECT relative_path FROM pending_unlinks WHERE book_id=?"
         } else {
-            "SELECT DISTINCT relative_path FROM pending_unlinks"
+            // Staged assets still have owners until the last purge chunk.
+            "SELECT DISTINCT relative_path FROM pending_unlinks u
+             WHERE NOT EXISTS(SELECT 1 FROM pending_book_purges p WHERE p.book_id=u.book_id)"
         };
         let paths = self
             .db
@@ -943,12 +1356,30 @@ impl Partition {
                     [id, &rel],
                 )?;
             } else {
-                self.db
-                    .execute("DELETE FROM pending_unlinks WHERE relative_path=?", [rel])?;
+                self.db.execute(
+                    "DELETE FROM pending_unlinks WHERE relative_path=? AND NOT EXISTS(
+                       SELECT 1 FROM pending_book_purges p WHERE p.book_id=pending_unlinks.book_id)",
+                    [rel],
+                )?;
             }
         }
         Ok(())
     }
+}
+
+// Treat a malformed cache as an empty chapter. The worker then clears any
+// stale hits and advances, and scoped searches can still read later chapters.
+fn cached_paragraphs(
+    raw: rusqlite::types::ValueRef<'_>,
+    matcher: Option<&ShortMatcher<'_>>,
+) -> Vec<String> {
+    let Ok(json) = raw.as_str() else {
+        return Vec::new();
+    };
+    if matcher.is_some_and(|m| !m.may_match_json(json)) {
+        return Vec::new();
+    }
+    serde_json::from_str(json).unwrap_or_default()
 }
 
 struct ShortMatcher<'a> {

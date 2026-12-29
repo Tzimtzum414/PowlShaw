@@ -436,11 +436,15 @@ fn import_chunk(p: &mut ps_db::Partition, file: &V) -> Result<Option<String>> {
         ensure!(complete || transfer.is_some(), "missing transfer ID");
         drop(append_chunk(&path, offset, &bytes)?);
         if complete {
-            Ok(Some(ps_importer::import(
+            ps_importer::import_with_options(
                 p,
                 &path,
-                ps_importer::Mode::Copy,
-            )?))
+                ps_importer::ImportOptions {
+                    mode: ps_importer::Mode::Copy,
+                    explicit: true,
+                    defer_fts: true,
+                },
+            )
         } else {
             Ok(None)
         }
@@ -463,11 +467,13 @@ pub fn import_files(p: &mut ps_db::Partition, files: &V) -> Result<crate::native
         // A pending chunk isn't an imported book. Single-chunk callers expect a rejected
         // invocation on failure, while a multi-file request needs every individual error.
         if let Some(result) = import_chunk(p, file).transpose() {
-            batch.record(
-                file["filename"].as_str().unwrap_or(""),
-                result,
-                files.len() == 1,
-            )?;
+            let name = file["filename"].as_str().unwrap_or("");
+            match result {
+                Err(error) if files.len() > 1 => batch.failures.push(json!({
+                    "name": name, "code": crate::library_ops::classify_import_error(&error)
+                })),
+                result => batch.record(name, result, files.len() == 1)?,
+            }
         }
     }
     Ok(batch)
@@ -657,6 +663,10 @@ mod tests {
         let ids = import_files(&mut p, &json!([file]))?.ids;
         assert!(!stage.exists());
         assert_eq!(p.books()?[0].id, ids[0]);
+        assert_eq!(p.search(Some(&ids[0]), "abcdef")?.len(), 1);
+        assert_eq!(p.pending_fts_count()?, 1);
+        p.drain_pending_fts_chunk(100)?;
+        assert_eq!(p.pending_fts_count()?, 0);
         assert_eq!(p.search(None, "abcdef")?.len(), 1);
         Ok(())
     }

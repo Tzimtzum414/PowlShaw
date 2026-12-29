@@ -25,7 +25,11 @@ import { ToastViewport, type ToastItem } from "@/components/primitives";
 import { useOverlayViewport } from "@/components/primitives/useOverlayViewport";
 import type { NativeAuthModalHandle } from "@/features/auth/AuthAndGlobalOverlays";
 import { BookshelfView } from "@/features/bookshelf/BookshelfView";
-import { importFailureNotice } from "@/features/bookshelf/bookshelf-import";
+import type { BookRemoveConfirmPlan } from "@/features/bookshelf/BookRemoveDialog";
+import {
+  formatRemoveOutcomeNotice,
+  importFailureNotice,
+} from "@/features/bookshelf/bookshelf-import";
 import type { CoReadingViewProps } from "@/features/coreading/CoReadingView";
 import type { PowlshawSpaceViewProps } from "@/features/powlshaw/PowlshawSpaceView";
 import type { AskboxFocusTarget } from "@/features/powlshaw/AskboxView";
@@ -51,7 +55,9 @@ import {
   DEFAULT_APPEARANCE_PREFS,
   DEFAULT_TYPOGRAPHY_PREFS,
   bindNativeBackBridge,
+  type ClientPort,
   getClientPort,
+  normalizeRemoveResult,
   onImportFailures,
   fontImportNotice,
   importFontFiles,
@@ -63,17 +69,24 @@ import {
 import type {
   AppLockConfig,
   AppearancePrefs,
+  BookRemoveOptions,
+  BookRemoveResult,
   ByosStatus,
+  ByosSyncProgress,
   CircleFeedEntry,
   CoReadingBookSummary,
   CoReadingBubbleItem,
   CoReadingDownloadProgress,
   CustomReadingFont,
+  FolderCommitOptions,
+  FolderScanPreview,
   FontBatchImportResult,
   ListCacheNotice,
   DeviceSessionInfo,
   InboxMessage,
   LibraryEventEdition,
+  LibraryFtsStatus,
+  LibraryOpProgress,
   LibraryWorkSummary,
   PowlshawBulletinItem,
   ReaderBookmark,
@@ -92,6 +105,12 @@ import type {
   UserSession,
   WatchRootItem,
 } from "@/ports/types";
+
+const LazyBackgroundJobsPill = lazy(() =>
+  import("@/components/layout/BackgroundJobsPill").then((m) => ({
+    default: m.BackgroundJobsPill,
+  })),
+);
 
 // The auth module also exports the palette. Keep every runtime import of it on demand.
 const loadOverlays = () => import("@/features/auth/AuthAndGlobalOverlays");
@@ -281,14 +300,13 @@ const FEED_FRESHNESS_MS = {
   profile: 3 * 60 * 1000,
 };
 
+function importErrorCode(error: unknown) {
+  if (typeof error === "object" && error && "code" in error) return error.code;
+  return error instanceof Error ? error.message : error;
+}
+
 function importErrorMessage(error: unknown, fallback: string) {
-  const code =
-    typeof error === "object" && error && "code" in error
-      ? error.code
-      : error instanceof Error
-        ? error.message
-        : error;
-  switch (code) {
+  switch (importErrorCode(error)) {
     case "import_unsupported_format":
       return "无法读取这本书，请检查文件格式或换一个文件";
     case "import_file_too_large":
@@ -430,9 +448,48 @@ async function readSetting<T>(
   }
 }
 
+interface FolderScanRun {
+  opId?: string;
+}
+
+// Older ports expose progress events without the optional startup snapshots.
+interface ByosActiveSyncState {
+  readonly active?: boolean;
+  readonly syncing?: boolean;
+  readonly progress?: ByosSyncProgress | null;
+}
+
+interface BackgroundJobSnapshots {
+  getLibraryOpState?(): Promise<LibraryOpProgress | null>;
+  getByosSyncState?(): Promise<ByosActiveSyncState | null>;
+}
+
+function observeJob<T>(
+  subscribe: (listener: (value: T) => void) => (() => void) | undefined,
+  snapshot: () => Promise<T> | undefined,
+  apply: (value: T) => void,
+) {
+  let disposed = false;
+  let receivedEvent = false;
+  const stop = subscribe((value) => {
+    receivedEvent = true;
+    if (!disposed) apply(value);
+  });
+  // An older snapshot must never replace a live update, even a terminal one.
+  void snapshot()
+    ?.then((value) => {
+      if (!disposed && !receivedEvent) apply(value);
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    stop?.();
+  };
+}
+
 export function App() {
   useOverlayViewport();
-  const port = useMemo(() => getClientPort(), []);
+  const port = useMemo<ClientPort & BackgroundJobSnapshots>(() => getClientPort(), []);
   const volumeTurnBlockedRef = useRef(false);
   const savedTypography = useRef(DEFAULT_TYPOGRAPHY_PREFS);
   const [typeSaver] = useState(delayedSave);
@@ -484,6 +541,16 @@ export function App() {
   const pendingReads = useRef(new Map<string, PendingRead>());
   const [devices, setDevices] = useState<readonly DeviceSessionInfo[]>([]);
   const [lobbyBooks, setLobbyBooks] = useState<readonly CoReadingBookSummary[]>([]);
+  const withdrawableCoReadingIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const book of lobbyBooks) {
+      if (book.canWithdraw === true) {
+        ids.add(book.id);
+        ids.add(book.slug);
+      }
+    }
+    return ids;
+  }, [lobbyBooks]);
   const [coReadingDownloads, setCoReadingDownloads] = useState<
     Record<string, CoReadingDownloadProgress>
   >({});
@@ -688,7 +755,18 @@ export function App() {
     readonly book: ShelfBook | null;
   }>({ open: false, book: null });
   const [importingNote, setImportingNote] = useState<string | null>(null);
+  const [folderScanPreview, setFolderScanPreview] = useState<FolderScanPreview | null>(null);
+  const [nativeDragging, setNativeDragging] = useState(false);
+  const [libraryOp, setLibraryOp] = useState<LibraryOpProgress | null>(null);
+  const [ftsStatus, setFtsStatus] = useState<LibraryFtsStatus | null>(null);
+  const [byosBgSyncing, setByosBgSyncing] = useState(false);
+  const [byosBgProgress, setByosBgProgress] = useState<ByosSyncProgress | null>(null);
+  const hasBackgroundJobs = Boolean(
+    libraryOp || byosBgSyncing || byosBgProgress || (ftsStatus?.pendingBooks ?? 0) > 0,
+  );
   const importBusy = useRef(false);
+  const activeFolderScan = useRef<FolderScanRun | null>(null);
+  const lastFinishedScan = useRef<FolderScanRun | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [toasts, setToasts] = useState<readonly ToastItem[]>([]);
   const [isAppLocked, setIsAppLocked] = useState(false);
@@ -1008,6 +1086,113 @@ export function App() {
       read("groups", "书架分组刷新失败", () => port.listShelfGroups(), setGroups, { device: true }),
     [port, read],
   );
+
+  const finishFolderScan = useCallback(
+    (scan: FolderScanRun, cancelled = false) => {
+      // The cancel response, progress event and scan promise can finish in any order.
+      if (activeFolderScan.current !== scan) return;
+      activeFolderScan.current = null;
+      lastFinishedScan.current = scan;
+      importBusy.current = false;
+      setImportingNote(null);
+      setLibraryOp((op) => (op?.phase === "scanning" ? null : op));
+      if (cancelled) notify("已取消文件夹扫描");
+    },
+    [notify],
+  );
+
+  useEffect(() => {
+    if (appLockLoaded !== "ready" || isAppLocked) {
+      // A legacy host may finish while locked without a snapshot on unlock.
+      setLibraryOp(null);
+      setFtsStatus(null);
+      return;
+    }
+    const finishedBeforeRead = lastFinishedScan.current;
+    const stopLibrary = observeJob<LibraryOpProgress | null>(
+      (listener) => port.onLibraryOpProgress?.(listener),
+      () =>
+        port
+          .getLibraryOpState?.()
+          .then((op) =>
+            op?.kind === "scan" && finishedBeforeRead !== lastFinishedScan.current ? null : op,
+          ),
+      (progress) => {
+        const scan = activeFolderScan.current;
+        if (progress?.kind === "scan" && progress.opId) {
+          // A cancelled scan can still send queued events after the next scan starts.
+          if (
+            progress.opId === lastFinishedScan.current?.opId &&
+            (scan || progress.phase === "scanning")
+          ) {
+            return;
+          }
+          if (scan && progress.phase === "scanning") scan.opId = progress.opId;
+        }
+        if (progress?.phase === "done" || progress?.phase === "cancelled") {
+          if (progress.phase === "cancelled" && progress.kind === "scan" && scan) {
+            finishFolderScan(scan, true);
+          }
+          setLibraryOp(null);
+          void refreshShelf();
+          void refreshGroups();
+        } else {
+          setLibraryOp(progress);
+        }
+      },
+    );
+    const stopIndex = observeJob<LibraryFtsStatus>(
+      (listener) => port.onLibraryFtsProgress?.(listener),
+      () => port.getLibraryFtsStatus?.(),
+      setFtsStatus,
+    );
+    return () => {
+      stopLibrary();
+      stopIndex();
+    };
+  }, [appLockLoaded, isAppLocked, port, refreshGroups, refreshShelf, finishFolderScan]);
+
+  useEffect(() => {
+    if (appLockLoaded !== "ready" || isAppLocked) {
+      setByosBgSyncing(false);
+      setByosBgProgress(null);
+      return;
+    }
+    let clearProgress: number | undefined;
+    const stopCloud = observeJob<ByosActiveSyncState | null>(
+      (listener) => port.onByosSyncProgress?.((progress) => listener({ progress })),
+      () => (changingSession.current ? undefined : port.getByosSyncState?.()),
+      (state) => {
+        if (accountVersion !== accountGeneration.current || changingSession.current) return;
+        window.clearTimeout(clearProgress);
+        const progress = state?.progress ?? null;
+        const finished = progress?.phase === "completed" || progress?.phase === "cancelled";
+        setByosBgSyncing(!finished && (state?.syncing ?? state?.active ?? !!progress));
+        setByosBgProgress(progress);
+        if (finished) clearProgress = window.setTimeout(() => setByosBgProgress(null), 1200);
+      },
+    );
+    return () => {
+      stopCloud();
+      window.clearTimeout(clearProgress);
+    };
+  }, [accountVersion, appLockLoaded, isAppLocked, port]);
+
+  const cancelLibraryOp = useCallback(() => {
+    const scan = activeFolderScan.current;
+    void port
+      .cancelLibraryImport?.()
+      .then(({ cancelled }) => {
+        if (cancelled && scan) finishFolderScan(scan, true);
+      })
+      .catch(() => {
+        if (scan === activeFolderScan.current) notify("取消失败，请重试", "error");
+      });
+  }, [finishFolderScan, notify, port]);
+
+  const cancelByosBackground = useCallback(() => {
+    void port.cancelByosSync?.().catch(() => notify("取消同步失败，请重试", "error"));
+  }, [notify, port]);
 
   // A reconnect can change the cloud destination without changing the app account.
   const captureByosOwner = useCallback(() => {
@@ -1665,6 +1850,11 @@ export function App() {
       lastSessionVerifiedAtRef.current = 0;
       feedFetchedAtRef.current = {};
       setAccountVersion(++accountGeneration.current);
+      if (activeFolderScan.current) finishFolderScan(activeFolderScan.current);
+      setFolderScanPreview(null);
+      setByosBgSyncing(false);
+      setByosBgProgress(null);
+      setNativeDragging(false);
       coReadingDownloadsRef.current = {};
       downloadReadyNotified.current.clear();
       setCoReadingDownloads({});
@@ -1716,7 +1906,14 @@ export function App() {
       );
       return true;
     },
-    [cancelSmartByosSync, closeReader, invalidateByosConnection, resetOverlays, resetWishAccount],
+    [
+      cancelSmartByosSync,
+      closeReader,
+      finishFolderScan,
+      invalidateByosConnection,
+      resetOverlays,
+      resetWishAccount,
+    ],
   );
 
   const refreshAccount = useCallback(() => {
@@ -2596,13 +2793,14 @@ export function App() {
         };
         setToasts((prev) => [...prev.filter((item) => item.id !== toast.id).slice(-2), toast]);
       }
-      await Promise.all([refreshPartition(), refreshGroups()]).catch(() =>
+      void Promise.all([refreshPartition(), refreshGroups()]).catch(() =>
         notify("书籍已导入，请刷新书架查看", "error"),
       );
     } catch (error) {
       // A dropped batch may have completed earlier files before the first error.
       void refreshShelf().catch(() => {});
-      if (!reported) setImportNotice(importErrorMessage(error, "导入失败，请检查文件后重试"));
+      if (importErrorCode(error) === "import_cancelled") notify("已取消导入");
+      else if (!reported) setImportNotice(importErrorMessage(error, "导入失败，请检查文件后重试"));
     } finally {
       stop();
       importBusy.current = false;
@@ -2616,6 +2814,38 @@ export function App() {
         ? port.importFromNativePicker(mode)
         : port.importBrowserFiles(await pickBrowserFiles(), "copy"),
     );
+
+  async function onImportNativeFolder() {
+    if (importBusy.current || changingSession.current) return;
+    if (!isTauriRuntime() || !port.scanNativeFolder) {
+      return importBooks("正在扫描文件夹并提取书籍封面…", () => port.importFromNativeFolder());
+    }
+    const scan: FolderScanRun = {};
+    activeFolderScan.current = scan;
+    importBusy.current = true;
+    setImportNotice(null);
+    setImportingNote("正在扫描文件夹…");
+    let cancelled = false;
+    try {
+      const preview = await port.scanNativeFolder();
+      if (preview && activeFolderScan.current === scan) setFolderScanPreview(preview);
+    } catch (error) {
+      if (activeFolderScan.current !== scan) return;
+      cancelled = importErrorCode(error) === "import_cancelled";
+      if (!cancelled) setImportNotice(importErrorMessage(error, "扫描失败，请检查文件夹后重试"));
+    } finally {
+      finishFolderScan(scan, cancelled);
+    }
+  }
+
+  function confirmFolderScan(options: FolderCommitOptions) {
+    const current = folderScanPreview;
+    if (!current || importBusy.current || !sameView() || changingSession.current) return;
+    setFolderScanPreview(null);
+    void importBooks("正在导入文件夹中的电子书…", () =>
+      port.commitNativeFolderScan!(current.scanId, options),
+    );
+  }
 
   const profileReadingTools = {
     customFonts,
@@ -2713,33 +2943,101 @@ export function App() {
     }
   }
 
-  async function removeBooks(bookIds: readonly string[]) {
+  async function deleteCloudCopies(localIds: readonly string[], current: () => boolean) {
+    try {
+      if (port.batchUpdateByosBooks) {
+        await port.batchUpdateByosBooks(localIds, "delete_cloud");
+      } else {
+        for (const id of localIds) {
+          if (!current()) return;
+          await port.deleteByosCloudBook(id);
+        }
+      }
+      if (current()) notify("已删除云盘中的原书副本", "success");
+    } catch {
+      if (current()) notify("部分云盘副本可能仍保留，请在云盘同步中查看", "neutral");
+    }
+  }
+
+  async function removeBooks(bookIds: readonly string[], plan?: BookRemoveConfirmPlan) {
     const generation = accountGeneration.current;
     if (!sameView() || changingSession.current) return;
-    const removed = new Set(bookIds);
+    if (plan?.withdrawCoReadingBookId) {
+      const withdrawn = await port.withdrawCoReadingBook(plan.withdrawCoReadingBookId);
+      if (!currentAccount(generation)) return;
+      setLobbyBooks((prev) =>
+        prev.filter((book) => book.id !== withdrawn.bookId && book.slug !== withdrawn.slug),
+      );
+      if (plan.clearOfflineAfterWithdraw && bookIds.length > 0) {
+        // Withdrawal has already succeeded. A local failure must not prompt a second withdrawal.
+        try {
+          const raw = await port.removeBooks(bookIds, { mode: "remove_entry" });
+          if (!currentAccount(generation)) return;
+          const result = normalizeRemoveResult(raw, bookIds, "remove_entry");
+          const removed = new Set(result.removedBookIds);
+          setBooks((prev) => prev.filter((book) => !removed.has(book.id)));
+          if (result.partial) setImportNotice("部分离线副本未清除，请在书架中重试");
+        } catch {
+          if (!currentAccount(generation)) return;
+          setImportNotice("离线副本未清除，请在书架中重试");
+        }
+        void refreshGroups();
+        invalidateStats();
+      }
+      pendingReads.current.delete("lobby");
+      void refreshLobby();
+      void refreshShelf();
+      notify("已撤下共读书目（已报名书友仍可继续阅读）", "success");
+      return;
+    }
+
+    const options: BookRemoveOptions = {
+      mode: plan?.mode ?? "remove_entry",
+      deleteDiskFile: Boolean(plan?.deleteDiskFile),
+      deleteCloudCopy: Boolean(plan?.deleteCloudCopy),
+    };
+    const ownsCloud = captureByosOwner();
+    let raw: BookRemoveResult | void;
+    try {
+      raw = await port.removeBooks(bookIds, options);
+    } catch (error) {
+      if (!currentAccount(generation)) return;
+      if (bookIds.length > 1) {
+        // An older host may have removed some rows before rejecting the batch.
+        void refreshShelf();
+        void refreshGroups();
+        invalidateStats();
+      } else notify("移除书籍失败，请重试", "error");
+      throw error;
+    }
+    if (!currentAccount(generation)) return;
+    const result = normalizeRemoveResult(raw, bookIds, options.mode);
+    const selected = new Set(bookIds);
+    const removed = new Set(result.removedBookIds.filter((id) => selected.has(id)));
+    const released = new Set(result.releasedBookIds.filter((id) => selected.has(id)));
+    setBooks((prev) =>
+      prev
+        .filter((book) => !removed.has(book.id))
+        .map<ShelfBook>((book) =>
+          released.has(book.id)
+            ? { ...book, localFileReleased: true, offlineReady: false, bindingStatus: "missing" }
+            : book,
+        ),
+    );
+
+    const localIds: string[] = [];
     const linkedIds = new Set<string>();
     const linkedSlugs = new Set<string>();
     for (const book of books) {
-      if (!removed.has(book.id)) continue;
+      if (!removed.has(book.id) && !released.has(book.id)) continue;
+      if (book.origin === "local" && removed.has(book.id)) localIds.push(book.id);
       if (book.origin === "coreading") linkedIds.add(book.id);
       if (book.coReadingBookId) linkedIds.add(book.coReadingBookId);
       if (book.coReadingSlug) linkedSlugs.add(book.coReadingSlug);
     }
-    try {
-      await port.removeBooks(bookIds);
-    } catch (error) {
-      if (!currentAccount(generation)) return;
-      if (bookIds.length > 1) {
-        // Earlier files may already be gone. Keep only the remaining rows selected for retry.
-        pendingReads.current.delete("lobby");
-        await Promise.all([refreshPartition(), refreshGroups(), refreshLobby()]);
-        if (!currentAccount(generation)) return;
-      } else notify("移除书籍失败，请重试", "error");
-      // The action sheet closes on resolution and offers Retry on rejection.
-      throw error;
+    if (options.deleteCloudCopy && byos.connected && localIds.length && ownsCloud()) {
+      void deleteCloudCopies(localIds, ownsCloud);
     }
-    if (!currentAccount(generation)) return;
-    setBooks((prev) => prev.filter((book) => !removed.has(book.id)));
     if (linkedIds.size || linkedSlugs.size) {
       setLobbyBooks((prev) =>
         prev.map((book) =>
@@ -2748,10 +3046,15 @@ export function App() {
             : book,
         ),
       );
+      pendingReads.current.delete("lobby");
+      void refreshLobby();
     }
-    pendingReads.current.delete("lobby");
-    await Promise.all([refreshPartition(), refreshGroups(), refreshLobby()]);
-    if (currentAccount(generation)) notify("已从书架移除（你的笔记已安全保留）");
+    void refreshShelf();
+    void refreshGroups();
+    invalidateStats();
+    const outcome = formatRemoveOutcomeNotice(result, options.mode);
+    if (outcome.detail) setImportNotice(outcome.detail);
+    notify(outcome.message, outcome.tone);
   }
 
   const clearExtraDim = useCallback(() => {
@@ -2774,6 +3077,40 @@ export function App() {
   }, [appearance, isDark, queueAppearanceSave, systemTheme, clearExtraDim]);
 
   const privateScreen = appLockLoaded !== "ready" || isAppLocked || backgroundMaskActive;
+
+  const importDroppedPaths = useEffectEvent((paths: readonly string[]) => {
+    if (privateScreen || !paths.length || changingSession.current) return;
+    void importBooks(`正在导入 ${paths.length} 个项目…`, () =>
+      port.importFromNativePaths!(paths, "copy"),
+    );
+  });
+  useEffect(() => {
+    if (
+      privateScreen ||
+      !isTauriRuntime() ||
+      nativePlatform() !== "desktop" ||
+      !port.importFromNativePaths
+    ) {
+      return;
+    }
+    let disposed = false;
+    const listen = import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent(({ payload }) => {
+          if (disposed || changingSession.current || accountVersion !== accountGeneration.current)
+            return;
+          setNativeDragging(payload.type === "enter" || payload.type === "over");
+          if (payload.type === "drop") importDroppedPaths(payload.paths);
+        }),
+      )
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      setNativeDragging(false);
+      void listen.then((unlisten) => unlisten?.());
+    };
+  }, [accountVersion, port, privateScreen]);
+
   const canOpenSearch = () =>
     sameView() &&
     !privateScreen &&
@@ -3390,6 +3727,25 @@ export function App() {
       >
         <AppShell
           readerOpen={!!readerProps}
+          backgroundJobs={
+            !privateScreen &&
+            hasBackgroundJobs && (
+              <Suspense fallback={null}>
+                <LazyBackgroundJobsPill
+                  activeTab={activeTab}
+                  readerOpen={!!readerProps}
+                  libraryOp={libraryOp}
+                  ftsPendingBooks={ftsStatus?.pendingBooks ?? 0}
+                  byosSyncing={byosBgSyncing}
+                  byosProgress={byosBgProgress}
+                  onGoShelf={() => selectTab("shelf")}
+                  onOpenCloudSync={() => selectTab("profile")}
+                  onCancelLibraryOp={cancelLibraryOp}
+                  onCancelByosSync={cancelByosBackground}
+                />
+              </Suspense>
+            )
+          }
           activeTab={activeTab}
           onSelectTab={selectTab}
           isDark={isDark}
@@ -3426,7 +3782,17 @@ export function App() {
             {visitedTabs.has("shelf") ? (
               <Activity mode={activeTab === "shelf" ? "visible" : "hidden"}>
                 <BookshelfView
-                  {...{ downloadStates: coReadingDownloads }}
+                  {...{
+                    downloadStates: coReadingDownloads,
+                    opProgress: libraryOp,
+                    onCancelLibraryOp: cancelLibraryOp,
+                    byosConnected: byos.connected,
+                    withdrawableCoReadingIds,
+                    folderScanPreview,
+                    onCloseFolderScanPreview: () => setFolderScanPreview(null),
+                    onConfirmFolderScan: confirmFolderScan,
+                    nativeDragging,
+                  }}
                   books={books}
                   shelfLoadState={shelfLoadState}
                   onRetryShelf={refreshShelf}
@@ -3446,17 +3812,14 @@ export function App() {
                       throw new Error("暂时无法查看");
                     return journey;
                   }}
-                  onImportFiles={(files, mode) =>
+                  onImportFiles={(files, mode) => {
+                    if (nativeDragging) return;
                     void importBooks(`正在导入 ${files.length} 个文件…`, () =>
                       port.importBrowserFiles(files, mode),
-                    )
-                  }
+                    );
+                  }}
                   onImportNativePicker={importPicker}
-                  onImportNativeFolder={() =>
-                    void importBooks("正在扫描文件夹并提取书籍封面…", () =>
-                      port.importFromNativeFolder(),
-                    )
-                  }
+                  onImportNativeFolder={onImportNativeFolder}
                   onCreateGroup={async (name) => {
                     await port.createShelfGroup(name);
                     await refreshGroups();
@@ -3553,6 +3916,9 @@ export function App() {
               <Activity mode={activeTab === "profile" ? "visible" : "hidden"}>
                 <LazyProfileDashboardView
                   {...apiOriginActions}
+                  externalByosSyncing={byosBgSyncing}
+                  externalByosProgress={byosBgProgress}
+                  onCancelByosSync={cancelByosBackground}
                   fontPrefs={typography}
                   onChooseFont={(fontKey, weight) => {
                     const current = typography.typographyV2 ?? { version: 2 as const };

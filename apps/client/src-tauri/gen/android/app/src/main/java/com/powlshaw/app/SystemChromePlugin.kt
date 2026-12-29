@@ -8,6 +8,7 @@ import android.content.ContentValues
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.database.Cursor
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
@@ -40,10 +41,19 @@ import androidx.lifecycle.Lifecycle
 import app.tauri.annotation.*
 import app.tauri.plugin.*
 import java.io.File
+import java.io.FileNotFoundException
 import java.lang.ref.WeakReference
+import java.net.URI
+import java.net.URISyntaxException
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.util.ArrayDeque
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -112,6 +122,100 @@ class PickArgs {
     var persist = false
 }
 
+internal object SafFolderFilter {
+    const val MAX_SCAN_DEPTH = 16
+    const val FILE_LIMIT = 5000
+
+    private val extensions = setOf("epub", "txt", "md", "markdown", "cbz", "zip", "mobi", "azw3")
+    private val mimeExtensions = mapOf(
+        "application/epub+zip" to ".epub",
+        "text/plain" to ".txt",
+        "text/markdown" to ".md",
+        "application/vnd.comicbook+zip" to ".cbz",
+        "application/zip" to ".zip",
+        "application/x-zip-compressed" to ".zip",
+        "application/x-mobipocket-ebook" to ".mobi",
+        "application/vnd.amazon.ebook" to ".azw3",
+    )
+    private val ignoredDirs = setOf(
+        "android", "dcim", "__macosx", "node_modules", "\$recycle.bin",
+        "system volume information", "lost+found",
+    )
+    private val unsafeChars = Regex("""[\p{Cc}:/\\]""")
+
+    private fun fileLeaf(rawName: String?) = rawName.orEmpty()
+        .substringAfterLast('/').substringAfterLast('\\').trimStart().trimEnd { it == '.' || it.isWhitespace() }
+
+    fun ebookExtension(mimeType: String?): String? =
+        mimeExtensions[mimeType.orEmpty().substringBefore(';').trim().lowercase()]
+
+    fun isSupportedEbook(rawName: String?, mimeType: String?): Boolean {
+        if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) return false
+        val extension = fileLeaf(rawName).substringAfterLast('.', "")
+        return if (extension.isEmpty()) ebookExtension(mimeType) != null else extension.lowercase() in extensions
+    }
+
+    fun isIgnoredDirName(rawName: String?): Boolean {
+        val name = rawName.orEmpty().trim()
+        return name.startsWith('.') || name.lowercase() in ignoredDirs
+    }
+
+    fun sanitizeFileName(rawName: String?, mimeType: String? = null): String {
+        val name = fileLeaf(rawName).replace(unsafeChars, "_").ifBlank { "book" }
+        return if ('.' in name) name else name + ebookExtension(mimeType).orEmpty()
+    }
+
+    fun sanitizeSubfolderName(rawName: String?): String = rawName.orEmpty().trim()
+        .replace(unsafeChars, "_").takeUnless { it.isBlank() || it == "." || it == ".." } ?: "folder"
+
+    fun extractTreeRootName(treeDocId: String?, displayName: String? = null): String {
+        fun clean(value: String?) = value.orEmpty().filterNot { it.isISOControl() }.trim()
+
+        return clean(displayName).ifBlank {
+            val path = treeDocId.orEmpty().substringAfterLast(':').trim().trimEnd('/')
+            clean(path.substringAfterLast('/')).ifBlank { "已选文件夹" }
+        }
+    }
+
+    fun atFileLimit(fileCount: Int) = fileCount >= FILE_LIMIT
+}
+
+internal fun isValidDeleteUri(value: String?): Boolean {
+    if (value.isNullOrBlank() || !value.startsWith("content://")) return false
+    if (value.any { it.isISOControl() }) return false
+    val uri = try {
+        URI(value)
+    } catch (_: URISyntaxException) {
+        return false
+    }
+    // Check decoded components too, so an escaped line break or NUL cannot reach the provider.
+    return !uri.authority.isNullOrBlank() && uri.path.orEmpty().trim('/').isNotBlank() &&
+        uri.schemeSpecificPart.orEmpty().none { it.isISOControl() } &&
+        uri.fragment.orEmpty().none { it.isISOControl() }
+}
+
+internal class SafFolderQueue(rootId: String) {
+    data class FolderFrame(val docId: String, val depth: Int, val topSubfolder: String?)
+
+    private val visitedDirIds = HashSet<String>()
+    private val queue = ArrayDeque<FolderFrame>()
+
+    init {
+        visitedDirIds.add(rootId)
+        queue.addLast(FolderFrame(rootId, 0, null))
+    }
+
+    fun next(): FolderFrame? = queue.pollFirst()
+
+    fun enqueue(parent: FolderFrame, childDocId: String, rawName: String?) {
+        if (parent.depth < SafFolderFilter.MAX_SCAN_DEPTH &&
+            !SafFolderFilter.isIgnoredDirName(rawName) && visitedDirIds.add(childDocId)) {
+            val top = parent.topSubfolder ?: SafFolderFilter.sanitizeSubfolderName(rawName)
+            queue.addLast(FolderFrame(childDocId, parent.depth + 1, top))
+        }
+    }
+}
+
 @InvokeArg
 class BackupArgs {
     lateinit var path: String
@@ -144,9 +248,13 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
     }
 
     companion object {
-        private const val FILE_LIMIT = 1000
         private val mainHandler = Handler(Looper.getMainLooper())
         private val pickerExecutor = Executors.newSingleThreadExecutor()
+        private const val DELETE_TIMEOUT_MS = 30_000L
+        // A blocked provider can occupy at most one delete worker and cannot stall folder scans.
+        private val deleteExecutor = ThreadPoolExecutor(
+            1, 1, DELETE_TIMEOUT_MS, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(64),
+        ).apply { allowCoreThreadTimeOut(true) }
         private val pngExecutor = Executors.newSingleThreadExecutor()
         private val pendingPngs = mutableSetOf<File>()
         private var shareGeneration = 0L
@@ -249,8 +357,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             } else if (plugin.hostRef.get() === activity) {
                 plugin.detachView()
                 plugin.hostRef.clear()
-                plugin.scan?.cancel()
-                plugin.scan = null
+                plugin.cancelScan()
                 if (activity.isFinishing) activity.application.unregisterActivityLifecycleCallbacks(this)
             }
         }
@@ -937,6 +1044,82 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }
     }
 
+    @MainThread
+    private fun cancelScan(): Boolean {
+        val signal = scan ?: return false
+        // Invalidate the worker result before the cancellation listener rejects the pick.
+        scan = null
+        signal.cancel()
+        return true
+    }
+
+    @Command
+    fun cancelPick(invoke: Invoke) {
+        mainHandler.post {
+            val cancelled = cancelScan()
+            invoke.resolve(JSObject().apply { put("cancelled", cancelled) })
+        }
+    }
+
+    private fun deleteResult(status: String, reason: String? = null) = JSObject().apply {
+        put("deleted", status == "deleted")
+        put("status", status)
+        if (reason != null) put("reason", reason)
+    }
+
+    @Command
+    fun deleteDocument(invoke: Invoke) {
+        val settled = AtomicBoolean()
+        val deadline = SystemClock.uptimeMillis() + DELETE_TIMEOUT_MS
+        fun finish(result: JSObject) {
+            if (settled.compareAndSet(false, true)) {
+                mainHandler.removeCallbacksAndMessages(settled)
+                invoke.resolve(result)
+            }
+        }
+
+        val task = Runnable {
+            val result = try {
+                val key = invoke.parseArgs(VaultArgs::class.java).key
+                require(isValidDeleteUri(key))
+                val uri = Uri.parse(key)
+                require(uri.scheme == "content" && !uri.authority.isNullOrBlank())
+                if (settled.get()) return@Runnable
+                if (SystemClock.uptimeMillis() >= deadline) {
+                    finish(deleteResult("unsupported", "delete_failed"))
+                    return@Runnable
+                }
+                if (DocumentsContract.deleteDocument(appContext.contentResolver, uri)) {
+                    deleteResult("deleted")
+                } else {
+                    deleteResult("unsupported", "document_provider_refused")
+                }
+            } catch (_: SecurityException) {
+                deleteResult("permission_denied", "permission_denied")
+            } catch (_: FileNotFoundException) {
+                deleteResult("not_found", "not_found")
+            } catch (_: Exception) {
+                deleteResult("unsupported", "delete_failed")
+            }
+            finish(result)
+        }
+
+        // SAF cannot cancel an in-flight delete. Drop queued work and ignore any late result.
+        val timeout = Runnable {
+            deleteExecutor.remove(task)
+            finish(deleteResult("unsupported", "delete_failed"))
+        }
+        if (!mainHandler.postAtTime(timeout, settled, deadline)) {
+            finish(deleteResult("unsupported", "delete_failed"))
+            return
+        }
+        try {
+            deleteExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            finish(deleteResult("unsupported", "delete_failed"))
+        }
+    }
+
     @Command
     fun descriptor(invoke: Invoke) {
         try {
@@ -986,26 +1169,29 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
     }
 
     private fun extensionForMime(mime: String?): String? = when (mime?.substringBefore(';')?.trim()?.lowercase()) {
-        "application/epub+zip" -> ".epub"
         "font/ttf", "font/sfnt", "application/x-font-ttf" -> ".ttf"
         "font/otf", "application/vnd.ms-opentype" -> ".otf"
         "font/woff", "application/font-woff" -> ".woff"
         "font/woff2" -> ".woff2"
         "font/collection" -> ".ttc"
-        "text/plain" -> ".txt"
-        "text/markdown" -> ".md"
-        "application/vnd.comicbook+zip" -> ".cbz"
-        // Generic ZIP can also be EPUB or CBZ. Leave classification to the importer.
+        // Explicit picks can be disguised EPUB or CBZ archives. Leave classification to the importer.
         "application/zip", "application/x-zip-compressed" -> null
-        "application/x-mobipocket-ebook" -> ".mobi"
-        "application/vnd.amazon.ebook" -> ".azw3"
-        else -> null
+        else -> SafFolderFilter.ebookExtension(mime)
     }
 
-    private data class Selection(val response: JSObject, val truncated: Boolean, val skipped: Int)
+    private data class Selection(val response: JSObject, val truncated: Boolean = false)
 
     @ActivityCallback
     fun picked(invoke: Invoke, result: ActivityResult) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            beginSelection(invoke, result)
+        } else {
+            mainHandler.post { beginSelection(invoke, result) }
+        }
+    }
+
+    @MainThread
+    private fun beginSelection(invoke: Invoke, result: ActivityResult) {
         val args = picker ?: return invoke.reject("Missing request")
         picker = null
         if (result.resultCode != Activity.RESULT_OK) {
@@ -1027,118 +1213,184 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                 scan = null
                 if (selection == null) return@post invoke.reject("File access failed")
                 invoke.resolve(selection.response)
-                if ((selection.truncated || selection.skipped > 0) && activeHost() != null) {
-                    val notice = buildString {
-                        if (selection.truncated) append("文件超过 $FILE_LIMIT 个，本次只读取前 $FILE_LIMIT 个。")
-                        if (selection.skipped > 0) append("有 ${selection.skipped} 项无法读取，已跳过。")
-                    }
-                    Toast.makeText(appContext, notice, Toast.LENGTH_LONG).show()
+                if (selection.truncated && activeHost() != null) {
+                    val notice = "仅显示前 ${SafFolderFilter.FILE_LIMIT} 个文件。"
+                    Toast.makeText(appContext, notice, Toast.LENGTH_SHORT).show()
                 }
             }
         }
     }
 
-    private fun readSelection(intent: Intent, args: PickArgs, signal: CancellationSignal): Selection {
-        val resolver = appContext.contentResolver
-        val files = JSONArray()
-        val response = JSObject()
-        val controls = Regex("""\p{Cc}""")
-        fun addFile(doc: Uri, displayName: String?, persisted: Boolean) {
-            signal.throwIfCanceled()
-            val name = (displayName?.takeIf { it.isNotBlank() } ?: doc.lastPathSegment.orEmpty())
-                .substringAfterLast('/').substringAfterLast('\\')
-                .replace(':', '_').replace(controls, "_").trim().ifBlank { "book" }
-            val withExtension = if (name.substringAfterLast('.', "").isNotBlank()) {
-                name
-            } else {
-                val mime = runCatching { resolver.getType(doc) }.getOrNull()
-                name + (extensionForMime(mime) ?: ".bin")
-            }
-            files.put(JSObject().apply {
-                put("uri", doc.toString())
-                put("name", withExtension)
-                put("persisted", persisted)
-            })
+    private fun persistReadPermission(uri: Uri, requested: Boolean): Boolean {
+        if (!requested) return false
+        return try {
+            appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            true
+        } catch (_: RuntimeException) {
+            false
         }
+    }
 
+    private fun displayName(uri: Uri, signal: CancellationSignal): String? {
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME)
+        return appContext.contentResolver.query(uri, columns, null, null, null, signal)?.use { rows ->
+            val index = rows.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0 && rows.moveToFirst()) rows.getString(index) else null
+        }
+    }
+
+    private fun selectedFile(uri: Uri, name: String, persisted: Boolean) = JSObject().apply {
+        put("uri", uri.toString())
+        put("name", name)
+        put("persisted", persisted)
+    }
+
+    private fun readSelection(intent: Intent, args: PickArgs, signal: CancellationSignal): Selection {
         val items = intent.clipData?.let { clip ->
             (0 until clip.itemCount).asSequence().map { clip.getItemAt(it).uri }
         }.orEmpty().ifEmpty { sequenceOf(intent.data) }
-        val columns = if (args.folder) {
-            arrayOf(OpenableColumns.DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-        } else arrayOf(OpenableColumns.DISPLAY_NAME)
-        var truncated = false
-        var skipped = 0
+        if (args.folder) {
+            // ACTION_OPEN_DOCUMENT_TREE returns one tree grant, shared by all descendants.
+            return readFolder(intent.data ?: items.firstOrNull(), args.persist, signal)
+        }
+
+        // Explicit selections are unfiltered and uncapped. Rust reports failures per item.
+        val files = JSONArray()
         for ((index, uri) in items.withIndex()) {
             signal.throwIfCanceled()
-            // Limit recursive provider scans only. Explicit selections need a result per item.
-            if (args.folder && files.length() >= FILE_LIMIT) {
-                truncated = true
-                break
-            }
             try {
                 require(uri != null && uri.scheme == "content")
-                val persisted = if (args.persist) runCatching {
-                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    true
-                }.getOrDefault(false) else false
-                if (!args.folder) {
-                    // Some providers offer a readable URI but no metadata cursor or row.
-                    val name = try {
-                        resolver.query(uri, columns, null, null, null, signal)?.use { rows ->
-                            val index = rows.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (index >= 0 && rows.moveToFirst()) rows.getString(index) else null
-                        }
-                    } catch (denied: SecurityException) {
-                        throw denied
-                    } catch (_: RuntimeException) {
-                        // Metadata is optional. The importer still opens the selected URI for reading.
-                        signal.throwIfCanceled()
-                        null
-                    }
-                    addFile(uri, name, persisted)
-                    continue
+                val persisted = persistReadPermission(uri, args.persist)
+                val display = try {
+                    displayName(uri, signal)
+                } catch (denied: SecurityException) {
+                    throw denied
+                } catch (_: RuntimeException) {
+                    // Some providers offer a readable URI without a metadata cursor.
+                    signal.throwIfCanceled()
+                    null
                 }
-                val query = DocumentsContract.buildChildDocumentsUriUsingTree(
-                    uri, DocumentsContract.getTreeDocumentId(uri))
-                response.put("root", uri.toString())
-                checkNotNull(resolver.query(query, columns, null, null, null, signal)).use { rows ->
-                    val nameIndex = rows.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val idIndex = rows.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    while (!signal.isCanceled && rows.moveToNext()) {
-                        signal.throwIfCanceled()
-                        require(idIndex >= 0)
-                        if (files.length() >= FILE_LIMIT) {
-                            truncated = true
-                            break
-                        }
-                        try {
-                            val id = requireNotNull(rows.getString(idIndex))
-                            val doc = DocumentsContract.buildDocumentUriUsingTree(uri, id)
-                            addFile(doc, if (nameIndex >= 0) rows.getString(nameIndex) else null, persisted)
-                        } catch (_: Exception) {
-                            signal.throwIfCanceled()
-                            skipped++
-                        }
-                    }
+                signal.throwIfCanceled()
+                val rawName = display?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment
+                val name = SafFolderFilter.sanitizeFileName(rawName)
+                val withExtension = if ('.' in name) name else {
+                    val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
+                    name + (extensionForMime(mime) ?: ".bin")
                 }
+                files.put(selectedFile(uri, withExtension, persisted))
             } catch (_: Exception) {
                 signal.throwIfCanceled()
-                if (args.folder) {
-                    skipped++
-                } else {
-                    // No readable URI. Rust reports this item alongside other import failures.
-                    files.put(JSObject().apply {
-                        put("name", uri?.lastPathSegment?.substringAfterLast('/')
-                            ?.takeIf { it.isNotBlank() } ?: "文件 " + (index + 1))
-                    })
-                }
+                files.put(JSObject().apply {
+                    put("name", uri?.lastPathSegment?.substringAfterLast('/')
+                        ?.takeIf { it.isNotBlank() } ?: "文件 " + (index + 1))
+                })
             }
-            if (truncated) break
         }
         signal.throwIfCanceled()
-        check(skipped == 0 || files.length() > 0)
-        response.put("files", files)
-        return Selection(response, truncated, skipped)
+        return Selection(JSObject().apply { put("files", files) })
+    }
+
+    private fun Cursor.nonNegativeLong(index: Int): Long? =
+        if (index < 0 || isNull(index)) null else getLong(index).takeIf { it >= 0L }
+
+    private fun readFolder(tree: Uri?, persist: Boolean, signal: CancellationSignal): Selection {
+        val files = JSONArray()
+        var skipped = 0
+        var truncated = false
+
+        fun result(rootName: String): Selection {
+            signal.throwIfCanceled()
+            return Selection(JSObject().apply {
+                put("files", files)
+                put("root", tree?.toString().orEmpty())
+                put("rootName", rootName)
+                put("skipped", skipped)
+                put("truncated", truncated)
+            }, truncated)
+        }
+
+        signal.throwIfCanceled()
+        val rootId = try {
+            tree?.takeIf { it.scheme == "content" }?.let { DocumentsContract.getTreeDocumentId(it) }
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (tree == null || rootId.isNullOrBlank()) {
+            skipped++
+            return result(SafFolderFilter.extractTreeRootName(tree?.lastPathSegment))
+        }
+        val persisted = persistReadPermission(tree, persist)
+        val rootDisplayName = runCatching {
+            displayName(DocumentsContract.buildDocumentUriUsingTree(tree, rootId), signal)
+        }.getOrNull()
+        signal.throwIfCanceled()
+        val rootName = SafFolderFilter.extractTreeRootName(rootId, rootDisplayName)
+
+        val resolver = appContext.contentResolver
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            OpenableColumns.DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            OpenableColumns.SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        val queue = SafFolderQueue(rootId)
+
+        fun readChildren(frame: SafFolderQueue.FolderFrame, rows: Cursor) {
+            val idIndex = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIndex = rows.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val mimeIndex = rows.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIndex = rows.getColumnIndex(OpenableColumns.SIZE)
+            val modifiedIndex = rows.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            fun documentId() = requireNotNull(rows.getString(idIndex)).also { require(it.isNotBlank()) }
+
+            while (rows.moveToNext()) {
+                signal.throwIfCanceled()
+                try {
+                    val rawName = if (nameIndex >= 0) rows.getString(nameIndex) else null
+                    val mime = if (mimeIndex >= 0) rows.getString(mimeIndex) else null
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        queue.enqueue(frame, documentId(), rawName)
+                        continue
+                    }
+                    if (!SafFolderFilter.isSupportedEbook(rawName, mime)) continue
+                    if (SafFolderFilter.atFileLimit(files.length())) {
+                        truncated = true
+                        break
+                    }
+                    val size = rows.nonNegativeLong(sizeIndex)
+                    if (size == 0L) {
+                        skipped++
+                        continue
+                    }
+                    val doc = DocumentsContract.buildDocumentUriUsingTree(tree, documentId())
+                    val name = SafFolderFilter.sanitizeFileName(rawName, mime)
+                    files.put(selectedFile(doc, name, persisted).apply {
+                        frame.topSubfolder?.let { put("subfolder", it) }
+                        size?.let { put("size", it) }
+                        rows.nonNegativeLong(modifiedIndex)?.let { put("modifiedMs", it) }
+                    })
+                } catch (_: RuntimeException) {
+                    signal.throwIfCanceled()
+                    skipped++
+                }
+            }
+        }
+
+        while (!truncated) {
+            signal.throwIfCanceled()
+            val frame = queue.next() ?: break
+            try {
+                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, frame.docId)
+                checkNotNull(resolver.query(children, columns, null, null, null, signal)).use { rows ->
+                    readChildren(frame, rows)
+                }
+            } catch (_: RuntimeException) {
+                // Includes SecurityException. A denied subtree must not hide its siblings.
+                signal.throwIfCanceled()
+                skipped++
+            }
+        }
+        return result(rootName)
     }
 }

@@ -9,6 +9,7 @@ import {
 import type { BoxAction, BoxPage, BoxQuery, BoxWorkDirectoryItem } from "@powlshaw/contracts";
 import { verifiedSpans } from "@/reader/mark-ranges";
 import { useEffect, useRef } from "react";
+import { BYOS_SYNC_PHASES } from "./types";
 import type {
   ApiConnectionProbeResult,
   ApiOriginInfo,
@@ -31,11 +32,17 @@ import type {
   AppUpdatePrefs,
   AppearancePrefs,
   BookJourneySummary,
+  BookRemoveDiskResult,
+  BookRemoveMode,
+  BookRemoveOptions,
+  BookRemoveResult,
   BookTypographyOverride,
   BookTypographyPatch,
+  ByosActiveSyncState,
   ByosCloudAudit,
   ByosGdriveAuthStart,
   ByosHistoryResult,
+  ByosNetworkPrefs,
   ByosOrphanPruneReport,
   ByosSyncPolicy,
   ByosSyncProgress,
@@ -57,8 +64,12 @@ import type {
   CoReadingEssayItem,
   CoReadingMatrixRow,
   DeviceSessionInfo,
+  FolderCommitOptions,
+  FolderScanPreview,
   InboxMessage,
   LibraryEventEdition,
+  LibraryFtsStatus,
+  LibraryOpProgress,
   LibraryWorkContent,
   LibraryWorkSummary,
   ListReadOptions,
@@ -347,10 +358,27 @@ export interface ClientPort {
   ): Promise<ShelfBook | null>;
   markBooksFinished(bookIds: readonly string[], finished: boolean): Promise<void>;
   resetBookProgress(bookId: string): Promise<void>;
-  removeBooks(bookIds: readonly string[]): Promise<void>;
+  removeBooks(
+    bookIds: readonly string[],
+    options?: BookRemoveOptions,
+  ): Promise<BookRemoveResult | void>;
   setBookHideAnnotations(bookId: string, hide: boolean): Promise<void>;
   importFromNativePicker(mode: StorageMode): Promise<readonly ShelfBook[]>;
   importFromNativeFolder(): Promise<readonly ShelfBook[]>;
+  scanNativeFolder?(): Promise<FolderScanPreview | null>;
+  commitNativeFolderScan?(
+    scanId: string,
+    options: FolderCommitOptions,
+  ): Promise<readonly ShelfBook[]>;
+  importFromNativePaths?(
+    paths: readonly string[],
+    mode: StorageMode,
+  ): Promise<readonly ShelfBook[]>;
+  cancelLibraryImport?(): Promise<{ readonly cancelled: boolean }>;
+  getLibraryOpState?(): Promise<LibraryOpProgress | null>;
+  onLibraryOpProgress?(listener: (progress: LibraryOpProgress) => void): () => void;
+  getLibraryFtsStatus?(): Promise<LibraryFtsStatus>;
+  onLibraryFtsProgress?(listener: (status: LibraryFtsStatus) => void): () => void;
   importBrowserFiles(files: readonly File[], mode: StorageMode): Promise<readonly ShelfBook[]>;
   relinkBookFile(bookId: string): Promise<ShelfBook | null>;
   listWatchRoots(): Promise<readonly WatchRootItem[]>;
@@ -514,6 +542,9 @@ export interface ClientPort {
   markAllInboxRead(): Promise<void>;
   getReadingStats(): Promise<ReadingStatsSummary>;
   getByosStatus(): Promise<ByosStatus>;
+  getByosSyncState?(): Promise<ByosActiveSyncState>;
+  getByosNetworkPrefs?(): Promise<ByosNetworkPrefs>;
+  saveByosNetworkPrefs?(prefs: ByosNetworkPrefs): Promise<ByosNetworkPrefs>;
   updateByosPolicy(
     policy: ByosSyncPolicy & { readonly autoSyncOnLaunch?: boolean },
   ): Promise<ByosStatus>;
@@ -589,7 +620,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.3.0";
+const CURRENT_APP_VERSION = "3.4.0";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -1021,6 +1052,94 @@ async function nativeOnly(): Promise<never> {
   throw new Error("native_required");
 }
 
+function removalResult(
+  succeeded: readonly string[],
+  failedBookIds: readonly string[],
+  mode?: BookRemoveMode,
+): BookRemoveResult {
+  return {
+    removedBookIds: mode === "release_copy" ? [] : succeeded,
+    releasedBookIds: mode === "release_copy" ? succeeded : [],
+    failedBookIds,
+    partial: failedBookIds.length > 0,
+  };
+}
+
+const diskStatuses: ReadonlySet<string> = new Set([
+  "deleted",
+  "trashed",
+  "permission_denied",
+  "unsupported",
+  "not_found",
+  "skipped",
+] satisfies BookRemoveDiskResult["status"][]);
+
+function isBookId(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function uniqueBookIds(value: unknown, seen = new Set<string>()): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids: string[] = [];
+  for (const id of value) {
+    if (!isBookId(id) || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+function validRemovalRows<T extends { readonly bookId: string }>(
+  rows: readonly T[] | undefined,
+  valid: (row: T) => boolean,
+): readonly T[] | undefined {
+  if (!Array.isArray(rows)) return;
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    if (!isBookId(row?.bookId) || seen.has(row.bookId) || !valid(row)) return false;
+    seen.add(row.bookId);
+    return true;
+  });
+}
+
+export function normalizeRemoveResult(
+  raw: unknown,
+  requestedIds: readonly string[],
+  mode?: BookRemoveMode,
+): BookRemoveResult {
+  // Older hosts resolve without a payload on success. Explicit outcomes take precedence.
+  if (raw == null) return removalResult(uniqueBookIds(requestedIds), [], mode);
+
+  const result = raw as Partial<BookRemoveResult>;
+  // A conflicting success must not hide a failure or count the same book twice.
+  const seen = new Set<string>();
+  const failedBookIds = uniqueBookIds(result.failedBookIds, seen);
+  const removedBookIds = uniqueBookIds(result.removedBookIds, seen);
+  const releasedBookIds = uniqueBookIds(result.releasedBookIds, seen);
+  const failedDetails = validRemovalRows(
+    result.failedDetails,
+    (row) =>
+      typeof row.reason === "string" &&
+      row.reason.trim().length > 0 &&
+      (row.title === undefined || typeof row.title === "string"),
+  );
+  const diskFileResults = validRemovalRows(
+    result.diskFileResults,
+    (row) =>
+      typeof row.title === "string" &&
+      diskStatuses.has(row.status) &&
+      (row.reason === undefined || typeof row.reason === "string"),
+  );
+  return {
+    removedBookIds,
+    releasedBookIds,
+    failedBookIds,
+    ...(failedDetails && { failedDetails }),
+    ...(diskFileResults && { diskFileResults }),
+    partial: result.partial === true || failedBookIds.length > 0,
+  };
+}
+
 function isExportCancelled(value: unknown): boolean {
   return (
     value !== null &&
@@ -1356,6 +1475,36 @@ function previewOrigin(input: string | null): ApiOriginInfo {
   return { origin, defaultOrigin: DEFAULT_API_ORIGIN, isCustom: origin !== DEFAULT_API_ORIGIN };
 }
 
+function normalizeByosNetworkPrefs(
+  prefs: ByosNetworkPrefs | null,
+  action: "read" | "write" = "read",
+): ByosNetworkPrefs {
+  let proxyMode = prefs?.proxyMode;
+  if (proxyMode !== "system" && proxyMode !== "direct" && proxyMode !== "custom") {
+    if (action === "write") throw new Error("请选择有效的代理模式");
+    proxyMode = "system";
+  }
+
+  let proxyUrl: string | null = null;
+  if (proxyMode === "custom") {
+    const raw = typeof prefs?.proxyUrl === "string" ? prefs.proxyUrl : "";
+    const url = raw.trim();
+    // Check the original input before trimming can hide control characters.
+    if (
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw) ||
+      /[\s\\]/.test(url) ||
+      !/^https?:\/\/[^/?#]/i.test(url) ||
+      !URL.canParse(url)
+    ) {
+      if (action === "write") throw new Error("请输入有效的代理地址");
+      proxyMode = "system";
+    } else {
+      proxyUrl = url;
+    }
+  }
+  return { proxyMode, proxyUrl, weakNetworkMode: prefs?.weakNetworkMode === true };
+}
+
 function previewUpdatePrefs(patch: Partial<AppUpdatePrefs> = {}): AppUpdatePrefs {
   const prefs = { ...lsGet<Partial<AppUpdatePrefs>>("app_update_prefs", {}), ...patch };
   const text = (value: unknown) => (typeof value === "string" ? value : null);
@@ -1375,7 +1524,7 @@ function previewUpdatePrefs(patch: Partial<AppUpdatePrefs> = {}): AppUpdatePrefs
   };
 }
 
-function createZeroDemoWebAdapter(): ClientPort {
+function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
   let apiOrigin = previewOrigin(null);
   const fonts = browserFonts();
   async function importCustomFontFile(file: File) {
@@ -1461,6 +1610,7 @@ function createZeroDemoWebAdapter(): ClientPort {
   };
   const loadChaptersMap = async (bookId: string): Promise<readonly ReaderChapter[]> => {
     const book = lsGet<ShelfBook[]>("books", []).find((item) => item.id === bookId);
+    if (book?.localFileReleased) return [];
     const encoding = book?.txtEncoding;
     const cached = chaptersStore.get(bookId);
     if (cached && cached.encoding === encoding) return cached.chapters;
@@ -1695,27 +1845,47 @@ function createZeroDemoWebAdapter(): ClientPort {
       );
       lsSetStrict("books", books);
     },
-    async removeBooks(bookIds) {
-      const idSet = new Set(bookIds);
-      // Detach marks first (never lose user notes on book removal)
-      const marks = lsGet<ReaderHighlightMark[]>("marks", []).map((m) =>
-        m.bookId && idSet.has(m.bookId)
-          ? { ...m, bookId: null, anchorState: "detached" as const, originLabel: m.bookTitle }
-          : m,
-      );
+    async removeBooks(bookIds, options) {
       const books = lsGet<ShelfBook[]>("books", []);
-      const kept = books.filter((b) => !idSet.has(b.id));
-      lsSetPairStrict("marks", marks, "books", kept);
+      const release = options?.mode === "release_copy";
+      const requested = uniqueBookIds(bookIds);
+      const eligible = new Set(
+        books.filter((book) => !release || book.storageMode === "copy").map((book) => book.id),
+      );
+      const matched = requested.filter((id) => eligible.has(id));
+      const failed = requested.filter((id) => !eligible.has(id));
+      const result = removalResult(matched, failed, options?.mode);
+      if (!matched.length) return result;
+
+      const idSet = new Set(matched);
+      if (release) {
+        const updated = books.map<ShelfBook>((book) =>
+          idSet.has(book.id)
+            ? { ...book, localFileReleased: true, offlineReady: false, bindingStatus: "missing" }
+            : book,
+        );
+        lsSetStrict("books", updated);
+      } else {
+        // Keep notes and detach them atomically with their shelf entries.
+        const marks = lsGet<ReaderHighlightMark[]>("marks", []).map((m) =>
+          m.bookId && idSet.has(m.bookId)
+            ? { ...m, bookId: null, anchorState: "detached" as const, originLabel: m.bookTitle }
+            : m,
+        );
+        const kept = books.filter((book) => !idSet.has(book.id));
+        lsSetPairStrict("marks", marks, "books", kept);
+      }
       for (const book of books) {
         if (!idSet.has(book.id)) continue;
         chaptersStore.delete(book.id);
         window.localStorage.removeItem(LS_PREFIX + `chapters_${book.id}`);
-        if (book.origin === "local") {
+        if (!release && book.origin === "local") {
           for (const prefix of ["typography.v1", "typography.v2", "headings", "journey"])
             window.localStorage.removeItem(LS_PREFIX + prefix + ":" + previewBookKey(book));
         }
         if (book.txtEncoding) await txtSource(book.id, null);
       }
+      return result;
     },
     async setBookHideAnnotations(bookId, hide) {
       const books = lsGet<ShelfBook[]>("books", []).map((b) =>
@@ -1729,8 +1899,15 @@ function createZeroDemoWebAdapter(): ClientPort {
     async importFromNativeFolder() {
       return [];
     },
+    scanNativeFolder: nativeOnly,
+    commitNativeFolderScan: nativeOnly,
+    importFromNativePaths: nativeOnly,
+    cancelLibraryImport: async () => ({ cancelled: drops.cancel() }),
+    getLibraryOpState: async () => drops.getState(),
+    onLibraryOpProgress: drops.subscribe,
+    getLibraryFtsStatus: async () => ({ pendingBooks: 0, indexing: false }),
     async importBrowserFiles(files, mode) {
-      return importIndividually(files, async (file, position) => {
+      return drops.importIndividually(files, async function* (file, position, signal) {
         const format = browserTextFormat(file);
         const title = file.name.replace(/\.(txt|md|markdown)$/i, "") || file.name;
         const bytes = format === "TXT" ? await file.arrayBuffer() : undefined;
@@ -1750,6 +1927,7 @@ function createZeroDemoWebAdapter(): ClientPort {
         const chapters = bytes
           ? decodeTxt(bytes, "auto")
           : splitPlainTextToChapters(title, await file.text());
+        if (signal.aborted) return;
         if (!chapters.some((chapter) => chapter.wordCount > 0))
           throw new Error("import_empty_file");
         const bookId = uid("book");
@@ -1779,6 +1957,10 @@ function createZeroDemoWebAdapter(): ClientPort {
         };
         if (bytes) {
           await txtSource(bookId, { bytes, lengths: chapters.map((ch) => ch.paragraphs.length) });
+          if (signal.aborted) {
+            await txtSource(bookId, null);
+            return;
+          }
         }
         try {
           if (!bytes) lsSetStrict(`chapters_${bookId}`, chapters);
@@ -1792,7 +1974,7 @@ function createZeroDemoWebAdapter(): ClientPort {
         }
         rememberHeadings(book, chapters);
         chaptersStore.set(bookId, { encoding: book.txtEncoding, chapters });
-        return [book];
+        yield [book];
       });
     },
     async relinkBookFile(bookId) {
@@ -1945,7 +2127,7 @@ function createZeroDemoWebAdapter(): ClientPort {
       const ids = new Set(marks.map((m) => m.bookId));
       const views = new Map<string, readonly ReaderChapter[]>();
       for (const book of lsGet<ShelfBook[]>("books", [])) {
-        if (book.txtEncoding && ids.has(book.id)) {
+        if (book.txtEncoding && !book.localFileReleased && ids.has(book.id)) {
           views.set(book.id, await loadChaptersMap(book.id).catch(() => []));
         }
       }
@@ -1998,7 +2180,9 @@ function createZeroDemoWebAdapter(): ClientPort {
       const bookmarks = previewBookmarks(bookId);
       if (
         !bookmarks.length ||
-        !lsGet<ShelfBook[]>("books", []).some((b) => b.id === bookId && b.txtEncoding)
+        !lsGet<ShelfBook[]>("books", []).some(
+          (b) => b.id === bookId && b.txtEncoding && !b.localFileReleased,
+        )
       ) {
         return bookmarks;
       }
@@ -2343,6 +2527,14 @@ function createZeroDemoWebAdapter(): ClientPort {
       return previewInventory();
     },
     getByosStatus: previewByosStatus,
+    getByosSyncState: async () => ({ syncing: false, progress: null }),
+    getByosNetworkPrefs: async () =>
+      normalizeByosNetworkPrefs(lsGet<ByosNetworkPrefs | null>("byos_network_prefs", null)),
+    async saveByosNetworkPrefs(prefs) {
+      const normalized = normalizeByosNetworkPrefs(prefs, "write");
+      lsSetStrict("byos_network_prefs", normalized);
+      return normalized;
+    },
     byosGdriveStartAuth: nativeOnly,
     startGoogleDriveAuth: nativeOnly,
     async byosGdriveCancelAuth() {},
@@ -2585,6 +2777,7 @@ function validateImportFile(file: File) {
 export interface ImportFailureReport {
   readonly importedCount: number;
   readonly failures: readonly { name: string; reason: string }[];
+  readonly cancelled?: boolean;
 }
 
 // The shelf callback returns void. Report failures separately so its normal
@@ -2597,51 +2790,148 @@ export function onImportFailures(listener: (report: ImportFailureReport) => void
   };
 }
 
-type NativeImport = ShelfBook[] | { books: ShelfBook[]; failures: ImportFailureReport["failures"] };
+type NativeImport =
+  | readonly ShelfBook[]
+  | {
+      readonly books: readonly ShelfBook[];
+      readonly failures?: ImportFailureReport["failures"];
+      readonly cancelled?: boolean;
+    };
 
 function unpackImport(result: NativeImport): readonly ShelfBook[] {
-  if (Array.isArray(result)) return result;
-  const report = { importedCount: result.books.length, failures: result.failures };
+  if (!("books" in result)) return result;
+  const failures = result.failures ?? [];
+  if (!failures.length && result.cancelled !== true) return result.books;
+  const report: ImportFailureReport = {
+    importedCount: result.books.length,
+    failures,
+    ...(typeof result.cancelled === "boolean" && { cancelled: result.cancelled }),
+  };
   for (const listener of importListeners) listener(report);
   return result.books;
 }
 
-async function importIndividually(
-  files: readonly File[],
-  importFile: (file: File, position: number) => Promise<readonly ShelfBook[]>,
-): Promise<readonly ShelfBook[]> {
-  const imported: ShelfBook[] = [];
-  const seen = new Set<string>();
-  const failures: { name: string; reason: string }[] = [];
-  for (const file of files) {
-    try {
-      validateImportFile(file);
-      const books = await importFile(file, imported.length);
-      if (!books.length) throw new Error("import_no_book");
-      if (books.every((book) => seen.has(book.id))) throw new Error("import_duplicate");
-      for (const book of books) seen.add(book.id);
-      imported.push(...books);
-    } catch (error) {
-      failures.push({
-        name: file.name,
-        reason: error instanceof Error ? error.message : String(error),
-      });
+type DropImporter = (
+  file: File,
+  position: number,
+  signal: AbortSignal,
+) => AsyncIterable<NativeImport>;
+
+function createDropImports() {
+  const active = new Map<AbortController, LibraryOpProgress>();
+  const listeners = new Set<(progress: LibraryOpProgress) => void>();
+
+  function subscribe(listener: (progress: LibraryOpProgress) => void) {
+    const receive = (progress: LibraryOpProgress) => listener(progress);
+    listeners.add(receive);
+    return () => {
+      listeners.delete(receive);
+    };
+  }
+
+  function getState() {
+    return Array.from(active.values()).at(-1) ?? null;
+  }
+
+  function cancel() {
+    for (const controller of active.keys()) controller.abort();
+    return active.size > 0;
+  }
+
+  async function importIndividually(
+    files: readonly File[],
+    importFile: DropImporter,
+    units: (file: File) => number = () => 1,
+  ): Promise<readonly ShelfBook[]> {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const opId = uid("drop");
+    const imported: ShelfBook[] = [];
+    const seen = new Set<string>();
+    const failures: { name: string; reason: string }[] = [];
+    // Preview counts files. Native drops count transfers so large files advance per chunk.
+    const total = files.reduce((sum, file) => sum + units(file), 0);
+    let completed = 0;
+
+    function progress(phase: "importing" | "done" | "cancelled", file?: File) {
+      const event: LibraryOpProgress = {
+        opId,
+        kind: "import",
+        phase,
+        completed,
+        total,
+        importedCount: imported.length,
+        failedCount: failures.length,
+        cancellable: phase === "importing",
+        ...(file && { currentTitle: file.name }),
+      };
+      if (phase === "importing") active.set(controller, event);
+      for (const listener of listeners) listener(event);
     }
+
+    try {
+      for (const file of files) {
+        if (signal.aborted) break;
+        progress("importing", file);
+        if (completed && !signal.aborted) await new Promise((resolve) => setTimeout(resolve, 0));
+        if (signal.aborted) break;
+        const end = completed + units(file);
+        const before = imported.length;
+        const failedBefore = failures.length;
+        let duplicate = false;
+        try {
+          validateImportFile(file);
+          for await (const result of importFile(file, before, signal)) {
+            // An in-flight transfer may commit even after the user has cancelled.
+            const books = "books" in result ? result.books : result;
+            for (const book of books) {
+              if (seen.has(book.id)) {
+                duplicate = true;
+                continue;
+              }
+              seen.add(book.id);
+              imported.push(book);
+            }
+            if ("books" in result) {
+              if (result.failures) failures.push(...result.failures);
+              if (result.cancelled === true) controller.abort();
+            }
+            if (!signal.aborted || books.length) completed++;
+            if (signal.aborted || failures.length > failedBefore) break;
+            if (completed < end) progress("importing", file);
+          }
+          if (!signal.aborted && before === imported.length && failedBefore === failures.length)
+            throw new Error(duplicate ? "import_duplicate" : "import_no_book");
+        } catch (error) {
+          if (!signal.aborted) {
+            failures.push({
+              name: file.name,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (!signal.aborted) completed = end;
+      }
+    } finally {
+      active.delete(controller);
+      progress(signal.aborted ? "cancelled" : "done");
+    }
+    unpackImport({ books: imported, failures, ...(signal.aborted && { cancelled: true }) });
+    if (!signal.aborted && failures.length && !imported.length)
+      throw new Error("未能导入书籍，请检查文件后重试。");
+    return imported;
   }
-  if (failures.length) {
-    for (const listener of importListeners) listener({ importedCount: imported.length, failures });
-    if (!imported.length) throw new Error("未能导入书籍，请检查文件后重试。");
-  }
-  return imported;
+
+  return { subscribe, getState, cancel, importIndividually };
 }
 
 async function blobBase64(blob: Blob): Promise<string> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binary = "";
+  const chunks: string[] = [];
   for (let start = 0; start < bytes.length; start += 32768) {
-    binary += String.fromCharCode(...bytes.subarray(start, start + 32768));
+    chunks.push(String.fromCharCode(...bytes.subarray(start, start + 32768)));
   }
-  return btoa(binary);
+  return btoa(chunks.join(""));
 }
 
 async function importNativeFontFile(file: File): Promise<CustomReadingFont> {
@@ -2755,23 +3045,78 @@ function subscribeProgress<T>(
   };
 }
 
-async function importDroppedFiles(input: readonly File[]): Promise<readonly ShelfBook[]> {
+function importDroppedFiles(input: readonly File[], drops: ReturnType<typeof createDropImports>) {
   const chunk = 3 * 1024 * 1024;
-  return importIndividually(input, async (file) => {
-    const imported: ShelfBook[] = [];
-    const transferId = crypto.randomUUID();
-    for (let offset = 0; offset < file.size; offset += chunk) {
-      const base64 = await blobBase64(file.slice(offset, offset + chunk));
-      const files = [{ filename: file.name, transferId, offset, total: file.size, base64 }];
-      const books = unpackImport(await tauriInvoke("library_import_bytes", { files }));
-      imported.push(...books);
-    }
-    return imported;
-  });
+  return drops.importIndividually(
+    input,
+    async function* (file, _position, signal) {
+      const transferId = crypto.randomUUID();
+      for (let offset = 0; offset < file.size && !signal.aborted; offset += chunk) {
+        if (offset > 0) await new Promise((resolve) => setTimeout(resolve, 0));
+        if (signal.aborted) return;
+        const base64 = await blobBase64(file.slice(offset, offset + chunk));
+        if (signal.aborted) return;
+        const files = [{ filename: file.name, transferId, offset, total: file.size, base64 }];
+        yield await tauriInvoke<NativeImport>("library_import_bytes", { files });
+      }
+    },
+    (file) => Math.max(1, Math.ceil(file.size / chunk)),
+  );
+}
+
+function isProgressCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+const libraryPhases = {
+  scan: "scanning",
+  import: "importing",
+  remove: "removing",
+} satisfies Record<LibraryOpProgress["kind"], LibraryOpProgress["phase"]>;
+
+function normalizeLibraryOpState(op: LibraryOpProgress | null): LibraryOpProgress | null {
+  if (
+    !op ||
+    typeof op.kind !== "string" ||
+    !Object.hasOwn(libraryPhases, op.kind) ||
+    (op.phase !== libraryPhases[op.kind] && op.phase !== "done" && op.phase !== "cancelled") ||
+    !isProgressCount(op.completed) ||
+    !isProgressCount(op.total) ||
+    (op.importedCount !== undefined && !isProgressCount(op.importedCount)) ||
+    (op.failedCount !== undefined && !isProgressCount(op.failedCount)) ||
+    (op.opId !== undefined && typeof op.opId !== "string") ||
+    (op.currentTitle !== undefined && typeof op.currentTitle !== "string") ||
+    (op.cancellable !== undefined && typeof op.cancellable !== "boolean")
+  )
+    return null;
+  return op;
+}
+
+function normalizeByosSyncState(state: ByosActiveSyncState | null): ByosActiveSyncState {
+  const idle = { syncing: false, progress: null };
+  if (!state || typeof state.syncing !== "boolean") return idle;
+  const { progress } = state;
+  if (progress === null) return state;
+  if (
+    !progress ||
+    !BYOS_SYNC_PHASES.includes(progress.phase) ||
+    !isProgressCount(progress.completedItems) ||
+    !isProgressCount(progress.totalItems) ||
+    !isProgressCount(progress.completedBytes) ||
+    !isProgressCount(progress.totalBytes) ||
+    !Number.isFinite(progress.bytesPerSec) ||
+    progress.bytesPerSec < 0 ||
+    typeof progress.message !== "string" ||
+    (progress.bookId != null && typeof progress.bookId !== "string") ||
+    (progress.bookTitle != null && typeof progress.bookTitle !== "string")
+  )
+    return idle;
+  return state;
 }
 
 function createTauriClientAdapter(): ClientPort {
-  const fallback = createZeroDemoWebAdapter();
+  const drops = createDropImports();
+  const fallback = createZeroDemoWebAdapter(drops);
   const byosGdriveStartAuth = (): Promise<ByosGdriveAuthStart> =>
     tauriInvoke("byos_gdrive_start_auth");
   const windows = readerWindowBindings();
@@ -2994,7 +3339,7 @@ function createTauriClientAdapter(): ClientPort {
       queueSessionMutation(() => tauriInvoke("auth_reset_password", { input })),
     withdrawCoReadingBubble: (bubbleId) => tauriInvoke("reading_withdraw_bubble", { bubbleId }),
     getCoReadingEssayDetail: (essayId) => tauriInvoke("reading_get_essay_detail", { essayId }),
-    importBrowserFiles: importDroppedFiles,
+    importBrowserFiles: (files) => importDroppedFiles(files, drops),
     readSystemChrome: () => tauriInvoke("chrome_status", {}),
     applySystemChrome: (state) => tauriInvoke("chrome_apply", { state }),
     setBackIntercept: (enabled) => tauriInvoke("back_intercept_set", { enabled }),
@@ -3026,12 +3371,57 @@ function createTauriClientAdapter(): ClientPort {
     markBooksFinished: (bookIds, finished) =>
       tauriInvoke("library_mark_finished", { bookIds, finished }),
     resetBookProgress: (bookId) => tauriInvoke("library_reset_progress", { bookId }),
-    removeBooks: (bookIds) => tauriInvoke("library_remove_books", { bookIds }),
+    removeBooks: async (bookIds, options) => {
+      const raw = await tauriInvoke("library_remove_books", {
+        bookIds,
+        ...(options ? { options } : {}),
+      });
+      return normalizeRemoveResult(raw, bookIds, options?.mode);
+    },
     setBookHideAnnotations: (bookId, hide) =>
       tauriInvoke("library_set_hide_annotations", { bookId, hide }),
     importFromNativePicker: async (mode) =>
       unpackImport(await tauriInvoke("library_import_picker", { mode })),
     importFromNativeFolder: async () => unpackImport(await tauriInvoke("library_import_folder")),
+    scanNativeFolder: () => tauriInvoke<FolderScanPreview | null>("library_scan_folder_preview"),
+    commitNativeFolderScan: async (scanId, options) =>
+      unpackImport(await tauriInvoke("library_commit_folder_scan", { scanId, options })),
+    importFromNativePaths: async (paths, mode) =>
+      unpackImport(await tauriInvoke("library_import_paths", { paths, mode })),
+    async cancelLibraryImport() {
+      const local = drops.cancel();
+      try {
+        const result = await tauriInvoke<{ cancelled: boolean }>("library_cancel_import");
+        return { cancelled: local || result.cancelled };
+      } catch (error) {
+        // Older hosts may lack cancellation, but no more drop chunks will be sent.
+        if (local) return { cancelled: true };
+        throw error;
+      }
+    },
+    getLibraryOpState: () =>
+      tauriInvoke<LibraryOpProgress | null>("library_get_op_state")
+        .then(normalizeLibraryOpState)
+        .catch(() => null),
+    onLibraryOpProgress(listener) {
+      const stopLocal = drops.subscribe(listener);
+      const stopNative = subscribeProgress(listener, (listen, receive) =>
+        listen<LibraryOpProgress>("ps-library-op-progress", receive),
+      );
+      return () => {
+        stopLocal();
+        stopNative();
+      };
+    },
+    getLibraryFtsStatus: () =>
+      tauriInvoke<LibraryFtsStatus>("library_fts_status").catch(() => ({
+        pendingBooks: 0,
+        indexing: false,
+      })),
+    onLibraryFtsProgress: (listener) =>
+      subscribeProgress(listener, (listen, receive) =>
+        listen<LibraryFtsStatus>("ps-fts-index-progress", receive),
+      ),
     relinkBookFile: (bookId) => tauriInvoke("library_relink_file", { bookId }),
     listWatchRoots: () => tauriInvoke("library_list_watch_roots"),
     addWatchRoot: () => tauriInvoke("library_add_watch_root"),
@@ -3165,6 +3555,20 @@ function createTauriClientAdapter(): ClientPort {
     markAllInboxRead: () => tauriInvoke("inbox_mark_all_read"),
     getReadingStats: () => tauriInvoke("stats_get_summary"),
     getByosStatus: () => tauriInvoke("byos_get_status"),
+    getByosSyncState: () =>
+      tauriInvoke<ByosActiveSyncState | null>("byos_get_sync_state")
+        .catch(() => null)
+        .then(normalizeByosSyncState),
+    getByosNetworkPrefs: () =>
+      tauriInvoke<ByosNetworkPrefs | null>("byos_get_network_prefs").then(
+        normalizeByosNetworkPrefs,
+      ),
+    async saveByosNetworkPrefs(prefs) {
+      const saved = await tauriInvoke<ByosNetworkPrefs>("byos_save_network_prefs", {
+        prefs: normalizeByosNetworkPrefs(prefs, "write"),
+      });
+      return normalizeByosNetworkPrefs(saved);
+    },
     updateByosPolicy: (policy) => tauriInvoke("byos_update_policy", { policy }),
     listByosContent: () => tauriInvoke("byos_list_content"),
     deleteByosCloudBook: (bookId) => tauriInvoke("byos_delete_cloud_book", { bookId }),

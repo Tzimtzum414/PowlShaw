@@ -38,6 +38,20 @@ CREATE TABLE IF NOT EXISTS migration_receipts(
 CREATE TABLE IF NOT EXISTS quarantine(book_id TEXT PRIMARY KEY,reason TEXT NOT NULL,payload TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS pending_unlinks(book_id TEXT,relative_path TEXT,PRIMARY KEY(book_id,relative_path)) STRICT;
 
+CREATE TABLE IF NOT EXISTS pending_book_purges(
+ book_id TEXT PRIMARY KEY,
+ mode TEXT NOT NULL CHECK(mode IN ('remove_entry','release_copy')),
+ requested_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS pending_purges_by_time ON pending_book_purges(requested_at);
+
+CREATE TABLE IF NOT EXISTS pending_fts_index(
+ book_id TEXT PRIMARY KEY,
+ queued_at INTEGER NOT NULL,
+ next_ordinal INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS pending_fts_by_time ON pending_fts_index(queued_at);
+
 -- Cover the child lookups used by CASCADE and SET NULL. The existing shelf
 -- key starts with shelf_id and the pinned marks index omits unpinned rows.
 CREATE INDEX IF NOT EXISTS idx_assets_book ON assets(book_id);

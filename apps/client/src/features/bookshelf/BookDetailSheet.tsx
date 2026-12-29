@@ -54,7 +54,14 @@ export function BookDetailSheet({
   const metadata = book
     ? ([
         ["格式", formatLabel],
-        ["存储", book.storageMode === "link" ? "关联原文件" : "本机副本"],
+        [
+          "存储",
+          book.localFileReleased
+            ? "已释放本机副本"
+            : book.storageMode === "link"
+              ? "关联原文件"
+              : "本机副本",
+        ],
         ["大小", book.fileSizeBytes > 0 ? formatBytes(book.fileSizeBytes) : "未知"],
         [
           "进度",
@@ -107,7 +114,11 @@ export function BookDetailSheet({
           </dl>
 
           <div className="flex flex-col gap-2.5">
-            <button type="button" onClick={() => onOpenBook(book)} className="ps-cta w-full">
+            <button
+              type="button"
+              onClick={() => onOpenBook(book)}
+              className="ps-cta min-h-[44px] w-full min-w-[44px]"
+            >
               {started && !book.isFinished ? "继续阅读" : "开始阅读"}
             </button>
             {canSubmitCoReading ? (
@@ -115,7 +126,7 @@ export function BookDetailSheet({
                 type="button"
                 onClick={() => actions.onSubmitToCoReading?.()}
                 disabled={actions.removeBusy}
-                className="ps-bracket-btn w-full"
+                className="ps-bracket-btn min-h-[44px] w-full min-w-[44px]"
               >
                 <Icon name="book-marked" size={16} />
                 发起共读

@@ -1,4 +1,5 @@
 mod commands;
+mod library_ops;
 mod media;
 mod native;
 mod privacy;
@@ -52,9 +53,13 @@ fn request_error_code(name: &str, error: &anyhow::Error) -> String {
         "library_import_bytes"
             | "library_import_picker"
             | "library_import_folder"
+            | "library_scan_folder_preview"
+            | "library_commit_folder_scan"
+            | "library_import_paths"
+            | "library_add_watch_root"
             | "library_relink_file"
     ) {
-        return native::import_error_code(error).into();
+        return library_ops::classify_import_error(error).into();
     }
     if let Some(error) = error.downcast_ref::<reqwest::Error>() {
         if let Some(status) = error.status() {
@@ -134,6 +139,17 @@ async fn dispatch(
         }
         if name == "back_intercept_set" {
             return native::back_intercept(&app, args["enabled"].as_bool().unwrap_or(false));
+        }
+        // These snapshots and cancellation flags must remain accessible while
+        // an import dialog, transfer, or foreground command owns its lane.
+        if name == "library_cancel_import" {
+            return library_ops::cancel_active(&app);
+        }
+        if name == "library_get_op_state" {
+            return library_ops::current_op_state();
+        }
+        if name == "byos_get_sync_state" {
+            return sync::management::current_sync_state();
         }
         if name == "byos_cancel_sync" {
             return sync::cancel_active();
@@ -242,6 +258,7 @@ pub fn run() {
             if let Err(error) = native::install_selection_menu(app.handle()) {
                 eprintln!("WebView2 selection menu: {error:#}");
             }
+            library_ops::ensure_background_workers(app.handle());
             runtime::foreground(app.handle());
             Ok(())
         })

@@ -1,6 +1,8 @@
 import { lazy } from "react";
 import type { BookJourneyActions } from "./BookJourney";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
+import type { BookRemoveDialogProps } from "./BookRemoveDialog";
+import type { FolderImportDialogProps } from "./FolderImportDialog";
 import type { CoReadingDownloadProgress, ShelfBook, ShelfGroup } from "@/ports/types";
 
 const BookActionSheet = lazy(() =>
@@ -11,6 +13,12 @@ const BookDetailSheet = lazy(() =>
 );
 const BookMetadataDialog = lazy(() =>
   import("./BookMetadataDialog").then((module) => ({ default: module.BookMetadataDialog })),
+);
+const BookRemoveDialog = lazy(() =>
+  import("./BookRemoveDialog").then((module) => ({ default: module.BookRemoveDialog })),
+);
+const FolderImportDialog = lazy(() =>
+  import("./FolderImportDialog").then((module) => ({ default: module.FolderImportDialog })),
 );
 const GroupManagerDialog = lazy(() =>
   import("./GroupManagerDialog").then((module) => ({ default: module.GroupManagerDialog })),
@@ -38,8 +46,16 @@ export function BookshelfOverlays({
   onRelink,
   onToggleFinished,
   onResetProgress,
-  onRemove,
+  onRequestRemove,
+  removeDialogBooks,
+  byosConnected,
+  canWithdrawCoReading,
   removeBusy,
+  onCloseRemove,
+  onConfirmRemove,
+  folderScanPreview,
+  onCloseFolderScanPreview,
+  onConfirmFolderScan,
   onSaveMetadata,
   onCreateGroup,
   onDeleteGroup,
@@ -67,8 +83,16 @@ export function BookshelfOverlays({
     onRelink: (book: ShelfBook) => Promise<void>;
     onToggleFinished: (book: ShelfBook) => Promise<void>;
     onResetProgress: (book: ShelfBook) => Promise<void>;
-    onRemove: (book: ShelfBook) => Promise<void>;
+    onRequestRemove: (book: ShelfBook) => void;
+    removeDialogBooks: readonly ShelfBook[] | null;
+    byosConnected: boolean;
+    canWithdrawCoReading: boolean;
     removeBusy: boolean;
+    onCloseRemove: () => void;
+    onConfirmRemove: BookRemoveDialogProps["onConfirm"];
+    folderScanPreview: FolderImportDialogProps["preview"];
+    onCloseFolderScanPreview: FolderImportDialogProps["onClose"];
+    onConfirmFolderScan: FolderImportDialogProps["onConfirm"];
     onSaveMetadata: (book: ShelfBook, patch: BookMetadataPatch) => Promise<void>;
     onCreateGroup: (name: string) => Promise<void>;
     onDeleteGroup: (id: string) => Promise<void>;
@@ -83,10 +107,32 @@ export function BookshelfOverlays({
     onRelink: () => onRelink(book),
     onToggleFinished: () => onToggleFinished(book),
     onResetProgress: () => onResetProgress(book),
-    onRemove: () => onRemove(book),
+    onRemove: () => onRequestRemove(book),
     removeBusy,
   });
 
+  if (removeDialogBooks && removeDialogBooks.length > 0) {
+    return (
+      <BookRemoveDialog
+        open
+        books={removeDialogBooks}
+        byosConnected={byosConnected}
+        canWithdrawCoReading={canWithdrawCoReading}
+        busy={removeBusy}
+        onClose={onCloseRemove}
+        onConfirm={onConfirmRemove}
+      />
+    );
+  }
+  if (folderScanPreview) {
+    return (
+      <FolderImportDialog
+        preview={folderScanPreview}
+        onClose={onCloseFolderScanPreview}
+        onConfirm={onConfirmFolderScan}
+      />
+    );
+  }
   if (activeMenuBook) {
     return (
       <BookActionSheet

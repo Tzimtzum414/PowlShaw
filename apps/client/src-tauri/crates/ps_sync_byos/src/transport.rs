@@ -2,18 +2,139 @@ use super::*;
 use hmac::{Hmac, Mac};
 use reqwest::{
     Method, Url,
-    blocking::{Client, RequestBuilder, Response},
+    blocking::{Client, ClientBuilder, RequestBuilder, Response},
     redirect::Policy,
 };
 use std::{
+    cell::RefCell,
     collections::HashSet,
     sync::{
-        Arc,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 use time::{OffsetDateTime, macros::format_description};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProxyMode {
+    System,
+    Direct,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkConfig {
+    pub proxy_mode: ProxyMode,
+    pub proxy_url: Option<String>,
+    pub weak_network_mode: bool,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            proxy_mode: ProxyMode::System,
+            proxy_url: None,
+            weak_network_mode: false,
+        }
+    }
+}
+
+pub fn validate_proxy_url(raw: &str) -> Result<String> {
+    // Check before trimming so a pasted CR/LF cannot disappear during normalization.
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "control character in proxy URL"
+    );
+    let raw = raw.trim();
+    ensure!(!raw.is_empty(), "missing proxy URL");
+    ensure!(
+        raw.chars().count() <= 512,
+        "proxy URL exceeds 512 characters"
+    );
+    ensure!(
+        !raw.chars().any(char::is_whitespace),
+        "whitespace in proxy URL"
+    );
+    let url = Url::parse(raw).context("invalid proxy URL")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "proxy URL must use http:// or https://"
+    );
+    // URL parsing can otherwise turn a missing authority or dot segments into a valid root.
+    let (_, authority) = raw.split_once("://").context("missing proxy host")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    // Url normalizes empty userinfo and an empty port away. Check the original delimiters.
+    ensure!(
+        !authority.contains('@'),
+        "proxy credentials are not supported"
+    );
+    ensure!(
+        !authority.ends_with(':') && url.port() != Some(0),
+        "proxy port must be between 1 and 65535"
+    );
+    ensure!(
+        url.host_str().is_some_and(|host| !host.is_empty())
+            && !authority.contains(['/', '\\'])
+            && matches!(url.path(), "" | "/")
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "proxy URL must contain a host without a path, query or fragment"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn network_config_store() -> &'static RwLock<NetworkConfig> {
+    static CONFIG: OnceLock<RwLock<NetworkConfig>> = OnceLock::new();
+    CONFIG.get_or_init(|| RwLock::new(NetworkConfig::default()))
+}
+
+pub fn set_default_network_config(mut config: NetworkConfig) -> Result<()> {
+    config.proxy_url = match config.proxy_mode {
+        ProxyMode::Custom => Some(validate_proxy_url(
+            config.proxy_url.as_deref().unwrap_or_default(),
+        )?),
+        ProxyMode::System | ProxyMode::Direct => None,
+    };
+    *network_config_store()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = config;
+    Ok(())
+}
+
+pub fn default_network_config() -> NetworkConfig {
+    network_config_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn apply_network_config(
+    builder: ClientBuilder,
+    config: &NetworkConfig,
+) -> Result<ClientBuilder> {
+    let builder = match config.proxy_mode {
+        ProxyMode::System => builder,
+        ProxyMode::Direct => builder.no_proxy(),
+        ProxyMode::Custom => {
+            let url = validate_proxy_url(config.proxy_url.as_deref().unwrap_or_default())?;
+            let proxy = reqwest::Proxy::all(url).map_err(reqwest::Error::without_url)?;
+            builder.no_proxy().proxy(proxy)
+        }
+    };
+    let (builder, connect, timeout, keepalive, idle) = if config.weak_network_mode {
+        (builder.http1_only(), 25, 120, 20, 30)
+    } else {
+        (builder, 15, 60, 30, 45)
+    };
+    Ok(builder
+        .connect_timeout(Duration::from_secs(connect))
+        .timeout(Duration::from_secs(timeout))
+        .tcp_keepalive(Duration::from_secs(keepalive))
+        .pool_idle_timeout(Duration::from_secs(idle)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +197,40 @@ impl SyncControl {
         if let Some(callback) = &self.progress {
             callback(update);
         }
+    }
+}
+
+thread_local! {
+    static ACTIVE_CONTROL: RefCell<Option<SyncControl>> = const { RefCell::new(None) };
+}
+
+/// Install a control for synchronous calls on this thread, including nested scopes.
+pub fn with_active_control<T>(control: &SyncControl, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<SyncControl>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_CONTROL.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(ACTIVE_CONTROL.replace(Some(control.clone())));
+    f()
+}
+
+pub fn current_active_control() -> Option<SyncControl> {
+    ACTIVE_CONTROL.with_borrow(Clone::clone)
+}
+
+pub fn sleep_cancellable(delay: Duration, control: Option<&SyncControl>) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if let Some(control) = control {
+            control.check_cancelled()?;
+        }
+        let remaining = delay.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -182,76 +337,193 @@ impl std::fmt::Display for CloudObjectMissing {
 }
 impl std::error::Error for CloudObjectMissing {}
 
-fn retry_delay(
-    attempt: u32,
-    retry_after: Option<&reqwest::header::HeaderValue>,
-) -> Option<Duration> {
-    if attempt >= 2 {
-        return None;
+struct RetryBudget {
+    delays_ms: &'static [u64],
+    max_after_secs: u64,
+}
+
+const NORMAL: RetryBudget = RetryBudget {
+    delays_ms: &[350, 900, 2000],
+    max_after_secs: 10,
+};
+const WEAK: RetryBudget = RetryBudget {
+    delays_ms: &[400, 1000, 2200, 4000],
+    max_after_secs: 10,
+};
+const THROTTLED_WRITE: RetryBudget = RetryBudget {
+    delays_ms: &[250],
+    max_after_secs: 3,
+};
+
+impl RetryBudget {
+    fn retry_delay(
+        &self,
+        attempt: usize,
+        retry_after: Option<&reqwest::header::HeaderValue>,
+    ) -> Option<Duration> {
+        let delay = Duration::from_millis(*self.delays_ms.get(attempt)?);
+        let Some(header) = retry_after else {
+            return Some(delay);
+        };
+        let seconds = header.to_str().ok()?.trim().parse::<u64>().ok()?;
+        (seconds <= self.max_after_secs).then_some(delay.max(Duration::from_secs(seconds)))
     }
-    let delay = Duration::from_millis(250 << attempt);
-    let Some(header) = retry_after else {
-        return Some(delay);
-    };
-    let seconds = header.to_str().ok()?.parse::<u64>().ok()?;
-    (seconds <= 3).then_some(delay.max(Duration::from_secs(seconds)))
+
+    fn response_retry_delay(
+        &self,
+        status: u16,
+        idempotent: bool,
+        attempt: usize,
+        retry_after: Option<&reqwest::header::HeaderValue>,
+    ) -> Option<Duration> {
+        match (idempotent, status) {
+            (false, 429) if retry_after.is_some() => {
+                THROTTLED_WRITE.retry_delay(attempt, retry_after)
+            }
+            (true, 429 | 503) => self.retry_delay(attempt, retry_after),
+            (true, 408 | 500 | 502 | 504) => self.retry_delay(attempt, None),
+            _ => None,
+        }
+    }
 }
 
 #[test]
 fn throttling_has_a_finite_budget_and_respects_retry_after() {
-    assert_eq!(retry_delay(0, None), Some(Duration::from_millis(250)));
-    assert_eq!(retry_delay(1, None), Some(Duration::from_millis(500)));
-    assert_eq!(retry_delay(2, None), None);
+    let budget = RetryBudget {
+        delays_ms: &[250, 500],
+        max_after_secs: 3,
+    };
     assert_eq!(
-        retry_delay(0, Some(&"2".parse().unwrap())),
+        budget.retry_delay(0, None),
+        Some(Duration::from_millis(250))
+    );
+    assert_eq!(
+        budget.retry_delay(1, None),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(budget.retry_delay(2, None), None);
+    assert_eq!(
+        budget.retry_delay(0, Some(&"2".parse().unwrap())),
         Some(Duration::from_secs(2))
     );
-    assert_eq!(retry_delay(0, Some(&"120".parse().unwrap())), None);
-}
-
-fn response_retry_delay(
-    status: u16,
-    read: bool,
-    attempt: u32,
-    retry_after: Option<&reqwest::header::HeaderValue>,
-) -> Option<Duration> {
-    match status {
-        429 if read || (attempt == 0 && retry_after.is_some()) => retry_delay(attempt, retry_after),
-        502..=504 if read => retry_delay(attempt, retry_after),
-        _ => None,
-    }
+    assert_eq!(budget.retry_delay(0, Some(&"120".parse().unwrap())), None);
 }
 
 #[test]
 fn gateway_errors_retry_only_reads_and_writes_require_explicit_throttling() {
+    let budget = RetryBudget {
+        delays_ms: &[250, 500],
+        max_after_secs: 3,
+    };
     for status in 502..=504 {
-        assert!(response_retry_delay(status, true, 0, None).is_some());
-        assert!(response_retry_delay(status, true, 2, None).is_none());
-        assert!(response_retry_delay(status, false, 0, None).is_none());
+        assert!(budget.response_retry_delay(status, true, 0, None).is_some());
+        assert!(budget.response_retry_delay(status, true, 2, None).is_none());
+        assert!(
+            budget
+                .response_retry_delay(status, false, 0, None)
+                .is_none()
+        );
     }
     let after = reqwest::header::HeaderValue::from_static("1");
-    assert!(response_retry_delay(429, false, 0, None).is_none());
-    assert!(response_retry_delay(429, false, 0, Some(&after)).is_some());
-    assert!(response_retry_delay(429, false, 1, Some(&after)).is_none());
+    assert!(budget.response_retry_delay(429, false, 0, None).is_none());
+    assert!(
+        budget
+            .response_retry_delay(429, false, 0, Some(&after))
+            .is_some()
+    );
+    assert!(
+        budget
+            .response_retry_delay(429, false, 1, Some(&after))
+            .is_none()
+    );
 }
 
-/// Retry gateway failures and timeouts only on idempotent reads.
-/// Never repeat an ambiguous create. Leave long Retry-After waits to a later sync.
-pub fn send_cloud_request(request: RequestBuilder, read: bool) -> Result<Response> {
+pub fn is_transient_transport_error(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+
+    if error.is_builder() {
+        return false;
+    }
+    transient_error_chain(
+        error.source(),
+        error.is_timeout() || error.is_connect() || error.is_body(),
+    )
+}
+
+fn transient_error_chain(
+    mut source: Option<&(dyn std::error::Error + 'static)>,
+    mut transient: bool,
+) -> bool {
+    use io::ErrorKind;
+
+    while let Some(cause) = source {
+        let message = cause.to_string().to_ascii_lowercase();
+        // Certificate validation failures are also reported as connect errors.
+        if [
+            "certificate",
+            "unknownissuer",
+            "unknown issuer",
+            "certnotvalid",
+        ]
+        .iter()
+        .any(|marker| message.contains(marker))
+        {
+            return false;
+        }
+        // Hyper can report a peer closing before the headers without an io::Error.
+        transient |= message.contains("connection closed before message completed")
+            || cause.downcast_ref::<io::Error>().is_some_and(|err| {
+                matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                        | ErrorKind::TimedOut
+                        | ErrorKind::Interrupted
+                        | ErrorKind::WouldBlock
+                )
+            });
+        source = cause.source();
+    }
+    transient
+}
+
+pub fn send_cloud_request(request: RequestBuilder, idempotent: bool) -> Result<Response> {
+    send_cloud_request_controlled(request, idempotent, None)
+}
+
+/// Retry repeatable requests only. An ambiguous create must never be replayed.
+pub fn send_cloud_request_controlled(
+    request: RequestBuilder,
+    idempotent: bool,
+    control: Option<&SyncControl>,
+) -> Result<Response> {
+    let control = control.cloned().or_else(current_active_control);
+    let budget = if default_network_config().weak_network_mode {
+        WEAK
+    } else {
+        NORMAL
+    };
     let mut attempt = 0;
     loop {
+        if let Some(control) = &control {
+            control.check_cancelled()?;
+        }
         let result = request
             .try_clone()
             .context("unrepeatable cloud request")?
             .send();
         let delay = match &result {
-            Ok(response) => response_retry_delay(
+            Ok(response) => budget.response_retry_delay(
                 response.status().as_u16(),
-                read,
+                idempotent,
                 attempt,
                 response.headers().get(reqwest::header::RETRY_AFTER),
             ),
-            Err(e) if read && e.is_timeout() => retry_delay(attempt, None),
+            Err(e) if idempotent && is_transient_transport_error(e) => {
+                budget.retry_delay(attempt, None)
+            }
             _ => None,
         };
         let Some(delay) = delay else {
@@ -259,7 +531,7 @@ pub fn send_cloud_request(request: RequestBuilder, read: bool) -> Result<Respons
         };
         drop(result);
         attempt += 1;
-        std::thread::sleep(delay);
+        sleep_cancellable(delay, control.as_ref())?;
     }
 }
 
@@ -309,6 +581,14 @@ impl Remote {
     }
     /// For S3, base includes the bucket in the host or path.
     pub fn new(base: &str, credentials: Credentials) -> Result<Self> {
+        Self::new_with_network(base, credentials, default_network_config())
+    }
+
+    pub fn new_with_network(
+        base: &str,
+        credentials: Credentials,
+        config: impl std::borrow::Borrow<NetworkConfig>,
+    ) -> Result<Self> {
         let mut base = Url::parse(base)?;
         ensure!(
             base.scheme() == "https"
@@ -325,11 +605,10 @@ impl Remote {
         Ok(Self {
             base,
             credentials,
-            client: Client::builder()
-                .https_only(true)
+            client: apply_network_config(Client::builder().https_only(true), config.borrow())?
                 .redirect(Policy::none())
-                .timeout(Duration::from_secs(45))
-                .build()?,
+                .build()
+                .map_err(reqwest::Error::without_url)?,
         })
     }
     fn request(
@@ -433,11 +712,39 @@ impl Remote {
     }
 }
 
+pub fn proxy_failure(
+    started: Instant,
+    status: Option<u16>,
+    error: Option<&anyhow::Error>,
+) -> Option<ConnectionTestError> {
+    let status = status.or_else(|| {
+        error?
+            .downcast_ref::<reqwest::Error>()?
+            .status()
+            .map(|s| s.as_u16())
+    });
+    let proxy = status == Some(407)
+        || error.is_some_and(|e| {
+            e.chain()
+                .any(|cause| cause.to_string().to_ascii_lowercase().contains("proxy"))
+        });
+    proxy.then(|| ConnectionTestError {
+        ok: false,
+        latency_ms: started.elapsed().as_millis() as u64,
+        error_code: "proxy_error",
+        detail: "代理连接失败，请检查代理地址和端口",
+        status,
+    })
+}
+
 fn probe_failure(
     started: Instant,
     status: Option<u16>,
     error: Option<&anyhow::Error>,
 ) -> ConnectionTestError {
+    if let Some(failure) = proxy_failure(started, status, error) {
+        return failure;
+    }
     let timeout = error
         .and_then(|e| e.downcast_ref::<reqwest::Error>())
         .is_some_and(reqwest::Error::is_timeout);
@@ -506,7 +813,7 @@ impl Cloud for Remote {
         ensure!(!key.is_empty() && !key.ends_with('/'));
         let response = send_cloud_request(
             self.request(Method::DELETE, key, "", &[], OffsetDateTime::now_utc())?,
-            false,
+            true,
         )?;
         ensure!(
             response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND,
@@ -519,7 +826,7 @@ impl Cloud for Remote {
         ensure!(body.len() <= MAX_SEGMENT);
         let response = send_cloud_request(
             self.request(Method::PUT, key, "", body, OffsetDateTime::now_utc())?,
-            false,
+            true,
         )?;
         if response.status().as_u16() == 412 {
             ensure!(self.get(key)? == body, "cloud conflict");
@@ -611,6 +918,284 @@ impl Cloud for Remote {
 }
 
 #[test]
+fn proxy_urls_strip_root_slash_for_ipv6_and_ipv4() -> Result<()> {
+    assert_eq!(
+        validate_proxy_url("http://[::1]:7890/")?,
+        "http://[::1]:7890"
+    );
+    assert_eq!(
+        validate_proxy_url("http://127.0.0.1:7890/")?,
+        "http://127.0.0.1:7890"
+    );
+    Ok(())
+}
+
+#[test]
+fn proxy_authority_allows_ipv6_and_only_usable_ports() -> Result<()> {
+    assert_eq!(
+        validate_proxy_url("http://[::1]:7890")?,
+        "http://[::1]:7890"
+    );
+    for valid in [
+        "https://[::1]",
+        "http://proxy.example:1",
+        "https://proxy.example:65535/",
+    ] {
+        assert_eq!(validate_proxy_url(valid)?, valid.trim_end_matches('/'));
+    }
+    for invalid in [
+        "http://[::1]:0",
+        "http://[::1]:65536",
+        "http://proxy.example:/",
+        "http://proxy.example:-1",
+        "http://@proxy.example",
+        "https://%3CREDACTED%3E@[::1]:7890",
+        "http://proxy.example\r\n",
+        "http://[::1]:7890/a",
+        "http://[::1]?",
+        "https://[::1]#fragment",
+        "socks5://[::1]:7890",
+        "ftp://[::1]",
+    ] {
+        assert!(validate_proxy_url(invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn weak_clients_ignore_inactive_proxies_and_sanitize_invalid_custom_urls() -> Result<()> {
+    let mut config = NetworkConfig {
+        proxy_mode: ProxyMode::Direct,
+        proxy_url: Some("http://proxy.example:0".into()),
+        weak_network_mode: true,
+    };
+    let remote = |config: &NetworkConfig| {
+        Remote::new_with_network(
+            "https://example.test",
+            Credentials::Bearer("<REDACTED>".into()),
+            config,
+        )
+    };
+    let drive = |config: &NetworkConfig| {
+        GoogleDriveRemote::new_with_network("<REDACTED>".into(), None, config)
+    };
+    remote(&config)?;
+    drive(&config)?;
+    config.proxy_mode = ProxyMode::Custom;
+    for error in [
+        remote(&config).err().context("accepted invalid proxy")?,
+        drive(&config).err().context("accepted invalid proxy")?,
+    ] {
+        let diagnostic = format!("{error:#} {error:?}");
+        assert!(!diagnostic.contains("proxy.example"));
+        assert!(!diagnostic.contains("<REDACTED>"));
+    }
+    config.proxy_url = Some("http://[::1]:7890".into());
+    remote(&config)?;
+    drive(&config)?;
+    Ok(())
+}
+
+#[test]
+fn proxy_urls_and_defaults_are_validated_before_publication() -> Result<()> {
+    struct Reset(NetworkConfig);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_default_network_config(self.0.clone()).unwrap();
+        }
+    }
+    let _reset = Reset(default_network_config());
+    assert_eq!(
+        serde_json::to_value(NetworkConfig::default())?,
+        json!({"proxyMode":"system","proxyUrl":null,"weakNetworkMode":false})
+    );
+    assert_eq!(
+        validate_proxy_url(" http://127.0.0.1:7890 ")?,
+        "http://127.0.0.1:7890"
+    );
+    let custom = NetworkConfig {
+        proxy_mode: ProxyMode::Custom,
+        proxy_url: Some(" https://PROXY.example:8443 ".into()),
+        weak_network_mode: true,
+    };
+    set_default_network_config(custom.clone())?;
+    let saved = default_network_config();
+    assert_eq!(
+        saved.proxy_url.as_deref(),
+        Some("https://proxy.example:8443")
+    );
+    assert!(saved.weak_network_mode);
+    for raw in [
+        "",
+        " ",
+        "socks5://127.0.0.1:1080",
+        "ftp://proxy.example",
+        "file:///local",
+        "http://",
+        "http:///proxy.example",
+        "http://proxy.example/path",
+        "http://proxy.example/..",
+        "http://proxy.example?q",
+        "http://proxy.example#part",
+        "http://proxy example",
+        "http://proxy\n.example",
+        "http://proxy\0.example",
+    ] {
+        assert!(validate_proxy_url(raw).is_err());
+    }
+    assert!(validate_proxy_url(&format!("http://{}", "x".repeat(506))).is_err());
+    let missing = NetworkConfig {
+        proxy_url: None,
+        ..custom.clone()
+    };
+    assert!(set_default_network_config(missing.clone()).is_err());
+    assert_eq!(default_network_config(), saved);
+    assert!(
+        Remote::new_with_network(
+            "https://example.test",
+            Credentials::Bearer("<REDACTED>".into()),
+            &missing
+        )
+        .is_err()
+    );
+    assert!(GoogleDriveRemote::new_with_network("<REDACTED>".into(), None, missing).is_err());
+    set_default_network_config(NetworkConfig {
+        proxy_mode: ProxyMode::Direct,
+        ..custom
+    })?;
+    assert_eq!(default_network_config().proxy_url, None);
+    Ok(())
+}
+
+#[test]
+fn cancellation_interrupts_a_long_backoff() {
+    let control = SyncControl::default();
+    let cancel = control.cancel.clone();
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(75));
+        cancel.store(true, Ordering::Release);
+    });
+    let result = sleep_cancellable(Duration::from_secs(5), Some(&control));
+    worker.join().unwrap();
+    assert!(result.unwrap_err().is::<SyncCancelled>());
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn active_control_is_thread_local_and_restored_after_unwinding() {
+    let outer = SyncControl::default();
+    outer.cancel.store(true, Ordering::Release);
+    with_active_control(&outer, || {
+        assert!(
+            std::thread::spawn(|| current_active_control().is_none())
+                .join()
+                .unwrap()
+        );
+        with_active_control(&SyncControl::default(), || {
+            assert!(!current_active_control().unwrap().is_cancelled());
+        });
+        assert!(current_active_control().unwrap().is_cancelled());
+        let result = std::panic::catch_unwind(|| {
+            with_active_control(&SyncControl::default(), || {
+                panic!("exercise scoped control cleanup")
+            });
+        });
+        assert!(result.is_err());
+        assert!(current_active_control().unwrap().is_cancelled());
+    });
+    assert!(current_active_control().is_none());
+}
+
+#[test]
+fn retry_schedules_and_server_limits_are_bounded() {
+    for (budget, expected) in [
+        (NORMAL, &[350, 900, 2000][..]),
+        (WEAK, &[400, 1000, 2200, 4000]),
+    ] {
+        for status in [408, 429, 500, 502, 503, 504] {
+            for (attempt, ms) in expected.iter().enumerate() {
+                assert_eq!(
+                    budget.response_retry_delay(status, true, attempt, None),
+                    Some(Duration::from_millis(*ms))
+                );
+            }
+            assert!(
+                budget
+                    .response_retry_delay(status, true, expected.len(), None)
+                    .is_none()
+            );
+            assert!(
+                budget
+                    .response_retry_delay(status, false, 0, None)
+                    .is_none()
+            );
+        }
+        for status in [401, 403, 404, 407, 412, 501] {
+            assert!(budget.response_retry_delay(status, true, 0, None).is_none());
+        }
+    }
+    for status in [429, 503] {
+        let after = |value: &str| {
+            NORMAL.response_retry_delay(status, true, 0, Some(&value.parse().unwrap()))
+        };
+        assert_eq!(after("10"), Some(Duration::from_secs(10)));
+        assert_eq!(after("11"), None);
+        assert_eq!(after("invalid"), None);
+    }
+    let write = |status, value: &str| {
+        WEAK.response_retry_delay(status, false, 0, Some(&value.parse().unwrap()))
+    };
+    assert_eq!(write(429, "3"), Some(Duration::from_secs(3)));
+    assert_eq!(write(429, "4"), None);
+    assert_eq!(write(503, "1"), None);
+}
+
+#[test]
+fn transient_io_errors_do_not_override_certificate_failures() {
+    use io::ErrorKind;
+    for kind in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::BrokenPipe,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::TimedOut,
+        ErrorKind::Interrupted,
+        ErrorKind::WouldBlock,
+    ] {
+        assert!(transient_error_chain(Some(&io::Error::from(kind)), false));
+    }
+    assert!(!transient_error_chain(
+        Some(&io::Error::from(ErrorKind::InvalidData)),
+        false
+    ));
+    let cert = io::Error::new(
+        ErrorKind::ConnectionReset,
+        "invalid peer certificate: UnknownIssuer",
+    );
+    assert!(!transient_error_chain(Some(&cert), true));
+    let dropped = io::Error::other("connection closed before message completed");
+    assert!(transient_error_chain(Some(&dropped), false));
+}
+
+#[test]
+fn proxy_diagnostics_are_sanitized_and_builder_errors_are_terminal() -> Result<()> {
+    let error = anyhow::anyhow!("proxy tunnel refused");
+    let failure = probe_failure(Instant::now(), None, Some(&error));
+    assert_eq!(failure.error_code, "proxy_error");
+    assert_eq!(failure.detail, "代理连接失败，请检查代理地址和端口");
+    let error = Client::builder()
+        .no_proxy()
+        .build()?
+        .get("http://")
+        .build()
+        .unwrap_err();
+    assert!(error.is_builder());
+    assert!(!is_transient_transport_error(&error));
+    Ok(())
+}
+
+#[test]
 fn s3_listing_rejects_cycles_missing_tokens_and_excess_pages() -> Result<()> {
     let mut seen = HashSet::new();
     let mut page = |token: &str| {
@@ -671,6 +1256,7 @@ fn requests() -> Result<()> {
         (401, "auth_failed"),
         (403, "auth_failed"),
         (404, "not_found"),
+        (407, "proxy_error"),
         (504, "timeout"),
         (500, "network_error"),
     ] {

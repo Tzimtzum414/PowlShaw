@@ -19,9 +19,11 @@ use ps_reader_host::MAX_IMAGE_DIMENSION;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -29,10 +31,21 @@ pub use txt::reload_txt_encoding;
 
 pub const MAX: u64 = 512 * 1024 * 1024;
 const PART: u64 = 32 * 1024 * 1024;
-#[derive(Copy, Clone, PartialEq)]
+const FILE_CHANGED: &str = "import_file_changed (file changed during import)";
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     Copy,
     Link,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ImportOptions {
+    pub mode: Mode,
+    /// Only explicit imports may put a removed book back on the shelf.
+    pub explicit: bool,
+    /// Queue search indexing in the same transaction as the new spine.
+    pub defer_fts: bool,
 }
 
 fn has_visible_text(text: &str) -> bool {
@@ -54,6 +67,7 @@ struct Meta {
 struct Sink<'a> {
     db: &'a Connection,
     notes_only: bool,
+    defer_fts: bool,
     index_line: rusqlite::Statement<'a>,
     id: &'a str,
     n: usize,
@@ -65,9 +79,14 @@ struct StagedFile {
 }
 impl<'a> Sink<'a> {
     fn new(db: &'a Connection, id: &'a str) -> Result<Self> {
+        Self::new_with_fts(db, id, false)
+    }
+
+    fn new_with_fts(db: &'a Connection, id: &'a str, defer_fts: bool) -> Result<Self> {
         Ok(Self {
             db,
             notes_only: false,
+            defer_fts,
             index_line: db.prepare(
                 "INSERT INTO chapter_fts(book_id,ordinal,paragraph,body) VALUES(?,?,?,?)",
             )?,
@@ -98,14 +117,32 @@ impl<'a> Sink<'a> {
     ) -> Result<()> {
         ensure!(self.n < 100000);
         let digest = format!("{:x}", Sha256::digest(clean));
-        self.db.execute("INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,fts_rowid,html,paragraphs_json,content_digest) VALUES(?1,?2,?3,?4,?5,?6,?6,?3+1,?7,?8,?9)",params![format!("{}-{}",self.id,self.n),self.id,self.n,if comic{"comic_page"}else{"chapter"},title,key,clean,serde_json::to_string(lines)?,digest])?;
-        // Empty comic pages have a spine entry but no searchable paragraphs.
-        for (paragraph, line) in lines.iter().enumerate() {
-            if comic && line.trim().is_empty() {
-                continue;
+        self.db
+            .prepare_cached(
+                "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,
+                 fts_rowid,html,paragraphs_json,content_digest)
+                 VALUES(?1,?2,?3,?4,?5,?6,?6,?3+1,?7,?8,?9)",
+            )?
+            .execute(params![
+                format!("{}-{}", self.id, self.n),
+                self.id,
+                self.n,
+                if comic { "comic_page" } else { "chapter" },
+                title,
+                key,
+                clean,
+                serde_json::to_string(lines)?,
+                digest,
+            ])?;
+        if !self.defer_fts {
+            // Empty comic pages have a spine entry but no searchable paragraphs.
+            for (paragraph, line) in lines.iter().enumerate() {
+                if comic && line.trim().is_empty() {
+                    continue;
+                }
+                self.index_line
+                    .execute(params![self.id, self.n, paragraph, line])?;
             }
-            self.index_line
-                .execute(params![self.id, self.n, paragraph, line])?;
         }
         self.n += 1;
         Ok(())
@@ -351,7 +388,6 @@ fn cover(
         let mut tmp = NamedTempFile::new_in(dir.join("covers"))?;
         img.resize_exact(w, h, image::imageops::FilterType::Triangle)
             .write_to(&mut tmp, image::ImageFormat::Png)?;
-        tmp.as_file().sync_all()?;
         staged.push((
             StagedFile {
                 temp: tmp,
@@ -448,20 +484,42 @@ fn unlink_superseded_files(
 }
 
 pub fn import(p: &mut Partition, path: &Path, mode: Mode) -> Result<String> {
-    import_source(p, path, mode, true)?.context("not imported")
+    import_with_options(
+        p,
+        path,
+        ImportOptions {
+            mode,
+            explicit: true,
+            defer_fts: false,
+        },
+    )?
+    .context("not imported")
 }
 
 /// Directory watchers, backups and cloud downloads are not user requests
 /// to put a previously removed title back on the shelf.
 pub fn import_background(p: &mut Partition, path: &Path, mode: Mode) -> Result<Option<String>> {
-    import_source(p, path, mode, false)
+    import_with_options(
+        p,
+        path,
+        ImportOptions {
+            mode,
+            explicit: false,
+            defer_fts: false,
+        },
+    )
 }
-fn import_source(
+
+pub fn import_with_options(
     p: &mut Partition,
     path: &Path,
-    mode: Mode,
-    explicit: bool,
+    options: ImportOptions,
 ) -> Result<Option<String>> {
+    let ImportOptions {
+        mode,
+        explicit,
+        defer_fts,
+    } = options;
     ensure!(p.scope == "device" && !path.is_symlink() && path.is_file());
     let path = path.canonicalize()?;
     let extension = path
@@ -470,12 +528,13 @@ fn import_source(
         .unwrap_or_default()
         .to_ascii_uppercase();
     let mut input = File::open(&path)?;
-    let file_size = input.metadata()?.len();
+    let metadata = input.metadata()?;
+    let file_size = metadata.len();
+    let before = modified_ns(&metadata)?;
     ensure!(file_size > 0, "import_empty_file");
     ensure!(file_size <= MAX, "import_file_too_large");
     let format = sniff_format(&mut input, &extension)?;
     input.rewind()?;
-    let before = modified(&path)?;
     let mut copy = if mode == Mode::Copy {
         Some(NamedTempFile::new_in(p.dir.join("originals"))?)
     } else {
@@ -490,27 +549,45 @@ fn import_source(
             break;
         }
         size += n as u64;
-        ensure!(size <= MAX);
+        ensure!(size <= file_size, FILE_CHANGED);
         hash.update(&buf[..n]);
         if let Some(f) = &mut copy {
             f.write_all(&buf[..n])?;
         }
     }
-    ensure!(
-        modified(&path)? == before && size == input.metadata()?.len(),
-        "file changed during import"
-    );
+    ensure!(size == file_size, FILE_CHANGED);
+    check_source(&path, size, before)?;
     let mut id = format!("{:x}", hash.finalize());
     let identity = format!("sha256:{id}:{size}");
+
+    // Purges may remove rows. Flush both the content ID and any older local
+    // ID before taking the transaction's snapshot of the book.
+    p.flush_purge_for_book(&id)?;
+    let alternate =
+        p.db.query_row(
+            "SELECT id FROM local_books WHERE stable_identity=? AND id<>?",
+            params![identity, id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(found) = alternate {
+        p.flush_purge_for_book(&found)?;
+    }
     let tx = p.db.transaction()?;
     let existing = tx
         .query_row(
-            "SELECT id,availability FROM local_books WHERE stable_identity=?",
+            "SELECT id,availability,local_file_released FROM local_books WHERE stable_identity=?",
             [&identity],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
         )
         .optional()?;
-    let book = existing.as_ref().map(|(key, _)| key).unwrap_or(&id);
+    let book = existing.as_ref().map(|(key, _, _)| key).unwrap_or(&id);
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=?)",
         [book],
@@ -537,8 +614,8 @@ fn import_source(
     let retained = (mode == Mode::Link).then_some(path.clone());
     let mut restore_layout = None;
     let mut prior_marks = Vec::new();
-    if let Some((found, status)) = existing {
-        if status != "missing" {
+    if let Some((found, status, released)) = existing {
+        if status != "missing" && !released {
             // An explicit re-import can fill in an older book's missing mappings.
             // Never replace its spine, text, FTS rows, bindings or reader state.
             if status == "ready" && matches!(format.as_str(), "MD" | "EPUB") {
@@ -580,7 +657,11 @@ fn import_source(
             "DELETE FROM assets WHERE id=?1 AND book_id=?1 AND kind='source_book'",
             [&id],
         )?;
-        tx.execute("UPDATE local_books SET availability='ready',storage_mode=?,file_size_bytes=? WHERE id=?",params![if mode==Mode::Copy{"copy"}else{"link"},size,id])?;
+        tx.execute(
+            "UPDATE local_books SET availability='ready',local_file_released=0,
+             storage_mode=?,file_size_bytes=? WHERE id=?",
+            params![if mode == Mode::Copy { "copy" } else { "link" }, size, id],
+        )?;
     }
     let file = if let Some(ref mut tmp) = copy {
         tmp.as_file_mut()
@@ -592,7 +673,7 @@ fn import_source(
     if !restoring {
         tx.execute("INSERT INTO local_books(id,source_kind,stable_identity,title,format,storage_mode,file_size_bytes,created_at,imported_at) VALUES(?,'local',?,?,?,?,?,unixepoch()*1000,unixepoch()*1000)",params![id,identity,stem,format,if mode==Mode::Copy{"copy"}else{"link"},size])?;
     }
-    let mut sink = Sink::new(&tx, &id)?;
+    let mut sink = Sink::new_with_fts(&tx, &id, defer_fts)?;
     let mut meta = match format.as_str() {
         "TXT" if restoring => {
             let saved: Option<String> = tx.query_row(
@@ -613,7 +694,7 @@ fn import_source(
         "EPUB" => archive::parse(file, &mut sink, archive::Import::Epub)?,
         _ => archive::parse(file, &mut sink, archive::Import::Pages)?,
     };
-    ensure!(sink.n > 0, "no chapters");
+    ensure!(sink.n > 0, "import_no_readable_content (no chapters)");
     restore::reanchor(&tx, &id, prior_marks)?;
     if meta.cover.is_none() {
         for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
@@ -642,13 +723,12 @@ fn import_source(
     if !restoring {
         tx.execute("UPDATE local_books SET title=coalesce(nullif(?,''),title),author=?,description=?,publisher=?,language=?,isbn=?,cover_asset_id=CASE WHEN ? THEN id END,format=CASE WHEN ? THEN 'FIXED_EPUB' ELSE format END WHERE id=?",params![meta.title,meta.author,meta.description,meta.publisher,meta.language,meta.isbn,has_cover,meta.fixed,id])?;
     }
-    ensure!(modified(&path)? == before, "file changed during import");
+    check_source(&path, size, before)?;
     let uri = if let Some(tmp) = copy {
         let rel = restore_suffix.as_ref().map_or_else(
             || format!("originals/{id}.{format}"),
             |suffix| format!("originals/{id}.{suffix}.{format}"),
         );
-        tmp.as_file().sync_all()?;
         staged.push(StagedFile {
             temp: tmp,
             relative_path: rel.clone(),
@@ -662,6 +742,16 @@ fn import_source(
         "INSERT INTO file_bindings(book_id,uri,fingerprint,modified_ns) VALUES(?,?,?,?)",
         params![id, uri, identity, before],
     )?;
+    if defer_fts {
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_fts_index(book_id,queued_at,next_ordinal)
+             VALUES(?1,unixepoch()*1000,0)",
+            [&id],
+        )?;
+    } else if restoring {
+        // An inline rebuild supersedes any incomplete background pass.
+        tx.execute("DELETE FROM pending_fts_index WHERE book_id=?", [&id])?;
+    }
     drop(input);
     let persisted = persist_staged_files(&p.dir, staged)?;
     if let Err(error) = tx.commit() {
@@ -671,12 +761,22 @@ fn import_source(
     unlink_superseded_files(&p.dir, &superseded, retained.as_deref())?;
     Ok(Some(id))
 }
-fn modified(p: &Path) -> Result<i64> {
-    Ok(p.metadata()?
+
+fn modified_ns(metadata: &fs::Metadata) -> Result<i64> {
+    Ok(metadata
         .modified()?
-        .duration_since(std::time::UNIX_EPOCH)?
+        .duration_since(UNIX_EPOCH)?
         .as_nanos()
         .try_into()?)
+}
+
+fn check_source(path: &Path, size: u64, before: i64) -> Result<()> {
+    let current = path.metadata().context(FILE_CHANGED)?;
+    ensure!(
+        current.len() == size && modified_ns(&current)? == before,
+        FILE_CHANGED
+    );
+    Ok(())
 }
 
 fn text_sniff(bytes: &[u8], size: u64) -> bool {
@@ -710,7 +810,7 @@ fn sniff_format(file: &mut File, extension: &str) -> Result<String> {
     ensure!(!bytes.is_empty(), "import_empty_file");
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
         file.rewind()?;
-        let mut archive = zip::ZipArchive::new(file)?;
+        let mut archive = zip::ZipArchive::new(file).context("import_corrupt_archive")?;
         ensure!(archive.len() <= archive::MAX_ENTRIES);
         let mut has_images = false;
         let mut has_package = false;
@@ -751,10 +851,332 @@ fn sniff_format(file: &mut File, extension: &str) -> Result<String> {
     // Check both binary formats before trusting a text extension. A damaged
     // byte in a labelled text file can still be corrected on manual reload.
     ensure!(
-        matches!(extension, "TXT" | "MD") || text_sniff(&bytes, size),
+        matches!(extension, "TXT" | "MD" | "MARKDOWN") || text_sniff(&bytes, size),
         "import_unsupported_format"
     );
-    Ok(if extension == "MD" { "MD" } else { "TXT" }.into())
+    Ok(if matches!(extension, "MD" | "MARKDOWN") {
+        "MD"
+    } else {
+        "TXT"
+    }
+    .into())
+}
+
+pub const MAX_SCAN_DEPTH: usize = 16;
+pub const MAX_SCAN_FILES: usize = 5_000;
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredBookFile {
+    pub path: PathBuf,
+    pub name: String,
+    /// Relative to the originating folder, with '/' separators, or the basename of a direct drop.
+    pub relative_path: String,
+    pub top_subfolder: Option<String>,
+    pub size_bytes: u64,
+    pub modified_ns: i64,
+    pub already_imported: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct FolderDiscovery {
+    pub root: PathBuf,
+    pub files: Vec<DiscoveredBookFile>,
+    pub skipped_count: usize,
+    pub truncated: bool,
+    pub already_imported_count: usize,
+}
+
+pub fn is_supported_ebook_extension(ext: &str) -> bool {
+    [
+        "epub", "txt", "md", "markdown", "cbz", "zip", "mobi", "azw3",
+    ]
+    .iter()
+    .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+pub fn is_ignored_dir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || [
+            "node_modules",
+            "__macosx",
+            "$recycle.bin",
+            "system volume information",
+            "lost+found",
+        ]
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    ensure!(
+        !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+        "import_cancelled"
+    );
+    Ok(())
+}
+
+// Compare stored URIs in the same form as canonicalize(), even when the
+// file has disappeared and can no longer be resolved on disk.
+#[cfg(windows)]
+fn binding_uri(uri: &str) -> String {
+    let path = uri.replace('/', r"\");
+    if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") || !Path::new(&path).is_absolute() {
+        return path;
+    }
+    if let Some(share) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{share}")
+    } else {
+        format!(r"\\?\{path}")
+    }
+}
+
+#[cfg(not(windows))]
+fn binding_uri(uri: &str) -> String {
+    uri.to_owned()
+}
+
+fn ready_bindings(p: &Partition, cancel: Option<&AtomicBool>) -> Result<HashSet<(String, i64)>> {
+    ensure!(p.scope == "device");
+    check_cancelled(cancel)?;
+    let mut ready = HashSet::new();
+    let mut bindings = p.db.prepare(
+        "SELECT uri,modified_ns FROM file_bindings WHERE status='ready' AND modified_ns IS NOT NULL",
+    )?;
+    let mut rows = bindings.query([])?;
+    while let Some(row) = rows.next()? {
+        check_cancelled(cancel)?;
+        ready.insert((binding_uri(row.get_ref(0)?.as_str()?), row.get(1)?));
+    }
+    Ok(ready)
+}
+
+pub fn discover_folder(
+    p: &Partition,
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<FolderDiscovery> {
+    let mut scan = Discovery::new(ready_bindings(p, cancel)?, cancel, on_progress);
+    let input = root.symlink_metadata()?;
+    ensure!(input.is_dir() && !input.is_symlink(), "invalid scan root");
+    let root = root.canonicalize()?;
+    scan.walk_folder(&root)?;
+    scan.result.root = root;
+    scan.finish()
+}
+
+/// Expand in drop order. The first occurrence of a file supplies its relative
+/// path. A mixed drop has no single root, so its root is empty. Directly
+/// dropped files keep their basename and go through the picker's format sniff.
+pub fn expand_dropped_paths(
+    p: &Partition,
+    paths: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<FolderDiscovery> {
+    let mut scan = Discovery::new(ready_bindings(p, cancel)?, cancel, on_progress);
+    for input in paths {
+        check_cancelled(cancel)?;
+        let Ok(metadata) = input.symlink_metadata() else {
+            scan.result.skipped_count += 1;
+            continue;
+        };
+        if metadata.is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
+            scan.result.skipped_count += 1;
+            continue;
+        }
+        let Ok(path) = input.canonicalize() else {
+            scan.result.skipped_count += 1;
+            continue;
+        };
+        if metadata.is_dir() {
+            if path
+                .file_name()
+                .is_some_and(|name| is_ignored_dir_name(&name.to_string_lossy()))
+            {
+                continue;
+            }
+            scan.walk_folder(&path)?;
+            if paths.len() == 1 {
+                scan.result.root = path;
+            }
+        } else {
+            scan.add_file(path, &metadata, None)?;
+        }
+        if scan.result.truncated {
+            break;
+        }
+    }
+    scan.finish()
+}
+
+struct Discovery<'a, F> {
+    result: FolderDiscovery,
+    ready: HashSet<(String, i64)>,
+    seen_files: HashSet<PathBuf>,
+    visited_dirs: HashMap<PathBuf, usize>,
+    cancel: Option<&'a AtomicBool>,
+    on_progress: F,
+    last_progress: Option<(usize, usize)>,
+}
+
+impl<'a, F: FnMut(usize, usize)> Discovery<'a, F> {
+    fn new(ready: HashSet<(String, i64)>, cancel: Option<&'a AtomicBool>, on_progress: F) -> Self {
+        Self {
+            result: FolderDiscovery::default(),
+            ready,
+            seen_files: HashSet::new(),
+            visited_dirs: HashMap::new(),
+            cancel,
+            on_progress,
+            last_progress: None,
+        }
+    }
+
+    fn add_file(
+        &mut self,
+        path: PathBuf,
+        metadata: &fs::Metadata,
+        root: Option<&Path>,
+    ) -> Result<()> {
+        let result = &mut self.result;
+        let (Some(uri), Ok(stamp)) = (path.to_str(), modified_ns(metadata)) else {
+            result.skipped_count += 1;
+            return Ok(());
+        };
+        if !metadata.is_file() || metadata.len() == 0 {
+            result.skipped_count += 1;
+            return Ok(());
+        }
+        if !self.seen_files.insert(path.clone()) {
+            return Ok(());
+        }
+        if result.files.len() >= MAX_SCAN_FILES {
+            result.truncated = true;
+            return Ok(());
+        }
+        let already_imported = self.ready.contains(&(binding_uri(uri), stamp));
+        let name = path
+            .file_name()
+            .context("filename")?
+            .to_string_lossy()
+            .into_owned();
+        let relative_path = if let Some(root) = root {
+            let relative = path.strip_prefix(root)?.to_string_lossy();
+            if cfg!(windows) {
+                relative.replace('\\', "/")
+            } else {
+                relative.into_owned()
+            }
+        } else {
+            name.clone()
+        };
+        let top_subfolder = relative_path
+            .split_once('/')
+            .map(|(first, _)| first.to_owned());
+        result.already_imported_count += usize::from(already_imported);
+        result.files.push(DiscoveredBookFile {
+            path,
+            name,
+            relative_path,
+            top_subfolder,
+            size_bytes: metadata.len(),
+            modified_ns: stamp,
+            already_imported,
+        });
+        if result.files.len().is_multiple_of(16) {
+            (self.on_progress)(result.files.len(), result.skipped_count);
+            self.last_progress = Some((result.files.len(), result.skipped_count));
+        }
+        Ok(())
+    }
+
+    fn walk_folder(&mut self, root: &Path) -> Result<()> {
+        let mut queue = VecDeque::from([(root.to_owned(), 0usize)]);
+        while let Some((dir, depth)) = queue.pop_front() {
+            check_cancelled(self.cancel)?;
+            // A later drop of a nested directory can reach deeper than the
+            // earlier walk. Revisit only if the remaining depth increased.
+            if self
+                .visited_dirs
+                .get(&dir)
+                .is_some_and(|&seen| seen <= depth)
+            {
+                continue;
+            }
+            self.visited_dirs.insert(dir.clone(), depth);
+            let Ok(children) = fs::read_dir(&dir) else {
+                self.result.skipped_count += 1;
+                continue;
+            };
+            let mut entries = Vec::new();
+            for child in children {
+                check_cancelled(self.cancel)?;
+                match child {
+                    Ok(entry) => entries.push(entry),
+                    Err(_) => self.result.skipped_count += 1,
+                }
+            }
+            entries.sort_by_cached_key(|entry| {
+                let name = entry.file_name();
+                (name.to_string_lossy().to_lowercase(), name)
+            });
+            for entry in entries {
+                check_cancelled(self.cancel)?;
+                let Ok(ft) = entry.file_type() else {
+                    self.result.skipped_count += 1;
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if depth >= MAX_SCAN_DEPTH
+                        || is_ignored_dir_name(&entry.file_name().to_string_lossy())
+                    {
+                        continue;
+                    }
+                    let Ok(child) = entry.path().canonicalize() else {
+                        self.result.skipped_count += 1;
+                        continue;
+                    };
+                    if child.starts_with(root) {
+                        queue.push_back((child, depth + 1));
+                    }
+                    continue;
+                }
+                // Directory entries already have a canonical parent.
+                let path = entry.path();
+                if !ft.is_file()
+                    || !path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(is_supported_ebook_extension)
+                {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    self.result.skipped_count += 1;
+                    continue;
+                };
+                self.add_file(path, &metadata, Some(root))?;
+                if self.result.truncated {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<FolderDiscovery> {
+        check_cancelled(self.cancel)?;
+        let result = self.result;
+        if self.last_progress != Some((result.files.len(), result.skipped_count)) {
+            (self.on_progress)(result.files.len(), result.skipped_count);
+            check_cancelled(self.cancel)?;
+        }
+        Ok(result)
+    }
 }
 
 pub fn scan(p: &mut Partition, root: &Path) -> Result<Vec<String>> {
@@ -774,82 +1196,75 @@ pub struct ScanReport {
     pub changed: bool,
 }
 
-/// Only explicit watch requests register a root. Missing links are inferred
-/// after a complete enumeration, including when one file failed to parse.
+/// Only explicit watch requests register a root.
 pub fn scan_report(p: &mut Partition, root: &Path, watch: bool) -> Result<ScanReport> {
-    ensure!(p.scope == "device");
-    let root = root.canonicalize()?;
+    let FolderDiscovery { root, files, .. } = discover_folder(p, root, None, |_, _| {})?;
     let mut report = ScanReport::default();
-    let mut seen = std::collections::HashSet::new();
-    for e in fs::read_dir(&root)? {
-        let e = e?;
-        let path = e.path();
-        if !e.file_type()?.is_file() {
+    let mut seen = HashMap::with_capacity(files.len());
+    for file in &files {
+        seen.insert(file.path.as_path(), None);
+        if file.already_imported {
             continue;
         }
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !matches!(
-            extension.as_str(),
-            "" | "bin" | "dat" | "epub" | "txt" | "md" | "cbz" | "zip" | "mobi" | "azw3"
+        let id = match import_with_options(
+            p,
+            &file.path,
+            ImportOptions {
+                mode: Mode::Link,
+                explicit: false,
+                defer_fts: false,
+            },
         ) {
-            continue;
-        }
-        seen.insert(path.clone());
-        let mut failed = |err| {
-            report
-                .failures
-                .push((e.file_name().to_string_lossy().into_owned(), err))
-        };
-        let Some(uri) = path.to_str() else {
-            failed(anyhow::anyhow!("path encoding"));
-            continue;
-        };
-        let stamp = match modified(&path) {
-            Ok(t) => t,
-            Err(e) => {
-                failed(e);
-                continue;
-            }
-        };
-        if p.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_bindings WHERE uri=? AND modified_ns=? AND status='ready')",
-            params![uri, stamp],
-            |r| r.get::<_, bool>(0),
-        )? {
-            continue;
-        }
-        let id = match import_background(p, &path, Mode::Link) {
             Ok(Some(id)) => id,
             Ok(None) => continue,
             Err(error) => {
-                failed(error);
+                report.failures.push((file.name.clone(), error));
                 continue;
             }
         };
-        p.db.execute("UPDATE file_bindings SET status=CASE WHEN book_id=?1 THEN 'ready' ELSE 'changed' END,modified_ns=?2 WHERE uri=?3",params![id,stamp,uri])?;
+        seen.insert(file.path.as_path(), Some((id.clone(), file.modified_ns)));
         report.imported.push(id);
         report.changed = true;
     }
-    // Only mark missing after a complete enumeration. Offline volumes keep all rows.
-    let links=p.db.prepare("SELECT uri FROM file_bindings f JOIN local_books b ON b.id=f.book_id WHERE b.storage_mode='link' AND f.status='ready'")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // Match canonical paths, but update the exact URI stored by older clients.
+    // A skipped or truncated branch alone is not evidence of deletion.
+    let root_metadata = root.metadata().ok();
+    let online = root_metadata.as_ref().is_some_and(fs::Metadata::is_dir);
+    let links =
+        p.db.prepare(
+            "SELECT DISTINCT uri FROM file_bindings f JOIN local_books b ON b.id=f.book_id
+         WHERE b.storage_mode='link' AND (f.status='ready' OR ?1)",
+        )?
+        .query_map([!report.imported.is_empty()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for uri in links {
-        let path = Path::new(&uri);
-        if path.parent() == Some(root.as_path()) && !seen.contains(path) && !path.try_exists()? {
-            report.changed = true;
-            p.db.execute(
-                "UPDATE file_bindings SET status='missing' WHERE uri=?",
-                [uri],
-            )?;
+        let normalized = binding_uri(&uri);
+        let path = Path::new(&normalized);
+        if !path.starts_with(&root) {
+            continue;
+        }
+        match seen.get(path) {
+            Some(Some((id, stamp))) => {
+                p.db.prepare_cached(
+                    "UPDATE file_bindings SET status=CASE WHEN book_id=?1 THEN 'ready' ELSE 'changed' END,
+                     modified_ns=?2 WHERE uri=?3",
+                )?.execute(params![id, stamp, uri])?;
+            }
+            None if online && matches!(path.try_exists(), Ok(false)) => {
+                report.changed |= p.db.execute(
+                    "UPDATE file_bindings SET status='missing' WHERE uri=? AND status='ready'",
+                    [uri],
+                )? > 0;
+            }
+            _ => {}
         }
     }
     if watch {
+        let stamp = root_metadata.as_ref().and_then(|m| modified_ns(m).ok());
         p.db.execute(
             "INSERT OR REPLACE INTO watch_roots VALUES(?,?,unixepoch()*1000)",
-            params![root.to_str(), modified(&root)?.to_string()],
+            params![root.to_str(), stamp.map(|ns| ns.to_string())],
         )?;
     }
     Ok(report)

@@ -157,6 +157,7 @@ const PRIMARY_TABS: readonly {
 
 export interface AppShellProps {
   readonly readerOpen?: boolean;
+  readonly backgroundJobs?: ReactNode;
   readonly activeTab: PrimaryTab;
   readonly onSelectTab: (tab: PrimaryTab) => void;
   readonly isDark: boolean;
@@ -180,6 +181,7 @@ export interface AppShellProps {
  */
 export function AppShell({
   readerOpen = false,
+  backgroundJobs,
   activeTab,
   onSelectTab,
   isDark,
@@ -470,6 +472,7 @@ export function AppShell({
           );
         })}
       </nav>
+      {!readerOpen && backgroundJobs}
     </div>
   );
 }

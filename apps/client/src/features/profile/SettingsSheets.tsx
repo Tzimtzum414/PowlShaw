@@ -743,8 +743,9 @@ function Storage({
           <div className="flex items-center justify-between gap-3">
             <h3 className="ps-display-title">监听文件夹</h3>
             <button
-              className="profile-link ps-tap-44"
+              className="profile-link ps-tap-44 min-h-[44px] min-w-[44px]"
               disabled={busy}
+              aria-busy={busy}
               onClick={() =>
                 void run("正在选择文件夹…", "", "无法添加文件夹，请检查访问权限。", onAddWatchRoot)
               }
@@ -752,6 +753,9 @@ function Storage({
               添加文件夹
             </button>
           </div>
+          <p className="profile-hint mt-2">
+            会递归扫描全部子文件夹中的支持电子书格式，自动跳过隐藏文件和非书籍文件。停止监听只会停止自动扫描，不会删除已导入的书籍或磁盘文件。
+          </p>
           {!watchRoots.length && (
             <p className="profile-hint">在电脑上添加书库文件夹后，PowlShaw 会自动发现新书。</p>
           )}
@@ -768,8 +772,9 @@ function Storage({
                     {root.lastScannedAt && " · " + formatTime(root.lastScannedAt)}
                   </span>
                   <button
-                    className="profile-link ps-tap-44"
+                    className="profile-link ps-tap-44 min-h-[44px] min-w-[44px]"
                     disabled={busy}
+                    aria-busy={busy}
                     aria-label={"停止监听 " + root.path}
                     onClick={() =>
                       void run("正在移除…", "已停止监听文件夹", "移除失败，请重试。", () =>

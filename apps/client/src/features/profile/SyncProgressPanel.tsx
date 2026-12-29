@@ -10,6 +10,8 @@ const phaseLabels: Record<ByosSyncPhase, string> = {
   originalsDownload: "正在下载原书文件",
   auditing: "正在核查云端空间",
   pruning: "正在清理未完成碎片",
+  // Older clients don't yet include deletion in their phase union.
+  ...{ deleting: "正在清除云端原书" },
   completed: "同步已完成",
   cancelled: "已取消同步",
 };
@@ -86,6 +88,9 @@ export function SyncProgressPanel({
             </span>
           )}
         </div>
+      )}
+      {syncing && (
+        <p className="profile-hint m-0">可关闭此窗口在后台继续同步，切换页面或阅读不会中断传输。</p>
       )}
     </PaperCard>
   );

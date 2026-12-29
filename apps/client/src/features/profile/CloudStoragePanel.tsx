@@ -60,6 +60,11 @@ export function CloudStoragePanel({
         ) : (
           <p className="profile-hint">点击下方按钮，核查云盘中的原书占用与未完成分块。</p>
         )}
+        {(auditing || pruning) && (
+          <p className="profile-hint m-0" role="status">
+            核查与清理会在后台继续进行，可随时切回阅读。
+          </p>
+        )}
         {error && <SyncErrorNotice message={error} live />}
         <div className="flex flex-wrap items-center gap-2">
           <ActionButton

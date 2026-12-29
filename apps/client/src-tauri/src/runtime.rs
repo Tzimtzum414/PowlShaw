@@ -1,6 +1,6 @@
 //! Serialize local client state, not the time spent waiting on remote services,
 //! system dialogs or file scans. Each worker uses its own WAL connection.
-use crate::{State, commands::Client, native, remote, sync};
+use crate::{State, commands::Client, library_ops, native, remote, sync};
 use anyhow::{Context, Result, ensure};
 use ps_db::Partition;
 use serde_json::Value;
@@ -56,6 +56,7 @@ enum Lane {
     Fonts,
     Media,
     Library,
+    Remove,
     Sync,
     Personal,
     Remote,
@@ -68,6 +69,9 @@ fn personal_only(name: &str) -> bool {
     matches!(
         name,
         "byos_gdrive_cancel_auth"
+            | "byos_get_network_prefs"
+            | "byos_save_network_prefs"
+            | "library_fts_status"
             | "byos_gdrive_take_pending_callback"
             | "byos_test_connection"
             | "byos_list_history"
@@ -91,7 +95,11 @@ fn lane(name: &str) -> Lane {
     match name {
         "fonts_list_system" => Lane::Fonts,
         "media_share_png" | "media_copy_png" | "media_clear_share_cache" => Lane::Media,
+        "library_remove_books" => Lane::Remove,
         "library_import_picker"
+        | "library_scan_folder_preview"
+        | "library_commit_folder_scan"
+        | "library_import_paths"
         | "reading_submit_pick_file"
         | "library_import_folder"
         | "library_import_dropped"
@@ -116,6 +124,9 @@ fn lane(name: &str) -> Lane {
         "app_check_update" => Lane::Remote,
         "backup_export_local" | "backup_import_local" => Lane::Sync,
         "byos_get_status"
+        | "byos_get_network_prefs"
+        | "byos_save_network_prefs"
+        | "library_fts_status"
         | "byos_list_history"
         | "app_get_update_prefs"
         | "app_save_update_prefs"
@@ -351,6 +362,12 @@ impl State {
                 native::deliver_png(app, method, payload)
             }),
             Lane::Local => self.local(|c| c.execute(name, args, app)),
+            Lane::Remove => {
+                // Never queue a removal behind a picker. The worker owns both
+                // WAL connections before any staging or file operations start.
+                let mut worker = self.local(|client| client.worker(true))?;
+                library_ops::remove_books(&mut worker, app, args)
+            }
             Lane::Personal => {
                 // Drop the client lock before probing. This lane also avoids
                 // queuing behind a file picker or an ongoing BYOS transfer.
@@ -442,6 +459,7 @@ pub fn foreground(app: &AppHandle) {
         if state.init(&app).is_err() {
             return;
         }
+        library_ops::ensure_background_workers(&app);
         if !foreground_due(&mut state.last_foreground.lock().unwrap(), Instant::now()) {
             return;
         }
@@ -465,6 +483,38 @@ mod tests {
         assert!(foreground_due(&mut last, start));
         assert!(!foreground_due(&mut last, start + Duration::from_secs(59)));
         assert!(foreground_due(&mut last, start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn library_and_network_commands_use_their_own_lanes() {
+        for (name, fields, expected) in [
+            (
+                "library_remove_books",
+                &["bookIds", "options"] as &[&str],
+                Lane::Remove,
+            ),
+            ("library_scan_folder_preview", &[], Lane::Library),
+            (
+                "library_commit_folder_scan",
+                &["scanId", "options"],
+                Lane::Library,
+            ),
+            ("library_import_paths", &["paths", "mode"], Lane::Library),
+            ("library_fts_status", &[], Lane::Local),
+            ("byos_get_network_prefs", &[], Lane::Local),
+            ("byos_save_network_prefs", &["prefs"], Lane::Local),
+        ] {
+            assert_eq!(crate::fields(name), Some(fields), "{name}");
+            assert_eq!(lane(name), expected, "{name}");
+            assert_eq!(personal_only(name), expected == Lane::Local, "{name}");
+        }
+        for name in [
+            "library_cancel_import",
+            "library_get_op_state",
+            "byos_get_sync_state",
+        ] {
+            assert_eq!(crate::fields(name), Some([].as_slice()), "{name}");
+        }
     }
 
     #[test]

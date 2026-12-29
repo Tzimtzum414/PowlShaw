@@ -32,6 +32,7 @@ import {
   readAutoSyncOnLaunch,
   autoSyncKey,
   defaultJianGuoYunUrl,
+  classifyCloudNetworkError,
   classifyGoogleDriveError,
   googleDriveTestingGuidance,
   type CloudPreset,
@@ -70,8 +71,61 @@ type Props = Pick<
   driveExchange: DriveExchange | null;
   setDriveExchange: (exchange: DriveExchange | null) => void;
   syncing: boolean;
+  externalProgress?: ByosSyncProgress | null;
   setSyncing: (value: boolean) => void;
 };
+
+// Keep the sheet usable with older clients whose port omits these optional methods.
+type ByosProxyMode = "system" | "direct" | "custom";
+type ByosNetworkPrefs = {
+  readonly proxyMode: ByosProxyMode;
+  readonly proxyUrl?: string | null;
+  readonly weakNetworkMode: boolean;
+};
+type ByosActiveSyncState = {
+  readonly syncing: boolean;
+  readonly progress: ByosSyncProgress | null;
+};
+type CloudPort = ReturnType<typeof getClientPort> & {
+  getByosSyncState?(): Promise<ByosActiveSyncState>;
+  getByosNetworkPrefs?(): Promise<ByosNetworkPrefs>;
+  saveByosNetworkPrefs?(prefs: ByosNetworkPrefs): Promise<ByosNetworkPrefs>;
+};
+
+function cloudError(error: unknown, fallback: string) {
+  const detail = error as { message?: unknown; code?: unknown; status?: unknown } | null;
+  const message = [error, detail?.message, detail?.code, detail?.status]
+    .filter((value) => typeof value === "string" || typeof value === "number")
+    .join(" ");
+  return classifyCloudNetworkError(message) || fallback;
+}
+
+type CloudFeedback = { state: "success" | "neutral" | "error"; message: string };
+
+function runCloudAction<T>(
+  action: Props["action"],
+  pending: string,
+  success: string | ((value: T) => CloudFeedback),
+  fallback: string,
+  execute: () => Promise<T>,
+) {
+  // The shared action lock accepts only a static failure message.
+  return action.run(
+    pending,
+    (feedback: CloudFeedback) => feedback,
+    fallback,
+    async (): Promise<CloudFeedback> => {
+      try {
+        const result = await execute();
+        return typeof success === "string"
+          ? { state: "success", message: success }
+          : success(result);
+      } catch (error) {
+        return { state: "error", message: cloudError(error, fallback) };
+      }
+    },
+  );
+}
 type Resolution = Parameters<Props["onResolveConflict"]>[1];
 const resultLabels: Record<Resolution, string> = {
   keep_both: "已选择保留两版，请核对本机记录。",
@@ -259,13 +313,221 @@ const lanes = [
   ["4", "4 路"],
 ] as const;
 
+const proxyModes = [
+  ["system", "跟随系统"],
+  ["direct", "直连"],
+  ["custom", "自定义代理"],
+] as const;
+const proxyHints: Record<ByosProxyMode, string> = {
+  system: "自动使用设备当前系统代理或直连网络",
+  direct: "忽略系统代理直接连接云盘服务（适用于国内 WebDAV / 坚果云）",
+  custom: "通过指定 HTTP 代理连接云盘（适用于需要代理访问的海外云盘）",
+};
+const defaultNetworkPrefs: ByosNetworkPrefs = {
+  proxyMode: "system",
+  proxyUrl: null,
+  weakNetworkMode: false,
+};
+
+function validProxyUrl(value: string) {
+  if (!/^https?:\/\/[^/\\\s]/i.test(value) || /[\s\\]/.test(value)) return false;
+  try {
+    return !!new URL(value).hostname;
+  } catch {
+    return false;
+  }
+}
+
+function useNetworkPrefs(port: CloudPort) {
+  const [prefs, setPrefs] = useState(defaultNetworkPrefs);
+  // An unsubmitted address must never be included in a weak-network toggle.
+  const [draft, setDraft] = useState<string | null>(null);
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "failed">(
+    port.getByosNetworkPrefs ? "loading" : "ready",
+  );
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<CloudFeedback | null>(null);
+  const [invalid, setInvalid] = useState(false);
+  const mode: ByosProxyMode = draft !== null ? "custom" : prefs.proxyMode;
+  const address = draft ?? prefs.proxyUrl ?? "";
+
+  useEffect(() => {
+    let current = true;
+    async function load() {
+      try {
+        const saved = await port.getByosNetworkPrefs?.();
+        if (!current) return;
+        if (saved) setPrefs(saved);
+        setLoadState("ready");
+      } catch (error) {
+        if (!current) return;
+        setLoadState("failed");
+        setFeedback({
+          state: "error",
+          message: cloudError(error, "未能读取网络设置，请重新打开云盘同步。"),
+        });
+      }
+    }
+    void load();
+    return () => {
+      current = false;
+    };
+  }, [port]);
+
+  async function save(next: ByosNetworkPrefs, proxy: boolean) {
+    if (saving || loadState !== "ready" || !port.saveByosNetworkPrefs) return;
+    setSaving(true);
+    setFeedback(null);
+    setPrefs(next);
+    try {
+      const saved = await port.saveByosNetworkPrefs(next);
+      setPrefs(saved);
+      setFeedback({ state: "success", message: proxy ? "代理设置已保存。" : "网络设置已保存。" });
+    } catch (error) {
+      setPrefs(prefs);
+      setFeedback({
+        state: "error",
+        message: cloudError(error, "未能保存网络设置，已恢复原设置。"),
+      });
+    } finally {
+      if (proxy) setDraft(null);
+      setSaving(false);
+    }
+  }
+
+  function edit(value: string | null) {
+    setDraft(value);
+    setInvalid(false);
+    setFeedback(null);
+  }
+
+  function changeMode(proxyMode: ByosProxyMode) {
+    if (proxyMode === mode) return;
+    if (proxyMode === "custom") {
+      edit(prefs.proxyUrl ?? "");
+      return;
+    }
+    edit(null);
+    if (proxyMode !== prefs.proxyMode) void save({ ...prefs, proxyMode, proxyUrl: null }, true);
+  }
+
+  function saveProxy() {
+    const proxyUrl = address.trim();
+    if (!validProxyUrl(proxyUrl)) {
+      setInvalid(true);
+      setFeedback(null);
+      return;
+    }
+    setInvalid(false);
+    void save({ ...prefs, proxyMode: "custom", proxyUrl }, true);
+  }
+
+  return {
+    mode,
+    address,
+    invalid,
+    edit,
+    changeMode,
+    saveProxy,
+    feedback,
+    saving,
+    loadState,
+    canSave: !!port.saveByosNetworkPrefs,
+    weakNetworkMode: prefs.weakNetworkMode,
+    toggleWeak: (weakNetworkMode: boolean) => void save({ ...prefs, weakNetworkMode }, false),
+  };
+}
+
+type NetworkSettings = ReturnType<typeof useNetworkPrefs>;
+
+function NetworkSection({ network, disabled }: { network: NetworkSettings; disabled: boolean }) {
+  const errorId = useId();
+  const locked = disabled || network.saving || network.loadState !== "ready" || !network.canSave;
+  return (
+    <section className="flex min-w-0 flex-col gap-3 border-t border-[var(--border-hair)] pt-4">
+      <h3 className="ps-display-title m-0 text-[15px]">网络与代理</h3>
+      <Choices
+        label="网络与代理"
+        options={proxyModes}
+        value={network.mode}
+        disabled={locked}
+        onChange={network.changeMode}
+      />
+      <p className="profile-hint m-0">{proxyHints[network.mode]}</p>
+      {network.mode === "custom" && (
+        <form
+          className="flex min-w-0 flex-wrap items-end gap-2"
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!locked) network.saveProxy();
+          }}
+        >
+          <label className="profile-field min-w-0 flex-[1_1_13rem]">
+            代理地址
+            <input
+              className="box-border min-h-[44px] w-full text-[16px]"
+              type="url"
+              placeholder="例如 http://127.0.0.1:7890"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              disabled={locked}
+              value={network.address}
+              aria-invalid={network.invalid}
+              aria-describedby={network.invalid ? errorId : undefined}
+              onChange={(event) => network.edit(event.currentTarget.value)}
+            />
+          </label>
+          <button
+            type="submit"
+            className="profile-button min-h-[44px] min-w-[44px]"
+            disabled={locked}
+          >
+            保存代理
+          </button>
+          {network.invalid && (
+            <p id={errorId} role="alert" className="profile-status m-0 w-full" data-state="error">
+              请输入有效的 http:// 或 https:// 代理地址
+            </p>
+          )}
+        </form>
+      )}
+      <WarmSwitch
+        className="min-h-[44px] py-1"
+        label="弱网稳健模式"
+        description="弱网或代理不稳定时，自动降低并行路数、延长等待时间并增强断线重试"
+        checked={network.weakNetworkMode}
+        disabled={locked}
+        onCheckedChange={network.toggleWeak}
+      />
+      {network.loadState === "loading" && <ProgressLabel>正在读取网络设置…</ProgressLabel>}
+      {network.saving && <ProgressLabel>正在保存网络设置…</ProgressLabel>}
+      {!network.canSave && <p className="profile-hint m-0">请更新客户端以更改网络设置。</p>}
+      {network.feedback && (
+        <p
+          role={network.feedback.state === "error" ? "alert" : "status"}
+          className="profile-status m-0"
+          data-state={network.feedback.state}
+        >
+          {network.feedback.message}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function SyncPolicySettings({
   policy,
+  network,
+  networkDisabled,
   autoOnLaunch,
   disabled,
   onUpdate,
 }: {
   policy: ByosSyncPolicy;
+  network: NetworkSettings;
+  networkDisabled: boolean;
   autoOnLaunch: boolean;
   disabled: boolean;
   onUpdate: (patch: PolicyPatch) => void;
@@ -310,6 +572,7 @@ function SyncPolicySettings({
         />
         <p className="profile-hint m-0">大文件分块并行传输，弱网可调低至 1–2 路</p>
       </div>
+      <NetworkSection network={network} disabled={networkDisabled} />
     </div>
   );
 }
@@ -360,7 +623,9 @@ function ClearOriginals({
 }) {
   return confirming ? (
     <div className="flex w-full flex-wrap items-center justify-end gap-x-3">
-      <span className="profile-hint mr-auto">仅清除 {count} 本云端原书，保留本机书籍。</span>
+      <span role="status" className="profile-hint w-full">
+        确认清除 {count} 本云端原书？仅删除云盘中的原书副本，不会删除本机书架中的书与笔记。
+      </span>
       <button type="button" className={linkClass} disabled={busy} onClick={onCancel}>
         取消
       </button>
@@ -382,6 +647,8 @@ function ClearOriginals({
 
 function BookManager({
   inventory,
+  attentionCount,
+  onRetry,
   view: { query, filter },
   onViewChange,
   busy,
@@ -394,6 +661,8 @@ function BookManager({
   onBatch,
 }: {
   inventory: ByosContentInventory;
+  attentionCount: number;
+  onRetry: () => void;
   view: BookView;
   onViewChange: (view: BookView) => void;
   busy: boolean;
@@ -466,7 +735,7 @@ function BookManager({
         type="search"
         aria-label="按书名或作者筛选"
         placeholder="按书名或作者筛选"
-        className="box-border min-h-[44px] w-full rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[16px] text-[var(--ink-primary)]"
+        className="box-border min-h-[44px] w-full min-w-0 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[16px] text-[var(--ink-primary)]"
         value={query}
         onChange={(event) => {
           onViewChange({ query: event.currentTarget.value, filter });
@@ -510,6 +779,22 @@ function BookManager({
           {batch ? "退出批量" : "批量管理"}
         </button>
       </div>
+      {attentionCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 rounded-[var(--ps-radius-control)] bg-[var(--bg-whisper)] px-3 py-1">
+          <span className="profile-hint">共 {attentionCount} 本需处理</span>
+          <button
+            type="button"
+            className={linkClass}
+            disabled={busy}
+            onClick={() => {
+              setConfirm(null);
+              onRetry();
+            }}
+          >
+            重试需处理项
+          </button>
+        </div>
+      )}
       {!policy.syncBookFiles && (
         <p className="profile-hint m-0">在「同步与策略」开启原书文件后，即可同步原书。</p>
       )}
@@ -813,7 +1098,8 @@ function CloudForm({
             : performance.now() - started;
         setResult({ ok, message: `${ok ? "连接成功" : fallback}（${Math.round(elapsed)} 毫秒）` });
       } else {
-        const saved = await action.run(
+        const saved = await runCloudAction(
+          action,
           "正在保存配置…",
           "云盘配置已保存",
           "保存失败，请核对连接信息后重试。",
@@ -826,9 +1112,9 @@ function CloudForm({
         );
         if (saved) form.reset();
       }
-    } catch {
+    } catch (error) {
       const timing = mode === "test" ? `（${Math.round(performance.now() - started)} 毫秒）` : "";
-      setResult({ ok: false, message: fallback + timing });
+      setResult({ ok: false, message: cloudError(error, fallback) + timing });
     } finally {
       inFlight.current = false;
       setTesting(false);
@@ -1258,23 +1544,35 @@ function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | 
   const request = useRef(0);
   const working = useRef(false);
 
-  const refresh = useCallback(async () => {
-    const id = ++request.current;
-    setLoading(true);
-    setHistoryError("");
-    try {
-      const result = await port.listByosHistory?.();
-      if (id !== request.current) return;
-      if (!result) throw new Error();
-      setEntries(result.entries);
-      // A history snapshot can predate an audit started while it was loading.
-      setAudit((current) => current ?? result.lastAudit);
-    } catch {
-      if (id === request.current) setHistoryError("未能读取同步记录，请刷新重试。");
-    } finally {
-      if (id === request.current) setLoading(false);
-    }
-  }, [port]);
+  const refresh = useCallback(
+    async (replaceAudit = false) => {
+      const id = ++request.current;
+      setLoading(true);
+      setHistoryError("");
+      try {
+        const result = await port.listByosHistory?.();
+        if (id !== request.current) return;
+        if (!result) throw new Error();
+        setEntries(result.entries);
+        // A history snapshot can predate an audit started while it was loading.
+        setAudit((current) => {
+          if (!current) return result.lastAudit;
+          if (!replaceAudit || !result.lastAudit) return current;
+          const latest = result.lastAudit;
+          return current.auditedAt && latest.auditedAt && current.auditedAt > latest.auditedAt
+            ? current
+            : latest;
+        });
+      } catch (error) {
+        if (id === request.current) {
+          setHistoryError(cloudError(error, "未能读取同步记录，请刷新重试。"));
+        }
+      } finally {
+        if (id === request.current) setLoading(false);
+      }
+    },
+    [port],
+  );
 
   useEffect(() => {
     if (tab === "storage") void refresh();
@@ -1299,9 +1597,12 @@ function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | 
         kind === "audit" ? await port.auditByosCloud?.() : (await port.pruneByosOrphans?.())?.audit;
       if (!next) throw new Error();
       setAudit(next);
-    } catch {
+    } catch (error) {
       setError(
-        kind === "audit" ? "未能检查云端空间，请重试。" : "清理未完成，请重新检查云端空间。",
+        cloudError(
+          error,
+          kind === "audit" ? "未能检查云端空间，请重试。" : "清理未完成，请重新检查云端空间。",
+        ),
       );
     } finally {
       working.current = false;
@@ -1333,10 +1634,10 @@ function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["on
     try {
       const next = await (list ? list() : getClientPort().listByosContent());
       if (id === request.current) replace(next);
-    } catch {
+    } catch (error) {
       if (id === request.current) {
         setInventory(null);
-        setError("未能读取同步清单，请刷新重试。");
+        setError(cloudError(error, "未能读取同步清单，请刷新重试。"));
         setLoading(false);
       }
     }
@@ -1353,6 +1654,100 @@ function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["on
   return { inventory, loading, error, refresh, replace };
 }
 
+function useSyncActivity(
+  port: CloudPort,
+  connected: boolean,
+  ownerSyncing: boolean,
+  externalProgress: Props["externalProgress"],
+) {
+  const [activity, setActivity] = useState<ByosActiveSyncState>({ syncing: false, progress: null });
+  const cancellation = useRef<{ cancelled: boolean } | null>(null);
+  const revision = useRef(0);
+
+  const receive = useCallback((progress: ByosSyncProgress | null) => {
+    revision.current++;
+    if (progress?.phase === "cancelled" && cancellation.current) {
+      cancellation.current.cancelled = true;
+    }
+    setActivity({
+      syncing: !!progress && progress.phase !== "completed" && progress.phase !== "cancelled",
+      progress,
+    });
+  }, []);
+
+  const readState = useCallback(async () => {
+    const id = revision.current;
+    try {
+      const snapshot = await port.getByosSyncState?.();
+      // A live event or local completion always wins over an older snapshot.
+      if (id === revision.current && snapshot) {
+        setActivity({
+          syncing: snapshot.syncing,
+          progress: snapshot.syncing ? snapshot.progress : null,
+        });
+      }
+    } catch {
+      // The event stream still works when the device cannot supply a snapshot.
+    }
+  }, [port]);
+
+  useEffect(() => {
+    if (!connected) {
+      receive(null);
+      return;
+    }
+    void readState();
+    const unsubscribe = port.onByosSyncProgress?.(receive);
+    return () => {
+      revision.current++;
+      unsubscribe?.();
+    };
+  }, [port, connected, receive, readState]);
+
+  const previousOwner = useRef(ownerSyncing);
+  const previousProgress = useRef(externalProgress);
+  useEffect(() => {
+    // A reopened sheet can miss the final event when its owner finishes.
+    const ownerFinished = previousOwner.current && !ownerSyncing;
+    const externalFinished = previousProgress.current && !externalProgress;
+    if (ownerFinished || externalFinished) {
+      receive(null);
+    }
+    previousOwner.current = ownerSyncing;
+    previousProgress.current = externalProgress;
+  }, [ownerSyncing, externalProgress, receive]);
+
+  useEffect(() => {
+    if (connected && externalProgress) receive(externalProgress);
+  }, [connected, externalProgress, receive]);
+
+  useEffect(() => {
+    if (!connected || ownerSyncing) return;
+    if (activity.syncing && port.getByosSyncState) {
+      // Recheck after a quiet period, including clients without progress events.
+      let checking = false;
+      const timer = window.setInterval(async () => {
+        if (checking) return;
+        checking = true;
+        await readState();
+        checking = false;
+      }, 4000);
+      return () => window.clearInterval(timer);
+    }
+    if (!activity.syncing && activity.progress) {
+      const timer = window.setTimeout(() => receive(null), 2000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [activity, connected, ownerSyncing, port, readState, receive]);
+
+  return {
+    syncing: ownerSyncing || activity.syncing,
+    syncProgress: activity.progress,
+    clearProgress: () => receive(null),
+    cancellation,
+  };
+}
+
 export function ByosSyncSheet(props: Props) {
   const {
     action,
@@ -1364,7 +1759,8 @@ export function ByosSyncSheet(props: Props) {
     onClose,
     isDark,
   } = props;
-  const port = getClientPort();
+  const port: CloudPort = getClientPort();
+  const network = useNetworkPrefs(port);
   // Some hosts publish the new status later, or only handle full syncs.
   const [updated, setUpdated] = useState<{ source: Props["byos"]; status: ByosStatus } | null>(
     null,
@@ -1383,10 +1779,14 @@ export function ByosSyncSheet(props: Props) {
   const [disconnect, setDisconnect] = useState(false);
   const [tab, setTab] = useState<SyncTab>("policy");
   const [bookView, setBookView] = useState<BookView>({ query: "", filter: "all" });
-  const [syncProgress, setSyncProgress] = useState<ByosSyncProgress | null>(null);
+  const { syncing, syncProgress, clearProgress, cancellation } = useSyncActivity(
+    port,
+    byos.connected,
+    props.syncing,
+    props.externalProgress,
+  );
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState("");
-  const cancellation = useRef<{ cancelled: boolean } | null>(null);
   const auto = useAutoSync({ ...props, byos });
   const conflicts = (Array.isArray(byos.conflicts) ? byos.conflicts : []).filter(
     (item): item is SyncConflictItem => Boolean(item && typeof item === "object"),
@@ -1417,38 +1817,36 @@ export function ByosSyncSheet(props: Props) {
     () => inventory?.books.filter((item) => bookFilter(item) === "attention").length ?? 0,
     [inventory],
   );
-  const syncing =
-    props.syncing ||
-    Boolean(
-      syncProgress &&
-      syncProgress.phase !== "completed" &&
-      syncProgress.phase !== "cancelled" &&
-      syncProgress.phase !== "auditing" &&
-      syncProgress.phase !== "pruning",
-    );
-  const busy = action.busy || syncing || records.operation !== null;
+  const managing = ["auditing", "pruning", "deleting"].includes(syncProgress?.phase ?? "");
+  const busy = action.busy || syncing || records.operation !== null || network.saving;
   const bookBusy = busy || content.loading || !!content.error;
 
+  // The original drawer's completion handlers cannot update this drawer's lists.
+  const wasRunning = useRef(syncing);
+  const { refresh: refreshInventory } = content;
+  const { refresh: refreshHistory, audit } = records;
   useEffect(() => {
-    if (!isTauriRuntime() || byos.available === false) return;
-    return port.onByosSyncProgress?.((progress) => {
-      if (progress.phase === "cancelled" && cancellation.current) {
-        cancellation.current.cancelled = true;
-      }
-      setSyncProgress(progress);
-    });
-  }, [port, byos.available]);
+    if (wasRunning.current && !syncing && ready) {
+      void refreshInventory();
+      if (tab === "storage" || audit) void refreshHistory(true);
+    }
+    wasRunning.current = syncing;
+  }, [syncing, ready, tab, audit, refreshInventory, refreshHistory]);
 
-  useEffect(() => {
-    // The owner can settle while the sheet is closed and reopened mid-transfer.
-    if (!props.syncing) setSyncProgress(null);
-  }, [props.syncing]);
+  function finishLocalWork() {
+    // Work started here already updates its own inventory or audit.
+    wasRunning.current = false;
+    clearProgress();
+  }
 
-  useEffect(() => {
-    if (!syncProgress || syncing || records.operation) return;
-    const timer = window.setTimeout(() => setSyncProgress(null), 2000);
-    return () => window.clearTimeout(timer);
-  }, [syncProgress, syncing, records.operation]);
+  async function manageSpace(kind: "audit" | "prune") {
+    if (busy) return;
+    try {
+      await records.manageSpace(kind);
+    } finally {
+      finishLocalWork();
+    }
+  }
 
   async function cancelSync() {
     if (!syncing || cancellation.current || !port.cancelByosSync) return;
@@ -1520,7 +1918,8 @@ export function ByosSyncSheet(props: Props) {
     if (!ready || busy || (item && (!port.syncByosBook || bookBusy))) return;
     let wasCancelled = false;
     props.setDriveExchange(null);
-    await action.run(
+    await runCloudAction(
+      action,
       "正在同步…",
       (latest: ByosStatus | void) => {
         if (wasCancelled) return { state: "neutral", message: "已取消同步。" };
@@ -1537,7 +1936,7 @@ export function ByosSyncSheet(props: Props) {
       },
       "同步失败，请检查网络和云盘配置后重试。",
       async () => {
-        setSyncProgress(null);
+        clearProgress();
         setSyncing(true);
         try {
           if (item) {
@@ -1558,7 +1957,7 @@ export function ByosSyncSheet(props: Props) {
           setCancelling(false);
           setCancelError("");
           setSyncing(false);
-          setSyncProgress(null);
+          finishLocalWork();
           if (!item || wasCancelled) void content.refresh();
           void records.refresh();
         }
@@ -1587,7 +1986,8 @@ export function ByosSyncSheet(props: Props) {
   ) {
     if (!ready || bookBusy) return false;
     const deleting = kind === "delete_cloud";
-    return action.run(
+    return runCloudAction(
+      action,
       deleting ? "正在清除云端原书…" : "正在更新原书设置…",
       deleting ? "已清除云端原书，本机书籍已保留。" : "已更新原书设置。",
       deleting ? "清除未完成，请刷新清单后重试。" : "未能更新原书设置，请重试。",
@@ -1599,6 +1999,8 @@ export function ByosSyncSheet(props: Props) {
         } catch (error) {
           void content.refresh();
           throw error;
+        } finally {
+          if (deleting) finishLocalWork();
         }
       },
     );
@@ -1728,7 +2130,7 @@ export function ByosSyncSheet(props: Props) {
               progress={syncProgress}
               syncing={syncing && syncProgress?.phase !== "cancelled"}
               cancelling={cancelling && syncProgress?.phase !== "cancelled"}
-              {...(port.cancelByosSync && { onCancel: () => void cancelSync() })}
+              {...(port.cancelByosSync && !managing && { onCancel: () => void cancelSync() })}
             />
           )}
           {cancelError && (
@@ -1804,6 +2206,8 @@ export function ByosSyncSheet(props: Props) {
                 {tab === "policy" && (
                   <SyncPolicySettings
                     policy={policy}
+                    network={network}
+                    networkDisabled={busy}
                     autoOnLaunch={props.autoSyncOnLaunch ?? byos.autoSyncOnLaunch ?? auto.checked}
                     disabled={bookBusy || !inventory || auto.pending}
                     onUpdate={updatePolicy}
@@ -1813,6 +2217,8 @@ export function ByosSyncSheet(props: Props) {
                   (inventory ? (
                     <BookManager
                       inventory={inventory}
+                      attentionCount={attentionCount}
+                      onRetry={() => void sync()}
                       view={bookView}
                       onViewChange={setBookView}
                       busy={bookBusy}
@@ -1839,16 +2245,12 @@ export function ByosSyncSheet(props: Props) {
                   <div className="flex min-w-0 flex-col gap-5">
                     <CloudStoragePanel
                       audit={records.audit}
-                      auditing={records.operation === "audit"}
-                      pruning={records.operation === "prune"}
+                      auditing={records.operation === "audit" || syncProgress?.phase === "auditing"}
+                      pruning={records.operation === "prune" || syncProgress?.phase === "pruning"}
                       busy={busy}
                       error={records.error}
-                      onAudit={() => {
-                        if (!busy) void records.manageSpace("audit");
-                      }}
-                      onPrune={() => {
-                        if (!busy) void records.manageSpace("prune");
-                      }}
+                      onAudit={() => void manageSpace("audit")}
+                      onPrune={() => void manageSpace("prune")}
                     />
                     {records.historyError && (
                       <p className="profile-status" role="alert" data-state="error">

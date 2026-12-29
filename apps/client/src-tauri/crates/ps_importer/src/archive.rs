@@ -351,6 +351,13 @@ fn image_links<'a>(body: roxmltree::Node<'a, '_>) -> impl Iterator<Item = &'a st
         })
 }
 
+fn validate_raster_header(bytes: &[u8], declared: Option<image::ImageFormat>) -> bool {
+    ps_reader_host::validate_image(bytes).is_ok_and(|info| {
+        declared
+            .is_none_or(|expected| image::ImageFormat::from_mime_type(info.mime) == Some(expected))
+    })
+}
+
 #[derive(Default)]
 struct Rasters<'a> {
     declared: HashMap<&'a str, image::ImageFormat>,
@@ -390,18 +397,14 @@ impl<'a> Rasters<'a> {
         raster(key) || self.declared.contains_key(key)
     }
 
-    fn decode(&self, key: &str, bytes: Vec<u8>) -> Result<image::DynamicImage> {
-        decode_raster_as(bytes, self.declared.get(key).copied())
-    }
-
-    // Validate before creating an image slot. Cache failures as well as
-    // successes so repeated references do not repeatedly decode the picture.
+    // Cache both outcomes. Only cover selection needs the decoded pixels.
     fn readable(&mut self, z: &mut ZipArchive<&mut File>, key: &'a str) -> bool {
         if let Some(&valid) = self.readable.get(key) {
             return valid;
         }
-        let valid =
-            self.candidate(key) && read(z, key).is_ok_and(|bytes| self.decode(key, bytes).is_ok());
+        let valid = self.candidate(key)
+            && read(z, key)
+                .is_ok_and(|bytes| validate_raster_header(&bytes, self.declared.get(key).copied()));
         self.readable.insert(key, valid);
         valid
     }
@@ -424,7 +427,8 @@ fn find_cover<'a>(
             let Ok(bytes) = read(z, key) else { continue };
             let mut repaired = String::new();
             if rasters.candidate(key) {
-                if let Ok(img) = rasters.decode(key, bytes).and_then(check_cover) {
+                let declared = rasters.declared.get(key).copied();
+                if let Ok(img) = decode_raster_as(bytes, declared).and_then(check_cover) {
                     return Some(img);
                 }
             } else if depth < 2 && image::guess_format(&bytes).is_err() {
@@ -541,7 +545,7 @@ fn package_paths<'a>(
 }
 
 pub(super) fn parse(file: &mut File, sink: &mut Sink, mode: Import) -> Result<Meta> {
-    let mut z = ZipArchive::new(file)?;
+    let mut z = ZipArchive::new(file).context("import_corrupt_archive")?;
     let mut names = checked_names(&mut z)?;
     let mut meta = Meta::default();
     if mode == Import::Pages {
@@ -565,7 +569,7 @@ pub(super) fn parse(file: &mut File, sink: &mut Sink, mode: Import) -> Result<Me
             }
             sink.chapter(&n, &n, "", &[], true)?;
         }
-        ensure!(sink.n > 0, "no readable pages");
+        ensure!(sink.n > 0, "import_no_readable_content (no readable pages)");
         return Ok(meta);
     }
     let entries = Entries::new(names.iter().map(String::as_str))?;
@@ -583,7 +587,7 @@ pub(super) fn parse(file: &mut File, sink: &mut Sink, mode: Import) -> Result<Me
             return Ok(meta);
         }
     }
-    bail!("no readable EPUB package")
+    bail!("import_no_readable_content (no readable EPUB package)")
 }
 
 fn parse_package<'a>(
@@ -1086,7 +1090,7 @@ fn original_illustrated_source(p: &Partition, book: &str, file: &mut File) -> Re
 pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<()> {
     ensure!(p.scope == "device" && file.metadata()?.len() <= MAX);
     let original = original_illustrated_source(p, book, file)?;
-    let mut z = ZipArchive::new(file)?;
+    let mut z = ZipArchive::new(file).context("import_corrupt_archive")?;
     let names = checked_names(&mut z)?;
     let entries = Entries::new(names.iter().map(String::as_str))?;
     let documents: HashSet<_> = names

@@ -1,7 +1,8 @@
 //! Drive's drive.file namespace is flat. The complete BYOS path is the file name.
 use super::{
-    Cloud, CloudObjectMissing, GoogleDrive, MAX_SEGMENT, read_cloud_response,
-    safe_cloud_path as safe, send_cloud_request,
+    Cloud, CloudObjectMissing, GoogleDrive, MAX_SEGMENT, NetworkConfig, apply_network_config,
+    default_network_config, proxy_failure, read_cloud_response, safe_cloud_path as safe,
+    send_cloud_request,
 };
 use anyhow::{Context, Result, ensure};
 use reqwest::{
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Mutex, PoisonError, RwLock},
-    time::Duration,
+    time::Instant,
 };
 
 const API: &str = "https://www.googleapis.com/drive/v3";
@@ -192,8 +193,16 @@ pub struct GoogleDriveRemote {
 impl GoogleDriveRemote {
     /// The optional callback supplies a new access token for the same account.
     pub fn new(access_token: String, refresher: Option<Refresher>) -> Result<Self> {
+        Self::new_with_network(access_token, refresher, default_network_config())
+    }
+
+    pub fn new_with_network(
+        access_token: String,
+        refresher: Option<Refresher>,
+        config: impl std::borrow::Borrow<NetworkConfig>,
+    ) -> Result<Self> {
         Self::build(
-            Client::builder().https_only(true),
+            apply_network_config(Client::builder().https_only(true), config.borrow())?,
             API.into(),
             UPLOAD.into(),
             access_token,
@@ -204,7 +213,7 @@ impl GoogleDriveRemote {
     #[cfg(test)]
     pub fn loopback(port: u16, access_token: String, refresher: Option<Refresher>) -> Result<Self> {
         Self::build(
-            Client::builder().no_proxy(),
+            apply_network_config(Client::builder().no_proxy(), &NetworkConfig::default())?,
             format!("http://127.0.0.1:{port}/drive/v3"),
             format!("http://127.0.0.1:{port}/upload/drive/v3"),
             access_token,
@@ -226,8 +235,8 @@ impl GoogleDriveRemote {
         Ok(Self {
             client: client
                 .redirect(Policy::none())
-                .timeout(Duration::from_secs(45))
-                .build()?,
+                .build()
+                .map_err(reqwest::Error::without_url)?,
             api,
             upload,
             access_token: RwLock::new(access_token),
@@ -238,12 +247,13 @@ impl GoogleDriveRemote {
         })
     }
 
-    fn send(&self, request: RequestBuilder, read: bool) -> Result<Response> {
+    fn send(&self, request: RequestBuilder, idempotent: bool) -> Result<Response> {
         let token = self.access_token.read().map_err(poisoned)?.clone();
         // All bodies are bounded byte buffers. Keep the unauthenticated builder
         // for one replay so the old Authorization header cannot be appended.
-        let send =
-            |req: RequestBuilder, token: &str| send_cloud_request(req.bearer_auth(token), read);
+        let send = |req: RequestBuilder, token: &str| {
+            send_cloud_request(req.bearer_auth(token), idempotent)
+        };
         let Some(refresh) = &self.refresher else {
             return send(request, &token);
         };
@@ -271,7 +281,14 @@ impl GoogleDriveRemote {
     }
 
     fn json<T: DeserializeOwned>(&self, request: RequestBuilder, read: bool) -> Result<T> {
-        let bytes = read_cloud_response(self.send(request, read)?, MAX_JSON)?;
+        let response = self.send(request, read)?;
+        // Keep the proxy status typed for the probe, including root-folder requests.
+        if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            response
+                .error_for_status_ref()
+                .map_err(reqwest::Error::without_url)?;
+        }
+        let bytes = read_cloud_response(response, MAX_JSON)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -355,6 +372,15 @@ impl GoogleDriveRemote {
     }
 
     pub fn test_connection(&self) -> Result<DriveAccountInfo> {
+        let started = Instant::now();
+        self.probe()
+            .map_err(|error| match proxy_failure(started, None, Some(&error)) {
+                Some(failure) => failure.into(),
+                None => error,
+            })
+    }
+
+    fn probe(&self) -> Result<DriveAccountInfo> {
         let about: About = self.json(
             self.client
                 .get(format!("{}/about", self.api))
@@ -480,10 +506,8 @@ impl Cloud for GoogleDriveRemote {
         })?;
         self.ids.write().map_err(poisoned)?.remove(key);
         for id in ids {
-            let response = self.send(
-                self.client.delete(format!("{}/files/{id}", self.api)),
-                false,
-            )?;
+            let response =
+                self.send(self.client.delete(format!("{}/files/{id}", self.api)), true)?;
             ensure!(
                 response.status().is_success() || response.status() == StatusCode::NOT_FOUND,
                 "Drive delete failed: {}",

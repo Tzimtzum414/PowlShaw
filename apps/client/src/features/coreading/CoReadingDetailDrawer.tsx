@@ -178,6 +178,10 @@ function BookDetail({
   const [confirmWithdraw, setConfirmWithdraw] = useState(false);
   const [withdrawing, setWithdrawing] = useState(false);
   const [withdrawError, setWithdrawError] = useState("");
+  const withdrawInFlight = useRef(false);
+  const withdrawTrigger = useRef<HTMLButtonElement>(null);
+  const withdrawCancel = useRef<HTMLButtonElement>(null);
+  const withdrawDescriptionId = useId();
   const drawerContent = useRef<HTMLDivElement>(null);
   const composeButton = useRef<HTMLButtonElement>(null);
   const returnPoint = useRef<{ scrollTop: number; essayId: string | null } | null>(null);
@@ -194,6 +198,35 @@ function BookDetail({
   );
   const view =
     session.result.state === "ready" ? { ...appView, session: session.result.data } : appView;
+
+  function cancelWithdrawal() {
+    setConfirmWithdraw(false);
+    setWithdrawError("");
+    requestAnimationFrame(() => withdrawTrigger.current?.focus());
+  }
+
+  useLayoutEffect(() => {
+    if (withdrawError) withdrawCancel.current?.focus();
+  }, [withdrawError]);
+
+  async function withdrawBook() {
+    if (!confirmWithdraw || withdrawInFlight.current || !book.canWithdraw || !view.onWithdrawBook)
+      return;
+    withdrawInFlight.current = true;
+    setWithdrawing(true);
+    setWithdrawError("");
+    try {
+      // A late response must not close a newly opened book's drawer.
+      await view.onWithdrawBook(book.id);
+      if (drawerContent.current) onClose();
+    } catch {
+      if (withdrawCancel.current) setWithdrawError("撤下失败，请稍后重试。");
+    } finally {
+      withdrawInFlight.current = false;
+      setWithdrawing(false);
+    }
+  }
+
   // BookDetail is keyed by book and account. Keep this request alive across tabs
   // so the contents and progress views share the same reader counts.
   const matrixEnabled = view.isLoggedIn && view.session?.authenticated !== false && book.enrolled;
@@ -261,7 +294,7 @@ function BookDetail({
     openChild({ mode: "compose", essay: mine ?? null });
   }
   const closeChild = () => setOverlay(null);
-  useBackHandler(!overlay, onClose);
+  useBackHandler(!overlay, confirmWithdraw && !withdrawing ? cancelWithdrawal : onClose);
   return (
     <>
       <WarmDrawer
@@ -272,7 +305,22 @@ function BookDetail({
         mobileHeight="browse"
         maxHeightClass="max-h-[88dvh]"
       >
-        <div ref={drawerContent} className="space-y-5 pb-3">
+        <div
+          ref={drawerContent}
+          className="space-y-5 pb-3"
+          onKeyDownCapture={(event) => {
+            if (
+              event.key !== "Escape" ||
+              event.nativeEvent.isComposing ||
+              !confirmWithdraw ||
+              withdrawInFlight.current
+            )
+              return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) cancelWithdrawal();
+          }}
+        >
           <div className="border-b border-[var(--border-hair)]">
             <SlidingSegmentedControl
               ariaLabel="共读详情"
@@ -295,8 +343,13 @@ function BookDetail({
                   value === "contents" ||
                   value === "matrix" ||
                   value === "essays"
-                )
+                ) {
+                  if (value !== "overview") {
+                    setConfirmWithdraw(false);
+                    setWithdrawError("");
+                  }
                   setSection(value);
+                }
               }}
             />
           </div>
@@ -358,56 +411,60 @@ function BookDetail({
                 {book.canWithdraw && view.onWithdrawBook && (
                   <section className="border-t border-[var(--border-hair)] pt-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <span className="ps-ui-label text-[12.5px] text-[var(--ink-muted)]">
-                        {confirmWithdraw
-                          ? "撤下后大厅不再公开展示，已报名成员仍可照常阅读与查看笔记。"
-                          : "你可以随时撤下自己发起的共读书目。"}
-                      </span>
-                      <div className="flex items-center gap-2">
-                        {confirmWithdraw ? (
-                          <>
+                      {confirmWithdraw ? (
+                        <>
+                          <div
+                            id={withdrawDescriptionId}
+                            className="ps-ui-label flex w-full flex-col gap-2 text-[14px] leading-relaxed text-[var(--ink-primary)]"
+                          >
+                            <p className="m-0">
+                              撤下后将从共读大厅隐藏本书并停止新成员报名，已报名的书友仍可继续阅读与讨论，不会清空他人的本地内容。
+                            </p>
+                            {book.offlineCached && (
+                              <p className="m-0 text-[var(--ink-secondary)]">
+                                撤下大厅书目不会自动清除你本机的离线文件，如需释放空间可在书架中选择「清除离线内容」。
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
                             <button
+                              ref={withdrawCancel}
                               type="button"
+                              autoFocus
+                              aria-describedby={withdrawDescriptionId}
                               disabled={withdrawing}
-                              className="ps-cta ps-cta--quiet ps-cta--compact"
-                              onClick={() => {
-                                setConfirmWithdraw(false);
-                                setWithdrawError("");
-                              }}
+                              className="ps-cta min-h-[44px] min-w-[44px] grow whitespace-nowrap"
+                              onClick={cancelWithdrawal}
                             >
                               取消
                             </button>
                             <button
                               type="button"
+                              aria-describedby={withdrawDescriptionId}
                               disabled={withdrawing}
-                              className="ps-cta ps-cta--compact text-[var(--accent-vermilion-ink)]"
-                              onClick={async () => {
-                                if (withdrawing || !view.onWithdrawBook) return;
-                                setWithdrawing(true);
-                                setWithdrawError("");
-                                try {
-                                  await view.onWithdrawBook(book.id);
-                                  onClose();
-                                } catch {
-                                  setWithdrawError("撤下失败，请稍后重试。");
-                                } finally {
-                                  setWithdrawing(false);
-                                }
-                              }}
+                              className="ps-cta ps-cta--quiet min-h-[44px] min-w-[44px] grow whitespace-nowrap text-[var(--accent-vermilion-ink)]"
+                              onClick={withdrawBook}
                             >
                               {withdrawing ? "正在撤下…" : "确认撤下"}
                             </button>
-                          </>
-                        ) : (
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <span className="ps-ui-label text-[12.5px] text-[var(--ink-muted)]">
+                            你可以随时撤下自己发起的共读书目。
+                          </span>
                           <button
+                            ref={withdrawTrigger}
                             type="button"
-                            className="ps-cta ps-cta--quiet ps-cta--compact text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)]"
+                            disabled={withdrawing}
+                            className="ps-cta ps-cta--quiet min-h-[44px] min-w-[44px] text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)]"
                             onClick={() => setConfirmWithdraw(true)}
                           >
                             撤下本书
                           </button>
-                        )}
-                      </div>
+                        </>
+                      )}
                     </div>
                     <Feedback error={withdrawError} />
                   </section>

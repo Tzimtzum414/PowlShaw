@@ -11,7 +11,7 @@ export type BookActionHandlers = Readonly<{
   onRelink: () => void;
   onToggleFinished: () => void;
   onResetProgress: () => void;
-  onRemove: () => Promise<void>;
+  onRemove: () => void | Promise<void>;
   removeBusy: boolean;
 }>;
 
@@ -57,7 +57,7 @@ function CoReadingLaunchButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="ps-bracket-btn ps-bracket-btn--row w-full min-w-0"
+      className="ps-bracket-btn ps-bracket-btn--row min-h-[44px] w-full min-w-[44px]"
     >
       <Icon name="book-marked" size={16} className="shrink-0" />
       <span className="min-w-0">
@@ -73,13 +73,21 @@ function CoReadingLaunchButton({
 function ActionRow({
   label,
   onClick,
+  destructive = false,
 }: Readonly<{
   label: string;
   onClick: () => void;
+  destructive?: boolean;
 }>) {
   return (
     <button type="button" onClick={onClick} {...rowProps}>
-      {label}
+      {destructive ? (
+        <span className="text-[var(--ink-secondary)] group-hover/book-action:text-[var(--accent-vermilion-ink)]">
+          {label}
+        </span>
+      ) : (
+        label
+      )}
     </button>
   );
 }
@@ -174,23 +182,16 @@ export function BookActions({
           {progressLabel ?? "更新离线内容"}
         </AsyncActionButton>
       )}
-      {book.storageMode === "link" && book.bindingStatus !== "ready" && (
+      {!coreading && (book.bindingStatus !== "ready" || book.localFileReleased) && (
         <ActionRow label="重新关联文件" onClick={onRelink} />
       )}
       <ActionRow label={book.isFinished ? "标记未读完" : "标记已读完"} onClick={onToggleFinished} />
       <ActionRow label="重置进度" onClick={onResetProgress} />
-      <AsyncActionButton
-        action={onRemove}
-        disabled={removeBusy}
-        pendingLabel={coreading ? "清除中…" : "移除中…"}
-        doneLabel={coreading ? "已清除" : "已移除"}
-        errorLabel={coreading ? "清除失败，重试" : "移除失败，重试"}
-        {...rowProps}
-      >
-        <span className="text-[var(--ink-secondary)] group-hover/book-action:text-[var(--accent-vermilion-ink)]">
-          {coreading ? "清除离线内容" : "从书架移除"}
-        </span>
-      </AsyncActionButton>
+      <ActionRow
+        label={coreading ? "清除离线内容…" : "从书架移除…"}
+        onClick={onRemove}
+        destructive
+      />
       {showCoReadingFormatHint ? (
         <p className="ps-ui-label m-0 px-3 pt-2.5 pb-1 text-[12px] leading-relaxed text-[var(--ink-muted)]">
           当前格式不支持发起共读

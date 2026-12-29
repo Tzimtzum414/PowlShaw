@@ -163,6 +163,26 @@ function submitterAttribution(label?: string | null): string {
   return clean ? `由 @${clean} 发起` : "";
 }
 
+function BookStatus({ book, shelf }: { book: CoReadingBookSummary; shelf: ShelfBook | undefined }) {
+  // BookMetadata already labels enrolled books with a ready local copy.
+  const offlineInMetadata = book.enrolled && shelf?.origin === "coreading" && shelf.offlineReady;
+  return (
+    <>
+      {book.enrolled ? (
+        <span className={readingTag}>已加入</span>
+      ) : book.status !== "concluded" ? (
+        <span className={readingTag}>{book.isRecruiting ? "招募中" : "报名中"}</span>
+      ) : null}
+      {book.offlineCached && !offlineInMetadata && (
+        <span className="ps-ui-label inline-flex shrink-0 items-center gap-1 text-[12px] whitespace-nowrap text-[var(--ink-secondary)]">
+          <Icon name="check-circle" size={15} />
+          已离线
+        </span>
+      )}
+    </>
+  );
+}
+
 function ActiveBookCard({
   book,
   shelf,
@@ -189,15 +209,13 @@ function ActiveBookCard({
         <div className="flex flex-1 items-start gap-4 sm:gap-5">
           <CoReadingCover book={book} {...(shelf ? { shelf } : {})} eager={eager} />
           <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+            <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
               {book.editionNo && (
                 <span className="ps-tabular text-[12px] text-[var(--ink-muted)]">
                   {book.editionNo}
                 </span>
               )}
-              <span className={readingTag}>
-                {book.enrolled ? "进行中" : book.isRecruiting ? "招募中" : "报名中"}
-              </span>
+              <BookStatus book={book} shelf={shelf} />
               {book.presentation === "comic" ? (
                 <span className="ps-ui-label rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-1.5 py-0.5 text-[12px] text-[var(--ink-secondary)]">
                   漫画
@@ -324,6 +342,7 @@ function PastBookRow({
             ) : null}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <BookStatus book={book} shelf={shelf} />
             <BookMetadata book={book} shelf={shelf} />
             {submitterAttribution(book.submittedByLabel) ? (
               <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">

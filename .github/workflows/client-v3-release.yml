@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 3.3.0)"
+        description: "Release version without leading v (e.g. 3.4.0)"
         required: false
-        default: "3.3.0"
+        default: "3.4.0"
       source_ref:
-        description: "Optional existing release tag to backfill (e.g. app-v3.3.0); defaults to current ref"
+        description: "Optional existing release tag to backfill (e.g. app-v3.4.0); defaults to current ref"
         required: false
         default: ""
       platform:
@@ -32,8 +32,8 @@ on:
         options:
           - auto
           - macos-15
-          - macos-26-intel
           - macos-15-intel
+          - macos-26-intel
           - macos-26
           - macos-latest
         default: auto
@@ -106,7 +106,7 @@ jobs:
             TAG="app-v${VERSION}"
           fi
           case "${MACOS_RUNNER}" in
-            auto|macos-15|macos-26-intel|macos-15-intel|macos-26|macos-latest) ;;
+            auto|macos-15|macos-15-intel|macos-26-intel|macos-26|macos-latest) ;;
             *) echo "::error::Invalid macos_runner: ${MACOS_RUNNER}" >&2; exit 1 ;;
           esac
           if [[ ! "$VERSION" =~ ^3\.[0-9]+\.[0-9]+$ ]]; then
@@ -416,6 +416,8 @@ jobs:
           path: ${{ runner.temp }}/win-out/*
           if-no-files-found: error
 
+  # A queue timeout can leave the result cancelled or skipped and the marker empty.
+  # Both Apple chains stop at the first success or runner that started work.
   build-macos:
     needs: [prepare, gates]
     if: needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos'
@@ -430,49 +432,55 @@ jobs:
   build-macos-fallback-1:
     needs: [prepare, gates, build-macos]
     if: >-
-      always() && !cancelled() &&
+      always() &&
       needs.prepare.result == 'success' &&
       needs.gates.result == 'success' &&
       (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos') &&
       needs.prepare.outputs.macos_runner == 'auto' &&
       needs.build-macos.outputs.acquired != 'true' &&
-      (needs.build-macos.result == 'cancelled' || needs.build-macos.result == 'failure')
-    uses: ./.github/workflows/_client-v3-apple-build.yml
-    with:
-      target_os: macos
-      runner: macos-26-intel
-      version: ${{ needs.prepare.outputs.version }}
-      source_sha: ${{ needs.prepare.outputs.source_sha }}
-      artifact_name: powlshaw-v3-macos-fb1
-
-  build-macos-fallback-2:
-    needs: [prepare, gates, build-macos-fallback-1]
-    if: >-
-      always() && !cancelled() &&
-      needs.prepare.result == 'success' &&
-      needs.gates.result == 'success' &&
-      (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos') &&
-      needs.prepare.outputs.macos_runner == 'auto' &&
-      needs.build-macos-fallback-1.outputs.acquired != 'true' &&
-      (needs.build-macos-fallback-1.result == 'cancelled' || needs.build-macos-fallback-1.result == 'failure')
+      needs.build-macos.result != 'success'
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: macos
       runner: macos-15-intel
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
-      artifact_name: powlshaw-v3-macos-fb2
+      artifact_name: powlshaw-v3-macos-fb1
 
-  build-macos-fallback-3:
-    needs: [prepare, gates, build-macos-fallback-2]
+  build-macos-fallback-2:
+    needs: [prepare, gates, build-macos, build-macos-fallback-1]
     if: >-
-      always() && !cancelled() &&
+      always() &&
       needs.prepare.result == 'success' &&
       needs.gates.result == 'success' &&
       (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos') &&
       needs.prepare.outputs.macos_runner == 'auto' &&
+      needs.build-macos.outputs.acquired != 'true' &&
+      needs.build-macos.result != 'success' &&
+      needs.build-macos-fallback-1.outputs.acquired != 'true' &&
+      needs.build-macos-fallback-1.result != 'success'
+    uses: ./.github/workflows/_client-v3-apple-build.yml
+    with:
+      target_os: macos
+      runner: macos-26-intel
+      version: ${{ needs.prepare.outputs.version }}
+      source_sha: ${{ needs.prepare.outputs.source_sha }}
+      artifact_name: powlshaw-v3-macos-fb2
+
+  build-macos-fallback-3:
+    needs: [prepare, gates, build-macos, build-macos-fallback-1, build-macos-fallback-2]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.gates.result == 'success' &&
+      (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos') &&
+      needs.prepare.outputs.macos_runner == 'auto' &&
+      needs.build-macos.outputs.acquired != 'true' &&
+      needs.build-macos.result != 'success' &&
+      needs.build-macos-fallback-1.outputs.acquired != 'true' &&
+      needs.build-macos-fallback-1.result != 'success' &&
       needs.build-macos-fallback-2.outputs.acquired != 'true' &&
-      (needs.build-macos-fallback-2.result == 'cancelled' || needs.build-macos-fallback-2.result == 'failure')
+      needs.build-macos-fallback-2.result != 'success'
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: macos
@@ -543,49 +551,55 @@ jobs:
   build-ios-fallback-1:
     needs: [prepare, gates, build-ios]
     if: >-
-      always() && !cancelled() &&
+      always() &&
       needs.prepare.result == 'success' &&
       needs.gates.result == 'success' &&
       (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'ios') &&
       needs.prepare.outputs.macos_runner == 'auto' &&
       needs.build-ios.outputs.acquired != 'true' &&
-      (needs.build-ios.result == 'cancelled' || needs.build-ios.result == 'failure')
-    uses: ./.github/workflows/_client-v3-apple-build.yml
-    with:
-      target_os: ios
-      runner: macos-26-intel
-      version: ${{ needs.prepare.outputs.version }}
-      source_sha: ${{ needs.prepare.outputs.source_sha }}
-      artifact_name: powlshaw-v3-ios-fb1
-
-  build-ios-fallback-2:
-    needs: [prepare, gates, build-ios-fallback-1]
-    if: >-
-      always() && !cancelled() &&
-      needs.prepare.result == 'success' &&
-      needs.gates.result == 'success' &&
-      (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'ios') &&
-      needs.prepare.outputs.macos_runner == 'auto' &&
-      needs.build-ios-fallback-1.outputs.acquired != 'true' &&
-      (needs.build-ios-fallback-1.result == 'cancelled' || needs.build-ios-fallback-1.result == 'failure')
+      needs.build-ios.result != 'success'
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: ios
       runner: macos-15-intel
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
-      artifact_name: powlshaw-v3-ios-fb2
+      artifact_name: powlshaw-v3-ios-fb1
 
-  build-ios-fallback-3:
-    needs: [prepare, gates, build-ios-fallback-2]
+  build-ios-fallback-2:
+    needs: [prepare, gates, build-ios, build-ios-fallback-1]
     if: >-
-      always() && !cancelled() &&
+      always() &&
       needs.prepare.result == 'success' &&
       needs.gates.result == 'success' &&
       (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'ios') &&
       needs.prepare.outputs.macos_runner == 'auto' &&
+      needs.build-ios.outputs.acquired != 'true' &&
+      needs.build-ios.result != 'success' &&
+      needs.build-ios-fallback-1.outputs.acquired != 'true' &&
+      needs.build-ios-fallback-1.result != 'success'
+    uses: ./.github/workflows/_client-v3-apple-build.yml
+    with:
+      target_os: ios
+      runner: macos-26-intel
+      version: ${{ needs.prepare.outputs.version }}
+      source_sha: ${{ needs.prepare.outputs.source_sha }}
+      artifact_name: powlshaw-v3-ios-fb2
+
+  build-ios-fallback-3:
+    needs: [prepare, gates, build-ios, build-ios-fallback-1, build-ios-fallback-2]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.gates.result == 'success' &&
+      (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'ios') &&
+      needs.prepare.outputs.macos_runner == 'auto' &&
+      needs.build-ios.outputs.acquired != 'true' &&
+      needs.build-ios.result != 'success' &&
+      needs.build-ios-fallback-1.outputs.acquired != 'true' &&
+      needs.build-ios-fallback-1.result != 'success' &&
       needs.build-ios-fallback-2.outputs.acquired != 'true' &&
-      (needs.build-ios-fallback-2.result == 'cancelled' || needs.build-ios-fallback-2.result == 'failure')
+      needs.build-ios-fallback-2.result != 'success'
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: ios
@@ -687,10 +701,11 @@ jobs:
     permissions:
       contents: write
     if: >-
-      always() && !cancelled() &&
+      always() &&
       needs.prepare.result == 'success' &&
       needs.gates.result == 'success' &&
       needs.prepare.outputs.should_release == 'true' &&
+      (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos') &&
       (
         needs.build-macos.result == 'success' ||
         needs.build-macos-fallback-1.result == 'success' ||
@@ -767,10 +782,11 @@ jobs:
     permissions:
       contents: write
     if: >-
-      always() && !cancelled() &&
+      always() &&
       needs.prepare.result == 'success' &&
       needs.gates.result == 'success' &&
       needs.prepare.outputs.should_release == 'true' &&
+      (needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'ios') &&
       (
         needs.build-ios.result == 'success' ||
         needs.build-ios-fallback-1.result == 'success' ||

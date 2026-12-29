@@ -1,16 +1,122 @@
+import { useId, useRef, useState } from "react";
 import { isTauriRuntime } from "@/ports/client-port";
+import type { LibraryOpProgress } from "@/ports/types";
+
+const overlayButton =
+  "ps-ui-label min-h-[44px] min-w-[44px] shrink-0 cursor-pointer rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2 text-[13px] text-[var(--ink-primary)] enabled:hover:bg-[var(--bg-whisper)] disabled:cursor-default disabled:text-[var(--ink-secondary)]";
+
+function operationLabel({ phase, completed, total }: LibraryOpProgress) {
+  const count = total > 0 ? `${completed} / ${total}` : completed;
+  switch (phase) {
+    case "scanning":
+      return `正在扫描文件夹…（已发现 ${completed} 本）`;
+    case "importing":
+      return `正在导入 ${count} 本`;
+    case "removing":
+      return `正在移除 ${count} 本…`;
+    case "cancelled":
+      return `已取消，已处理 ${completed} 本`;
+    case "done":
+      return `已完成，共处理 ${completed} 本`;
+  }
+}
+
+function CancelOperation({ onCancel }: Readonly<{ onCancel: () => void }>) {
+  const requested = useRef(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  async function cancel() {
+    if (requested.current) return;
+    requested.current = true;
+    setCancelling(true);
+    setFailed(false);
+    try {
+      // A successful request stays disabled until the operation finishes or is replaced.
+      await onCancel();
+    } catch {
+      requested.current = false;
+      setCancelling(false);
+      setFailed(true);
+    }
+  }
+
+  return (
+    <div className="max-w-[45%] shrink-0 text-center [overflow-wrap:anywhere]">
+      <button
+        type="button"
+        className={overlayButton}
+        aria-live="polite"
+        disabled={cancelling}
+        onClick={cancel}
+      >
+        {cancelling ? "正在取消…" : "取消"}
+      </button>
+      {failed && <div role="alert">取消失败，请重试</div>}
+    </div>
+  );
+}
+
+function DropReport({ notice, onDismiss }: Readonly<{ notice: string; onDismiss: () => void }>) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const [summary, ...details] = notice.trim().split(/\r\n?|\n/);
+  const collapsible = details.length > 2;
+  return (
+    <div className="ps-ui-label min-w-0 text-[13px] text-[var(--ink-primary)] [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center gap-x-1">
+        <span role="status" className="min-w-[8ch] flex-1 font-medium [overflow-wrap:anywhere]">
+          {summary}
+        </span>
+        {collapsible && (
+          <button
+            type="button"
+            className={overlayButton}
+            aria-controls={detailsId}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? "收起详情" : "查看详情"}
+          </button>
+        )}
+        <button type="button" className={overlayButton} onClick={onDismiss}>
+          关闭
+        </button>
+      </div>
+      {details.length > 0 && (
+        <div
+          id={detailsId}
+          hidden={collapsible && !expanded}
+          tabIndex={0}
+          role="region"
+          aria-label="处理详情"
+          className="max-h-[30dvh] overflow-y-auto overscroll-contain pb-2 leading-relaxed whitespace-pre-line text-[var(--ink-secondary)] [overflow-wrap:anywhere]"
+        >
+          {details.join("\n")}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function BookshelfDropOverlay({
   isDraggingFiles,
   importingNote,
   dropNotice,
+  opProgress,
+  onCancelOp,
   onDismiss,
 }: Readonly<{
   isDraggingFiles: boolean;
   importingNote: string | null;
   dropNotice: string | null;
+  opProgress?: LibraryOpProgress | null;
+  onCancelOp?: () => void;
   onDismiss: () => void;
 }>) {
+  const label = opProgress ? operationLabel(opProgress) : importingNote;
+  const active = opProgress?.phase !== "done" && opProgress?.phase !== "cancelled";
+  const determinate = opProgress && opProgress.phase !== "scanning" && opProgress.total > 0;
   return (
     <>
       {isDraggingFiles ? (
@@ -26,38 +132,43 @@ export function BookshelfDropOverlay({
         </div>
       ) : null}
 
-      {importingNote || dropNotice ? (
-        <div className="fixed inset-x-4 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+10px)] z-50 mx-auto max-w-[460px] rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] px-4 py-1 shadow-[var(--ps-shadow-float)] sm:bottom-[calc(var(--ps-safe-bottom)+1.25rem)]">
-          {importingNote ? (
-            <div
-              role="status"
-              aria-atomic="true"
-              className="ps-ui-label flex min-h-[44px] items-center gap-3 text-[var(--ink-secondary)] [overflow-wrap:anywhere]"
-            >
-              <span
-                aria-hidden="true"
-                className="size-4 shrink-0 rounded-full border-2 border-[var(--border-hair)] border-t-[var(--accent-vermilion)] motion-safe:animate-spin"
-              />
-              {importingNote}
+      {label || dropNotice ? (
+        <div className="fixed inset-x-4 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+10px)] z-50 mx-auto max-h-[min(65dvh,var(--ps-overlay-available))] max-w-[460px] overflow-y-auto overscroll-contain rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] px-4 py-1 shadow-[var(--ps-shadow-float)] sm:bottom-[calc(var(--ps-safe-bottom)+1.25rem)]">
+          {label && (
+            <div className="ps-ui-label flex min-h-[44px] items-center gap-3 py-2 text-[13px] text-[var(--ink-primary)]">
+              <div className="grid min-w-0 flex-1 grid-cols-1 gap-1.5">
+                <span
+                  role="status"
+                  aria-live="polite"
+                  aria-atomic="true"
+                  className="ps-tabular [overflow-wrap:anywhere]"
+                >
+                  {label}
+                </span>
+                {active && opProgress?.currentTitle && (
+                  <span
+                    className="min-w-0 truncate text-[var(--ink-secondary)]"
+                    title={opProgress.currentTitle}
+                  >
+                    {opProgress.currentTitle}
+                  </span>
+                )}
+                {active && (
+                  <div className="ps-op-track">
+                    <progress
+                      aria-label={label}
+                      className="ps-op-progress"
+                      {...(determinate && { value: opProgress.completed, max: opProgress.total })}
+                    />
+                  </div>
+                )}
+              </div>
+              {active && opProgress?.cancellable && onCancelOp && (
+                <CancelOperation key={opProgress.opId ?? opProgress.kind} onCancel={onCancelOp} />
+              )}
             </div>
-          ) : null}
-          {dropNotice ? (
-            <div className="flex items-center gap-2 py-1">
-              <span
-                role="status"
-                className="ps-ui-label max-h-[35dvh] min-w-0 flex-1 overflow-y-auto text-[13px] whitespace-pre-line text-[var(--accent-vermilion-ink)] [overflow-wrap:anywhere]"
-              >
-                {dropNotice}
-              </span>
-              <button
-                type="button"
-                onClick={onDismiss}
-                className="ps-ui-label min-h-[44px] min-w-[44px] shrink-0 cursor-pointer rounded-[5px] border-0 bg-transparent px-2 text-[13px] text-[var(--ink-primary)]"
-              >
-                关闭
-              </button>
-            </div>
-          ) : null}
+          )}
+          {dropNotice && <DropReport key={dropNotice} notice={dropNotice} onDismiss={onDismiss} />}
         </div>
       ) : null}
     </>

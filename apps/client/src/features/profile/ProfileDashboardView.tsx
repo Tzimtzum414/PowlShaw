@@ -22,7 +22,9 @@ import type {
   ByosProviderKind,
   ByosRestoreResult,
   ByosStatus,
+  ByosSyncPhase,
   ByosSyncPolicy,
+  ByosSyncProgress,
   CustomReadingFont,
   FontBatchImportResult,
   DeviceSessionInfo,
@@ -102,6 +104,9 @@ export interface ProfileDashboardViewProps {
     readonly autoSyncOnLaunch?: boolean;
   };
   readonly byosSyncing?: boolean;
+  readonly externalByosSyncing?: boolean;
+  readonly externalByosProgress?: ByosSyncProgress | null;
+  readonly onCancelByosSync?: () => void;
   readonly onByosStatusSync?: (next: ByosStatus) => void;
   readonly storage: StorageUsageBreakdown;
   readonly appLock: AppLockConfig;
@@ -352,12 +357,35 @@ export function newRelease(info?: ProfileUpdateInfo | null, ignored?: string | n
 
 const syncModeLabels = { smart: "智能同步", launch: "启动同步", off: "手动同步" };
 
+const syncPhaseLabels: Partial<Record<ByosSyncPhase, string>> = {
+  preparing: "正在准备同步",
+  metadataUpload: "正在上传进度与笔记",
+  metadataDownload: "正在拉取云端变化",
+  originalsUpload: "正在上传原书文件",
+  originalsDownload: "正在下载原书文件",
+  auditing: "正在核查云端空间",
+  pruning: "正在清理未完成版本",
+};
+
+function externalSyncLabel(progress?: ByosSyncProgress | null) {
+  const total = progress?.totalBytes || progress?.totalItems || 0;
+  const completed = progress?.totalBytes ? progress.completedBytes : progress?.completedItems || 0;
+  const percent = total > 0 ? ` ${Math.floor((Math.min(completed, total) * 100) / total)}%` : "";
+  const phase = progress ? ` · ${syncPhaseLabels[progress.phase] ?? "正在同步"}` : "";
+  return `正在后台同步…${percent}${phase}`;
+}
+
 function SyncCard({
   byos,
   byosSyncing,
+  externalByosSyncing,
+  externalByosProgress,
   autoSyncOnLaunch,
   onOpen,
-}: Pick<ProfileDashboardViewProps, "byos" | "byosSyncing" | "autoSyncOnLaunch"> & {
+}: Pick<
+  ProfileDashboardViewProps,
+  "byos" | "byosSyncing" | "externalByosSyncing" | "externalByosProgress" | "autoSyncOnLaunch"
+> & {
   onOpen: () => void;
 }) {
   const available = isTauriRuntime() && byos.available !== false;
@@ -378,7 +406,11 @@ function SyncCard({
             <span>{status}</span>
             {available && byos.connected && (
               <span className="profile-pill" data-tone="sync">
-                {byosSyncing ? "正在同步…" : syncModeLabels[mode]}
+                {externalByosSyncing || externalByosProgress
+                  ? externalSyncLabel(externalByosProgress)
+                  : byosSyncing
+                    ? "正在同步…"
+                    : syncModeLabels[mode]}
               </span>
             )}
             {byos.pendingOps > 0 && <span>待同步 {byos.pendingOps} 条</span>}
@@ -463,6 +495,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
   const cloudAction = useProfileAction();
   const [driveExchange, setDriveExchange] = useState<DriveExchange | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const effectiveSyncing = syncing || Boolean(props.externalByosSyncing);
   const backupAction = useProfileAction();
   const restoreAction = useProfileAction();
   const [restoreResult, setRestoreResult] = useState<ByosRestoreResult | null>(null);
@@ -500,7 +533,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
           <AppearanceCard {...props} onOpen={setPage} />
           <SyncCard
             {...props}
-            byosSyncing={syncing || props.byosSyncing === true}
+            byosSyncing={effectiveSyncing || props.byosSyncing === true}
             onOpen={() => setPage("sync")}
           />
         </div>
@@ -528,7 +561,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
             action={cloudAction}
             driveExchange={driveExchange}
             setDriveExchange={setDriveExchange}
-            syncing={syncing}
+            syncing={effectiveSyncing}
             setSyncing={setSyncing}
             onClose={close}
           />

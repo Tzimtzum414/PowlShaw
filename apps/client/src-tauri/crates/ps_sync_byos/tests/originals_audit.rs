@@ -4,8 +4,9 @@ use ps_sync_byos::{
     SyncControl, SyncPhase, SyncProgressUpdate,
     originals::{
         ChunkTransferParams, DEFAULT_CHUNK_CONCURRENCY, audit_cloud_storage, begin_restore,
-        book_deletions, download_chunks_resumable, finish_delete, prune_cloud_orphans,
-        reserve_delete, restore_original, upload_allowed, upload_chunks_resumable,
+        book_deletions, download_chunks_resumable, finish_delete, finish_delete_controlled,
+        prune_cloud_orphans, reserve_delete, restore_original, upload_allowed,
+        upload_chunks_resumable,
     },
 };
 use sha2::{Digest, Sha256};
@@ -13,7 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -26,13 +27,53 @@ struct Memory {
     depth_one: bool,
     fail_first: Option<io::ErrorKind>,
     cancel_put: bool,
+    protect_after_listing: Option<String>,
     protect_after_delete: Option<String>,
     fail_lookup: bool,
     replace_chunk: Option<String>,
-    prefix_lists: AtomicUsize,
+    lists: Mutex<BTreeMap<String, usize>>,
+    deletes: Mutex<Vec<String>>,
+    fail_delete: Option<String>,
+    wait_for_chunks: usize,
+    workers: Mutex<HashSet<std::thread::ThreadId>>,
+    ready: Condvar,
 }
 
 impl Memory {
+    fn list_count(&self, prefix: &str) -> usize {
+        self.lists
+            .lock()
+            .expect("lists")
+            .get(prefix)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    // Hold the first calls until all expected workers have entered the mock.
+    // A bounded wait makes accidental serialization a failure, not a hang.
+    fn meet_workers(&self, key: &str) -> Result<()> {
+        if self.wait_for_chunks == 0
+            || !key.starts_with("vault/books/")
+            || key.ends_with("/complete")
+        {
+            return Ok(());
+        }
+        let mut workers = self.workers.lock().expect("workers");
+        workers.insert(std::thread::current().id());
+        self.ready.notify_all();
+        let (workers, _) = self
+            .ready
+            .wait_timeout_while(workers, std::time::Duration::from_secs(5), |ids| {
+                ids.len() < self.wait_for_chunks
+            })
+            .expect("worker wait");
+        ensure!(
+            workers.len() >= self.wait_for_chunks,
+            "workers did not overlap"
+        );
+        Ok(())
+    }
+
     fn seed(&self, key: &str, bytes: &[u8]) {
         self.objects
             .lock()
@@ -47,9 +88,13 @@ impl Memory {
 
 impl Cloud for Memory {
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        if self.replace_chunk.as_deref() == Some(prefix)
-            && self.prefix_lists.fetch_add(1, Ordering::Relaxed) == 1
-        {
+        *self
+            .lists
+            .lock()
+            .expect("lists")
+            .entry(prefix.into())
+            .or_default() += 1;
+        if self.replace_chunk.as_deref() == Some(prefix) {
             let mut objects = self.objects.lock().expect("objects");
             objects.remove(&format!("{prefix}0"));
             objects.insert(format!("{prefix}1"), vec![1]);
@@ -65,6 +110,12 @@ impl Cloud for Memory {
                     keys.insert(key.clone());
                 }
             }
+        }
+        if prefix.starts_with("vault/books/")
+            && prefix != "vault/books/"
+            && let Some(protected) = &self.protect_after_listing
+        {
+            self.seed(protected, b"");
         }
         Ok(keys.into_iter().collect())
     }
@@ -90,19 +141,21 @@ impl Cloud for Memory {
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         self.gets.fetch_add(1, Ordering::Relaxed);
         ensure!(!self.fail_lookup, "lookup unavailable");
-        self.objects
-            .lock()
-            .expect("objects")
-            .get(key)
-            .cloned()
-            .ok_or_else(|| CloudObjectMissing.into())
+        let bytes = self.objects.lock().expect("objects").get(key).cloned();
+        // Resolve all reads in the batch before a missing key can cancel peers.
+        self.meet_workers(key)?;
+        bytes.ok_or_else(|| CloudObjectMissing.into())
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        let mut objects = self.objects.lock().expect("objects");
-        objects.remove(key);
+        self.deletes.lock().expect("deletes").push(key.into());
+        self.meet_workers(key)?;
+        if self.fail_delete.as_deref() == Some(key) {
+            return Err(io::Error::other("chunk delete failed").into());
+        }
+        self.objects.lock().expect("objects").remove(key);
         if let Some(protected) = &self.protect_after_delete {
-            objects.insert(protected.clone(), vec![]);
+            self.seed(protected, b"");
         }
         Ok(())
     }
@@ -297,6 +350,8 @@ fn retries_only_unambiguous_transient_upload_failures() -> Result<()> {
     fs::write(&path, b"x")?;
     for (failure, cancel, attempts) in [
         (Some(io::ErrorKind::ConnectionRefused), false, 2),
+        (Some(io::ErrorKind::NetworkUnreachable), false, 2),
+        (Some(io::ErrorKind::Interrupted), false, 2),
         (Some(io::ErrorKind::TimedOut), false, 1),
         (Some(io::ErrorKind::PermissionDenied), false, 1),
         (None, true, 1),
@@ -322,6 +377,130 @@ fn retries_only_unambiguous_transient_upload_failures() -> Result<()> {
         if cancel {
             assert!(result.expect_err("cancelled").is::<SyncCancelled>());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_parallel_batch_checkpoints_only_the_contiguous_prefix_and_resumes() -> Result<()> {
+    check_download_gap(2, 2 * MAX_SEGMENT + 17)
+}
+
+#[test]
+fn middle_gap_never_appends_the_later_full_chunk_to_the_checkpoint() -> Result<()> {
+    check_download_gap(1, 3 * MAX_SEGMENT)
+}
+
+#[test]
+fn first_chunk_gap_never_creates_a_checkpoint_from_later_successes() -> Result<()> {
+    check_download_gap(0, 3 * MAX_SEGMENT)
+}
+
+fn check_download_gap(missing: usize, size: usize) -> Result<()> {
+    let data = &data()[..size];
+    let digest = hash(data);
+    let prefix = format!("vault/books/{digest}/");
+    let weak = ps_sync_byos::default_network_config().weak_network_mode;
+    let remote = Memory {
+        wait_for_chunks: if weak { 2 } else { 3 },
+        ..Memory::default()
+    };
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("original");
+    let part = dir.path().join(format!("original.byos-{digest}.part"));
+    fs::write(&dest, b"keep")?;
+    for (index, bytes) in data.chunks(MAX_SEGMENT).enumerate() {
+        if index != missing {
+            remote.seed(&format!("{prefix}{index}"), bytes);
+        }
+    }
+    let (control, log) = monitor(false);
+    let error = download_chunks_resumable(
+        &remote,
+        &dest,
+        &ChunkTransferParams {
+            concurrency: 3,
+            ..ChunkTransferParams::new(&digest, data.len(), &control, "b", "Book")
+        },
+    )
+    .expect_err("missing chunk");
+    assert!(error.is::<CloudObjectMissing>());
+    assert_eq!(fs::read(&dest)?, b"keep");
+    let saved = missing * MAX_SEGMENT;
+    if saved == 0 {
+        assert!(!part.exists());
+    } else {
+        let checkpoint = fs::read(&part)?;
+        let tag = b"PS-BYOS-PARTIAL-1";
+        assert_eq!(checkpoint.len(), saved + tag.len());
+        assert!(checkpoint[..saved] == data[..saved]);
+        assert_eq!(&checkpoint[saved..], tag);
+    }
+    assert_eq!(
+        log.lock()
+            .expect("events")
+            .last()
+            .expect("progress")
+            .completed_bytes,
+        saved as u64
+    );
+    let before = remote.gets.load(Ordering::Relaxed);
+    assert_eq!(before, if weak && missing < 2 { 2 } else { 3 });
+    remote.seed(
+        &format!("{prefix}{missing}"),
+        &data[saved..(saved + MAX_SEGMENT).min(data.len())],
+    );
+    // Retrying a checkpointed GET would now fail, even if the request count matched.
+    for index in 0..missing {
+        remote
+            .objects
+            .lock()
+            .expect("objects")
+            .remove(&format!("{prefix}{index}"));
+    }
+    let (resume, log) = monitor(false);
+    download_chunks_resumable(
+        &remote,
+        &dest,
+        &ChunkTransferParams::new(&digest, data.len(), &resume, "b", "Book"),
+    )?;
+    assert_eq!(remote.gets.load(Ordering::Relaxed) - before, 3 - missing);
+    let events = log.lock().expect("events");
+    assert_eq!(events[0].completed_items, missing);
+    assert_progress(&events, SyncPhase::OriginalsDownload, data.len());
+    assert!(fs::read(&dest)? == data);
+    assert!(!part.exists());
+    Ok(())
+}
+
+#[test]
+fn transfer_width_caps_the_first_batch_for_the_active_network() -> Result<()> {
+    let data = data();
+    let digest = hash(&data);
+    let cap = if ps_sync_byos::default_network_config().weak_network_mode {
+        2
+    } else {
+        4
+    };
+    for (concurrency, expected) in [(0, 1), (1, 1), (3, cap.min(3)), (usize::MAX, cap)] {
+        let dir = tempfile::tempdir()?;
+        let remote = Memory::default();
+        for (index, bytes) in data.chunks(MAX_SEGMENT).enumerate() {
+            remote.seed(&format!("vault/books/{digest}/{index}"), bytes);
+        }
+        // The first callback with bytes runs after the entire first batch joins.
+        let (control, _) = monitor(true);
+        let error = download_chunks_resumable(
+            &remote,
+            &dir.path().join("dest"),
+            &ChunkTransferParams {
+                concurrency,
+                ..ChunkTransferParams::new(&digest, data.len(), &control, "b", "Book")
+            },
+        )
+        .expect_err("cancel after first batch");
+        assert!(error.is::<SyncCancelled>());
+        assert_eq!(remote.gets.load(Ordering::Relaxed), expected);
     }
     Ok(())
 }
@@ -364,6 +543,138 @@ fn missing_wrong_length_and_wrong_digest_never_replace_an_original() -> Result<(
     assert!(fs::read(&dest)?.is_empty());
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     Ok(())
+}
+
+#[test]
+fn flat_audits_use_one_listing_and_depth_one_descends_once_per_book() -> Result<()> {
+    for depth_one in [false, true] {
+        let remote = Memory {
+            depth_one,
+            ..Memory::default()
+        };
+        let prefixes = [0, 1, 2].map(|n| format!("vault/books/{}/", hash(&[n])));
+        // A complete-only entry and a chunk-only entry both prove a flat listing.
+        for (prefix, names) in
+            prefixes
+                .iter()
+                .zip([&["complete"][..], &["0"], &["0", "1", "complete"]])
+        {
+            for name in names {
+                remote.seed(&format!("{prefix}{name}"), b"x");
+            }
+        }
+        let (control, log) = monitor(false);
+        let audit = audit_cloud_storage(&remote, &HashSet::new(), &control)?;
+        assert_eq!(
+            (
+                audit.book_count,
+                audit.complete_book_count,
+                audit.total_book_chunks
+            ),
+            (3, 2, 3)
+        );
+        assert_eq!(remote.list_count("vault/books/"), 1);
+        for prefix in prefixes {
+            assert_eq!(remote.list_count(&prefix), usize::from(depth_one));
+        }
+        let events = log.lock().expect("events");
+        assert_eq!(events.len(), 4);
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event.phase, SyncPhase::Auditing);
+            assert_eq!((event.completed_items, event.total_items), (index, 3));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_listing_descends_only_into_the_empty_directory_and_prunes_only_chunks() -> Result<()> {
+    let remote = Memory::default();
+    let [empty, partial, complete] = [0, 1, 2].map(|n| format!("vault/books/{}/", hash(&[n])));
+    remote.seed(&empty, b"");
+    remote.seed(&partial, b"");
+    remote.seed(&format!("{partial}0"), b"x");
+    remote.seed(&format!("{complete}complete"), b"");
+    let control = SyncControl::default();
+    let audit = audit_cloud_storage(&remote, &HashSet::new(), &control)?;
+    assert_eq!(remote.list_count("vault/books/"), 1);
+    assert_eq!(remote.list_count(&empty), 1);
+    assert_eq!(remote.list_count(&partial), 0);
+    assert_eq!(remote.list_count(&complete), 0);
+    assert_eq!((audit.book_count, audit.complete_book_count), (2, 1));
+    assert_eq!((audit.total_book_chunks, audit.orphan_chunk_count), (1, 1));
+
+    let report = prune_cloud_orphans(&remote, &HashSet::new(), &control)?;
+    assert_eq!(report.removed_chunks, 1);
+    assert!(!remote.has(&format!("{partial}0")));
+    assert!(remote.has(&empty) && remote.has(&partial));
+    assert!(remote.has(&format!("{complete}complete")));
+    Ok(())
+}
+
+#[test]
+fn prune_rechecks_barriers_before_each_chunk_and_reports_progress() -> Result<()> {
+    let remote = Memory::default();
+    let [first, second, complete, restoring, local, pending] =
+        [1, 2, 3, 4, 5, 6].map(|n| hash(&[n]));
+    let key = |h: &str, n: usize| format!("vault/books/{h}/{n}");
+    for h in [&first, &second, &complete, &restoring, &local, &pending] {
+        for index in 0..4 {
+            remote.seed(&key(h, index), b"x");
+        }
+    }
+    remote.seed(&format!("vault/books/{complete}/complete"), b"");
+    begin_restore(&remote, &restoring, &["a".repeat(32)])?;
+    reserve_delete(&remote, &pending, &"b".repeat(32))?;
+    let (control, log) = monitor(false);
+    let report = prune_cloud_orphans(&remote, &HashSet::from([local.clone()]), &control)?;
+    assert_eq!(report.removed_chunks, 8);
+    // One global audit, then one barrier listing and complete probe per chunk.
+    assert_eq!(remote.list_count("vault/book-deletions/"), 1 + 8);
+    assert_eq!(remote.gets.load(Ordering::Relaxed), 8);
+    for h in [&first, &second] {
+        assert_eq!(remote.list_count(&format!("vault/books/{h}/")), 1);
+        assert!((0..4).all(|i| !remote.has(&key(h, i))));
+    }
+    for h in [&complete, &restoring, &local, &pending] {
+        assert!((0..4).all(|i| remote.has(&key(h, i))));
+    }
+    let events = log.lock().expect("events");
+    let progress: Vec<_> = events
+        .iter()
+        .filter(|e| e.phase == SyncPhase::Pruning)
+        .map(|e| (e.completed_items, e.total_items))
+        .collect();
+    assert_eq!(progress, (0..=8).map(|n| (n, 8)).collect::<Vec<_>>());
+    Ok(())
+}
+
+fn cancel_on_first_delete() -> SyncControl {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancel);
+    SyncControl {
+        cancel,
+        progress: Some(Arc::new(move |update| {
+            if update.phase == SyncPhase::Pruning && update.completed_items == 1 {
+                signal.store(true, Ordering::Release);
+            }
+        })),
+    }
+}
+
+#[test]
+fn pruning_checks_cancellation_between_chunks() {
+    let remote = Memory::default();
+    let prefix = format!("vault/books/{}/", hash(b"orphan"));
+    for index in 0..3 {
+        remote.seed(&format!("{prefix}{index}"), b"x");
+    }
+    let error = prune_cloud_orphans(&remote, &HashSet::new(), &cancel_on_first_delete())
+        .expect_err("cancelled");
+    assert!(error.is::<SyncCancelled>());
+    assert_eq!(remote.deletes.lock().expect("deletes").len(), 1);
+    assert!(remote.has(&format!("{prefix}1")));
+    assert!(remote.has(&format!("{prefix}2")));
 }
 
 #[test]
@@ -436,7 +747,33 @@ fn audit_and_prune_respect_journals_local_books_and_all_barriers() -> Result<()>
 }
 
 #[test]
-fn a_late_complete_pending_or_restore_stops_the_next_delete() -> Result<()> {
+fn a_complete_pending_or_restore_after_the_live_listing_blocks_the_book() -> Result<()> {
+    let h = hash(b"book");
+    let marker = format!("vault/book-deletions/{h}.{}", "f".repeat(32));
+    let prefix = format!("vault/books/{h}/");
+    for barrier in [
+        format!("{prefix}complete"),
+        format!("{marker}.pending"),
+        format!("{marker}.restoring"),
+    ] {
+        let remote = Memory {
+            protect_after_listing: Some(barrier.clone()),
+            ..Memory::default()
+        };
+        remote.seed(&format!("{prefix}0"), b"a");
+        remote.seed(&format!("{prefix}1"), b"b");
+        let report = prune_cloud_orphans(&remote, &HashSet::new(), &SyncControl::default())?;
+        assert_eq!(report.removed_chunks, 0);
+        assert_eq!(report.skipped_active, 1);
+        assert!(remote.has(&format!("{prefix}0")));
+        assert!(remote.has(&format!("{prefix}1")));
+        assert!(remote.has(&barrier));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_complete_pending_or_restore_between_deletes_protects_remaining_chunks() -> Result<()> {
     let h = hash(b"book");
     let marker = format!("vault/book-deletions/{h}.{}", "f".repeat(32));
     let prefix = format!("vault/books/{h}/");
@@ -451,11 +788,15 @@ fn a_late_complete_pending_or_restore_stops_the_next_delete() -> Result<()> {
         };
         remote.seed(&format!("{prefix}0"), b"a");
         remote.seed(&format!("{prefix}1"), b"b");
-        let report = prune_cloud_orphans(&remote, &HashSet::new(), &SyncControl::default())?;
-        assert_eq!(report.removed_chunks, 1);
-        assert_eq!(report.skipped_active, 1);
+        let (control, log) = monitor(false);
+        let report = prune_cloud_orphans(&remote, &HashSet::new(), &control)?;
+        assert_eq!((report.removed_chunks, report.skipped_active), (1, 1));
+        assert_eq!(report.freed_estimated_bytes, MAX_SEGMENT as u64);
+        assert!(!remote.has(&format!("{prefix}0")));
         assert!(remote.has(&format!("{prefix}1")));
         assert!(remote.has(&barrier));
+        let events = log.lock().expect("events");
+        assert_eq!(events.last().expect("progress").completed_items, 2);
     }
     Ok(())
 }
@@ -540,6 +881,203 @@ fn ambiguous_absence_and_cancellation_fail_closed() {
             .is::<SyncCancelled>()
     );
     assert!(remote.has(&key));
+}
+
+#[test]
+fn controlled_delete_overlaps_workers_deduplicates_keys_and_retires_intents() -> Result<()> {
+    let width = if ps_sync_byos::default_network_config().weak_network_mode {
+        2
+    } else {
+        3
+    };
+    let h = hash(b"delete");
+    let late_peer = format!("vault/book-deletions/{h}.{}.pending", "c".repeat(32));
+    let remote = Memory {
+        wait_for_chunks: width,
+        protect_after_listing: Some(late_peer.clone()),
+        ..Memory::default()
+    };
+    let prefix = format!("vault/books/{h}/");
+    let token = "a".repeat(32);
+    let peer = "b".repeat(32);
+    let marker = format!("vault/book-deletions/{h}.{token}");
+    reserve_delete(&remote, &h, &token)?;
+    reserve_delete(&remote, &h, &peer)?;
+    begin_restore(&remote, &h, std::slice::from_ref(&peer))?;
+    // 2 is expected but absent from the listing. 9 and extra are unanticipated.
+    for name in ["complete", "0", "1", "9", "extra", "dir/"] {
+        remote.seed(&format!("{prefix}{name}"), b"x");
+    }
+    let (control, log) = monitor(false);
+    let markers = finish_delete_controlled(&remote, &h, MAX_SEGMENT * 2 + 1, &token, &control)?;
+    assert_eq!(markers, [token]);
+    assert_eq!(remote.list_count(&prefix), 1);
+    assert!(remote.has(&late_peer));
+    assert!(remote.has(&marker));
+    assert!(remote.has(&format!("{prefix}dir/")));
+    assert!(!remote.has(&format!("{marker}.pending")));
+    for state in ["pending", "restoring"] {
+        assert!(!remote.has(&format!("vault/book-deletions/{h}.{peer}.{state}")));
+    }
+    let deletes = remote.deletes.lock().expect("deletes");
+    assert_eq!(deletes[0], format!("{prefix}complete"));
+    assert_eq!(deletes.last(), Some(&format!("{marker}.pending")));
+    let mut children = deletes[1..6].to_vec();
+    children.sort();
+    assert_eq!(
+        children,
+        ["0", "1", "2", "9", "extra"].map(|key| format!("{prefix}{key}"))
+    );
+    assert_eq!(deletes.len(), 9);
+    drop(deletes);
+    let events = log.lock().expect("events");
+    assert!(
+        events
+            .iter()
+            .all(|e| e.phase == SyncPhase::Pruning && e.total_items == 5)
+    );
+    assert_eq!(events[0].completed_items, 0);
+    assert_eq!(events[1].completed_items, 1);
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].completed_items < w[1].completed_items)
+    );
+    assert_eq!(events.last().expect("final").completed_items, 5);
+    Ok(())
+}
+
+#[test]
+fn cancelled_controlled_delete_keeps_its_reservation_for_retry() -> Result<()> {
+    let remote = Memory::default();
+    let h = hash(b"cancel");
+    let token = "c".repeat(32);
+    let marker = format!("vault/book-deletions/{h}.{token}");
+    let prefix = format!("vault/books/{h}/");
+    let size = 8 * MAX_SEGMENT;
+    reserve_delete(&remote, &h, &token)?;
+    remote.seed(&format!("{prefix}complete"), b"");
+    for index in 0..8 {
+        remote.seed(&format!("{prefix}{index}"), b"x");
+    }
+    let cancelled = SyncControl::default();
+    cancelled.cancel.store(true, Ordering::Release);
+    let error = finish_delete_controlled(&remote, &h, size, &token, &cancelled)
+        .expect_err("already cancelled");
+    assert!(error.is::<SyncCancelled>());
+    assert!(remote.deletes.lock().expect("deletes").is_empty());
+
+    let error = finish_delete_controlled(&remote, &h, size, &token, &cancel_on_first_delete())
+        .expect_err("cancel during sweep");
+    assert!(error.is::<SyncCancelled>());
+    assert!(!remote.has(&format!("{prefix}complete")));
+    assert!(remote.has(&format!("{marker}.pending")));
+    assert!(!remote.has(&marker));
+    let deleted = remote.deletes.lock().expect("deletes").len() - 1;
+    let limit = if ps_sync_byos::default_network_config().weak_network_mode {
+        2
+    } else {
+        3
+    };
+    assert!((1..=limit).contains(&deleted));
+
+    finish_delete_controlled(&remote, &h, size, &token, &SyncControl::default())?;
+    assert!(remote.has(&marker));
+    assert!(!remote.has(&format!("{marker}.pending")));
+    assert!(remote.list(&prefix)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancellation_or_chunk_error_during_sweep_preserves_all_reservations() -> Result<()> {
+    let h = hash(b"interrupted");
+    let token = "a".repeat(32);
+    let peer = "b".repeat(32);
+    let marker = format!("vault/book-deletions/{h}.{token}");
+    let prefix = format!("vault/books/{h}/");
+    for cancel in [true, false] {
+        let mut remote = Memory {
+            fail_delete: (!cancel).then(|| format!("{prefix}3")),
+            ..Memory::default()
+        };
+        reserve_delete(&remote, &h, &token)?;
+        reserve_delete(&remote, &h, &peer)?;
+        begin_restore(&remote, &h, std::slice::from_ref(&peer))?;
+        remote.seed(&format!("{prefix}complete"), b"");
+        for index in 0..8 {
+            remote.seed(&format!("{prefix}{index}"), b"x");
+        }
+        let puts_before = remote.puts.load(Ordering::Relaxed);
+        let control = if cancel {
+            cancel_on_first_delete()
+        } else {
+            SyncControl::default()
+        };
+        let error = finish_delete_controlled(&remote, &h, 8 * MAX_SEGMENT, &token, &control)
+            .expect_err("interrupted sweep");
+        if cancel {
+            assert!(error.is::<SyncCancelled>());
+        } else {
+            assert!(error.is::<io::Error>());
+            assert!(remote.has(&format!("{prefix}3")));
+        }
+        assert!(!remote.has(&format!("{prefix}complete")));
+        assert!((0..8).any(|index| !remote.has(&format!("{prefix}{index}"))));
+        assert_eq!(remote.puts.load(Ordering::Relaxed), puts_before);
+        assert!(!remote.has(&marker));
+        assert!(remote.has(&format!("{marker}.pending")));
+        for state in ["pending", "restoring"] {
+            assert!(remote.has(&format!("vault/book-deletions/{h}.{peer}.{state}")));
+        }
+
+        remote.fail_delete = None;
+        finish_delete_controlled(
+            &remote,
+            &h,
+            8 * MAX_SEGMENT,
+            &token,
+            &SyncControl::default(),
+        )?;
+        assert!(remote.has(&marker));
+        assert!(!remote.has(&format!("{marker}.pending")));
+        assert!(remote.list(&prefix)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_size_sweeps_bound_workers_to_two_on_weak_networks_and_three_otherwise() -> Result<()> {
+    let width = if ps_sync_byos::default_network_config().weak_network_mode {
+        2
+    } else {
+        3
+    };
+    let bytes = data();
+    let token = "d".repeat(32);
+    for size in [MAX_SEGMENT + 1, 3 * MAX_SEGMENT, bytes.len()] {
+        let body = &bytes[..size];
+        let h = hash(body);
+        let prefix = format!("vault/books/{h}/");
+        let expected = width.min(size.div_ceil(MAX_SEGMENT));
+        let remote = Memory {
+            wait_for_chunks: expected,
+            ..Memory::default()
+        };
+        reserve_delete(&remote, &h, &token)?;
+        remote.seed(&format!("{prefix}complete"), b"");
+        for (index, chunk) in body.chunks(MAX_SEGMENT).enumerate() {
+            remote.seed(&format!("{prefix}{index}"), chunk);
+        }
+        let markers = finish_delete_controlled(&remote, &h, size, &token, &SyncControl::default())?;
+        // The rendezvous requires overlap. Distinct worker IDs also bound the whole sweep.
+        assert_eq!(remote.workers.lock().expect("workers").len(), expected);
+        assert!(remote.list(&prefix)?.is_empty());
+        assert_eq!(markers, std::slice::from_ref(&token));
+        let marker = format!("vault/book-deletions/{h}.{token}");
+        assert!(remote.has(&marker));
+        assert!(!remote.has(&format!("{marker}.pending")));
+    }
+    Ok(())
 }
 
 #[test]

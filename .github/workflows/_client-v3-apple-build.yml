@@ -26,21 +26,28 @@ on:
     outputs:
       acquired:
         description: "Whether a runner was acquired and began executing steps"
-        value: ${{ jobs.build-macos.outputs.acquired || jobs.build-ios.outputs.acquired || 'false' }}
+        value: ${{ jobs.build.outputs.acquired == 'true' && 'true' || 'false' }}
 
 permissions:
   contents: read
 
 jobs:
-  build-macos:
-    if: inputs.target_os == 'macos'
+  # One job per call keeps a skipped sibling out of the caller's result.
+  build:
+    name: build-${{ inputs.target_os }}
+    if: inputs.target_os == 'macos' || inputs.target_os == 'ios'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 75
     outputs:
-      acquired: ${{ steps.mark.outputs.acquired }}
+      acquired: ${{ steps.mark.outputs.acquired == 'true' && 'true' || 'false' }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: "always"
+      pnpm_config_enable_global_virtual_store: "false"
+      pnpm_config_verify_deps_before_run: "false"
+      RUST_TARGETS: >-
+        ${{ inputs.target_os == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' ||
+        'aarch64-apple-ios,aarch64-apple-ios-sim' }}
     steps:
       - id: mark
         run: echo "acquired=true" >> "$GITHUB_OUTPUT"
@@ -54,27 +61,52 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
+        continue-on-error: true
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ env.RUST_TARGETS }}
+      - name: Retry Rust toolchain installation once
+        if: steps.rust.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.RUST_TARGETS }}
       - name: Cache Cargo dependencies and cross-compiled targets
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "apps/client/src-tauri -> target"
-          prefix-key: client-v3-macos-${{ runner.arch }}
+          prefix-key: client-v3-${{ inputs.target_os }}-${{ inputs.runner }}-${{ runner.arch }}
           shared-key: ${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
           cache-on-failure: true
-      - run: pnpm install --frozen-lockfile
-      - name: Build separate Apple Silicon and Intel apps and verify Zero-Demo
+      - name: Check Apple SDK and Rust targets, clear unused debug artifacts
+        run: |
+          set -euo pipefail
+          df -h .
+          rm -rf -- apps/client/src-tauri/target/debug
+          xcode-select -p
+          xcrun --sdk macosx --show-sdk-path
+          installed="$(rustup target list --installed)"
+          echo "::debug::Apple build on $(uname -m), requested targets: $RUST_TARGETS"
+          IFS=, read -r -a targets <<< "$RUST_TARGETS"
+          for target in "${targets[@]}"; do
+            grep -Fxq "$target" <<< "$installed" || { echo "::error::Missing Rust target $target"; exit 1; }
+          done
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          if ! pnpm install --frozen-lockfile; then
+            echo "::warning::Retrying pnpm install once"
+            sleep 5
+            pnpm install --frozen-lockfile
+          fi
+      - id: build-macos
+        name: Build separate Apple Silicon and Intel apps and verify Zero-Demo
+        if: inputs.target_os == 'macos'
         env:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          df -h
-          installed="$(rustup target list --installed)"
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            grep -Fxq "$target" <<< "$installed" || { echo "::error::Missing Rust target $target"; exit 1; }
-          done
+          xcodebuild -version
           pnpm --filter @powlshaw/client build
           node scripts/verify-v3-zero-demo.mjs apps/client/dist
           mkdir -p "${RUNNER_TEMP}/macos-out"
@@ -83,7 +115,11 @@ jobs:
               arm64) target=aarch64-apple-darwin; lipo_arch=arm64 ;;
               x64) target=x86_64-apple-darwin; lipo_arch=x86_64 ;;
             esac
-            pnpm --filter @powlshaw/client tauri build --target "$target" --bundles app
+            if ! pnpm --filter @powlshaw/client tauri build --target "$target" --bundles app; then
+              echo "::warning::Retrying Tauri app build for $target once"
+              sleep 5
+              pnpm --filter @powlshaw/client tauri build --target "$target" --bundles app
+            fi
             apps=(apps/client/src-tauri/target/"$target"/release/bundle/macos/*.app)
             test "${#apps[@]}" -eq 1
             test -d "${apps[0]}"
@@ -98,61 +134,35 @@ jobs:
             [[ "$executable" != */* && -f "$bin" && -x "$bin" && ! -L "$bin" ]]
             xcrun lipo "$bin" -verify_arch "$lipo_arch"
             node scripts/verify-v3-zero-demo.mjs "$bin"
-            ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "${RUNNER_TEMP}/macos-out/PowlShaw-v${VERSION}-macos-${arch}.zip"
+            archive="${RUNNER_TEMP}/macos-out/PowlShaw-v${VERSION}-macos-${arch}.zip"
+            ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "$archive"
+            test -s "$archive"
+            du -sh "apps/client/src-tauri/target/$target" "$archive" || echo "::warning::Could not measure $target"
+            # Only the zip is uploaded. Keep the Rust dependencies for the cache.
+            rm -rf -- "${apps[0]}"
+            df -h .
           done
-      - name: Report disk usage after macOS build
-        if: always()
-        run: df -h
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.artifact_name }}
-          path: ${{ runner.temp }}/macos-out/*
-          if-no-files-found: error
-
-  build-ios:
-    if: inputs.target_os == 'ios'
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 75
-    outputs:
-      acquired: ${{ steps.mark.outputs.acquired }}
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_TERM_COLOR: "always"
-      pnpm_config_enable_global_virtual_store: "false"
-      pnpm_config_verify_deps_before_run: "false"
-    steps:
-      - id: mark
-        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha }}
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.19.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-      - name: Cache Cargo dependencies and cross-compiled targets
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "apps/client/src-tauri -> target"
-          prefix-key: client-v3-ios-${{ runner.arch }}
-          shared-key: ${{ hashFiles('apps/client/src-tauri/Cargo.lock') }}
-          cache-on-failure: true
-      - run: pnpm install --frozen-lockfile
-      - name: Build Client Dist & Unsigned iOS IPA
+          du -sh apps/client/src-tauri/target || echo "::warning::Could not measure total target size"
+      - id: build-ios
+        name: Build Client Dist & Unsigned iOS IPA
+        if: inputs.target_os == 'ios'
         env:
           VERSION: ${{ inputs.version }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           set -euo pipefail
-          xcode-select -p
-          xcodebuild -version
-          xcodebuild -showsdks
+          run_logged() {
+            local label="$1" status log="$RUNNER_TEMP/ios-build.log"
+            shift
+            "$@" 2>&1 | tee "$log" || {
+              status=$?
+              echo "::error::$label failed (exit $status). Last 80 lines:" >&2
+              tail -n 80 "$log" >&2
+              exit "$status"
+            }
+          }
+          run_logged "Xcode version check" xcodebuild -version
+          run_logged "Xcode SDK discovery" xcodebuild -showsdks
           xcrun --sdk iphoneos --show-sdk-path
           ruby --version
           if command -v pod >/dev/null; then pod --version; fi
@@ -180,22 +190,25 @@ jobs:
             fi
             echo "::warning::Retrying iOS init with a clean project"
           done
-          pnpm --filter @powlshaw/client tauri ios build --ci --no-sign --target aarch64
+          run_logged "tauri ios build" pnpm --filter @powlshaw/client tauri ios build --ci --no-sign --target aarch64
           mkdir -p "${RUNNER_TEMP}/ios-out"
-          ipa_src="$(find apps/client/src-tauri/gen/apple/build -type f -name '*.ipa' -print | sed -n '1p')"
-          if [[ -z "$ipa_src" || ! -s "$ipa_src" ]]; then
-            echo "::error::Tauri iOS build produced no unsigned IPA" >&2
-            exit 1
-          fi
           ipa="${RUNNER_TEMP}/ios-out/PowlShaw-v${VERSION}-ios-unsigned.ipa"
-          cp "$ipa_src" "$ipa"
           unpack="$(mktemp -d)"
-          unzip -q "$ipa" -d "$unpack"
-          python3 - "$unpack" "$VERSION" <<'PY'
+          python3 - "$unpack" "$VERSION" "$ipa" <<'PY'
           import plistlib
+          import shutil
           import subprocess
           import sys
           from pathlib import Path
+
+          build = Path("apps/client/src-tauri/gen/apple/build")
+          ipas = [p for p in build.rglob("*.ipa") if not p.is_symlink() and p.is_file()]
+          if len(ipas) != 1:
+              sys.exit(f"::error::Expected one unsigned IPA under {build}, found {len(ipas)}")
+          if not ipas[0].stat().st_size:
+              sys.exit("::error::Tauri produced an empty unsigned IPA")
+          shutil.copyfile(ipas[0], sys.argv[3])
+          subprocess.run(["unzip", "-q", sys.argv[3], "-d", sys.argv[1]], check=True)
 
           apps = list(Path(sys.argv[1], "Payload").glob("*.app"))
           if len(apps) != 1:
@@ -217,7 +230,17 @@ jobs:
           PY
           node scripts/verify-v3-zero-demo.mjs "$unpack"/Payload/*.app
           test -s "$ipa"
+      - name: Report disk usage after Apple build
+        if: always()
+        run: df -h .
       - uses: actions/upload-artifact@v4
+        if: inputs.target_os == 'macos'
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/macos-out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.target_os == 'ios'
         with:
           name: ${{ inputs.artifact_name }}
           path: ${{ runner.temp }}/ios-out/*-ios-unsigned.ipa

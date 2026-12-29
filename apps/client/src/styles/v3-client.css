@@ -184,6 +184,73 @@ button,
   accent-color: var(--accent-vermilion);
 }
 
+.ps-op-track {
+  position: relative;
+  min-inline-size: 0;
+  border-radius: var(--ps-radius-thumb);
+  outline: 1px solid var(--border-control);
+  overflow: clip;
+  container-type: inline-size;
+}
+
+.ps-op-progress {
+  display: block;
+  inline-size: 100%;
+  block-size: 6px;
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  border-radius: inherit;
+  background: var(--bg-whisper);
+}
+
+.ps-op-progress::-webkit-progress-bar {
+  background: var(--bg-whisper);
+}
+
+.ps-op-progress::-webkit-progress-value {
+  background: var(--accent-vermilion-ink, var(--ink-primary));
+}
+
+.ps-op-progress::-moz-progress-bar {
+  background: var(--accent-vermilion-ink, var(--ink-primary));
+}
+
+.ps-op-progress:indeterminate::-webkit-progress-value {
+  background: transparent;
+}
+
+.ps-op-progress:indeterminate::-moz-progress-bar {
+  background: transparent;
+}
+
+/* Animate outside the native progress shadow tree for consistent motion across engines. */
+.ps-op-track:has(> .ps-op-progress:indeterminate)::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  inline-size: 32%;
+  border-radius: inherit;
+  background: var(--accent-vermilion-ink, var(--ink-primary));
+  animation: ps-progress-slide 1.6s ease-in-out infinite;
+}
+
+@keyframes ps-progress-slide {
+  from {
+    translate: -32cqi;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ps-op-track:has(> .ps-op-progress:indeterminate)::after {
+    animation-duration: 5s;
+  }
+}
+
 .ps-range::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: var(--ps-radius-thumb);
@@ -543,6 +610,140 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 .ps-sheet-panel {
   min-block-size: 0;
   max-height: min(92dvh, var(--ps-overlay-available));
+}
+
+.ps-library-choice {
+  display: flex;
+  align-items: center;
+  padding-inline-end: 12px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.ps-library-choice > span {
+  min-inline-size: 0;
+}
+
+.ps-library-choice:has(input[type="radio"]) {
+  padding-block: 8px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--ps-radius-control);
+}
+
+.ps-library-choice:has(input[type="radio"]:checked) {
+  border-color: var(--ink-secondary);
+  background: var(--bg-whisper);
+}
+
+.ps-library-choice:has(input:disabled) {
+  cursor: default;
+}
+
+.ps-library-choice > input {
+  appearance: none;
+  display: grid;
+  place-content: center;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: inherit;
+  color: var(--ink-primary);
+}
+
+.ps-library-choice > input:focus-visible {
+  outline-offset: -4px;
+  border-radius: var(--ps-radius-control);
+}
+
+.ps-library-choice > input::before {
+  content: "";
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--border-control);
+}
+
+.ps-library-choice > input[type="radio"]::before {
+  border-radius: 50%;
+}
+
+.ps-library-choice > input:checked::before {
+  border-color: currentColor;
+  background: currentColor;
+  box-shadow: inset 0 0 0 3px var(--bg-sheet);
+}
+
+.ps-library-choice > input[type="checkbox"]:checked::before {
+  box-shadow: none;
+}
+
+.ps-library-choice > input[type="checkbox"]:checked::after {
+  content: "";
+  grid-area: 1 / 1;
+  place-self: center;
+  width: 6px;
+  height: 11px;
+  border: solid var(--bg-sheet);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.ps-library-choice > input[type="checkbox"]::before {
+  grid-area: 1 / 1;
+}
+
+@media (forced-colors: active) {
+  .ps-library-choice > input {
+    appearance: auto;
+  }
+  .ps-library-choice > input::before,
+  .ps-library-choice > input::after {
+    display: none;
+  }
+}
+
+.ps-library-hint {
+  display: block;
+  margin: 3px 0 0;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.ps-library-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  min-inline-size: 0;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--border-hair);
+}
+
+.ps-library-footer > button {
+  flex: none;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Keep the focused safe action visible without hiding the top of a tall preview. */
+@media (min-height: 440px) {
+  .ps-drawer-scroll:has(.ps-library-footer) {
+    scroll-padding-block-end: 8rem;
+  }
+
+  .ps-library-footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+    margin-block-end: -1rem;
+    padding-block-end: 1rem;
+    background: var(--bg-sheet);
+  }
 }
 
 /* Single vertical scroll container inside drawers */

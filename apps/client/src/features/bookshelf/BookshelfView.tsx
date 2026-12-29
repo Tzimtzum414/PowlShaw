@@ -11,11 +11,15 @@ import {
   type KeyboardEvent,
 } from "react";
 import { EmptyPlate, Icon, SearchField, OfflineBanner } from "@/components/primitives";
-import { isTauriRuntime, useBackHandler } from "@/ports/client-port";
+import { isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
+import type { BookRemoveConfirmPlan } from "./BookRemoveDialog";
 import type {
   BookJourneySummary,
   CoReadingDownloadProgress,
+  FolderCommitOptions,
+  FolderScanPreview,
+  LibraryOpProgress,
   ShelfBook,
   ShelfGroup,
   StorageMode,
@@ -53,6 +57,14 @@ export interface BookshelfViewProps {
   readonly isOffline: boolean;
   readonly largeText: boolean;
   readonly importingNote: string | null;
+  readonly opProgress?: LibraryOpProgress | null;
+  readonly onCancelLibraryOp?: () => void;
+  readonly byosConnected?: boolean;
+  readonly withdrawableCoReadingIds?: ReadonlySet<string>;
+  readonly folderScanPreview?: FolderScanPreview | null;
+  readonly onCloseFolderScanPreview?: () => void;
+  readonly onConfirmFolderScan?: (options: FolderCommitOptions) => void | Promise<void>;
+  readonly nativeDragging?: boolean;
   readonly importNotice?: string | null;
   readonly onDismissImportNotice?: () => void;
   readonly onOpenBook: (book: ShelfBook) => void;
@@ -70,7 +82,10 @@ export interface BookshelfViewProps {
   ) => Promise<boolean | void>;
   readonly onMarkFinished: (bookIds: readonly string[], finished: boolean) => Promise<void>;
   readonly onResetProgress: (bookId: string) => Promise<void>;
-  readonly onRemoveBooks: (bookIds: readonly string[]) => Promise<void>;
+  readonly onRemoveBooks: (
+    bookIds: readonly string[],
+    plan?: BookRemoveConfirmPlan,
+  ) => Promise<void>;
   readonly onRelinkFile: (bookId: string) => Promise<void>;
   readonly onDownloadCoReading: (bookId: string) => Promise<void>;
   readonly onSubmitToCoReading?: (book: ShelfBook) => void;
@@ -89,6 +104,16 @@ export function BookshelfView({
   isOffline,
   largeText,
   importingNote,
+  opProgress,
+  onCancelLibraryOp,
+  byosConnected,
+  withdrawableCoReadingIds,
+  folderScanPreview: scanPreview,
+  onCloseFolderScanPreview,
+  onConfirmFolderScan = () => {
+    throw new Error("无法开始导入文件夹");
+  },
+  nativeDragging,
   importNotice,
   onDismissImportNotice,
   onOpenBook,
@@ -134,6 +159,7 @@ export function BookshelfView({
     kind: "actions" | "detail";
     book: ShelfBook;
   } | null>(null);
+  const [removeDialogBooks, setRemoveDialogBooks] = useState<readonly ShelfBook[] | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
   const removeLock = useRef<Promise<void> | null>(null);
   const editSequence = useRef(0);
@@ -147,6 +173,10 @@ export function BookshelfView({
   } | null>(null);
   const groupDialogOpen = groupDialog !== null;
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [dismissedScanId, setDismissedScanId] = useState<string | null>(null);
+  const folderScanPreview = scanPreview?.scanId === dismissedScanId ? null : scanPreview;
+  const closeFolderScanPreview =
+    onCloseFolderScanPreview ?? (() => setDismissedScanId(folderScanPreview?.scanId ?? null));
   const [localNotice, setDropNotice] = useState<string | null>(null);
   const dropNotice = localNotice ?? importNotice ?? null;
   const dismissNotice = () => {
@@ -155,6 +185,20 @@ export function BookshelfView({
   };
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  // The native path handler can finish before the matching DOM drop reaches the shelf.
+  const nativeDragSeen = useRef(false);
+  const importDisabled = Boolean(
+    importingNote ||
+    folderScanPreview ||
+    (opProgress && opProgress.phase !== "done" && opProgress.phase !== "cancelled"),
+  );
+  const singleTarget = removeDialogBooks?.length === 1 ? removeDialogBooks[0] : null;
+  const canWithdrawCoReading =
+    singleTarget?.origin === "coreading" &&
+    Boolean(
+      withdrawableCoReadingIds?.has(singleTarget.coReadingBookId ?? singleTarget.id) ||
+      withdrawableCoReadingIds?.has(singleTarget.coReadingSlug ?? ""),
+    );
 
   const books = useMemo(() => shelfBooks.filter((book) => !book.coReadingTakenDown), [shelfBooks]);
   // Keep the last visible books usable while a background refresh runs or fails.
@@ -303,8 +347,18 @@ export function BookshelfView({
     }
   }, [books.length, selecting, groupDialogOpen, exitMultiSelect]);
 
+  const dialogOpen = Boolean(removeDialogBooks || folderScanPreview);
+  const dismissDialog = () => {
+    if (removeDialogBooks) {
+      if (!removeLock.current) setRemoveDialogBooks(null);
+    } else if (folderScanPreview) {
+      closeFolderScanPreview();
+    }
+  };
+
   useBackHandler(
     Boolean(
+      dialogOpen ||
       dropNotice ||
       bookSheet ||
       editBook ||
@@ -315,7 +369,8 @@ export function BookshelfView({
       selecting,
     ),
     () => {
-      if (dropNotice) dismissNotice();
+      if (dialogOpen) dismissDialog();
+      else if (dropNotice) dismissNotice();
       else if (bookSheet) setBookSheet(null);
       else if (editBook) setEditSession(null);
       else if (groupDialogOpen) closeGroups(false);
@@ -334,7 +389,17 @@ export function BookshelfView({
       event.ctrlKey ||
       event.altKey ||
       event.metaKey ||
-      event.shiftKey ||
+      event.shiftKey
+    )
+      return;
+    if (dialogOpen) {
+      if (event.key === "Escape" && !event.repeat) {
+        event.preventDefault();
+        dismissDialog();
+      }
+      return;
+    }
+    if (
       !books.length ||
       openBook ||
       groupDialogOpen ||
@@ -423,12 +488,35 @@ export function BookshelfView({
     }
   };
 
-  const removeBook = (book: ShelfBook) => {
+  const requestRemove = (book: ShelfBook) => {
+    setBookSheet(null);
+    setRemoveDialogBooks([book]);
+  };
+
+  const confirmRemove = (plan: BookRemoveConfirmPlan) => {
+    const targets = removeDialogBooks;
+    if (!targets?.length) return;
     if (removeLock.current) return removeLock.current;
+    if (selecting) {
+      setRemoveDialogBooks(null);
+      exitMultiSelect();
+    }
     setRemoveBusy(true);
     const operation = Promise.resolve()
-      .then(() => onRemoveBooks([book.id]))
-      .then(closeBookSheet)
+      .then(() =>
+        onRemoveBooks(
+          targets.map((book) => book.id),
+          plan,
+        ),
+      )
+      .then(() => {
+        if (!selecting) setRemoveDialogBooks(null);
+      })
+      .catch((error: unknown) => {
+        // Single-book failures stay in the dialog. A batch may have partly succeeded.
+        if (!selecting) throw error;
+        setDropNotice("部分书籍可能未移除，请核对书架后重试。");
+      })
       .finally(() => {
         removeLock.current = null;
         setRemoveBusy(false);
@@ -438,7 +526,7 @@ export function BookshelfView({
   };
 
   const runImport = async (start: () => void | Promise<void>) => {
-    if (importingNote) return;
+    if (importDisabled) return;
     setDropNotice(null);
     try {
       await start();
@@ -449,15 +537,23 @@ export function BookshelfView({
   };
 
   const triggerCopyImport = () => {
+    if (importDisabled) return;
     if (isTauriRuntime()) void runImport(() => onImportNativePicker("copy"));
     else fileInputRef.current?.click();
   };
 
+  const resetDrag = () => {
+    dragDepthRef.current = 0;
+    nativeDragSeen.current = false;
+    setIsDraggingFiles(false);
+  };
+
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    dragDepthRef.current = 0;
-    setIsDraggingFiles(false);
-    if (importingNote) return;
+    const nativeDrop = nativeDragging || nativeDragSeen.current;
+    resetDrag();
+    if (importDisabled) return;
+    if (nativeDrop && isTauriRuntime() && nativePlatform() === "desktop") return;
     setImportMenuOpen(false);
     const files = Array.from(event.dataTransfer.files);
     if (!files.length) {
@@ -491,19 +587,18 @@ export function BookshelfView({
       onDragEnter={(event) => {
         event.preventDefault();
         dragDepthRef.current += 1;
-        if (!importingNote) setIsDraggingFiles(true);
+        if (nativeDragging) nativeDragSeen.current = true;
+        if (!importDisabled && !nativeDragSeen.current) setIsDraggingFiles(true);
       }}
       onDragOver={(event) => {
         event.preventDefault();
-        event.dataTransfer.dropEffect = importingNote ? "none" : "copy";
+        if (nativeDragging) nativeDragSeen.current = true;
+        event.dataTransfer.dropEffect = importDisabled ? "none" : "copy";
       }}
       onDragLeave={(event) => {
         event.preventDefault();
         dragDepthRef.current -= 1;
-        if (dragDepthRef.current <= 0) {
-          dragDepthRef.current = 0;
-          setIsDraggingFiles(false);
-        }
+        if (dragDepthRef.current <= 0) resetDrag();
       }}
       onDrop={handleDrop}
     >
@@ -522,14 +617,16 @@ export function BookshelfView({
 
       <BookshelfDropOverlay
         importingNote={importingNote}
-        isDraggingFiles={isDraggingFiles}
+        opProgress={opProgress ?? null}
+        {...(onCancelLibraryOp && { onCancelOp: onCancelLibraryOp })}
+        isDraggingFiles={isDraggingFiles || Boolean(nativeDragging)}
         dropNotice={dropNotice}
         onDismiss={dismissNotice}
       />
 
       <BookshelfToolbar
         empty={books.length === 0}
-        importing={Boolean(importingNote)}
+        importing={importDisabled}
         matchCount={matches.length}
         visibleCount={visibleBooks.length}
         searchOpen={searchOpen}
@@ -541,8 +638,8 @@ export function BookshelfView({
         allVisibleSelected={allVisibleSelected}
         viewMode={viewMode}
         sortBy={sortBy}
-        viewMenuOpen={viewMenuOpen}
-        importMenuOpen={importMenuOpen}
+        viewMenuOpen={viewMenuOpen && !dialogOpen}
+        importMenuOpen={importMenuOpen && !dialogOpen}
         onFilterChange={(filter) => changePreferences({ filter })}
         onOpenGroups={() => openGroupManager()}
         onExitSelection={exitMultiSelect}
@@ -598,11 +695,11 @@ export function BookshelfView({
             setDropNotice("标记失败，请重试。"),
           )
         }
-        onRemoveSelected={() =>
-          void runBatch(onRemoveBooks).catch(() =>
-            setDropNotice("部分书籍可能未移除，请核对书架后重试。"),
-          )
-        }
+        onRemoveSelected={() => {
+          if (!selecting || batchLock.current || removeLock.current) return;
+          const targets = visibleBooks.filter((book) => visibleSelection.has(book.id));
+          if (targets.length) setRemoveDialogBooks(targets);
+        }}
       />
       {isOffline ? (
         <div className="mb-3">
@@ -636,7 +733,7 @@ export function BookshelfView({
         </div>
       ) : books.length === 0 ? (
         <BookshelfEmptyHero
-          importing={Boolean(importingNote)}
+          importing={importDisabled}
           onImport={triggerCopyImport}
           onImportFolder={() => void runImport(onImportNativeFolder)}
           onGoCoReading={onGoCoReading}
@@ -803,7 +900,7 @@ export function BookshelfView({
         </>
       )}
 
-      {liveBook || groupDialogOpen ? (
+      {liveBook || groupDialogOpen || dialogOpen ? (
         <Suspense fallback={null}>
           <BookshelfOverlays
             {...(downloadStates ? { downloadStates } : {})}
@@ -858,8 +955,16 @@ export function BookshelfView({
                 setDropNotice("重置阅读进度失败，请重试。"),
               );
             }}
-            onRemove={removeBook}
+            onRequestRemove={requestRemove}
+            removeDialogBooks={removeDialogBooks}
+            byosConnected={Boolean(byosConnected)}
+            canWithdrawCoReading={canWithdrawCoReading}
             removeBusy={removeBusy}
+            onCloseRemove={() => setRemoveDialogBooks(null)}
+            onConfirmRemove={confirmRemove}
+            folderScanPreview={folderScanPreview ?? null}
+            onCloseFolderScanPreview={closeFolderScanPreview}
+            onConfirmFolderScan={onConfirmFolderScan}
             onSaveMetadata={async (book, { coverDataUrl, ...metadata }) => {
               const saved = await onUpdateMetadata(book.id, {
                 ...metadata,

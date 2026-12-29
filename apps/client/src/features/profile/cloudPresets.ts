@@ -20,6 +20,21 @@ const missingConfiguration = "Google Drive 授权配置缺失，请改用其他�
 export const googleDriveTestingGuidance =
   "如果 Google 提示 403 或应用正在测试，请换用已获邀请的测试账号，或联系破晓管理员将你的 Google 账号加入测试名单。";
 
+// Never display the original error. It can contain private connection details.
+export function classifyCloudNetworkError(message: string): string {
+  if (/\b407\b|proxy|代理/i.test(message))
+    return "代理连接失败，请在「网络与代理」尝试「直连」或检查「自定义代理」地址。";
+  if (/tls|ssl|certificat|证书|安全连接/i.test(message))
+    return "安全连接失败，请检查设备时间和云盘证书，再重新连接。";
+  if (/dns|enotfound|eai_again|resolve host|name resolution|域名/i.test(message))
+    return "无法解析云盘域名，请核对服务地址或切换网络后重试。";
+  if (/\b429\b|rate.?limit|too many requests|频繁|限流/i.test(message))
+    return "请求过于频繁，请稍后重试，或开启「弱网稳健模式」减少并行传输。";
+  if (/timed?\s*out|etimedout|超时/i.test(message))
+    return "连接超时，请检查网络，或开启「弱网稳健模式」后重试。";
+  return "";
+}
+
 export function classifyGoogleDriveError(error: unknown): GoogleDriveFailure {
   const detail = error as { code?: unknown; message?: unknown; status?: unknown } | null;
   const value = (
@@ -50,7 +65,9 @@ export function classifyGoogleDriveError(error: unknown): GoogleDriveFailure {
     value.includes("expired")
   )
     return { kind: "expired", message: "授权已过期，请重新授权。" };
-  if (value.includes("timeout") || value.includes("network_error"))
+  const advice = classifyCloudNetworkError(value);
+  if (advice) return { kind: "temporary", message: advice };
+  if (value.includes("network_error"))
     return {
       kind: "temporary",
       message: "无法连接 Google Drive，请检查网络后重试，或选择其他云盘。",

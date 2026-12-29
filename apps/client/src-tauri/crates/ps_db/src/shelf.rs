@@ -63,6 +63,8 @@ pub struct ShelfBook {
     pub imported_at: String,
     pub file_size_bytes: u64,
     pub offline_ready: bool,
+    #[serde(default)]
+    pub local_file_released: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub co_reading_book_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,10 +107,13 @@ impl Partition {
  p.current_locator,p.furthest_locator,coalesce(cur.title,''),
  (SELECT json_group_array(chapter_key) FROM (SELECT chapter_key FROM chapter_completions WHERE book_id=b.id AND reading_round=coalesce(p.reading_round,1) ORDER BY chapter_key)),
  (SELECT json_group_array(gid) FROM (SELECT s.id AS gid FROM shelves s JOIN shelf_books m ON s.id=m.shelf_id WHERE m.book_id=b.id AND s.deleted_at IS NULL AND m.deleted_at IS NULL ORDER BY s.sort_order,s.id)),
- (SELECT json_extract(value_json,'$') FROM preferences WHERE target_kind='book' AND target_id=b.id AND key='reading_presentation')
+ (SELECT json_extract(value_json,'$') FROM preferences WHERE target_kind='book' AND target_id=b.id AND key='reading_presentation'),
+ b.local_file_released
  FROM local_books b LEFT JOIN book_metadata_overrides o ON o.book_id=b.id LEFT JOIN file_bindings f ON f.book_id=b.id LEFT JOIN reading_progress p ON p.book_id=b.id
  LEFT JOIN spine_items cur ON cur.book_id=b.id AND cur.ordinal=(CASE WHEN json_valid(p.current_locator) THEN coalesce(json_extract(p.current_locator,'$.chapterIndex'),0) ELSE 0 END)
- WHERE {filter} b.availability!='quarantine' AND b.status!='taken_down' AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id) AND ((?1 AND b.source_kind IN ('local','personal_cloud')) OR (NOT ?1 AND b.source_kind='reading_book' AND b.enrolled=1
+ WHERE {filter} b.availability!='quarantine' AND b.status!='taken_down' AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
+ AND NOT EXISTS(SELECT 1 FROM pending_book_purges pbp WHERE pbp.book_id=b.id AND pbp.mode='remove_entry')
+ AND ((?1 AND b.source_kind IN ('local','personal_cloud')) OR (NOT ?1 AND b.source_kind='reading_book' AND b.enrolled=1
  AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id))) ORDER BY b.last_opened_at DESC");
         let mut q = self.db.prepare_cached(&sql)?;
         let mut result = Vec::new();
@@ -130,6 +135,7 @@ impl Partition {
                 .and_then(|v| v["progressPercent"].as_f64())
                 .filter(|n| (0.0..=100.0).contains(n));
             let cover = r.get::<_, Option<String>>(9)?.filter(|v| safe_key(v));
+            let local_file_released: bool = r.get(28)?;
             result.push(ShelfBook {
                 id,
                 origin: if personal { "local" } else { "coreading" }.into(),
@@ -155,7 +161,11 @@ impl Partition {
                 cover_url: cover.map(|v| format!("cover:{v}")),
                 group_ids: groups,
                 storage_mode: r.get(10)?,
-                binding_status: r.get(11)?,
+                binding_status: if local_file_released && r.get::<_, String>(10)? == "copy" {
+                    "missing".into()
+                } else {
+                    r.get(11)?
+                },
                 current_chapter_index: chapter,
                 current_chapter_title: title,
                 total_chapters: total,
@@ -168,7 +178,8 @@ impl Partition {
                 last_opened_at: r.get(14)?,
                 imported_at: r.get(15)?,
                 file_size_bytes: r.get(16)?,
-                offline_ready: r.get(17)?,
+                offline_ready: !local_file_released && r.get(17)?,
+                local_file_released,
                 co_reading_book_id: if personal { None } else { r.get(18)? },
                 co_reading_slug: r.get(19)?,
             });
@@ -189,6 +200,7 @@ impl Partition {
                    ON c.book_id=b.id AND c.reading_round=coalesce(p.reading_round,1)
                  WHERE b.availability!='quarantine'
                    AND b.status!='taken_down' AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
+                   AND NOT EXISTS(SELECT 1 FROM pending_book_purges pbp WHERE pbp.book_id=b.id AND pbp.mode='remove_entry')
                    AND ((?1 AND b.source_kind IN ('local','personal_cloud'))
                         OR (NOT ?1 AND b.source_kind='reading_book' AND b.enrolled=1 AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id)))
                    AND s.total>0
@@ -216,7 +228,23 @@ impl Partition {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn groups(&self) -> Result<Vec<ShelfGroup>> {
-        Ok(self.db.prepare("SELECT s.id,s.name,s.sort_order,count(m.book_id) FROM shelves s LEFT JOIN shelf_books m ON m.shelf_id=s.id AND m.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=m.book_id) WHERE s.deleted_at IS NULL GROUP BY s.id ORDER BY s.sort_order")?.query_map([],|r|Ok(ShelfGroup{id:r.get(0)?,name:r.get(1)?,sort_order:r.get(2)?,book_count:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?)
+        let mut groups = self.db.prepare(
+            "SELECT s.id,s.name,s.sort_order,count(m.book_id) FROM shelves s
+             LEFT JOIN shelf_books m ON m.shelf_id=s.id AND m.deleted_at IS NULL
+              AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=m.book_id)
+              AND NOT EXISTS(SELECT 1 FROM pending_book_purges pbp WHERE pbp.book_id=m.book_id AND pbp.mode='remove_entry')
+             WHERE s.deleted_at IS NULL GROUP BY s.id ORDER BY s.sort_order",
+        )?;
+        Ok(groups
+            .query_map([], |r| {
+                Ok(ShelfGroup {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    sort_order: r.get(2)?,
+                    book_count: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
     pub fn save_group(&self, id: &str, name: &str, order: i64) -> Result<()> {
         ensure!(!name.trim().is_empty());
