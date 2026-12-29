@@ -593,16 +593,32 @@ fn request_download(url: Url, origin: &str) -> Result<blocking::Response> {
             attempt.follow()
         }
     });
-    let client = ps_sync_byos::apply_network_config(
-        blocking::Client::builder().https_only(true),
-        &crate::sync::management::updater_config(),
-    )?
-    .no_gzip()
-    .dns_resolver(Arc::new(PublicDns))
-    .redirect(policy)
-    .timeout(Duration::from_secs(30))
-    .build()
-    .map_err(|_| ApiError("update_client_failed".into()))?;
+    let cfg = crate::sync::management::updater_config();
+    let uses_proxy = match cfg.proxy_mode {
+        ps_sync_byos::ProxyMode::Custom => true,
+        ps_sync_byos::ProxyMode::Direct => false,
+        ps_sync_byos::ProxyMode::System => {
+            let snap = ps_sync_byos::current_system_network_snapshot();
+            ps_sync_byos::effective_system_proxy(&snap).is_some()
+        }
+    };
+    let mut builder =
+        ps_sync_byos::apply_network_config(blocking::Client::builder().https_only(true), &cfg)?;
+    // Only attach PublicDns on direct connections; PublicDns rejects local 127.0.0.1 proxies
+    // and would resolve github.com via locally poisoned ISP DNS when proxied.
+    if !uses_proxy {
+        builder = builder.dns_resolver(Arc::new(PublicDns));
+    }
+    let client = builder
+        .no_gzip()
+        .redirect(policy)
+        .timeout(Duration::from_secs(if cfg.weak_network_mode {
+            900
+        } else {
+            600
+        }))
+        .build()
+        .map_err(|_| ApiError("update_client_failed".into()))?;
     let response = client
         .get(url)
         .send()

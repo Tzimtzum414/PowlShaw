@@ -5,11 +5,12 @@ import { LocalFontPicker } from "../components/reading/LocalFontPicker";
 import {
   ensureFace,
   faceFamily,
+  findReadingFont,
   fontCoverage,
+  formatFontVariantLabel,
   getFontCustomScale,
   hasManualFontScale,
   listFavoriteFontKeys,
-  listRecentFontKeys,
   recordRecentFont,
   removeSavedLocalFamily,
   resetFontCustomScale,
@@ -31,7 +32,6 @@ import { activeBookTypography } from "../lib/bookTypography";
 import { publisherMessages } from "./publisherStyles";
 import { mergeTypographyOverrides, type TypographyOverride } from "@powlshaw/contracts";
 import { publisherMode, type PublisherMode } from "./publisherStyles";
-import { readerColumns } from "./readerAnchor";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
 import { fontImportNotice, importFontFiles, isTauriRuntime } from "@/ports/client-port";
 import {
@@ -46,8 +46,8 @@ import {
 import type { BookTypographyOverride, ReaderTypographyPrefs } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import type { ComicDirection, ComicDisplay } from "./ReaderComicView";
-import { FontComparison } from "./FontComparison";
 
+import { fontVariantsOf } from "../components/reading/ReaderFontFaces";
 export { ReaderFontFaces, readingFonts } from "../components/reading/ReaderFontFaces";
 
 export type TypographyPage =
@@ -178,19 +178,6 @@ function LayoutOptions({
   comicDisplay,
 }: Pick<Props, "reader" | "direction" | "setDirection" | "comicDisplay">) {
   const { prefs, onUpdatePrefs: update } = reader;
-  const [narrow, setNarrow] = useState(false);
-  useLayoutEffect(() => {
-    if (direction) return;
-    const frame =
-      document.querySelector(".ps-work-frame") ?? document.querySelector(".reader-frame");
-    if (!frame) return;
-    const read = () => setNarrow(frame.hasAttribute("data-columns-narrow"));
-    read();
-    const observer = new MutationObserver(read);
-    observer.observe(frame, { attributes: true, attributeFilter: ["data-columns-narrow"] });
-    return () => observer.disconnect();
-  }, [direction]);
-  const vertical = !direction && prefs.writingDirection === "vertical-rl";
   return (
     <>
       <div
@@ -228,7 +215,7 @@ function LayoutOptions({
                 {label}
               </button>
             ))}
-      </div>{" "}
+      </div>
       {direction && direction !== "strip" && comicDisplay && (
         <>
           <div className={flatRowClass} role="group" aria-label="每屏页数">
@@ -269,58 +256,6 @@ function LayoutOptions({
                 </button>
               ))}
             </div>
-          )}
-        </>
-      )}
-      {!direction && (
-        <>
-          <div role="group" aria-label="布局" className="reader-quick-row">
-            <span>布局</span>
-            {(
-              [
-                ["auto", "自动"],
-                ["single", "单栏"],
-                ["double", "双栏"],
-              ] as const
-            ).map(([columns, label]) => (
-              <button
-                type="button"
-                className={flatChoiceButton}
-                aria-label={label}
-                key={columns}
-                aria-pressed={readerColumns(prefs) === columns}
-                onClick={() => update({ typographyV2: { version: 2, layout: { columns } } })}
-              >
-                <span>
-                  {label}
-                  {columns === "double" &&
-                    narrow &&
-                    !vertical &&
-                    prefs.pageTurnMode !== "scroll" && (
-                      <span className="ps-ui-label block text-[12px] sm:hidden">宽度不足</span>
-                    )}
-                </span>
-              </button>
-            ))}
-            <button
-              type="button"
-              className={flatChoiceButton}
-              aria-pressed={vertical}
-              onClick={() => update({ writingDirection: vertical ? "horizontal" : "vertical-rl" })}
-            >
-              竖排
-            </button>
-          </div>
-          {vertical || prefs.pageTurnMode === "scroll" ? (
-            <p className="ps-ui-label reader-layout-note" role="status">
-              {vertical ? "竖排时左右滚动" : "滚动时使用单栏"}，保留栏数设置。
-            </p>
-          ) : (
-            narrow && (
-              <p className="ps-ui-label reader-layout-note hidden sm:block" role="status">
-                当前可用宽度不足，暂时使用单栏。
-              </p>
-            )
           )}
         </>
       )}
@@ -464,9 +399,8 @@ function FontList({
   reader,
   fonts,
   activeFont,
-  local,
   sample = sampleSentence(),
-}: Pick<Props, "reader" | "fonts" | "activeFont" | "sample"> & { local: boolean }) {
+}: Pick<Props, "reader" | "fonts" | "activeFont" | "sample">) {
   const {
     onImportCustomFont,
     onImportCustomFontFiles,
@@ -479,23 +413,21 @@ function FontList({
   const input = useRef<HTMLInputElement>(null);
   const [importStatus, setImportStatus] = useState("");
   const [pending, setPending] = useState<"import" | "remove" | null>(null);
+  const [scaleOpen, setScaleOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const busy = pending !== null;
-  // A refreshed list can arrive before or after the picker resolves.
   const [initialKeys] = useState(() => new Set(fonts.map((font) => font.key)));
   const newFonts = fonts.filter((font) => !initialKeys.has(font.key));
   const listed = [...newFonts, ...fonts.filter((font) => initialKeys.has(font.key))];
-  const [trialKey, setTrialKey] = useState<string | null>(null);
-  const comparing = trialKey !== null;
   const current = (isEpub(reader) ? publisherMode(prefs) === "preserve" : prefs.usePublisherStyles)
     ? null
     : activeFont;
-  const trial = comparing ? fonts.find((font) => font.key === trialKey) : undefined;
+  const activeWeight = typographyValue(prefs).font.weight;
 
   async function importFont(run: () => Promise<Parameters<typeof fontImportNotice>[0] | void>) {
     if (busy) return;
     setPending("import");
     try {
-      // Both routes refresh the host's customFonts, including the live reader.
       const result = await run();
       setImportStatus(result ? fontImportNotice(result) : "");
     } catch {
@@ -513,21 +445,37 @@ function FontList({
     },
     [],
   );
-  const [warning, setWarning] = useState<ReadingFontPreset>();
-  async function applyFont(font: ReadingFontPreset, weight?: number, allow = false) {
+  const [warning, setWarning] = useState<{
+    font: ReadingFontPreset;
+    weight?: number | undefined;
+    fontKey?: string | undefined;
+  }>();
+
+  async function applyFont(
+    font: ReadingFontPreset,
+    weight?: number,
+    allow = false,
+    explicitFontKey?: string,
+  ) {
     const id = ++revision.current;
     setImportStatus("");
+    const targetKey = explicitFontKey ?? font.key;
+    const resolvedTarget =
+      (explicitFontKey && font.variants?.find((v) => v.fontKey === explicitFontKey)) || null;
+    const targetPreset: ReadingFontPreset = resolvedTarget
+      ? { ...font, key: resolvedTarget.fontKey, cssFamily: resolvedTarget.cssFamily }
+      : font;
     try {
       setWarning(undefined);
-      if (weight === undefined) {
-        await ensureFace(font);
+      if (weight === undefined && !explicitFontKey) {
+        await ensureFace(targetPreset);
         if (
           !allow &&
-          font.source === "custom" &&
-          (await fontCoverage(document, faceFamily(font), sample)) !== "full"
+          targetPreset.source === "custom" &&
+          (await fontCoverage(document, faceFamily(targetPreset), sample)) !== "full"
         ) {
           if (id === revision.current) {
-            setWarning(font);
+            setWarning({ font, weight, fontKey: explicitFontKey });
             setImportStatus("部分文字可能需要其他字体补齐。");
           }
           return;
@@ -539,23 +487,21 @@ function FontList({
     }
     if (id !== revision.current) return;
     recordRecentFont(font.key);
-    setRecentKeys(listRecentFontKeys());
-    setTrialKey(null);
     setImportStatus("");
     const availableWeights = font.weights?.length ? font.weights : [400];
-    const requestedWeight = weight ?? typographyValue(prefs).font.weight;
+    const requestedWeight = weight ?? activeWeight;
     const clampedWeight = font.isVariable
       ? Math.max(font.weightMin ?? 300, Math.min(font.weightMax ?? 700, requestedWeight))
       : availableWeights.reduce((best, w) =>
           Math.abs(w - requestedWeight) < Math.abs(best - requestedWeight) ? w : best,
         );
     onUpdatePrefs({
-      fontKey: font.key,
+      fontKey: targetKey,
       usePublisherStyles: false,
       typographyV2: {
         version: 2,
         font: {
-          family: font.key,
+          family: targetKey,
           publisherMode: publisherMode(prefs) === "uniform" ? "uniform" : "smart",
           weight: Math.max(300, Math.min(700, clampedWeight)),
         },
@@ -564,84 +510,165 @@ function FontList({
   }
 
   const [favoriteKeys, setFavoriteKeys] = useState<string[]>(() => listFavoriteFontKeys());
-  const [recentKeys, setRecentKeys] = useState<string[]>(() => listRecentFontKeys());
   const [scaleEpoch, setScaleEpoch] = useState(0);
-  const activeScale = current ? getFontCustomScale(current.key) : 1;
-  const activeManualScale = current ? hasManualFontScale(current.key) : false;
+  const activeFamilyPreset =
+    listed.find(
+      (f) => f.key === current?.key || f.variants?.some((v) => v.fontKey === current?.key),
+    ) ?? current;
+  const activeScale = activeFamilyPreset ? getFontCustomScale(activeFamilyPreset.key) : 1;
+  const activeManualScale = activeFamilyPreset ? hasManualFontScale(activeFamilyPreset.key) : false;
   void scaleEpoch;
 
-  const favoriteFonts = listed.filter((f) => favoriteKeys.includes(f.key));
-  const recentFonts = recentKeys
-    .map((k) => listed.find((f) => f.key === k))
-    .filter((f): f is ReadingFontPreset => Boolean(f && !favoriteKeys.includes(f.key)));
-  const bundledFonts = listed.filter((f) => f.source === "bundled");
-  const customFonts = listed.filter((f) => f.source === "custom");
-  const savedSystemFonts = listed.filter((f) => f.source === "system");
+  const showSearch = listed.length > 10;
+  const queryTerms = searchQuery.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const matchesQuery = (font: ReadingFontPreset) => {
+    if (!queryTerms.length) return true;
+    const haystack = [
+      font.label,
+      font.subtitle ?? "",
+      ...(font.variants?.map((v) => `${v.code} ${v.label}`) ?? []),
+    ]
+      .join(" ")
+      .toLocaleLowerCase();
+    return queryTerms.every((term) => haystack.includes(term));
+  };
+
+  // Deduplicated family lists: each family appears ONCE across the entire picker.
+  const filtered = listed.filter(matchesQuery);
+  const favSet = new Set(favoriteKeys);
+  const favoriteFonts = filtered.filter((f) => favSet.has(f.key));
+  const nonFavorite = filtered.filter((f) => !favSet.has(f.key));
+  const customFonts = nonFavorite.filter((f) => f.source === "custom");
+  const savedSystemFonts = nonFavorite.filter((f) => f.source === "system");
+  const bundledFonts = nonFavorite.filter((f) => f.source === "bundled");
+
+  const specimenFont = current ?? activeFont;
+  const activeVariants = activeFamilyPreset ? fontVariantsOf(activeFamilyPreset) : null;
+  const activeVariantLabel =
+    activeVariants?.find(
+      (v) =>
+        v.fontKey === current?.key &&
+        (activeFamilyPreset?.source === "custom" || v.weight === activeWeight),
+    )?.label ?? formatFontVariantLabel(activeWeight);
+
+  // Pre-register saved local system fonts (PSLocal_*) when opening the picker so
+  // every row renders its own font name in its real typeface instead of falling back.
+  useEffect(() => {
+    const locals = listed.filter((f) => f.source === "system" && /^[a-f0-9]{32}$/.test(f.key));
+    if (!locals.length) return;
+    for (const font of locals) {
+      void ensureFace(font).catch(() => undefined);
+    }
+  }, [listed]);
 
   const renderFontRow = (font: ReadingFontPreset) => {
-    const isFav = favoriteKeys.includes(font.key);
-    const weightSummary = font.isVariable
-      ? "可变字重"
-      : (font.weights?.length ?? 1) > 1
-        ? `${font.weights!.length} 字重`
-        : "常规";
+    const isFav = favSet.has(font.key);
+    const variants = fontVariantsOf(font);
+    const isActive =
+      current !== null &&
+      (current.key === font.key || Boolean(variants?.some((v) => v.fontKey === current.key)));
+    const selectedVariant = variants
+      ? isActive
+        ? (variants.find(
+            (v) =>
+              v.fontKey === current?.key && (font.source === "custom" || v.weight === activeWeight),
+          ) ??
+          variants.reduce((best, v) =>
+            Math.abs(v.weight - activeWeight) < Math.abs(best.weight - activeWeight) ? v : best,
+          ))
+        : (variants.find((v) => v.weight === 400) ?? variants[0]!)
+      : null;
+    const faceCssFamily = selectedVariant?.cssFamily ?? font.cssFamily;
+    const faceWeight = selectedVariant?.weight ?? font.weights?.[0] ?? 400;
+    const nameSizePx = Math.max(
+      17,
+      Math.min(18.5, Number((17.5 * (font.opticalScale || 1)).toFixed(2))),
+    );
+
     return (
-      <div key={font.key} className={flatRowClass + " font-option"}>
+      <div key={font.key} className="reader-font-row" data-active={isActive ? "true" : undefined}>
         <button
           type="button"
-          className="reader-font"
-          aria-pressed={(comparing ? trialKey : current?.key) === font.key}
-          onClick={() => (comparing ? setTrialKey(font.key) : applyFont(font))}
+          className="reader-font-row-main"
+          aria-pressed={isActive}
+          onClick={() =>
+            void applyFont(font, selectedVariant?.weight, false, selectedVariant?.fontKey)
+          }
         >
-          <span className="ps-ui-label flex items-baseline justify-between gap-2">
-            <span className="truncate">{font.label}</span>
-            <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">{weightSummary}</span>
-          </span>
-          <span style={{ fontFamily: font.cssFamily }} className="block truncate text-[17px]">
-            {sample}
+          <span className="reader-font-row-names">
+            <span
+              className="reader-font-row-title"
+              style={{
+                fontFamily: faceCssFamily,
+                fontWeight: faceWeight,
+                fontSize: `${nameSizePx}px`,
+              }}
+            >
+              {font.label}
+            </span>
+            {font.subtitle && <span className="reader-font-row-sub">{font.subtitle}</span>}
           </span>
         </button>
-        {!comparing && (
-          <button
-            type="button"
-            className="ps-action-btn min-h-11 min-w-11 border-0! bg-transparent! px-2! text-[var(--ink-secondary)]"
-            aria-label={isFav ? `取消收藏「${font.label}」` : `收藏字体「${font.label}」`}
-            aria-pressed={isFav}
-            onClick={() => setFavoriteKeys(toggleFavoriteFont(font.key))}
+        {variants ? (
+          <select
+            aria-label={`选择「${font.label}」字重`}
+            className="reader-font-variant-select"
+            value={selectedVariant?.key ?? variants[0]!.key}
+            onChange={(e) => {
+              const picked = variants.find((v) => v.key === e.currentTarget.value);
+              if (picked) void applyFont(font, picked.weight, false, picked.fontKey);
+            }}
           >
-            <Icon
-              name="star"
-              size={16}
-              className={isFav ? "text-[var(--accent-vermilion-ink)]" : ""}
-            />
-          </button>
-        )}
-        {!comparing && font.source === "system" && /^[a-f0-9]{32}$/.test(font.key) && (
+            {variants.map((v) => (
+              <option key={v.key} value={v.key}>
+                {v.label}
+              </option>
+            ))}
+          </select>
+        ) : font.isVariable ? (
+          <span className="reader-font-variant-badge">可变</span>
+        ) : null}
+        <button
+          type="button"
+          className="ps-action-btn min-h-[44px] min-w-[40px] border-0! bg-transparent! px-1.5! text-[var(--ink-secondary)]"
+          aria-label={isFav ? `取消收藏「${font.label}」` : `收藏字体「${font.label}」`}
+          aria-pressed={isFav}
+          onClick={() => setFavoriteKeys(toggleFavoriteFont(font.key))}
+        >
+          <Icon
+            name="star"
+            size={15}
+            className={isFav ? "text-[var(--accent-vermilion-ink)]" : ""}
+          />
+        </button>
+        {font.source === "system" && /^[a-f0-9]{32}$/.test(font.key) && (
           <button
             type="button"
-            className="ps-action-btn min-h-11 min-w-11 border-0! bg-transparent! px-2! text-[var(--ink-secondary)]"
+            className="ps-action-btn min-h-[44px] min-w-[40px] border-0! bg-transparent! px-1.5! text-[12px] text-[var(--ink-secondary)]"
             aria-label={`从本机库移除「${font.label}」`}
             disabled={busy}
             onClick={() => {
               removeSavedLocalFamily(font.key);
-              setRecentKeys(listRecentFontKeys());
               setScaleEpoch((n) => n + 1);
             }}
           >
             移除
           </button>
         )}
-        {!comparing && font.source === "custom" && onRemoveCustomFont && (
+        {font.source === "custom" && onRemoveCustomFont && (
           <button
             type="button"
-            className="ps-action-btn min-h-11 min-w-11 border-0! bg-transparent! px-2! text-[var(--ink-secondary)]"
+            className="ps-action-btn min-h-[44px] min-w-[40px] border-0! bg-transparent! px-1.5! text-[12px] text-[var(--ink-secondary)]"
             aria-label={`移除字体「${font.label}」`}
             disabled={busy}
             onClick={async () => {
               if (!window.confirm(`移除字体「${font.label}」？`)) return;
               setPending("remove");
               try {
-                await onRemoveCustomFont(font.key);
+                const ids = font.fileIds?.length ? font.fileIds : [font.key];
+                for (const fileId of ids) {
+                  await onRemoveCustomFont(fileId);
+                }
               } catch {
                 onNotify("字体移除失败，请重试", "error");
               } finally {
@@ -657,111 +684,104 @@ function FontList({
   };
 
   return (
-    <>
-      <button
-        type="button"
-        className="reader-action w-full"
-        disabled={busy}
-        onClick={() => {
-          const first = listed.find((font) => font.key !== current?.key);
-          setTrialKey(comparing ? null : (first?.key ?? activeFont.key));
-        }}
-      >
-        {comparing ? "退出对比" : "对比字体"}
-      </button>
-      {comparing && !trial && <p role="status">试用字体已移除，请重新选择</p>}
-      {trial && (
-        <FontComparison
-          key={JSON.stringify([
-            current?.key,
-            current?.cssFamily,
-            trial.key,
-            trial.cssFamily,
-            prefs.fontSizePx,
-          ])}
-          current={current}
-          trial={trial}
-          prefs={prefs}
-          isDark={reader.isDark}
-          {...(reader.interfacePaper ? { interfacePaper: reader.interfacePaper } : {})}
-          scope={local ? "仅本书" : "全局排版"}
-          sample={sample}
-          onApply={applyFont}
-        />
+    <div className="reader-font-picker">
+      {/* ONE unified live specimen banner at top only */}
+      <section className="reader-font-specimen" aria-label="当前字体实时预览">
+        <div className="reader-font-specimen-meta">
+          <span className="ps-ui-label truncate font-medium text-[var(--ink-primary)]">
+            {specimenFont.label}
+          </span>
+          <span className="ps-ui-label shrink-0 text-[12px] text-[var(--ink-muted)]">
+            {activeVariantLabel}
+          </span>
+        </div>
+        <p
+          className="reader-font-specimen-text"
+          style={{
+            fontFamily: specimenFont.cssFamily,
+            fontWeight: activeWeight,
+          }}
+        >
+          {sample}
+        </p>
+      </section>
+
+      {/* Compact single-row utility bar */}
+      <div className="reader-font-toolbar">
+        {(onImportCustomFont || onImportCustomFontFiles || onImportCustomFontFile) && (
+          <>
+            <button
+              type="button"
+              className="reader-action min-h-[44px] px-2 text-[13px]"
+              disabled={busy}
+              aria-busy={pending === "import"}
+              onClick={() => {
+                if (onImportCustomFont && isTauriRuntime()) void importFont(onImportCustomFont);
+                else input.current?.click();
+              }}
+            >
+              {pending === "import" ? "正在导入…" : "导入字体 ＋"}
+            </button>
+            {(onImportCustomFontFiles || onImportCustomFontFile) && (
+              <input
+                ref={input}
+                type="file"
+                multiple
+                hidden
+                aria-label="选择字体文件"
+                accept=".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream"
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files ?? []);
+                  event.currentTarget.value = "";
+                  if (!files.length) return;
+                  if (onImportCustomFontFiles)
+                    void importFont(() => onImportCustomFontFiles(files));
+                  else if (onImportCustomFontFile)
+                    void importFont(() => importFontFiles(files, onImportCustomFontFile));
+                }}
+              />
+            )}
+          </>
+        )}
+        {activeFamilyPreset && (
+          <button
+            type="button"
+            className="reader-action ml-auto min-h-[44px] px-2 text-[12px] text-[var(--ink-secondary)]"
+            aria-expanded={scaleOpen}
+            onClick={() => setScaleOpen((v) => !v)}
+          >
+            视觉比例 {Math.round(activeScale * 100)}%
+            <Icon name={scaleOpen ? "chevron-down" : "chevron-right"} size={14} />
+          </button>
+        )}
+      </div>
+
+      {importStatus && (
+        <p className="ps-ui-label m-0 py-1 text-[12px] text-[var(--ink-secondary)]" role="status">
+          {importStatus}
+        </p>
       )}
       {warning && (
         <div className={flatRowClass}>
-          <span role="status">部分文字可能需要其他字体补齐。</span>
+          <span role="status" className="ps-ui-label text-[12px]">
+            部分文字可能需要其他字体补齐。
+          </span>
           <button
             type="button"
-            className="reader-action"
-            onClick={() => void applyFont(warning, undefined, true)}
+            className="reader-action ml-auto"
+            onClick={() => void applyFont(warning.font, warning.weight, true, warning.fontKey)}
           >
             仍然使用
           </button>
         </div>
       )}
-      {!comparing && (
-        <LocalFontPicker
-          onStart={() => {
-            const id = ++revision.current;
-            return () => id === revision.current;
-          }}
-          text={sample}
-          current={current}
-          onSelect={(font, weight) => void applyFont(font, weight)}
-        />
-      )}
-      {!comparing && (onImportCustomFont || onImportCustomFontFiles || onImportCustomFontFile) && (
-        <div className="reader-font-import">
-          <button
-            type="button"
-            className="reader-action"
-            disabled={busy}
-            aria-busy={pending === "import"}
-            onClick={() => {
-              if (onImportCustomFont && isTauriRuntime()) void importFont(onImportCustomFont);
-              else input.current?.click();
-            }}
-          >
-            {pending === "import" ? "正在导入字体…" : "导入字体文件 ＋"}
-          </button>
-          {(onImportCustomFontFiles || onImportCustomFontFile) && (
-            <input
-              ref={input}
-              type="file"
-              multiple
-              hidden
-              aria-label="选择字体文件"
-              accept=".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream"
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? []);
-                event.currentTarget.value = "";
-                if (!files.length) return;
-                if (onImportCustomFontFiles) void importFont(() => onImportCustomFontFiles(files));
-                else if (onImportCustomFontFile)
-                  void importFont(() => importFontFiles(files, onImportCustomFontFile));
-              }}
-            />
-          )}
-          <span className="ps-ui-label" role="status">
-            {pending === "import" ? (
-              <progress aria-label="正在导入字体" />
-            ) : importStatus ? (
-              importStatus
-            ) : newFonts.length ? (
-              `已导入 ${newFonts.length} 款字体`
-            ) : (
-              "支持 TTF · OTF · WOFF · WOFF2 · TTC，同族自动聚合"
-            )}
-          </span>
-        </div>
-      )}
-      {!comparing && current && (
-        <div className="my-2 space-y-2 rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)]/35 px-3 py-2.5">
+
+      {/* Collapsible optical scale slider (collapsed by default) */}
+      {scaleOpen && activeFamilyPreset && (
+        <div className="my-1.5 space-y-2 rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)]/40 px-3 py-2">
           <div className="flex items-center justify-between gap-2">
             <span className="ps-ui-label text-[12px] text-[var(--ink-secondary)]">
-              当前字体视觉比例（{current.label}）
+              调整「{activeFamilyPreset.label}」视觉大小
             </span>
             <span className="ps-ui-label ps-tabular text-[12px] text-[var(--ink-primary)]">
               {Math.round(activeScale * 100)}%
@@ -777,7 +797,7 @@ function FontList({
               step={0.01}
               value={activeScale}
               onChange={(e) => {
-                setFontCustomScale(current.key, e.currentTarget.valueAsNumber);
+                setFontCustomScale(activeFamilyPreset.key, e.currentTarget.valueAsNumber);
                 setScaleEpoch((n) => n + 1);
                 onUpdatePrefs({ fontSizePx: prefs.fontSizePx });
               }}
@@ -787,7 +807,7 @@ function FontList({
                 type="button"
                 className="reader-action min-h-[36px] px-2 text-[12px]"
                 onClick={() => {
-                  resetFontCustomScale(current.key);
+                  resetFontCustomScale(activeFamilyPreset.key);
                   setScaleEpoch((n) => n + 1);
                   onUpdatePrefs({ fontSizePx: prefs.fontSizePx });
                 }}
@@ -798,41 +818,64 @@ function FontList({
           </div>
         </div>
       )}
+
+      <LocalFontPicker
+        onStart={() => {
+          const id = ++revision.current;
+          return () => id === revision.current;
+        }}
+        text={sample}
+        current={current}
+        onSelect={(font, weight) => void applyFont(font, weight)}
+      />
+
+      {/* Search bar appears ONLY when more than 10 font families exist */}
+      {showSearch && (
+        <div className="py-1.5">
+          <input
+            type="search"
+            aria-label="搜索阅读字体"
+            placeholder="搜索字体名称（中文或英文）"
+            className="reader-field min-h-[44px] py-1.5 text-[14px]"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.currentTarget.value)}
+          />
+        </div>
+      )}
+
+      {!filtered.length && (
+        <p
+          className="ps-ui-label py-6 text-center text-[13px] text-[var(--ink-muted)]"
+          role="status"
+        >
+          没有匹配的字体
+        </p>
+      )}
       {favoriteFonts.length > 0 && (
-        <div className="mt-2">
-          <p className="ps-ui-label mb-1 text-[12px] text-[var(--ink-muted)]">收藏字体</p>
+        <div className="reader-font-group">
+          <p className="reader-font-group-title">收藏</p>
           {favoriteFonts.map(renderFontRow)}
         </div>
       )}
-      {recentFonts.length > 0 && (
-        <div className="mt-2">
-          <p className="ps-ui-label mb-1 text-[12px] text-[var(--ink-muted)]">最近使用</p>
-          {recentFonts.map(renderFontRow)}
-        </div>
-      )}
       {customFonts.length > 0 && (
-        <div className="mt-2">
-          <p className="ps-ui-label mb-1 text-[12px] text-[var(--ink-muted)]">
-            已导入字体（{customFonts.length}）
-          </p>
+        <div className="reader-font-group">
+          <p className="reader-font-group-title">已导入（{customFonts.length}）</p>
           {customFonts.map(renderFontRow)}
         </div>
       )}
       {savedSystemFonts.length > 0 && (
-        <div className="mt-2">
-          <p className="ps-ui-label mb-1 text-[12px] text-[var(--ink-muted)]">
-            本机与系统字体（{savedSystemFonts.length}）
-          </p>
+        <div className="reader-font-group">
+          <p className="reader-font-group-title">系统字体（{savedSystemFonts.length}）</p>
           {savedSystemFonts.map(renderFontRow)}
         </div>
       )}
-      <div className="mt-2">
-        <p className="ps-ui-label mb-1 text-[12px] text-[var(--ink-muted)]">
-          内置阅读字体（{bundledFonts.length}）
-        </p>
-        {bundledFonts.map(renderFontRow)}
-      </div>
-    </>
+      {bundledFonts.length > 0 && (
+        <div className="reader-font-group">
+          <p className="reader-font-group-title">内置字体（{bundledFonts.length}）</p>
+          {bundledFonts.map(renderFontRow)}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -913,7 +956,7 @@ export function ReaderTypographyDrawer(props: Props) {
             : { ...source.globalPrefs, writingDirection: source.prefs.writingDirection },
       }
     : source;
-  const activeFont = props.fonts.find((f) => f.key === reader.prefs.fontKey) ?? props.activeFont;
+  const activeFont = findReadingFont(props.fonts, reader.prefs.fontKey) ?? props.activeFont;
   const panel = useRef<HTMLDivElement>(null);
   useLayoutEffect(
     () => () => {
@@ -933,13 +976,13 @@ export function ReaderTypographyDrawer(props: Props) {
   const title = direction
     ? "漫画显示设置"
     : {
-        main: "排版与纸色",
-        precision: "详细排版",
+        main: "排版",
+        precision: "更多排版",
         fonts: "选择阅读字体",
         publisher: "原书样式",
         display: "阅读显示与操作",
-        paragraph: "字体与段落",
-        margins: "页边距与栏距",
+        paragraph: "更多排版",
+        margins: "更多排版",
       }[page];
   const value = typographyValue(prefs);
   const { display } = props;
@@ -950,7 +993,7 @@ export function ReaderTypographyDrawer(props: Props) {
       onClick={() => setPage(target)}
     >
       {label}
-      <Icon name="chevron-right" size={20} />
+      <Icon name="chevron-right" size={18} />
     </button>
   );
   return (
@@ -973,7 +1016,7 @@ export function ReaderTypographyDrawer(props: Props) {
           <button
             className="reader-action"
             type="button"
-            aria-label="返回排版与纸色"
+            aria-label="返回排版"
             onClick={() => setPage("main")}
           >
             <Icon name="chevron-left" size={20} />
@@ -994,7 +1037,7 @@ export function ReaderTypographyDrawer(props: Props) {
             onClick={() => setBookScope(!bookScope)}
           >
             {local ? "仅本书" : "本机默认"}
-            <Icon name={local ? "check" : "chevron-right"} size={20} />
+            <Icon name={local ? "check" : "chevron-right"} size={16} />
           </button>
         )
       }
@@ -1128,27 +1171,38 @@ export function ReaderTypographyDrawer(props: Props) {
                 onCheckedChange={(usePublisherStyles) => update({ usePublisherStyles })}
               />
             )}
-            <FontList {...props} activeFont={activeFont} reader={controls} local={local} />
+            <FontList {...props} activeFont={activeFont} reader={controls} />
           </>
         ) : page !== "main" ? (
-          <PreciseTypography
-            linked={linked}
-            setLinked={setLinked}
-            section={page}
-            margins={prefs.typographyV2?.layout?.margins}
-            value={value}
-            local={local}
-            activeFont={activeFont}
-            apply={(typographyV2) => update({ typographyV2 })}
-            reset={(fields) => {
-              if (local) {
-                if (stored) void onUpdateBookTypography?.({ resetFields: fields });
-              } else
-                updateTypography(reader, { typographyV2: defaultFields(fields) }, false, fields);
-            }}
-          />
+          <>
+            {isEpub(reader) && (
+              <section className="border-b border-[var(--border-hair)] pb-3">
+                <h3 className="ps-ui-label mb-2 text-[13px] text-[var(--ink-secondary)]">
+                  原书排版模式
+                </h3>
+                <PublisherOptions reader={controls} />
+              </section>
+            )}
+            <PreciseTypography
+              linked={linked}
+              setLinked={setLinked}
+              section="precision"
+              margins={prefs.typographyV2?.layout?.margins}
+              value={value}
+              local={local}
+              activeFont={activeFont}
+              apply={(typographyV2) => update({ typographyV2 })}
+              reset={(fields) => {
+                if (local) {
+                  if (stored) void onUpdateBookTypography?.({ resetFields: fields });
+                } else
+                  updateTypography(reader, { typographyV2: defaultFields(fields) }, false, fields);
+              }}
+            />
+          </>
         ) : (
           <>
+            {/* Block 1: 字体 + 字号 */}
             <div className="reader-quick-pair">
               <button
                 type="button"
@@ -1173,53 +1227,9 @@ export function ReaderTypographyDrawer(props: Props) {
                 change={(fontSizePx) => update({ fontSizePx })}
               />
             </div>
-            <LayoutOptions {...props} reader={controls} />
-            <div className="reader-quick-pair reader-spacing">
-              <Stepper
-                name="lineHeight"
-                value={value.paragraph.lineHeight}
-                change={(lineHeight) => update({ lineHeight })}
-              />
-              <Stepper
-                name="left"
-                value={value.layout.margins.left}
-                change={(n) =>
-                  update({
-                    typographyV2: {
-                      version: 2,
-                      layout: { margins: quickMargins(value.layout.margins, n, linked) },
-                    },
-                  })
-                }
-              />
-            </div>
-            {isEpub(reader) && (
-              <div className={flatRowClass} role="group" aria-label="原书样式">
-                <span className="ps-ui-label reader-type-label">原书样式</span>
-                {(
-                  [
-                    ["smart", "智能"],
-                    ["preserve", "原书"],
-                    ["uniform", "统一"],
-                  ] as const
-                ).map(([m, label]) => {
-                  const activeMode =
-                    publisherMode(prefs) === "body" ? "smart" : publisherMode(prefs);
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      className={flatChoiceButton}
-                      aria-pressed={activeMode === m}
-                      onClick={() => update(modePatch(m))}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            <section aria-label="纸色">
+
+            {/* Block 2: 纸色 + 轻量日间/夜间 */}
+            <section className="reader-quick-papers" aria-label="纸色">
               {(() => {
                 const appPaper = reader.interfacePaper ?? "washi";
                 const followingApp = isFollowingAppPaper(isDark, prefs.dayPaper, prefs.nightPaper);
@@ -1251,11 +1261,7 @@ export function ReaderTypographyDrawer(props: Props) {
                           </button>
                         ))}
                       </div>
-                      {followingApp ? (
-                        <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
-                          已同步应用底色
-                        </span>
-                      ) : (
+                      {!followingApp && (
                         <button
                           type="button"
                           className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end border-0 bg-transparent px-1 text-[12px] text-[var(--accent-vermilion-ink)] underline underline-offset-4"
@@ -1263,7 +1269,7 @@ export function ReaderTypographyDrawer(props: Props) {
                             update(isDark ? { nightPaper: "app" } : { dayPaper: "app" })
                           }
                         >
-                          恢复跟随应用
+                          跟随应用
                         </button>
                       )}
                     </div>
@@ -1309,7 +1315,7 @@ export function ReaderTypographyDrawer(props: Props) {
                               )
                             }
                           >
-                            {selected && <Icon name="check" size={16} />}
+                            {selected && <Icon name="check" size={14} />}
                             <span>{paper.label}</span>
                           </button>
                         );
@@ -1319,11 +1325,34 @@ export function ReaderTypographyDrawer(props: Props) {
                 );
               })()}
             </section>
-            <nav className="reader-more-type">
-              {drill("precision", "详细排版", "reader-mobile-only")}
-              {drill("paragraph", "字体与段落", "reader-desktop-only")}
-              {drill("margins", "页边距与栏距", "reader-desktop-only")}
-              {isEpub(reader) && drill("publisher", "原书样式")}
+
+            {/* Block 3: 翻页方式 */}
+            <LayoutOptions {...props} reader={controls} />
+
+            {/* Block 4: 行距 + 边距 */}
+            <div className="reader-quick-pair reader-spacing">
+              <Stepper
+                name="lineHeight"
+                value={value.paragraph.lineHeight}
+                change={(lineHeight) => update({ lineHeight })}
+              />
+              <Stepper
+                name="left"
+                value={value.layout.margins.left}
+                change={(n) =>
+                  update({
+                    typographyV2: {
+                      version: 2,
+                      layout: { margins: quickMargins(value.layout.margins, n, linked) },
+                    },
+                  })
+                }
+              />
+            </div>
+
+            {/* Only 2 clean drill-downs */}
+            <nav className="reader-more-type" aria-label="更多设置">
+              {drill("precision", "更多排版")}
               {drill("display", "阅读显示与操作")}
             </nav>
           </>

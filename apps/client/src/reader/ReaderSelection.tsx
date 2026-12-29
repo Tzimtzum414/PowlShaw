@@ -19,6 +19,7 @@ import {
 } from "./mark-ranges";
 import { isGraphemeRange, excerptAnnotation, safeExcerptText } from "@powlshaw/reader-core";
 import type { ReaderChapter, ReaderHighlightMark, MarkSpan, ReaderParagraph } from "@/ports/types";
+import type { ShareRequest } from "./readerShare";
 import { getClientPort, desktopOs, isTauriRuntime, nativePlatform } from "@/ports/client-port";
 import { segmentInlineFootnotes, verifiedFootnotes, isNoteMarker } from "./InlineNote";
 import type { ExcerptSourceAccess } from "./ExcerptAndLightbox";
@@ -725,6 +726,7 @@ type SelectionProps = {
   edit: (note: NoteTarget) => void;
   excerpt: (selection: PendingSelectionState) => void;
   lookup: (term: string) => void;
+  requestShare?: (destination: ShareRequest["destination"], quote: string) => boolean;
 };
 
 function nativeRangeIsValid(anchor: PendingSelectionState["dockAnchor"]) {
@@ -775,6 +777,7 @@ function SelectionSession({
   edit,
   excerpt,
   lookup,
+  requestShare,
   selectionKey,
 }: SelectionProps & { selectionKey: string }) {
   const { book, prefs, isDark, isLoggedIn, onNotify, onSendExcerptToSalon } = reader;
@@ -1066,15 +1069,23 @@ function SelectionSession({
         }}
         onShareToCircle={() => {
           if (isCoReading || !requireVisible()) return;
-          reader.onShareExcerptToCircle(exact, chapter.title);
-          close();
+          if (requestShare) {
+            if (requestShare("circle", exact)) close();
+          } else {
+            reader.onShareExcerptToCircle(exact, chapter.title);
+            close();
+          }
         }}
-        {...(onSendExcerptToSalon && isLoggedIn && !isCoReading
+        {...(!isCoReading && (requestShare || (onSendExcerptToSalon && isLoggedIn))
           ? {
               onSendToSalon: () => {
                 if (!requireVisible()) return;
-                onSendExcerptToSalon(exact);
-                close();
+                if (requestShare) {
+                  if (requestShare("salon", exact)) close();
+                } else {
+                  onSendExcerptToSalon?.(exact);
+                  close();
+                }
               },
             }
           : {})}

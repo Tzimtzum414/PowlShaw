@@ -118,7 +118,9 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (savedInstanceState == null) SystemChromePlugin.captureOAuth(intent)
+        // Capture OAuth deep-link intents even when recreated with savedInstanceState
+        // after Android kills the background activity during Clash + browser + 2FA switching.
+        SystemChromePlugin.captureOAuth(intent)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         SystemChromePlugin.prepare(window)

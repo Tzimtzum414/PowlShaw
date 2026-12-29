@@ -67,6 +67,9 @@ fn request_error_code(name: &str, error: &anyhow::Error) -> String {
     ) {
         return library_ops::classify_import_error(error).into();
     }
+    if let Some(probe) = error.downcast_ref::<ps_sync_byos::ConnectionTestError>() {
+        return probe.error_code.into();
+    }
     if let Some(error) = error.downcast_ref::<reqwest::Error>() {
         if let Some(status) = error.status() {
             return format!("http_{}", status.as_u16());
@@ -74,7 +77,14 @@ fn request_error_code(name: &str, error: &anyhow::Error) -> String {
         if error.is_timeout() {
             return "timeout".into();
         }
+        let msg = format!("{error:#}").to_ascii_lowercase();
+        if msg.contains("proxy") || msg.contains("socks") || msg.contains("407") {
+            return "proxy_error".into();
+        }
         return "network_error".into();
+    }
+    if let Some(code) = ps_api_client::network_error_code(error) {
+        return code.into();
     }
     if error.chain().any(|cause| {
         matches!(

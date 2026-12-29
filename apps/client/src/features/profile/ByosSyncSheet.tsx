@@ -4,10 +4,13 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
 import { validProxyUrl, getClientPort, isTauriRuntime, useBackHandler } from "@/ports/client-port";
 import type {
+  ByosApiProxyMode,
   ByosBookSyncItem,
+  ByosLocalProxyDetectionResult,
   ByosNetworkPrefs,
   ByosProxyMode,
   ByosPolicyPatch,
+  ByosSystemNetworkSnapshot,
   DriveProvider,
   ByosDiagnosis,
   ByosNetworkSegment,
@@ -320,14 +323,14 @@ const proxyModes = [
   ["custom", "自定义代理"],
 ] as const;
 const proxyHints: Record<ByosProxyMode, string> = {
-  system: "自动使用设备当前系统代理或直连网络",
+  system: "自动读取设备当前系统代理（Clash / v2rayN / Surge / VPN）或直连网络",
   direct: "忽略系统代理直接连接云盘服务（适用于国内 WebDAV / 坚果云）",
-  custom: "支持 HTTP、HTTPS、SOCKS5 和 SOCKS5h，请勿在地址中填写账号或密码。",
+  custom: "支持 HTTP、HTTPS、SOCKS5 和 SOCKS5h（自动启用远程 DNS），请勿填写账号密码。",
 };
 const defaultNetworkPrefs: ByosNetworkPrefs = {
   proxyMode: "system",
   mobileDataOriginals: false,
-  apiProxyMode: "inherit",
+  apiProxyMode: "auto",
   apiProxyUrl: null,
   updaterProxyMode: "inherit",
   updaterProxyUrl: null,
@@ -420,6 +423,14 @@ function useNetworkPrefs(port: CloudPort) {
     void save({ ...prefs, proxyMode: "custom", proxyUrl }, true);
   }
 
+  function applyDetectedProxy(url: string) {
+    const trimmed = url.trim();
+    if (!validProxyUrl(trimmed)) return;
+    setDraft(null);
+    setInvalid(false);
+    void save({ ...prefs, proxyMode: "custom", proxyUrl: trimmed }, true);
+  }
+
   return {
     mode,
     address,
@@ -427,16 +438,21 @@ function useNetworkPrefs(port: CloudPort) {
     edit,
     changeMode,
     saveProxy,
+    applyDetectedProxy,
     feedback,
     saving,
     loadState,
     canSave: !!port.saveByosNetworkPrefs,
     prefs,
-    saveRoute: (route: "site" | "updater", mode: ByosProxyMode | "inherit", url: string | null) =>
+    saveRoute: (route: "site" | "updater", mode: ByosApiProxyMode, url: string | null) =>
       void save(
         route === "site"
           ? { ...prefs, apiProxyMode: mode, apiProxyUrl: url }
-          : { ...prefs, updaterProxyMode: mode, updaterProxyUrl: url },
+          : {
+              ...prefs,
+              updaterProxyMode: (mode === "auto" ? "inherit" : mode) as ByosProxyMode | "inherit",
+              updaterProxyUrl: url,
+            },
         false,
       ),
     toggleWifi: (wifi: boolean) => void save({ ...prefs, mobileDataOriginals: !wifi }, false),
@@ -457,12 +473,13 @@ function ProxyRoute({
   network: NetworkSettings;
   locked: boolean;
 }) {
-  const label = route === "site" ? "破晓主站" : "更新服务";
+  const label = route === "site" ? "破晓主站与授权中继" : "应用更新服务";
   const [draft, setDraft] = useState<string | null>(null);
+  const defaultRoute: ByosApiProxyMode = route === "site" ? "auto" : "inherit";
   const mode =
     draft !== null
       ? "custom"
-      : (network.prefs[route === "site" ? "apiProxyMode" : "updaterProxyMode"] ?? "inherit");
+      : (network.prefs[route === "site" ? "apiProxyMode" : "updaterProxyMode"] ?? defaultRoute);
   const saved = network.prefs[route === "site" ? "apiProxyUrl" : "updaterProxyUrl"] ?? "";
   const value = draft ?? saved;
   const valid = validProxyUrl(value.trim());
@@ -475,7 +492,7 @@ function ProxyRoute({
           value={mode}
           disabled={locked}
           onChange={(e) => {
-            const next = e.currentTarget.value as ByosProxyMode | "inherit";
+            const next = e.currentTarget.value as ByosApiProxyMode;
             if (next === "custom") {
               setDraft(saved);
               return;
@@ -484,6 +501,7 @@ function ProxyRoute({
             network.saveRoute(route, next, null);
           }}
         >
+          {route === "site" && <option value="auto">智能分流（直连优先，失败自动走代理）</option>}
           <option value="inherit">跟随云盘设置</option>
           {proxyModes.map(([id, name]) => (
             <option key={id} value={id}>
@@ -507,7 +525,7 @@ function ProxyRoute({
             />
           </label>
           <button
-            className="profile-button"
+            className="profile-button min-h-[44px]"
             disabled={locked || !valid}
             onClick={() => {
               network.saveRoute(route, "custom", value.trim());
@@ -524,15 +542,46 @@ function ProxyRoute({
     </div>
   );
 }
+function routeLabel(route?: ByosNetworkSegment["routeUsed"]) {
+  if (route === "proxy") return "经代理";
+  if (route === "vpn") return "经 VPN";
+  if (route === "direct") return "直连";
+  return "";
+}
+function systemNetworkSummary(
+  snapshot?: ByosSystemNetworkSnapshot,
+  effectiveProxy?: string | null,
+) {
+  if (!snapshot) return "";
+  const net =
+    snapshot.networkType === "wifi"
+      ? "Wi-Fi"
+      : snapshot.networkType === "ethernet"
+        ? "有线 / 桌面网络"
+        : snapshot.networkType === "cellular"
+          ? "移动数据"
+          : snapshot.networkType === "offline"
+            ? "离线"
+            : "已联网";
+  const parts = [net];
+  if (snapshot.vpnActive) parts.push("已检测到 VPN / 虚拟网卡");
+  if (effectiveProxy) parts.push("系统代理 " + effectiveProxy);
+  else if (snapshot.pacUrl) parts.push("系统自动代理（PAC）");
+  else if (!snapshot.vpnActive) parts.push("未配置系统代理（直连）");
+  return parts.join(" · ");
+}
 function segmentText(result: ByosNetworkSegment) {
   const reason = result.ok
     ? "可连接"
-    : result.status === 401
-      ? "授权失效"
-      : classifyCloudNetworkError(result.errorCode) || "连接失败";
-  return (
-    reason + " · " + result.latencyMs + " 毫秒" + (result.status ? " · HTTP " + result.status : "")
-  );
+    : result.errorCode === "not_configured"
+      ? "服务端未配置默认应用编号"
+      : result.status === 401
+        ? "授权失效"
+        : classifyCloudNetworkError(result.errorCode) || "连接失败";
+  const route = routeLabel(result.routeUsed);
+  return [reason, route, `${result.latencyMs} 毫秒`, result.status ? `HTTP ${result.status}` : ""]
+    .filter(Boolean)
+    .join(" · ");
 }
 function NetworkDiagnosis({ disabled }: { disabled: boolean }) {
   const [result, setResult] = useState<ByosDiagnosis | null>(null);
@@ -551,35 +600,43 @@ function NetworkDiagnosis({ disabled }: { disabled: boolean }) {
     }
   }
   return (
-    <div>
-      <h3 className="ps-display-title">网络诊断</h3>
+    <div className="flex flex-col gap-2">
+      <h3 className="ps-display-title m-0 text-[14px]">三段式网络诊断</h3>
       <div className="flex flex-wrap gap-x-4">
         {(["gdrive", "onedrive"] as const).map((provider) => (
           <button
             key={provider}
             type="button"
             disabled={pending || disabled}
-            className="profile-link"
+            className="profile-link min-h-[44px]"
             onClick={() => void diagnose(provider)}
           >
             诊断 {provider === "gdrive" ? "Google Drive" : "OneDrive"}
           </button>
         ))}
       </div>
-      <div role="status" className="profile-hint">
-        {pending
-          ? "正在检查网络…"
-          : failed
-            ? "诊断未完成，请重试。"
-            : result && (
-                <>
-                  <p>主站授权中继 · {segmentText(result.relay)}</p>
-                  <p>
-                    {result.provider === "gdrive" ? "Google Drive" : "OneDrive"} 文件接口 ·{" "}
-                    {segmentText(result.cloud)}
-                  </p>
-                </>
+      <div role="status" className="profile-hint space-y-1">
+        {pending ? (
+          <p className="m-0">正在逐段检查本机代理、主站中继与云盘接口…</p>
+        ) : failed ? (
+          <p className="m-0">诊断未完成，请重试。</p>
+        ) : (
+          result && (
+            <>
+              {result.systemNetwork && (
+                <p className="m-0">
+                  1. 本机网络 ·{" "}
+                  {systemNetworkSummary(result.systemNetwork, result.effectiveSystemProxy)}
+                </p>
               )}
+              <p className="m-0">2. 破晓主站授权中继 · {segmentText(result.relay)}</p>
+              <p className="m-0">
+                3. {result.provider === "gdrive" ? "Google Drive" : "OneDrive"} 文件接口 ·{" "}
+                {segmentText(result.cloud)}
+              </p>
+            </>
+          )
+        )}
       </div>
     </div>
   );
@@ -587,10 +644,75 @@ function NetworkDiagnosis({ disabled }: { disabled: boolean }) {
 function NetworkSection({ network, disabled }: { network: NetworkSettings; disabled: boolean }) {
   const errorId = useId();
   const locked = disabled || network.saving || network.loadState !== "ready" || !network.canSave;
+  const [detecting, setDetecting] = useState(false);
+  const [detected, setDetected] = useState<ByosLocalProxyDetectionResult | null>(null);
+  const [detectError, setDetectError] = useState("");
+  const port = getClientPort();
+
+  async function detectLocal() {
+    if (detecting || !port.detectByosLocalProxies) return;
+    setDetecting(true);
+    setDetectError("");
+    try {
+      setDetected(await port.detectByosLocalProxies());
+    } catch {
+      setDetectError("本机代理探测未完成，请手动填写或稍后重试。");
+    } finally {
+      setDetecting(false);
+    }
+  }
+
   return (
     <section className="flex min-w-0 flex-col gap-3 border-t border-[var(--border-hair)] pt-4">
-      <h3 className="ps-display-title m-0 text-[15px]">网络与代理</h3>
-      <p>云盘</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="ps-display-title m-0 text-[15px]">网络与代理</h3>
+        {port.detectByosLocalProxies && (
+          <button
+            type="button"
+            className="profile-link min-h-[44px] text-[13px]"
+            disabled={locked || detecting}
+            onClick={() => void detectLocal()}
+          >
+            {detecting ? "正在探测本机代理…" : "自动检测本机代理"}
+          </button>
+        )}
+      </div>
+      {detected && (
+        <div
+          role="status"
+          className="flex flex-col gap-2 rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] p-3"
+        >
+          <p className="profile-hint m-0">
+            当前环境：{systemNetworkSummary(detected.systemNetwork, detected.effectiveSystemProxy)}
+          </p>
+          {detected.proxies.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {detected.proxies.map((item) => (
+                <button
+                  key={`${item.protocol}-${item.port}`}
+                  type="button"
+                  disabled={locked}
+                  className="profile-button min-h-[44px] px-3 text-[13px]"
+                  onClick={() => network.applyDetectedProxy(item.url)}
+                >
+                  应用 {item.url}（{item.label}）
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="profile-hint m-0">
+              未发现本机常见代理端口（7890 / 7897 / 10808 / 10809 等）。若已开启 TUN
+              虚拟网卡，选择「跟随系统」即可。
+            </p>
+          )}
+        </div>
+      )}
+      {detectError && (
+        <p role="alert" className="profile-status m-0" data-state="error">
+          {detectError}
+        </p>
+      )}
+      <p className="m-0 text-[14px] text-[var(--ink-secondary)]">云盘代理策略</p>
       <Choices
         label="网络与代理"
         options={proxyModes}
@@ -613,7 +735,7 @@ function NetworkSection({ network, disabled }: { network: NetworkSettings; disab
             <input
               className="box-border min-h-[44px] w-full text-[16px]"
               type="url"
-              placeholder="例如 http://127.0.0.1:7890"
+              placeholder="例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:10808"
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}
@@ -638,9 +760,16 @@ function NetworkSection({ network, disabled }: { network: NetworkSettings; disab
           )}
         </form>
       )}
-      {proxyRoutes.map((route) => (
-        <ProxyRoute key={route} route={route} network={network} locked={locked} />
-      ))}
+      <Disclosure label="高级分流设置（主站与更新）">
+        <div className="profile-stack pt-2">
+          <p className="profile-hint m-0">
+            破晓主站默认启用智能分流：优先直连，若当前网络受阻则自动经代理转发。
+          </p>
+          {proxyRoutes.map((route) => (
+            <ProxyRoute key={route} route={route} network={network} locked={locked} />
+          ))}
+        </div>
+      </Disclosure>
       <ProfileSwitch
         label="仅 Wi-Fi 自动传原书"
         hint="使用移动网络或无法识别网络时，仍会自动同步进度与笔记。手动同步不受限制。"
@@ -1504,6 +1633,7 @@ type DriveAttempt = {
   phase: "starting" | "awaiting-browser";
   nonce?: string;
   cleanup?: () => void;
+  submitManual?: (rawUrl: string) => boolean;
   cancel: (nonce: string) => void;
 };
 
@@ -1564,7 +1694,11 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
     setError(null);
   }
 
-  async function startAuth(syncBookFiles: boolean, autoSyncOnLaunch: boolean) {
+  async function startAuth(
+    syncBookFiles: boolean,
+    autoSyncOnLaunch: boolean,
+    customClientId?: string,
+  ) {
     if (!enabled || exchanging || props.action.busy) return;
     if (activeAttempt.current && activeAttempt.current.phase !== "awaiting-browser") return;
     cancel();
@@ -1586,7 +1720,11 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
 
     try {
       // The native start command launches the browser exactly once.
-      const { started, nonce, expiresAtMs } = await onStartGoogleDriveAuth(provider);
+      const cleanClientId = customClientId?.trim() || undefined;
+      const { started, nonce, expiresAtMs } = await onStartGoogleDriveAuth(
+        provider,
+        cleanClientId ? { customClientId: cleanClientId } : undefined,
+      );
       if (id !== attemptId.current) {
         if (nonce) attempt.cancel(nonce);
         return;
@@ -1673,6 +1811,12 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
       window.addEventListener("ps-oauth-callback", onCallback);
       window.addEventListener("focus", takePending);
       document.addEventListener("visibilitychange", onVisible);
+      attempt.submitManual = (rawUrl: string) => {
+        const parsed = driveCallback(rawUrl, provider);
+        if (!parsed || parsed.nonce !== nonce) return false;
+        void consume(rawUrl.trim());
+        return true;
+      };
       attempt.cleanup = () => {
         window.clearTimeout(timeout);
         window.removeEventListener("ps-oauth-callback", onCallback);
@@ -1685,6 +1829,12 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
     }
   }
 
+  function submitManualCallback(rawUrl: string): boolean {
+    const attempt = activeAttempt.current;
+    if (!attempt || attempt.phase !== "awaiting-browser" || !attempt.submitManual) return false;
+    return attempt.submitManual(rawUrl);
+  }
+
   return {
     phase,
     error: effectiveError,
@@ -1692,11 +1842,14 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
     pending: !!pending,
     failedSync,
     startAuth,
+    submitManualCallback,
     cancel,
     enabled,
     unavailable: failureKind === "configuration",
   };
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function DriveConnectPanel({
   provider,
@@ -1713,8 +1866,27 @@ function DriveConnectPanel({
   onCancel: () => void;
 }) {
   const [syncBooks, setSyncBooks] = useState(byos.connected ? byos.syncBookFiles : true);
+  const [manualUrl, setManualUrl] = useState("");
+  const [manualError, setManualError] = useState("");
+  const [customClientId, setCustomClientId] = useState("");
   const busy = actionBusy || auto.pending || auth.exchanging || auth.pending;
   const waiting = auth.phase === "awaiting-browser";
+  const customValid = UUID_RE.test(customClientId.trim());
+
+  function handleManualSubmit() {
+    setManualError("");
+    const trimmed = manualUrl.trim();
+    if (!trimmed) {
+      setManualError("请粘贴浏览器页面显示的完整返回链接。");
+      return;
+    }
+    if (!auth.submitManualCallback(trimmed)) {
+      setManualError("链接无效或与本次授权不匹配，请核对后重新粘贴。");
+      return;
+    }
+    setManualUrl("");
+  }
+
   return (
     <section className="profile-stack border-t border-[var(--border-hair)] pt-4">
       <p>
@@ -1748,6 +1920,43 @@ function DriveConnectPanel({
               账号并确认授权，然后返回 PowlShaw。
             </p>
             {provider === "gdrive" && <p className="profile-hint">{googleDriveTestingGuidance}</p>}
+            <Disclosure label="浏览器未自动返回？粘贴返回链接完成连接">
+              <div className="profile-stack pt-2">
+                <p className="profile-hint m-0">
+                  如果在手机浏览器或桌面浏览器中未能自动跳回应用，可复制授权完成页上的返回链接粘贴到此处。
+                </p>
+                <div className="flex flex-wrap items-end gap-2">
+                  <label className="profile-field min-w-0 flex-[1_1_13rem]">
+                    授权返回链接
+                    <input
+                      type="url"
+                      className="box-border min-h-[44px] w-full text-[16px]"
+                      placeholder="粘贴授权完成页显示的完整返回链接"
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={manualUrl}
+                      onChange={(e) => {
+                        setManualUrl(e.currentTarget.value);
+                        setManualError("");
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="profile-button min-h-[44px] min-w-[44px]"
+                    onClick={handleManualSubmit}
+                  >
+                    完成连接
+                  </button>
+                </div>
+                {manualError && (
+                  <p role="alert" className="profile-status m-0" data-state="error">
+                    {manualError}
+                  </p>
+                )}
+              </div>
+            </Disclosure>
           </>
         )}
         {!auth.unavailable && (
@@ -1769,8 +1978,46 @@ function DriveConnectPanel({
             )}
           </button>
         )}
+        {provider === "onedrive" && (
+          <Disclosure
+            label={
+              auth.unavailable
+                ? "使用自定义 Microsoft 应用编号连接 OneDrive"
+                : "使用自定义 Microsoft 应用编号（可选）"
+            }
+          >
+            <div className="profile-stack pt-2">
+              <p className="profile-hint m-0">
+                支持填入你在 Microsoft Entra 注册的公开客户端应用编号（UUID），直连 Microsoft
+                授权，无需依赖服务端默认配置。
+              </p>
+              <label className="profile-field">
+                Microsoft 应用编号（Client ID）
+                <input
+                  type="text"
+                  className="box-border min-h-[44px] w-full text-[16px]"
+                  placeholder="例如 11111111-2222-3333-4444-555555555555"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  disabled={busy && !waiting}
+                  value={customClientId}
+                  onChange={(e) => setCustomClientId(e.currentTarget.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="profile-button ps-tap-44 min-h-12 w-full"
+                disabled={(busy && !waiting) || !customValid}
+                onClick={() => void auth.startAuth(syncBooks, auto.checked, customClientId.trim())}
+              >
+                使用此应用编号连接 OneDrive
+              </button>
+            </div>
+          </Disclosure>
+        )}
         {auth.pending && (
-          <button type="button" className="profile-link" onClick={onCancel}>
+          <button type="button" className="profile-link min-h-[44px]" onClick={onCancel}>
             取消授权
           </button>
         )}

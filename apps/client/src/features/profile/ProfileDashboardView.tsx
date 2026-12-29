@@ -157,7 +157,10 @@ export interface ProfileDashboardViewProps {
     },
   ) => Promise<void>;
   readonly onTestByosConnection?: (input: CloudConnection) => Promise<ByosConnectionTestResult>;
-  readonly onStartGoogleDriveAuth?: (provider?: DriveProvider) => Promise<{
+  readonly onStartGoogleDriveAuth?: (
+    provider?: DriveProvider,
+    options?: { customClientId?: string },
+  ) => Promise<{
     readonly started: boolean;
     readonly nonce: string;
     readonly expiresAtMs: number;

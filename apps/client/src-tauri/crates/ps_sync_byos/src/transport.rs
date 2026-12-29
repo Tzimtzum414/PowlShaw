@@ -116,18 +116,41 @@ pub fn apply_network_config(
     config: &NetworkConfig,
 ) -> Result<ClientBuilder> {
     let builder = match config.proxy_mode {
-        ProxyMode::System => builder,
+        ProxyMode::System => {
+            // Use our 5-OS system proxy resolver first so Windows `https=127.0.0.1:7890`
+            // (HTTP CONNECT, not TLS-to-proxy) and `socks=` -> `socks5h://` work reliably,
+            // and Android/iOS/Linux snapshots apply transparently.
+            let snapshot = crate::system_proxy::current_system_network_snapshot();
+            if let Some(resolved) = crate::system_proxy::effective_system_proxy(&snapshot) {
+                let proxy = crate::system_proxy::build_reqwest_proxy(
+                    &resolved.url,
+                    resolved.no_proxy.as_deref(),
+                )?;
+                builder.no_proxy().proxy(proxy)
+            } else {
+                // No explicit proxy detected (e.g. direct or TUN/VPN mode). Bypass hyper-util's
+                // Windows parser while keeping macOS SystemConfiguration fallback intact.
+                #[cfg(target_os = "macos")]
+                {
+                    builder
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    builder.no_proxy()
+                }
+            }
+        }
         ProxyMode::Direct => builder.no_proxy(),
         ProxyMode::Custom => {
             let url = validate_proxy_url(config.proxy_url.as_deref().unwrap_or_default())?;
-            let proxy = reqwest::Proxy::all(url).map_err(reqwest::Error::without_url)?;
+            let proxy = crate::system_proxy::build_reqwest_proxy(&url, None)?;
             builder.no_proxy().proxy(proxy)
         }
     };
     let (builder, connect, timeout, keepalive, idle) = if config.weak_network_mode {
-        (builder.http1_only(), 5, 10, 20, 30)
+        (builder.http1_only(), 20, 90, 20, 30)
     } else {
-        (builder, 3, 5, 30, 45)
+        (builder, 12, 45, 30, 45)
     };
     Ok(builder
         .connect_timeout(Duration::from_secs(connect))
@@ -249,16 +272,23 @@ pub fn object_limit(key: &str) -> usize {
 }
 pub fn chunk_timeout() -> Duration {
     Duration::from_secs(if default_network_config().weak_network_mode {
-        30
+        120
     } else {
-        15
+        60
     })
 }
 pub fn quota_timeout() -> Duration {
     Duration::from_secs(if default_network_config().weak_network_mode {
-        8
+        25
     } else {
-        4
+        15
+    })
+}
+pub fn probe_timeout() -> Duration {
+    Duration::from_secs(if default_network_config().weak_network_mode {
+        20
+    } else {
+        12
     })
 }
 pub trait Cloud {
@@ -390,16 +420,12 @@ struct RetryBudget {
 }
 
 const NORMAL: RetryBudget = RetryBudget {
-    delays_ms: &[300, 600],
+    delays_ms: &[400, 1000, 2200],
     max_after_secs: 10,
 };
 const WEAK: RetryBudget = RetryBudget {
-    delays_ms: &[500, 1000],
-    max_after_secs: 10,
-};
-const THROTTLED_WRITE: RetryBudget = RetryBudget {
-    delays_ms: &[250],
-    max_after_secs: 3,
+    delays_ms: &[600, 1500, 3000, 5000],
+    max_after_secs: 15,
 };
 
 impl RetryBudget {
@@ -424,9 +450,7 @@ impl RetryBudget {
         retry_after: Option<&reqwest::header::HeaderValue>,
     ) -> Option<Duration> {
         match (idempotent, status) {
-            (false, 429) if retry_after.is_some() => {
-                THROTTLED_WRITE.retry_delay(attempt, retry_after)
-            }
+            // Never automatically replay non-idempotent creates even on 429; caller decides.
             (true, 429 | 503) => self.retry_delay(attempt, retry_after),
             (true, 408 | 500 | 502 | 504) => self.retry_delay(attempt, None),
             _ => None,
@@ -476,12 +500,12 @@ fn gateway_errors_retry_only_reads_and_writes_require_explicit_throttling() {
     assert!(
         budget
             .response_retry_delay(429, false, 0, Some(&after))
-            .is_some()
+            .is_none()
     );
     assert!(
         budget
-            .response_retry_delay(429, false, 1, Some(&after))
-            .is_none()
+            .response_retry_delay(429, true, 0, Some(&after))
+            .is_some()
     );
 }
 
@@ -616,17 +640,17 @@ impl Remote {
     pub fn collection(&self, path: &str) -> Result<()> {
         if matches!(self.credentials, Credentials::Basic(..)) {
             ensure!(path.ends_with('/') && safe_cloud_path(path));
-            let status = self
-                .request(
+            let status = send_cloud_request(
+                self.request(
                     Method::from_bytes(b"MKCOL")?,
                     path,
                     "",
                     &[],
                     OffsetDateTime::now_utc(),
-                )?
-                .send()
-                .map_err(reqwest::Error::without_url)?
-                .status();
+                )?,
+                true,
+            )?
+            .status();
             ensure!(
                 status.is_success() || status.as_u16() == 405,
                 "collection unavailable"
@@ -738,7 +762,7 @@ impl Remote {
             .header("Depth", "0")
             .header("Content-Length", "0")
         };
-        Ok(request.timeout(Duration::from_secs(5)))
+        Ok(request.timeout(probe_timeout()))
     }
 
     /// Test the configured root once without writing, listing children or invoking
@@ -939,9 +963,22 @@ impl Cloud for Remote {
             {
                 return Ok(Vec::new());
             }
+            if !s3 {
+                ensure!(
+                    response.status().as_u16() == 207,
+                    "incomplete listing: unexpected WebDAV status {}",
+                    response.status()
+                );
+            }
             let raw = String::from_utf8(read_cloud_response(response, 4 << 20)?)?;
             let doc =
                 roxmltree::Document::parse(&raw).context("incomplete listing: invalid XML")?;
+            if !s3 {
+                ensure!(
+                    doc.root_element().has_tag_name("multistatus"),
+                    "incomplete listing: unexpected WebDAV XML root"
+                );
+            }
             for node in doc
                 .descendants()
                 .filter(|n| n.has_tag_name(if s3 { "Key" } else { "href" }))
@@ -1170,7 +1207,10 @@ fn active_control_is_thread_local_and_restored_after_unwinding() {
 
 #[test]
 fn retry_schedules_and_server_limits_are_bounded() {
-    for (budget, expected) in [(NORMAL, &[300, 600][..]), (WEAK, &[500, 1000])] {
+    for (budget, expected) in [
+        (NORMAL, &[400, 1000, 2200][..]),
+        (WEAK, &[600, 1500, 3000, 5000]),
+    ] {
         for status in [408, 429, 500, 502, 503, 504] {
             for (attempt, ms) in expected.iter().enumerate() {
                 assert_eq!(
@@ -1204,7 +1244,7 @@ fn retry_schedules_and_server_limits_are_bounded() {
     let write = |status, value: &str| {
         WEAK.response_retry_delay(status, false, 0, Some(&value.parse().unwrap()))
     };
-    assert_eq!(write(429, "3"), Some(Duration::from_secs(3)));
+    assert_eq!(write(429, "3"), None);
     assert_eq!(write(429, "4"), None);
     assert_eq!(write(503, "1"), None);
 }
@@ -1291,7 +1331,7 @@ fn requests() -> Result<()> {
     let probe = s.probe_request()?.build()?;
     assert_eq!(probe.method(), Method::HEAD);
     assert!(probe.headers().contains_key("authorization"));
-    assert_eq!(probe.timeout(), Some(&Duration::from_secs(5)));
+    assert_eq!(probe.timeout(), Some(&probe_timeout()));
     let req = s.request(Method::PUT, "a.ndjson", "", b"abc", t)?.build()?;
     assert_eq!(req.headers()["if-none-match"], "*");
     assert_eq!(req.headers()["x-amz-date"], "20130524T000000Z");
@@ -1309,7 +1349,7 @@ fn requests() -> Result<()> {
     assert_eq!(probe.method().as_str(), "PROPFIND");
     assert_eq!(probe.headers()["Depth"], "0");
     assert!(probe.headers().contains_key("authorization"));
-    assert_eq!(probe.timeout(), Some(&Duration::from_secs(5)));
+    assert_eq!(probe.timeout(), Some(&probe_timeout()));
     for (status, expected) in [
         (401, "auth_failed"),
         (403, "auth_failed"),

@@ -40,17 +40,161 @@ export function validFace(face: LocalFace) {
   );
 }
 
+export function hasCjkText(s: string): boolean {
+  return /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(s);
+}
+
+export function fontWeightCode(weight: number): string {
+  if (weight <= 149) return "T";
+  if (weight <= 249) return "EL";
+  if (weight <= 349) return "L";
+  if (weight <= 449) return "R";
+  if (weight <= 549) return "M";
+  if (weight <= 649) return "SB";
+  if (weight <= 749) return "B";
+  if (weight <= 849) return "EB";
+  return "H";
+}
+
+export function fontWeightZh(weight: number): string {
+  if (weight <= 149) return "极细";
+  if (weight <= 249) return "特细";
+  if (weight <= 349) return "细体";
+  if (weight <= 449) return "常规";
+  if (weight <= 549) return "中等";
+  if (weight <= 649) return "半粗";
+  if (weight <= 749) return "粗体";
+  if (weight <= 849) return "特粗";
+  return "极粗";
+}
+
+export function formatFontVariantLabel(
+  weight: number,
+  explicitCode?: string,
+  italic = false,
+): string {
+  const code = explicitCode?.trim() || fontWeightCode(weight);
+  const zh = fontWeightZh(weight);
+  return `${code} · ${zh}${italic ? " · 斜体" : ""}`;
+}
+
+export function extractExplicitVariant(
+  raw: string,
+): { code: string; label: string; weight: number } | null {
+  let cleaned = raw
+    .trim()
+    .replace(/\.(?:ttf|otf|woff2?|ttc)$/i, "")
+    .replace(/[\s_-]+v\d+(?:\.\d+)*$/i, "")
+    .replace(/[\s_-]+(?:GB18030|GB2312|GBK|GB)$/i, "")
+    .trim();
+
+  const wMatch = /[\s_-]+(W0?[1-9])$/i.exec(cleaned);
+  if (wMatch) {
+    const code = wMatch[1]!.toUpperCase();
+    const n = Number(code.slice(1));
+    const w = Math.max(100, Math.min(900, n * 100));
+    return { code, label: `${code} · ${fontWeightZh(w)}`, weight: w };
+  }
+
+  const shortMatch =
+    /[\s_-]+(Thin|Extra\s*Light|Ultra\s*Light|Light|Regular|Normal|Roman|Book|Medium|Semi\s*Bold|Demi\s*Bold|Demi|Bold|Extra\s*Bold|Ultra\s*Bold|Black|Heavy|EL|UL|SB|DB|EB|UB|T|L|R|M|B|H)$/i.exec(
+      cleaned,
+    );
+  if (shortMatch) {
+    const token = shortMatch[1]!.toLowerCase().replace(/\s+/g, "");
+    const table: Record<string, [string, number]> = {
+      t: ["T", 100],
+      thin: ["T", 100],
+      el: ["EL", 200],
+      ul: ["EL", 200],
+      extralight: ["EL", 200],
+      ultralight: ["EL", 200],
+      l: ["L", 300],
+      light: ["L", 300],
+      r: ["R", 400],
+      regular: ["R", 400],
+      normal: ["R", 400],
+      roman: ["R", 400],
+      book: ["R", 400],
+      m: ["M", 500],
+      medium: ["M", 500],
+      sb: ["SB", 600],
+      db: ["SB", 600],
+      semibold: ["SB", 600],
+      demibold: ["SB", 600],
+      demi: ["SB", 600],
+      b: ["B", 700],
+      bold: ["B", 700],
+      eb: ["EB", 800],
+      ub: ["EB", 800],
+      extrabold: ["EB", 800],
+      ultrabold: ["EB", 800],
+      h: ["H", 900],
+      heavy: ["H", 900],
+      black: ["H", 900],
+    };
+    const hit = table[token];
+    if (hit) {
+      const [code, weight] = hit;
+      return { code, label: `${code} · ${fontWeightZh(weight)}`, weight };
+    }
+  }
+
+  cleaned = cleaned.replace(/[\s_-]+$/, "");
+  const zhTable: readonly [string, string, number][] = [
+    ["极细体", "T", 100],
+    ["极细", "T", 100],
+    ["特细体", "EL", 200],
+    ["特细", "EL", 200],
+    ["纤细体", "EL", 200],
+    ["纤细", "EL", 200],
+    ["细体", "L", 300],
+    ["常规体", "R", 400],
+    ["常规", "R", 400],
+    ["标准体", "R", 400],
+    ["标准", "R", 400],
+    ["准圆", "R", 400],
+    ["正体", "R", 400],
+    ["书体", "R", 400],
+    ["中等体", "M", 500],
+    ["中等", "M", 500],
+    ["中黑", "M", 500],
+    ["中粗", "SB", 600],
+    ["半粗体", "SB", 600],
+    ["半粗", "SB", 600],
+    ["粗体", "B", 700],
+    ["特粗体", "EB", 800],
+    ["特粗", "EB", 800],
+    ["极粗体", "H", 900],
+    ["极粗", "H", 900],
+    ["浓黑", "H", 900],
+    ["重黑", "H", 900],
+  ];
+  for (const [suffix, code, weight] of zhTable) {
+    if (cleaned.endsWith(suffix) && [...cleaned.slice(0, -suffix.length).trim()].length >= 2) {
+      return { code, label: `${code} · ${fontWeightZh(weight)}`, weight };
+    }
+  }
+  return null;
+}
+
 export function weightOf(f: Pick<LocalFace, "weight" | "style" | "fullName">) {
-  if (f.weight) return Math.max(100, Math.min(900, Math.round(f.weight / 50) * 50));
+  const explicit = extractExplicitVariant(f.fullName) ?? extractExplicitVariant(`F ${f.style}`);
+  if (f.weight) {
+    const rounded = Math.max(100, Math.min(900, Math.round(f.weight / 50) * 50));
+    if (rounded === 400 && explicit && explicit.weight !== 400) return explicit.weight;
+    return rounded;
+  }
+  if (explicit) return explicit.weight;
   const s = (f.style + " " + f.fullName).replaceAll(/[\s_-]/g, "");
   if (/thin|极细/i.test(s)) return 100;
   if (/(extra|ultra)light|特细/i.test(s)) return 200;
-  if (/light|细体|细/i.test(s)) return 300;
-  if (/medium|中黑|中等|中/i.test(s)) return 500;
-  if (/(semi|demi)bold|半粗/i.test(s)) return 600;
+  if (/light|细体/i.test(s)) return 300;
+  if (/medium|中黑|中等/i.test(s)) return 500;
+  if (/(semi|demi)bold|半粗|中粗/i.test(s)) return 600;
   if (/(extra|ultra)bold|特粗/i.test(s)) return 800;
-  if (/black|heavy|浓黑|极粗/i.test(s)) return 900;
-  return /bold|粗体|粗/i.test(s) ? 700 : 400;
+  if (/black|heavy|浓黑|极粗|重黑/i.test(s)) return 900;
+  return /bold|粗体/i.test(s) ? 700 : 400;
 }
 
 export function stretchOf(f: Pick<LocalFace, "stretch" | "style" | "fullName">): string {
@@ -66,15 +210,67 @@ export function isItalicFace(f: Pick<LocalFace, "italic" | "style" | "fullName">
   return /\b(italic|oblique)\b|斜体/i.test(`${f.style} ${f.fullName}`);
 }
 
-/** Normalize GDI/subfamily suffixes (e.g. "Source Han Serif SC Light" -> "Source Han Serif SC"). */
+/** Normalize GDI/subfamily/R-M-B/W1-W9/CJK suffixes into one stable family name. */
 export function canonicalFamilyName(raw: string): string {
-  const cleaned = raw
+  let cleaned = raw
     .trim()
-    .replace(
-      /\s+(?:Thin|Extra\s*Light|Ultra\s*Light|Light|Regular|Normal|Book|Medium|Semi\s*Bold|Demi\s*Bold|Bold|Extra\s*Bold|Ultra\s*Bold|Black|Heavy|Italic|Oblique|Condensed|Narrow|Expanded)$/i,
-      "",
-    )
+    .replace(/\.(?:ttf|otf|woff2?|ttc)$/i, "")
+    .replace(/[\s_-]+v\d+(?:\.\d+)*$/i, "")
     .trim();
+
+  // Strip up to two trailing qualifier passes (e.g. "-R-GB" -> "-R" -> base).
+  // Keep regional script markers (SC/TC/CN/HK/TW) intact so Simplified/Traditional families never collide.
+  for (let i = 0; i < 3; i++) {
+    const next = cleaned
+      .replace(/[\s_-]+(?:GB18030|GB2312|GBK|GB)$/i, "")
+      .replace(/[\s_-]+W0?[1-9]$/i, "")
+      .replace(
+        /[\s_-]+(?:Thin|Extra\s*Light|Ultra\s*Light|Light|Regular|Normal|Roman|Book|Medium|Semi\s*Bold|Demi\s*Bold|Demi|Bold|Extra\s*Bold|Ultra\s*Bold|Black|Heavy|Italic|Oblique|Condensed|Narrow|Expanded|EL|UL|SB|DB|EB|UB|T|L|R|M|B|H)$/i,
+        "",
+      )
+      .trim();
+    if (next === cleaned || [...next].length < 2) break;
+    cleaned = next;
+  }
+
+  const zhSuffixes = [
+    "极细体",
+    "极细",
+    "特细体",
+    "特细",
+    "纤细体",
+    "纤细",
+    "细体",
+    "常规体",
+    "常规",
+    "标准体",
+    "标准",
+    "准圆",
+    "正体",
+    "书体",
+    "中等体",
+    "中等",
+    "中黑",
+    "中粗",
+    "半粗体",
+    "半粗",
+    "粗体",
+    "特粗体",
+    "特粗",
+    "极粗体",
+    "极粗",
+    "浓黑",
+    "重黑",
+  ];
+  for (const suffix of zhSuffixes) {
+    if (cleaned.endsWith(suffix)) {
+      const prefix = cleaned.slice(0, -suffix.length).replace(/[\s_-]+$/, "");
+      if ([...prefix].length >= 2) {
+        cleaned = prefix;
+        break;
+      }
+    }
+  }
   return cleaned || raw.trim();
 }
 
@@ -380,15 +576,57 @@ export function selectedLocalFont(key: string) {
   }
 }
 
+const DEFAULT_SPECIMEN =
+  "微风拂过素纸，行间留白如晨光。她轻声问道：“第 12 页的那句话，你还记得吗？”";
+
+const FRONT_MATTER_NOISE =
+  /copyright|©|\(c\)|all rights reserved|published by|joint publishing|sdx joint|isbn|issn|cip\b|图书在版编目|版权所有|侵权必究|未经许可|不得翻印|出版发行|出版社|责任编辑|装帧设计|封面设计|印次|版次|定价|书号|印张|字数|开本|地址：|邮编|传真|电话|https?:\/\/|www\.|@/i;
+
+function isCleanSpecimenText(raw: string): boolean {
+  const text = raw.trim();
+  if (text.length < 6) return false;
+  if (FRONT_MATTER_NOISE.test(text)) return false;
+  const cjkCount = (text.match(/[\u3400-\u4dbf\u4e00-\u9fff]/g) ?? []).length;
+  const latinCount = (text.match(/[A-Za-z]/g) ?? []).length;
+  // Reject English/ASCII boilerplate lines (e.g. publisher credits) when looking for CJK reading samples.
+  if (cjkCount === 0 && latinCount >= 8) return false;
+  if (cjkCount > 0 && latinCount > cjkCount * 2) return false;
+  return cjkCount >= 4 || text.length >= 12;
+}
+
 export function sampleSentence(paragraphs?: readonly ReaderParagraph[]) {
-  const visible = paragraphs?.filter(
-    (p) => !p.hasHeimu && !p.text.includes("[黑幕]") && p.text.trim(),
-  );
-  const first = (visible?.find((p) => p.text.length >= 12) ?? visible?.[0])?.text.trim();
-  return (
-    first?.split(/(?<=[。！？!?])|\n/u)[0]?.slice(0, 96) ||
-    "雨停了。她问：“第 12 页的那句话，你还记得吗？”"
-  );
+  const visible = paragraphs
+    ?.filter((p) => !p.hasHeimu && !p.text.includes("[黑幕]") && p.text.trim())
+    .map((p) => p.text.trim());
+  const clean =
+    visible?.find((p) => p.length >= 12 && isCleanSpecimenText(p)) ??
+    visible?.find(isCleanSpecimenText);
+  if (!clean) return DEFAULT_SPECIMEN;
+  const sentences = clean
+    .split(/(?<=[。！？!?])|\n/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const picked = sentences.find((s) => s.length >= 5 && isCleanSpecimenText(s)) ?? clean;
+  return picked.slice(0, 84) || DEFAULT_SPECIMEN;
+}
+
+export function findReadingFont(
+  fonts: readonly ReadingFontPreset[],
+  key: string,
+): ReadingFontPreset | undefined {
+  const direct = fonts.find((font) => font.key === key);
+  if (direct) return direct;
+  for (const font of fonts) {
+    const variant = font.variants?.find((item) => item.fontKey === key);
+    if (variant) {
+      return {
+        ...font,
+        key: variant.fontKey,
+        cssFamily: variant.cssFamily,
+      };
+    }
+  }
+  return undefined;
 }
 
 const registered = new WeakMap<Document, Map<string, Promise<FontFace[]>>>();
@@ -620,7 +858,7 @@ export function useReaderFont(
   fonts: readonly ReadingFontPreset[],
   notify: (message: string) => void,
 ) {
-  const candidate = fonts.find((font) => font.key === key);
+  const candidate = findReadingFont(fonts, key);
   const bundled = READING_FONT_PRESETS.find((font) => font.key === key);
   const [ready, setReady] = useState<ReadingFontPreset>();
   const last = useRef("");

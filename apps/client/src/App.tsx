@@ -8,10 +8,18 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import {
+  createReaderShare,
+  type SharePost,
+  type ShareRequest,
+  type ShareResult,
+  type ShareTicket,
+} from "@/reader/readerShare";
 import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -914,6 +922,16 @@ export function App() {
     bookAuthor: string;
   } | null>(null);
   const [salonDraftText, setSalonDraftText] = useState<string | null>(null);
+  const [readerShare, setReaderShare] = useState<ShareTicket | null>(null);
+  const [readerShares] = useState(() =>
+    createReaderShare(
+      setReaderShare,
+      () => accountGeneration.current,
+      () => !!currentSession.current?.authenticated && !changingSession.current,
+    ),
+  );
+  const shareLogin = readerShare?.phase === "auth" ? readerShare : null;
+  const showAuthModal = authModalOpen || shareLogin !== null;
   const [askboxFocus, setAskboxFocus] = useState<AskboxFocusTarget | null>(null);
 
   const isDark =
@@ -1987,6 +2005,7 @@ export function App() {
 
   const closeReader = useCallback(
     (keepPendingOpen = false) => {
+      readerShares.close();
       if (!keepPendingOpen) cancelPendingOpen();
       ++txtReloadSequence.current;
       requests.current.delete("bubbles");
@@ -2017,7 +2036,7 @@ export function App() {
   }, [resetWishes]);
 
   const applySession = useCallback(
-    (next: UserSession | null, forceReset = false) => {
+    (next: UserSession | null, forceReset = false, preserveReader = false) => {
       const previous = currentSession.current;
       const changed =
         forceReset ||
@@ -2049,7 +2068,12 @@ export function App() {
         if (!denial.takenDown) denials.current.delete(ref);
       }
       resetWishAccount(!!next?.authenticated);
-      if (reader.current || pendingBook.current) closeReader();
+      const keepingLocalReader =
+        preserveReader && reader.current?.book.origin === "local" && !pendingBook.current;
+      if (!keepingLocalReader) {
+        readerShares.close();
+        if (reader.current || pendingBook.current) closeReader();
+      }
       cancelSmartByosSync();
       lastAutoSyncAtRef.current = 0;
       setBooks((prev) => prev.filter((book) => book.origin === "local"));
@@ -2195,7 +2219,13 @@ export function App() {
     try {
       const user = await action();
       if (request !== sessionRequest.current) return;
-      applySession(user, true);
+      const pendingShare = readerShares.peek();
+      const keepLocalReader =
+        pendingShare?.phase === "auth" && reader.current?.book.origin === "local";
+      applySession(user, true, keepLocalReader);
+      if (keepLocalReader && pendingShare) {
+        readerShares.resume(pendingShare);
+      }
       notify(message(user), "success");
     } finally {
       if (request === sessionRequest.current) {
@@ -2449,6 +2479,27 @@ export function App() {
 
   const activeBook = books.find((b) => b.id === openBookId) ?? null;
 
+  useLayoutEffect(() => {
+    const ticket = readerShares.peek();
+    if (ticket && !readerShares.live(ticket)) {
+      readerShares.close(ticket);
+    }
+  });
+
+  useLayoutEffect(() => {
+    if (!readerShare) return;
+    const ch = reader.current?.window.chapters.find((c) => c.index === readerShare.chapterIndex);
+    const sig = ch?.windowInvalidated;
+    if (!sig) return;
+    if (sig.aborted) {
+      readerShares.close(readerShare);
+      return;
+    }
+    const onAbort = () => readerShares.close(readerShare);
+    sig.addEventListener("abort", onAbort, { once: true });
+    return () => sig.removeEventListener("abort", onAbort);
+  }, [readerShare, readerShares]);
+
   async function reloadTxtEncoding(encoding: TxtEncoding) {
     const session = reader.current;
     if (!session || pendingBook.current || session.book.id !== openBookId) return;
@@ -2593,6 +2644,7 @@ export function App() {
       setSalonLoadingByKind({ folio: false, note: false, thread: false });
       setSalonErrorByKind({ folio: null, note: null, thread: null });
       wishes.prune(denied);
+      readerShares.revoke(aliases);
       const open = reader.current && isWithdrawn(reader.current.book, denied);
       const opening = pendingBook.current && isWithdrawn(pendingBook.current, denied);
       if (open || opening) {
@@ -2788,13 +2840,13 @@ export function App() {
     [invalidateByosConnection, notify],
   );
   const onStartGoogleDriveAuth = useCallback(
-    async (provider: DriveProvider = "gdrive") => {
+    async (provider: DriveProvider = "gdrive", options?: { customClientId?: string }) => {
       if (accountVersion !== accountGeneration.current || changingSession.current)
         throw new Error("账号切换中，请稍后重试");
       invalidateByosConnection();
       const current = captureByosOwner();
       const { started, nonce, expiresAtMs } = await (provider === "onedrive"
-        ? port.startOneDriveAuth()
+        ? port.startOneDriveAuth(options?.customClientId)
         : port.startGoogleDriveAuth());
       if (
         !started ||
@@ -3412,6 +3464,7 @@ export function App() {
         !isWithdrawn(book, deniedBooks.current)));
 
   function leaveReader() {
+    readerShares.close();
     const leaving = reader.current;
     if (!leaving) return;
     // Release the top overlay's back handler before asking the reader to commit its
@@ -3962,6 +4015,112 @@ export function App() {
           closeReader();
           visitTab("powlshaw");
         },
+        share: readerShare,
+        onRequestShare: (request: ShareRequest) => {
+          const slot = reader.current;
+          if (currentSession.current === undefined) {
+            notify("正在确认登录状态，请稍后重试");
+            return false;
+          }
+          if (
+            !sameView() ||
+            changingSession.current ||
+            privateScreen ||
+            showAuthModal ||
+            pendingBook.current ||
+            !slot ||
+            !openTarget ||
+            slot.book.id !== activeBook.id ||
+            slot.book.origin !== "local" ||
+            slot.book.stableIdentity !== activeBook.stableIdentity ||
+            mountedReaderId.current !== activeBook.id
+          ) {
+            return false;
+          }
+          const owner = slot.window;
+          const original = owner.chapters.find((c) => c.index === request.chapterIndex);
+          if (!original) return false;
+          const signal = original.windowInvalidated;
+          const revision = original.windowGeneration;
+          const { id, coReadingBookId, coReadingSlug } = activeBook;
+          const sourceLive = () => {
+            if (
+              privateScreen ||
+              reader.current !== slot ||
+              slot.window !== owner ||
+              pendingBook.current ||
+              slot.chapterIndex !== request.chapterIndex
+            ) {
+              return false;
+            }
+            const ch = owner.chapters.find((c) => c.index === request.chapterIndex);
+            if (
+              !ch ||
+              ch.key !== request.chapterKey ||
+              ch.deferred ||
+              signal?.aborted ||
+              ch.windowInvalidated?.aborted ||
+              (revision && ch.windowGeneration !== revision) ||
+              (signal && ch.windowInvalidated !== signal)
+            ) {
+              return false;
+            }
+            return ![id, coReadingBookId, coReadingSlug].some(
+              (alias) =>
+                !!alias &&
+                (deniedLocalIds.current.has(alias) || deniedBooks.current.has(readingKey(alias))),
+            );
+          };
+          return readerShares.begin(
+            request,
+            activeBook,
+            !!currentSession.current?.authenticated,
+            sourceLive,
+          );
+        },
+        onDismissShare: (ticket: ShareTicket) => readerShares.close(ticket),
+        onPublishShare: (ticket: ShareTicket, post: SharePost): Promise<ShareResult> =>
+          readerShares.publish(
+            ticket,
+            async () => {
+              if (post.destination === "circle") {
+                await port.publishCircleExcerpt(post.input);
+                return "published";
+              }
+              const created = await port.publishSalonNote({
+                ...post.input,
+                kind: "note",
+              });
+              if (created.pendingSync) return "pending";
+              const activeQuery = salonQuery.current.query;
+              if (activeQuery.kind === "note") {
+                ++salonQuery.current.generation;
+                pendingReads.current.delete("salon");
+                if (activeQuery.month || activeQuery.sort === "reply") {
+                  void loadSalon();
+                  return "published";
+                }
+              }
+              setSalonLoadingByKind((prev) => ({ ...prev, note: false }));
+              setSalonErrorByKind((prev) => ({ ...prev, note: null }));
+              setSalonByKind((prev) => ({
+                ...prev,
+                note: [created, ...prev.note.filter((item) => item.id !== created.id)],
+              }));
+              return "published";
+            },
+            () => {
+              if (post.destination === "circle") {
+                pendingReads.current.delete("circle");
+                ++circleQuery.current.generation;
+                void refreshCircle(false);
+                notify("已发布至书友圈", "success");
+              } else {
+                notify("随笔已发布", "success");
+              }
+            },
+          ),
+        shareOffline: isOffline,
         chromeController,
         onDrawerBlockingChange: setReaderDrawerBlocking,
         onNotify: notify,
@@ -4498,13 +4657,16 @@ export function App() {
           </Suspense>
         )}
 
-        {authModalOpen && !privateScreen && (
+        {showAuthModal && !privateScreen && (
           <Suspense fallback={null}>
             <NativeAuthModal
               onProbeConnection={apiOriginActions.probeApiOrigin}
               ref={authModalRef}
-              open={authModalOpen}
-              onClose={() => setAuthModalOpen(false)}
+              open={showAuthModal}
+              onClose={() => {
+                setAuthModalOpen(false);
+                if (shareLogin) readerShares.close(shareLogin);
+              }}
               onLogin={(input) =>
                 authenticate(
                   () => port.loginNative(input),

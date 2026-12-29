@@ -363,7 +363,7 @@ export function useReaderInputs(options: InputOptions) {
       cancelTap();
       if (readerKeyBlocked(e, ownerDialog)) return;
       if (e.key === "Escape") {
-        back();
+        if (!e.repeat) back();
         return;
       }
       if (

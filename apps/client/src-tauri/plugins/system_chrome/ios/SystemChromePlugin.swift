@@ -1,4 +1,6 @@
+import CFNetwork
 import Foundation
+import Network
 import PngFence
 import Security
 import Tauri
@@ -109,6 +111,11 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
     // Clear can arrive on a plugin thread while UIKit is constructing the sheet.
     private let shareLock = NSLock()
     private var shareGeneration: UInt64 = 0
+    private let netLock = NSLock()
+    private var pathMonitor: NWPathMonitor?
+    private var currentNetworkType = "unknown"
+    private var currentMetered = false
+    private var currentVpnActive = false
 
     private func deliver(_ scope: ShareScope, invoke: Invoke, action: () -> Void) {
         shareLock.lock()
@@ -131,6 +138,137 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
                      UIScene.didActivateNotification, UIWindow.didBecomeKeyNotification] {
             center.addObserver(self, selector: #selector(refresh(_:)), name: name, object: nil)
         }
+        startNetworkMonitor()
+    }
+
+    private func startNetworkMonitor() {
+        netLock.lock()
+        if pathMonitor != nil {
+            netLock.unlock()
+            return
+        }
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        netLock.unlock()
+
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let netType: String
+            if path.status != .satisfied {
+                netType = "offline"
+            } else if path.usesInterfaceType(.wifi) {
+                netType = "wifi"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                netType = "ethernet"
+            } else if path.usesInterfaceType(.cellular) {
+                netType = "cellular"
+            } else {
+                netType = "unknown"
+            }
+            let metered = path.isExpensive || path.isConstrained
+            let vpn = Self.detectActiveVpnInterface()
+            self.netLock.lock()
+            self.currentNetworkType = netType
+            self.currentMetered = metered
+            self.currentVpnActive = vpn
+            self.netLock.unlock()
+            let payload = self.buildNetworkSnapshot()
+            DispatchQueue.main.async {
+                if let data = try? JSONSerialization.data(withJSONObject: payload),
+                   let json = String(data: data, encoding: .utf8) {
+                    self.web?.evaluateJavaScript(
+                        "window.dispatchEvent(new CustomEvent('ps-native-network-changed',{detail:\(json)}))",
+                        completionHandler: nil
+                    )
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.powlshaw.network.monitor", qos: .utility))
+    }
+
+    private static func detectActiveVpnInterface() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(ifaddr) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+            if isUp, let namePtr = current.pointee.ifa_name {
+                let name = String(cString: namePtr)
+                if name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp") {
+                    if let addr = current.pointee.ifa_addr,
+                       addr.pointee.sa_family == UInt8(AF_INET) || addr.pointee.sa_family == UInt8(AF_INET6) {
+                        return true
+                    }
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return false
+    }
+
+    private func buildNetworkSnapshot() -> [String: Any] {
+        netLock.lock()
+        let networkType = currentNetworkType
+        let metered = currentMetered
+        let vpnActive = currentVpnActive || Self.detectActiveVpnInterface()
+        netLock.unlock()
+
+        var httpProxy: Any = NSNull()
+        var httpsProxy: Any = NSNull()
+        var socksProxy: Any = NSNull()
+        var pacUrl: Any = NSNull()
+        var bypassList: [String] = []
+
+        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+            if let enabled = settings[kCFNetworkProxiesHTTPEnable as String] as? NSNumber,
+               enabled.intValue != 0,
+               let host = settings[kCFNetworkProxiesHTTPProxy as String] as? String,
+               let port = settings[kCFNetworkProxiesHTTPPort as String] as? NSNumber,
+               !host.isEmpty, port.intValue > 0 {
+                httpProxy = "http://\(host):\(port.intValue)"
+            }
+            if let enabled = settings["HTTPSEnable"] as? NSNumber,
+               enabled.intValue != 0,
+               let host = settings["HTTPSProxy"] as? String,
+               let port = settings["HTTPSPort"] as? NSNumber,
+               !host.isEmpty, port.intValue > 0 {
+                httpsProxy = "http://\(host):\(port.intValue)"
+            }
+            if let enabled = settings["SOCKSEnable"] as? NSNumber,
+               enabled.intValue != 0,
+               let host = settings["SOCKSProxy"] as? String,
+               let port = settings["SOCKSPort"] as? NSNumber,
+               !host.isEmpty, port.intValue > 0 {
+                socksProxy = "socks5h://\(host):\(port.intValue)"
+            }
+            if let enabled = settings[kCFNetworkProxiesProxyAutoConfigEnable as String] as? NSNumber,
+               enabled.intValue != 0,
+               let pac = settings[kCFNetworkProxiesProxyAutoConfigURLString as String] as? String,
+               !pac.isEmpty {
+                pacUrl = pac
+            }
+            if let list = settings[kCFNetworkProxiesExceptionsList as String] as? [String] {
+                bypassList = list
+            }
+        }
+
+        return [
+            "networkType": networkType,
+            "metered": metered,
+            "vpnActive": vpnActive,
+            "httpProxy": httpProxy,
+            "httpsProxy": httpsProxy,
+            "socksProxy": socksProxy,
+            "pacUrl": pacUrl,
+            "bypassList": bypassList,
+            "source": "ios"
+        ]
+    }
+
+    @objc func getNetworkSnapshot(_ invoke: Invoke) {
+        invoke.resolve(buildNetworkSnapshot())
     }
 
     @objc private func refresh(_ notification: Notification) {

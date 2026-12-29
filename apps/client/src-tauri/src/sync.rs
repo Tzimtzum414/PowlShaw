@@ -545,6 +545,7 @@ pub(crate) fn start_auth(
     app: &AppHandle,
     generation: u64,
     provider: &str,
+    custom_client_id: Option<&str>,
 ) -> Result<V> {
     let state = app.state::<crate::State>();
     let auth = &state.drive_auth;
@@ -567,32 +568,65 @@ pub(crate) fn start_auth(
     );
     #[cfg(mobile)]
     let return_to = format!("com.powlshaw.app://oauth/{provider}");
+    let custom_cid = match (
+        provider,
+        custom_client_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        ("onedrive", Some(cid)) => Some(
+            ps_sync_byos::validate_uuid_client_id(cid)
+                .map_err(|_| crate::remote::ApiError("invalid_input".into()))?,
+        ),
+        (_, Some(_)) => return Err(crate::remote::ApiError("invalid_input".into()).into()),
+        (_, None) => None,
+    };
     let api = c.api()?;
     let created = now_ms();
     let expires_at_ms = created + AUTH_TIMEOUT.as_millis() as i64;
     #[cfg(desktop)]
     let deadline = std::time::Instant::now() + AUTH_TIMEOUT;
-    set(
-        &c.personal,
-        PKCE_KEY,
-        &json!({
-            "verifier":verifier, "nonce":nonce, "returnTo":return_to, "createdAtMs":created,
-            "options":options,"provider":provider,"relayOrigin":api.base_url()
-        }),
-    )?;
+    let mut pending_record = json!({
+        "verifier": verifier, "nonce": nonce, "returnTo": return_to, "createdAtMs": created,
+        "options": options, "provider": provider, "relayOrigin": api.base_url(),
+        "authMode": if custom_cid.is_some() { "direct_pkce" } else { "relay" },
+    });
+    if let Some(cid) = &custom_cid {
+        pending_record["customClientId"] = json!(cid);
+    }
+    set(&c.personal, PKCE_KEY, &pending_record)?;
     let started = (|| -> Result<V> {
         auth.begin(generation, &nonce, expires_at_ms)?;
-        let reply = api
-            .request("GET", &format!("/api/mobile/byos/{provider}/start"))?
-            .query(&[
-                ("mode", "json"),
-                ("code_challenge", &challenge),
-                ("nonce", &nonce),
-                ("return_to", &return_to),
-            ])
-            .send()?;
-        let data = crate::remote::response(reply).map_err(drive_start_error)?;
-        let auth_url = text(&data, "authUrl")?;
+        let auth_url = if let Some(cid) = &custom_cid {
+            let mut url = reqwest::Url::parse(
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            )?;
+            url.query_pairs_mut()
+                .append_pair("client_id", cid)
+                .append_pair("redirect_uri", &return_to)
+                .append_pair("response_type", "code")
+                .append_pair(
+                    "scope",
+                    "Files.ReadWrite.AppFolder offline_access User.Read",
+                )
+                .append_pair("prompt", "select_account")
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &nonce);
+            url.into()
+        } else {
+            let req = api
+                .request("GET", &format!("/api/mobile/byos/{provider}/start"))?
+                .query(&[
+                    ("mode", "json"),
+                    ("code_challenge", &challenge),
+                    ("nonce", &nonce),
+                    ("return_to", &return_to),
+                ]);
+            let (reply, _) = api
+                .send_with_auto_fallback(req, true)
+                .map_err(drive_start_error)?;
+            let data = crate::remote::response(reply).map_err(drive_start_error)?;
+            text(&data, "authUrl")?.to_owned()
+        };
         ensure!(auth_url.starts_with(if provider == "onedrive" {
             "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"
         } else {
@@ -610,7 +644,7 @@ pub(crate) fn start_auth(
             provider.into(),
         )
         .map_err(|_| callback::unavailable())?;
-        native::open_external_url(app, auth_url)?;
+        native::open_external_url(app, &auth_url)?;
         auth.check(generation)?;
         Ok(serde_json::to_value(ByosGdriveAuthStart {
             started: true,
@@ -795,12 +829,76 @@ fn take_pending_callback(p: &ps_db::Partition, app: &AppHandle) -> Result<V> {
     Ok(metadata)
 }
 
+fn token_exchange_timeout() -> Duration {
+    Duration::from_secs(
+        if ps_sync_byos::default_network_config().weak_network_mode {
+            50
+        } else {
+            35
+        },
+    )
+}
+
 fn drive_token(api: &ApiClient, provider: &str, grant: V) -> Result<V> {
-    let reply = api
+    let req = api
         .request("POST", &format!("/api/mobile/byos/{provider}/token"))?
-        .json(&grant)
-        .send()?;
+        .timeout(token_exchange_timeout())
+        .json(&grant);
+    // Safe pre-send fallback only (never replays an already-sent authorization_code).
+    let (reply, _) = api.send_with_auto_fallback(req, false)?;
     crate::remote::response(reply)
+}
+
+fn onedrive_direct_token(client_id: &str, grant: V, return_to: Option<&str>) -> Result<V> {
+    let client = ps_sync_byos::apply_network_config(
+        reqwest::blocking::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none()),
+        &ps_sync_byos::default_network_config(),
+    )?
+    .build()
+    .map_err(reqwest::Error::without_url)?;
+    let mut form = vec![("client_id", client_id.to_owned())];
+    let grant_type = text(&grant, "grantType")?;
+    form.push(("grant_type", grant_type.to_owned()));
+    if grant_type == "authorization_code" {
+        form.push(("code", text(&grant, "code")?.to_owned()));
+        form.push(("code_verifier", text(&grant, "codeVerifier")?.to_owned()));
+        form.push((
+            "redirect_uri",
+            return_to.context("missing redirect_uri")?.to_owned(),
+        ));
+    } else {
+        form.push(("refresh_token", text(&grant, "refreshToken")?.to_owned()));
+        form.push((
+            "scope",
+            "Files.ReadWrite.AppFolder offline_access User.Read".into(),
+        ));
+    }
+    let resp = client
+        .post("https://login.microsoftonline.com/common/oauth2/v2.0/token")
+        .timeout(token_exchange_timeout())
+        .form(&form)
+        .send()
+        .map_err(reqwest::Error::without_url)?;
+    let status = resp.status();
+    let bytes = resp.bytes().map_err(reqwest::Error::without_url)?;
+    let body: V = serde_json::from_slice(&bytes).unwrap_or(V::Null);
+    if !status.is_success() {
+        let err = body["error"].as_str().unwrap_or("");
+        if err == "invalid_grant" {
+            return Err(crate::remote::ApiError("invalid_grant".into()).into());
+        }
+        if err == "invalid_client" || err == "unauthorized_client" {
+            return Err(crate::remote::ApiError("onedrive_client_mismatch".into()).into());
+        }
+        return Err(crate::remote::ApiError("onedrive_unavailable".into()).into());
+    }
+    Ok(json!({
+        "accessToken": text(&body, "access_token")?,
+        "refreshToken": body["refresh_token"].as_str(),
+        "expiresIn": body["expires_in"].as_i64().context("invalid expires_in")?,
+    }))
 }
 
 fn nonempty<'a>(data: &'a V, key: &str) -> Option<&'a str> {
@@ -831,8 +929,13 @@ fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth, provider: &str) -> Re
         nonempty(&pending, "provider").unwrap_or("gdrive") == provider,
         invalid_state()
     );
+    let direct_pkce = provider == "onedrive" && pending["authMode"] == "direct_pkce";
+    let custom_cid = nonempty(&pending, "customClientId").map(str::to_owned);
+    let pending_return_to = nonempty(&pending, "returnTo").map(str::to_owned);
     let api = c.api()?;
-    check_relay_origin(&pending, api.base_url())?;
+    if !direct_pkce {
+        check_relay_origin(&pending, api.base_url())?;
+    }
     let code = text(args, "code")?;
     let at = now_ms();
     let (verifier, generation, mut options) =
@@ -842,16 +945,28 @@ fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth, provider: &str) -> Re
             options[key] = args[key].clone();
         }
     }
-    let token = drive_token(
-        &api,
-        provider,
-        json!({
-            "grantType":"authorization_code", "code":code, "codeVerifier":verifier
-        }),
-    )?;
+    let grant = json!({
+        "grantType": "authorization_code",
+        "code": code,
+        "codeVerifier": verifier,
+    });
+    let token = if direct_pkce {
+        let cid = custom_cid.as_deref().ok_or_else(invalid_state)?;
+        onedrive_direct_token(cid, grant, pending_return_to.as_deref())?
+    } else {
+        drive_token(&api, provider, grant)?
+    };
     auth.check(generation)?;
     if provider == "onedrive" {
-        let mut config = json!({"provider":provider,"relayOrigin":api.base_url(),"endpointUrl":"https://graph.microsoft.com/v1.0"});
+        let mut config = json!({
+            "provider": provider,
+            "relayOrigin": api.base_url(),
+            "endpointUrl": "https://graph.microsoft.com/v1.0",
+            "authMode": if direct_pkce { "direct_pkce" } else { "relay" },
+        });
+        if let Some(cid) = &custom_cid {
+            config["customClientId"] = json!(cid);
+        }
         update_token(&mut config, &token, at)?;
         let drive = ps_sync_byos::OneDriveRemote::new(text(&config, "accessToken")?.into(), None)?;
         let profile = drive.profile()?;
@@ -1062,16 +1177,27 @@ fn refresh_drive(app: &AppHandle, destination: &str, api_origin: &str) -> Result
         matches!(text(&config, "provider")?, "gdrive" | "onedrive")
             && destination_id(&config)? == destination
     );
-    check_relay_origin(&config, api_origin)?;
+    let direct_pkce =
+        text(&config, "provider")? == "onedrive" && config["authMode"] == "direct_pkce";
+    if !direct_pkce {
+        check_relay_origin(&config, api_origin)?;
+    }
     let refresh_token = nonempty(&config, "refreshToken").context("missing refresh token")?;
     let at = now_ms();
-    let token = drive_token(
-        &drive_refresh_client(api_origin)?,
-        text(&config, "provider")?,
-        json!({
-            "grantType":"refresh_token", "refreshToken":refresh_token
-        }),
-    )?;
+    let grant = json!({
+        "grantType": "refresh_token",
+        "refreshToken": refresh_token,
+    });
+    let token = if direct_pkce {
+        let cid = nonempty(&config, "customClientId").context("missing custom client id")?;
+        onedrive_direct_token(cid, grant, None)?
+    } else {
+        drive_token(
+            &drive_refresh_client(api_origin)?,
+            text(&config, "provider")?,
+            grant,
+        )?
+    };
     // Never hold the configuration mutex across relay I/O or overwrite a newer login.
     let _guard = CONFIG_LOCK
         .lock()
@@ -1098,7 +1224,11 @@ fn cloud(c: &Client, app: &AppHandle, config: &V) -> Result<CloudBackend> {
     ) {
         let destination = destination_id(config)?;
         let api_origin = crate::remote::get_api_origin(c)?;
-        check_relay_origin(config, &api_origin)?;
+        let direct_pkce =
+            provider == DestinationKind::OneDrive && config["authMode"] == "direct_pkce";
+        if !direct_pkce {
+            check_relay_origin(config, &api_origin)?;
+        }
         let app = app.clone();
         let refresh = move || refresh_drive(&app, &destination, &api_origin);
         let access = match nonempty(config, "accessToken") {
@@ -1145,28 +1275,75 @@ fn cloud(c: &Client, app: &AppHandle, config: &V) -> Result<CloudBackend> {
 
 fn drive_probe_result(result: Result<()>, latency: u64) -> Result<V> {
     let ok = result.is_ok();
-    let message = match result {
-        Ok(()) => format!("连接成功（{latency} ms）"),
+    let (error_code, message) = match result {
+        Ok(()) => (None, format!("连接成功（{latency} ms）")),
         // A 401 can trigger a refresh inside test_connection. Use the same
         // sanitized IPC rejection as an eager refresh in cloud().
         Err(error) if error.is::<crate::remote::ApiError>() => return Err(error),
-        // read_cloud_response reports direct Drive failures as "cloud HTTP {status}".
-        Err(error) => match error.to_string().as_str() {
-            "cloud HTTP 401 Unauthorized" | "cloud HTTP 403 Forbidden" => {
-                "账号或应用密码不正确".to_owned()
+        Err(error) => {
+            if let Some(probe) = error.downcast_ref::<ps_sync_byos::ConnectionTestError>() {
+                (
+                    Some(probe.error_code),
+                    byos_connection_error_message(probe.error_code).to_owned(),
+                )
+            } else {
+                let text = error.to_string();
+                let lower = error
+                    .chain()
+                    .map(|c| c.to_string().to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if text == "cloud HTTP 401 Unauthorized" || text == "cloud HTTP 403 Forbidden" {
+                    (
+                        Some("auth_failed"),
+                        "账号授权已失效或权限不足，请重新连接".to_owned(),
+                    )
+                } else if lower.contains("407")
+                    || lower.contains("proxy")
+                    || lower.contains("socks")
+                {
+                    (
+                        Some("proxy_error"),
+                        byos_connection_error_message("proxy_error").to_owned(),
+                    )
+                } else if lower.contains("tls")
+                    || lower.contains("ssl")
+                    || lower.contains("certificate")
+                    || lower.contains("unknownissuer")
+                {
+                    (
+                        Some("tls_error"),
+                        byos_connection_error_message("tls_error").to_owned(),
+                    )
+                } else if lower.contains("timed out") || lower.contains("timeout") {
+                    (
+                        Some("timeout"),
+                        byos_connection_error_message("timeout").to_owned(),
+                    )
+                } else {
+                    (
+                        Some("network_error"),
+                        management::sanitize_error_summary(&error),
+                    )
+                }
             }
-            _ => "无法连接到服务器地址，请检查网络或链接".to_owned(),
-        },
+        }
     };
-    Ok(json!({"ok":ok,"message":message,"latencyMs":latency}))
+    Ok(json!({
+        "ok": ok,
+        "errorCode": error_code,
+        "message": message,
+        "latencyMs": latency,
+    }))
 }
 
 fn byos_connection_error_message(error_code: &str) -> &'static str {
     match error_code {
         "auth_failed" => "验证失败，请检查账号、应用密码和访问权限",
         "not_found" => "找不到目录或存储桶，请检查地址",
-        "timeout" => "连接超时，请稍后重试",
-        "tls_error" => "无法验证服务器证书，请检查地址和系统时间",
+        "proxy_error" => "代理连接失败，请检查梯子是否已开启或点击「自动检测本机代理」",
+        "timeout" => "连接超时，请检查代理或开启「弱网稳健模式」后重试",
+        "tls_error" => "无法验证服务器证书，请检查代理设置和系统时间",
         _ => "无法连接存储服务，请检查地址和网络",
     }
 }
@@ -2747,8 +2924,9 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 }),
                 CloudBackend::OneDrive(drive) => {
                     let started = std::time::Instant::now();
-                    let r = drive.root().map(|_| ());
-                    drive_probe_result(r, started.elapsed().as_millis() as u64)
+                    let r = drive.test_connection().map(|_| ());
+                    let latency = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    drive_probe_result(r, latency)
                 }
                 CloudBackend::GoogleDrive(drive) => {
                     let started = std::time::Instant::now();
@@ -2783,6 +2961,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             return Ok(value);
         }
         "byos_diagnose_network" => return management::diagnose(c, text(a, "provider")?),
+        "byos_detect_local_proxies" => return management::detect_local_proxies(),
         "byos_resolve_all_conflicts" => {
             management::resolve_all_conflicts(p, text(a, "resolution")?)?;
             return journal_status(p, status);

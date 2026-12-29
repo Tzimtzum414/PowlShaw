@@ -94,7 +94,11 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
         }
         if matches!(
             name,
-            "byos_trigger_sync" | "byos_cancel_sync" | "storage_clear_cache" | "byos_clear_history"
+            "byos_trigger_sync"
+                | "byos_cancel_sync"
+                | "storage_clear_cache"
+                | "byos_clear_history"
+                | "byos_network_changed"
         ) {
             let allowed = fields(name).unwrap();
             assert!(keys.iter().all(|key| allowed.contains(key)), "{name}");
@@ -115,14 +119,28 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
     // These native extensions are also callable by newer ports. Check their
     // exact allowlists even when building with the previous compatible port.
     for (name, keys) in [
-        ("byos_onedrive_auth_start", &[] as &[&str]),
+        ("byos_onedrive_auth_start", &["customClientId"] as &[&str]),
         (
             "byos_onedrive_auth_finish",
             &["code", "nonce", "syncBookFiles", "autoSyncOnLaunch"],
         ),
         ("byos_onedrive_auth_cancel", &["nonce"]),
         ("byos_diagnose_network", &["provider"]),
-        ("byos_network_changed", &["networkType"]),
+        (
+            "byos_network_changed",
+            &[
+                "networkType",
+                "metered",
+                "vpnActive",
+                "httpProxy",
+                "httpsProxy",
+                "socksProxy",
+                "pacUrl",
+                "bypassList",
+                "source",
+            ],
+        ),
+        ("byos_detect_local_proxies", &[]),
         ("byos_cloud_quota", &[]),
         ("byos_clear_history", &["clearAudit", "clearHistory"]),
         (

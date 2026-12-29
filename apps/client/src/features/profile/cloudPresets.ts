@@ -23,16 +23,20 @@ export const googleDriveTestingGuidance =
 
 // Never display the original error. It can contain private connection details.
 export function classifyCloudNetworkError(message: string): string {
-  if (/\b407\b|proxy|代理/i.test(message))
-    return "代理连接失败，请在「网络与代理」尝试「直连」或检查「自定义代理」地址。";
+  if (/offline|network_unreachable|enetunreach|没有网络|离线/i.test(message))
+    return "当前设备似乎处于离线状态，请检查网络连接后重试。";
+  if (/\b407\b|proxy_auth|proxy_error|proxy|socks|代理/i.test(message))
+    return "代理连接失败，请在「网络与代理」点击「自动检测本机代理」、尝试「直连」或检查「自定义代理」地址。";
+  if (/connection_reset|econnreset|reset by peer|10054|连接被重置/i.test(message))
+    return "连接被网络重置，请确认代理客户端已启用规则或全局模式，或开启「弱网稳健模式」后重试。";
   if (/tls|ssl|certificat|证书|安全连接/i.test(message))
     return "安全连接失败，请检查设备时间和云盘证书，再重新连接。";
   if (/dns|enotfound|eai_again|resolve host|name resolution|域名/i.test(message))
-    return "无法解析云盘域名，请核对服务地址或切换网络后重试。";
+    return "无法解析云盘域名，请核对服务地址、开启本机代理或切换网络后重试。";
   if (/\b429\b|rate.?limit|too many requests|频繁|限流/i.test(message))
     return "请求过于频繁，请稍后重试，或开启「弱网稳健模式」减少并行传输。";
   if (/timed?\s*out|etimedout|超时/i.test(message))
-    return "连接超时，请检查网络，或开启「弱网稳健模式」后重试。";
+    return "连接超时，请检查网络或代理链路，或开启「弱网稳健模式」后重试。";
   return "";
 }
 
@@ -200,7 +204,7 @@ export function readAutoSyncOnLaunch(initial = false) {
 
 export function driveCallback(url: string, provider: DriveProvider) {
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(url.trim());
     const mobile =
       parsed.protocol === "com.powlshaw.app:" &&
       parsed.host === "oauth" &&
@@ -232,13 +236,39 @@ export function driveCallback(url: string, provider: DriveProvider) {
 export function driveFailure(error: unknown, provider: DriveProvider): GoogleDriveFailure {
   if (provider === "gdrive") return classifyGoogleDriveError(error);
   const reason = error as { code?: unknown; message?: unknown; status?: unknown } | null;
-  const value = [error, reason?.code, reason?.message, reason?.status].join(" ");
-  if (value.includes("onedrive_not_configured"))
+  const value = (
+    typeof error === "object" ? [reason?.code, reason?.message, reason?.status] : [error]
+  )
+    .filter((part) => typeof part === "string" || typeof part === "number")
+    .join(" ")
+    .toLowerCase();
+  if (value.includes("invalid_custom_client_id"))
+    return {
+      kind: "unknown",
+      message: "自定义 Microsoft 应用编号格式不正确，请检查标准 UUID 后重试。",
+    };
+  if (value.includes("onedrive_not_configured") || value.includes("not_configured"))
     return {
       kind: "configuration",
-      message: "OneDrive 授权尚未配置，请联系管理员或选择其他云盘。",
+      message:
+        "服务端尚未配置默认 OneDrive 应用编号。你可以在下方展开「自定义 Microsoft 应用编号」直接连接，或改用其他云盘。",
     };
-  if (/access_denied|403/.test(value))
+  if (value.includes("onedrive_client_mismatch"))
+    return {
+      kind: "configuration",
+      message: "OneDrive 应用编号配置不匹配，请核对后重试或改用其他云盘。",
+    };
+  if (value.includes("onedrive_secret_invalid"))
+    return {
+      kind: "configuration",
+      message: "OneDrive 服务端凭据无效，请联系管理员或在下方使用自定义应用编号。",
+    };
+  if (value.includes("onedrive_unavailable"))
+    return {
+      kind: "temporary",
+      message: "OneDrive 授权服务暂时不可用，请检查代理链路后稍后重试。",
+    };
+  if (/access_denied|\b403\b/.test(value))
     return { kind: "denied", message: "OneDrive 未授予访问权限，请重新授权。" };
   if (/expired|invalid_state|invalid_grant/.test(value)) return classifyGoogleDriveError("expired");
   return {

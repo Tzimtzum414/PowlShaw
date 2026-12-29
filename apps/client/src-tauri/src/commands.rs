@@ -681,7 +681,12 @@ impl Client {
                 Ok(api_origin_info(&origin))
             }
             "api_origin_probe" => remote::probe_api_origin(self, optional_origin(a)?),
-            "byos_network_changed" => sync::management::network_changed(p, a),
+            "byos_network_changed" => {
+                if a.get("source").is_none() {
+                    native::refresh_mobile_network_snapshot(app);
+                }
+                sync::management::network_changed(p, a)
+            }
             "byos_get_network_prefs" => sync::management::get_network_prefs(p),
             "byos_save_network_prefs" => sync::management::save_network_prefs(p, &a["prefs"]),
             n if n.starts_with("byos_")

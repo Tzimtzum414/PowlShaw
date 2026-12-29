@@ -5,12 +5,18 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.database.Cursor
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.ProxyInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -287,19 +293,30 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                 (uri.encodedPath != "/gdrive" && uri.encodedPath != "/onedrive") || !uri.fragment.isNullOrEmpty()) return
 
             // Match Rust's form decoding. Split before decoding so escaped separators stay in the value.
-            val fields = uri.encodedQuery?.split('&', limit = 3) ?: return
-            if (fields.size != 2) return
-            val params = try {
-                fields.associate {
-                    URLDecoder.decode(it.substringBefore('='), "UTF-8") to
-                        URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
+            val rawQuery = uri.encodedQuery?.takeIf { it.isNotEmpty() } ?: return
+            val fields = rawQuery.split('&')
+            if (fields.size < 2 || fields.size > 16) return
+            val nonces = mutableListOf<String>()
+            val codes = mutableListOf<String>()
+            val errors = mutableListOf<String>()
+            try {
+                for (field in fields) {
+                    if (field.isEmpty()) continue
+                    val key = URLDecoder.decode(field.substringBefore('='), "UTF-8")
+                    val value = URLDecoder.decode(field.substringAfter('=', ""), "UTF-8")
+                    when (key) {
+                        "nonce" -> nonces.add(value)
+                        "code" -> codes.add(value)
+                        "error" -> errors.add(value)
+                    }
                 }
             } catch (_: IllegalArgumentException) {
                 return
             }
-            val nonce = params["nonce"] ?: return
+            if (nonces.size != 1 || codes.size > 1 || errors.size > 1) return
+            val nonce = nonces[0]
             if (!oauthNonce.matches(nonce)) return
-            val result = params["code"] ?: params["error"] ?: return
+            val result = codes.firstOrNull() ?: errors.firstOrNull() ?: return
             if (result.isEmpty() || result.toByteArray().size > 2048 ||
                 result.any { it.isWhitespace() || it.isISOControl() || it == '\uFFFD' }) return
 
@@ -358,7 +375,10 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                 plugin.detachView()
                 plugin.hostRef.clear()
                 plugin.cancelScan()
-                if (activity.isFinishing) activity.application.unregisterActivityLifecycleCallbacks(this)
+                if (activity.isFinishing) {
+                    plugin.unregisterNetworkCallback()
+                    activity.application.unregisterActivityLifecycleCallbacks(this)
+                }
             }
         }
 
@@ -373,8 +393,148 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
     }
 
+    private var networkCallbackRegistered = false
+    private val publishNetworkRunnable = Runnable { emitNetworkSnapshot() }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = scheduleNetworkEmit()
+        override fun onLost(network: Network) = scheduleNetworkEmit()
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = scheduleNetworkEmit()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleNetworkEmit()
+    }
+
     init {
         host.application.registerActivityLifecycleCallbacks(HostLifecycle(this))
+        registerNetworkCallback()
+    }
+
+    private fun connectivityManager(): ConnectivityManager? =
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        val cm = connectivityManager() ?: return
+        runCatching {
+            cm.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        mainHandler.removeCallbacks(publishNetworkRunnable)
+        if (!networkCallbackRegistered) return
+        val cm = connectivityManager() ?: return
+        runCatching { cm.unregisterNetworkCallback(networkCallback) }
+        networkCallbackRegistered = false
+    }
+
+    private fun scheduleNetworkEmit() {
+        mainHandler.removeCallbacks(publishNetworkRunnable)
+        mainHandler.postDelayed(publishNetworkRunnable, 300L)
+    }
+
+    private fun formatProxyUrl(scheme: String, host: String?, port: Int): String? {
+        val h = host?.trim()?.takeIf { it.isNotEmpty() && !it.any { c -> c.isWhitespace() } } ?: return null
+        if (port !in 1..65535) return null
+        val bracketed = if (h.contains(':') && !h.startsWith("[")) "[$h]" else h
+        return "$scheme://$bracketed:$port"
+    }
+
+    private fun readNetworkSnapshot(): JSObject {
+        val cm = connectivityManager()
+        val activeNetwork = runCatching { cm?.activeNetwork }.getOrNull()
+        val caps = runCatching { activeNetwork?.let { cm?.getNetworkCapabilities(it) } }.getOrNull()
+        val linkProps = runCatching { activeNetwork?.let { cm?.getLinkProperties(it) } }.getOrNull()
+
+        val vpnActive = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val networkType = when {
+            activeNetwork == null || caps == null -> "offline"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            vpnActive -> if (runCatching { cm?.isActiveNetworkMetered }.getOrNull() == false) "wifi" else "cellular"
+            else -> "unknown"
+        }
+        val metered = when {
+            activeNetwork == null -> true
+            caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) -> false
+            else -> runCatching { cm?.isActiveNetworkMetered }.getOrNull() ?: (networkType == "cellular")
+        }
+
+        val proxyInfo: ProxyInfo? = linkProps?.httpProxy ?: runCatching { cm?.defaultProxy }.getOrNull()
+        var httpProxy: String? = null
+        var httpsProxy: String? = null
+        var pacUrl: String? = null
+        val bypass = JSONArray()
+
+        if (proxyInfo != null) {
+            val pac = proxyInfo.pacFileUrl?.toString()?.takeIf { it.isNotEmpty() && it != "null" }
+            if (pac != null) {
+                pacUrl = pac
+            } else {
+                val url = formatProxyUrl("http", proxyInfo.host, proxyInfo.port)
+                if (url != null) {
+                    httpProxy = url
+                    httpsProxy = url
+                }
+            }
+            for (entry in proxyInfo.exclusionList) {
+                val trimmed = entry?.trim()
+                if (!trimmed.isNullOrEmpty()) bypass.put(trimmed)
+            }
+        }
+        if (httpProxy == null) {
+            val sysHost = System.getProperty("http.proxyHost")
+            val sysPort = System.getProperty("http.proxyPort")?.toIntOrNull() ?: -1
+            httpProxy = formatProxyUrl("http", sysHost, sysPort)
+        }
+        if (httpsProxy == null) {
+            val sysHost = System.getProperty("https.proxyHost")
+            val sysPort = System.getProperty("https.proxyPort")?.toIntOrNull() ?: -1
+            httpsProxy = formatProxyUrl("http", sysHost, sysPort) ?: httpProxy
+        }
+        val socksHost = System.getProperty("socksProxyHost")
+        val socksPort = System.getProperty("socksProxyPort")?.toIntOrNull() ?: -1
+        val socksProxy = formatProxyUrl("socks5h", socksHost, socksPort)
+
+        return JSObject().apply {
+            put("networkType", networkType)
+            put("metered", metered)
+            put("vpnActive", vpnActive)
+            put("httpProxy", httpProxy ?: JSONObject.NULL)
+            put("httpsProxy", httpsProxy ?: JSONObject.NULL)
+            put("socksProxy", socksProxy ?: JSONObject.NULL)
+            put("pacUrl", pacUrl ?: JSONObject.NULL)
+            put("bypassList", bypass)
+            put("source", "android-connectivity")
+        }
+    }
+
+    private fun emitNetworkSnapshot() {
+        val web = view ?: return
+        val snapshot = readNetworkSnapshot()
+        web.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('ps-native-network-changed', { detail: ${snapshot} }));",
+            null
+        )
+    }
+
+    @Command
+    fun getNetworkSnapshot(invoke: Invoke) {
+        try {
+            invoke.resolve(readNetworkSnapshot())
+        } catch (_: Exception) {
+            invoke.resolve(JSObject().apply {
+                put("networkType", "unknown")
+                put("metered", false)
+                put("vpnActive", false)
+                put("httpProxy", JSONObject.NULL)
+                put("httpsProxy", JSONObject.NULL)
+                put("socksProxy", JSONObject.NULL)
+                put("pacUrl", JSONObject.NULL)
+                put("bypassList", JSONArray())
+                put("source", "android-fallback")
+            })
+        }
     }
 
     private val awaitWebView = object : ViewTreeObserver.OnGlobalLayoutListener {

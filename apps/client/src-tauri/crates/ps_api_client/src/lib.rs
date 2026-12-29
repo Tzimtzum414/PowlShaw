@@ -378,19 +378,97 @@ pub fn read_json(response: Response, limit: usize) -> Result<serde_json::Value> 
 const MAX_DENIAL_WRITE_ATTEMPTS: usize = 3;
 
 static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
-static API_NETWORK: Mutex<(Option<String>, bool)> = Mutex::new((None, false));
-pub fn configure_network(proxy: Option<String>, weak: bool) -> Result<()> {
-    if let Some(value) = proxy.as_deref().filter(|s| *s != "direct") {
-        let url = reqwest::Url::parse(value)?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-        );
-        reqwest::Proxy::all(value).map_err(reqwest::Error::without_url)?;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApiNetworkConfig {
+    /// None = system, Some("auto") = direct-first + pre-send proxy fallback,
+    /// Some("direct") = direct only, Some(url) = explicit custom proxy.
+    mode: Option<String>,
+    /// Resolved fallback proxy URL used by `auto` or `system` (5-OS resolver).
+    fallback_proxy: Option<String>,
+    fallback_no_proxy: Option<String>,
+    weak: bool,
+}
+
+impl Default for ApiNetworkConfig {
+    fn default() -> Self {
+        Self {
+            mode: Some("auto".into()),
+            fallback_proxy: None,
+            fallback_no_proxy: None,
+            weak: false,
+        }
     }
-    *API_NETWORK.lock().unwrap_or_else(|e| e.into_inner()) = (proxy, weak);
+}
+
+const AUTO_PROXY_TTL: Duration = Duration::from_secs(60);
+
+static API_NETWORK: OnceLock<Mutex<ApiNetworkConfig>> = OnceLock::new();
+static AUTO_PREFER_PROXY_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn api_network_lock() -> std::sync::MutexGuard<'static, ApiNetworkConfig> {
+    API_NETWORK
+        .get_or_init(|| Mutex::new(ApiNetworkConfig::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn auto_route_lock() -> std::sync::MutexGuard<'static, Option<Instant>> {
+    AUTO_PREFER_PROXY_UNTIL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn normalize_api_proxy_url(value: &str) -> Result<String> {
+    let url = reqwest::Url::parse(value.trim())?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    );
+    let canonical = url.as_str().trim_end_matches('/');
+    let upgraded = if let Some(rest) = canonical.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else {
+        canonical.to_owned()
+    };
+    reqwest::Proxy::all(&upgraded).map_err(reqwest::Error::without_url)?;
+    Ok(upgraded)
+}
+
+pub fn configure_network(proxy: Option<String>, weak: bool) -> Result<()> {
+    configure_network_with_fallback(proxy, None, None, weak)
+}
+
+pub fn configure_network_with_fallback(
+    mode: Option<String>,
+    fallback_proxy: Option<String>,
+    fallback_no_proxy: Option<String>,
+    weak: bool,
+) -> Result<()> {
+    let normalized_mode = match mode.as_deref().map(str::trim) {
+        None | Some("") | Some("system") => None,
+        Some("direct") => Some("direct".into()),
+        Some("auto") => Some("auto".into()),
+        Some(url) => Some(normalize_api_proxy_url(url)?),
+    };
+    let normalized_fallback = match fallback_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => Some(normalize_api_proxy_url(url)?),
+        None => None,
+    };
+    *api_network_lock() = ApiNetworkConfig {
+        mode: normalized_mode,
+        fallback_proxy: normalized_fallback,
+        fallback_no_proxy: fallback_no_proxy.filter(|s| !s.trim().is_empty()),
+        weak,
+    };
+    *auto_route_lock() = None;
     POOL.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -398,42 +476,222 @@ pub fn configure_network(proxy: Option<String>, weak: bool) -> Result<()> {
     Ok(())
 }
 
-fn shared_http_client(user_agent: &str) -> Result<Client> {
-    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = guard.get(user_agent) {
-        return Ok(existing.clone());
+/// Returns true only when the transport error is provably pre-request (the server
+/// could not have received the HTTP request body), making single-fallback safe even
+/// for non-idempotent POST operations like single-use OAuth authorization codes.
+pub fn is_pre_send_transport_error(error: &reqwest::Error) -> bool {
+    if error.is_builder() || error.is_status() || error.is_decode() || error.is_body() {
+        return false;
     }
-    // Never bind credentials or cookies to the shared client pool.
-    let (proxy, weak) = API_NETWORK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let builder = match proxy.as_deref() {
-        None => Client::builder(),
-        Some("direct") => Client::builder().no_proxy(),
-        Some(url) => Client::builder()
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(url).map_err(reqwest::Error::without_url)?),
+    if error.is_connect() {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::NotConnected
+            )
+        {
+            return true;
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        if [
+            "dns error",
+            "failed to lookup address",
+            "name or service not known",
+            "no such host",
+            "connection refused",
+            "network is unreachable",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle))
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+fn build_http_client(
+    user_agent: &str,
+    proxy_url: Option<&str>,
+    no_proxy: Option<&str>,
+    use_os_default: bool,
+    weak: bool,
+) -> Result<Client> {
+    let builder = match proxy_url {
+        Some(url) => {
+            let mut proxy = reqwest::Proxy::all(url).map_err(reqwest::Error::without_url)?;
+            if let Some(rules) = no_proxy.filter(|s| !s.trim().is_empty()) {
+                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(rules));
+            }
+            Client::builder().no_proxy().proxy(proxy)
+        }
+        None if use_os_default => {
+            #[cfg(target_os = "macos")]
+            {
+                Client::builder()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Client::builder().no_proxy()
+            }
+        }
+        None => Client::builder().no_proxy(),
     };
-    let client = builder
+    let (connect, total) = if weak { (18, 45) } else { (10, 25) };
+    let builder = if weak { builder.http1_only() } else { builder };
+    Ok(builder
         .user_agent(user_agent)
         .redirect(Policy::none())
         .https_only(true)
         .gzip(true)
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(if weak { 5 } else { 3 }))
-        // The blocking client applies this timeout to reads as well.
-        .timeout(Duration::from_secs(if weak { 10 } else { 5 }))
+        .connect_timeout(Duration::from_secs(connect))
+        .timeout(Duration::from_secs(total))
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(45))
-        .build()?;
-    guard.insert(user_agent.to_owned(), client.clone());
+        .build()?)
+}
+
+fn cached_client(
+    cache_key: &str,
+    user_agent: &str,
+    proxy_url: Option<&str>,
+    no_proxy: Option<&str>,
+    use_os_default: bool,
+    weak: bool,
+) -> Result<Client> {
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.get(cache_key) {
+        return Ok(existing.clone());
+    }
+    let client = build_http_client(user_agent, proxy_url, no_proxy, use_os_default, weak)?;
+    guard.insert(cache_key.to_owned(), client.clone());
     Ok(client)
+}
+
+fn shared_http_client(user_agent: &str) -> Result<Client> {
+    let cfg = api_network_lock().clone();
+    match cfg.mode.as_deref() {
+        Some("direct") => cached_client(
+            &format!("direct|{user_agent}"),
+            user_agent,
+            None,
+            None,
+            false,
+            cfg.weak,
+        ),
+        Some("auto") => {
+            let prefer_proxy = auto_route_lock().is_some_and(|until| Instant::now() < until)
+                && cfg.fallback_proxy.is_some();
+            if prefer_proxy {
+                cached_client(
+                    &format!("proxy|{user_agent}"),
+                    user_agent,
+                    cfg.fallback_proxy.as_deref(),
+                    cfg.fallback_no_proxy.as_deref(),
+                    false,
+                    cfg.weak,
+                )
+            } else {
+                cached_client(
+                    &format!("direct|{user_agent}"),
+                    user_agent,
+                    None,
+                    None,
+                    false,
+                    cfg.weak,
+                )
+            }
+        }
+        None => cached_client(
+            &format!("system|{user_agent}"),
+            user_agent,
+            cfg.fallback_proxy.as_deref(),
+            cfg.fallback_no_proxy.as_deref(),
+            cfg.fallback_proxy.is_none(),
+            cfg.weak,
+        ),
+        Some(url) => cached_client(
+            &format!("custom|{user_agent}"),
+            user_agent,
+            Some(url),
+            None,
+            false,
+            cfg.weak,
+        ),
+    }
+}
+
+fn auto_fallback_client(user_agent: &str) -> Result<Option<(Client, &'static str)>> {
+    let cfg = api_network_lock().clone();
+    if cfg.mode.as_deref() != Some("auto") {
+        return Ok(None);
+    }
+    let Some(proxy_url) = cfg.fallback_proxy.as_deref() else {
+        return Ok(None);
+    };
+    let prefer_proxy = auto_route_lock().is_some_and(|until| Instant::now() < until);
+    if prefer_proxy {
+        // Cached proxy failed; fall back to direct!
+        let client = cached_client(
+            &format!("direct|{user_agent}"),
+            user_agent,
+            None,
+            None,
+            false,
+            cfg.weak,
+        )?;
+        Ok(Some((client, "direct")))
+    } else {
+        let client = cached_client(
+            &format!("proxy|{user_agent}"),
+            user_agent,
+            Some(proxy_url),
+            cfg.fallback_no_proxy.as_deref(),
+            false,
+            cfg.weak,
+        )?;
+        Ok(Some((client, "proxy")))
+    }
+}
+
+pub fn active_api_route_label() -> &'static str {
+    let cfg = api_network_lock().clone();
+    match cfg.mode.as_deref() {
+        Some("direct") => "direct",
+        Some("auto") => {
+            if auto_route_lock().is_some_and(|until| Instant::now() < until)
+                && cfg.fallback_proxy.is_some()
+            {
+                "proxy"
+            } else {
+                "direct"
+            }
+        }
+        None => {
+            if cfg.fallback_proxy.is_some() {
+                "proxy"
+            } else {
+                "direct"
+            }
+        }
+        Some(_) => "proxy",
+    }
 }
 
 pub struct ApiClient {
     client: Client,
+    user_agent: String,
     bearer: Option<String>,
     base_url: String,
 }
@@ -460,9 +718,45 @@ impl ApiClient {
         let user_agent = format!("PowlShawClient/{version}");
         Ok(Self {
             client: shared_http_client(&user_agent)?,
+            user_agent,
             bearer: token,
             base_url,
         })
+    }
+
+    /// Execute a request with Smart Split-Routing (`auto` mode: direct-first,
+    /// falling back to the resolved system/cloud proxy ONLY on provably pre-send
+    /// connection/DNS failures — or any transport failure for safe idempotent GETs).
+    pub fn send_with_auto_fallback(
+        &self,
+        builder: RequestBuilder,
+        idempotent: bool,
+    ) -> Result<(Response, &'static str)> {
+        let initial_route = active_api_route_label();
+        let (client, request) = builder.build_split();
+        let request = request.map_err(reqwest::Error::without_url)?;
+        let clone_for_fallback = request.try_clone();
+        match client.execute(request) {
+            Ok(resp) => Ok((resp, initial_route)),
+            Err(err) => {
+                let can_fallback = is_pre_send_transport_error(&err)
+                    || (idempotent && (err.is_timeout() || err.is_connect()));
+                if can_fallback
+                    && let Some(cloned) = clone_for_fallback
+                    && let Ok(Some((alt_client, alt_route))) =
+                        auto_fallback_client(&self.user_agent)
+                    && let Ok(resp) = alt_client.execute(cloned)
+                {
+                    *auto_route_lock() = if alt_route == "proxy" {
+                        Some(Instant::now() + AUTO_PROXY_TTL)
+                    } else {
+                        None
+                    };
+                    return Ok((resp, alt_route));
+                }
+                Err(err.without_url().into())
+            }
+        }
     }
 
     pub fn public_image(&self, path: &str) -> Result<Response> {
@@ -512,11 +806,10 @@ impl ApiClient {
         use serde_json::json;
         let start = Instant::now();
         let result = (|| -> Result<String> {
-            let response = self
+            let req = self
                 .request("GET", "/api/app/version")?
-                .timeout(Duration::from_secs(8))
-                .send()
-                .map_err(reqwest::Error::without_url)?;
+                .timeout(Duration::from_secs(12));
+            let (response, _) = self.send_with_auto_fallback(req, true)?;
             let body = read_json(response, 1 << 20)?;
             let version = body["latestVersion"]
                 .as_str()

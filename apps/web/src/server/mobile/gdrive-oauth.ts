@@ -223,8 +223,23 @@ export async function exchangeGoogleOAuthToken(
       throw new GoogleOAuthError("gdrive_unavailable");
     }
     const token = tokenResponse.parse(result);
-    // An omitted scope means unchanged. Never forward an explicitly different grant.
-    if (token.scope !== undefined && token.scope !== DRIVE_SCOPE) {
+    // An omitted scope means unchanged. Accept multi-scope responses only when
+    // the exact granted drive.file scope is present.
+    if (
+      token.scope !== undefined &&
+      (() => {
+        const allowed = new Set([
+          DRIVE_SCOPE,
+          "https://www.googleapis.com/auth/userinfo.email",
+          "https://www.googleapis.com/auth/userinfo.profile",
+          "openid",
+          "email",
+          "profile",
+        ]);
+        const scopes = token.scope.split(/\s+/).filter(Boolean);
+        return !scopes.includes(DRIVE_SCOPE) || !scopes.every((v) => allowed.has(v));
+      })()
+    ) {
       throw new GoogleOAuthError("invalid_grant");
     }
     const account =

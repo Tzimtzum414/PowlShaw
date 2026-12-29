@@ -76,7 +76,6 @@ fn add(out: &mut Names, family: &str, full: &str, postscript: &str, style: &str,
     }
 }
 
-#[cfg(any(desktop, test))]
 fn style_weight(style: &str) -> u16 {
     let s = style.to_lowercase().replace([' ', '-', '_'], "");
     [
@@ -375,21 +374,263 @@ mod platform {
     }
 }
 
+fn language_rank(lang_id: u16) -> u8 {
+    match lang_id {
+        0x0804 => 0,                   // zh-CN
+        0x1004 => 1,                   // zh-SG
+        0x0404 | 0x0C04 | 0x1404 => 2, // zh-TW / zh-HK / zh-MO
+        0x0409 => 3,                   // en-US
+        l if (l & 0x00FF) == 0x09 => 4,
+        _ => 5,
+    }
+}
+
+pub(crate) fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+        )
+    })
+}
+
+fn strip_version_tail(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(pos) = trimmed.rfind([' ', '-', '_']) {
+        let tail = &trimmed[pos + 1..];
+        let tail_lower = tail.to_ascii_lowercase();
+        if let Some(rest) = tail_lower.strip_prefix('v')
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return trimmed[..pos].trim();
+        }
+    }
+    trimmed
+}
+
+fn parse_trailing_variant(raw: &str) -> (String, Option<(String, String, u16)>) {
+    let mut base = strip_version_tail(raw).to_owned();
+    let mut variant: Option<(String, String, u16)> = None;
+
+    // Strip common GB encoding tags at the very end without consuming regional family names (SC/TC/CN).
+    for tag in ["GB18030", "GB2312", "GBK", "GB"] {
+        let upper = base.to_ascii_uppercase();
+        for sep in ['-', '_', ' '] {
+            let pat = format!("{sep}{tag}");
+            if upper.ends_with(&pat) && base.len() > pat.len() + 2 {
+                base.truncate(base.len() - pat.len());
+                base = base.trim_end_matches([' ', '-', '_']).to_owned();
+            }
+        }
+    }
+
+    // Match trailing W01..W09 / W1..W9 weight codes (e.g. "苍耳今楷01-W04", "冬青黑体 W3").
+    if let Some(pos) = base.rfind([' ', '-', '_']) {
+        let tail = base[pos + 1..].trim();
+        let upper = tail.to_ascii_uppercase();
+        if let Some(num_str) = upper.strip_prefix('W')
+            && let Ok(n) = num_str.parse::<u16>()
+            && (1..=9).contains(&n)
+            && pos >= 2
+        {
+            let w = (n * 100).clamp(100, 900);
+            let zh = weight_zh_label(w);
+            variant = Some((upper.clone(), format!("{upper} · {zh}"), w));
+            base.truncate(pos);
+            base = base.trim_end_matches([' ', '-', '_']).to_owned();
+        }
+    }
+
+    if variant.is_none()
+        && let Some(pos) = base.rfind([' ', '-', '_'])
+    {
+        let tail = base[pos + 1..].trim();
+        let lower = tail.to_ascii_lowercase();
+        let short: Option<(&str, &str, u16)> = match lower.as_str() {
+            "t" | "thin" | "ultralight" => Some(("T", "T · 极细", 100)),
+            "el" | "ul" | "extralight" => Some(("EL", "EL · 特细", 200)),
+            "l" | "light" => Some(("L", "L · 细体", 300)),
+            "r" | "regular" | "normal" | "roman" | "book" => Some(("R", "R · 常规", 400)),
+            "m" | "medium" => Some(("M", "M · 中等", 500)),
+            "sb" | "db" | "semibold" | "demibold" | "demi" => Some(("SB", "SB · 半粗", 600)),
+            "b" | "bold" => Some(("B", "B · 粗体", 700)),
+            "eb" | "ub" | "extrabold" | "ultrabold" => Some(("EB", "EB · 特粗", 800)),
+            "h" | "heavy" | "black" => Some(("H", "H · 极粗", 900)),
+            _ => None,
+        };
+        if let Some((code, label, w)) = short
+            && pos >= 2
+        {
+            variant = Some((code.into(), label.into(), w));
+            base.truncate(pos);
+            base = base.trim_end_matches([' ', '-', '_']).to_owned();
+        }
+    }
+
+    // Match Chinese weight suffixes when at least 2 characters remain as family name.
+    if variant.is_none() {
+        const ZH_SUFFIXES: &[(&str, &str, &str, u16)] = &[
+            ("极细体", "T", "T · 极细", 100),
+            ("极细", "T", "T · 极细", 100),
+            ("特细体", "EL", "EL · 特细", 200),
+            ("特细", "EL", "EL · 特细", 200),
+            ("纤细体", "EL", "EL · 特细", 200),
+            ("纤细", "EL", "EL · 特细", 200),
+            ("细体", "L", "L · 细体", 300),
+            ("常规体", "R", "R · 常规", 400),
+            ("常规", "R", "R · 常规", 400),
+            ("标准体", "R", "R · 常规", 400),
+            ("标准", "R", "R · 常规", 400),
+            ("准圆", "R", "R · 常规", 400),
+            ("正体", "R", "R · 常规", 400),
+            ("书体", "R", "R · 常规", 400),
+            ("中等体", "M", "M · 中等", 500),
+            ("中等", "M", "M · 中等", 500),
+            ("中黑", "M", "M · 中等", 500),
+            ("中粗", "SB", "SB · 半粗", 600),
+            ("半粗体", "SB", "SB · 半粗", 600),
+            ("半粗", "SB", "SB · 半粗", 600),
+            ("粗体", "B", "B · 粗体", 700),
+            ("特粗体", "EB", "EB · 特粗", 800),
+            ("特粗", "EB", "EB · 特粗", 800),
+            ("极粗体", "H", "H · 极粗", 900),
+            ("极粗", "H", "H · 极粗", 900),
+            ("浓黑", "H", "H · 极粗", 900),
+            ("重黑", "H", "H · 极粗", 900),
+        ];
+        for &(suffix, code, label, w) in ZH_SUFFIXES {
+            if let Some(prefix) = base.strip_suffix(suffix) {
+                let cleaned = prefix.trim_end_matches([' ', '-', '_']);
+                if cleaned.chars().count() >= 2 {
+                    variant = Some((code.into(), label.into(), w));
+                    base = cleaned.to_owned();
+                    break;
+                }
+            }
+        }
+    }
+
+    (
+        if base.is_empty() {
+            raw.trim().to_owned()
+        } else {
+            base
+        },
+        variant,
+    )
+}
+
+fn weight_zh_label(weight: u16) -> &'static str {
+    match weight {
+        0..=149 => "极细",
+        150..=249 => "特细",
+        250..=349 => "细体",
+        350..=449 => "常规",
+        450..=549 => "中等",
+        550..=649 => "半粗",
+        650..=749 => "粗体",
+        750..=849 => "特粗",
+        _ => "极粗",
+    }
+}
+
+fn weight_code(weight: u16) -> &'static str {
+    match weight {
+        0..=149 => "T",
+        150..=249 => "EL",
+        250..=349 => "L",
+        350..=449 => "R",
+        450..=549 => "M",
+        550..=649 => "SB",
+        650..=749 => "B",
+        750..=849 => "EB",
+        _ => "H",
+    }
+}
+
+pub(crate) struct NormalizedFontIdentity {
+    pub family_group: String,
+    pub original_family: Option<String>,
+    pub variant_code: String,
+    pub variant_label: String,
+    pub weight: u16,
+    pub italic: bool,
+}
+
+pub(crate) fn normalize_font_identity(
+    ot_family: &str,
+    filename_stem: Option<&str>,
+    style: &str,
+    os2_weight: u16,
+    italic: bool,
+) -> NormalizedFontIdentity {
+    let (ot_base, ot_var) = parse_trailing_variant(ot_family);
+    let file_parsed = filename_stem.map(parse_trailing_variant);
+    let (_, style_var) = parse_trailing_variant(&format!("F {style}"));
+
+    let (family_group, original_family) = if has_cjk(&ot_base) {
+        (ot_base.clone(), None)
+    } else if let Some((ref f_base, _)) = file_parsed
+        && has_cjk(f_base)
+    {
+        let orig = (!ot_base.is_empty() && ot_base != *f_base).then_some(ot_base.clone());
+        (f_base.clone(), orig)
+    } else if !ot_base.is_empty() {
+        (ot_base.clone(), None)
+    } else if let Some((ref f_base, _)) = file_parsed
+        && !f_base.is_empty()
+    {
+        (f_base.clone(), None)
+    } else {
+        (ot_family.trim().to_owned(), None)
+    };
+
+    let explicit_var = file_parsed.and_then(|(_, v)| v).or(ot_var).or(style_var);
+
+    // Many CJK font releases leave OS/2 usWeightClass at 400 across R/M/B files.
+    // Honor an explicit variant suffix when OS/2 weight is missing or defaulted to 400.
+    let weight = if let Some((_, _, v_w)) = explicit_var {
+        if os2_weight == 0 || (os2_weight == 400 && v_w != 400) {
+            v_w
+        } else {
+            os2_weight.clamp(100, 900)
+        }
+    } else if os2_weight > 0 {
+        os2_weight.clamp(100, 900)
+    } else {
+        style_weight(style)
+    };
+
+    let (variant_code, mut variant_label) = match explicit_var {
+        Some((code, label, _)) => (code, label),
+        None => {
+            let code = weight_code(weight);
+            let zh = weight_zh_label(weight);
+            (code.to_owned(), format!("{code} · {zh}"))
+        }
+    };
+    if italic && !variant_label.contains("斜体") {
+        variant_label.push_str(" · 斜体");
+    }
+
+    NormalizedFontIdentity {
+        family_group,
+        original_family,
+        variant_code,
+        variant_label,
+        weight,
+        italic,
+    }
+}
+
 fn face_info(face: &ttf_parser::Face<'_>) -> Option<Value> {
-    let name = |id| {
+    let pick_name = |id: u16, english_only: bool| {
         face.names()
             .into_iter()
             .filter(|n| n.name_id == id)
-            .filter_map(|n| {
-                Some((
-                    match n.language_id {
-                        0x804 => 0,
-                        0x409 => 1,
-                        _ => 2,
-                    },
-                    n.to_string()?,
-                ))
-            })
+            .filter(|n| !english_only || (n.language_id & 0x00FF) == 0x09)
+            .filter_map(|n| Some((language_rank(n.language_id), n.to_string()?)))
             .filter(|(_, n)| {
                 !n.trim().is_empty()
                     && n.len() <= 512
@@ -400,7 +641,9 @@ fn face_info(face: &ttf_parser::Face<'_>) -> Option<Value> {
             .min_by_key(|(rank, _)| *rank)
             .map(|(_, n)| n)
     };
+    let name = |id| pick_name(id, false);
     let family = name(16).or_else(|| name(1))?;
+    let family_en = pick_name(16, true).or_else(|| pick_name(1, true));
     let style = name(17)
         .or_else(|| name(2))
         .unwrap_or_else(|| "Regular".into());
@@ -410,6 +653,7 @@ fn face_info(face: &ttf_parser::Face<'_>) -> Option<Value> {
     let width = face.width().to_number();
     let stretch = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0]
         [usize::from(width.clamp(1, 9) - 1)];
+    let italic = face.is_italic() || face.is_oblique();
     let axis = face
         .variation_axes()
         .into_iter()
@@ -422,11 +666,30 @@ fn face_info(face: &ttf_parser::Face<'_>) -> Option<Value> {
             )
         })
         .unwrap_or((weight, weight));
-    Some(
-        json!({"family":family,"fullName":full,"postscriptName":ps,"style":style,"subfamily":style,
-        "weight":weight,"width":width,"stretch":stretch,"italic":face.is_italic()||face.is_oblique(),
-        "isVariable":face.is_variable(),"weightMin":min,"weightMax":max}),
-    )
+    let norm = normalize_font_identity(&family, None, &style, weight, italic);
+    let mut obj = json!({
+        "family": family,
+        "familyGroup": norm.family_group,
+        "variantCode": norm.variant_code,
+        "variantLabel": norm.variant_label,
+        "fullName": full,
+        "postscriptName": ps,
+        "style": if italic { "italic" } else { "normal" },
+        "subfamily": style,
+        "weight": norm.weight,
+        "width": width,
+        "stretch": stretch,
+        "italic": italic,
+        "isVariable": face.is_variable(),
+        "weightMin": min,
+        "weightMax": max
+    });
+    if let Some(en) = family_en
+        && en != family
+    {
+        obj["familyEn"] = json!(en);
+    }
+    Some(obj)
 }
 
 pub(crate) fn faces(bytes: &[u8]) -> Vec<Value> {
@@ -651,6 +914,56 @@ mod tests {
         );
         assert_eq!(names[1].2, "Foo SemiBold");
         assert_eq!(names[1].4, 600);
+    }
+    #[test]
+    fn language_ranking_prefers_chinese_over_english() {
+        assert!(language_rank(0x0804) < language_rank(0x1004));
+        assert!(language_rank(0x1004) < language_rank(0x0404));
+        assert!(language_rank(0x0404) == language_rank(0x0C04));
+        assert!(language_rank(0x0404) < language_rank(0x0409));
+        assert!(language_rank(0x0409) < language_rank(0x0411));
+    }
+    #[test]
+    fn normalizes_rmb_and_chinese_filename_variants() {
+        let r = normalize_font_identity(
+            "FZPingXianYaSongS-R-GB",
+            Some("方正屏显雅宋-R"),
+            "Regular",
+            400,
+            false,
+        );
+        let m = normalize_font_identity(
+            "FZPingXianYaSongS-M-GB",
+            Some("方正屏显雅宋-M"),
+            "Regular",
+            400,
+            false,
+        );
+        let b = normalize_font_identity(
+            "FZPingXianYaSongS-B-GB",
+            Some("方正屏显雅宋-B"),
+            "Bold",
+            700,
+            false,
+        );
+        assert_eq!(r.family_group, "方正屏显雅宋");
+        assert_eq!(m.family_group, "方正屏显雅宋");
+        assert_eq!(b.family_group, "方正屏显雅宋");
+        assert_eq!(r.original_family.as_deref(), Some("FZPingXianYaSongS"));
+        assert_eq!((r.variant_code.as_str(), r.weight), ("R", 400));
+        assert_eq!((m.variant_code.as_str(), m.weight), ("M", 500));
+        assert_eq!((b.variant_code.as_str(), b.weight), ("B", 700));
+
+        let w4 = normalize_font_identity(
+            "TsangerJinKai01-W04",
+            Some("苍耳今楷01-W04"),
+            "Regular",
+            400,
+            false,
+        );
+        assert_eq!(w4.family_group, "苍耳今楷01");
+        assert_eq!(w4.variant_code, "W04");
+        assert_eq!(w4.weight, 400);
     }
     #[cfg(target_os = "windows")]
     #[test]

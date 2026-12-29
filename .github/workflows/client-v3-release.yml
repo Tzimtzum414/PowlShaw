@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 3.5.0)"
+        description: "Release version without leading v (e.g. 3.5.1)"
         required: false
-        default: "3.5.0"
+        default: "3.5.1"
       source_ref:
-        description: "Optional existing release tag to backfill (e.g. app-v3.5.0); defaults to current ref"
+        description: "Optional existing release tag to backfill (e.g. app-v3.5.1); defaults to current ref"
         required: false
         default: ""
       platform:

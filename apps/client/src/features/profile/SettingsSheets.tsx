@@ -1430,8 +1430,19 @@ function FontManager({
           <div className="border-t border-[var(--border-hair)] py-3 first:border-t-0" key={font.id}>
             <div className="flex items-center justify-between gap-2">
               <div>
-                <p className="ps-display-title">{font.name}</p>
-                <p className="profile-hint">{formatBytes(font.bytes)}</p>
+                <p
+                  className="ps-display-title text-[16px]"
+                  style={{
+                    fontFamily: `${JSON.stringify(font.cssFamily || font.family)}, var(--font-body-serif)`,
+                    fontWeight: font.weight ?? 400,
+                    fontSynthesisWeight: "none",
+                  }}
+                >
+                  {font.familyGroup || font.name}
+                </p>
+                <p className="profile-hint">
+                  {[font.variantLabel, formatBytes(font.bytes)].filter(Boolean).join(" · ")}
+                </p>
               </div>
 
               <button

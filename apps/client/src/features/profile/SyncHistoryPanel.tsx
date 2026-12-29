@@ -39,11 +39,17 @@ export function SyncErrorNotice({
   live?: boolean;
 }>) {
   const summary = message.trim();
-  // Only show short reader-facing sentences, never raw service diagnostics.
+  const safeTerm =
+    "(?:Google Drive|OneDrive|WebDAV|SOCKS5h?|HTTPS?|DNS|TLS|SSL|VPN|Wi-Fi|Client ID|PAC|S3|R2)";
+  // Only show short reader-facing sentences, never raw service diagnostics, URLs, or credentials.
   const readable =
     readerCopy(summary) &&
-    summary.length <= 120 &&
-    /^(?:[\p{Script=Han}，。！？、：；（） ]|\d{1,3}(?= ?[本份项次秒条处]))+$/u.test(summary) &&
+    summary.length <= 160 &&
+    !/https?:\/\/|@|stack|error:|exception|traceback|0x[0-9a-f]+/i.test(summary) &&
+    new RegExp(
+      `^(?:[\\p{Script=Han}，。！？、：；（）「」《》·—\\-/ ]|${safeTerm}|\\d{1,4}(?= ?[本份项次秒条处毫秒]))+$`,
+      "u",
+    ).test(summary) &&
     !/调试|联调|开发(?:模式|专用|中)|占位|(?:模拟|演示|假)数据|待接入/.test(summary) &&
     !/零网页|零演示|实色净纸|官方精选|让第一本书|离线写下的随笔|精选书单/.test(summary);
 

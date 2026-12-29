@@ -39,7 +39,10 @@ import type {
   BookTypographyOverride,
   BookTypographyPatch,
   ByosActiveSyncState,
+  ByosApiProxyMode,
   ByosDiagnosis,
+  ByosLocalProxyDetectionResult,
+  ByosProxyMode,
   ByosQuota,
   DriveProvider,
   PendingDriveCallback,
@@ -562,9 +565,10 @@ export interface ClientPort {
   byosGdriveCancelAuth(nonce: string): Promise<void>;
   byosGdriveTakePendingCallback(): Promise<PendingDriveCallback>;
   finishGoogleDriveAuth(input: DriveFinishInput): Promise<ByosStatus>;
-  startOneDriveAuth(): Promise<ByosGdriveAuthStart>;
+  startOneDriveAuth(customClientId?: string): Promise<ByosGdriveAuthStart>;
   finishOneDriveAuth(input: DriveFinishInput): Promise<ByosStatus>;
   cancelOneDriveAuth(nonce: string): Promise<void>;
+  detectByosLocalProxies?(): Promise<ByosLocalProxyDetectionResult>;
   clearByosHistory(options: {
     clearHistory: boolean;
     clearAudit: boolean;
@@ -633,7 +637,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.5.0";
+const CURRENT_APP_VERSION = "3.5.1";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -1499,7 +1503,10 @@ export function networkConnection() {
     : (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection;
 }
 function networkType() {
-  return networkConnection()?.type?.toLowerCase() || "unknown";
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "offline";
+  const explicit = networkConnection()?.type?.toLowerCase();
+  if (explicit) return explicit;
+  return nativePlatform() === "desktop" ? "ethernet" : "unknown";
 }
 
 export function validProxyUrl(raw: string) {
@@ -1539,12 +1546,23 @@ function normalizeByosNetworkPrefs(
       proxyUrl = url;
     }
   }
-  function route(mode: ByosNetworkPrefs["apiProxyMode"], url: string | null | undefined) {
-    if (!mode || mode === "inherit") return { proxyMode: "inherit" as const, proxyUrl: null };
-    return normalizeByosNetworkPrefs(
+  function route(
+    mode: ByosApiProxyMode | undefined,
+    url: string | null | undefined,
+    allowAuto: boolean,
+  ): { proxyMode: ByosApiProxyMode; proxyUrl: string | null } {
+    if (!mode) return { proxyMode: allowAuto ? "auto" : "inherit", proxyUrl: null };
+    if (mode === "inherit") return { proxyMode: "inherit", proxyUrl: null };
+    if (mode === "auto" && allowAuto) return { proxyMode: "auto", proxyUrl: null };
+    if (mode === "auto") {
+      if (action === "write") throw new Error("请选择有效的代理模式");
+      return { proxyMode: "inherit", proxyUrl: null };
+    }
+    const normalized = normalizeByosNetworkPrefs(
       { proxyMode: mode, proxyUrl: url ?? null, weakNetworkMode: false },
       action,
     );
+    return { proxyMode: normalized.proxyMode, proxyUrl: normalized.proxyUrl ?? null };
   }
   const base = { proxyMode, proxyUrl, weakNetworkMode: prefs?.weakNetworkMode === true };
   if (
@@ -1553,14 +1571,14 @@ function normalizeByosNetworkPrefs(
     !("mobileDataOriginals" in prefs || "apiProxyMode" in prefs || "updaterProxyMode" in prefs)
   )
     return base;
-  const api = route(prefs.apiProxyMode, prefs.apiProxyUrl),
-    updater = route(prefs.updaterProxyMode, prefs.updaterProxyUrl);
+  const api = route(prefs.apiProxyMode, prefs.apiProxyUrl, true),
+    updater = route(prefs.updaterProxyMode, prefs.updaterProxyUrl, false);
   return {
     ...base,
     mobileDataOriginals: prefs.mobileDataOriginals === true,
     apiProxyMode: api.proxyMode,
     apiProxyUrl: api.proxyUrl ?? null,
-    updaterProxyMode: updater.proxyMode,
+    updaterProxyMode: updater.proxyMode as ByosProxyMode | "inherit",
     updaterProxyUrl: updater.proxyUrl ?? null,
   };
 }
@@ -2618,6 +2636,21 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     startOneDriveAuth: nativeOnly,
     finishOneDriveAuth: nativeOnly,
     cancelOneDriveAuth: nativeOnly,
+    detectByosLocalProxies: async () => ({
+      proxies: [],
+      systemNetwork: {
+        networkType: networkType(),
+        metered: false,
+        vpnActive: false,
+        httpProxy: null,
+        httpsProxy: null,
+        socksProxy: null,
+        pacUrl: null,
+        bypassList: [],
+        source: "browser",
+      },
+      effectiveSystemProxy: null,
+    }),
     byosNetworkChanged: nativeOnly,
     diagnoseByosNetwork: nativeOnly,
     getByosCloudQuota: nativeOnly,
@@ -3673,10 +3706,12 @@ function createTauriClientAdapter(): ClientPort {
     listByosContent: () => tauriInvoke("byos_list_content"),
     deleteByosCloudBook: (bookId) => tauriInvoke("byos_delete_cloud_book", { bookId }),
     byosGdriveStartAuth,
-    startOneDriveAuth: () => tauriInvoke("byos_onedrive_auth_start", {}),
+    startOneDriveAuth: (customClientId) =>
+      tauriInvoke("byos_onedrive_auth_start", { ...(customClientId ? { customClientId } : {}) }),
     finishOneDriveAuth: ({ code, nonce, syncBookFiles, autoSyncOnLaunch }) =>
       tauriInvoke("byos_onedrive_auth_finish", { code, nonce, syncBookFiles, autoSyncOnLaunch }),
     cancelOneDriveAuth: (nonce) => tauriInvoke("byos_onedrive_auth_cancel", { nonce }),
+    detectByosLocalProxies: () => tauriInvoke("byos_detect_local_proxies"),
     byosNetworkChanged: () => tauriInvoke("byos_network_changed", { networkType: networkType() }),
     diagnoseByosNetwork: (provider) => tauriInvoke("byos_diagnose_network", { provider }),
     getByosCloudQuota: () => tauriInvoke("byos_cloud_quota", {}),

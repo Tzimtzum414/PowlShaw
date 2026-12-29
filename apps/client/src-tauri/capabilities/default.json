@@ -119,6 +119,7 @@
     "allow-byos-onedrive-auth-finish",
     "allow-byos-onedrive-auth-cancel",
     "allow-byos-diagnose-network",
+    "allow-byos-detect-local-proxies",
     "allow-byos-cloud-quota",
     "allow-byos-clear-history",
     "allow-byos-get-status",

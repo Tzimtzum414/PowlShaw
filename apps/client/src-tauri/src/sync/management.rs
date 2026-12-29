@@ -369,11 +369,14 @@ fn parse_network_prefs(prefs: &V) -> Result<(NetworkConfig, V)> {
     for key in ["api", "updater"] {
         let mode_key = format!("{key}ProxyMode");
         let url_key = format!("{key}ProxyUrl");
-        let mode = prefs[&mode_key].as_str().unwrap_or("inherit");
-        ensure!(
-            matches!(mode, "inherit" | "system" | "direct" | "custom"),
-            "代理模式无效"
-        );
+        let default_mode = if key == "api" { "auto" } else { "inherit" };
+        let mode = prefs[&mode_key].as_str().unwrap_or(default_mode);
+        let valid = if key == "api" {
+            matches!(mode, "auto" | "inherit" | "system" | "direct" | "custom")
+        } else {
+            matches!(mode, "inherit" | "system" | "direct" | "custom")
+        };
+        ensure!(valid, "代理模式无效");
         normalized[mode_key] = json!(mode);
         normalized[&url_key] = if mode == "custom" {
             json!(ps_sync_byos::validate_proxy_url(
@@ -408,7 +411,11 @@ fn stored_network_prefs(p: &ps_db::Partition) -> Result<(NetworkConfig, V)> {
         return Ok(prefs);
     }
     parse_network_prefs(&json!({
-        "proxyMode": "system", "proxyUrl": null, "weakNetworkMode": false
+        "proxyMode": "system",
+        "proxyUrl": null,
+        "weakNetworkMode": false,
+        "apiProxyMode": "auto",
+        "updaterProxyMode": "inherit"
     }))
 }
 
@@ -438,69 +445,172 @@ pub fn load_and_apply_network_prefs(p: &ps_db::Partition) {
 }
 
 static UPDATER: Mutex<Option<NetworkConfig>> = Mutex::new(None);
-static WIFI: AtomicBool = AtomicBool::new(false);
+static WIFI: AtomicBool = AtomicBool::new(!cfg!(any(target_os = "android", target_os = "ios")));
 pub fn network_changed(p: &ps_db::Partition, a: &V) -> Result<V> {
-    WIFI.store(
-        matches!(a["networkType"].as_str(), Some("wifi" | "ethernet")),
-        Ordering::Release,
-    );
+    let raw_type = a["networkType"].as_str().unwrap_or("unknown");
+    let metered = a["metered"].as_bool().unwrap_or_else(|| {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            !matches!(raw_type, "wifi" | "ethernet")
+        } else {
+            raw_type == "cellular"
+        }
+    });
+    WIFI.store(!metered && raw_type != "offline", Ordering::Release);
+    let has_native_proxy_fields = a.get("httpProxy").is_some()
+        || a.get("httpsProxy").is_some()
+        || a.get("socksProxy").is_some()
+        || a.get("vpnActive").is_some()
+        || a.get("source").is_some();
+    if has_native_proxy_fields {
+        let bypass_list = a["bypassList"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ps_sync_byos::set_runtime_network_snapshot(ps_sync_byos::SystemNetworkSnapshot {
+            network_type: raw_type.to_owned(),
+            metered,
+            vpn_active: a["vpnActive"].as_bool().unwrap_or(false),
+            http_proxy: a["httpProxy"].as_str().map(str::to_owned),
+            https_proxy: a["httpsProxy"].as_str().map(str::to_owned),
+            socks_proxy: a["socksProxy"].as_str().map(str::to_owned),
+            pac_url: a["pacUrl"].as_str().map(str::to_owned),
+            bypass_list,
+            source: a["source"].as_str().unwrap_or("runtime").to_owned(),
+        });
+    } else {
+        let existing = ps_sync_byos::current_system_network_snapshot();
+        if existing.source != "none" && cfg!(any(target_os = "android", target_os = "ios")) {
+            WIFI.store(
+                !existing.metered && existing.network_type != "offline",
+                Ordering::Release,
+            );
+        }
+    }
     load_and_apply_network_prefs(p);
-    Ok(json!({"rebuilt":true}))
+    let snapshot = ps_sync_byos::current_system_network_snapshot();
+    Ok(json!({ "rebuilt": true, "systemNetwork": snapshot }))
 }
 pub fn allow_originals(p: &ps_db::Partition, a: &V) -> Result<bool> {
-    Ok((a["automatic"] != true
+    if a["automatic"] != true
         && !matches!(
             a["trigger"].as_str(),
             Some("auto_launch" | "auto_debounced")
-        ))
-        || a["networkType"]
-            .as_str()
-            .map(|s| matches!(s, "wifi" | "ethernet"))
-            .unwrap_or_else(|| WIFI.load(Ordering::Acquire))
-        || get_network_prefs(p)?["mobileDataOriginals"] == true)
+        )
+    {
+        return Ok(true);
+    }
+    if get_network_prefs(p)?["mobileDataOriginals"] == true {
+        return Ok(true);
+    }
+    if let Some(net) = a["networkType"].as_str() {
+        if matches!(net, "wifi" | "ethernet") {
+            return Ok(true);
+        }
+        if net == "cellular" {
+            return Ok(false);
+        }
+        // On desktop OSes, navigator.connection?.type is frequently "unknown".
+        // Treat desktop online networks as unmetered unless explicitly cellular.
+        if !cfg!(any(target_os = "android", target_os = "ios")) && net == "unknown" {
+            return Ok(true);
+        }
+    }
+    Ok(WIFI.load(Ordering::Acquire))
 }
 pub fn updater_config() -> NetworkConfig {
     recover_lock(&UPDATER).clone().unwrap_or_default()
 }
+pub fn detect_local_proxies() -> Result<V> {
+    let proxies = ps_sync_byos::detect_local_proxies();
+    let system_network = ps_sync_byos::current_system_network_snapshot();
+    let resolved = ps_sync_byos::effective_system_proxy(&system_network);
+    Ok(json!({
+        "proxies": proxies,
+        "systemNetwork": system_network,
+        "effectiveSystemProxy": resolved.map(|r| r.url),
+    }))
+}
 fn apply_routes(prefs: &V) -> Result<()> {
+    let cloud_cfg = ps_sync_byos::default_network_config();
+    let snapshot = ps_sync_byos::current_system_network_snapshot();
+    let resolved_system = ps_sync_byos::effective_system_proxy(&snapshot);
     let config = |key: &str| {
         let mode = &prefs[format!("{key}ProxyMode")];
         let url = &prefs[format!("{key}ProxyUrl")];
-        let mut cfg = ps_sync_byos::default_network_config();
+        let mut cfg = cloud_cfg.clone();
         cfg.proxy_mode = match mode.as_str() {
             Some("custom") => {
                 cfg.proxy_url = url.as_str().map(str::to_owned);
                 ProxyMode::Custom
             }
-            Some("direct") => ProxyMode::Direct,
-            Some("system") => ProxyMode::System,
+            Some("direct") => {
+                cfg.proxy_url = None;
+                ProxyMode::Direct
+            }
+            Some("system") => {
+                cfg.proxy_url = None;
+                ProxyMode::System
+            }
             _ => return cfg,
         };
         cfg
     };
-    let api = config("api");
     *recover_lock(&UPDATER) = Some(config("updater"));
-    ps_api_client::configure_network(
-        match api.proxy_mode {
-            ProxyMode::Direct => Some("direct".into()),
-            ProxyMode::Custom => api.proxy_url,
-            ProxyMode::System => None,
-        },
-        api.weak_network_mode,
+    let api_mode = prefs["apiProxyMode"].as_str().unwrap_or("auto");
+    let (mode_arg, fallback_proxy, fallback_no_proxy) = match api_mode {
+        "auto" => {
+            // Smart split-routing: direct-first for powlshaw.com, falling back on
+            // pre-send connect/DNS failure to the user's cloud proxy or OS system proxy.
+            let (fb_url, fb_no) = match (&cloud_cfg.proxy_mode, &cloud_cfg.proxy_url) {
+                (ProxyMode::Custom, Some(u)) => (Some(u.clone()), None),
+                _ => match &resolved_system {
+                    Some(r) => (Some(r.url.clone()), r.no_proxy.clone()),
+                    None => (None, None),
+                },
+            };
+            (Some("auto".into()), fb_url, fb_no)
+        }
+        "direct" => (Some("direct".into()), None, None),
+        "custom" => (prefs["apiProxyUrl"].as_str().map(str::to_owned), None, None),
+        "system" => (
+            None,
+            resolved_system.as_ref().map(|r| r.url.clone()),
+            resolved_system.as_ref().and_then(|r| r.no_proxy.clone()),
+        ),
+        _ => {
+            // "inherit" follows the cloud drive route.
+            match cloud_cfg.proxy_mode {
+                ProxyMode::Direct => (Some("direct".into()), None, None),
+                ProxyMode::Custom => (cloud_cfg.proxy_url.clone(), None, None),
+                ProxyMode::System => (
+                    None,
+                    resolved_system.as_ref().map(|r| r.url.clone()),
+                    resolved_system.as_ref().and_then(|r| r.no_proxy.clone()),
+                ),
+            }
+        }
+    };
+    ps_api_client::configure_network_with_fallback(
+        mode_arg,
+        fallback_proxy,
+        fallback_no_proxy,
+        cloud_cfg.weak_network_mode,
     )
 }
-fn segment(request: reqwest::blocking::RequestBuilder, relay: bool, anonymous: bool) -> V {
-    let start = Instant::now();
-    let timeout = Duration::from_secs(
-        if ps_sync_byos::default_network_config().weak_network_mode {
-            5
-        } else {
-            3
-        },
-    );
-    let res = request.timeout(timeout).send();
-    let status = res.as_ref().ok().map(|r| r.status().as_u16());
-    let error = res.err().map(|e| anyhow::Error::from(e.without_url()));
+fn classify_segment_result(
+    res: Result<(reqwest::blocking::Response, Option<&'static str>)>,
+    start: Instant,
+    relay: bool,
+    anonymous: bool,
+) -> V {
+    let route_used = res.as_ref().ok().and_then(|(_, route)| *route);
+    let status = res.as_ref().ok().map(|(r, _)| r.status().as_u16());
+    let error = res.err();
     let detail = error
         .as_ref()
         .map(|e| {
@@ -521,6 +631,7 @@ fn segment(request: reqwest::blocking::RequestBuilder, relay: bool, anonymous: b
         Some(503) if relay => "not_configured",
         Some(_) => "http_error",
         _ if detail.contains("407") => "proxy_auth",
+        _ if detail.contains("proxy") || detail.contains("socks") => "proxy_error",
         _ if detail.contains("reset") || detail.contains("10054") => "connection_reset",
         _ if detail.contains("unreachable")
             || detail.contains("offline")
@@ -533,7 +644,13 @@ fn segment(request: reqwest::blocking::RequestBuilder, relay: bool, anonymous: b
             .and_then(ps_api_client::network_error_code)
             .unwrap_or("network_error"),
     };
-    json!({"ok":code=="ok"||(anonymous && status==Some(401)),"status":status,"errorCode":code,"latencyMs":start.elapsed().as_millis()})
+    json!({
+        "ok": code == "ok" || (anonymous && status == Some(401)),
+        "status": status,
+        "errorCode": code,
+        "latencyMs": start.elapsed().as_millis(),
+        "routeUsed": route_used,
+    })
 }
 pub fn diagnose(c: &crate::commands::Client, provider: &str) -> Result<V> {
     let endpoint = match provider {
@@ -541,14 +658,19 @@ pub fn diagnose(c: &crate::commands::Client, provider: &str) -> Result<V> {
         "gdrive" => "https://www.googleapis.com/drive/v3/about?fields=storageQuota",
         _ => anyhow::bail!("provider"),
     };
+    let timeout = ps_sync_byos::probe_timeout();
+    let snapshot = ps_sync_byos::current_system_network_snapshot();
+    let effective_proxy = ps_sync_byos::effective_system_proxy(&snapshot).map(|r| r.url);
     let api = c.api()?;
-    let relay = api.request("GET", &format!("/api/mobile/byos/{provider}/start"))?;
+    let relay_req = api
+        .request("GET", &format!("/api/mobile/byos/{provider}/start"))?
+        .timeout(timeout);
     let client = ps_sync_byos::apply_network_config(
         reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()),
         &ps_sync_byos::default_network_config(),
     )?
     .build()?;
-    let mut direct = client.get(endpoint);
+    let mut direct = client.get(endpoint).timeout(timeout);
     let mut anonymous = true;
     if let Ok(config) = super::stored_config(&c.vault)
         && config["provider"] == provider
@@ -557,11 +679,41 @@ pub fn diagnose(c: &crate::commands::Client, provider: &str) -> Result<V> {
         direct = direct.bearer_auth(token);
         anonymous = false;
     }
+    let cloud_route = match ps_sync_byos::default_network_config().proxy_mode {
+        ProxyMode::Direct => "direct",
+        ProxyMode::Custom => "proxy",
+        ProxyMode::System => {
+            if effective_proxy.is_some() {
+                "proxy"
+            } else if snapshot.vpn_active {
+                "vpn"
+            } else {
+                "direct"
+            }
+        }
+    };
     std::thread::scope(|scope| {
-        let handle = scope.spawn(|| segment(relay, true, false));
-        let cloud = segment(direct, false, anonymous);
+        let handle = scope.spawn(|| {
+            let start = Instant::now();
+            let res = api
+                .send_with_auto_fallback(relay_req, true)
+                .map(|(resp, route)| (resp, Some(route)));
+            classify_segment_result(res, start, true, false)
+        });
+        let cloud_start = Instant::now();
+        let cloud_res = direct
+            .send()
+            .map(|r| (r, Some(cloud_route)))
+            .map_err(|e| anyhow::Error::from(e.without_url()));
+        let cloud = classify_segment_result(cloud_res, cloud_start, false, anonymous);
         let relay = handle.join().map_err(|_| anyhow::anyhow!("relay probe"))?;
-        Ok(json!({"provider":provider,"relay":relay,"cloud":cloud}))
+        Ok(json!({
+            "provider": provider,
+            "systemNetwork": snapshot,
+            "effectiveSystemProxy": effective_proxy,
+            "relay": relay,
+            "cloud": cloud,
+        }))
     })
 }
 
@@ -1038,10 +1190,10 @@ mod tests {
         let _lock = recover_lock(&SYNC_TEST_LOCK);
         let (_root, p) = test_partition()?;
         let previous = ps_sync_byos::default_network_config();
-        let defaults = json!({"proxyMode":"system","proxyUrl":null,"weakNetworkMode":false,"mobileDataOriginals":false,"apiProxyMode":"inherit","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
+        let defaults = json!({"proxyMode":"system","proxyUrl":null,"weakNetworkMode":false,"mobileDataOriginals":false,"apiProxyMode":"auto","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
         assert_eq!(get_network_prefs(&p)?, defaults);
         assert_eq!(save_network_prefs(&p, &defaults)?, defaults);
-        let direct = json!({"proxyMode":"direct","proxyUrl":null,"weakNetworkMode":true,"mobileDataOriginals":false,"apiProxyMode":"inherit","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
+        let direct = json!({"proxyMode":"direct","proxyUrl":null,"weakNetworkMode":true,"mobileDataOriginals":false,"apiProxyMode":"auto","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
         let mut input = direct.clone();
         input["proxyUrl"] = json!("unused");
         assert_eq!(save_network_prefs(&p, &input)?, direct);
@@ -1052,7 +1204,7 @@ mod tests {
         assert!(cfg.weak_network_mode);
 
         let url = "http://127.0.0.1:7890";
-        let custom = json!({"proxyMode":"custom","proxyUrl":url,"weakNetworkMode":true,"mobileDataOriginals":false,"apiProxyMode":"inherit","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
+        let custom = json!({"proxyMode":"custom","proxyUrl":url,"weakNetworkMode":true,"mobileDataOriginals":false,"apiProxyMode":"auto","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
         let mut input = custom.clone();
         input["proxyUrl"] = json!(format!(" {url} "));
         assert_eq!(save_network_prefs(&p, &input)?, custom);
@@ -1269,7 +1421,13 @@ mod tests {
             &p,
             &json!({"networkType":"cellular","trigger":"auto_launch"})
         )?);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         assert!(!allow_originals(
+            &p,
+            &json!({"networkType":"unknown","trigger":"auto_debounced"})
+        )?);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        assert!(allow_originals(
             &p,
             &json!({"networkType":"unknown","trigger":"auto_debounced"})
         )?);

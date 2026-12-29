@@ -934,6 +934,7 @@ export interface ByosGdriveAuthStart {
 export type ByosAutoSyncMode = "off" | "launch" | "smart";
 
 export type ByosProxyMode = "system" | "direct" | "custom";
+export type ByosApiProxyMode = ByosProxyMode | "auto" | "inherit";
 
 export type DriveProvider = "gdrive" | "onedrive";
 export interface DriveFinishInput {
@@ -958,14 +959,40 @@ export type ByosCancelResult = {
   cancelled: boolean;
   state: "accepted" | "queued_cancelled" | "committing" | "already_finished";
 };
+export interface ByosSystemNetworkSnapshot {
+  readonly networkType: string;
+  readonly metered: boolean;
+  readonly vpnActive: boolean;
+  readonly httpProxy?: string | null;
+  readonly httpsProxy?: string | null;
+  readonly socksProxy?: string | null;
+  readonly pacUrl?: string | null;
+  readonly bypassList?: readonly string[];
+  readonly source: string;
+}
+export interface ByosDetectedLocalProxy {
+  readonly url: string;
+  readonly protocol: string;
+  readonly port: number;
+  readonly label: string;
+  readonly latencyMs: number;
+}
+export interface ByosLocalProxyDetectionResult {
+  readonly proxies: readonly ByosDetectedLocalProxy[];
+  readonly systemNetwork: ByosSystemNetworkSnapshot;
+  readonly effectiveSystemProxy: string | null;
+}
 export interface ByosNetworkSegment {
   ok: boolean;
   status: number | null;
   errorCode: string;
   latencyMs: number;
+  routeUsed?: "direct" | "proxy" | "vpn" | null;
 }
 export interface ByosDiagnosis {
   provider: DriveProvider;
+  systemNetwork?: ByosSystemNetworkSnapshot;
+  effectiveSystemProxy?: string | null;
   relay: ByosNetworkSegment;
   cloud: ByosNetworkSegment;
 }
@@ -980,7 +1007,7 @@ export interface ByosQuota {
 }
 export interface ByosNetworkPrefs {
   readonly mobileDataOriginals?: boolean;
-  readonly apiProxyMode?: ByosProxyMode | "inherit";
+  readonly apiProxyMode?: ByosApiProxyMode;
   readonly apiProxyUrl?: string | null;
   readonly updaterProxyMode?: ByosProxyMode | "inherit";
   readonly updaterProxyUrl?: string | null;
@@ -1263,10 +1290,14 @@ export interface CustomReadingFont {
   readonly url: string;
   readonly bytes: number;
   readonly familyGroup?: string;
+  readonly originalFamily?: string;
+  readonly variantCode?: string;
+  readonly variantLabel?: string;
   readonly weight?: number;
   readonly weightMin?: number;
   readonly weightMax?: number;
   readonly isVariable?: boolean;
+  readonly italic?: boolean;
   readonly style?: "normal" | "italic" | "oblique";
   readonly stretch?: string | number;
   readonly cssFamily?: string;

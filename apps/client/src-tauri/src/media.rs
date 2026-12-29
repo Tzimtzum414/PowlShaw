@@ -177,7 +177,41 @@ fn register_font(
         .first()
         .cloned()
         .unwrap_or_else(|| json!({"family":format!("PowlShawCustom_{id}")}));
-    data.as_object_mut().context("font")?.extend(json!({"id":id,"name":name,"cssFamily":format!("PowlShawCustom_{id}"),"fileName":filename,"url":reader::url(&token,"font"),"bytes":len,"faces":faces}).as_object().context("font")?.clone());
+    let ot_family = data["family"].as_str().unwrap_or("");
+    let subfamily = data["subfamily"]
+        .as_str()
+        .or_else(|| data["style"].as_str())
+        .unwrap_or("Regular");
+    let os2_weight = data["weight"].as_u64().unwrap_or(0) as u16;
+    let italic = data["italic"].as_bool().unwrap_or(false);
+    let norm = crate::system_fonts::normalize_font_identity(
+        ot_family,
+        Some(&name),
+        subfamily,
+        os2_weight,
+        italic,
+    );
+    let mut patch = json!({
+        "id": id,
+        "name": name,
+        "cssFamily": format!("PowlShawCustom_{id}"),
+        "fileName": filename,
+        "url": reader::url(&token, "font"),
+        "bytes": len,
+        "faces": faces,
+        "familyGroup": norm.family_group,
+        "variantCode": norm.variant_code,
+        "variantLabel": norm.variant_label,
+        "weight": norm.weight,
+        "italic": norm.italic,
+        "style": if norm.italic { "italic" } else { "normal" },
+    });
+    if let Some(orig) = norm.original_family {
+        patch["originalFamily"] = json!(orig);
+    }
+    data.as_object_mut()
+        .context("font")?
+        .extend(patch.as_object().context("font")?.clone());
     Ok(data)
 }
 

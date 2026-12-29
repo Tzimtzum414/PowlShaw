@@ -372,15 +372,31 @@ export const NIGHT_READING_PAPERS: readonly ReadingPaperSpec[] = [
   },
 ];
 
+export interface ReadingFontVariant {
+  readonly key: string;
+  readonly fontKey: string;
+  readonly weight: number;
+  readonly code: string;
+  readonly label: string;
+  readonly cssFamily: string;
+  readonly fileId?: string;
+}
+
 export interface ReadingFontPreset {
   readonly key: string;
   readonly label: string;
+  /** Subtle secondary name shown when a Chinese filename overrides an ASCII OpenType family name. */
+  readonly subtitle?: string;
   readonly sample: string;
   readonly opticalScale: number;
   readonly cssFamily: string;
   readonly source: "bundled" | "system" | "custom";
   /** Real installed weights for this font family (sorted ascending). */
   readonly weights?: readonly number[];
+  /** Selectable R/M/B or multi-weight variants belonging to this family. */
+  readonly variants?: readonly ReadingFontVariant[];
+  /** All backing custom file IDs when removing an aggregated custom font family. */
+  readonly fileIds?: readonly string[];
   /** True only when backed by a variable font `wght` axis. */
   readonly isVariable?: boolean;
   readonly weightMin?: number;

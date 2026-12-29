@@ -27,18 +27,28 @@ function callbackPage(returnUrl?: string): Response {
   <title>OneDrive 授权 · 破晓</title>
   <style>
     body { margin: 0; background: #faf7ef; color: #292622; text-align: center; }
-    main { margin: 20vh auto 0; padding: 1.5rem; }
+    main { max-width: 32rem; margin: 14vh auto 0; padding: 1.5rem; }
     h1 { font: 500 1.5rem/1.6 "Noto Serif SC", serif; }
-    p, a { font: 500 1rem/1.6 system-ui, sans-serif; }
-    a { display: inline-block; margin-top: 1rem; padding: 1rem 1.5rem; color: inherit; border: 1px solid; }
-    a:focus-visible { outline: 2px solid; outline-offset: 4px; }
+    p, a, label { font: 500 0.95rem/1.6 system-ui, sans-serif; }
+    a { display: inline-block; margin-top: 1rem; padding: 0.9rem 1.5rem; color: inherit; border: 1px solid; text-decoration: none; border-radius: 6px; }
+    a:focus-visible, textarea:focus-visible { outline: 2px solid; outline-offset: 3px; }
+    .fallback { margin-top: 2rem; text-align: left; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 4.5rem; margin-top: 0.5rem; padding: 0.65rem; font: 400 0.82rem/1.45 ui-monospace, monospace; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 6px; word-break: break-all; }
     @media (prefers-color-scheme: dark) { body { background: #1d1d21; color: #faf7ef; } }
   </style>
 </head>
 <body>
   <main>
     <h1>破晓 · OneDrive</h1>
-    ${href ? `<a href="${href}">返回破晓完成连接</a>` : "<p>授权参数无效，请返回破晓重试</p>"}
+    ${
+      href
+        ? `<a href="${href}">返回破晓完成连接</a>
+    <div class="fallback">
+      <label for="ps-callback-link">若未自动返回（或代理拦截了本机回调），请全选复制下方返回链接，回到破晓「粘贴返回链接」完成连接：</label>
+      <textarea id="ps-callback-link" readonly>${href}</textarea>
+    </div>`
+        : "<p>授权参数无效，请返回破晓重试</p>"
+    }
   </main>
 </body>
 </html>`;

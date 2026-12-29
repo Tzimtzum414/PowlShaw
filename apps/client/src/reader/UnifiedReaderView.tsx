@@ -56,9 +56,11 @@ import { createWheelTurnState, handleNormalizedWheelTurn } from "./wheelTurn";
 import { ReadingPaletteContext } from "./MarkColorPicker";
 import { focusModes } from "./useReadingFocus";
 import { ReaderComicView, useComicLayout, type ComicDirection } from "./ReaderComicView";
+import { WarmDrawer } from "@/components/primitives";
 import {
   bookmarkAtPosition,
   excerptPrefix,
+  hudQuote,
   ReaderHud,
   ReaderReturnChip,
   watchReturnHint,
@@ -82,12 +84,14 @@ import {
   ReaderNoteEditor,
   ReaderSelection,
   paragraphIndexFor,
+  quoteIsVisible,
   readerExcerptProps,
   useReaderSelectionMenu,
   type PendingSelectionState,
   type ReaderExcerptTarget,
   type NoteTarget,
 } from "./ReaderSelection";
+import type { SharePost, ShareRequest, ShareResult, ShareTicket } from "./readerShare";
 import {
   useReaderInputs,
   useReadingProgress,
@@ -110,6 +114,9 @@ const loadTypography = () => {
 const ReaderTypographyDrawer = lazy(async () => ({
   default: (await loadTypography()).ReaderTypographyDrawer,
 }));
+const ReaderShareComposer = lazy(() =>
+  import("./ReaderShareComposer").then((m) => ({ default: m.ReaderShareComposer })),
+);
 
 type NoteEdits = ReturnType<typeof import("./ReaderSideDrawers").createNoteEdits>;
 let sideDrawersModule: Promise<typeof import("./ReaderSideDrawers")> | undefined;
@@ -221,10 +228,40 @@ export interface UnifiedReaderViewProps {
   readonly onToggleBubbleLike: (bubbleId: string) => Promise<void>;
   readonly onShareExcerptToCircle: (quote: string, chapterTitle: string) => void;
   readonly onSendExcerptToSalon?: (quote: string) => void;
+  readonly share?: ShareTicket | null;
+  readonly onRequestShare?: (request: ShareRequest) => boolean;
+  readonly onDismissShare?: (expected: ShareTicket) => void;
+  readonly onPublishShare?: (expected: ShareTicket, post: SharePost) => Promise<ShareResult>;
+  readonly shareOffline?: boolean;
   readonly chromeController: ReaderChromeController;
   readonly chrome?: ReaderChrome;
   readonly onNotify: (message: string, tone?: "neutral" | "success" | "error") => void;
   readonly onClose: () => void;
+}
+
+class ShareEditorErrorBoundary extends Component<
+  { children: ReactNode; onClose: () => void },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="space-y-3 py-4 text-center">
+        <p role="alert" className="ps-ui-label text-[14px] text-[var(--ink-primary)]">
+          编辑器加载失败
+        </p>
+        <button type="button" className="reader-action" onClick={this.props.onClose}>
+          返回阅读
+        </button>
+      </div>
+    );
+  }
 }
 
 class ReaderErrorBoundary extends Component<
@@ -629,15 +666,20 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const nextEditorId = useRef(0);
   const [note, setNote] = useState<{ editorInstanceId: number; target: NoteTarget } | null>(null);
   const [pinType, setPinType] = useState(false);
+  const shareTicket = reader.share ?? null;
+  const sharing = shareTicket !== null;
+  const dismissShare = () => {
+    if (shareTicket) reader.onDismissShare?.(shareTicket);
+  };
   const typePinned = panel === "typography" && pinType && canPin && !side;
   const modalPanel = !!panel && !typePinned;
-  const temporary = !!(modalPanel || note || selection || menu || footnoteOpen);
+  const temporary = !!(modalPanel || note || selection || menu || footnoteOpen || sharing);
   const blocked = temporary || (!!side && !pinned);
   // The selection dock replaces Android ActionMode and must keep it suppressed.
   useReaderSelectionMenu(
     surface,
     reader.onSelectionMenuSuppressed,
-    !!(modalPanel || note || (side && !pinned) || menu || footnoteOpen),
+    !!(modalPanel || note || (side && !pinned) || menu || footnoteOpen || sharing),
   );
   const rest = useReadingRestClock({ minutes: restMinutes, active: true, paused: blocked });
   const onScrollPause = useEffectEvent(() => {
@@ -851,25 +893,99 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       return null;
     });
   }, [isSelectionRevealed, reader]);
-  const guardedShare = useCallback(
-    (quote: string, chapterTitle: string) => {
-      if (!selection || !isSelectionRevealed(selection)) {
-        clearHiddenSelection();
-        return;
+  const liveChapter = useRef<ReaderChapter | null>(null);
+  useLayoutEffect(() => {
+    liveChapter.current = chapter;
+    return () => {
+      liveChapter.current = null;
+    };
+  }, [chapter]);
+
+  const requestShare = useCallback(
+    (
+      chosen: PendingSelectionState | null,
+      destination: ShareRequest["destination"],
+      quote: string,
+    ): boolean => {
+      if (
+        reader.share ||
+        book.origin !== "local" ||
+        book.coReadingTakenDown ||
+        chapter.deferred ||
+        chapter.windowInvalidated?.aborted
+      ) {
+        if (book.origin === "coreading") {
+          reader.onNotify("共读原文不能作为普通摘句分享，请使用共读批注");
+        }
+        return false;
       }
-      reader.onShareExcerptToCircle(quote, chapterTitle);
-    },
-    [clearHiddenSelection, isSelectionRevealed, reader, selection],
-  );
-  const guardedSalonShare = useCallback(
-    (quote: string) => {
-      if (!selection || !isSelectionRevealed(selection)) {
+      if (
+        chosen &&
+        (chosen.excerptOnly || chosen.exact !== quote || !isSelectionRevealed(chosen))
+      ) {
         clearHiddenSelection();
-        return;
+        return false;
       }
-      reader.onSendExcerptToSalon?.(quote);
+      if (!reader.onRequestShare) {
+        if (destination === "circle") reader.onShareExcerptToCircle(quote, chapter.title);
+        else reader.onSendExcerptToSalon?.(quote);
+        return true;
+      }
+      const proof = chosen
+        ? {
+            paragraphIndex: chosen.paragraphIndex,
+            startUtf16: chosen.startUtf16,
+            endUtf16: chosen.endUtf16,
+            exact: chosen.exact,
+            spans: chosen.spans?.map(({ paragraphIndex, startUtf16, endUtf16 }) => ({
+              paragraphIndex,
+              startUtf16,
+              endUtf16,
+            })),
+          }
+        : null;
+      const chapterKey = chapter.key;
+      const chapterIndex = chapter.index;
+      const bookId = book.id;
+      const visible = () => {
+        const ch = liveChapter.current;
+        if (
+          !ch ||
+          ch.key !== chapterKey ||
+          ch.index !== chapterIndex ||
+          ch.deferred ||
+          ch.windowInvalidated?.aborted ||
+          !stage.current?.isConnected
+        ) {
+          return false;
+        }
+        if (!proof) return hudQuote(ch) === quote;
+        const track = stage.current.querySelector<HTMLElement>(".reader-track");
+        return (
+          !!track && readerSpansRevealed(track, ch, proof) && quoteIsVisible(bookId, ch, proof)
+        );
+      };
+      if (!visible()) return false;
+      beforeReflow();
+      viewport.current?.motion?.reset();
+      if (!reader.onRequestShare({ destination, quote, chapterIndex, chapterKey, visible })) {
+        return false;
+      }
+      ++navigation.current;
+      hideHud();
+      return true;
     },
-    [clearHiddenSelection, isSelectionRevealed, reader, selection],
+    [
+      beforeReflow,
+      book.coReadingTakenDown,
+      book.id,
+      book.origin,
+      chapter,
+      clearHiddenSelection,
+      hideHud,
+      isSelectionRevealed,
+      reader,
+    ],
   );
   // An asynchronous action can finish after the reader opens another panel.
   const closePanel = () => {
@@ -1093,12 +1209,17 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     return () => root.removeEventListener("wheel", onWheel);
   }, [wheelEnabled]);
   const leave = () => {
+    if (sharing) return;
     if (noteEdits.current?.confirmClose() === false) return;
     ++navigation.current;
     commit(ordinal);
     reader.onClose();
   };
   const back = (native = false) => {
+    if (sharing) {
+      if (shareTicket?.phase === "compose") dismissShare();
+      return;
+    }
     if (note) return;
     if (footnoteOpen) closeFootnote();
     else if (typePinned && dismissSelection()) return;
@@ -1140,6 +1261,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   }
   const image = panel && typeof panel === "object" && "src" in panel ? panel : null;
   const inputs = useReaderInputs({
+    active: !sharing,
     zoomImage: (src, alt, gesture) =>
       open({ src, alt, ...(gesture ? { gesture } : { initialScale: 2 }) }),
     rtl: comic ? direction === "rtl" : prefs.writingDirection === "vertical-rl",
@@ -1293,8 +1415,6 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         <ReaderHud
           display={display}
           minutes={minutes}
-          readingFocus={readingFocus}
-          setReadingFocus={setReadingFocus}
           reader={controls}
           viewport={viewport}
           ordinal={ordinal}
@@ -1307,6 +1427,11 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           restMinutes={restMinutes}
           setRestMinutes={setRestMinutes}
           openDrawer={(kind: ReaderDrawerKind) => open(kind)}
+          openDisplaySettings={() => {
+            open("typography");
+            setTypePage("display");
+          }}
+          requestShare={(destination, quote) => requestShare(null, destination, quote)}
           openMemo={memo}
           openFinis={openFinis}
           leave={leave}
@@ -1333,14 +1458,11 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       )}
       {selection && (
         <ReaderSelection
-          reader={{
-            ...controls,
-            onShareExcerptToCircle: guardedShare,
-            ...(reader.onSendExcerptToSalon && { onSendExcerptToSalon: guardedSalonShare }),
-          }}
+          reader={controls}
           selection={selection}
           setSelection={setSelection}
           chapter={chapter}
+          requestShare={(destination, quote) => requestShare(selection, destination, quote)}
           edit={(target) => setNote({ editorInstanceId: ++nextEditorId.current, target })}
           lookup={(term) =>
             isSelectionRevealed(selection)
@@ -1382,7 +1504,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
               canPin && !side
                 ? {
                     active: typePinned,
-                    blocked: !!(note || selection || menu || footnoteOpen),
+                    blocked: !!(note || selection || menu || footnoteOpen || sharing),
                     toggle: () => {
                       beforeReflow();
                       setPinType(!typePinned);
@@ -1452,6 +1574,36 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           />
         ) : null}
       </Suspense>
+      {shareTicket?.phase === "compose" && reader.onPublishShare && (
+        <WarmDrawer
+          key={shareTicket.id}
+          open
+          presentation="reading"
+          scrimLight
+          autoHeightDesktop
+          maxHeightClass="max-h-[92dvh]"
+          title={shareTicket.destination === "circle" ? "分享到书友圈" : "发到展厅随笔"}
+          onClose={dismissShare}
+        >
+          <ShareEditorErrorBoundary onClose={dismissShare}>
+            <Suspense
+              fallback={
+                <p role="status" className="ps-ui-label py-6 text-center">
+                  正在加载编辑器…
+                </p>
+              }
+            >
+              <ReaderShareComposer
+                ticket={shareTicket}
+                book={book}
+                offline={!!reader.shareOffline}
+                onCancel={dismissShare}
+                onPublish={reader.onPublishShare}
+              />
+            </Suspense>
+          </ShareEditorErrorBoundary>
+        </WarmDrawer>
+      )}
     </div>
   );
   return (

@@ -5,6 +5,7 @@ mod library;
 pub mod onedrive;
 pub mod originals;
 pub use onedrive::OneDriveRemote;
+pub mod system_proxy;
 mod transport;
 use anyhow::{Context, Result, ensure};
 pub use drive::{DriveAccountInfo, GoogleDriveRemote};
@@ -26,6 +27,11 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
+pub use system_proxy::{
+    DetectedLocalProxy, ResolvedSystemProxy, SystemNetworkSnapshot, build_reqwest_proxy,
+    current_system_network_snapshot, detect_local_proxies, effective_system_proxy,
+    normalize_proxy_url_for_reqwest, set_runtime_network_snapshot, validate_uuid_client_id,
+};
 pub use transport::{
     Cloud, CloudBackend, CloudObjectMissing, Credentials, GoogleDrive, NetworkConfig, OneDrive,
     ProxyMode, Remote, SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate,
@@ -36,7 +42,7 @@ pub use transport::{
 // The Drive integration target compiles the production adapter against this crate.
 #[doc(hidden)]
 pub use transport::{
-    apply_network_config, chunk_timeout, object_limit, proxy_failure, quota_timeout,
+    apply_network_config, chunk_timeout, object_limit, probe_timeout, proxy_failure, quota_timeout,
 };
 
 /// Successful WebDAV/S3 probe. IPC serializes the elapsed time as latencyMs.

@@ -59,31 +59,12 @@ function useFamilyPreview(group?: LocalFontFamilyGroup) {
   return preview?.group === group ? preview : undefined;
 }
 
-function FamilyPreviewSample({
-  group,
-  weight,
-  text,
-}: {
-  group: LocalFontFamilyGroup;
-  weight: number;
-  text: string;
-}) {
-  const preview = useFamilyPreview(group);
-  return (
-    <span style={{ fontFamily: preview?.value?.font.cssFamily, fontWeight: weight }}>
-      {preview?.value ? text : preview ? "字体无法载入" : "正在载入…"}
-    </span>
-  );
-}
-
 function FamilyRow({
   group,
-  text,
   choose,
   disabled,
 }: {
   group: LocalFontFamilyGroup;
-  text: string;
   choose: () => void;
   disabled: boolean;
 }) {
@@ -96,24 +77,28 @@ function FamilyRow({
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+  const preview = useFamilyPreview(visible ? group : undefined);
+  const previewWeight = group.weights.includes(400) ? 400 : (group.weights[0] ?? 400);
   const badge = group.isVariable
     ? `可变字重 ${group.weightMin ?? 300}–${group.weightMax ?? 700}`
     : group.weights.length > 1
-      ? `${group.weights.length} 种字重（${group.weights.map(weightName).join(" / ")}）`
-      : weightName(group.weights[0] ?? 400);
+      ? `${group.weights.length} 种字重`
+      : weightName(previewWeight);
   return (
     <button ref={row} type="button" disabled={disabled} onClick={choose}>
-      <span className="ps-ui-label flex items-baseline justify-between gap-2">
-        <span className="truncate font-medium text-[var(--ink-primary)]">{group.family}</span>
-        <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">{badge}</span>
+      <span className="flex items-baseline justify-between gap-2">
+        <span
+          className="truncate text-[16px] text-[var(--ink-primary)]"
+          style={{
+            fontFamily: preview?.value?.font.cssFamily ?? "var(--font-body-serif)",
+            fontWeight: previewWeight,
+            fontSynthesisWeight: "none",
+          }}
+        >
+          {group.family}
+        </span>
+        <span className="ps-ui-label shrink-0 text-[12px] text-[var(--ink-muted)]">{badge}</span>
       </span>
-      {visible && (
-        <FamilyPreviewSample
-          group={group}
-          weight={group.weights.includes(400) ? 400 : (group.weights[0] ?? 400)}
-          text={text}
-        />
-      )}
     </button>
   );
 }
@@ -302,7 +287,6 @@ export function LocalFontPicker({
               <FamilyRow
                 key={group.key}
                 group={group}
-                text={text}
                 disabled={busy}
                 choose={() => {
                   setWarning(undefined);

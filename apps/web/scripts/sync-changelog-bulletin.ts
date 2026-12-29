@@ -51,9 +51,16 @@ const SANITIZE_OPTIONS: sanitizeHtml.IOptions = {
   },
 };
 
-const SUMMARY_MD = "破晓站点与客户端近期更新日志（截至 v3.5.0）";
+const SUMMARY_MD = "破晓站点与客户端近期更新日志（截至 v3.5.1）";
 
-const DETAIL_HTML = `<h3>v3.5.0（2026-12-29）</h3>
+const DETAIL_HTML = `<h3>v3.5.1（2026-12-30）</h3>
+<ul>
+<li><strong>中国大陆代理与 VPN 环境下云同步全面修复</strong>：开启 <code>reqwest</code> 系统代理与 HTTP/2 能力，五端（Windows WinINET 注册表解析、macOS <code>scutil</code>、Linux 环境变量 / GNOME、Android <code>ConnectivityManager</code> 实时回调、iOS <code>CFNetwork</code> / <code>NWPathMonitor</code>）原生读取系统代理、VPN 与计费状态；SOCKS5 自动升级为 <code>socks5h</code> 远程 DNS 解析防域名污染；破晓主站默认启用智能分流（直连优先，连接或 DNS 受阻时仅对发包前/幂等请求自动经代理回退）；恢复合理连接与传输超时，并修复应用更新器在代理下被 <code>PublicDns</code> 拒绝本机代理的问题。</li>
+<li><strong>Google Drive / OneDrive 全链路可用与三段式诊断</strong>：OneDrive 补齐现代个人版 <code>*.microsoftpersonalcontent.com</code> 与 <code>*.svc.ms</code> 签名下载域名白名单及目录列表缓存；云同步设置新增「自动检测本机代理」（一键探测 Clash / v2rayN / sing-box / Surge 等本机回环端口）与「三段式网络诊断」（本机代理/VPN、破晓主站中继、云盘文件接口）；Google Drive 与 OneDrive 授权回调页支持自动跳回、显式按钮与复制链接手动粘贴兜底，OneDrive 额外支持在服务端未配置默认应用时直接填写自定义 Microsoft 应用编号（PKCE 直连）。</li>
+<li><strong>字体选择器重构与同族 R / M / B 聚合</strong>：修正 OpenType 中文语言表优先级（简中 &gt; 繁中 &gt; 英文）与方正、苍耳、思源等 <code>R / M / B / W1-W9</code> 及中文后缀同族聚合，修复非法 CSS <code>font-style</code> 并确保同 OS/2 字重文件独立可选；移除冗余「对比字体」与重复分组，改为单顶部实时样句（自动过滤版权/ISBN/编目行）、去重单行家族列表（直接以字体名称自身字形与真实字重变化呈现，禁用伪粗体并预注册本机字体）与行内字重下拉框，超过 10 个家族时自动出现搜索框。</li>
+<li><strong>阅读器浮层极简化与书摘分享不离页回流</strong>：「排版」精简为 4 个核心区块（字体+字号、纸色+日/夜、翻页方式、行距+边距）与仅 2 个下钻入口（移动端高度控制在半屏以内）；顶部「···」移除重复显示设置并改为实色净纸底板消除透字；从阅读器选文或顶部菜单「分享书摘到书友圈 / 发到展厅随笔」改为在阅读器上方原位打开编辑浮层（含未登录原位登录回流与下架同步清理），发布或取消均留在原章节原位置。</li>
+</ul>
+<h3>v3.5.0（2026-12-29）</h3>
 <ul>
 <li><strong>全端头像系统补齐与容错升级</strong>：在客户端与网页端统一补齐提问箱（问答列表、详情与收件人选择）、展厅正式作品与多作者、共读书友圈回复抽屉、阅读器共读批注与回复、文库评论、首页最近评论、共读长评详情、失锚批注、批注检索与进度矩阵的月窗头像（匿名、未认领笔名与临时评议保持纯文字）；网页头像新增加载失败首字降级与紧凑双环，客户端自定义镜像源头像经受控代理稳定加载。</li>
 <li><strong>云同步架构与界面全面重构，新增 OneDrive 原生同步</strong>：云同步升级为「移动端全屏二级页 / 桌面端双栏设置页」，拆清同步概览、原书管理、云端空间、同步记录与同步设置；完整接入 OneDrive（Microsoft Graph AppFolder + PKCE 授权）；代理支持 HTTP / HTTPS / SOCKS5(h) 且云盘、破晓主站与更新服务可独立分流，新增两段网络诊断与「进度笔记允许流量、原书默认仅 Wi-Fi 传输」保护；重划弱网超时与抖动退避，拆分共读下载与批注写锁，并演进兼容旧版 256 KiB 的大分片传输协议。</li>

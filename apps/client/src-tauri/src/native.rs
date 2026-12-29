@@ -17,22 +17,67 @@ pub type Vault = ps_keystore::native::SystemStore;
 pub struct Vault(AppHandle);
 
 pub fn platform_script() -> String {
+    let default_online = if cfg!(any(target_os = "android", target_os = "ios")) {
+        "unknown"
+    } else {
+        "ethernet"
+    };
     format!(
-        "Object.defineProperty(window,'__PS_PLATFORM__',{{value:'{}'}});{}",
-        std::env::consts::OS,
-        r#"if (window === window.top) {
+        r#"Object.defineProperty(window,'__PS_PLATFORM__',{{value:'{}'}});if (window === window.top) {{
           const network = navigator.connection;
-          const refresh = () => {
-            const networkType = navigator.onLine === false ? 'offline' : network?.type || 'unknown';
-            window.__TAURI_INTERNALS__?.invoke('byos_network_changed', {networkType}).catch(() => {});
-          };
+          const refresh = () => {{
+            const networkType = navigator.onLine === false ? 'offline' : network?.type || '{default_online}';
+            window.__TAURI_INTERNALS__?.invoke('byos_network_changed', {{networkType}}).catch(() => {{}});
+          }};
           window.addEventListener('online', refresh);
           window.addEventListener('offline', refresh);
           network?.addEventListener('change', refresh);
-          window.addEventListener('DOMContentLoaded', refresh, {once: true});
-        }"#
+          window.addEventListener('ps-native-network-changed', (ev) => {{
+            const detail = ev?.detail;
+            if (detail && typeof detail === 'object') {{
+              window.__TAURI_INTERNALS__?.invoke('byos_network_changed', detail).catch(() => {{}});
+            }} else {{
+              refresh();
+            }}
+          }});
+          window.addEventListener('DOMContentLoaded', refresh, {{once: true}});
+        }}"#,
+        std::env::consts::OS,
     )
 }
+
+#[cfg(mobile)]
+pub fn refresh_mobile_network_snapshot(app: &AppHandle) {
+    if let Ok(raw) = call(app, "getNetworkSnapshot", json!({})) {
+        let bypass_list = raw["bypassList"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let network_type = raw["networkType"].as_str().unwrap_or("unknown").to_owned();
+        let metered = raw["metered"]
+            .as_bool()
+            .unwrap_or(!matches!(network_type.as_str(), "wifi" | "ethernet"));
+        ps_sync_byos::set_runtime_network_snapshot(ps_sync_byos::SystemNetworkSnapshot {
+            network_type,
+            metered,
+            vpn_active: raw["vpnActive"].as_bool().unwrap_or(false),
+            http_proxy: raw["httpProxy"].as_str().map(str::to_owned),
+            https_proxy: raw["httpsProxy"].as_str().map(str::to_owned),
+            socks_proxy: raw["socksProxy"].as_str().map(str::to_owned),
+            pac_url: raw["pacUrl"].as_str().map(str::to_owned),
+            bypass_list,
+            source: raw["source"].as_str().unwrap_or("mobile-native").to_owned(),
+        });
+    }
+}
+
+#[cfg(not(mobile))]
+pub fn refresh_mobile_network_snapshot(_app: &AppHandle) {}
 
 #[cfg(mobile)]
 pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -186,6 +231,7 @@ pub fn init(app: &AppHandle) -> Result<(PathBuf, Vault)> {
         }
     }
     crate::media::prune_abandoned_drops(&root.join("personal"));
+    refresh_mobile_network_snapshot(app);
     Ok((root, vault))
 }
 pub fn back_intercept(app: &AppHandle, enabled: bool) -> Result<V> {

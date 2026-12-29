@@ -3,9 +3,9 @@ use ps_sync_byos::MAX_SEGMENT;
 use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, ConnectionTestError, GoogleDrive, Journal,
     NetworkConfig, Operation, ProxyMode, Segment, SyncCancelled, SyncControl, apply_network_config,
-    chunk_timeout, default_network_config, object_limit, proxy_failure, quota_timeout,
-    read_cloud_response, safe_cloud_path, send_cloud_request, send_cloud_request_controlled,
-    set_default_network_config, with_active_control,
+    chunk_timeout, current_active_control, default_network_config, object_limit, proxy_failure,
+    quota_timeout, read_cloud_response, safe_cloud_path, send_cloud_request,
+    send_cloud_request_controlled, set_default_network_config, with_active_control,
 };
 use reqwest::{Method, Url, blocking::Client};
 use serde_json::{Value, json};

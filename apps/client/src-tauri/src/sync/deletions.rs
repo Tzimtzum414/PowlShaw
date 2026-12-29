@@ -96,9 +96,7 @@ fn finish(
             return Ok(());
         }
         if !published {
-            if reserve_delete(remote, hash, token).is_err() {
-                return Ok(());
-            }
+            reserve_delete(remote, hash, token)?;
             // Save the reservation even if cancellation arrived during the request.
             set(
                 p,
@@ -113,14 +111,14 @@ fn finish(
         if cancelled() {
             return Ok(());
         }
-        if let Ok(markers) = finish_delete_controlled(
+        let markers = finish_delete_controlled(
             remote,
             hash,
             size,
             token,
             &control.clone().unwrap_or_default(),
-        ) && !cancelled()
-        {
+        )?;
+        if !cancelled() {
             confirm(p, destination, hash, &Deletion::Deleted(markers))?;
             report(1);
         }
@@ -174,7 +172,11 @@ pub(super) fn reconcile(
             published,
         } = record
         {
-            finish(p, remote, destination, &identity, &token, published)?;
+            match finish(p, remote, destination, &identity, &token, published) {
+                Ok(()) => {}
+                Err(error) if error.is::<ps_sync_byos::SyncCancelled>() => return Err(error),
+                Err(_) => {}
+            }
         }
     }
     let mut local = load(p, destination)?;

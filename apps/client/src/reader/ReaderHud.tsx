@@ -1,5 +1,4 @@
-import { DisplayOptions, HudStats, type ReaderDisplay } from "./ReaderDisplay";
-import { focusModes, type ReadingFocusMode } from "./useReadingFocus";
+import { HudStats, type ReaderDisplay } from "./ReaderDisplay";
 import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import {
   formatWholeBookPercent,
@@ -7,10 +6,12 @@ import {
   type ReadingProgressSnapshot,
 } from "@powlshaw/reader-core";
 import { Icon } from "@/components/primitives";
+import type { ReaderChapter } from "@/ports/types";
 import type { ReaderViewport } from "./ReaderNavigation";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { ComicThumbnail } from "./ReaderComicView";
 import type { ReadingRestMinutes } from "./readingClock";
+import type { ShareRequest } from "./readerShare";
 
 export type ReaderDrawerKind = "toc" | "search" | "typography" | "notes" | "encoding";
 
@@ -29,6 +30,13 @@ export function excerptPrefix(text: string, limit: number) {
     end += length;
   }
   return text.slice(0, end);
+}
+
+export function hudQuote(chapter: Pick<ReaderChapter, "paragraphs">): string {
+  return excerptPrefix(
+    chapter.paragraphs.find((p) => !p.hasHeimu && p.text.trim())?.text ?? "",
+    140,
+  );
 }
 
 const hintStorageKey = "powlshaw:reader-gesture-hint-seen";
@@ -121,8 +129,6 @@ export function bookmarkAtPosition(
 interface HudProps {
   display: ReaderDisplay;
   minutes: () => number;
-  readingFocus: ReadingFocusMode;
-  setReadingFocus: (v: ReadingFocusMode) => void;
   reader: UnifiedReaderViewProps;
   viewport: RefObject<ReaderViewport | null>;
   ordinal: number;
@@ -135,6 +141,8 @@ interface HudProps {
   restMinutes: ReadingRestMinutes;
   setRestMinutes: (minutes: ReadingRestMinutes) => void;
   openDrawer: (kind: ReaderDrawerKind) => void;
+  openDisplaySettings?: () => void;
+  requestShare?: (destination: ShareRequest["destination"], quote: string) => boolean;
   openMemo: () => void;
   openFinis: () => void;
   backTitle: string | undefined;
@@ -411,10 +419,7 @@ export function ReaderHud(props: HudProps) {
     bookmarkPos.offsetUtf16,
   );
   const toggleLabel = book.hideAnnotations ? "显示批注" : "隐藏批注";
-  const quote = excerptPrefix(
-    chapter.paragraphs.find((p) => !p.hasHeimu && p.text.trim())?.text ?? "",
-    140,
-  );
+  const quote = hudQuote(chapter);
   const format = book.format === "TXT" && reader.onReloadWithEncoding;
   const menuButton = useRef<HTMLButtonElement>(null);
   function run(action: () => void) {
@@ -486,30 +491,12 @@ export function ReaderHud(props: HudProps) {
             }}
           >
             {display.showTime && (
-              <div className="ps-ui-label pt-3">
+              <div className="ps-ui-label pt-2 pb-1">
                 <HudStats minutes={props.minutes} />
               </div>
             )}
-            <h3>阅读显示</h3>
-            <DisplayOptions display={display} />
-            {!comic && (
-              <label className="reader-rest-setting">
-                当前段引导
-                <select
-                  value={props.readingFocus}
-                  onChange={(e) => props.setReadingFocus(e.target.value as ReadingFocusMode)}
-                >
-                  {focusModes.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {{ off: "关闭", hint: "轻提示", soft: "柔和高亮" }[mode]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <h3>阅读工具</h3>
             <details>
-              <summary>书籍详情</summary>
+              <summary>书籍信息</summary>
               <p>
                 {book.title} · {book.author} · {book.format} · {chapters.length}{" "}
                 {comic ? "页" : "章"}
@@ -518,12 +505,6 @@ export function ReaderHud(props: HudProps) {
             <button type="button" onClick={() => run(openMemo)}>
               全书备忘
             </button>
-            <details>
-              <summary>阅读手势</summary>
-              <p>
-                轻点中央呼出菜单，轻点两侧翻页。{!comic && "长按文字划线记笔记。"}按回车可切换菜单。
-              </p>
-            </details>
             <label className="reader-rest-setting">
               休息提醒
               <select
@@ -539,7 +520,7 @@ export function ReaderHud(props: HudProps) {
                 <option value={45}>45 分钟</option>
               </select>
             </label>
-            <h3>内容操作</h3>
+            <h3>内容分享</h3>
             <button type="button" onClick={() => run(openFinis)}>
               生成藏书票
             </button>
@@ -547,30 +528,51 @@ export function ReaderHud(props: HudProps) {
               <>
                 <button
                   type="button"
-                  onClick={() => run(() => onShareExcerptToCircle(quote, chapter.title))}
+                  onClick={() =>
+                    run(() => {
+                      if (props.requestShare) props.requestShare("circle", quote);
+                      else onShareExcerptToCircle(quote, chapter.title);
+                    })
+                  }
                 >
                   分享书摘到书友圈
                 </button>
-                {onSendExcerptToSalon && reader.isLoggedIn && (
-                  <button type="button" onClick={() => run(() => onSendExcerptToSalon(quote))}>
+                {(props.requestShare || (onSendExcerptToSalon && reader.isLoggedIn)) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      run(() => {
+                        if (props.requestShare) props.requestShare("salon", quote);
+                        else onSendExcerptToSalon?.(quote);
+                      })
+                    }
+                  >
                     发到展厅随笔
                   </button>
                 )}
               </>
             )}
-            {(format || comic) && (
+            {format && (
+              <button type="button" onClick={() => run(() => openDrawer("encoding"))}>
+                文本编码
+              </button>
+            )}
+            {comic && (
+              <button type="button" onClick={() => run(() => openDrawer("typography"))}>
+                漫画显示与方向
+              </button>
+            )}
+            {!comic && props.openDisplaySettings && (
               <>
-                <h3>格式专属</h3>
-                {format && (
-                  <button type="button" onClick={() => openDrawer("encoding")}>
-                    文本编码
-                  </button>
-                )}
-                {comic && (
-                  <button type="button" onClick={() => openDrawer("typography")}>
-                    漫画显示与方向
-                  </button>
-                )}
+                <h3>偏好</h3>
+                <button
+                  type="button"
+                  className="flex items-center justify-between"
+                  onClick={() => run(props.openDisplaySettings!)}
+                >
+                  <span>显示与操作</span>
+                  <Icon name="chevron-right" size={16} />
+                </button>
               </>
             )}
           </div>

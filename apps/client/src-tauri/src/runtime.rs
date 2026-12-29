@@ -72,6 +72,7 @@ fn personal_only(name: &str) -> bool {
             | "byos_onedrive_auth_cancel"
             | "byos_network_changed"
             | "byos_diagnose_network"
+            | "byos_detect_local_proxies"
             | "byos_cloud_quota"
             | "byos_get_network_prefs"
             | "byos_save_network_prefs"
@@ -128,7 +129,10 @@ fn lane(name: &str) -> Lane {
         "auth_logout" | "auth_get_cached_session" | "reading_get_download_states" => Lane::Local,
         "app_check_update" | "export_notes_snapshot" => Lane::Remote,
         "backup_export_local" | "backup_import_local" => Lane::Sync,
-        "byos_network_changed" | "byos_diagnose_network" | "byos_cloud_quota" => Lane::Personal,
+        "byos_network_changed"
+        | "byos_diagnose_network"
+        | "byos_detect_local_proxies"
+        | "byos_cloud_quota" => Lane::Personal,
         "byos_get_status"
         | "byos_get_network_prefs"
         | "byos_save_network_prefs"
@@ -423,6 +427,7 @@ impl State {
                             } else {
                                 "gdrive"
                             },
+                            args["customClientId"].as_str(),
                         )
                     } else {
                         worker.execute(name, args, app)

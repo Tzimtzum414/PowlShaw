@@ -72,6 +72,9 @@ pub(super) fn visit_pages(
     let mut token: Option<String> = None;
     let mut count = 0;
     loop {
+        if let Some(control) = super::current_active_control() {
+            control.check_cancelled()?;
+        }
         let page = load(token.as_deref())?;
         ensure!(!page.incomplete_search, "incomplete Drive search");
         count += page.files.len();
@@ -80,6 +83,9 @@ pub(super) fn visit_pages(
             "incomplete listing: Drive key limit exceeded"
         );
         for file in page.files {
+            if let Some(control) = super::current_active_control() {
+                control.check_cancelled()?;
+            }
             visit(file)?;
         }
         let Some(next) = page.next_page_token else {
@@ -390,7 +396,7 @@ impl GoogleDriveRemote {
                     "storageQuota(limit,usage,usageInDrive,usageInDriveTrash)",
                 )])
                 .timeout(quota_timeout()),
-            false,
+            true,
         )?;
         let q = &v["storageQuota"];
         let parse = |k: &str| {
