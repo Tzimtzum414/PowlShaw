@@ -1,7 +1,9 @@
+import { isReadingSlug } from "../../../../../../server/reading/permissions";
+import { readJson } from "../../../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { authenticateRequest } from "../../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../../server/db";
-import { privateJsonHeaders } from "../../../../../../server/http/private-response";
+import { privateJsonHeaders, privateJson } from "../../../../../../server/http/private-response";
 import {
   deleteBookBookmark,
   updateBookBookmarkNote,
@@ -19,12 +21,14 @@ export async function PATCH(
   context: { params: Promise<{ slug: string; bookmarkId: string }> },
 ): Promise<Response> {
   const { slug, bookmarkId } = await context.params;
+  if (!isReadingSlug(slug) || !bookmarkId || bookmarkId.length > 128)
+    return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return json({ error: "unauthorized" }, 401);
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return json({ error: "invalid_json" }, 400);
   }
@@ -41,6 +45,8 @@ export async function DELETE(
   context: { params: Promise<{ slug: string; bookmarkId: string }> },
 ): Promise<Response> {
   const { slug, bookmarkId } = await context.params;
+  if (!isReadingSlug(slug) || !bookmarkId || bookmarkId.length > 128)
+    return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return json({ error: "unauthorized" }, 401);

@@ -1,14 +1,16 @@
 "use server";
 
+import { burstLimit } from "../../../../server/http/burst";
 import { loadReviewEvent, ELIGIBLE_REVIEW_PREDICATE_SQL } from "@/server/reviews/queries";
 import { loadEditionEventIds } from "@/server/events/queries";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import {
   createReviewPostscriptInputSchema,
   toggleReviewSecondInputSchema,
   upsertReviewInputSchema,
   type ActionResult,
   type CreateReviewPostscriptInput,
+  type ReviewMatrixRowDto,
   type ReviewPassVote,
   type ReviewWorkGroupDto,
   type ToggleReviewSecondInput,
@@ -263,6 +265,12 @@ export async function deleteReviewAction(reviewRef: string, version: number) {
   return { ok: true, message: "" };
 }
 
+const limitReviewPages = burstLimit(60);
+const limitReaderExports = burstLimit(4);
+function reviewSlug(value: unknown) {
+  return typeof value === "string" && /^[\p{L}\p{N}_-]{1,128}$/u.test(value);
+}
+
 export async function loadMoreReviewGroupsAction(options: {
   readonly eventSlug: string;
   readonly trackSlug: string;
@@ -270,16 +278,37 @@ export async function loadMoreReviewGroupsAction(options: {
 }): Promise<
   ActionResult<{
     readonly groups: readonly ReviewWorkGroupDto[];
+    readonly matrixRows: readonly ReviewMatrixRowDto[];
     readonly totalWorks: number;
     readonly hasMore: boolean;
   }>
 > {
   try {
+    if (
+      !reviewSlug(options?.eventSlug) ||
+      !reviewSlug(options.trackSlug) ||
+      !Number.isSafeInteger(options.offset) ||
+      options.offset < 0 ||
+      options.offset > 100_000
+    )
+      return {
+        ok: false,
+        error: {
+          code: "invalid_input",
+          message: (await getResolvedSiteCopyCached()).errors.notFoundTitle,
+        },
+      };
+    const retry = limitReviewPages(await headers());
+    if (retry)
+      return {
+        ok: false,
+        error: { code: "rate_limited", message: formatRetryAfterMessage(retry) },
+      };
     const { actor } = await resolveOptionalSession();
     const res = await loadPaginatedReviewWorkGroups({
       eventSlug: options.eventSlug,
       trackSlug: options.trackSlug,
-      offset: Math.max(0, options.offset),
+      offset: options.offset,
       limit: REVIEWS_PAGE_BATCH_SIZE,
       actorId: actor?.id,
     });
@@ -305,7 +334,19 @@ export async function exportReaderWorkbookAction(
 ): Promise<ActionResult<{ readonly fileName: string; readonly base64: string }>> {
   const siteCopy = await getResolvedSiteCopyCached();
   try {
-    const { client } = await resolveOptionalSession();
+    if (!reviewSlug(eventSlug) || (trackSlug !== undefined && !reviewSlug(trackSlug)))
+      return {
+        ok: false,
+        error: { code: "invalid_input", message: siteCopy.errors.notFoundTitle },
+      };
+    const retry = limitReaderExports(await headers());
+    if (retry)
+      return {
+        ok: false,
+        error: { code: "rate_limited", message: formatRetryAfterMessage(retry) },
+      };
+    // The reader workbook is always public-only, even for a signed-in visitor.
+    const { client } = await getDatabase();
     const ev = await loadReviewEvent(client, eventSlug);
     if (!ev || ev.taken_down_at != null) {
       return { ok: false, error: { code: "not_found", message: siteCopy.errors.notFoundTitle } };

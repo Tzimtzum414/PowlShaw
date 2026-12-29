@@ -1,3 +1,4 @@
+import { readJson } from "../../../../server/http/request-body";
 import { CACHE_TAGS } from "@powlshaw/contracts";
 import { hasGrant } from "../../../../server/auth/management";
 import { authenticateRequest } from "../../../../server/auth/session-store";
@@ -27,7 +28,7 @@ export async function POST(request: Request): Promise<Response> {
     return privateJson({ error: "forbidden" }, 403);
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

@@ -57,7 +57,10 @@ import {
   resolveSiteCopy,
   SITE_COPY,
 } from "../apps/web/src/config/site-copy.ts";
-import robots, { AI_TRAINING_USER_AGENTS } from "../apps/web/src/app/robots.ts";
+import robots, {
+  AI_TRAINING_USER_AGENTS,
+  SCRAPER_AND_SEO_USER_AGENTS,
+} from "../apps/web/src/app/robots.ts";
 import { getSitemapEntries } from "../apps/web/src/server/seo/sitemap.ts";
 
 const sitemapDb = vi.hoisted(() => ({ handle: undefined as DatabaseHandle | undefined }));
@@ -607,7 +610,7 @@ describe("Phase 0c · Root layout, CSP scripts, robots.ts, and sitemap.ts baseli
     expect(cspScript.PROLOGUE_EPIGRAPH_INIT_SCRIPT).toBe(PROLOGUE_EPIGRAPH_INIT_SCRIPT);
   });
 
-  it("blocks all 7 AI crawlers, removes retired /_lore-teaser from robots.ts, and keeps 5 sitemap routes", async () => {
+  it("blocks AI training and scraper bots and limits expensive routes for other crawlers", async () => {
     const robotConfig = robots();
     expect(AI_TRAINING_USER_AGENTS).toEqual([
       "GPTBot",
@@ -620,10 +623,44 @@ describe("Phase 0c · Root layout, CSP scripts, robots.ts, and sitemap.ts baseli
     ]);
     const rules = Array.isArray(robotConfig.rules) ? robotConfig.rules : [robotConfig.rules];
     const wildcardRule = rules.find((r) => r.userAgent === "*");
-    expect(wildcardRule?.disallow).toEqual(["/api/", "/desk/", "/inbox", "/_forbidden"]);
-    const aiRule = rules.find((r) => Array.isArray(r.userAgent) && r.userAgent.includes("GPTBot"));
-    expect(aiRule?.disallow).toBe("/");
+    expect(wildcardRule?.allow).toBe("/");
+    expect(wildcardRule?.disallow).toEqual([
+      "/api/",
+      "/desk/",
+      "/inbox",
+      "/_forbidden",
+      "/reviews/",
+      "/askbox",
+      "/past/",
+      "/reading/",
+      "/salon/",
+      "/search",
+      "/wander",
+    ]);
+    expect(SCRAPER_AND_SEO_USER_AGENTS).toEqual([
+      "SemrushBot",
+      "Reflectionbot",
+      "AhrefsBot",
+      "MJ12bot",
+      "DotBot",
+      "BLEXBot",
+      "DataForSeoBot",
+      "PetalBot",
+      "PerplexityBot",
+      "OAI-SearchBot",
+      "Barkrowler",
+      "SeznamBot",
+      "YandexBot",
+      "Sogou",
+      "YisouSpider",
+      "360Spider",
+    ]);
+    for (const userAgent of [AI_TRAINING_USER_AGENTS, SCRAPER_AND_SEO_USER_AGENTS]) {
+      expect(rules).toContainEqual({ userAgent, disallow: "/" });
+    }
+  });
 
+  it("keeps the five sitemap routes", async () => {
     const sitemapShell = await readFile(
       fileURLToPath(new URL("../apps/web/src/app/sitemap.ts", import.meta.url)),
       "utf8",

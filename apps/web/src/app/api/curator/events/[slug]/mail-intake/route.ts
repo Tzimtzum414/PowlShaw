@@ -1,4 +1,5 @@
 /** D81. Direct, authenticated intake of edited HTML or plain text, one result per row. */
+import { readJson } from "../../../../../../server/http/request-body";
 import { getDatabase } from "../../../../../../server/db";
 import { authenticateRequest } from "../../../../../../server/auth/session-store";
 import { canManageEvent } from "../../../../../../server/auth/management";
@@ -35,6 +36,8 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!slug || slug.length > 128 || /[\\/]/.test(slug))
+    return privateJson({ error: "invalid_input" }, 400);
   if (tooLarge(request)) {
     return privateJson({ error: "payload_too_large", maxBytes: MAX_INTAKE_BODY_BYTES }, 413);
   }
@@ -51,7 +54,7 @@ export async function POST(
 
   let rawInput: unknown;
   try {
-    rawInput = await request.json();
+    rawInput = await readJson(request, MAX_INTAKE_BODY_BYTES);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

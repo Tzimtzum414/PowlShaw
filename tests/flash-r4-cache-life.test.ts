@@ -3,9 +3,8 @@
  *
  * A `'use cache'` scope without `cacheLife()` falls back to Next's default
  * profile (stale 5m / revalidate 15m / expire never), which silently diverges
- * from the V6 registry. These three queries were the core-owned `'use cache'`
- * scopes missing a profile; `server/queries/lab.ts` belongs to the external P6
- * lane and is tracked separately.
+ * from the V6 registry. Historical snapshots deliberately use the days profile
+ * even when they share invalidation tags with frequently updated pages.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,14 +19,28 @@ const CACHED_QUERIES = [
     fn: "getHomePageDataCached",
     tag: "home",
     tagExpr: 'cacheTag("home")',
-    life: "minutes",
+    life: "hours",
+  },
+  {
+    file: "apps/web/src/server/queries/home.ts",
+    fn: "getAllPublicBulletinsCached",
+    tag: "home",
+    tagExpr: 'cacheTag("home")',
+    life: "hours",
   },
   {
     file: "apps/web/src/server/queries/search-directory.ts",
     fn: "getSearchDirectoryWorks",
     tag: "search-facets",
     tagExpr: "CACHE_TAGS.searchFacets()",
-    life: "minutes",
+    life: "hours",
+  },
+  {
+    file: "apps/web/src/server/queries/search-directory.ts",
+    fn: "getPublicFacets",
+    tag: "search-facets",
+    tagExpr: "CACHE_TAGS.searchFacets()",
+    life: "hours",
   },
   {
     file: "apps/web/src/server/queries/wander.ts",
@@ -42,12 +55,27 @@ const CACHED_QUERIES = [
 function cachedScope(source: string, fn: string): string {
   const start = source.indexOf(`async function ${fn}(`);
   if (start === -1) throw new Error(`missing cached function ${fn}`);
-  const end = source.indexOf("\n}\n", start);
+  const end = source.indexOf("\n}", start);
   if (end === -1) throw new Error(`unterminated cached function ${fn}`);
   return source.slice(start, end);
 }
 
 describe("r4 cacheLife registry", () => {
+  it("keeps the historical snapshots on the days profile across shared invalidation tags", () => {
+    const source = readFileSync("apps/web/src/server/queries/time-machine.ts", "utf8");
+    for (const fn of [
+      "loadPastSnapshotCached",
+      "getPastCategoryArchiveCached",
+      "getPastMonthlyArchiveCached",
+      "getPastPostDetailCached",
+    ]) {
+      const scope = cachedScope(source, fn);
+      expect(scope).toContain('"use cache"');
+      expect(scope).toContain('cacheLife("days")');
+      expect(scope).toContain("cacheTag(");
+    }
+  });
+
   it("pins the R6 profile on every core-owned cached query", () => {
     expect(CACHE_TAGS.searchFacets()).toBe("search-facets");
     for (const { file, fn, tag, tagExpr, life } of CACHED_QUERIES) {

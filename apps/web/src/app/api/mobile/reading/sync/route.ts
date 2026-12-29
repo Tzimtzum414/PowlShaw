@@ -1,3 +1,4 @@
+import { readMobileJson } from "../../../../../server/http/request-body";
 import { withDevice, invalidInput } from "../../../../../server/mobile/session";
 import {
   readingChanges,
@@ -22,13 +23,13 @@ export async function POST(request: Request) {
 
 async function legacy(request: Request) {
   return withDevice(request, async (client, userId) => {
-    const body = await request.json().catch(() => null);
+    const body = await readMobileJson(request).catch(() => null);
     const stream = streamInput.safeParse(body);
     if (stream.success) {
       const page = await readingChanges(client, userId, stream.data);
       return page ? privateJson(page) : privateJson({ error: "not_found" }, 404);
     }
-    if (body?.timeOnly === true) {
+    if (body && typeof body === "object" && "timeOnly" in body && body.timeOnly === true) {
       const time = timeInput.safeParse(body);
       if (!time.success) return invalidInput();
       const result = await syncTime(client, userId, time.data);

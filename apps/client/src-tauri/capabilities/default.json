@@ -118,7 +118,14 @@
     "allow-byos-configure",
     "allow-byos-test-connection",
     "allow-byos-trigger-sync",
+    "allow-byos-cancel-sync",
+    "allow-byos-sync-book",
+    "allow-byos-batch-update-books",
+    "allow-byos-audit-cloud",
+    "allow-byos-prune-orphans",
+    "allow-byos-list-history",
     "allow-byos-resolve-conflict",
+    "allow-byos-resolve-all-conflicts",
     "allow-byos-disconnect",
     "allow-backup-export-local",
     "allow-backup-import-local",
@@ -132,6 +139,12 @@
     "allow-api-origin-set",
     "allow-api-origin-probe",
     "allow-app-check-update",
+    "allow-app-get-update-prefs",
+    "allow-app-save-update-prefs",
+    "allow-app-download-update",
+    "allow-app-cancel-update-download",
+    "allow-app-install-update",
+    "allow-app-set-foreground-state",
     "allow-app-open-external-url"
   ]
 }

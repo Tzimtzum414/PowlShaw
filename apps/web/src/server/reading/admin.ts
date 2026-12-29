@@ -10,7 +10,7 @@ import { canManageReading } from "../auth/management.ts";
 import { recordAdminAuditLog } from "../admin/audit.ts";
 import { getStorageProvider } from "../storage/index.ts";
 import { beginBookRemoval, beginBookReset, finishBookReset } from "./book-reset.ts";
-import { parseCompletedIndices, readingLiveSql } from "./permissions.ts";
+import { isReadingSlug, parseCompletedIndices, readingLiveSql } from "./permissions.ts";
 import {
   rebuildBookChapterSearchDocument,
   rebuildEssaySearchDocument,
@@ -80,9 +80,7 @@ function validScheduleWeeks(value: unknown): value is readonly ReadingScheduleWe
 function validInput(input: AdminReadingBookInput): boolean {
   return (
     typeof input.slug === "string" &&
-    /^[a-z0-9-]+$/.test(input.slug) &&
-    input.slug.length >= 2 &&
-    input.slug.length <= 80 &&
+    isReadingSlug(input.slug) &&
     typeof input.title === "string" &&
     input.title.trim().length >= 1 &&
     input.title.length <= 200 &&

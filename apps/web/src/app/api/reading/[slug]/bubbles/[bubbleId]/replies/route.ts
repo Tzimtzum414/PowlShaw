@@ -3,6 +3,8 @@
  * under an existing reply in the same bubble. Replies bump the parent counter
  * inside the same transaction and raise `bubble_replied` notifications.
  */
+import { isReadingSlug } from "../../../../../../../server/reading/permissions";
+import { readJson } from "../../../../../../../server/http/request-body";
 import { authenticateRequest } from "../../../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../../../server/db";
 import { privateJson } from "../../../../../../../server/http/private-response";
@@ -28,14 +30,16 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ slug: string; bubbleId: string }> },
 ): Promise<Response> {
-  const { bubbleId } = await context.params;
+  const { slug, bubbleId } = await context.params;
+  if (!isReadingSlug(slug) || !bubbleId || bubbleId.length > 128)
+    return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (actor === null) return privateJson({ error: "unauthorized" }, 401);
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

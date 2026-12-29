@@ -1,3 +1,4 @@
+import { burstLimit } from "../../../../../../server/http/burst";
 import {
   exchangeGoogleOAuthToken,
   GoogleOAuthError,
@@ -5,6 +6,7 @@ import {
   googleOAuthHeaders,
 } from "../../../../../../server/mobile/gdrive-oauth";
 
+const limitExchange = burstLimit(30);
 const MAX_GRANT_BYTES = 8 * 1024;
 
 async function readGrant(request: Request): Promise<unknown> {
@@ -33,6 +35,10 @@ async function readGrant(request: Request): Promise<unknown> {
 }
 
 export async function POST(request: Request): Promise<Response> {
+  if (request.headers.has("cookie") && request.headers.has("authorization"))
+    return googleOAuthFailure("unauthorized");
+  const retry = limitExchange(request.headers);
+  if (retry) return googleOAuthFailure("rate_limited", retry);
   // No site session is involved. The proxy handles browser origins.
   try {
     const input = await readGrant(request);

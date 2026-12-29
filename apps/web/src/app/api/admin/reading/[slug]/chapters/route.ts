@@ -1,3 +1,5 @@
+import { isReadingSlug } from "../../../../../../server/reading/permissions";
+import { readJson } from "../../../../../../server/http/request-body";
 import { hasGrant } from "../../../../../../server/auth/management";
 import { authenticateRequest } from "../../../../../../server/auth/session-store";
 import { schedulePendingTagDrain } from "../../../../../../server/cache/drain";
@@ -32,6 +34,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
@@ -48,6 +51,7 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
@@ -56,7 +60,7 @@ export async function POST(
   }
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request, 12 * 1024 * 1024);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

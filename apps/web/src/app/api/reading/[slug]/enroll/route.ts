@@ -6,6 +6,8 @@
  * `409 book_suspended` while the program is ordinarily suspended; existing
  * readers keep enrolling/refreshing and keep their progress and spoiler gate.
  */
+import { isReadingSlug } from "../../../../../server/reading/permissions";
+import { readJson } from "../../../../../server/http/request-body";
 import { enrollReadingBookInputSchema } from "@powlshaw/contracts";
 
 import { getDatabase } from "../../../../../server/db";
@@ -20,11 +22,14 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
 
-  const body: unknown = await request.json().catch(() => null);
+  const body: unknown = await readJson(request).catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    return privateJson({ error: "invalid_input" }, 400);
   const parsed = enrollReadingBookInputSchema.safeParse({ ...(body as object), bookSlug: slug });
   if (!parsed.success) return privateJson({ error: "invalid_input" }, 400);
 

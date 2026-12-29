@@ -49,7 +49,23 @@ const config: NextConfig = {
   cacheComponents: true,
   partialPrefetching: true,
   outputFileTracingExcludes: {
-    "/**": ["./scripts/migrations/**"],
+    "/**": [
+      "./scripts/migrations/**",
+      "../../docs/**",
+      "../../tests/**",
+      "../client/**",
+      "./public/audio/**",
+      "./public/plates/**",
+      "./public/textures/**",
+      // Keep the OG font and literary-clock corpus. Only Vercel runs exclusively
+      // against remote Turso. Local builds and CI start Next against file: SQLite.
+      ...(process.env.VERCEL === "1"
+        ? [
+            "../../**/node_modules/libsql/**",
+            "../../**/node_modules/@libsql/{linux-*,win32-*,darwin-*}/**",
+          ]
+        : []),
+    ],
   },
   // Keep Next build type-checking in a worker thread rather than spawning the tsc CLI.
   experimental: { useTypeScriptCli: false, workerThreads: true },

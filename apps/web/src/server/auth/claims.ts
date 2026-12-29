@@ -1457,7 +1457,7 @@ export async function listClaimableAuthors(
   query: string,
 ): Promise<ClaimableAuthor[]> {
   const term = query.trim();
-  if (term.length === 0) return [];
+  if (term.length === 0 || term.length > 200) return [];
   const pattern = `%${escapeLike(term)}%`;
   const result = await client.execute({
     sql: `SELECT slug, display_name
@@ -1488,7 +1488,8 @@ export async function listClaimableWorks(
   offset = 0,
 ): Promise<ClaimableWork[]> {
   const term = query.trim();
-  if (!term || term.length > 200 || !Number.isSafeInteger(offset) || offset < 0) return [];
+  if (!term || term.length > 200 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100_000)
+    return [];
   const pattern = `%${escapeLike(term)}%`;
   const editions = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
   const alternate = pattern.replace(

@@ -596,7 +596,7 @@ export async function loadEventNavigation(): Promise<EventNavigation> {
  */
 export async function loadCurrentReadingNavigation(): Promise<readonly CurrentReadingNavItem[]> {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("hours");
   cacheTag(CACHE_TAGS.readingIndex());
   const { client } = await getDatabase();
   const res = await client.execute(

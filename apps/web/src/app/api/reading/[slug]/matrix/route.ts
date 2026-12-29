@@ -8,6 +8,7 @@
  * enrolled receives the redacted aggregate (head-count + completion rate) and an
  * empty roster, never the progress of other members.
  */
+import { isReadingSlug } from "../../../../../server/reading/permissions";
 import { getDatabase } from "../../../../../server/db";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
 import { privateJson } from "../../../../../server/http/private-response";
@@ -18,6 +19,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);

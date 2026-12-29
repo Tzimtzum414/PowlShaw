@@ -384,15 +384,26 @@ function sqlPlaceholders(count: number): string {
   return Array.from({ length: count }, () => "?").join(", ");
 }
 
-const PAGE_SUBMISSIONS_SQL = `AND r.submission_id IN (
-  SELECT id FROM event_submissions WHERE work_id IN (SELECT value FROM json_each(?))
-)`;
+interface ReviewPageFilter {
+  readonly workIds: string;
+  readonly includeTeaRoom: boolean;
+}
+
+// Submission-less entries belong to the first page only, never to a target lookup.
+function pageSubmissionsSql(page: ReviewPageFilter, alias: "r" | "tr" = "r"): string {
+  const selected = `${alias}.submission_id IN (
+    SELECT id FROM event_submissions WHERE work_id IN (SELECT value FROM json_each(?))
+  )`;
+  return page.includeTeaRoom
+    ? `AND (${alias}.submission_id IS NULL OR ${selected})`
+    : `AND ${selected}`;
+}
 
 async function loadReviewRows(
   client: LibsqlClient,
   eventIds: readonly string[],
   trackSlug: string,
-  pageIds?: string,
+  page?: ReviewPageFilter,
 ): Promise<ReviewJoinRow[]> {
   const result = await client.execute({
     sql: `SELECT r.id, r.event_id, es.advancement_status, (SELECT slug FROM events WHERE id=r.event_id) AS event_slug, r.judge_id,r.version,r.as_self,
@@ -414,9 +425,9 @@ async function loadReviewRows(
             LEFT JOIN authors a ON a.id = ej.author_id
            WHERE r.event_id IN (${sqlPlaceholders(eventIds.length)}) AND r.deleted_at IS NULL
              AND ${ELIGIBLE_REVIEW_PREDICATE_SQL} AND et.slug=?
-             ${pageIds ? PAGE_SUBMISSIONS_SQL : ""}
+             ${page ? pageSubmissionsSql(page) : ""}
            ORDER BY et.sort_order ASC, r.created_at ASC, r.id ASC`,
-    args: [...eventIds, trackSlug, ...(pageIds ? [pageIds] : [])],
+    args: [...eventIds, trackSlug, ...(page ? [page.workIds] : [])],
   });
   return result.rows as unknown as ReviewJoinRow[];
 }
@@ -441,7 +452,9 @@ async function loadCitationRows(
   client: LibsqlClient,
   eventIds: readonly string[],
   trackSlug: string,
+  page?: ReviewPageFilter,
 ): Promise<CitationRow[]> {
+  // Keep cross-page citations whenever either endpoint is visible in this batch.
   const result = await client.execute({
     sql: `SELECT c.id, c.from_review_id, c.to_review_id, c.quoted_excerpt,
                  c.quote_prefix, c.quote_suffix, c.target_paragraph_index,
@@ -461,7 +474,9 @@ async function loadCitationRows(
             LEFT JOIN event_submissions tes ON tes.id = tr.submission_id
             LEFT JOIN works tw ON tw.id = tes.work_id
            WHERE r.event_id IN (${sqlPlaceholders(eventIds.length)}) AND r.deleted_at IS NULL
-             AND ${ELIGIBLE_REVIEW_PREDICATE_SQL} AND (et.slug=? OR tet.slug=?)
+             AND ${ELIGIBLE_REVIEW_PREDICATE_SQL}
+             AND ((et.slug=? ${page ? pageSubmissionsSql(page) : ""})
+               OR (tet.slug=? ${page ? pageSubmissionsSql(page, "tr") : ""}))
              AND (c.to_review_id IS NULL OR (
                tr.id IS NOT NULL AND tr.event_id = r.event_id AND tr.deleted_at IS NULL
                AND tet.event_id = tr.event_id
@@ -470,7 +485,9 @@ async function loadCitationRows(
                  AND tw.visibility = 'published'
                ))
              ))`,
-    args: [...eventIds, trackSlug, trackSlug],
+    args: page
+      ? [...eventIds, trackSlug, page.workIds, trackSlug, page.workIds]
+      : [...eventIds, trackSlug, trackSlug],
   });
   return result.rows as unknown as CitationRow[];
 }
@@ -489,7 +506,7 @@ async function loadPostscriptRows(
   client: LibsqlClient,
   eventIds: readonly string[],
   trackSlug: string,
-  pageIds?: string,
+  page?: ReviewPageFilter,
 ): Promise<PostscriptRow[]> {
   const result = await client.execute({
     sql: `SELECT p.id, p.review_id, p.parent_postscript_id,
@@ -501,9 +518,9 @@ async function loadPostscriptRows(
             LEFT JOIN works w ON w.id = es.work_id
            WHERE r.event_id IN (${sqlPlaceholders(eventIds.length)}) AND r.deleted_at IS NULL
              AND ${ELIGIBLE_REVIEW_PREDICATE_SQL} AND et.slug=?
-             ${pageIds ? PAGE_SUBMISSIONS_SQL : ""}
+             ${page ? pageSubmissionsSql(page) : ""}
            ORDER BY p.created_at ASC, p.id ASC`,
-    args: [...eventIds, trackSlug, ...(pageIds ? [pageIds] : [])],
+    args: [...eventIds, trackSlug, ...(page ? [page.workIds] : [])],
   });
   return result.rows as unknown as PostscriptRow[];
 }
@@ -518,7 +535,7 @@ async function loadSecondRows(
   client: LibsqlClient,
   eventIds: readonly string[],
   trackSlug: string,
-  pageIds?: string,
+  page?: ReviewPageFilter,
 ): Promise<SecondRow[]> {
   const result = await client.execute({
     sql: `SELECT rs.review_id, rs.judge_id, ej.judge_persona_alias AS alias
@@ -526,9 +543,9 @@ async function loadSecondRows(
             JOIN reviews r ON r.id = rs.review_id
             JOIN event_tracks et ON et.id=r.track_id AND et.event_id=r.event_id LEFT JOIN event_judges ej ON ej.id = rs.judge_id
            WHERE r.event_id IN (${sqlPlaceholders(eventIds.length)}) AND r.deleted_at IS NULL AND et.slug=?
-             ${pageIds ? PAGE_SUBMISSIONS_SQL : ""}
+             ${page ? pageSubmissionsSql(page) : ""}
            ORDER BY rs.created_at ASC`,
-    args: [...eventIds, trackSlug, ...(pageIds ? [pageIds] : [])],
+    args: [...eventIds, trackSlug, ...(page ? [page.workIds] : [])],
   });
   return result.rows as unknown as SecondRow[];
 }
@@ -775,12 +792,14 @@ export async function getReviewEventView(
         row["slug"] === page.target,
     );
   const ids = selected.map(({ row }) => s(row["id"]));
-  const pageIds = page ? JSON.stringify(ids) : undefined;
+  const filter = page
+    ? { workIds: JSON.stringify(ids), includeTeaRoom: page.offset === 0 && page.limit > 0 }
+    : undefined;
   const [reviews, citations, postscripts, seconds, credits] = await Promise.all([
-    loadReviewRows(client, scopedEventIds, activeTrack.slug, pageIds),
-    loadCitationRows(client, scopedEventIds, activeTrack.slug),
-    loadPostscriptRows(client, scopedEventIds, activeTrack.slug, pageIds),
-    loadSecondRows(client, scopedEventIds, activeTrack.slug, pageIds),
+    loadReviewRows(client, scopedEventIds, activeTrack.slug, filter),
+    loadCitationRows(client, scopedEventIds, activeTrack.slug, filter),
+    loadPostscriptRows(client, scopedEventIds, activeTrack.slug, filter),
+    loadSecondRows(client, scopedEventIds, activeTrack.slug, filter),
     loadWorkCreditsByWorkIds(client, ids),
   ]);
   const judgeBadges = await loadPublicBadgesForRows(
@@ -988,7 +1007,7 @@ export async function getReviewEventView(
     workGroups,
     ...(page ? { totalWorksInTrack: trackWorks.length } : {}),
     teaRoomReviews,
-    // The full reader batches locally. Continuation loaders use the absolute work offset.
+    // Continuation loaders use the absolute work offset.
     nextCursor: null,
     viewerState,
   };

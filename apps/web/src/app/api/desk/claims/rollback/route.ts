@@ -1,6 +1,7 @@
 /**
  * Self-service claim cancellation (pending) and per-work rollback (approved).
  */
+import { readJson } from "../../../../../server/http/request-body";
 import { getDatabase } from "../../../../../server/db";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
 import { cancelOwnPenNameClaim, rollbackClaimedWork } from "../../../../../server/auth/claims";
@@ -26,7 +27,7 @@ export async function POST(request: Request): Promise<Response> {
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

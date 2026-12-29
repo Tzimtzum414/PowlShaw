@@ -20,10 +20,13 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ): Promise<Response> {
+  const { id } = await context.params;
+  if (!id || id.length > 128 || /[\\/]/.test(id))
+    return privateJson({ error: "invalid_input" }, 400);
   const handle = await getDatabase();
   const auth = await authenticateRequest(handle.client, request);
   if (!auth.actor) return privateJson({ error: "unauthorized" }, 401);
-  if (!(await canManageMember(handle.client, auth.actor.id, (await context.params).id)))
+  if (!(await canManageMember(handle.client, auth.actor.id, id)))
     return privateJson({ error: "forbidden" }, 403);
 
   const limited = await enforceActionRateLimit(handle.client, {
@@ -38,7 +41,6 @@ export async function POST(
     });
   }
 
-  const { id } = await context.params;
   const target = await handle.client.execute({
     sql: "SELECT username, role FROM users WHERE id = ? LIMIT 1",
     args: [id],

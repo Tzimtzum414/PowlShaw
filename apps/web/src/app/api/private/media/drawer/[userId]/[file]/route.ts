@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { getDatabase } from "../../../../../../../server/db";
 import { resolveActor } from "../../../../../../../server/auth/session";
-import { resolveDrawerMedia } from "../../../../../../../server/media/access";
+import { resolveDrawerMedia, isMediaSegment } from "../../../../../../../server/media/access";
 import { mediaDenied, mediaRedirect } from "../../../../../../../server/media/respond";
 import { tryDecodeURIComponent } from "../../../../../../../server/http/percent-decode";
 
@@ -12,7 +12,7 @@ export async function GET(
   const { userId, file } = await context.params;
   const decodedUserId = tryDecodeURIComponent(userId);
   const decodedFile = tryDecodeURIComponent(file);
-  if (decodedUserId === null || decodedFile === null) {
+  if (!isMediaSegment(decodedUserId) || !isMediaSegment(decodedFile)) {
     return mediaDenied({ allow: false, status: 404, reason: "not_found" });
   }
   const handle = await getDatabase();

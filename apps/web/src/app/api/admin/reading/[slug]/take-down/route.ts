@@ -1,3 +1,4 @@
+import { isReadingSlug } from "../../../../../../server/reading/permissions";
 import { CACHE_TAGS } from "@powlshaw/contracts";
 import { hasGrant } from "../../../../../../server/auth/management";
 import { authenticateRequest } from "../../../../../../server/auth/session-store";
@@ -10,12 +11,13 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
+  const { slug } = await context.params;
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
   if (!(await hasGrant(handle.client, actor.id, "reading")))
     return privateJson({ error: "forbidden" }, 403);
-  const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const result = await takeDownReadingBook(handle.client, actor.id, slug);
   if (!result.ok) return privateJson({ error: result.code }, result.status);
   try {

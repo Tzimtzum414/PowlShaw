@@ -1,3 +1,4 @@
+import { readJson } from "../../../../../server/http/request-body";
 import { z } from "@powlshaw/contracts";
 import { getDatabase } from "../../../../../server/db";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
@@ -18,7 +19,7 @@ export async function POST(request: Request) {
   if (!actor) return unauthorized();
   const input = z
     .object({ deviceLabel: z.string().trim().min(1).max(100).default("Mobile") })
-    .safeParse(await request.json().catch(() => null));
+    .safeParse(await readJson(request, 16 * 1024).catch(() => null));
   if (!input.success) return invalidInput();
   try {
     return privateJson(await issueCode(client, actor.id, input.data.deviceLabel));

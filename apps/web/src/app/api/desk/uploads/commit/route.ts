@@ -1,3 +1,4 @@
+import { readJson } from "../../../../../server/http/request-body";
 import { after } from "next/server";
 import { drainPendingTagQueue } from "../../../../../server/cache/drain";
 import { getDatabase } from "../../../../../server/db";
@@ -16,12 +17,12 @@ export async function POST(request: Request): Promise<Response> {
 
   let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    body = (await readJson(request)) as Record<string, unknown>;
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }
-  const jobId = typeof body["jobId"] === "string" ? body["jobId"] : "";
-  if (!jobId) return privateJson({ error: "invalid_request" }, 400);
+  const jobId = typeof body?.["jobId"] === "string" ? body["jobId"] : "";
+  if (!jobId || jobId.length > 128) return privateJson({ error: "invalid_request" }, 400);
 
   const job = await getUploadJob(handle.client, jobId);
   if (!job) return privateJson({ error: "not_found" }, 404);

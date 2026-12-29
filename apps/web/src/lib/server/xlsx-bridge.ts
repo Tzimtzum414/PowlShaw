@@ -9,7 +9,7 @@
  * and symmetrically unescaped on import. The citation/postscript appendix is
  * carried inside the body cell behind the `─── [破晓附栏] ───` separator.
  */
-import ExcelJS from "exceljs";
+import type ExcelJS from "exceljs";
 
 import { REVIEW_EXCERPT_MAX_CHARS, type ReviewPassVote } from "@powlshaw/contracts";
 
@@ -190,7 +190,8 @@ export async function buildReviewWorkbook(
   records: readonly ReviewWorkbookRecord[],
   options: ReviewWorkbookOptions,
 ): Promise<Uint8Array> {
-  const workbook = new ExcelJS.Workbook();
+  const { default: excel } = await import("exceljs");
+  const workbook = new excel.Workbook();
   workbook.creator = "破晓 PowlShaw";
   workbook.created = new Date();
   const sheet = workbook.addWorksheet(
@@ -296,7 +297,8 @@ function headerKey(value: string): string | null {
 
 /** Parse both tracks. `_ps_meta` fills refs when the visible columns omit them. */
 export async function parseReviewWorkbook(bytes: Uint8Array): Promise<ParsedReviewWorkbook> {
-  const workbook = new ExcelJS.Workbook();
+  const { default: excel } = await import("exceljs");
+  const workbook = new excel.Workbook();
   await workbook.xlsx.load(asBuffer(bytes));
   const meta = readMeta(workbook);
   const sheet =

@@ -1,7 +1,7 @@
 import { getDatabase, type LibsqlClient } from "../../../../../server/db";
 import { privateJson, withPrivateNoStore } from "../../../../../server/http/private-response";
 import { parseReadingCoverMetadata } from "../../../../../server/reading/covers";
-import { readingPublicSql } from "../../../../../server/reading/permissions";
+import { isReadingSlug, readingPublicSql } from "../../../../../server/reading/permissions";
 import { getStorageProvider } from "../../../../../server/storage";
 
 async function publicCover(client: LibsqlClient, slug: string) {
@@ -28,6 +28,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return notFound();
   const { client } = await getDatabase();
   const cover = await publicCover(client, slug);
   if (!cover) return notFound();

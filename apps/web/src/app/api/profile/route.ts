@@ -2,6 +2,7 @@
  * The signed-in account's own public profile. Writes never touch pen names,
  * bylines, legacy comments or the site-wide role.
  */
+import { readJson } from "../../../server/http/request-body";
 import {
   getOwnerAccountProfile,
   parseAccountProfileInput,
@@ -42,7 +43,7 @@ export async function PATCH(request: Request): Promise<Response> {
 
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

@@ -10,7 +10,7 @@ import {
   publicAvatarUrl,
   variantKey,
 } from "./profile-shared";
-import sharp, { type Metadata } from "sharp";
+import type { Metadata } from "sharp";
 import type { LibsqlClient } from "../db/index.ts";
 import { withWriteTransaction } from "./identity";
 
@@ -352,6 +352,7 @@ export async function processAvatarImage(bytes: Uint8Array): Promise<Uint8Array>
   if (format === null) throw new AccountAvatarValidationError("avatar_unsupported", 400);
   if (format === "gif") throw new AccountAvatarValidationError("avatar_unsupported", 400);
 
+  const { default: sharp } = await import("sharp");
   let meta: Metadata;
   try {
     // Metadata reads the header only; the manual dimension check below turns an
@@ -442,6 +443,7 @@ export async function updateAccountAvatar(
   const staged: string[] = [];
   try {
     if (optimized && key) {
+      const { default: sharp } = await import("sharp");
       for (const size of AVATAR_SIZES) {
         const data =
           size === 512

@@ -1,3 +1,4 @@
+import { readMobileJson, PayloadTooLarge } from "../http/request-body";
 import { createHash, randomUUID } from "node:crypto";
 import { unstable_rethrow } from "next/navigation";
 import { connection } from "next/server";
@@ -111,37 +112,13 @@ function queryInput(request: Request) {
   return raw;
 }
 
-const MAX_JSON_BODY_BYTES = 5 * 1024 * 1024 + 16 * 1024;
-
-async function readBoundedJson(request: Request): Promise<unknown> {
-  if (Number(request.headers.get("content-length")) > MAX_JSON_BODY_BYTES) {
-    void request.body?.cancel().catch(() => undefined);
-    fail(413, "payload_too_large");
-  }
-  const reader = request.body?.getReader();
-  if (!reader) fail(400, "invalid_input");
-  const decoder = new TextDecoder();
-  let size = 0;
-  let text = "";
+async function readBoundedJson(request: Request) {
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      // Count bytes before decoding, even when Content-Length is absent or inaccurate.
-      size += value.byteLength;
-      if (size > MAX_JSON_BODY_BYTES) {
-        void reader.cancel().catch(() => undefined);
-        fail(413, "payload_too_large");
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-    return JSON.parse(text + decoder.decode());
+    return await readMobileJson(request);
   } catch (error) {
     unstable_rethrow(error);
-    if (error instanceof ApiError) throw error;
+    if (error instanceof PayloadTooLarge) fail(413, "payload_too_large");
     fail(400, "invalid_input");
-  } finally {
-    reader.releaseLock();
   }
 }
 
@@ -154,11 +131,13 @@ function endpoint<I extends MobileV3EndpointId>(
   return async (request: Request) => {
     // NextRequest has a request scope. Direct callers also pass plain Web Requests.
     if ("nextUrl" in request) await connection();
-    async function dispatch(ctx: Viewer) {
+    async function dispatch(ctx?: Viewer) {
       const raw = spec.method === "GET" ? queryInput(request) : await readBoundedJson(request);
       const parsed = spec.input.safeParse(raw);
       if (!parsed.success) fail(400, "invalid_input");
-      const data = await run(ctx, parsed.data as MobileV3Request<I>, request);
+      const input = parsed.data as MobileV3Request<I>;
+      const viewer = ctx ?? { db: (await getDatabase()).client, user: null, token: null };
+      const data = await run(viewer, input, request);
       const output = spec.output.parse({ version: "v3", ok: true, data });
       const publicRoute =
         id === "GET powlshaw/bulletins" ||
@@ -183,8 +162,12 @@ function endpoint<I extends MobileV3EndpointId>(
       return mobileJson(output);
     }
     try {
-      if (spec.auth === "optional" && !request.headers.has("authorization")) {
-        return await dispatch({ db: (await getDatabase()).client, user: null, token: null });
+      const anonymous = spec.auth === "optional" && !request.headers.has("authorization");
+      if (request.headers.has("cookie") && request.headers.has("authorization"))
+        fail(401, "unauthorized");
+      if (request.url.length > 8192) fail(400, "invalid_input");
+      if (anonymous) {
+        return await dispatch();
       }
       const response = await withDevice(request, (db, user, token) =>
         dispatch({ db, user, token }),

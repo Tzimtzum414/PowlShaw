@@ -116,7 +116,7 @@ async function getChronicleRowsCached(): Promise<{
   specialActivityRows: SpecialActivityYearRow[];
 }> {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("days");
   cacheTag(CACHE_TAGS.home(), CACHE_TAGS.eventsIndex());
 
   const handle = await getDatabase();

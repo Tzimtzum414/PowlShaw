@@ -2,7 +2,7 @@ import { connection } from "next/server";
 import { getWorksFeedCached, rssResponse } from "../../../../server/seo/feed.ts";
 
 /** `/feed.xml` rewrite target. Public, cacheable for 10 minutes at the edge. */
-export async function GET(): Promise<Response> {
+export async function GET(request?: Request): Promise<Response> {
   try {
     await connection();
   } catch (error) {
@@ -10,5 +10,5 @@ export async function GET(): Promise<Response> {
       throw error;
     }
   }
-  return rssResponse(await getWorksFeedCached());
+  return rssResponse(await getWorksFeedCached(), 200, request);
 }

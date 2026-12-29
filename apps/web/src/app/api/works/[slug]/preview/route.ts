@@ -1,3 +1,4 @@
+import { isPublicWorkSlug } from "../../../../../server/works/ids";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../server/db";
 import { privateJson } from "../../../../../server/http/private-response";
@@ -16,6 +17,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isPublicWorkSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
 
   let viewer: { id: string; status: "active" } | null = null;

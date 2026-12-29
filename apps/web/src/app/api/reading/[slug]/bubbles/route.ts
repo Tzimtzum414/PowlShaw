@@ -7,6 +7,8 @@
  * `reading_chapters.id` here, so a re-split chapter keeps its bubbles and a
  * `work` / `work_chapter` ref is passed through untouched.
  */
+import { isReadingSlug } from "../../../../../server/reading/permissions";
+import { readJson } from "../../../../../server/http/request-body";
 import { createMarginBubbleInputSchema } from "@powlshaw/contracts";
 
 import { authenticateRequest } from "../../../../../server/auth/session-store";
@@ -59,6 +61,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (actor === null) return privateJson({ error: "unauthorized" }, 401);
@@ -81,13 +84,14 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (actor === null) return privateJson({ error: "unauthorized" }, 401);
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

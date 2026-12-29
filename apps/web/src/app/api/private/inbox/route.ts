@@ -15,6 +15,7 @@ export async function GET(request: Request): Promise<Response> {
   if (filter === null) return privateJson({ error: "invalid_filter" }, 400);
   const authorSlug = params.get("author")?.trim() || null;
 
+  if (authorSlug && authorSlug.length > 120) return privateJson({ error: "invalid_input" }, 400);
   const result = await loadInboxPage(handle.client, actor.id, { filter, authorSlug });
   if (!result.ok) return privateJson({ error: result.code }, result.status);
   return privateJson(result);

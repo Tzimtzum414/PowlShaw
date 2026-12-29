@@ -2,7 +2,7 @@ import { connection } from "next/server";
 import { getSalonFeedCached, rssResponse } from "../../../../server/seo/feed.ts";
 
 /** `/salon/feed.xml` rewrite target. */
-export async function GET(): Promise<Response> {
+export async function GET(request?: Request): Promise<Response> {
   try {
     await connection();
   } catch (error) {
@@ -10,5 +10,5 @@ export async function GET(): Promise<Response> {
       throw error;
     }
   }
-  return rssResponse(await getSalonFeedCached());
+  return rssResponse(await getSalonFeedCached(), 200, request);
 }

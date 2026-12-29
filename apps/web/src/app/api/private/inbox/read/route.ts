@@ -1,4 +1,5 @@
 /** P5.4 — mark all unread notifications or a selected set read. */
+import { readText } from "../../../../../server/http/request-body";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../server/db";
 import { privateJson } from "../../../../../server/http/private-response";
@@ -16,7 +17,8 @@ export async function POST(request: Request): Promise<Response> {
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
-  const raw = await request.text();
+  const raw = await readText(request).catch(() => null);
+  if (raw === null) return privateJson({ error: "invalid_input" }, 400);
   let body: unknown = {};
   if (raw.trim().length > 0) {
     try {

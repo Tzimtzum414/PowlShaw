@@ -5,7 +5,11 @@
  * The response is always private/no-store and requires a database-verified
  * session; a session cookie alone is not trusted.
  */
-import { authenticateRequest } from "../../../../../server/auth/session-store";
+import { isPublicWorkSlug } from "../../../../../server/works/ids";
+import {
+  authenticateRequest,
+  requestHasSessionCookie,
+} from "../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../server/db";
 import { privateJson } from "../../../../../server/http/private-response";
 import { loadPrivateWorkViewerState } from "../../../../../server/works/viewer-state";
@@ -14,6 +18,9 @@ export const GET = async (
   request: Request,
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> => {
+  if (!requestHasSessionCookie(request)) return privateJson({ error: "unauthorized" }, 401);
+  const { slug } = await context.params;
+  if (!isPublicWorkSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   let auth;
   try {
@@ -23,8 +30,8 @@ export const GET = async (
   }
   if (auth.actor === null) return privateJson({ error: "unauthorized" }, 401);
 
-  const { slug } = await context.params;
   const chapterSlug = new URL(request.url).searchParams.get("chapterSlug");
+  if (chapterSlug && chapterSlug.length > 160) return privateJson({ error: "not_found" }, 404);
   const state = await loadPrivateWorkViewerState(handle.client, {
     slug,
     chapterSlug,

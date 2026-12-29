@@ -1,3 +1,4 @@
+import { readJson, PayloadTooLarge } from "../http/request-body";
 import { createHash } from "node:crypto";
 import { z, type EventRow } from "@powlshaw/contracts";
 import { hashSessionToken } from "../auth/session";
@@ -134,8 +135,16 @@ export async function deviceRequest(
   handle: (tx: LibsqlClient, userId: string, input: unknown) => Promise<Response>,
 ) {
   const token = /^Bearer ([^\s,]+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
-  if (!token || request.headers.has("cookie")) return failure(401, "device_required");
-  const input: unknown = await request.json().catch(() => null);
+  if (!token || token.length > 512 || request.headers.has("cookie"))
+    return failure(401, "device_required");
+  let input: unknown;
+  try {
+    input = await readJson(request);
+  } catch (error) {
+    return error instanceof PayloadTooLarge
+      ? failure(413, "payload_too_large")
+      : failure(400, "invalid_input");
+  }
   const { client } = await getDatabase();
   const transaction = await client.transaction(mode);
   try {
@@ -230,7 +239,8 @@ async function manifest(tx: LibsqlClient, volume: Volume, cursor: Cursor) {
   const page = () => mobileJson({ title: volume.title, works, nextCursor });
   const relations: { row: DbRow; round: number }[] = [];
   if (rounds) {
-    for (let n = cursor.round; n < rounds.length; n++) {
+    const end = Math.min(rounds.length, cursor.round + 16);
+    for (let n = cursor.round; n < end; n++) {
       const { rows } = await tx.execute({
         sql: `SELECT ${fields}, e.slug AS round_slug,t.slug AS track_slug
  FROM event_submissions s INDEXED BY uniq_active_submission
@@ -245,6 +255,7 @@ async function manifest(tx: LibsqlClient, volume: Volume, cursor: Cursor) {
       for (const row of rows) relations.push({ row, round: n });
       if (relations.length === 16) break;
     }
+    if (end < rounds.length) nextCursor = { round: end, after: "" };
   } else if (volume.kind === "collection") {
     const ids = volume.ids.slice(cursor.round, cursor.round + 16);
     const { rows } = await tx.execute({
@@ -256,19 +267,33 @@ async function manifest(tx: LibsqlClient, volume: Volume, cursor: Cursor) {
     if (cursor.round + 16 < volume.ids.length) nextCursor = { round: cursor.round + 16, after: "" };
   }
 
+  // One bounded request for all chapter lists. Each arm seeks its own work
+  // index. Keep positions distinct when a work occurs in multiple rounds.
+  if (!relations.length) return page();
+  const chapterArgs: (number | string)[] = [];
+  const arms = relations.map(({ row, round }, index) => {
+    const resume =
+      index === 0 && round === cursor.round && cursor.chapter?.workSlug === row["slug"]
+        ? cursor.chapter
+        : undefined;
+    chapterArgs.push(index, String(row["id"]));
+    if (resume) chapterArgs.push(resume.order, resume.slug, resume.id);
+    return (
+      "SELECT * FROM (SELECT ? AS position,id,slug,title,sort_order,version,visibility FROM work_chapters WHERE work_id=? AND visibility IN ('published','members_only') " +
+      (resume ? "AND (sort_order,slug,id)>(?,?,?) " : "") +
+      "ORDER BY sort_order,slug,id LIMIT 32)"
+    );
+  });
+  const chapters = await tx.execute({
+    sql: arms.join(" UNION ALL ") + " ORDER BY position,sort_order,slug,id LIMIT 32",
+    args: chapterArgs,
+  });
   let remaining = 32;
   let previous = cursor;
-  for (const { row, round } of relations) {
+  for (const [index, { row, round }] of relations.entries()) {
     const id = String(row["id"]);
     const start = previous.round === round ? previous : { round, after: "" };
-    const chapter = start.chapter?.workSlug === row["slug"] ? start.chapter : undefined;
-    const { rows } = await tx.execute({
-      sql: `SELECT id,slug,title,sort_order,version,visibility FROM work_chapters
- WHERE work_id=? AND visibility IN ('published','members_only')
- ${chapter ? "AND (sort_order,slug,id)>(?,?,?)" : ""}
- ORDER BY sort_order,slug,id LIMIT ?`,
-      args: [id, ...(chapter ? [chapter.order, chapter.slug, chapter.id] : []), remaining],
-    });
+    const rows = chapters.rows.filter((c) => Number(c["position"]) === index);
     works.push({
       roundEventSlug: row["round_slug"] ?? null,
       trackSlug: row["track_slug"] ?? null,

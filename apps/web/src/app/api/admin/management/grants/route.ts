@@ -1,3 +1,4 @@
+import { readJson } from "../../../../../server/http/request-body";
 import { grantInputSchema } from "@powlshaw/contracts";
 import { getDatabase } from "../../../../../server/db";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
@@ -8,7 +9,7 @@ export async function POST(request: Request) {
   const { actor } = await authenticateRequest(client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
   if (actor.role !== "admin") return privateJson({ error: "forbidden" }, 403);
-  const input = grantInputSchema.safeParse(await request.json().catch(() => null));
+  const input = grantInputSchema.safeParse(await readJson(request).catch(() => null));
   if (!input.success) return privateJson({ error: "invalid_input" }, 400);
   if (!(await setGrant(client, actor.id, input.data)))
     return privateJson({ error: "forbidden" }, 403);

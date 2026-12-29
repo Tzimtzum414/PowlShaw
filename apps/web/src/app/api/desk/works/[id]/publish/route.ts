@@ -1,3 +1,4 @@
+import { readJson } from "../../../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 
 import { publishWorkInputSchema } from "@powlshaw/contracts";
@@ -7,7 +8,7 @@ import {
   applySessionCookies,
   authenticateRequest,
 } from "../../../../../../server/auth/session-store";
-import { privateJsonHeaders } from "../../../../../../server/http/private-response";
+import { privateJson, privateJsonHeaders } from "../../../../../../server/http/private-response";
 import { getDatabase } from "../../../../../../server/db";
 import { schedulePendingTagDrain } from "../../../../../../server/cache/drain";
 import { publishWork } from "../../../../../../server/works/publish";
@@ -33,13 +34,15 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ): Promise<Response> {
   const { id } = await context.params;
+  if (!id || id.length > 128 || /[\\/]/.test(id))
+    return privateJson({ error: "invalid_input" }, 400);
   const handle = await getDatabase();
   const { token, actor, sessionExpiresAt } = await authenticateRequest(handle.client, request);
   if (actor === null) return respond({ error: "unauthorized" }, 401, null, null);
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request, 12 * 1024 * 1024);
   } catch {
     return respond({ error: "invalid_json" }, 400, token, sessionExpiresAt);
   }

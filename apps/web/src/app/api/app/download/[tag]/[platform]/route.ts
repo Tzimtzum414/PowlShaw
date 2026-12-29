@@ -1,3 +1,4 @@
+import { burstLimit } from "../../../../../../server/http/burst";
 import { connection, NextResponse } from "next/server";
 import {
   APP_DOWNLOAD_PLATFORMS,
@@ -391,6 +392,24 @@ async function ensureR2Mirror(input: {
   }
 }
 
+function throttled(seconds: number) {
+  const response = errorJson(429, "rate_limited");
+  response.headers.set("Retry-After", String(seconds));
+  return response;
+}
+// Coalesced lookups, HEAD and small partial transfers keep their own budget.
+const limitDownloads = burstLimit(120);
+const limitRelay = burstLimit(8);
+const SMALL_RANGE_BYTES = 1024 * 1024;
+
+function isSmallResume(range: ParsedByteRange | null, size: number | null) {
+  if (!range) return false;
+  const total = size ?? MAX_BINARY_BYTES;
+  const length =
+    range.kind === "suffix" ? range.suffixLength : (range.end ?? total - 1) - range.start + 1;
+  return length > 0 && length < total && length <= SMALL_RANGE_BYTES;
+}
+
 async function handleDownload(
   request: Request,
   context: { params: Promise<{ tag: string; platform: string }> },
@@ -440,6 +459,8 @@ async function handleDownload(
     return errorJson(416, "invalid_range");
   }
 
+  const retry = limitDownloads(request.headers);
+  if (retry) return throttled(retry);
   const target = await resolveTaggedAssetTarget(tag, platform);
   if (!target) return errorJson(404, "asset_not_found");
 
@@ -581,6 +602,11 @@ async function handleDownload(
   if (target.byteSize !== null && target.byteSize > MAX_BINARY_BYTES) {
     return errorJson(502, "invalid_asset_size");
   }
+  const smallResume = isSmallResume(parsedRange, target.byteSize);
+  if (!isHead && !smallResume) {
+    const delay = limitRelay(request.headers);
+    if (delay) return throttled(delay);
+  }
   const hasRange = parsedRange !== null;
   let upstream: Response;
   try {
@@ -627,6 +653,18 @@ async function handleDownload(
   if (isPartial && !isValidContentRange(contentRange, parsedLength, parsedRange)) {
     await upstream.body?.cancel().catch(() => undefined);
     return errorJson(502, "invalid_content_range");
+  }
+
+  // The upstream can ignore Range or have a different size from the release metadata.
+  if (!isHead && smallResume) {
+    const actualTotal = isPartial ? Number(contentRange!.split("/")[1]) : parsedLength;
+    if (parsedLength >= actualTotal || parsedLength > SMALL_RANGE_BYTES) {
+      const delay = limitRelay(request.headers);
+      if (delay) {
+        await upstream.body?.cancel().catch(() => undefined);
+        return throttled(delay);
+      }
+    }
   }
 
   const headers = new Headers({

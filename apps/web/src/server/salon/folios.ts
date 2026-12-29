@@ -885,7 +885,7 @@ async function getSalonFoliosViewCached(
 ): Promise<SalonFoliosViewDto> {
   "use cache";
   const { cacheTag, cacheLife } = await import("next/cache");
-  cacheLife("minutes");
+  cacheLife("hours");
   cacheTag(salonCacheTag.salon(), salonCacheTag.salon("folios"), salonCacheTag.publicProfiles());
   const handle = await getDatabase();
   const view = await loadSalonFoliosView(handle.client, null, query, limit);
@@ -908,7 +908,7 @@ export async function getSalonFoliosView(
 async function getSalonFoliosPreviewCached(limit: number): Promise<SalonFoliosPreview> {
   "use cache";
   const { cacheTag, cacheLife } = await import("next/cache");
-  cacheLife("minutes");
+  cacheLife("hours");
   cacheTag(salonCacheTag.salon(), salonCacheTag.salon("folios"), salonCacheTag.publicProfiles());
   const handle = await getDatabase();
   const view = await loadSalonFoliosPreview(handle.client, null, limit);

@@ -1,8 +1,9 @@
+import { isReadingSlug } from "../../../../../server/reading/permissions";
 import { NextResponse } from "next/server";
 import { enforceNamedAction } from "../../../../../server/auth/rate-limit";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../server/db";
-import { privateJsonHeaders } from "../../../../../server/http/private-response";
+import { privateJsonHeaders, privateJson } from "../../../../../server/http/private-response";
 import { loadSingleBookBubbleReveal } from "../../../../../server/reading/bubble-queries";
 
 export async function GET(
@@ -10,6 +11,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const url = new URL(request.url);
   const bubbleRef = url.searchParams.get("bubbleRef")?.trim() ?? "";
   if (!bubbleRef) {

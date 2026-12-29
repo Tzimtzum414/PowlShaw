@@ -5,7 +5,7 @@ import {
   applySessionCookies,
   authenticateRequest,
 } from "../../../../../../server/auth/session-store";
-import { privateJsonHeaders } from "../../../../../../server/http/private-response";
+import { privateJson, privateJsonHeaders } from "../../../../../../server/http/private-response";
 import { getDatabase } from "../../../../../../server/db";
 import { schedulePendingTagDrain } from "../../../../../../server/cache/drain";
 import { withdrawWork } from "../../../../../../server/works/withdraw";
@@ -31,6 +31,8 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ): Promise<Response> {
   const { id } = await context.params;
+  if (!id || id.length > 128 || /[\\/]/.test(id))
+    return privateJson({ error: "invalid_input" }, 400);
   const handle = await getDatabase();
   const { token, actor, sessionExpiresAt } = await authenticateRequest(handle.client, request);
   if (actor === null) return respond({ error: "unauthorized" }, 401, null, null);

@@ -1,3 +1,10 @@
+import {
+  readMobileJson,
+  readBytes,
+  readForm,
+  PayloadTooLarge,
+  MOBILE_BODY_BYTES,
+} from "../http/request-body";
 import { createHmac, randomBytes } from "node:crypto";
 import { unstable_rethrow } from "next/navigation";
 import { connection } from "next/server";
@@ -178,16 +185,18 @@ function query(request: Request) {
   }
   return value;
 }
+function invalidBody(error: unknown): never {
+  unstable_rethrow(error);
+  if (error instanceof PayloadTooLarge) fail("payload_too_large", 413);
+  fail("invalid_input");
+}
 async function inputBody(request: Request, id: RouteId) {
   if (request.method === "GET") return query(request);
   if (id === "POST reading/submit/chunk") {
     const maxChunk = 2 * 1024 * 1024;
-    const declared = Number(request.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declared) && declared > maxChunk) fail("payload_too_large", 413);
     const params = new URL(request.url).searchParams;
-    const raw = new Uint8Array(await request.arrayBuffer().catch(() => fail("invalid_input")));
+    const raw = await readBytes(request, maxChunk).catch(invalidBody);
     if (raw.byteLength === 0) fail("invalid_input");
-    if (raw.byteLength > maxChunk) fail("payload_too_large", 413);
     return {
       bookId: params.get("bookId") ?? "",
       jobId: params.get("jobId") ?? "",
@@ -198,9 +207,7 @@ async function inputBody(request: Request, id: RouteId) {
     };
   }
   if (request.method === "PUT") {
-    if (Number(request.headers.get("content-length")) > 5 * 1024 * 1024 + 16384)
-      fail("payload_too_large", 413);
-    const form = await request.formData().catch(() => fail("invalid_input"));
+    const form = await readForm(request, MOBILE_BODY_BYTES).catch(invalidBody);
     const file = form.get("file") ?? form.get("avatar") ?? form.get("bytes");
     if (!(file instanceof Blob) || !form.has("expectedRevision")) fail("invalid_input");
     if (file.size > 5 * 1024 * 1024) fail("payload_too_large", 413);
@@ -211,7 +218,7 @@ async function inputBody(request: Request, id: RouteId) {
       bytes: new Uint8Array(await file.arrayBuffer()),
     };
   }
-  return request.json().catch(() => fail("invalid_input"));
+  return readMobileJson(request).catch(invalidBody);
 }
 
 type RouteId = Exclude<
@@ -240,16 +247,16 @@ export function routeV3(id: RouteId) {
       // A progress pull must not trigger getLiveDevice's periodic last_seen_at write.
       const progressPull =
         id === "GET reading/overview" && new URL(request.url).searchParams.has("includeProgress");
-      if (request.headers.has("cookie") && endpoint.auth !== "optional") fail("unauthorized", 401);
-      const { client } = await getDatabase();
-      const token = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(
+      if (
+        request.headers.has("cookie") &&
+        (request.headers.has("authorization") || endpoint.auth !== "optional")
+      )
+        fail("unauthorized", 401);
+      const token = /^Bearer ([A-Za-z0-9_-]{1,512})$/i.exec(
         request.headers.get("authorization") ?? "",
       )?.[1];
-      const device =
-        !progressPull && endpoint.auth !== "none" && token
-          ? await getLiveDevice(client, token)
-          : null;
-      if (!device && endpoint.auth === "required") fail("unauthorized", 401);
+      if (endpoint.auth === "required" && !token) fail("unauthorized", 401);
+      if (request.url.length > 8192) fail("invalid_input");
       const parsed = endpoint.input.safeParse(await inputBody(request, id));
       if (!parsed.success) {
         if (
@@ -272,6 +279,12 @@ export function routeV3(id: RouteId) {
         if (typeof parsed.data.cursor.sortKey !== (numeric ? "number" : "string"))
           fail("invalid_cursor");
       }
+      const { client } = await getDatabase();
+      const device =
+        !progressPull && endpoint.auth !== "none" && token
+          ? await getLiveDevice(client, token)
+          : null;
+      if (!device && endpoint.auth === "required") fail("unauthorized", 401);
       const operation = { id, input: parsed.data } as Operation;
       const afterCommit: Array<() => Promise<void>> = [];
       const execute = async (db: Db) => {
@@ -355,10 +368,9 @@ export function compatibleV3(
   const v3 = routeV3(id);
   return async (request: Request) => {
     if (request.headers.get("X-PowlShaw-Client-Api") === "v3") return v3(request);
-    const body = await request
-      .clone()
-      .json()
-      .catch(() => null);
+    if (request.headers.has("cookie") || !request.headers.has("authorization"))
+      return legacy(request);
+    const body = await readMobileJson(request).catch(() => null);
     return body &&
       typeof body === "object" &&
       [

@@ -1,3 +1,4 @@
+import { readBytes } from "../../../../../server/http/request-body";
 import { MEMBER_SUBMIT_CHUNK_BYTES } from "@powlshaw/contracts";
 import { getDatabase } from "../../../../../server/db";
 import { resolveActor as getSession } from "../../../../../server/auth/session";
@@ -8,11 +9,12 @@ import { getUploadJob } from "../../../../../server/uploads/lease";
 import { writeReadingChunk } from "../../../../../server/uploads/reading-chunks";
 
 export async function POST(request: Request) {
+  const params = new URL(request.url).searchParams;
+  const jobId = params.get("jobId") ?? "";
+  if (!jobId || jobId.length > 128) return privateJson({ error: "invalid_input" }, 400);
   const { client } = await getDatabase();
   const actor = await getSession(client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
-  const params = new URL(request.url).searchParams;
-  const jobId = params.get("jobId") ?? "";
   const job = await getUploadJob(client, jobId);
   if (
     !job ||
@@ -26,11 +28,8 @@ export async function POST(request: Request) {
   if (job.status !== "pending_upload") return privateJson({ error: "conflict" }, 409);
   if (!(Date.parse(job.expiresAt) > Date.now()))
     return privateJson({ error: "upload_expired" }, 410);
-  if (Number(request.headers.get("content-length")) > MEMBER_SUBMIT_CHUNK_BYTES)
-    return privateJson({ error: "payload_too_large" }, 413);
-  const bytes = new Uint8Array(await request.arrayBuffer());
-  if (bytes.length > MEMBER_SUBMIT_CHUNK_BYTES)
-    return privateJson({ error: "payload_too_large" }, 413);
+  const bytes = await readBytes(request, MEMBER_SUBMIT_CHUNK_BYTES).catch(() => null);
+  if (!bytes) return privateJson({ error: "payload_too_large" }, 413);
   const result = await writeReadingChunk(getStorageProvider(), job, {
     jobId,
     bookId: params.get("bookId") ?? job.targetEntityId,

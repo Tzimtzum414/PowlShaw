@@ -1,3 +1,4 @@
+import { readJson, PayloadTooLarge } from "../http/request-body";
 import { unstable_rethrow } from "next/navigation";
 import { connection } from "next/server";
 import type { BoxQuery } from "@powlshaw/contracts";
@@ -83,7 +84,12 @@ async function withOptionalDevice(
 }
 
 export async function askboxPageV3(request: Request): Promise<Response> {
+  if (request.headers.has("authorization") && request.headers.has("cookie"))
+    return fail(401, "unauthorized");
+  if (request.url.length > 8192) return fail(400, "invalid_input");
   const query = parseBoxQuery(request);
+  if ((query.tab === "received" || query.tab === "sent") && !request.headers.has("authorization"))
+    return fail(401, "unauthorized");
   return withOptionalDevice(request, async (db, userId) => {
     if ((query.tab === "received" || query.tab === "sent") && !userId) {
       return fail(401, "unauthorized");
@@ -94,6 +100,9 @@ export async function askboxPageV3(request: Request): Promise<Response> {
 }
 
 export async function askboxWorksV3(request: Request): Promise<Response> {
+  if (request.headers.has("cookie") && request.headers.has("authorization")) {
+    return fail(401, "unauthorized");
+  }
   const params = new URL(request.url).searchParams;
   const scope = params.get("scope")?.trim() ?? "";
   const eventSlug = params.get("event")?.trim() ?? "";
@@ -119,8 +128,9 @@ export async function askboxActionV3(request: Request): Promise<Response> {
     const response = await withDevice(request, async (db, userId) => {
       let body: unknown;
       try {
-        body = await request.json();
-      } catch {
+        body = await readJson(request);
+      } catch (error) {
+        if (error instanceof PayloadTooLarge) return fail(413, "payload_too_large");
         return fail(400, "invalid_input");
       }
       const result = await runAskboxAction(db, userId, body);

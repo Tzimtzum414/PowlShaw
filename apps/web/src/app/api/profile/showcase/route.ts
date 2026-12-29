@@ -6,6 +6,7 @@
  * bylines, comments or the site-wide role — unchecking a pen only moves its
  * `link_visibility`, and the work page keeps its original byline.
  */
+import { readJson } from "../../../../server/http/request-body";
 import {
   getOwnerShowcase,
   parseShowcaseInput,
@@ -41,7 +42,7 @@ export async function PATCH(request: Request): Promise<Response> {
 
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

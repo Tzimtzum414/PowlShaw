@@ -1,7 +1,8 @@
+import { isPublicWorkSlug } from "../../../../../../server/works/ids";
 import type { NextRequest } from "next/server";
 import { getDatabase } from "../../../../../../server/db";
 import { resolveActor } from "../../../../../../server/auth/session";
-import { resolveWorkMedia } from "../../../../../../server/media/access";
+import { resolveWorkMedia, isMediaSegment } from "../../../../../../server/media/access";
 import { mediaDenied, mediaRedirect } from "../../../../../../server/media/respond";
 import { tryDecodeURIComponent } from "../../../../../../server/http/percent-decode";
 
@@ -12,7 +13,7 @@ export async function GET(
   const { workRef, file } = await context.params;
   const decodedWorkRef = tryDecodeURIComponent(workRef);
   const decodedFile = tryDecodeURIComponent(file);
-  if (decodedWorkRef === null || decodedFile === null) {
+  if (!decodedWorkRef || !isPublicWorkSlug(decodedWorkRef) || !isMediaSegment(decodedFile)) {
     return mediaDenied({ allow: false, status: 404, reason: "not_found" });
   }
   const handle = await getDatabase();

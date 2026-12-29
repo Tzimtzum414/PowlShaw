@@ -4,10 +4,11 @@
  * One authenticated, `no-store` payload for the single-column reading room:
  * spoiler-masked TOC, current chapter, viewer enrollment and the visible bubbles.
  */
+import { isReadingSlug } from "../../../../../server/reading/permissions";
 import { NextResponse } from "next/server";
 import { getDatabase } from "../../../../../server/db";
 import { applySessionCookies, authenticateRequest } from "../../../../../server/auth/session-store";
-import { privateJsonHeaders } from "../../../../../server/http/private-response";
+import { privateJsonHeaders, privateJson } from "../../../../../server/http/private-response";
 import { loadReadingWorkbench } from "../../../../../server/reading/workbench";
 
 import { readingBodySql } from "../../../../../server/reading/permissions";
@@ -15,6 +16,7 @@ import { readingBodySql } from "../../../../../server/reading/permissions";
 // Check an open excerpt without reloading chapter text, annotations or the TOC.
 export async function HEAD(request: Request, context: { params: Promise<{ slug: string }> }) {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const { client } = await getDatabase();
   const { actor } = await authenticateRequest(client, request);
   const allowed =
@@ -58,6 +60,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { token, actor, sessionExpiresAt } = await authenticateRequest(handle.client, request);
   if (!actor) return respond({ error: "unauthorized" }, 401, null, null);

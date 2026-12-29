@@ -2,6 +2,7 @@
  * 03 §4 R3 — the account's own pen-name claims (`GET`) and new submissions (`POST`).
  * Both responses are private/no-store because the payload is account-scoped.
  */
+import { readJson } from "../../../../server/http/request-body";
 import { getDatabase } from "../../../../server/db";
 import { authenticateRequest } from "../../../../server/auth/session-store";
 import { listOwnClaims, submitPenNameClaim } from "../../../../server/auth/claims";
@@ -23,7 +24,7 @@ export async function POST(request: Request): Promise<Response> {
 
   let rawInput: unknown;
   try {
-    rawInput = await request.json();
+    rawInput = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

@@ -20,7 +20,11 @@ const refresh = { grantType: "refresh_token", refreshToken: "test-refresh" };
 const success = { access_token: "test-access", expires_in: 3600, scope };
 const fetchMock = vi.fn<typeof fetch>();
 
+// Independent scenarios must not consume one another's per-IP budget.
+let scenario = 0;
 beforeEach(() => {
+  scenario++;
+  vi.stubEnv("PS_TRUST_PROXY_IP", "1");
   vi.stubEnv("GOOGLE_OAUTH_CLIENT_ID", " test-client ");
   vi.stubEnv("GOOGLE_OAUTH_CLIENT_SECRET", " test-secret ");
   vi.stubEnv("GOOGLE_OAUTH_REDIRECT_URI", undefined);
@@ -50,7 +54,7 @@ function post(body: unknown) {
   return token(
     new Request(`${base}/token`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-real-ip": "192.0.2." + scenario },
       body: typeof body === "string" ? body : JSON.stringify(body),
     }),
   );

@@ -27,6 +27,7 @@ export async function searchClaimableAuthorsAction(
   | { readonly ok: true; readonly authors: readonly ClaimableAuthor[] }
   | { readonly ok: false; readonly error: string }
 > {
+  if (typeof query !== "string" || query.length > 200) return { ok: false, error: "invalid_input" };
   const session = await currentActor();
   if (session === null) {
     return { ok: false, error: "unauthorized" };
@@ -44,6 +45,7 @@ export async function searchClaimableWorksAction(
   | { readonly ok: true; readonly works: readonly ClaimPickerWork[]; readonly more: boolean }
   | { readonly ok: false; readonly error: string }
 > {
+  if (typeof query !== "string" || query.length > 200) return { ok: false, error: "invalid_input" };
   const session = await currentActor();
   if (session === null) {
     return { ok: false, error: "unauthorized" };

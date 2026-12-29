@@ -110,9 +110,8 @@ export async function loadReviewsOverviewData(): Promise<ReviewsIndexView> {
 async function loadPublicReviewEventViewCached(
   eventSlug: string,
   trackSlug?: string,
-): Promise<ReviewEventViewDto | null> {
+): ReturnType<typeof getReviewEventView> {
   "use cache";
-  cacheLife("minutes");
   try {
     cacheTag(CACHE_TAGS.event(eventSlug), CACHE_TAGS.reviewsIndex(), CACHE_TAGS.publicProfiles());
   } catch {
@@ -131,10 +130,14 @@ async function loadPublicReviewEventViewCached(
       // Ignore invalid legacy id formats
     }
   }
-  return getReviewEventView(handle.client, {
+  const view = await getReviewEventView(handle.client, {
     eventSlug,
     ...(trackSlug ? { trackSlug } : {}),
+    page: { offset: 0, limit: REVIEWS_PAGE_BATCH_SIZE },
   });
+  if (view?.event.status === "archived") cacheLife("days");
+  else cacheLife("hours");
+  return view;
 }
 
 export async function loadPaginatedReviewWorkGroups(options: {
@@ -151,6 +154,7 @@ export async function loadPaginatedReviewWorkGroups(options: {
   readonly targetOnly?: boolean | undefined;
 }): Promise<{
   readonly groups: readonly ReviewWorkGroupDto[];
+  readonly matrixRows: ReviewEventViewDto["matrixRows"];
   readonly totalWorks: number;
   readonly hasMore: boolean;
   readonly targetGroup: ReviewWorkGroupDto | null;
@@ -179,8 +183,10 @@ export async function loadPaginatedReviewWorkGroups(options: {
   const target = all.find(
     (g) => g.work.kind === "work" && g.work.workSlug === options.targetWorkSlug,
   );
+  const groupKeys = new Set(groups.map((group) => group.groupKey));
   return {
     groups,
+    matrixRows: view?.matrixRows.filter((row) => groupKeys.has(row.rowKey)) ?? [],
     totalWorks,
     hasMore: !options.targetOnly && options.offset + groups.length < totalWorks,
     targetGroup: target && !groups.includes(target) ? target : null,
@@ -217,7 +223,7 @@ export async function confirmReviewDeepLinkTarget(input: {
 export async function loadReviewEventPageBundle(options: {
   readonly eventSlug: string;
   readonly trackSlug?: string | undefined;
-  /** Deep links are resolved within the full workGroups projection. */
+  /** Resolve off-page links separately to keep the first batch cacheable. */
   readonly initialWorkSlug?: string | undefined;
   readonly actor: { readonly id: string; readonly role: "member" | "curator" | "admin" } | null;
 }): Promise<ReviewEventPageBundle | null> {
@@ -229,13 +235,17 @@ export async function loadReviewEventPageBundle(options: {
     ? await getReviewEventView(client, {
         eventSlug: options.eventSlug,
         actorId: options.actor.id,
+        page: { offset: 0, limit: REVIEWS_PAGE_BATCH_SIZE },
         ...(options.trackSlug ? { trackSlug: options.trackSlug } : {}),
       })
     : await loadPublicReviewEventViewCached(options.eventSlug, options.trackSlug);
 
   if (!view) return null;
 
-  const [planner, askboxItems, viewerAux] = await Promise.all([
+  const totalWorksInTrack = view.totalWorksInTrack ?? view.workGroups.length;
+  const hasMoreGroups = totalWorksInTrack > view.workGroups.length;
+  const { initialWorkSlug } = options;
+  const [planner, askboxItems, viewerAux, pinned] = await Promise.all([
     options.actor ? canPlanEvents(client, options.actor.id) : false,
     loadEventPublicAskbox(client, options.eventSlug, options.actor ? "member" : "guest"),
     options.actor
@@ -244,7 +254,22 @@ export async function loadReviewEventPageBundle(options: {
           args: [options.actor.id],
         })
       : null,
+    hasMoreGroups &&
+    initialWorkSlug &&
+    !view.workGroups.some(
+      (group) => group.work.kind === "work" && group.work.workSlug === initialWorkSlug,
+    )
+      ? loadPaginatedReviewWorkGroups({
+          eventSlug: options.eventSlug,
+          trackSlug: view.activeTrackSlug,
+          actorId: options.actor?.id,
+          offset: 0,
+          targetOnly: true,
+          targetWorkSlug: initialWorkSlug,
+        })
+      : null,
   ]);
+  const pinnedGroup = pinned?.targetGroup ?? null;
 
   const viewerOwnAuthors = viewerAux
     ? viewerAux.rows.map((r) => ({
@@ -254,18 +279,18 @@ export async function loadReviewEventPageBundle(options: {
     : [];
 
   const authored = new Set(view.viewerState?.myAuthoredReviewRefs);
-  const viewerReviewedWorkSlugs = view.workGroups.flatMap((group) =>
+  const visibleGroups = pinnedGroup ? [...view.workGroups, pinnedGroup] : view.workGroups;
+  const viewerReviewedWorkSlugs = visibleGroups.flatMap((group) =>
     group.work.kind === "work" && group.reviews.some((r) => authored.has(r.reviewRef))
       ? [group.work.workSlug]
       : [],
   );
 
-  // The core projection contains every eligible work, including deep links.
   return {
     view,
-    totalWorksInTrack: view.workGroups.length,
-    hasMoreGroups: false,
-    pinnedGroup: null,
+    totalWorksInTrack,
+    hasMoreGroups,
+    pinnedGroup,
     canPlanEvents: planner,
     viewerOwnAuthors,
     viewerReviewedWorkSlugs,

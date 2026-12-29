@@ -1,3 +1,4 @@
+import { readJson } from "../../../../../server/http/request-body";
 import { mobileResultV3Schema, sessionEndOutput, sessionLogoutInput } from "@powlshaw/contracts";
 import { withDevice } from "../../../../../server/mobile/session";
 import { revokeSessionByToken } from "../../../../../server/auth/session-store";
@@ -27,7 +28,7 @@ export async function POST(request: Request) {
   try {
     const response = await withDevice(request, async (client, _userId, token) => {
       if (v3) {
-        const body = await request.json().catch(() => null);
+        const body = await readJson(request, 16 * 1024).catch(() => null);
         if (!sessionLogoutInput.safeParse(body).success) return logoutFailure(400);
       }
       await revokeSessionByToken(client, token, "device");

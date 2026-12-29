@@ -1,8 +1,10 @@
 import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createClient, type Client } from "@libsql/client";
-import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
+import { createClient as createWebClient, type Client, type Config } from "@libsql/client/web";
+import type { LibSQLDatabase } from "drizzle-orm/libsql";
+import { drizzle } from "drizzle-orm/libsql/web";
 import * as schema from "./schema/index";
 
 const ENABLE_FOREIGN_KEYS = "PRAGMA foreign_keys = ON";
@@ -20,7 +22,23 @@ export type PowlshawDatabase = LibSQLDatabase<typeof schema>;
 
 /** Re-exported so app code never needs a direct @libsql/client dependency. */
 export type LibsqlClient = Client;
-export { createClient as createLibsqlClient } from "@libsql/client";
+
+function isLocalDatabase(url: string): boolean {
+  return url === ":memory:" || url.startsWith("file:");
+}
+
+/** Keep the synchronous factory used by scripts. Only SQLite needs the native addon. */
+export function createLibsqlClient(config: Config): Client {
+  if (isLocalDatabase(config.url)) {
+    // Middleware doesn't apply route trace exclusions. Resolve from this workspace
+    // package at runtime, including in local Next builds with pnpm's isolated linker.
+    const local = createRequire(import.meta.url)(
+      /* webpackIgnore: true */ "@libsql/client",
+    ) as typeof import("@libsql/client");
+    return local.createClient(config);
+  }
+  return createWebClient(config);
+}
 
 export interface DatabaseHandle {
   client: Client;
@@ -41,8 +59,16 @@ export function localDatabaseUrl(root = REPO_ROOT): string {
 }
 
 export function resolveDatabaseConfig(env: NodeJS.ProcessEnv = process.env): DatabaseConfig {
-  const url = env["TURSO_DATABASE_URL"] ?? env["POWLSHAW_DB_URL"] ?? localDatabaseUrl();
-  const authToken = env["TURSO_AUTH_TOKEN"];
+  const configured = env["TURSO_DATABASE_URL"]?.trim() || env["POWLSHAW_DB_URL"]?.trim();
+  if (
+    env["VERCEL"] === "1" &&
+    env["VERCEL_ENV"] === "production" &&
+    (!configured || isLocalDatabase(configured))
+  ) {
+    throw new Error("Vercel production requires a remote TURSO_DATABASE_URL");
+  }
+  const url = configured || localDatabaseUrl();
+  const authToken = env["TURSO_AUTH_TOKEN"]?.trim();
   return authToken ? { url, authToken } : { url };
 }
 
@@ -84,19 +110,19 @@ export async function createDatabase(
       mkdirSync(dirname(filePath), { recursive: true });
     }
   }
-  const client = config.authToken
-    ? createClient({ url, authToken: config.authToken })
-    : createClient({ url });
-  await applyPragmas(client);
-  const db = drizzle(client, { schema });
-  return { client, db, url };
+  const client = createLibsqlClient({ ...config, url });
+  try {
+    await applyPragmas(client);
+    const db = drizzle(client, { schema });
+    return { client, db, url };
+  } catch (error) {
+    client.close();
+    throw error;
+  }
 }
 
 export async function createMemoryDatabase(): Promise<DatabaseHandle> {
-  const client = createClient({ url: ":memory:" });
-  await applyPragmas(client);
-  const db = drizzle(client, { schema });
-  return { client, db, url: ":memory:" };
+  return createDatabase({ url: ":memory:" });
 }
 
 let shared: Promise<DatabaseHandle> | undefined;

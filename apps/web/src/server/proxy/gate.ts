@@ -47,6 +47,8 @@ export type ProxyDecision =
       reason: string;
     };
 
+type LoadGateClient = () => Promise<LibsqlClient>;
+
 export interface GateInput {
   client: LibsqlClient;
   pathname: string;
@@ -181,7 +183,7 @@ export async function resolveProxyActor(
 }
 
 async function gateDesk(
-  client: LibsqlClient,
+  getClient: LoadGateClient,
   pathname: string,
   search: string,
   actor: ProxyActor | null,
@@ -195,6 +197,7 @@ async function gateDesk(
   }
   if (!matchesPrefix(pathname, "/desk")) return null;
   if (!actor) return loginRedirect(pathname, search, false);
+  const client = await getClient();
   if (matchesPrefix(pathname, "/desk/admin") && actor.role !== "admin") {
     const canOpen = matchesPrefix(pathname, "/desk/admin/reading")
       ? await hasGrant(client, actor.id, "reading")
@@ -215,7 +218,7 @@ async function gateDesk(
 }
 
 async function gateWorks(
-  client: LibsqlClient,
+  getClient: LoadGateClient,
   pathname: string,
   actor: ProxyActor | null,
 ): Promise<ProxyDecision | null> {
@@ -224,6 +227,7 @@ async function gateWorks(
   const slug = segments[1] && decodePathSegment(segments[1]);
   if (!slug) return pass(actor, "works_index");
   const chapterSlug = segments[2] && decodePathSegment(segments[2]);
+  const client = await getClient();
   const works = await client.execute({
     sql: `SELECT w.visibility, c.visibility AS chapter_visibility,
                  CASE WHEN w.visibility NOT IN ('published','members_only') OR c.visibility='draft'
@@ -256,7 +260,7 @@ async function gateWorks(
  * event slugs move to the canonical edition route before any HTML is sent.
  */
 async function gateContentRoutes(
-  client: LibsqlClient,
+  getClient: LoadGateClient,
   pathname: string,
   search: string,
   actor: ProxyActor | null,
@@ -271,6 +275,7 @@ async function gateContentRoutes(
     return pass(actor, "current_volume");
   if (root === "events" && segments.length === 2) {
     const slug = decodePathSegment(segments[1]!);
+    const client = await getClient();
     const result = await client.execute({
       sql: "SELECT category, slug, status, edition_number,(round_code IS NOT NULL AND EXISTS(SELECT 1 FROM events peer WHERE peer.category='powlshaw_main' AND peer.edition_number=events.edition_number AND peer.taken_down_at IS NULL AND peer.status<>'archived')) AS live_round FROM events WHERE slug = ? AND taken_down_at IS NULL LIMIT 1",
       args: [slug],
@@ -298,6 +303,7 @@ async function gateContentRoutes(
   if (root === "powlshaw" && segments.length === 2) {
     const edition = segments[1]!;
     const numeric = /^\d+$/u.test(edition);
+    const client = await getClient();
     const result = await client.execute({
       sql: `SELECT 1 FROM events
              WHERE category = 'powlshaw_main' AND taken_down_at IS NULL
@@ -310,6 +316,7 @@ async function gateContentRoutes(
   }
 
   if (root === "reviews" && segments.length === 2) {
+    const client = await getClient();
     const result = await client.execute({
       sql: "SELECT 1 FROM events WHERE slug = ? AND taken_down_at IS NULL LIMIT 1",
       args: [decodePathSegment(segments[1]!)],
@@ -320,6 +327,7 @@ async function gateContentRoutes(
   }
 
   if (root === "salon" && segments[1] === "threads" && segments.length === 3) {
+    const client = await getClient();
     const result = await client.execute({
       sql: "SELECT visibility FROM salon_posts WHERE id = ? AND deleted_at IS NULL LIMIT 1",
       args: [decodePathSegment(segments[2]!)],
@@ -334,6 +342,7 @@ async function gateContentRoutes(
   if (root === "past") {
     if (segments[1] === "post" && segments.length === 3) {
       const slug = decodePathSegment(segments[2]!);
+      const client = await getClient();
       const result = await client.execute({
         sql: "SELECT 1 FROM works WHERE slug = ? AND visibility = 'published' LIMIT 1",
         args: [slug],
@@ -357,7 +366,7 @@ function decodePathSegment(segment: string): string {
 }
 
 async function gateReading(
-  client: LibsqlClient,
+  getClient: LoadGateClient,
   pathname: string,
   search: string,
   actor: ProxyActor | null,
@@ -380,6 +389,7 @@ async function gateReading(
     if (chapterSegment === "essays" && segments[3] === "new" && !actor) {
       return loginRedirect(pathname, search, false);
     }
+    const client = await getClient();
     const overview = await client.execute({
       sql: `SELECT b.status, ${readingOverviewSql()} AS can_view FROM reading_books b
             LEFT JOIN users viewer ON viewer.id = ?
@@ -399,6 +409,7 @@ async function gateReading(
   if (chapterIndex !== null && !Number.isSafeInteger(chapterIndex)) {
     return deny(404, "reading_chapter_invalid", { noindex: true });
   }
+  const client = await getClient();
   const result = await client.execute({
     sql: `SELECT b.status, enr.id AS enrollment_id,
                  ${readingBodySql()} AS can_read
@@ -422,42 +433,46 @@ async function gateReading(
  * Evaluates the authoritative first-byte gate for a request path.
  * Writes must still call getSession() in their handlers; this only routes pages.
  */
-export async function evaluateGate(input: GateInput): Promise<ProxyDecision> {
-  const { client, pathname, sessionToken, nowSeconds } = input;
+export async function evaluateGate(
+  input: GateInput | (Omit<GateInput, "client"> & { getClient: LoadGateClient }),
+): Promise<ProxyDecision> {
+  const { pathname, sessionToken, nowSeconds } = input;
+  // All requests traverse the same rules. Anonymous routes only open a connection
+  // if a rule actually needs data, including every book and work visibility check.
+  let client = "client" in input ? input.client : undefined;
+  const getClient = async () => {
+    if ("getClient" in input) return (client ??= await input.getClient());
+    return input.client;
+  };
   const search = input.search ?? "";
   let actor: ProxyActor | null = null;
-  let invalidSession = false;
+  let clearCookies = false;
 
   try {
     if (sessionToken) {
-      actor = await resolveProxyActor(client, sessionToken, nowSeconds);
-      invalidSession = actor === null;
+      actor = await resolveProxyActor(await getClient(), sessionToken, nowSeconds);
+      clearCookies = actor === null;
     }
-  } catch {
-    if (isFailClosedPath(pathname)) return deny(503, "db_unavailable_fail_closed");
-    return pass(null, "db_unavailable_public");
-  }
 
-  const clearCookies = invalidSession;
-  try {
-    const desk = await gateDesk(client, pathname, search, actor);
+    const desk = await gateDesk(getClient, pathname, search, actor);
     if (desk) {
       if (desk.kind === "pass") desk.clearCookies = clearCookies;
       if (desk.kind === "redirect") desk.clearCookies = clearCookies;
       return desk;
     }
 
-    const content = await gateContentRoutes(client, pathname, search, actor);
+    const content = await gateContentRoutes(getClient, pathname, search, actor);
     if (content) return { ...content, clearCookies } as ProxyDecision;
 
-    const reading = await gateReading(client, pathname, search, actor);
+    const reading = await gateReading(getClient, pathname, search, actor);
     if (reading) return { ...reading, clearCookies } as ProxyDecision;
 
-    const works = await gateWorks(client, pathname, actor);
+    const works = await gateWorks(getClient, pathname, actor);
     if (works) return { ...works, clearCookies } as ProxyDecision;
 
     return pass(actor, "public", { clearCookies });
-  } catch {
+  } catch (error) {
+    if (!client) throw error; // Connection setup errors still produce the proxy's 503.
     if (isFailClosedPath(pathname)) return deny(503, "db_unavailable_fail_closed");
     return pass(actor, "db_unavailable_public", { clearCookies });
   }

@@ -1,5 +1,6 @@
 "use server";
 
+import { keyedBurstLimit } from "../../../../server/http/burst";
 import { createHash, randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
 import {
@@ -202,6 +203,8 @@ async function revalidateBestEffort(tags: readonly string[]): Promise<void> {
     // Ignore outside request cache context.
   }
 }
+
+const limitWorkbook = keyedBurstLimit(8);
 
 async function requireStaffSession() {
   const cookieStore = await cookies();
@@ -740,6 +743,20 @@ export async function exportEditorialWorkbookAction(
     if (!staff) {
       return { ok: false, error: { code: "forbidden", message: siteCopy.errors.unauthorized } };
     }
+    if (typeof eventSlug !== "string" || !eventSlug || eventSlug.length > 128)
+      return {
+        ok: false,
+        error: { code: "invalid_input", message: siteCopy.errors.notFoundTitle },
+      };
+    const retry = limitWorkbook(staff.actor.id);
+    if (retry)
+      return {
+        ok: false,
+        error: {
+          code: "rate_limited",
+          message: siteCopy.errors.rateLimited,
+        },
+      };
     const event = await resolveWorkbookEvent(
       staff.client,
       staff.actor.id,
@@ -878,6 +895,20 @@ export async function previewEditorialWorkbookImportAction(
       };
     }
 
+    if (typeof eventSlug !== "string" || !eventSlug || eventSlug.length > 128)
+      return {
+        ok: false,
+        error: { code: "invalid_input", message: siteCopy.errors.notFoundTitle },
+      };
+    const retry = limitWorkbook(staff.actor.id);
+    if (retry)
+      return {
+        ok: false,
+        error: {
+          code: "rate_limited",
+          message: siteCopy.errors.rateLimited,
+        },
+      };
     const event = await resolveWorkbookEvent(
       staff.client,
       staff.actor.id,

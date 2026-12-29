@@ -8,8 +8,9 @@ export async function GET(
   context: { params: Promise<{ token: string }> },
 ): Promise<Response> {
   const { token } = await context.params;
-  const handle = await getDatabase();
-  const xml = await renderInboxRss(handle.client, token);
+  const xml = /^[A-Za-z0-9_-]{43}$/.test(token)
+    ? await renderInboxRss((await getDatabase()).client, token)
+    : null;
   const headers = withPrivateNoStore(
     new Headers({ "content-type": "application/rss+xml; charset=utf-8" }),
   );

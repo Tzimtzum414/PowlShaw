@@ -4,6 +4,8 @@
  * Public and cache-safe: never contains member names or individual progress
  * rows, so it may be shared between guests (`07 §3.2`).
  */
+import { isReadingSlug } from "../../../../../server/reading/permissions";
+import { privateJson } from "../../../../../server/http/private-response";
 import { NextResponse } from "next/server";
 
 import { getDatabase } from "../../../../../server/db";
@@ -18,6 +20,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const overview = await loadReadingBookOverview(handle.client, slug);
   if (!overview) {

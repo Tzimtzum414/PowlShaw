@@ -5,6 +5,7 @@
  * payloads may only contain published works / public salon posts / claimed
  * authors; member-only, sealed and anonymous aliases are never serialized.
  */
+import { createHash } from "node:crypto";
 import { cacheTag as publicTag, toPublicWorkBylinesDto, type WorkRow } from "@powlshaw/contracts";
 import { cacheLife, cacheTag } from "next/cache";
 
@@ -135,10 +136,17 @@ export function renderRssFeed(input: FeedDocumentInput): string {
     .join("\n");
 }
 
-export function rssResponse(xml: string, status = 200): Response {
-  return new Response(xml, {
-    status,
+export function rssResponse(xml: string, status = 200, request?: Request): Response {
+  const etag = `W/"${createHash("sha256").update(xml).digest("hex")}"`;
+  const validator = request?.headers.get("if-none-match");
+  const unchanged =
+    status === 200 &&
+    (validator?.trim() === "*" ||
+      validator?.split(",").some((tag) => tag.trim().replace(/^W\//, "") === etag.slice(2)));
+  return new Response(unchanged ? null : xml, {
+    status: unchanged ? 304 : status,
     headers: {
+      ETag: etag,
       "Content-Type": RSS_CONTENT_TYPE,
       "Cache-Control": RSS_CACHE_CONTROL,
       "X-Content-Type-Options": "nosniff",
@@ -216,7 +224,8 @@ interface SalonFeedRow {
 export async function loadSalonFeed(client: LibsqlClient, siteUrl: string): Promise<string> {
   const rows: SalonFeedRow[] = [];
   let cursor: string[] = [];
-  while (rows.length < FEED_ITEM_LIMIT) {
+  // A long run of stale quote targets must not walk the entire archive.
+  for (let batch = 0; batch < 4 && rows.length < FEED_ITEM_LIMIT; batch++) {
     const result = await client.execute({
       sql: `SELECT p.id, p.title, p.body_html, CASE WHEN p.author_id IS NOT NULL THEN a.display_name ELSE COALESCE(NULLIF(u.profile_nickname,''),p.display_name) END AS display_name, p.channel, p.created_at,
                  p.source_work_id, w.slug AS source_work_slug, p.source_ref_json

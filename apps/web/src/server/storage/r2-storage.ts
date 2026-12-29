@@ -1,12 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  PutObjectCommand,
-  S3Client,
-} from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import type { S3Client } from "@aws-sdk/client-s3";
 import {
   assertSafeKey,
   PRIVATE_MEDIA_CACHE_CONTROL,
@@ -115,7 +108,9 @@ export class R2StorageProvider implements StorageProvider {
     this.config = config;
   }
 
-  private clientFor(bucket: BucketName): S3Client {
+  private async clientFor(bucket: BucketName) {
+    // Routes also import storage for key validation. Load S3 only for actual I/O.
+    const sdk = await import("@aws-sdk/client-s3");
     const entry = this.config.buckets[bucket];
     const credentials =
       (typeof entry === "string" ? undefined : entry.credentials) ??
@@ -124,8 +119,8 @@ export class R2StorageProvider implements StorageProvider {
         : undefined);
     const cacheKey = `${bucket}:${credentials?.accessKeyId ?? "default"}`;
     const existing = this.clients.get(cacheKey);
-    if (existing) return existing;
-    const client = new S3Client({
+    if (existing) return { client: existing, sdk };
+    const client = new sdk.S3Client({
       region: this.config.region ?? "auto",
       endpoint: this.config.endpoint,
       // Keep presigned URLs on the single R2_ENDPOINT origin allowed by CSP (`next.config.ts`),
@@ -136,7 +131,7 @@ export class R2StorageProvider implements StorageProvider {
       ...(credentials ? { credentials } : {}),
     });
     this.clients.set(cacheKey, client);
-    return client;
+    return { client, sdk };
   }
 
   private bucketName(bucket: BucketName): string {
@@ -155,8 +150,9 @@ export class R2StorageProvider implements StorageProvider {
         `content-length mismatch: declared ${options.contentLength}, received ${body.byteLength}`,
       );
     }
-    await this.clientFor(bucket).send(
-      new PutObjectCommand({
+    const { client, sdk } = await this.clientFor(bucket);
+    await client.send(
+      new sdk.PutObjectCommand({
         Bucket: this.bucketName(bucket),
         Key: safeKey,
         Body: body,
@@ -172,8 +168,9 @@ export class R2StorageProvider implements StorageProvider {
   /** Read the ciphertext and its creation metadata from the same object version. */
   async read(key: string): Promise<{ bytes: Uint8Array; metadata: Record<string, string> } | null> {
     try {
-      const result = await this.clientFor("backups").send(
-        new GetObjectCommand({ Bucket: this.bucketName("backups"), Key: assertSafeKey(key) }),
+      const { client, sdk } = await this.clientFor("backups");
+      const result = await client.send(
+        new sdk.GetObjectCommand({ Bucket: this.bucketName("backups"), Key: assertSafeKey(key) }),
       );
       if (!result.Body) throw new Error(`missing backup response body: ${key}`);
       return { bytes: await result.Body.transformToByteArray(), metadata: result.Metadata ?? {} };
@@ -190,8 +187,9 @@ export class R2StorageProvider implements StorageProvider {
     metadata?: Record<string, string>,
   ): Promise<boolean> {
     try {
-      await this.clientFor("backups").send(
-        new PutObjectCommand({
+      const { client, sdk } = await this.clientFor("backups");
+      await client.send(
+        new sdk.PutObjectCommand({
           Bucket: this.bucketName("backups"),
           Key: assertSafeKey(key),
           Body: bytes,
@@ -214,8 +212,9 @@ export class R2StorageProvider implements StorageProvider {
 
   async getObject(bucket: BucketName, key: string): Promise<Uint8Array | null> {
     try {
-      const result = await this.clientFor(bucket).send(
-        new GetObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
+      const { client, sdk } = await this.clientFor(bucket);
+      const result = await client.send(
+        new sdk.GetObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
       );
       if (!result.Body) return null;
       return await result.Body.transformToByteArray();
@@ -226,8 +225,9 @@ export class R2StorageProvider implements StorageProvider {
 
   async hashObject(bucket: BucketName, key: string): Promise<ObjectDigest | null> {
     try {
-      const result = await this.clientFor(bucket).send(
-        new GetObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
+      const { client, sdk } = await this.clientFor(bucket);
+      const result = await client.send(
+        new sdk.GetObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
       );
       if (!result.Body) return null;
       const hash = createHash("sha256");
@@ -244,8 +244,9 @@ export class R2StorageProvider implements StorageProvider {
 
   async headObject(bucket: BucketName, key: string): Promise<{ byteSize: number } | null> {
     try {
-      const result = await this.clientFor(bucket).send(
-        new HeadObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
+      const { client, sdk } = await this.clientFor(bucket);
+      const result = await client.send(
+        new sdk.HeadObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
       );
       return { byteSize: Number(result.ContentLength ?? 0) };
     } catch {
@@ -257,8 +258,9 @@ export class R2StorageProvider implements StorageProvider {
     const size = Math.max(0, Math.floor(length));
     if (size === 0) return new Uint8Array(0);
     try {
-      const result = await this.clientFor(bucket).send(
-        new GetObjectCommand({
+      const { client, sdk } = await this.clientFor(bucket);
+      const result = await client.send(
+        new sdk.GetObjectCommand({
           Bucket: this.bucketName(bucket),
           Key: assertSafeKey(key),
           Range: `bytes=0-${size - 1}`,
@@ -273,8 +275,9 @@ export class R2StorageProvider implements StorageProvider {
   }
 
   async deleteObject(bucket: BucketName, key: string): Promise<void> {
-    await this.clientFor(bucket).send(
-      new DeleteObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
+    const { client, sdk } = await this.clientFor(bucket);
+    await client.send(
+      new sdk.DeleteObjectCommand({ Bucket: this.bucketName(bucket), Key: assertSafeKey(key) }),
     );
   }
 
@@ -290,7 +293,9 @@ export class R2StorageProvider implements StorageProvider {
   ): Promise<string> {
     const responseCacheControl =
       bucket === "media" ? PRIVATE_MEDIA_CACHE_CONTROL : options.responseCacheControl;
-    const command = new GetObjectCommand({
+    const { client, sdk } = await this.clientFor(bucket);
+    const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
+    const command = new sdk.GetObjectCommand({
       Bucket: this.bucketName(bucket),
       Key: assertSafeKey(key),
       ...(responseCacheControl ? { ResponseCacheControl: responseCacheControl } : {}),
@@ -300,16 +305,18 @@ export class R2StorageProvider implements StorageProvider {
       ...(options.responseContentType ? { ResponseContentType: options.responseContentType } : {}),
       ...(options.range ? { Range: options.range } : {}),
     });
-    return getSignedUrl(this.clientFor(bucket), command, {
+    return getSignedUrl(client, command, {
       expiresIn: Math.min(expiresInSeconds, 3600),
       ...(options.range ? { signableHeaders: new Set(["range"]) } : {}),
     });
   }
 
   async signHeadUrl(bucket: BucketName, key: string, expiresInSeconds: number): Promise<string> {
+    const { client, sdk } = await this.clientFor(bucket);
+    const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
     return getSignedUrl(
-      this.clientFor(bucket),
-      new HeadObjectCommand({
+      client,
+      new sdk.HeadObjectCommand({
         Bucket: this.bucketName(bucket),
         Key: assertSafeKey(key),
       }),
@@ -318,9 +325,11 @@ export class R2StorageProvider implements StorageProvider {
   }
 
   async signPutUrl(bucket: BucketName, key: string, options: PresignOptions): Promise<string> {
+    const { client, sdk } = await this.clientFor(bucket);
+    const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
     return getSignedUrl(
-      this.clientFor(bucket),
-      new PutObjectCommand({
+      client,
+      new sdk.PutObjectCommand({
         Bucket: this.bucketName(bucket),
         Key: assertSafeKey(key),
         ...(options.contentType ? { ContentType: options.contentType } : {}),

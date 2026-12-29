@@ -1,3 +1,4 @@
+import { readJson } from "../../../../server/http/request-body";
 import { hasGrant } from "../../../../server/auth/management";
 /**
  * POST /api/admin/invites — admin-only invite issuance (03 §4 R1).
@@ -22,7 +23,7 @@ export async function POST(request: Request): Promise<Response> {
 
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

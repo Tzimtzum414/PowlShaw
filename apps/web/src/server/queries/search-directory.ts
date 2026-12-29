@@ -51,6 +51,9 @@ export const SEARCH_DIRECTORY_PAGE_SIZE = 50;
 const DIRECTORY_WORK_COLUMNS =
   "w.id, w.slug, w.title, w.subtitle_hook, w.motif_tag, w.word_count, w.visibility, w.initial_published_at, w.created_at";
 const QUERY_MAX_CHARS = 200;
+function boundedPage(value: number) {
+  return Number.isSafeInteger(value) ? Math.max(1, Math.min(value, 10_000)) : 1;
+}
 const FILTER_VALUE_LIMIT = 50;
 const EVENT_CATEGORIES: readonly EventCategory[] = ["powlshaw_main", "special_event"];
 
@@ -72,7 +75,7 @@ function readList(input: SearchParamsInput, keys: readonly string[]): string[] {
     for (const raw of rawValues(input, key)) {
       for (const part of raw.split(",")) {
         const value = part.trim();
-        if (value.length === 0 || values.includes(value)) continue;
+        if (value.length === 0 || value.length > 200 || values.includes(value)) continue;
         values.push(value);
         if (values.length >= FILTER_VALUE_LIMIT) return values;
       }
@@ -89,6 +92,7 @@ function readIntegers(input: SearchParamsInput, keys: readonly string[]): number
         const parsed = Number.parseInt(part.trim(), 10);
         if (!Number.isSafeInteger(parsed) || parsed < 1) continue;
         if (!values.includes(parsed)) values.push(parsed);
+        if (values.length >= FILTER_VALUE_LIMIT) return values.sort((a, b) => a - b);
       }
     }
   }
@@ -143,7 +147,7 @@ export function parseSearchFilter(searchParams: SearchParamsInput): SearchFilter
   const sortRaw = firstValue(searchParams, ["sort"]);
   const viewRaw = firstValue(searchParams, ["view"]);
   const pageRaw = firstValue(searchParams, ["page"]);
-  const page = pageRaw === null ? 1 : Math.max(1, Number.parseInt(pageRaw, 10) || 1);
+  const page = pageRaw === null ? 1 : boundedPage(Number.parseInt(pageRaw, 10));
   const query = (firstValue(searchParams, ["q", "query"]) ?? "").slice(0, QUERY_MAX_CHARS);
 
   return {
@@ -632,7 +636,7 @@ export async function searchDirectoryWorks(
   audience: DirectoryAudience = {},
   publicFacets?: Promise<SearchPageViewDto["facets"]>,
 ): Promise<SearchPageViewDto> {
-  const page = Math.max(1, filter.page);
+  const page = boundedPage(filter.page);
   const offset = (page - 1) * SEARCH_DIRECTORY_PAGE_SIZE;
   const order = orderByFor(filter.sort, filter.query);
 
@@ -736,7 +740,7 @@ export async function getSearchDirectoryWorks(
   filter: SearchFilterQueryDto,
 ): Promise<SearchPageViewDto> {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("hours");
   cacheTag(CACHE_TAGS.searchFacets(), CACHE_TAGS.eventsIndex(), CACHE_TAGS.publicProfiles());
   const handle = await getDatabase();
   return searchDirectoryWorks(handle.client, filter, {}, getPublicFacets());

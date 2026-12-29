@@ -5,6 +5,8 @@
  * out of order and with a `text/plain` content type. Parsing tolerates both;
  * the service keeps `last_chapter_index` monotonic and unions the completed set.
  */
+import { isReadingSlug } from "../../../../../server/reading/permissions";
+import { readText } from "../../../../../server/http/request-body";
 import { syncReadingProgressInputSchema } from "@powlshaw/contracts";
 
 import { getDatabase } from "../../../../../server/db";
@@ -14,7 +16,7 @@ import { privateJson } from "../../../../../server/http/private-response";
 import { syncReadingProgress } from "../../../../../server/reading/enroll";
 
 async function readBody(request: Request): Promise<unknown> {
-  const raw = await request.text().catch(() => "");
+  const raw = await readText(request).catch(() => "");
   if (raw.trim() === "") return null;
   try {
     return JSON.parse(raw) as unknown;
@@ -28,6 +30,7 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);

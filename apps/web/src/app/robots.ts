@@ -10,6 +10,25 @@ export const AI_TRAINING_USER_AGENTS = [
   "Meta-ExternalAgent",
 ] as const;
 
+export const SCRAPER_AND_SEO_USER_AGENTS = [
+  "SemrushBot",
+  "Reflectionbot",
+  "AhrefsBot",
+  "MJ12bot",
+  "DotBot",
+  "BLEXBot",
+  "DataForSeoBot",
+  "PetalBot",
+  "PerplexityBot",
+  "OAI-SearchBot",
+  "Barkrowler",
+  "SeznamBot",
+  "YandexBot",
+  "Sogou",
+  "YisouSpider",
+  "360Spider",
+] as const;
+
 function resolveSiteOrigin(): string {
   const raw = process.env.NEXT_PUBLIC_SITE_URL;
   if (raw) {
@@ -32,10 +51,26 @@ export default function robots(): MetadataRoute.Robots {
       {
         userAgent: "*",
         allow: "/",
-        disallow: ["/api/", "/desk/", "/inbox", "/_forbidden"],
+        disallow: [
+          "/api/",
+          "/desk/",
+          "/inbox",
+          "/_forbidden",
+          "/reviews/",
+          "/askbox",
+          "/past/",
+          "/reading/",
+          "/salon/",
+          "/search",
+          "/wander",
+        ],
       },
       {
         userAgent: [...AI_TRAINING_USER_AGENTS],
+        disallow: "/",
+      },
+      {
+        userAgent: [...SCRAPER_AND_SEO_USER_AGENTS],
         disallow: "/",
       },
     ],

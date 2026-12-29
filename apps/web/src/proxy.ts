@@ -160,6 +160,15 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   if (pathname === "/_lore-teaser" || pathname.startsWith("/_lore-teaser/")) {
     return plain(404, { "x-ps-gate": "1", "cache-control": "private, no-store" });
   }
+  // These crawlers are already disallowed in robots.txt. Stop their expensive
+  // discovery requests before session resolution or rendering, even on cache misses.
+  if (
+    (request.method === "GET" || request.method === "HEAD") &&
+    /^\/(?:salon|reviews|askbox)(?:\/|$)/.test(pathname) &&
+    /\b(?:MJ12bot|SemrushBot)\b/i.test(request.headers.get("user-agent") ?? "")
+  ) {
+    return plain(403, { "x-ps-gate": "1", "cache-control": "private, no-store" });
+  }
   const secret = internalSecret();
   const incomingRewrite = request.headers.get(INTERNAL_REWRITE_HEADER);
   const nowSeconds = Math.floor(Date.now() / 1000);
@@ -191,7 +200,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   let decision: ProxyDecision;
   try {
     decision = await evaluateGate({
-      client: (await getDatabase()).client,
+      getClient: async () => (await getDatabase()).client,
       pathname,
       search,
       sessionToken,
@@ -251,8 +260,10 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
 
 export default proxy;
 
+// Only public APIs and mobile handlers that enforce credentials themselves.
+// Match complete path segments and exact session endpoints so cookie routes stay gated.
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|_vercel|fonts|plates|textures|audio|brand|brand-mark\\.svg|offline-shell\\.html|offline-shell\\.js|api/ping|api/app/download|favicon\\.ico|favicon\\.svg|apple-touch-icon\\.png|manifest\\.webmanifest|sw\\.js|robots\\.txt|sitemap\\.xml).*)",
+    "/((?!_next/static|_next/image|_vercel|fonts|plates|textures|audio|brand|brand-mark\\.svg|offline-shell\\.html|offline-shell\\.js|api/ping|api/app/download|api/app/version/?$|api/health/?$|api/feed(?:/|$)|api/mobile/reading(?:/|$)|api/mobile/circle(?:/|$)|api/mobile/powlshaw(?:/|$)|api/mobile/inbox(?:/|$)|api/mobile/profile(?:/|$)|api/mobile/anthology(?:/|$)|api/mobile/askbox(?:/|$)|api/mobile/auth(?:/|$)|api/mobile/salon(?:/|$)|api/mobile/session/me/?$|api/mobile/session/exchange/?$|api/mobile/session/logout/?$|api/mobile/session/devices/?$|api/mobile/session/renew/?$|api/mobile/session/revoke/?$|favicon\\.ico|favicon\\.svg|apple-touch-icon\\.png|manifest\\.webmanifest|sw\\.js|robots\\.txt|sitemap\\.xml).*)",
   ],
 };

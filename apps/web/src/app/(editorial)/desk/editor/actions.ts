@@ -1,5 +1,6 @@
 "use server";
 
+import { keyedBurstLimit } from "../../../../server/http/burst";
 import { cookies } from "next/headers";
 import type { CssSandboxWarningDto } from "@powlshaw/contracts";
 import { historicalPenMatches } from "@/server/works/bylines";
@@ -8,6 +9,9 @@ import { getSessionActor, SESSION_COOKIE } from "@/server/auth/session";
 import { scopeWorkskinCss } from "@/lib/server/workskin-sandbox";
 import { importDocxToHtml } from "@/lib/server/docx-importer";
 import { assertZipSafe, inspectZip } from "@/server/uploads/validation";
+
+const limitDocx = keyedBurstLimit(8);
+const limitPreview = keyedBurstLimit(60);
 
 export interface PreviewWorkskinResult {
   readonly ok: true;
@@ -27,6 +31,16 @@ export async function previewWorkskinCssAction(input: {
   const actor = await getSessionActor(handle.client, token);
   if (!actor) return { ok: false, error: "unauthorized" };
 
+  if (
+    typeof input?.rawCss !== "string" ||
+    input.rawCss.length > 65536 ||
+    typeof input.workId !== "string" ||
+    input.workId.length > 128 ||
+    typeof input.workSlug !== "string" ||
+    input.workSlug.length > 128
+  )
+    return { ok: false, error: "invalid_input" };
+  if (limitPreview(actor.id)) return { ok: false, error: "rate_limited" };
   const compiled = scopeWorkskinCss(input.rawCss, {
     workId: input.workId || "preview-draft",
     workSlug: input.workSlug || "preview-draft",
@@ -52,6 +66,7 @@ export async function importDocxAction(
   const actor = await getSessionActor(handle.client, token);
   if (!actor) return { ok: false, error: "unauthorized" };
 
+  if (limitDocx(actor.id)) return { ok: false, error: "rate_limited" };
   const file = formData.get("file");
   if (!(file instanceof File)) {
     return { ok: false, error: "missing_file" };

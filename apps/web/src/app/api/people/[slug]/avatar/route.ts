@@ -5,6 +5,7 @@
  * storage-key parameter. Unknown, unpublished or deactivated accounts all
  * return the same 404 so the endpoint cannot be used to enumerate accounts.
  */
+import { PROFILE_SLUG } from "../../../../../server/auth/profile-shared";
 import { getPublicAccountAvatarKey } from "../../../../../server/auth/account-profile";
 import { getDatabase } from "../../../../../server/db";
 import { privateJson, withPrivateNoStore } from "../../../../../server/http/private-response";
@@ -22,6 +23,7 @@ function payloadBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 
 export async function GET(_request: Request, context: RouteContext): Promise<Response> {
   const { slug } = await context.params;
+  if (!PROFILE_SLUG.test(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const key = await getPublicAccountAvatarKey(handle.client, slug);
   if (key === null) return privateJson({ error: "not_found" }, 404);

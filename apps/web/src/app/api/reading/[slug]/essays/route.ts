@@ -1,4 +1,6 @@
 /** P5.3 — private essay upsert; all responses are user-specific and no-store. */
+import { isReadingSlug } from "../../../../../server/reading/permissions";
+import { readJson } from "../../../../../server/http/request-body";
 import { upsertReadingEssayInputSchema } from "@powlshaw/contracts";
 
 import { authenticateRequest } from "../../../../../server/auth/session-store";
@@ -15,9 +17,10 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
+  const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
-  const { slug } = await context.params;
   const essayRef = new URL(request.url).searchParams.get("essayRef");
   if (essayRef !== null) {
     const essay = await loadExpandedReadingEssay(handle.client, actor?.id ?? null, slug, essayRef);
@@ -35,14 +38,15 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
+  const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
-  const { slug } = await context.params;
 
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

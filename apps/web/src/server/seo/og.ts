@@ -53,6 +53,8 @@ export interface OgModel {
 }
 
 export const OG_CACHE_CONTROL_PUBLIC = "public, s-maxage=86400, stale-while-revalidate=604800";
+export const OG_CDN_CACHE_CONTROL =
+  "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800";
 export const OG_BACKGROUND = "#F9F8F5";
 export const OG_INK = "#22201D";
 export const OG_MUTED = "#5F5B55";
@@ -115,7 +117,7 @@ export function ogParamsFromSearch(search: URLSearchParams | Record<string, unkn
 }
 
 export function buildOgModel(
-  kind: "public" | "private" | "missing",
+  kind: "public" | "private" | "missing" | "generic",
   title?: string | null,
   subtitle?: string | null,
 ): OgModel {

@@ -15,7 +15,7 @@ export async function generateMetadata(): Promise<Metadata> {
 }
 async function publicProfile(slug: string) {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("hours");
   const tags = [
     "public-profiles",
     "works-index",

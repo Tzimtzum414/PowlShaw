@@ -1,3 +1,4 @@
+import { readJson } from "../../../../../server/http/request-body";
 import { enforceActionRateLimit } from "../../../../../server/auth/rate-limit";
 import { resolveActor } from "../../../../../server/auth/session";
 import { getDatabase } from "../../../../../server/db";
@@ -39,7 +40,7 @@ export async function POST(request: Request): Promise<Response> {
 
   let body: Record<string, unknown>;
   try {
-    const parsed: unknown = await request.json();
+    const parsed: unknown = await readJson(request);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return privateJson({ error: "invalid_request" }, 400);
     }

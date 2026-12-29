@@ -8,7 +8,7 @@ import {
 } from "../../../../../../server/auth/session-store";
 import { privateJsonHeaders } from "../../../../../../server/http/private-response";
 import { getDatabase } from "../../../../../../server/db";
-import { isUlidLike } from "../../../../../../server/works/ids";
+import { isPublicWorkSlug } from "../../../../../../server/works/ids";
 import { takeDownWork } from "../../../../../../server/works/takedown";
 import { PendingTagsCapacityError } from "../../../../../../server/cache/pending-tags";
 import { schedulePendingTagDrain } from "../../../../../../server/cache/drain";
@@ -34,10 +34,10 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!slug || !isPublicWorkSlug(slug)) return respond({ error: "invalid_input" }, 400, null, null);
   const handle = await getDatabase();
   const { token, actor, sessionExpiresAt } = await authenticateRequest(handle.client, request);
   if (actor === null) return respond({ error: "unauthorized" }, 401, null, null);
-  if (isUlidLike(slug)) return respond({ error: "invalid_input" }, 400, token, sessionExpiresAt);
 
   if (!(await hasGrant(handle.client, actor.id, "moderation"))) {
     return respond({ error: "forbidden" }, 403, token, sessionExpiresAt);

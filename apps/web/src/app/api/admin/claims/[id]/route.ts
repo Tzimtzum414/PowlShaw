@@ -1,3 +1,4 @@
+import { readJson } from "../../../../../server/http/request-body";
 import { hasGrant } from "../../../../../server/auth/management";
 /**
  * 03 §4 R3 — admin-only pen-name claim review.
@@ -28,6 +29,8 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ): Promise<Response> {
   const { id } = await context.params;
+  if (!id || id.length > 128 || /[\\/]/.test(id))
+    return privateJson({ error: "invalid_input" }, 400);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);
@@ -36,7 +39,7 @@ export async function POST(
 
   let rawInput: unknown;
   try {
-    rawInput = await request.json();
+    rawInput = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

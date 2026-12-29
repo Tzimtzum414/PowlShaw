@@ -3690,7 +3690,7 @@ mod tests {
         assert_eq!(sync_options(&json!({}))["syncBookFiles"], true);
         assert_eq!(
             status["syncPolicy"],
-            json!({"syncReadingData":true,"syncNotes":true,"syncPreferences":true,"syncBookFiles":true,"excludedBookIds":[]})
+            json!({"syncReadingData":true,"syncNotes":true,"syncPreferences":true,"syncBookFiles":true,"excludedBookIds":[],"autoSyncMode":"smart","syncConcurrency":3})
         );
         set(&p, "byos", &json!({"syncBookFiles":false}))?;
         assert_eq!(

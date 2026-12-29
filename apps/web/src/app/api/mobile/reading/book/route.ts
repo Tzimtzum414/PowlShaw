@@ -1,3 +1,4 @@
+import { readMobileJson } from "../../../../../server/http/request-body";
 import { z } from "@powlshaw/contracts";
 import { withDevice, invalidInput } from "../../../../../server/mobile/session";
 import { WITHDRAWN_BUBBLE_PLACEHOLDER } from "../../../../../server/reading/bubbles";
@@ -15,7 +16,7 @@ const bookInput = z
 export const POST = compatibleV3("POST reading/book", legacy);
 async function legacy(request: Request) {
   return withDevice(request, async (client, userId) => {
-    const parsed = bookInput.safeParse(await request.json().catch(() => null));
+    const parsed = bookInput.safeParse(await readMobileJson(request).catch(() => null));
     if (!parsed.success) return invalidInput();
     const { bookSlug, chapterIndex } = parsed.data;
 

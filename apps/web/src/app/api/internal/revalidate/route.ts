@@ -1,3 +1,4 @@
+import { readText } from "../../../../server/http/request-body";
 import { timingSafeEqual } from "node:crypto";
 import { revalidateTag } from "next/cache";
 import { NextResponse } from "next/server";
@@ -46,7 +47,7 @@ interface RequestedTags {
 async function readRequestedTags(request: Request): Promise<RequestedTags> {
   let text = "";
   try {
-    text = await request.text();
+    text = await readText(request);
   } catch {
     return { ok: false, tags: [] };
   }

@@ -15,7 +15,10 @@ import type { ReviewEventViewDto } from "@powlshaw/contracts";
 vi.mock("server-only", () => ({}));
 vi.mock("next/server", () => ({ connection: async () => {} }));
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
-vi.mock("next/headers", () => ({ cookies: async () => new Map() }));
+vi.mock("next/headers", () => ({
+  cookies: async () => new Map(),
+  headers: async () => new Headers(),
+}));
 vi.mock("@/server/db", () => ({ getDatabase: async () => db }));
 vi.mock("@/app/(editorial)/_lib/events-data", () => ({ loadEventPublicAskbox: async () => [] }));
 vi.mock("@/lib/ui/site-copy-server", () => ({
@@ -30,7 +33,10 @@ vi.mock("@/server/auth/session", () => import("../apps/web/src/server/auth/sessi
 vi.mock("@/server/auth/management", () => import("../apps/web/src/server/auth/management"));
 vi.mock("@/lib/server/xlsx-bridge", () => import("../apps/web/src/lib/server/xlsx-bridge"));
 const webRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
-vi.doMock(webRequire.resolve("next/headers"), () => ({ cookies: async () => new Map() }));
+vi.doMock(webRequire.resolve("next/headers"), () => ({
+  cookies: async () => new Map(),
+  headers: async () => new Headers(),
+}));
 vi.doMock(webRequire.resolve("next/cache"), () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
 const { exportReaderWorkbookAction } = await vi.importActual<{
   exportReaderWorkbookAction(

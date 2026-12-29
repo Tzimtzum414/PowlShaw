@@ -1,3 +1,4 @@
+import { isPublicWorkSlug } from "../../../../../../server/works/ids";
 import { NextResponse } from "next/server";
 
 import { cacheTag } from "@powlshaw/contracts";
@@ -7,7 +8,7 @@ import {
   authenticateRequest,
 } from "../../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../../server/db";
-import { privateJsonHeaders } from "../../../../../../server/http/private-response";
+import { privateJsonHeaders, privateJson } from "../../../../../../server/http/private-response";
 import { deleteWorkComment } from "../../../../../../server/works/comments";
 import { revalidateWorkTags } from "../../../../../../server/works/write-cache";
 
@@ -34,6 +35,8 @@ export async function DELETE(
   context: { params: Promise<{ slug: string; commentId: string }> },
 ): Promise<Response> {
   const { slug, commentId } = await context.params;
+  if (!isPublicWorkSlug(slug) || !commentId || commentId.length > 128)
+    return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { token, actor, sessionExpiresAt } = await authenticateRequest(handle.client, request);
   if (actor === null) return respond({ error: "unauthorized" }, 401, null, null);

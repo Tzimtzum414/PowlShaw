@@ -8,6 +8,7 @@
  * expiry returned by the session store; a missing expiry falls back to the
  * 30-day contract.
  */
+import { readJson } from "../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { changePasswordInputSchema } from "@powlshaw/contracts";
 import { getDatabase } from "../../../../server/db";
@@ -35,7 +36,7 @@ export async function POST(request: Request): Promise<Response> {
 
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request, 16 * 1024);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

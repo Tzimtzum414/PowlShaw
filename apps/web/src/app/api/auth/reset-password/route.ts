@@ -4,6 +4,7 @@
  * Redeeming revokes every existing session for the account, so the response
  * clears both session cookies; the user signs in again with the new password.
  */
+import { readJson } from "../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { getDatabase } from "../../../../server/db";
 import { resetPassword } from "../../../../server/auth/identity";
@@ -14,7 +15,7 @@ import { privateJson, withPrivateNoStore } from "../../../../server/http/private
 export async function POST(request: Request): Promise<Response> {
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request, 16 * 1024);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

@@ -1,4 +1,3 @@
-import sharp from "sharp";
 import { isSvg, UploadValidationError } from "./validation";
 
 export const MAX_IMAGE_PIXELS = 40_000_000;
@@ -64,6 +63,7 @@ export async function processImage(bytes: Uint8Array, page = false): Promise<Pro
   if (isSvg(bytes)) {
     throw new UploadValidationError("svg_forbidden", "SVG vector images are not allowed");
   }
+  const { default: sharp } = await import("sharp");
   let metadata;
   try {
     metadata = await sharp(bytes).metadata();

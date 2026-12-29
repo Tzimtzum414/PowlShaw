@@ -7,6 +7,7 @@ export async function GET(
   context: { params: Promise<{ jobId: string }> },
 ): Promise<Response> {
   const { jobId } = await context.params;
+  if (!jobId || jobId.length > 128) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const actor = await resolveActor(handle.client, request);
   if (!actor) return privateJson({ error: "unauthorized" }, 401);

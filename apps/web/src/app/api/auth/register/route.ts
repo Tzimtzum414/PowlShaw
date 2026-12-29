@@ -5,6 +5,7 @@
  * login. `nextPath` in the body is intentionally ignored: the client decides
  * where to navigate after the 201, the server never echoes a redirect target.
  */
+import { readJson } from "../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { getDatabase } from "../../../../server/db";
 import { registerWithInvite } from "../../../../server/auth/identity";
@@ -16,7 +17,7 @@ import { privateJson, withPrivateNoStore } from "../../../../server/http/private
 export async function POST(request: Request): Promise<Response> {
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request, 16 * 1024);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

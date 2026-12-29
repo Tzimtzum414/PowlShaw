@@ -1,3 +1,4 @@
+import { burstLimit } from "../../../server/http/burst";
 import { NextResponse } from "next/server";
 import { checkHealthFromSingleton, type HealthReport } from "../../../server/health";
 import { applyPrivateNoStore } from "../../../server/proxy/internal-signature";
@@ -21,7 +22,14 @@ export function healthResponse(report: HealthReport): NextResponse {
   });
 }
 
-export async function GET(): Promise<NextResponse> {
+const limitHealth = burstLimit(60);
+export async function GET(request?: Request): Promise<NextResponse> {
+  const retry = limitHealth(request?.headers ?? new Headers());
+  if (retry) {
+    const headers = healthHeaders();
+    headers.set("retry-after", String(retry));
+    return NextResponse.json({ error: "rate_limited" }, { status: 429, headers });
+  }
   try {
     const report = await checkHealthFromSingleton();
     return healthResponse(report);

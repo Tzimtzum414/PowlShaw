@@ -121,7 +121,7 @@ export async function withDevice(
 ) {
   if (request.headers.has("cookie")) return unauthorized();
   const token = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
-  if (!token) return unauthorized();
+  if (!token || token.length > 512) return unauthorized();
   const { client } = await getDatabase();
   const actor = await getSessionActor(client, token, new Date(), "device");
   if (!actor) return unauthorized();

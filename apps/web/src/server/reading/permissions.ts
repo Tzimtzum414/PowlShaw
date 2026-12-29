@@ -3,6 +3,8 @@ import type { ReadingBookRow, ReadingChapterRow, ReadingEnrollmentRow } from "@p
 
 import type { LibsqlClient } from "../db/index.ts";
 
+export const isReadingSlug = (slug: string) => /^[a-z0-9-]{2,80}$/.test(slug);
+
 type Reader = Pick<LibsqlClient, "execute">;
 
 // Static aliases: b = book, enr = viewer enrollment, viewer = users row.

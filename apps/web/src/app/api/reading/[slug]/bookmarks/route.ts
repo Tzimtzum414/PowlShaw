@@ -1,7 +1,9 @@
+import { isReadingSlug } from "../../../../../server/reading/permissions";
+import { readJson } from "../../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../server/db";
-import { privateJsonHeaders } from "../../../../../server/http/private-response";
+import { privateJsonHeaders, privateJson } from "../../../../../server/http/private-response";
 import { listBookBookmarks, upsertBookBookmark } from "../../../../../server/reading/bookmarks";
 
 function json(body: unknown, status: number): Response {
@@ -16,6 +18,7 @@ export async function GET(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return json({ error: "unauthorized" }, 401);
@@ -29,12 +32,13 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (!actor) return json({ error: "unauthorized" }, 401);
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return json({ error: "invalid_json" }, 400);
   }

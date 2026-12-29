@@ -31,6 +31,7 @@ export function googleOAuthHeaders(): Headers {
 }
 
 const failures = {
+  unauthorized: [401, "Unauthorized"],
   gdrive_not_configured: [503, "尚未配置 Google Drive 同步服务"],
   gdrive_client_mismatch: [503, "Google Drive 授权配置不匹配，请联系管理员或改用其他云盘"],
   gdrive_secret_invalid: [503, "Google Drive 服务端凭据缺失或无效，请联系管理员或改用其他云盘"],

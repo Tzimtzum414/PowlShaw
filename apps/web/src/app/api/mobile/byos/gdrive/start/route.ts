@@ -8,6 +8,9 @@ import {
 } from "../../../../../../server/mobile/gdrive-oauth";
 
 export function GET(request: Request): Response {
+  if (request.headers.has("cookie") && request.headers.has("authorization"))
+    return googleOAuthFailure("unauthorized");
+  if (request.url.length > 8192) return googleOAuthFailure("invalid_input");
   const params = new URL(request.url).searchParams;
   const config = getGoogleOAuthConfig();
   if (!config.configured) return googleOAuthFailure("gdrive_not_configured");

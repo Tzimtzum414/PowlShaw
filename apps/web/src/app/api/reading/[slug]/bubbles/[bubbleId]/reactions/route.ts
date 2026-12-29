@@ -2,6 +2,8 @@
  * P5.3 — 〔妙批〕/〔同感〕 reaction toggle (07 §3.3). Both directions are
  * idempotent on the `uniq_bubble_reaction` key.
  */
+import { isReadingSlug } from "../../../../../../../server/reading/permissions";
+import { readJson } from "../../../../../../../server/http/request-body";
 import { toggleBubbleReactionInputSchema } from "@powlshaw/contracts";
 
 import { authenticateRequest } from "../../../../../../../server/auth/session-store";
@@ -13,14 +15,16 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ slug: string; bubbleId: string }> },
 ): Promise<Response> {
-  const { bubbleId } = await context.params;
+  const { slug, bubbleId } = await context.params;
+  if (!isReadingSlug(slug) || !bubbleId || bubbleId.length > 128)
+    return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { actor } = await authenticateRequest(handle.client, request);
   if (actor === null) return privateJson({ error: "unauthorized" }, 401);
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

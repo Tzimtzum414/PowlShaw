@@ -1,3 +1,4 @@
+import { isReadingSlug } from "../../../../../../server/reading/permissions";
 import { cacheTag } from "@powlshaw/contracts";
 import { hasGrant } from "../../../../../../server/auth/management";
 import { authenticateRequest } from "../../../../../../server/auth/session-store";
@@ -95,6 +96,7 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const auth = await authenticateReadingAdmin(request);
   if ("response" in auth) return auth.response;
   const bookId = await bookIdForSlug(auth.handle.client, slug, "upload");
@@ -127,6 +129,7 @@ export async function DELETE(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isReadingSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const auth = await authenticateReadingAdmin(request);
   if ("response" in auth) return auth.response;
   const bookId = await bookIdForSlug(auth.handle.client, slug, "delete");

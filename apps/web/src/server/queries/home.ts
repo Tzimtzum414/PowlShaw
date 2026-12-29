@@ -737,7 +737,7 @@ export async function loadHomePageData(
 /** The cover and the archive rail share event invalidation. */
 async function getHomePageDataCached(): Promise<HomePageViewDto> {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("hours");
   cacheTag("home");
   cacheTag("events-index", "public-profiles");
   const handle = await getDatabase();

@@ -1,10 +1,12 @@
+import { isPublicWorkSlug } from "../../../../../server/works/ids";
+import { readJson } from "../../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 
 import { cacheTag } from "@powlshaw/contracts";
 
 import { applySessionCookies, authenticateRequest } from "../../../../../server/auth/session-store";
 import { getDatabase } from "../../../../../server/db";
-import { privateJsonHeaders } from "../../../../../server/http/private-response";
+import { privateJsonHeaders, privateJson } from "../../../../../server/http/private-response";
 import { createWorkComment } from "../../../../../server/works/comments";
 import { revalidateWorkTags } from "../../../../../server/works/write-cache";
 
@@ -36,13 +38,14 @@ export async function POST(
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
+  if (!isPublicWorkSlug(slug)) return privateJson({ error: "not_found" }, 404);
   const handle = await getDatabase();
   const { token, actor, sessionExpiresAt } = await authenticateRequest(handle.client, request);
   if (actor === null) return respond({ error: "unauthorized" }, 401, null, null);
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return respond({ error: "invalid_json" }, 400, token, sessionExpiresAt);
   }

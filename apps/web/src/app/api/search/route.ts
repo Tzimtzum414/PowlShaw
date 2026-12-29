@@ -5,6 +5,7 @@
  * the hit groups and the `/search` listing page can never drift apart. The
  * response is the 6+1 `SearchResponseDto` (D73: no `lore` group).
  */
+import { burstLimit } from "../../../server/http/burst";
 import { SEARCH_PUBLIC_GROUPS, type SearchResponseDto } from "@powlshaw/contracts";
 import { NextResponse } from "next/server";
 
@@ -16,10 +17,14 @@ import { parseSearchFilter } from "../../../server/queries/search-directory";
 
 export const SEARCH_CACHE_CONTROL_PUBLIC = "public, s-maxage=30, stale-while-revalidate=120";
 
+const limitSearch = burstLimit(60);
 export async function GET(request: Request): Promise<Response> {
-  const handle = await getDatabase();
+  if (request.url.length > 8192) return privateJson({ error: "invalid_input" }, 400);
+  const retry = limitSearch(request.headers);
+  if (retry) return privateJson({ error: "rate_limited" }, 429, { "Retry-After": String(retry) });
   const url = new URL(request.url);
   const filter = parseSearchFilter(url.searchParams);
+  const handle = await getDatabase();
   const actor = await resolveActor(handle.client, request);
 
   const scope = url.searchParams.get("scope") === "works" ? "works" : "all";

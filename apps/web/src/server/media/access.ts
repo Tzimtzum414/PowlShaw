@@ -7,6 +7,16 @@ export type MediaDecision<Details = unknown> =
   | ({ allow: true; storageKey: string; fileName: string } & Details)
   | { allow: false; status: MediaDenialStatus; reason: string };
 
+export function isMediaSegment(value: string | null): value is string {
+  return (
+    !!value &&
+    value.length <= 255 &&
+    value !== "." &&
+    value !== ".." &&
+    !/[\\/%?#\p{Cc}]/u.test(value)
+  );
+}
+
 const DENY_NOT_FOUND = { allow: false, status: 404, reason: "not_found" } as const;
 const DENY_FORBIDDEN = { allow: false, status: 403, reason: "forbidden" } as const;
 

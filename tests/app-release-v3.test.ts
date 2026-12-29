@@ -57,7 +57,10 @@ function release(assets: ReturnType<typeof asset>[], tagName = tag) {
 
 function download(platform: string, query = "", method = "GET", range = "", name = tag) {
   const url = `${origin}/api/app/download/${name}/${platform}${query}`;
-  const request = new Request(url, { method, headers: range ? { range } : {} });
+  const request = new Request(url, {
+    method,
+    headers: { "x-real-ip": "192.0.2." + scenario, ...(range ? { range } : {}) },
+  });
   return (method === "HEAD" ? HEAD : GET)(request, {
     params: Promise.resolve({ tag: name, platform }),
   });
@@ -74,7 +77,11 @@ function binary(body: string, mime: string, status = 200, range = "") {
   });
 }
 
+// Independent scenarios must not consume one another's per-IP budget.
+let scenario = 0;
 beforeEach(() => {
+  scenario++;
+  vi.stubEnv("PS_TRUST_PROXY_IP", "1");
   resetAppReleaseCacheForTests();
   vi.stubEnv("GITHUB_TOKEN", "");
   vi.stubGlobal("fetch", upstream);
@@ -452,6 +459,45 @@ describe("download distribution", () => {
       expect(storage).toHaveBeenCalledTimes(0);
     });
   }
+
+  it("stops repeated full relays before opening another upstream body", async () => {
+    upstream.mockResolvedValueOnce(Response.json(release([asset(windows, 2)])));
+    for (let i = 0; i < 8; i++) {
+      upstream.mockResolvedValueOnce(binary("MZ", "application/x-msdownload"));
+      expect(await (await download("windows", "?relay=1")).text()).toBe("MZ");
+    }
+    const response = await download("windows", "?relay=1");
+    expect(response.status).toBe(429);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(upstream).toHaveBeenCalledTimes(9);
+    for (const range of ["bytes=0-", "bytes=0-1", "bytes=-2"]) {
+      expect((await download("windows", "?relay=1", "GET", range)).status).toBe(429);
+    }
+    expect(upstream).toHaveBeenCalledTimes(9);
+    // A real one-byte resume is still cheap. An upstream ignoring Range is not.
+    upstream.mockResolvedValueOnce(binary("Z", "application/x-msdownload", 206, "bytes 1-1/2"));
+    const resumed = await download("windows", "?relay=1", "GET", "bytes=1-");
+    expect(resumed.status).toBe(206);
+    expect(await resumed.text()).toBe("Z");
+    const full = binary("MZ", "application/x-msdownload");
+    const cancel = vi.spyOn(full.body!, "cancel");
+    upstream.mockResolvedValueOnce(full);
+    expect((await download("windows", "?relay=1", "GET", "bytes=1-")).status).toBe(429);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("charges large open-ended, closed and suffix ranges against the relay budget", async () => {
+    upstream.mockResolvedValueOnce(Response.json(release([asset(windows, relayLimit)])));
+    for (let i = 0; i < 8; i++) {
+      upstream.mockResolvedValueOnce(binary("MZ", "application/x-msdownload"));
+      expect(await (await download("windows", "?relay=1")).text()).toBe("MZ");
+    }
+    for (const range of ["bytes=1-", "bytes=1-1048577", "bytes=-1048577"]) {
+      expect((await download("windows", "?relay=1", "GET", range)).status).toBe(429);
+    }
+    expect(upstream).toHaveBeenCalledTimes(9);
+  });
 
   it("redirects large GET and HEAD requests without contacting R2", async () => {
     const file = asset(windows, mirrorLimit + 1);

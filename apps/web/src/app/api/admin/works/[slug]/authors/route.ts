@@ -5,6 +5,7 @@
  *   - { action: "rename_unclaimed", creditId, displayName }
  *   - { action: "assign_user", creditId, targetUserId, penName? }
  */
+import { readJson } from "../../../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { hasGrant } from "../../../../../../server/auth/management";
 import {
@@ -13,7 +14,7 @@ import {
 } from "../../../../../../server/auth/session-store";
 import { privateJsonHeaders } from "../../../../../../server/http/private-response";
 import { getDatabase } from "../../../../../../server/db";
-import { isUlidLike } from "../../../../../../server/works/ids";
+import { isPublicWorkSlug } from "../../../../../../server/works/ids";
 import { tryDecodeURIComponent } from "../../../../../../server/http/percent-decode";
 import {
   adminAssignWorkAuthor,
@@ -48,16 +49,14 @@ export async function POST(
 ): Promise<Response> {
   const rawSlug = (await context.params).slug;
   const slug = tryDecodeURIComponent(rawSlug);
+  if (!slug || !isPublicWorkSlug(slug)) return respond({ error: "invalid_input" }, 400, null, null);
   const handle = await getDatabase();
   const { token, actor, sessionExpiresAt } = await authenticateRequest(handle.client, request);
   if (actor === null) return respond({ error: "unauthorized" }, 401, null, null);
-  if (slug === null || isUlidLike(slug)) {
-    return respond({ error: "invalid_input" }, 400, token, sessionExpiresAt);
-  }
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return respond({ error: "invalid_json" }, 400, token, sessionExpiresAt);
   }

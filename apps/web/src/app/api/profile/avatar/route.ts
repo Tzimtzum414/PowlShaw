@@ -5,6 +5,7 @@
  * rejects extra frames and unsafe dimensions, strips metadata and stores only a
  * 512×512 WebP and two smaller variants under a random key in the private media bucket.
  */
+import { readForm, PayloadTooLarge } from "../../../../server/http/request-body";
 import {
   AccountAvatarValidationError,
   MAX_AVATAR_BYTES,
@@ -43,8 +44,9 @@ export async function POST(request: Request): Promise<Response> {
 
   let form: FormData;
   try {
-    form = await request.formData();
-  } catch {
+    form = await readForm(request, MAX_AVATAR_BYTES + MULTIPART_OVERHEAD);
+  } catch (error) {
+    if (error instanceof PayloadTooLarge) return privateJson({ error: "avatar_too_large" }, 413);
     return privateJson({ error: "invalid_multipart" }, 400);
   }
   const expectedVersion = parseExpectedVersion(form.get("expectedVersion"));

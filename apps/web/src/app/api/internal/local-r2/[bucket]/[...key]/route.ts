@@ -1,3 +1,4 @@
+import { readBytes } from "../../../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { localStorageAllowed } from "../../../../../../server/storage";
 import { tryDecodePathSegments } from "../../../../../../server/http/percent-decode";
@@ -91,11 +92,9 @@ export async function PUT(request: Request, context: RouteContext): Promise<Resp
   });
   if (!verified.ok) return NextResponse.json({ error: verified.reason }, { status: 403 });
 
-  const body = new Uint8Array(await request.arrayBuffer());
+  const body = await readBytes(request, MAX_LOCAL_PUT_BYTES).catch(() => null);
+  if (!body) return NextResponse.json({ error: "too_large" }, { status: 413 });
   if (body.byteLength === 0) return NextResponse.json({ error: "empty_body" }, { status: 400 });
-  if (body.byteLength > MAX_LOCAL_PUT_BYTES) {
-    return NextResponse.json({ error: "too_large" }, { status: 413 });
-  }
   const headerLength = request.headers.get("content-length");
   if (headerLength !== null && Number(headerLength) !== body.byteLength) {
     return NextResponse.json({ error: "length_mismatch" }, { status: 400 });

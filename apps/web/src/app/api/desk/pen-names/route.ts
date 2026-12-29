@@ -1,3 +1,4 @@
+import { readJson } from "../../../../server/http/request-body";
 import { getDatabase } from "../../../../server/db";
 import { privateJson } from "../../../../server/http/private-response";
 import { authenticateRequest } from "../../../../server/auth/session-store";
@@ -22,7 +23,7 @@ export async function POST(request: Request) {
       { "retry-after": String(limited.retryAfterSeconds) },
     );
   }
-  const data: unknown = await request.json().catch(() => null);
+  const data: unknown = await readJson(request).catch(() => null);
   const result = await editPenNames(client, actor.id, data);
   return result.ok ? privateJson(result) : privateJson({ error: result.error }, result.status);
 }

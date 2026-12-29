@@ -1,4 +1,5 @@
 /** P5.4 — rotate an account or owned-author RSS token; plaintext is returned once. */
+import { readText } from "../../../../../server/http/request-body";
 import { authenticateRequest } from "../../../../../server/auth/session-store";
 import { enforceNamedAction } from "../../../../../server/auth/rate-limit";
 import { getDatabase } from "../../../../../server/db";
@@ -25,7 +26,8 @@ export async function POST(request: Request): Promise<Response> {
       { "retry-after": String(limited.retryAfterSeconds) },
     );
   }
-  const raw = await request.text();
+  const raw = await readText(request).catch(() => null);
+  if (raw === null) return privateJson({ error: "invalid_input" }, 400);
   let body: unknown = {};
   if (raw.trim().length > 0) {
     try {

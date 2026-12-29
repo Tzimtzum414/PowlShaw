@@ -4,7 +4,7 @@ const SAFE_SLUG = /^[a-z0-9_-]{2,120}$/;
 
 /** `/authors/:slug/feed.xml` rewrite target; unknown or malformed slug → 404. */
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ slug: string }> },
 ): Promise<Response> {
   const { slug } = await context.params;
@@ -19,5 +19,5 @@ export async function GET(
       },
     });
   }
-  return rssResponse(xml);
+  return rssResponse(xml, 200, request);
 }

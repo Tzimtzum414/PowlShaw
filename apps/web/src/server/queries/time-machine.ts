@@ -1211,7 +1211,7 @@ export async function loadPastHomeFeed(
   readonly query: string;
 }> {
   const snapshot = await loadPastSnapshot(client);
-  const query = (options.query ?? "").trim();
+  const query = (options.query ?? "").trim().slice(0, 200);
   let items = snapshot.orderedPosts.map((item) => item.summary);
   if (query.length > 0) {
     const matchedIds = await searchPublishedWorkIds(client, query);
@@ -1469,7 +1469,7 @@ function deserializePastSnapshot(serialized: SerializedPastSnapshot): PastSnapsh
 /** Shared Flight-safe cached snapshot reused across all `/past/**` routes. */
 async function loadPastSnapshotCached(): Promise<SerializedPastSnapshot> {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("days");
   cacheTag(
     CACHE_TAGS.home(),
     CACHE_TAGS.eventsIndex(),
@@ -1488,7 +1488,7 @@ export async function getPastSidebar(): Promise<PastSidebarData> {
 
 export async function getPastHomeFeed(page = 1, query = "") {
   await connection();
-  const trimmed = query.trim();
+  const trimmed = query.trim().slice(0, 200);
   const snapshot = await loadPastSnapshotCached();
   let items = snapshot.orderedPosts.map((item) => item.summary);
   if (trimmed.length > 0) {
@@ -1508,7 +1508,7 @@ async function getPastCategoryArchiveCached(
   page: number,
 ): Promise<{ readonly sidebar: PastSidebarData; readonly view: PastCategoryView | null }> {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("days");
   cacheTag(
     CACHE_TAGS.home(),
     CACHE_TAGS.eventsIndex(),
@@ -1527,7 +1527,7 @@ export async function getPastCategoryArchive(segments: readonly string[], page =
 
 async function getPastMonthlyArchiveCached(year: number, month: number, page: number) {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("days");
   cacheTag(
     CACHE_TAGS.home(),
     CACHE_TAGS.eventsIndex(),
@@ -1546,7 +1546,7 @@ export async function getPastMonthlyArchive(year: number, month: number, page = 
 
 async function getPastPostDetailCached(slug: string, chapterSlug?: string) {
   "use cache";
-  cacheLife("minutes");
+  cacheLife("days");
   const tags: string[] = [
     CACHE_TAGS.home(),
     CACHE_TAGS.eventsIndex(),

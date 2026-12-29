@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { cacheTag } from "@powlshaw/contracts";
-import sharp from "sharp";
 import type { LibsqlClient } from "../../../../../packages/db/src/client";
 import { withWriteTransaction } from "../auth/identity";
 import { mergePendingTagsInTransaction } from "../cache/pending-tags";
@@ -171,6 +170,7 @@ export async function prepareReadingCover(rawBytes: Uint8Array): Promise<Uint8Ar
   if (rawBytes.byteLength > MAX_READING_COVER_BYTES) {
     throw new ReadingCoverValidationError("cover file exceeds 8 MiB", 413);
   }
+  const { default: sharp } = await import("sharp");
   let metadata;
   try {
     metadata = await sharp(rawBytes).metadata();

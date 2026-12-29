@@ -5,6 +5,7 @@
  * only maps `rate_limited` to a 429 with `Retry-After`. Every failure path is
  * cookie-free so a captured response can never mint a session.
  */
+import { readJson } from "../../../../server/http/request-body";
 import { NextResponse } from "next/server";
 import { getDatabase } from "../../../../server/db";
 import { login } from "../../../../server/auth/identity";
@@ -16,7 +17,7 @@ import { privateJson, withPrivateNoStore } from "../../../../server/http/private
 export async function POST(request: Request): Promise<Response> {
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request, 16 * 1024);
   } catch {
     return privateJson({ error: "invalid_json" }, 400);
   }

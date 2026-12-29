@@ -3,7 +3,12 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import type { ReviewEntryViewDto, ReviewWorkGroupDto, SiteCopyCatalog } from "@powlshaw/contracts";
+import type {
+  ReviewEntryViewDto,
+  ReviewMatrixRowDto,
+  ReviewWorkGroupDto,
+  SiteCopyCatalog,
+} from "@powlshaw/contracts";
 import type { ReviewEventPageBundle } from "@/app/(editorial)/reviews/_data";
 import { loadMoreReviewGroupsAction } from "@/app/(editorial)/reviews/[eventSlug]/actions";
 import { WashiAskbox } from "@/components/askbox/WashiAskbox";
@@ -59,6 +64,7 @@ export function ReviewWorkspaceClient({
   const isDesktop = useSyncExternalStore(subscribeDesktop, getDesktopSnapshot, () => true);
 
   const [extraGroups, setExtraGroups] = useState<readonly ReviewWorkGroupDto[]>([]);
+  const [extraRows, setExtraRows] = useState<readonly ReviewMatrixRowDto[]>([]);
   const [totalWorksOverride, setTotalWorksOverride] = useState<number | null>(null);
   const [hasMoreOverride, setHasMoreOverride] = useState<boolean | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -107,10 +113,26 @@ export function ReviewWorkspaceClient({
       (group) => group.work.kind === "work" && group.work.workSlug === initialWorkSlug,
     ) &&
     !(pinnedSelectable?.work.kind === "work");
-  const reviewedWorkSlugs = useMemo(
-    () => Array.from(new Set([...initialBundle.viewerReviewedWorkSlugs, ...localReviewedSlugs])),
-    [initialBundle.viewerReviewedWorkSlugs, localReviewedSlugs],
-  );
+  const matrixRows = useMemo(() => {
+    if (!extraRows.length) return view.matrixRows;
+    const rows = new Map(view.matrixRows.map((row) => [row.rowKey, row]));
+    for (const row of extraRows) {
+      if (!rows.has(row.rowKey)) rows.set(row.rowKey, row);
+    }
+    return Array.from(rows.values());
+  }, [view.matrixRows, extraRows]);
+  const reviewedWorkSlugs = useMemo(() => {
+    const slugs = new Set([...initialBundle.viewerReviewedWorkSlugs, ...localReviewedSlugs]);
+    const authored = new Set(view.viewerState?.myAuthoredReviewRefs);
+    if (authored.size) {
+      for (const group of extraGroups) {
+        if (group.work.kind === "work" && group.reviews.some((r) => authored.has(r.reviewRef))) {
+          slugs.add(group.work.workSlug);
+        }
+      }
+    }
+    return Array.from(slugs);
+  }, [initialBundle.viewerReviewedWorkSlugs, localReviewedSlugs, view.viewerState, extraGroups]);
 
   const activeTrack = view.tracks.find((t) => t.slug === view.activeTrackSlug) ?? view.tracks[0];
   const isTeaRoomTrack = Boolean(activeTrack?.isTeaRoom);
@@ -167,6 +189,7 @@ export function ReviewWorkspaceClient({
           }
           return merged;
         });
+        setExtraRows((prev) => [...prev, ...res.data.matrixRows]);
         setTotalWorksOverride(res.data.totalWorks);
         setHasMoreOverride(res.data.hasMore);
       }
@@ -379,7 +402,7 @@ export function ReviewWorkspaceClient({
           enablePassTicket={view.enablePassTicket}
           workGroups={workGroups}
           pinnedGroup={pinnedSelectable}
-          matrixRows={view.matrixRows}
+          matrixRows={matrixRows}
           teaRoomReviews={view.teaRoomReviews}
           totalWorksInTrack={totalWorksInTrack}
           hasMoreGroups={hasMoreGroups}
