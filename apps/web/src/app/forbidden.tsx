@@ -1,6 +1,6 @@
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { BrandMark } from "@/components/primitives/BrandMark";
 import { TowerPlate } from "@/components/primitives/TowerPlate";
 import { ArictiaButton } from "@/components/primitives/ArictiaButton";

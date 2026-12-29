@@ -172,14 +172,17 @@ export async function listAskboxWorkCatalog(
     db.execute({
       sql: `SELECT e.slug, e.title, e.category, e.edition_number, e.round_code,
                    p.title AS parent_title,
-                   (SELECT COUNT(DISTINCT es.work_id)
-                      FROM event_submissions es
-                      JOIN works w ON w.id = es.work_id
-                     WHERE es.event_id = e.id
-                       AND es.advancement_status <> 'withdrawn'
-                       AND w.visibility IN (${visList})) AS work_count
+                   COALESCE(wc.work_count, 0) AS work_count
               FROM events e
               LEFT JOIN events p ON p.id = e.parent_event_id AND p.taken_down_at IS NULL
+              LEFT JOIN (
+                SELECT es.event_id, COUNT(DISTINCT es.work_id) AS work_count
+                  FROM event_submissions es
+                  JOIN works w ON w.id = es.work_id
+                 WHERE es.advancement_status <> 'withdrawn'
+                   AND w.visibility IN (${visList})
+                 GROUP BY es.event_id
+              ) wc ON wc.event_id = e.id
              WHERE e.taken_down_at IS NULL
              ORDER BY
                CASE WHEN e.category = 'powlshaw_main' THEN 0 ELSE 1 END ASC,

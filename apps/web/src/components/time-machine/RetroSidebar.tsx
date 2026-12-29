@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { getResolvedExtraCopyCached } from "@/lib/ui/site-copy-server";
 import type { PastCategoryNode, PastSidebarData } from "@/server/queries/time-machine";
 

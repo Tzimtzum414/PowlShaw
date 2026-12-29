@@ -2,7 +2,7 @@
 import { excerptDate } from "@powlshaw/reader-core";
 
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { RoomHeading } from "@/components/editorial/RoomHeading";
 import { EmptyState, Icon, PaperButton, StatusNotice } from "@/components/primitives";
 import { DayNightToggle } from "@/components/primitives/DayNightToggle";

@@ -1,7 +1,7 @@
 "use client";
 
 import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { THEME_STORAGE_KEY } from "@powlshaw/contracts";
 import { AppUpdateDialog } from "@/components/editorial/AppUpdateDialog";

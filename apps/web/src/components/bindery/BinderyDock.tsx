@@ -2,7 +2,7 @@
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useEffect, useState, type ChangeEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { fetchAnthologyBundleAction } from "@/app/(editorial)/search/actions";
 import { Icon, PaperButton, PaperDialog, StatusNotice } from "@/components/primitives";
 import { formatSiteCopy } from "@/config/site-copy";

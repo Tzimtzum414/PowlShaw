@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useSyncExternalStore, type KeyboardEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { CycleWheelItem, CycleWheelProps } from "./CycleWheel";
 
 export interface EditionStripProps {

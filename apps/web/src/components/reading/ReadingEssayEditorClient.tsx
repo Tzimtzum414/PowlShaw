@@ -3,7 +3,7 @@
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { countNetWords, READING_ESSAY_MAX_PUBLIC_QUOTE_WORDS } from "@powlshaw/contracts";
 import {

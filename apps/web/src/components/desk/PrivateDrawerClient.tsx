@@ -2,7 +2,7 @@
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useMemo, useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { boxHref } from "@/components/askbox/box-route";
 import { DeskAdminShell } from "@/components/desk/DeskAdminShell";
 import {

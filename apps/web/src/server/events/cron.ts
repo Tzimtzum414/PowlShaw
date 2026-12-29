@@ -24,13 +24,39 @@ export interface EventsTickResult {
   readonly cacheTags: readonly CacheTag[];
 }
 
-interface TickRow {
-  readonly id: string;
-  readonly slug: string;
-  readonly title: string;
+interface DeadlineRow {
   readonly writing_deadline_at: string | null;
   readonly review_deadline_at: string | null;
   readonly cron_notified_flags: number;
+}
+
+interface TickRow extends DeadlineRow {
+  readonly id: string;
+  readonly slug: string;
+  readonly title: string;
+}
+
+const PENDING_DEADLINES = `taken_down_at IS NULL AND status <> 'archived' AND (
+  (writing_deadline_at IS NOT NULL AND (cron_notified_flags & 1) = 0) OR
+  (review_deadline_at IS NOT NULL AND (cron_notified_flags & 2) = 0)
+)`;
+
+function dueReminders(event: DeadlineRow, now: Date): number {
+  const flags = numberValue(event.cron_notified_flags);
+  let due = 0;
+  if (
+    (flags & CRON_NOTIFIED_WRITING_REMINDER) === 0 &&
+    eventDeadlineReached(event.writing_deadline_at, now)
+  ) {
+    due |= CRON_NOTIFIED_WRITING_REMINDER;
+  }
+  if (
+    (flags & CRON_NOTIFIED_REVIEW_REMINDER) === 0 &&
+    eventDeadlineReached(event.review_deadline_at, now)
+  ) {
+    due |= CRON_NOTIFIED_REVIEW_REMINDER;
+  }
+  return due;
 }
 
 function numberValue(value: unknown): number {
@@ -177,6 +203,29 @@ export async function runEventsTick(
   const nowIso = now.toISOString();
   const reindexLimit = Math.max(1, Math.min(options.reindexLimit ?? 50, 500));
 
+  // Check the reindex queue even when no events have outstanding deadlines.
+  const probe = await client.execute({
+    sql: `SELECT id, writing_deadline_at, review_deadline_at, cron_notified_flags, 0 AS stale
+            FROM events WHERE ${PENDING_DEADLINES}
+          UNION ALL
+          SELECT NULL, NULL, NULL, 0, 1
+           WHERE EXISTS (SELECT 1 FROM works WHERE needs_search_reindex = 1)`,
+  });
+  const hasWork = probe.rows.some(
+    (row) =>
+      numberValue(row["stale"]) === 1 || dueReminders(row as unknown as DeadlineRow, now) !== 0,
+  );
+  if (!hasWork) {
+    return {
+      ok: true,
+      writingReminders: 0,
+      reviewReminders: 0,
+      releasedSealedWorks: 0,
+      reindexedWorks: 0,
+      cacheTags: [],
+    };
+  }
+
   const outcome = await withWriteTransaction(client, async (tx) => {
     const tags: string[] = [];
     let writingReminders = 0;
@@ -185,55 +234,44 @@ export async function runEventsTick(
     const events = await tx.execute({
       sql: `SELECT id, slug, title, writing_deadline_at, review_deadline_at, cron_notified_flags
               FROM events
-             WHERE taken_down_at IS NULL AND status <> 'archived' AND (
-               (writing_deadline_at IS NOT NULL AND (cron_notified_flags & 1) = 0) OR
-               (review_deadline_at IS NOT NULL AND (cron_notified_flags & 2) = 0)
-             )
+             WHERE ${PENDING_DEADLINES}
              ORDER BY sort_order ASC, created_at ASC`,
     });
     for (const raw of events.rows) {
       const event = raw as unknown as TickRow;
-      const flags = numberValue(event.cron_notified_flags);
-      let nextFlags = flags;
-
-      if (
-        eventDeadlineReached(event.writing_deadline_at, now) &&
-        (flags & CRON_NOTIFIED_WRITING_REMINDER) === 0
-      ) {
-        nextFlags |= CRON_NOTIFIED_WRITING_REMINDER;
+      const due = dueReminders(event, now);
+      if (due === 0) continue;
+      if (due & CRON_NOTIFIED_WRITING_REMINDER) {
         await sendDeadlineReminder(tx, event, "writing", nowIso);
         writingReminders += 1;
         tags.push(cacheTag.event(event.slug));
       }
 
-      if (
-        eventDeadlineReached(event.review_deadline_at, now) &&
-        (flags & CRON_NOTIFIED_REVIEW_REMINDER) === 0
-      ) {
-        nextFlags |= CRON_NOTIFIED_REVIEW_REMINDER;
+      if (due & CRON_NOTIFIED_REVIEW_REMINDER) {
         await sendDeadlineReminder(tx, event, "review", nowIso);
         reviewReminders += 1;
         tags.push(cacheTag.event(event.slug));
       }
 
-      if (nextFlags !== flags) {
-        await tx.execute({
-          sql: "UPDATE events SET cron_notified_flags = ? WHERE id = ?",
-          args: [nextFlags, event.id],
-        });
-      }
+      await tx.execute({
+        sql: "UPDATE events SET cron_notified_flags = ? WHERE id = ?",
+        args: [numberValue(event.cron_notified_flags) | due, event.id],
+      });
     }
 
     const reindex = await reindexPendingWorksInTransaction(tx, nowIso, reindexLimit);
     tags.push(...reindex.cacheTags);
 
-    const merge = await mergePendingTagsInTransaction(tx, [...new Set(tags)], now);
+    const cacheTags =
+      tags.length === 0
+        ? []
+        : (await mergePendingTagsInTransaction(tx, [...new Set(tags)], now)).requested;
     return {
       writingReminders,
       reviewReminders,
       releasedSealedWorks: 0,
       reindexedWorks: reindex.reindexedWorks,
-      cacheTags: merge.requested,
+      cacheTags,
     };
   });
 

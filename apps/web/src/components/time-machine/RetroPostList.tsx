@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { RouteHeadingFocus } from "@/components/primitives/RouteHeadingFocus";
 import { getResolvedExtraCopyCached } from "@/lib/ui/site-copy-server";
 import type { PastCategoryRef, PastPaginatedFeed } from "@/server/queries/time-machine";

@@ -341,12 +341,30 @@ async function loadEventVolume(
   return { volume, isBlindImmediate: false };
 }
 
+async function loadEventPublicAskboxCached(eventSlug: string) {
+  "use cache";
+  cacheLife("hours");
+  try {
+    cacheTag(
+      CACHE_TAGS.event(eventSlug),
+      CACHE_TAGS.eventsIndex(),
+      CACHE_TAGS.publicProfiles(),
+      CACHE_TAGS.home(),
+    );
+  } catch {
+    cacheTag(CACHE_TAGS.eventsIndex(), CACHE_TAGS.publicProfiles(), CACHE_TAGS.home());
+  }
+  const { client } = await getDatabase();
+  return listEventAskboxPublicItems(client, eventSlug, "guest");
+}
+
 export async function loadEventPublicAskbox(
-  client: Awaited<ReturnType<typeof getDatabase>>["client"],
+  client: Awaited<ReturnType<typeof getDatabase>>["client"] | null,
   eventSlug: string,
   audience: "guest" | "member",
 ): Promise<readonly EventPublicAskboxEntry[]> {
-  return listEventAskboxPublicItems(client, eventSlug, audience);
+  if (client === null && audience === "guest") return loadEventPublicAskboxCached(eventSlug);
+  return listEventAskboxPublicItems(client ?? (await getDatabase()).client, eventSlug, audience);
 }
 
 /** Archived friendship runs are folded into the main edition wheel. */
@@ -422,14 +440,15 @@ async function assembleVolumePageBundle(options: {
   readonly wheelItems: readonly CycleWheelItem[];
   readonly activeWheelId: string;
 }): Promise<EventVolumePageBundle | null> {
-  const [actor, handle] = await Promise.all([getOptionalServerActor(), getDatabase()]);
+  const actor = await getOptionalServerActor();
+  const client = actor === null ? null : (await getDatabase()).client;
   const eventSlug = options.targetEntry.slug;
   // Either party can withdraw an answer. Do not include it in the cached event volume.
   const [{ volume, isBlindImmediate }, askboxItems] = await Promise.all([
-    actor
-      ? loadEventVolume(handle.client, eventSlug, "member")
-      : loadPublicEventVolumeCached(eventSlug),
-    loadEventPublicAskbox(handle.client, eventSlug, actor ? "member" : "guest"),
+    client === null
+      ? loadPublicEventVolumeCached(eventSlug)
+      : loadEventVolume(client, eventSlug, "member"),
+    loadEventPublicAskbox(client, eventSlug, actor === null ? "guest" : "member"),
   ]);
   if (!volume) return null;
 

@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { findHistoricalPenNamesAction } from "@/app/(editorial)/desk/editor/actions";
 import type { StudioInitialData } from "@/app/(editorial)/desk/_data";

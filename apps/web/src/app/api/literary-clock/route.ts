@@ -17,6 +17,7 @@ import {
 } from "../../../server/queries/literary-clock";
 
 export const CLOCK_CACHE_CONTROL = "public, s-maxage=60, stale-while-revalidate=300";
+const FIXED_CLOCK_CDN_CONTROL = "public, s-maxage=1800, stale-while-revalidate=3600";
 
 export async function GET(request: Request): Promise<Response> {
   // Public GET only. Keep the dual-credential rejection when skipping the page proxy.
@@ -35,11 +36,16 @@ export async function GET(request: Request): Promise<Response> {
   }
 
   let quotes: readonly LiteraryClockQuoteDto[];
+  const headers = new Headers({ "Cache-Control": CLOCK_CACHE_CONTROL });
   try {
     const catalog = await getPublishedClockCatalog();
     quotes = await loadLiteraryClock(null, hhmm, catalog);
+    if (hhmm !== null) {
+      headers.set("CDN-Cache-Control", FIXED_CLOCK_CDN_CONTROL);
+      headers.set("Vercel-CDN-Cache-Control", FIXED_CLOCK_CDN_CONTROL);
+    }
   } catch {
     quotes = staticFallbackQuotes(hhmm ?? formatShanghaiClock(new Date()));
   }
-  return NextResponse.json({ quotes }, { headers: { "Cache-Control": CLOCK_CACHE_CONTROL } });
+  return NextResponse.json({ quotes }, { headers });
 }

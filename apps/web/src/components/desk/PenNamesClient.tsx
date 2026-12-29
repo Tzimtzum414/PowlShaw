@@ -1,6 +1,6 @@
 "use client";
 import { useState, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import type { PenList } from "@/server/works/pen-names";
 import { useExtraCopy } from "@/lib/ui/site-copy-context";

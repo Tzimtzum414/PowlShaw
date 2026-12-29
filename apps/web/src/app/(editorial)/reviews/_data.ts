@@ -228,13 +228,13 @@ export async function loadReviewEventPageBundle(options: {
   readonly actor: { readonly id: string; readonly role: "member" | "curator" | "admin" } | null;
 }): Promise<ReviewEventPageBundle | null> {
   await connection();
-  const handle = await getDatabase();
-  const client = handle.client;
+  const member =
+    options.actor === null ? null : { actor: options.actor, client: (await getDatabase()).client };
 
-  const view = options.actor
-    ? await getReviewEventView(client, {
+  const view = member
+    ? await getReviewEventView(member.client, {
         eventSlug: options.eventSlug,
-        actorId: options.actor.id,
+        actorId: member.actor.id,
         page: { offset: 0, limit: REVIEWS_PAGE_BATCH_SIZE },
         ...(options.trackSlug ? { trackSlug: options.trackSlug } : {}),
       })
@@ -246,12 +246,14 @@ export async function loadReviewEventPageBundle(options: {
   const hasMoreGroups = totalWorksInTrack > view.workGroups.length;
   const { initialWorkSlug } = options;
   const [planner, askboxItems, viewerAux, pinned] = await Promise.all([
-    options.actor ? canPlanEvents(client, options.actor.id) : false,
-    loadEventPublicAskbox(client, options.eventSlug, options.actor ? "member" : "guest"),
-    options.actor
-      ? client.execute({
+    member ? canPlanEvents(member.client, member.actor.id) : false,
+    member
+      ? loadEventPublicAskbox(member.client, options.eventSlug, "member")
+      : loadEventPublicAskbox(null, options.eventSlug, "guest"),
+    member
+      ? member.client.execute({
           sql: "SELECT slug, display_name FROM authors WHERE claimed_by_user_id = ? ORDER BY created_at ASC",
-          args: [options.actor.id],
+          args: [member.actor.id],
         })
       : null,
     hasMoreGroups &&

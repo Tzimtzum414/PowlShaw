@@ -1,6 +1,6 @@
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import type { Metadata } from "next";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { notFound, redirect } from "next/navigation";
 import { loadCurrentPeriodPage } from "@/app/(editorial)/_lib/events-data";
 import { EventVolumeClient } from "@/components/events/EventVolumeClient";

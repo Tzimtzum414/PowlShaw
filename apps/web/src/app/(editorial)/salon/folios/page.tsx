@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { cacheLife, cacheTag } from "next/cache";
+import { CACHE_TAGS } from "@powlshaw/contracts";
 import { getDatabase } from "@/server/db";
 import { folioCollectionPreview } from "@/server/salon/collections";
 import { connection } from "next/server";
@@ -10,6 +12,20 @@ import { getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 export const instant = false;
 
 const FOLIOS_COLLECTIONS_PREVIEW_LIMIT = 4;
+
+async function getPublicFolioCollectionPreviewCached(limit: number) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(
+    CACHE_TAGS.salon(),
+    CACHE_TAGS.salon("folios"),
+    CACHE_TAGS.salon("threads"),
+    CACHE_TAGS.publicProfiles(),
+    CACHE_TAGS.home(),
+  );
+  const { client } = await getDatabase();
+  return folioCollectionPreview(client, false, limit);
+}
 
 export async function generateMetadata(): Promise<Metadata> {
   const copy = await getResolvedSiteCopyCached();
@@ -52,12 +68,14 @@ async function SalonFoliosStream({ searchParams }: Readonly<SalonFoliosPageProps
     cursor: firstParam(sp.cursor),
   };
   const { view, query, viewer } = await loadSalonFoliosPageData(raw);
-  const { client } = await getDatabase();
-  const { items: collections, total: totalCollections } = await folioCollectionPreview(
-    client,
-    Boolean(viewer.actor),
-    FOLIOS_COLLECTIONS_PREVIEW_LIMIT,
-  );
+  const { items: collections, total: totalCollections } =
+    viewer.actor === null
+      ? await getPublicFolioCollectionPreviewCached(FOLIOS_COLLECTIONS_PREVIEW_LIMIT)
+      : await folioCollectionPreview(
+          (await getDatabase()).client,
+          true,
+          FOLIOS_COLLECTIONS_PREVIEW_LIMIT,
+        );
   return (
     <SalonFoliosBoard
       collections={collections}

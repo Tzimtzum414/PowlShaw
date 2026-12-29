@@ -3,7 +3,7 @@
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import type { SiteCopyCatalog } from "@powlshaw/contracts";
 import { useEffect, useRef, useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { normalizeSafeNextPath, type InboxPageViewDto } from "@powlshaw/contracts";
 import { DeskAdminShell } from "@/components/desk/DeskAdminShell";
 import {

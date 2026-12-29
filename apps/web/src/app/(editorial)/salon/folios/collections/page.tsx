@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import Form from "next/form";
 import { connection } from "next/server";
 import { getDatabase } from "@/server/db";

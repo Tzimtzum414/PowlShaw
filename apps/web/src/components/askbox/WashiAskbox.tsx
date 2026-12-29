@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { boxHref } from "@/components/askbox/box-route";
 import type { AskboxItemDto, PublicAccountBadgeDto } from "@powlshaw/contracts";
 import { PublicSignature } from "@/components/editorial/PublicSignature";

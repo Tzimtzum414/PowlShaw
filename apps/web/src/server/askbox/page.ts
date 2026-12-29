@@ -188,29 +188,47 @@ async function letters(db: Reader, actor: string | null, input: BoxQuery, owner?
   return { groups: [...groups.values()].slice(0, PER_PAGE), more: groups.size > PER_PAGE };
 }
 
+export function askboxFinderDirectory(input: BoxQuery) {
+  if (input.work || input.profile || input.ref) return null;
+  if (input.tab === "received" || input.tab === "sent") {
+    return null;
+  }
+  if (input.mode !== "person") return "works";
+  return input.event ? null : "people";
+}
+
+interface AskboxPrefetch {
+  readonly peopleDirectory?: Awaited<ReturnType<typeof listAskboxPeople>>;
+  readonly penDirectory?: Awaited<ReturnType<typeof listAskboxPens>>;
+  readonly workCatalog?: Awaited<ReturnType<typeof listAskboxWorkCatalog>>;
+}
+
 export async function loadAskboxPage(
   client: LibsqlClient,
   actorId: string | null,
   input: BoxQuery,
+  prefetched?: AskboxPrefetch,
 ): Promise<BoxPage> {
   const self = actorId ? await account(client, actorId) : null;
   const actor = self?.id ?? null;
-  const onFinderScreen =
-    !input.work && !input.profile && !input.ref && input.tab !== "received" && input.tab !== "sent";
-  const loadPeopleDropdown = onFinderScreen && input.mode === "person" && !input.event;
-  const loadWorkCatalog = onFinderScreen && input.mode !== "person";
+  const directory = askboxFinderDirectory(input);
+  const guest = actorId === null ? prefetched : undefined;
   const [profile, event, pending, bylines, peopleDirectory, penDirectory, rawWorkCatalog] =
     await Promise.all([
       input.profile ? account(client, actor, input.profile) : null,
       input.event ? eventTarget(client, input.event) : null,
       actor ? pendingCount(client, actor) : 0,
       actor ? pens(client, actor) : [],
-      loadPeopleDropdown ? listAskboxPeople(client, actor) : undefined,
-      loadPeopleDropdown ? listAskboxPens(client, actor) : undefined,
-      loadWorkCatalog ? listAskboxWorkCatalog(client, actor) : undefined,
+      directory === "people"
+        ? (guest?.peopleDirectory ?? listAskboxPeople(client, actor))
+        : undefined,
+      directory === "people" ? (guest?.penDirectory ?? listAskboxPens(client, actor)) : undefined,
+      directory === "works"
+        ? (guest?.workCatalog ?? listAskboxWorkCatalog(client, actor))
+        : undefined,
     ]);
   const preloadedWorks =
-    loadWorkCatalog && event
+    directory === "works" && event
       ? await listAskboxWorksByScope(client, actor, { kind: "event", eventSlug: event.slug })
       : undefined;
   const workCatalog = rawWorkCatalog

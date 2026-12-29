@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import {
   countNetWords,
   REVIEW_DISPLAY_NAME_MAX_LENGTH,

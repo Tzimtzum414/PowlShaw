@@ -20,7 +20,7 @@ import {
   type CSSProperties,
   type DragEvent,
 } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { EditorContent, getHTMLFromFragment, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";

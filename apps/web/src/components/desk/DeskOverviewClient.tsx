@@ -3,7 +3,7 @@
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import type { SiteCopyCatalog } from "@powlshaw/contracts";
 import { useState, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { boxHref } from "@/components/askbox/box-route";
 import { useRouter } from "next/navigation";
 import type { WorkVisibility } from "@powlshaw/contracts";

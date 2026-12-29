@@ -8,7 +8,7 @@
  * - Single primary CTA: `<ArictiaButton tone="zone">` ("保存全部修改").
  */
 import { useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import {
   COPY_OVERRIDE_KEYS,

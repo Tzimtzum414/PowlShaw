@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { PaperSchemePopover } from "@/components/primitives/PaperSchemePopover";
 import { RouteHeadingFocus } from "@/components/primitives/RouteHeadingFocus";
 import { ProseExcerptShareWrapper } from "@/components/reading/ProseExcerptShareWrapper";

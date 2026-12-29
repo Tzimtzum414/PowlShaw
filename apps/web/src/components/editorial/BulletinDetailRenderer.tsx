@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { formatSiteCopy } from "@/config/site-copy";
 import {
   extractBulletinHeaderMeta,

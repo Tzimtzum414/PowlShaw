@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { TimeMachineReturnButton } from "@/components/time-machine/TimeMachineReturnButton";
 import { useExtraCopy } from "@/lib/ui/site-copy-context";
 

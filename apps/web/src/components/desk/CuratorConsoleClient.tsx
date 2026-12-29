@@ -8,7 +8,7 @@
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useId, useState, type ReactNode, type FormEvent } from "react";
 import { IndexTab, IndexTabPanel } from "@/components/primitives/IndexTab";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import {
   TOWER_TONE_KEYS,

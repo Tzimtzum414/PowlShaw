@@ -2,7 +2,7 @@
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import type { CuratorSubmissionRow } from "@/app/(editorial)/desk/curator/_data";
 import { confirmSubmissionAdvancementAction } from "@/app/(editorial)/desk/curator/actions";

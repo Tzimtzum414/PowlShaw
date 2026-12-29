@@ -8,7 +8,7 @@
  * - Tokens: `--bg-sheet`, `--bg-whisper`, `--bg-panel`, `--ink-primary/secondary/muted`, `--border-hair`, `--border-control`, `--accent-vermilion-ink`.
  */
 import { useMemo, useState, type ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import Form from "next/form";
 import { useRouter } from "next/navigation";
 import {

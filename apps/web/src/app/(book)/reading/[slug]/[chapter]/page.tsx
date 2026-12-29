@@ -1,7 +1,7 @@
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { getResolvedExtraCopyCached, getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 import type { Metadata } from "next";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { EmptyState, RouteHeadingFocus } from "@/components/primitives";

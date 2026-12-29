@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { getNativeOfflineCenterUrl } from "@/lib/ui/native-bridge";
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";

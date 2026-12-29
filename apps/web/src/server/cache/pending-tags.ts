@@ -209,10 +209,14 @@ async function readState(executor: SqlExecutor): Promise<PendingTagsState> {
     sql: "SELECT key, value_json FROM site_settings WHERE key IN (?, ?, ?)",
     args: [PENDING_TAGS_KEY, PENDING_TAGS_GEN_KEY, PENDING_TAGS_DISPATCHED_KEY],
   });
+  return parseState(result.rows);
+}
+
+function parseState(rows: readonly Record<string, unknown>[]): PendingTagsState {
   let raw: string | null = null;
   let registrationsRaw: unknown = null;
   let dispatchedRaw: unknown = null;
-  for (const row of result.rows) {
+  for (const row of rows) {
     if (row["key"] === PENDING_TAGS_KEY) {
       raw = typeof row["value_json"] === "string" ? row["value_json"] : null;
     } else if (row["key"] === PENDING_TAGS_GEN_KEY) {
@@ -371,9 +375,16 @@ export async function loadOverflowPendingTags(client: SqlExecutor): Promise<Cach
     sql: "SELECT key, value_json FROM site_settings WHERE key = ? OR key LIKE ? ORDER BY key",
     args: [PENDING_TAGS_BULK_KEY, `${PENDING_TAGS_BULK_CHUNK_PREFIX}%`],
   });
+  return parseOverflow(result.rows);
+}
+
+function parseOverflow(rows: readonly Record<string, unknown>[]): CacheTag[] {
   const tags: CacheTag[] = [];
-  for (const row of result.rows) {
-    tags.push(...normalizeTags2(row["value_json"]));
+  for (const row of rows) {
+    const key = String(row["key"]);
+    if (key === PENDING_TAGS_BULK_KEY || key.startsWith(PENDING_TAGS_BULK_CHUNK_PREFIX)) {
+      tags.push(...normalizeTags2(row["value_json"]));
+    }
   }
   return normalizeTags(tags);
 }
@@ -664,8 +675,42 @@ export async function drainPendingTags(
   // never flushed by the platform is re-emitted once on the next drain. This is
   // idempotent (revalidateTag is a set operation) and bounded by the settled
   // ring, so a later cron tick closes a lost purge without unbounded replay.
-  const settled = parseSettled(await readSetting(client, PENDING_TAGS_SETTLED_KEY));
+  // Bound LIKE with a binary key range so SQLite can use the primary key index.
+  const { rows } = await client.execute({
+    sql: `SELECT key, value_json FROM site_settings
+           WHERE key IN (?, ?, ?, ?, ?)
+              OR (key LIKE ? AND key >= ? AND key < ?)
+           ORDER BY key`,
+    args: [
+      PENDING_TAGS_KEY,
+      PENDING_TAGS_GEN_KEY,
+      PENDING_TAGS_DISPATCHED_KEY,
+      PENDING_TAGS_SETTLED_KEY,
+      PENDING_TAGS_BULK_KEY,
+      `${PENDING_TAGS_BULK_CHUNK_PREFIX}%`,
+      PENDING_TAGS_BULK_CHUNK_PREFIX,
+      "cache.pending_tags_bulk:chunk;",
+    ],
+  });
+  const initial = parseState(rows);
+  const hasBulk = parseOverflow(rows).length > 0;
+  const settled = parseSettled(
+    rows.find((row) => row["key"] === PENDING_TAGS_SETTLED_KEY)?.["value_json"],
+  );
   const pendingReplay = settled.filter((entry) => !entry.replayed);
+  if (!pendingReplay.length && !hasBulk && !initial.corrupt && initial.tags.length === 0) {
+    return {
+      revalidated,
+      remaining: [],
+      conflicts,
+      corrupt,
+      batches,
+      dispatched,
+      deferred,
+      failed,
+      bulkRemaining: 0,
+    };
+  }
   if (pendingReplay.length > 0) {
     // Revalidate outside the write transaction: a slow platform callback must
     // never hold the Turso/SQLite write lock or roll back the replay flags.
@@ -692,30 +737,35 @@ export async function drainPendingTags(
 
   // Promote one bounded batch of high-fanout overflow per drain. Promotion is
   // atomic with the bulk CAS; a crash leaves the batch in the sidecar.
-  try {
-    await withWriteRetry(client, async (tx) => {
-      const bulk = await loadOverflowPendingTags(tx);
-      if (bulk.length === 0) return;
-      const ordered = [
-        ...bulk.filter((tag) => !tag.startsWith("author:")),
-        ...bulk.filter((tag) => tag.startsWith("author:")),
-      ];
-      const state = await readState(tx);
-      const room = Math.max(0, PENDING_TAGS_HARD_LIMIT - state.tags.length);
-      if (room === 0) return;
-      const take = ordered.slice(0, Math.min(MAX_PENDING_TAGS, room));
-      await mergePendingTagsInTransaction(tx, take, now);
-      await writeBulk(tx, ordered.slice(take.length), nowIso);
-      batches += 1;
-    });
-  } catch {
-    // Keep the overflow durable for the next tick rather than failing the drain.
+  if (hasBulk) {
+    try {
+      await withWriteRetry(client, async (tx) => {
+        const bulk = await loadOverflowPendingTags(tx);
+        if (bulk.length === 0) return;
+        const ordered = [
+          ...bulk.filter((tag) => !tag.startsWith("author:")),
+          ...bulk.filter((tag) => tag.startsWith("author:")),
+        ];
+        const state = await readState(tx);
+        const room = Math.max(0, PENDING_TAGS_HARD_LIMIT - state.tags.length);
+        if (room === 0) return;
+        const take = ordered.slice(0, Math.min(MAX_PENDING_TAGS, room));
+        await mergePendingTagsInTransaction(tx, take, now);
+        await writeBulk(tx, ordered.slice(take.length), nowIso);
+        batches += 1;
+      });
+    } catch {
+      // The overflow remains durable for the next tick.
+    }
   }
 
   for (let round = 0; round < MAX_DRAIN_ROUNDS; round += 1) {
     let progressed = false;
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-      const state = await readState(client);
+      const state =
+        round === 0 && attempt === 0 && !hasBulk && pendingReplay.length === 0
+          ? initial
+          : await readState(client);
       if (state.corrupt) {
         if (state.raw !== null) {
           const raw = state.raw;

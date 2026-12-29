@@ -2,7 +2,7 @@
 
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
 import { useState, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import {
   ArictiaButton,
   HairlineSelect,

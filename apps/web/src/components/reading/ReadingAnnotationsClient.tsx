@@ -2,7 +2,7 @@
 import { excerptAnnotation } from "@powlshaw/reader-core";
 
 import { useState, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { PublicSignature } from "@/components/editorial/PublicSignature";

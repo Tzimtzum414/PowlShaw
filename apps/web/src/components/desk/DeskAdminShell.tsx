@@ -3,7 +3,7 @@ import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import type { SiteCopyCatalog } from "@powlshaw/contracts";
 
 import { createContext, useContext, type ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { Icon, type IconName } from "@/components/primitives/Icon";
 import { BreadcrumbBar, type BreadcrumbItem } from "@/components/editorial/BreadcrumbBar";
 

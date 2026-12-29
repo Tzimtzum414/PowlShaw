@@ -1,7 +1,7 @@
 import { DeskNavigation } from "../DeskNavigation";
 import { DeskAdminShell } from "@/components/desk/DeskAdminShell";
 import type { Metadata } from "next";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { ArictiaButton, EmptyState, Icon } from "@/components/primitives";
 import { getResolvedExtraCopyCached, getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 import { formatSiteCopy } from "@/config/site-copy";

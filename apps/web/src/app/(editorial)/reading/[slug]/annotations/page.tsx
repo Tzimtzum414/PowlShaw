@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { ArictiaButton, DelayedLoadingText, StatusNotice } from "@/components/primitives";

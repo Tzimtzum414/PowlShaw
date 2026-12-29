@@ -16,7 +16,7 @@ import {
   useSyncExternalStore,
   type FormEvent,
 } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import {
   ArictiaButton,

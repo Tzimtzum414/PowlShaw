@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { PublicBulletinArchiveItem } from "@/server/queries/home";
 import { EmptyState, IndexTab, RouteHeadingFocus } from "@/components/primitives";
 import { BulletinDetailRenderer } from "@/components/editorial/BulletinDetailRenderer";

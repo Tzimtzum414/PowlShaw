@@ -120,6 +120,15 @@ export async function pushRevocation(client: LibsqlClient, event: RevocationEven
 const retryDelayMs = 30_000;
 const cursorKey = "cleanup.revocation_cursor";
 
+async function saveRevocationCursor(client: LibsqlClient, next: string) {
+  await client.execute({
+    sql: `INSERT INTO site_settings(key,value_json,updated_at) VALUES(?,?,?)
+          ON CONFLICT(key) DO UPDATE SET
+            value_json=excluded.value_json, updated_at=excluded.updated_at`,
+    args: [cursorKey, JSON.stringify(next), new Date().toISOString()],
+  });
+}
+
 async function retryOne(client: LibsqlClient, row: Record<string, unknown>, send: Transport) {
   const key = String(row["key"]);
   const value = String(row["value_json"]);
@@ -146,12 +155,12 @@ export async function sweepPendingRevocations(
 ) {
   const limit = Math.max(1, Math.min(8, Math.trunc(budget.limit ?? 4) || 1));
   const stats = { scanned: 0, acknowledged: 0, malformed: 0, failed: 0, skipped: 0 };
-  const cursor = (
-    await client.execute({
-      sql: "SELECT value_json FROM site_settings WHERE key=?",
-      args: [cursorKey],
-    })
-  ).rows[0]?.["value_json"];
+  const probe = await client.execute({
+    sql: `SELECT (SELECT value_json FROM site_settings WHERE key=?) AS cursor,
+                 EXISTS(SELECT 1 FROM site_settings WHERE key>? AND key<?) AS pending`,
+    args: [cursorKey, prefix, "mobile.revocation/"],
+  });
+  const cursor = probe.rows[0]?.["cursor"];
   let start = prefix;
   if (typeof cursor === "string") {
     try {
@@ -161,19 +170,18 @@ export async function sweepPendingRevocations(
       // Resume from the first key after a damaged cursor.
     }
   }
+  if (Number(probe.rows[0]?.["pending"]) === 0) {
+    if (start !== prefix) await saveRevocationCursor(client, prefix);
+    return stats;
+  }
   const pending = await client.execute({
-    sql: "SELECT key,value_json,updated_at FROM site_settings WHERE key>? AND key<? ORDER BY key LIMIT ?",
+    sql: `SELECT key,value_json,updated_at FROM site_settings
+           WHERE key>? AND key<? ORDER BY key LIMIT ?`,
     args: [start, "mobile.revocation/", limit + 1],
   });
   const page = pending.rows.slice(0, limit);
   const next = pending.rows.length > limit ? String(page.at(-1)!["key"]) : prefix;
-  if (next !== start) {
-    await client.execute({
-      sql: `INSERT INTO site_settings(key,value_json,updated_at) VALUES(?,?,?)
-        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`,
-      args: [cursorKey, JSON.stringify(next), new Date().toISOString()],
-    });
-  }
+  if (next !== start) await saveRevocationCursor(client, next);
   const cutoff = new Date(Date.now() - retryDelayMs).toISOString();
   stats.scanned = page.length;
   for (let i = 0; i < page.length; i += 2) {

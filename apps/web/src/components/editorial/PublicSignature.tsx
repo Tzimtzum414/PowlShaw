@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { PublicAccountBadgeDto } from "@powlshaw/contracts";
 
 import { Avatar, type AvatarProps } from "@/components/primitives/Avatar";

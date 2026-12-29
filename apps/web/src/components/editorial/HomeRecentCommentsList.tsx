@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { HomeRecentCommentDto } from "@powlshaw/contracts";
 import { formatSiteCopy } from "@/config/site-copy";
 

@@ -10,7 +10,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import type { SalonChannel, SearchHitDto, SearchResponseDto } from "@powlshaw/contracts";
 import {

@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { AdminWorkManagementPanel } from "./AdminWorkManagementPanel";
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";

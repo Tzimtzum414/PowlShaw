@@ -2,7 +2,7 @@
 
 import { useExtraCopy } from "@/lib/ui/site-copy-context";
 import { useMemo, useRef, useState, type ChangeEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { LAYOUT_PRESETS, type LayoutPreset } from "@powlshaw/contracts";
 import { importDocxAction } from "@/app/(editorial)/desk/editor/actions";

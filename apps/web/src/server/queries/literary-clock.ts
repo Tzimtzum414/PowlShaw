@@ -237,6 +237,42 @@ function pickRandomDistinctEntries(
  *    `kind: "fallback"`), strictly matching the active time of day — never pulling mismatched clock hours.
  * 3. Built-in timeless static quotes only when both Tier 1 and Tier 2 have no eligible site works.
  */
+type ClockEntries = readonly LiteraryClockCorpusEntry[];
+
+// Only index immutable, catalog-filtered arrays. Direct callers can supply mutable fixtures.
+const clockIndexes = new WeakMap<ClockEntries, Map<number | string, LiteraryClockCorpusEntry[]>>();
+
+function indexClockEntries(entries: ClockEntries) {
+  const index = new Map<number | string, LiteraryClockCorpusEntry[]>();
+  function add(key: number | string, entry: LiteraryClockCorpusEntry) {
+    const group = index.get(key);
+    if (group) group.push(entry);
+    else index.set(key, [entry]);
+  }
+
+  // Include adjacent buckets in corpus order. The exact distance check still trims the edges.
+  const buckets = 1440 / MATCH_WINDOW_MINUTES;
+  function addWindow(minutes: number, entry: LiteraryClockCorpusEntry) {
+    const normalized = ((Math.floor(minutes) % 1440) + 1440) % 1440;
+    const bucket = Math.floor(normalized / MATCH_WINDOW_MINUTES);
+    for (let offset = -1; offset <= 1; offset++) {
+      add((bucket + offset + buckets) % buckets, entry);
+    }
+  }
+
+  for (const entry of entries) {
+    const minutes = resolveEntryMinutes(entry);
+    if (entry.precision === "period") {
+      add(entry.period ?? resolveClockPeriod(minutes), entry);
+      continue;
+    }
+    if (entry.precision === "shichen") add(formatShichen(minutes), entry);
+    addWindow(minutes, entry);
+    if (entry.twelveHour) addWindow((minutes + 720) % 1440, entry);
+  }
+  clockIndexes.set(entries, index);
+}
+
 export function selectClockQuotes(
   entries: readonly LiteraryClockCorpusEntry[],
   options: SelectClockOptions,
@@ -249,7 +285,9 @@ export function selectClockQuotes(
   const currentShichen = formatShichen(minutes);
   const currentPeriod = resolveClockPeriod(minutes);
 
-  const matchedEntries = entries
+  const index = clockIndexes.get(entries);
+  const nearby = index ? (index.get(Math.floor(minutes / MATCH_WINDOW_MINUTES)) ?? []) : entries;
+  const matchedEntries = nearby
     .filter((entry) => entry.precision !== "period")
     .map((entry) => ({
       entry,
@@ -258,15 +296,20 @@ export function selectClockQuotes(
     .filter((item) => item.distance <= MATCH_WINDOW_MINUTES);
 
   // Tier 2 pool: same Shichen (e.g. `镜[子时]` in 23:00–00:59) + same diurnal period imagery
-  const sameShichenEntries = entries.filter(
-    (entry) =>
-      entry.precision === "shichen" && formatShichen(resolveEntryMinutes(entry)) === currentShichen,
-  );
-  const samePeriodEntries = entries.filter(
-    (entry) =>
-      entry.precision === "period" &&
-      (entry.period ?? resolveClockPeriod(resolveEntryMinutes(entry))) === currentPeriod,
-  );
+  const sameShichenEntries = index
+    ? (index.get(currentShichen) ?? [])
+    : entries.filter(
+        (entry) =>
+          entry.precision === "shichen" &&
+          formatShichen(resolveEntryMinutes(entry)) === currentShichen,
+      );
+  const samePeriodEntries = index
+    ? (index.get(currentPeriod) ?? [])
+    : entries.filter(
+        (entry) =>
+          entry.precision === "period" &&
+          (entry.period ?? resolveClockPeriod(resolveEntryMinutes(entry))) === currentPeriod,
+      );
   const tier2Pool = [...sameShichenEntries, ...samePeriodEntries];
 
   if (matchedEntries.length > 0) {
@@ -383,6 +426,7 @@ function corpusCandidatePaths(): string[] {
 
 export function resetLiteraryClockCorpusCache(): void {
   corpusCache = null;
+  catalogCache = null;
 }
 
 function parseCorpusEntry(raw: unknown): LiteraryClockCorpusEntry | null {
@@ -467,6 +511,82 @@ export interface PublishedClockCatalog {
   readonly excludedWorkIds: readonly string[];
 }
 
+interface CatalogSnapshot extends PublishedClockCatalog {
+  readonly entries: ClockEntries;
+}
+
+interface CatalogBinding extends PublishedClockCatalog {
+  readonly snapshot: CatalogSnapshot;
+  readonly frozen: boolean;
+}
+
+let catalogCache: {
+  corpus: ClockEntries;
+  byCatalog: WeakMap<PublishedClockCatalog, CatalogBinding>;
+  last: CatalogSnapshot | null;
+} | null = null;
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function visibleClockEntries(
+  corpus: ClockEntries,
+  published: ReadonlySet<string> | undefined,
+  excluded: ReadonlySet<string>,
+): ClockEntries {
+  if (!published && excluded.size === 0) return corpus;
+  return corpus.filter((entry) => {
+    if (published && (entry.workSlug === null || !published.has(entry.workSlug))) return false;
+    if (entry.workId !== null && excluded.has(entry.workId)) return false;
+    return entry.workSlug === null || !excluded.has(entry.workSlug);
+  });
+}
+
+export function getPublishedClockEntries(catalog: PublishedClockCatalog): ClockEntries {
+  const corpus = readLiteraryClockCorpus();
+  if (catalogCache?.corpus !== corpus) {
+    catalogCache = { corpus, byCatalog: new WeakMap(), last: null };
+  }
+  const cached = catalogCache.byCatalog.get(catalog);
+  const { publishedSlugs, excludedWorkIds } = cached ?? catalog;
+  function matches(snapshot: CatalogSnapshot) {
+    return (
+      sameStringList(snapshot.publishedSlugs, publishedSlugs) &&
+      sameStringList(snapshot.excludedWorkIds, excludedWorkIds)
+    );
+  }
+
+  // Readonly arrays can still be mutated in place by a caller after a cache hit.
+  if (cached && (cached.frozen || matches(cached.snapshot))) {
+    return cached.snapshot.entries;
+  }
+
+  // Next can deserialize the same catalog into a new object on every request.
+  let snapshot = catalogCache.last;
+  if (!snapshot || !matches(snapshot)) {
+    const entries = visibleClockEntries(corpus, new Set(publishedSlugs), new Set(excludedWorkIds));
+    indexClockEntries(entries);
+    snapshot = {
+      publishedSlugs: [...publishedSlugs],
+      excludedWorkIds: [...excludedWorkIds],
+      entries,
+    };
+    catalogCache.last = snapshot;
+  }
+  catalogCache.byCatalog.set(catalog, {
+    publishedSlugs,
+    excludedWorkIds,
+    snapshot,
+    frozen: Object.isFrozen(publishedSlugs) && Object.isFrozen(excludedWorkIds),
+  });
+  return snapshot.entries;
+}
+
 async function publishedSlugs(client: LibsqlClient): Promise<Set<string>> {
   const works = await client.execute("SELECT slug FROM works WHERE visibility = 'published'");
   return new Set(works.rows.map((row) => readString(row, "slug")));
@@ -509,24 +629,15 @@ export async function loadLiteraryClock(
 ): Promise<readonly LiteraryClockQuoteDto[]> {
   const requested =
     typeof hhmm === "string" && isValidClockValue(hhmm) ? hhmm : formatShanghaiClock(new Date());
-  const minutes = parseClockMinutes(requested) ?? 0;
-
-  let excluded = new Set<string>();
-  let visibleWorks = new Set<string>();
-  let hasCatalog = false;
-
-  if (cached !== undefined) {
-    if (cached instanceof Set) {
-      visibleWorks = cached;
-      hasCatalog = true;
-    } else {
-      visibleWorks = new Set(cached.publishedSlugs);
-      excluded = new Set(cached.excludedWorkIds);
-      hasCatalog = true;
-    }
+  const minutes = parseClockMinutes(requested.replace(":", "")) ?? 0;
+  if (cached !== undefined && !(cached instanceof Set)) {
+    const entries = getPublishedClockEntries(cached);
+    return selectClockQuotes(entries, { minutes, requestedLabel: requested });
   }
 
-  if (client !== null && (!hasCatalog || cached instanceof Set)) {
+  let excluded = new Set<string>();
+  let visibleWorks = cached;
+  if (client !== null) {
     try {
       const settings = await client.execute({
         sql: "SELECT value_json FROM site_settings WHERE key = ? LIMIT 1",
@@ -534,30 +645,12 @@ export async function loadLiteraryClock(
       });
       excluded = readExcludedWorkIds(readNullableString(settings.rows[0] ?? {}, "value_json"));
 
-      if (!hasCatalog) {
-        visibleWorks = await publishedSlugs(client);
-        hasCatalog = true;
-      }
+      if (!visibleWorks) visibleWorks = await publishedSlugs(client);
     } catch {
       // Cold start / broken DB: fall through to the corpus-only view.
     }
   }
 
-  const corpus = readLiteraryClockCorpus();
-  const usable = !hasCatalog
-    ? corpus
-    : corpus.filter((entry) => {
-        if (entry.workSlug === null) return false;
-        return visibleWorks.has(entry.workSlug);
-      });
-  const filtered =
-    excluded.size === 0
-      ? usable
-      : usable.filter((entry) => {
-          if (entry.workId !== null && excluded.has(entry.workId)) return false;
-          return entry.workSlug === null || !excluded.has(entry.workSlug);
-        });
-
-  if (filtered.length === 0) return staticFallbackQuotes(requested);
+  const filtered = visibleClockEntries(readLiteraryClockCorpus(), visibleWorks, excluded);
   return selectClockQuotes(filtered, { minutes, requestedLabel: requested });
 }

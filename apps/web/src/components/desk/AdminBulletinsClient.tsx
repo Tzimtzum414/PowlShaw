@@ -3,7 +3,7 @@
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { IndexTab, IndexTabPanel } from "@/components/primitives/IndexTab";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { DeskAdminShell, managementTabs } from "@/components/desk/DeskAdminShell";
 import {

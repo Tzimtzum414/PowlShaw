@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 
 import { EmptyState } from "@/components/primitives";

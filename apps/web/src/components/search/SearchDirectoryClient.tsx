@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState, type FormEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { useRouter } from "next/navigation";
 import {

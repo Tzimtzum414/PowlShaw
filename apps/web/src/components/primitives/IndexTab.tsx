@@ -1,5 +1,5 @@
 import type { KeyboardEvent, ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 
 export type IndexTabProps = {
   active?: boolean;

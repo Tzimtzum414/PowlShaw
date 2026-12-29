@@ -20,7 +20,7 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import {
   decodeEmptyRoomHash,
   EMPTY_ROOM_DRAW_POOLS,

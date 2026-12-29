@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useExtraCopy } from "@/lib/ui/site-copy-context";
 import { useClientPathname } from "@/lib/ui/client-pathname";
 import type { PastCategoryNode } from "@/server/queries/time-machine";

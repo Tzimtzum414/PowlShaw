@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { RouteHeadingFocus } from "@/components/primitives/RouteHeadingFocus";
 import { RetroShell } from "@/components/time-machine/RetroShell";
 import { getResolvedExtraCopyCached } from "@/lib/ui/site-copy-server";
