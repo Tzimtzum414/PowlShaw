@@ -1,15 +1,22 @@
+// 状态和进度优先，概览只强调「立即同步」。设置和记录次之，删除置于更多操作。
+// 沿用 --bg-sheet、--ink-primary、--border-hair，分组留白 24px，控件至少 44px。
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
-import { getClientPort, isTauriRuntime, useBackHandler } from "@/ports/client-port";
+import { validProxyUrl, getClientPort, isTauriRuntime, useBackHandler } from "@/ports/client-port";
 import type {
   ByosBookSyncItem,
+  ByosNetworkPrefs,
+  ByosProxyMode,
+  ByosPolicyPatch,
+  DriveProvider,
+  ByosDiagnosis,
+  ByosNetworkSegment,
   ByosCloudAudit,
   ByosContentInventory,
   ByosOmissionReason,
   ByosStatus,
   ByosSyncHistoryEntry,
   ByosSyncPolicy,
-  ByosSyncProgress,
   SyncConflictItem,
 } from "@/ports/types";
 import type { ProfileDashboardViewProps } from "./ProfileDashboardView";
@@ -24,6 +31,8 @@ import {
 } from "./ProfileShared";
 import {
   presets,
+  driveCallback,
+  driveFailure,
   currentPreset,
   canSync,
   connectionName,
@@ -49,6 +58,12 @@ import { BatchConflictBar } from "./BatchConflictBar";
 type Props = Pick<
   ProfileDashboardViewProps,
   | "byos"
+  | "books"
+  | "cloudSyncSection"
+  | "openCloudSyncNonce"
+  | "onCancelByosSync"
+  | "onByosStatusSync"
+  | "externalByosProgress"
   | "onConfigureByos"
   | "onTestByosConnection"
   | "onStartGoogleDriveAuth"
@@ -65,33 +80,16 @@ type Props = Pick<
   | "onDeleteByosCloudBook"
   | "isDark"
 > & {
-  onSyncStatusChange?: (status: ByosStatus) => void;
   onClose: () => void;
   action: ReturnType<typeof useProfileAction>;
   driveExchange: DriveExchange | null;
   setDriveExchange: (exchange: DriveExchange | null) => void;
   syncing: boolean;
-  externalProgress?: ByosSyncProgress | null;
+
   setSyncing: (value: boolean) => void;
 };
 
-// Keep the sheet usable with older clients whose port omits these optional methods.
-type ByosProxyMode = "system" | "direct" | "custom";
-type ByosNetworkPrefs = {
-  readonly proxyMode: ByosProxyMode;
-  readonly proxyUrl?: string | null;
-  readonly weakNetworkMode: boolean;
-};
-type ByosActiveSyncState = {
-  readonly syncing: boolean;
-  readonly progress: ByosSyncProgress | null;
-};
-type CloudPort = ReturnType<typeof getClientPort> & {
-  getByosSyncState?(): Promise<ByosActiveSyncState>;
-  getByosNetworkPrefs?(): Promise<ByosNetworkPrefs>;
-  saveByosNetworkPrefs?(prefs: ByosNetworkPrefs): Promise<ByosNetworkPrefs>;
-};
-
+type CloudPort = ReturnType<typeof getClientPort>;
 function cloudError(error: unknown, fallback: string) {
   const detail = error as { message?: unknown; code?: unknown; status?: unknown } | null;
   const message = [error, detail?.message, detail?.code, detail?.status]
@@ -199,28 +197,33 @@ function omissionReasonLabel(reason?: ByosOmissionReason): string {
   }
 }
 
-function bookSyncStateLabel(item: ByosBookSyncItem): string {
+function bookSyncStateLabel(item: ByosBookSyncItem, released: boolean): string {
+  if (item.deletePending || item.reason === "cleanup_failed") return "云端删除未完成";
+  if (item.cloudDeleted) return "云端原书已删除";
+  if (released) return "本机副本已释放";
   switch (item.state) {
     case "synced":
-      return "已同步云端";
+      return item.cloudAvailable || item.remoteStored ? "已备份到云盘" : "等待上传";
     case "pending_upload":
-      return "待上传原书";
+      return "等待上传";
     case "pending_download":
       return "待从云端下载";
     case "excluded":
-      return "仅同步进度与笔记";
+      return "已关闭原书同步";
     case "error":
       return `未同步 · ${omissionReasonLabel(item.reason)}`;
   }
 }
 
 const tabs = [
-  ["policy", "同步与策略"],
+  ["overview", "同步概览"],
   ["books", "原书管理"],
-  ["storage", "空间与记录"],
+  ["storage", "云端空间"],
+  ["history", "同步记录"],
+  ["settings", "同步设置"],
 ] as const;
 type SyncTab = (typeof tabs)[number][0];
-type PolicyPatch = Partial<ByosSyncPolicy> & { autoSyncOnLaunch?: boolean };
+type PolicyPatch = ByosPolicyPatch;
 type BatchAction = "include" | "exclude" | "delete_cloud";
 
 function SyncTabs({
@@ -236,12 +239,8 @@ function SyncTabs({
 }) {
   const id = useId();
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <div
-        role="tablist"
-        aria-label="云同步管理"
-        className="flex min-w-0 rounded-[var(--ps-radius-control)] bg-[var(--bg-whisper)] p-1"
-      >
+    <div className="ps-cloud-layout">
+      <div role="tablist" aria-label="云同步管理" className="ps-cloud-nav">
         {tabs.map(([key, label], index) => (
           <button
             type="button"
@@ -255,6 +254,8 @@ function SyncTabs({
             onClick={() => onChange(key)}
             onKeyDown={(event) => {
               const positions: Record<string, number> = {
+                ArrowUp: (index + tabs.length - 1) % tabs.length,
+                ArrowDown: (index + 1) % tabs.length,
                 ArrowLeft: (index + tabs.length - 1) % tabs.length,
                 ArrowRight: (index + 1) % tabs.length,
                 Home: 0,
@@ -283,12 +284,12 @@ function SyncTabs({
         <div
           key={key}
           role="tabpanel"
-          className="min-w-0 [overflow-wrap:anywhere]"
+          className="ps-cloud-content min-w-0 [overflow-wrap:anywhere]"
           id={`${id}-panel-${key}`}
           aria-labelledby={`${id}-tab-${key}`}
           hidden={key !== active}
         >
-          {key === active && children}
+          {key === active && <div className="profile-stack">{children}</div>}
         </div>
       ))}
     </div>
@@ -321,22 +322,18 @@ const proxyModes = [
 const proxyHints: Record<ByosProxyMode, string> = {
   system: "自动使用设备当前系统代理或直连网络",
   direct: "忽略系统代理直接连接云盘服务（适用于国内 WebDAV / 坚果云）",
-  custom: "通过指定 HTTP 代理连接云盘（适用于需要代理访问的海外云盘）",
+  custom: "支持 HTTP、HTTPS、SOCKS5 和 SOCKS5h，请勿在地址中填写账号或密码。",
 };
 const defaultNetworkPrefs: ByosNetworkPrefs = {
   proxyMode: "system",
+  mobileDataOriginals: false,
+  apiProxyMode: "inherit",
+  apiProxyUrl: null,
+  updaterProxyMode: "inherit",
+  updaterProxyUrl: null,
   proxyUrl: null,
   weakNetworkMode: false,
 };
-
-function validProxyUrl(value: string) {
-  if (!/^https?:\/\/[^/\\\s]/i.test(value) || /[\s\\]/.test(value)) return false;
-  try {
-    return !!new URL(value).hostname;
-  } catch {
-    return false;
-  }
-}
 
 function useNetworkPrefs(port: CloudPort) {
   const [prefs, setPrefs] = useState(defaultNetworkPrefs);
@@ -357,7 +354,7 @@ function useNetworkPrefs(port: CloudPort) {
       try {
         const saved = await port.getByosNetworkPrefs?.();
         if (!current) return;
-        if (saved) setPrefs(saved);
+        if (saved) setPrefs({ ...defaultNetworkPrefs, ...saved });
         setLoadState("ready");
       } catch (error) {
         if (!current) return;
@@ -382,6 +379,7 @@ function useNetworkPrefs(port: CloudPort) {
     try {
       const saved = await port.saveByosNetworkPrefs(next);
       setPrefs(saved);
+      void port.byosNetworkChanged().catch(() => {});
       setFeedback({ state: "success", message: proxy ? "代理设置已保存。" : "网络设置已保存。" });
     } catch (error) {
       setPrefs(prefs);
@@ -433,6 +431,15 @@ function useNetworkPrefs(port: CloudPort) {
     saving,
     loadState,
     canSave: !!port.saveByosNetworkPrefs,
+    prefs,
+    saveRoute: (route: "site" | "updater", mode: ByosProxyMode | "inherit", url: string | null) =>
+      void save(
+        route === "site"
+          ? { ...prefs, apiProxyMode: mode, apiProxyUrl: url }
+          : { ...prefs, updaterProxyMode: mode, updaterProxyUrl: url },
+        false,
+      ),
+    toggleWifi: (wifi: boolean) => void save({ ...prefs, mobileDataOriginals: !wifi }, false),
     weakNetworkMode: prefs.weakNetworkMode,
     toggleWeak: (weakNetworkMode: boolean) => void save({ ...prefs, weakNetworkMode }, false),
   };
@@ -440,12 +447,150 @@ function useNetworkPrefs(port: CloudPort) {
 
 type NetworkSettings = ReturnType<typeof useNetworkPrefs>;
 
+const proxyRoutes = ["site", "updater"] as const;
+function ProxyRoute({
+  route,
+  network,
+  locked,
+}: {
+  route: "site" | "updater";
+  network: NetworkSettings;
+  locked: boolean;
+}) {
+  const label = route === "site" ? "破晓主站" : "更新服务";
+  const [draft, setDraft] = useState<string | null>(null);
+  const mode =
+    draft !== null
+      ? "custom"
+      : (network.prefs[route === "site" ? "apiProxyMode" : "updaterProxyMode"] ?? "inherit");
+  const saved = network.prefs[route === "site" ? "apiProxyUrl" : "updaterProxyUrl"] ?? "";
+  const value = draft ?? saved;
+  const valid = validProxyUrl(value.trim());
+  return (
+    <div className="profile-stack">
+      <label className="profile-field">
+        {label}
+        <select
+          className="ps-route-select"
+          value={mode}
+          disabled={locked}
+          onChange={(e) => {
+            const next = e.currentTarget.value as ByosProxyMode | "inherit";
+            if (next === "custom") {
+              setDraft(saved);
+              return;
+            }
+            setDraft(null);
+            network.saveRoute(route, next, null);
+          }}
+        >
+          <option value="inherit">跟随云盘设置</option>
+          {proxyModes.map(([id, name]) => (
+            <option key={id} value={id}>
+              {name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {mode === "custom" && (
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="profile-field min-w-0 flex-1">
+            {label}代理地址
+            <input
+              type="url"
+              autoComplete="off"
+              spellCheck={false}
+              value={value}
+              disabled={locked}
+              aria-invalid={!valid}
+              onChange={(event) => setDraft(event.currentTarget.value)}
+            />
+          </label>
+          <button
+            className="profile-button"
+            disabled={locked || !valid}
+            onClick={() => {
+              network.saveRoute(route, "custom", value.trim());
+              setDraft(null);
+            }}
+          >
+            保存代理
+          </button>
+          {!valid && (
+            <p className="profile-hint w-full">请输入有效的代理地址，地址中不能包含账号或密码。</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+function segmentText(result: ByosNetworkSegment) {
+  const reason = result.ok
+    ? "可连接"
+    : result.status === 401
+      ? "授权失效"
+      : classifyCloudNetworkError(result.errorCode) || "连接失败";
+  return (
+    reason + " · " + result.latencyMs + " 毫秒" + (result.status ? " · HTTP " + result.status : "")
+  );
+}
+function NetworkDiagnosis({ disabled }: { disabled: boolean }) {
+  const [result, setResult] = useState<ByosDiagnosis | null>(null);
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function diagnose(provider: DriveProvider) {
+    setPending(true);
+    setFailed(false);
+    setResult(null);
+    try {
+      setResult(await getClientPort().diagnoseByosNetwork(provider));
+    } catch {
+      setFailed(true);
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div>
+      <h3 className="ps-display-title">网络诊断</h3>
+      <div className="flex flex-wrap gap-x-4">
+        {(["gdrive", "onedrive"] as const).map((provider) => (
+          <button
+            key={provider}
+            type="button"
+            disabled={pending || disabled}
+            className="profile-link"
+            onClick={() => void diagnose(provider)}
+          >
+            诊断 {provider === "gdrive" ? "Google Drive" : "OneDrive"}
+          </button>
+        ))}
+      </div>
+      <div role="status" className="profile-hint">
+        {pending
+          ? "正在检查网络…"
+          : failed
+            ? "诊断未完成，请重试。"
+            : result && (
+                <>
+                  <p>主站授权中继 · {segmentText(result.relay)}</p>
+                  <p>
+                    {result.provider === "gdrive" ? "Google Drive" : "OneDrive"} 文件接口 ·{" "}
+                    {segmentText(result.cloud)}
+                  </p>
+                </>
+              )}
+      </div>
+    </div>
+  );
+}
 function NetworkSection({ network, disabled }: { network: NetworkSettings; disabled: boolean }) {
   const errorId = useId();
   const locked = disabled || network.saving || network.loadState !== "ready" || !network.canSave;
   return (
     <section className="flex min-w-0 flex-col gap-3 border-t border-[var(--border-hair)] pt-4">
       <h3 className="ps-display-title m-0 text-[15px]">网络与代理</h3>
+      <p>云盘</p>
       <Choices
         label="网络与代理"
         options={proxyModes}
@@ -488,11 +633,21 @@ function NetworkSection({ network, disabled }: { network: NetworkSettings; disab
           </button>
           {network.invalid && (
             <p id={errorId} role="alert" className="profile-status m-0 w-full" data-state="error">
-              请输入有效的 http:// 或 https:// 代理地址
+              请输入有效的代理地址
             </p>
           )}
         </form>
       )}
+      {proxyRoutes.map((route) => (
+        <ProxyRoute key={route} route={route} network={network} locked={locked} />
+      ))}
+      <ProfileSwitch
+        label="仅 Wi-Fi 自动传原书"
+        hint="使用移动网络或无法识别网络时，仍会自动同步进度与笔记。手动同步不受限制。"
+        checked={!network.prefs.mobileDataOriginals}
+        disabled={locked}
+        onChange={network.toggleWifi}
+      />
       <WarmSwitch
         className="min-h-[44px] py-1"
         label="弱网稳健模式"
@@ -501,6 +656,7 @@ function NetworkSection({ network, disabled }: { network: NetworkSettings; disab
         disabled={locked}
         onCheckedChange={network.toggleWeak}
       />
+      <NetworkDiagnosis disabled={locked} />
       {network.loadState === "loading" && <ProgressLabel>正在读取网络设置…</ProgressLabel>}
       {network.saving && <ProgressLabel>正在保存网络设置…</ProgressLabel>}
       {!network.canSave && <p className="profile-hint m-0">请更新客户端以更改网络设置。</p>}
@@ -519,15 +675,13 @@ function NetworkSection({ network, disabled }: { network: NetworkSettings; disab
 
 function SyncPolicySettings({
   policy,
-  network,
-  networkDisabled,
+
   autoOnLaunch,
   disabled,
   onUpdate,
 }: {
   policy: ByosSyncPolicy;
-  network: NetworkSettings;
-  networkDisabled: boolean;
+
   autoOnLaunch: boolean;
   disabled: boolean;
   onUpdate: (patch: PolicyPatch) => void;
@@ -537,6 +691,7 @@ function SyncPolicySettings({
   return (
     <div className="flex min-w-0 flex-col gap-5 [&_.profile-choices]:flex [&_.profile-choices]:w-full [&_.profile-choices]:flex-wrap [&_.profile-choices_button]:flex-1 [&_.profile-choices_button]:whitespace-normal">
       <div className="divide-y divide-[var(--border-hair)]">
+        <h3 className="ps-display-title">同步内容</h3>
         {categories.map(([key, label]) => (
           <WarmSwitch
             key={key}
@@ -572,7 +727,6 @@ function SyncPolicySettings({
         />
         <p className="profile-hint m-0">大文件分块并行传输，弱网可调低至 1–2 路</p>
       </div>
-      <NetworkSection network={network} disabled={networkDisabled} />
     </div>
   );
 }
@@ -655,7 +809,8 @@ function BookManager({
   canBatch,
   canSyncBook,
   onRefresh,
-  onUpdate,
+  onToggle,
+  shelf,
   onSync,
   onDelete,
   onBatch,
@@ -669,12 +824,42 @@ function BookManager({
   canBatch: boolean;
   canSyncBook: boolean;
   onRefresh: () => void;
-  onUpdate: (patch: PolicyPatch) => void;
+  shelf: Props["books"];
+  onToggle: (book: ByosBookSyncItem, include: boolean) => Promise<void>;
   onSync: (item: ByosBookSyncItem) => void;
-  onDelete: (bookId: string) => void;
+  onDelete: (bookId: string) => Promise<boolean>;
   onBatch: (ids: string[], action: BatchAction) => Promise<boolean>;
 }) {
   const { books, policy } = inventory;
+  const [menu, setMenu] = useState<string | null>(null);
+  const [rows, setRows] = useState<
+    Record<string, "saving" | "deleting" | "failed" | "deleteFailed" | undefined>
+  >({});
+  const incompleteDeletes = useMemo(
+    () =>
+      new Set(
+        inventory.results
+          ?.filter((result) => result.state !== "confirmed")
+          .map((result) => result.bookId),
+      ),
+    [inventory.results],
+  );
+  const released = useMemo(
+    () => new Set(shelf.filter((b) => b.localFileReleased).map((b) => b.id)),
+    [shelf],
+  );
+  const rowBusy = Object.values(rows).some((value) => value === "saving" || value === "deleting");
+  async function rowAction(bookId: string, deleting: boolean, execute: () => Promise<unknown>) {
+    if (rows[bookId] === "saving" || rows[bookId] === "deleting") return;
+    setRows((old) => ({ ...old, [bookId]: deleting ? "deleting" : "saving" }));
+    setConfirm(null);
+    try {
+      const ok = await execute();
+      setRows((old) => ({ ...old, [bookId]: ok === false ? "deleteFailed" : undefined }));
+    } catch {
+      setRows((old) => ({ ...old, [bookId]: deleting ? "deleteFailed" : "failed" }));
+    }
+  }
   const [batch, setBatch] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [confirm, setConfirm] = useState<{
@@ -683,7 +868,10 @@ function BookManager({
   } | null>(null);
   const visible = useMemo(() => filterBooks(books, filter, query), [books, filter, query]);
   const chosen = visible.filter((book) => selected.has(book.bookId));
-  const remote = chosen.filter((book) => book.remoteStored);
+  const remote = chosen.filter(
+    (book) =>
+      !book.cloudDeleted && (book.remoteStored || book.cloudAvailable || book.deletePending),
+  );
   const allSelected = visible.length > 0 && chosen.length === visible.length;
 
   function select(ids: string[]) {
@@ -693,7 +881,7 @@ function BookManager({
 
   async function applyBatch(action: BatchAction) {
     const targets = action === "delete_cloud" ? remote : chosen;
-    if (busy || !targets.length) return;
+    if (busy || !targets.length || targets.length > 500) return;
     setConfirm(null);
     if (
       await onBatch(
@@ -702,14 +890,6 @@ function BookManager({
       )
     )
       select([]);
-  }
-
-  function toggleOriginal(bookId: string, include: boolean) {
-    const excluded = new Set(policy.excludedBookIds);
-    if (include) excluded.delete(bookId);
-    else excluded.add(bookId);
-    setConfirm(null);
-    onUpdate({ excludedBookIds: [...excluded] });
   }
 
   function clearButton(bookId: string | null) {
@@ -723,7 +903,7 @@ function BookManager({
         onClear={() => {
           setConfirm(null);
           if (bookId === null) void applyBatch("delete_cloud");
-          else onDelete(bookId);
+          else void rowAction(bookId, true, () => onDelete(bookId));
         }}
       />
     );
@@ -769,7 +949,7 @@ function BookManager({
         <button
           type="button"
           className={linkClass}
-          disabled={busy || !canBatch || !books.length}
+          disabled={busy || rowBusy || !canBatch || !books.length}
           aria-pressed={batch}
           onClick={() => {
             select([]);
@@ -796,7 +976,7 @@ function BookManager({
         </div>
       )}
       {!policy.syncBookFiles && (
-        <p className="profile-hint m-0">在「同步与策略」开启原书文件后，即可同步原书。</p>
+        <p className="profile-hint m-0">在「同步设置」开启原书文件后，即可同步原书。</p>
       )}
       {batch && (
         <div
@@ -815,7 +995,13 @@ function BookManager({
           <button
             type="button"
             className={linkClass}
-            disabled={busy || !chosen.length || !policy.syncBookFiles}
+            disabled={
+              busy ||
+              !chosen.length ||
+              chosen.length > 500 ||
+              !policy.syncBookFiles ||
+              chosen.some((book) => book.cloudDeleted || book.deletePending)
+            }
             onClick={() => void applyBatch("include")}
           >
             纳入同步
@@ -823,12 +1009,15 @@ function BookManager({
           <button
             type="button"
             className={linkClass}
-            disabled={busy || !chosen.length || !policy.syncBookFiles}
+            disabled={busy || !chosen.length || chosen.length > 500 || !policy.syncBookFiles}
             onClick={() => void applyBatch("exclude")}
           >
             仅同步进度
           </button>
-          {clearButton(null)}
+          {chosen.length > 500 ? <p>每次最多选择 500 本</p> : clearButton(null)}
+          {chosen.some((book) => book.cloudDeleted) && (
+            <p className="profile-hint">已删除的云端原书需逐本重新上传。</p>
+          )}
         </div>
       )}
       {!visible.length && (
@@ -838,7 +1027,18 @@ function BookManager({
       )}
       <div className="divide-y divide-[var(--border-hair)]">
         {visible.map((item) => {
-          const included = policy.syncBookFiles && item.includeOriginal;
+          const included =
+            policy.syncBookFiles &&
+            item.includeOriginal &&
+            !item.cloudDeleted &&
+            !item.deletePending;
+          const row =
+            item.cloudDeleted && rows[item.bookId] === "deleteFailed"
+              ? undefined
+              : rows[item.bookId];
+          const locked = busy || row === "saving" || row === "deleting";
+          const toggle = (include: boolean) =>
+            void rowAction(item.bookId, false, () => onToggle(item, include));
           const checked = selected.has(item.bookId);
           return (
             <article key={item.bookId} className="py-3">
@@ -870,7 +1070,7 @@ function BookManager({
                       item.author,
                       item.format,
                       item.fileSizeBytes > 0 && formatBytes(item.fileSizeBytes),
-                      item.storageMode === "link" ? "关联原文件" : "本机副本",
+                      item.storageMode === "link" && "关联原文件",
                     ]
                       .filter(Boolean)
                       .join(" · ")}
@@ -881,33 +1081,69 @@ function BookManager({
                       item.state === "error" ? { color: "var(--accent-vermilion-ink)" } : undefined
                     }
                   >
-                    {bookSyncStateLabel(item)}
+                    {row === "deleting"
+                      ? "正在删除云端原书"
+                      : row === "saving"
+                        ? "正在更新…"
+                        : row === "failed"
+                          ? "更新失败，请重试"
+                          : row === "deleteFailed" || incompleteDeletes.has(item.bookId)
+                            ? "云端删除未完成"
+                            : bookSyncStateLabel(item, released.has(item.bookId))}
                   </p>
                 </div>
                 {!batch && (
-                  <WarmSwitch
-                    className="min-h-[44px] shrink-0"
-                    label="同步原书"
-                    checked={included}
-                    disabled={busy || !policy.syncBookFiles}
-                    onCheckedChange={(next) => toggleOriginal(item.bookId, next)}
-                  />
+                  <>
+                    <WarmSwitch
+                      className="shrink-0 gap-0"
+                      label={<span className="sr-only">同步《{item.title}》原书</span>}
+                      checked={included}
+                      disabled={
+                        locked ||
+                        item.deletePending ||
+                        (!policy.syncBookFiles && !item.cloudDeleted)
+                      }
+                      onCheckedChange={toggle}
+                    />
+                    <button
+                      type="button"
+                      className={linkClass}
+                      aria-label={"《" + item.title + "》更多操作"}
+                      aria-expanded={menu === item.bookId}
+                      onClick={() => {
+                        setConfirm(null);
+                        setMenu(menu === item.bookId ? null : item.bookId);
+                      }}
+                    >
+                      <Icon name="more-horizontal" size={18} />
+                    </button>
+                  </>
                 )}
               </div>
-              {!batch && (
+              {!batch && menu === item.bookId && (
                 <div className="flex flex-wrap items-center justify-end gap-x-4">
-                  <button
-                    type="button"
-                    className={linkClass}
-                    disabled={busy || !included || !canSyncBook}
-                    onClick={() => {
-                      setConfirm(null);
-                      onSync(item);
-                    }}
-                  >
-                    立即同步
-                  </button>
-                  {item.remoteStored && clearButton(item.bookId)}
+                  {item.cloudDeleted ? (
+                    <button className={linkClass} disabled={locked} onClick={() => toggle(true)}>
+                      重新上传
+                    </button>
+                  ) : (
+                    !item.deletePending && (
+                      <button
+                        type="button"
+                        className={linkClass}
+                        disabled={locked || !included || !canSyncBook}
+                        onClick={() => {
+                          setConfirm(null);
+                          onSync(item);
+                        }}
+                      >
+                        立即同步
+                      </button>
+                    )
+                  )}
+                  {!item.cloudDeleted &&
+                    (item.remoteStored || item.cloudAvailable || item.deletePending) &&
+                    clearButton(item.bookId)}
                 </div>
               )}
             </article>
@@ -1247,6 +1483,7 @@ function CloudForm({
 
 type GoogleDriveOAuthDetail = {
   readonly url?: unknown;
+  readonly provider?: unknown;
   readonly code?: unknown;
   readonly nonce?: unknown;
   readonly error?: unknown;
@@ -1254,18 +1491,6 @@ type GoogleDriveOAuthDetail = {
 
 const expired = classifyGoogleDriveError("expired");
 const initialSyncFailed = "已连接，但同步失败。请重试。";
-
-function callbackFields(detail: GoogleDriveOAuthDetail | string | null) {
-  const url = typeof detail === "string" ? detail : detail?.url;
-  if (typeof url !== "string") return typeof detail === "object" ? detail : null;
-  try {
-    const params = new URL(url).searchParams;
-    if (params.getAll("nonce").length !== 1) return null;
-    return { nonce: params.get("nonce"), code: params.get("code"), error: params.get("error") };
-  } catch {
-    return null;
-  }
-}
 
 // Only the browser wait belongs to this drawer. App owns the exchange and
 // initial sync, so closing the drawer after handoff cannot cancel either.
@@ -1282,7 +1507,7 @@ type DriveAttempt = {
   cancel: (nonce: string) => void;
 };
 
-function useGoogleDriveAuth(props: Props, onExchange: () => void) {
+function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => void) {
   const {
     byos,
     driveExchange,
@@ -1298,7 +1523,7 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
   const [pending, setPending] = useState<DriveAttempt["phase"] | null>(null);
   const [error, setError] = useState<GoogleDriveFailure | null>(null);
   const connected =
-    byos.connected && byos.provider === "gdrive" && byos !== driveExchange?.previous;
+    byos.connected && byos.provider === provider && byos !== driveExchange?.previous;
   const exchangeError = !connected ? driveExchange?.error : undefined;
   const effectiveError = error?.message ?? exchangeError;
   const failureKind =
@@ -1348,7 +1573,7 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
     const id = attemptId.current;
     const attempt: DriveAttempt = {
       phase: "starting",
-      cancel: (nonce) => void onCancelGoogleDriveAuth(nonce).catch(() => {}),
+      cancel: (nonce) => void onCancelGoogleDriveAuth(nonce, provider).catch(() => {}),
     };
     activeAttempt.current = attempt;
     setPending("starting");
@@ -1361,14 +1586,14 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
 
     try {
       // The native start command launches the browser exactly once.
-      const { started, nonce, expiresAtMs } = await onStartGoogleDriveAuth();
+      const { started, nonce, expiresAtMs } = await onStartGoogleDriveAuth(provider);
       if (id !== attemptId.current) {
         if (nonce) attempt.cancel(nonce);
         return;
       }
       if (nonce) attempt.nonce = nonce;
       if (!started || !nonce || !Number.isFinite(expiresAtMs)) {
-        fail({ kind: "unknown", message: "未能开始 Google 授权，请重试。" });
+        fail({ kind: "unknown", message: "未能开始云盘授权，请重试。" });
         return;
       }
       function hasExpired() {
@@ -1382,10 +1607,15 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
       const consume = async (detail: GoogleDriveOAuthDetail | string | null) => {
         if (id !== attemptId.current || attempt.phase !== "awaiting-browser" || hasExpired())
           return;
-        const fields = callbackFields(detail);
+        if (typeof detail === "object" && detail) {
+          if (detail.provider != null && detail.provider !== provider) return;
+          if (detail.nonce != null && detail.nonce !== nonce) return;
+        }
+        const url = typeof detail === "string" ? detail : detail?.url;
+        const fields = typeof url === "string" ? driveCallback(url, provider) : null;
         if (fields?.nonce !== nonce) return;
         if (fields.error) {
-          fail(classifyGoogleDriveError(fields.error));
+          fail(driveFailure(fields.error, provider));
           return;
         }
         if (typeof fields.code !== "string" || !fields.code) return;
@@ -1397,15 +1627,18 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
         onExchange();
         setDriveExchange({ phase: "exchanging", previous: byos });
         try {
-          await onFinishGoogleDriveAuth({
-            code: fields.code,
-            nonce,
-            syncBookFiles,
-            autoSyncOnLaunch,
-          });
+          await onFinishGoogleDriveAuth(
+            {
+              code: fields.code,
+              nonce,
+              syncBookFiles,
+              autoSyncOnLaunch,
+            },
+            provider,
+          );
           setDriveExchange({ phase: "complete", previous: byos });
         } catch (reason) {
-          const failure = classifyGoogleDriveError(reason);
+          const failure = driveFailure(reason, provider);
           setDriveExchange({
             phase: "failed",
             previous: byos,
@@ -1421,9 +1654,9 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
         if (polling || !onTakePendingOAuthUrl) return;
         polling = true;
         try {
-          await consume(await onTakePendingOAuthUrl());
+          await consume(await onTakePendingOAuthUrl(provider));
         } catch (reason) {
-          if (attempt.phase === "awaiting-browser") fail(classifyGoogleDriveError(reason));
+          if (attempt.phase === "awaiting-browser") fail(driveFailure(reason, provider));
         } finally {
           polling = false;
         }
@@ -1448,7 +1681,7 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
       };
       void takePending();
     } catch (reason) {
-      fail(classifyGoogleDriveError(reason));
+      fail(driveFailure(reason, provider));
     }
   }
 
@@ -1465,7 +1698,8 @@ function useGoogleDriveAuth(props: Props, onExchange: () => void) {
   };
 }
 
-function GoogleDriveConnectPanel({
+function DriveConnectPanel({
+  provider,
   byos,
   auto,
   actionBusy,
@@ -1474,7 +1708,8 @@ function GoogleDriveConnectPanel({
 }: Pick<Props, "byos"> & {
   auto: ReturnType<typeof useAutoSync>;
   actionBusy: boolean;
-  auth: ReturnType<typeof useGoogleDriveAuth>;
+  provider: DriveProvider;
+  auth: ReturnType<typeof useDriveAuth>;
   onCancel: () => void;
 }) {
   const [syncBooks, setSyncBooks] = useState(byos.connected ? byos.syncBookFiles : true);
@@ -1482,7 +1717,12 @@ function GoogleDriveConnectPanel({
   const waiting = auth.phase === "awaiting-browser";
   return (
     <section className="profile-stack border-t border-[var(--border-hair)] pt-4">
-      <p>连接后会立即同步进度、划线和笔记。PowlShaw 只能访问它在 Google Drive 中创建的文件。</p>
+      <p>
+        连接后会立即同步进度、划线和笔记。
+        {provider === "onedrive"
+          ? "PowlShaw 仅访问 OneDrive 中的应用文件夹。"
+          : "PowlShaw 只能访问它在 Google Drive 中创建的文件。"}
+      </p>
       <div className="profile-stack">
         <ProfileSwitch
           label="同步原书文件"
@@ -1503,8 +1743,11 @@ function GoogleDriveConnectPanel({
         )}
         {waiting && (
           <>
-            <p role="status">请在浏览器中选择 Google 账号并确认授权，然后返回 PowlShaw。</p>
-            <p className="profile-hint">{googleDriveTestingGuidance}</p>
+            <p role="status">
+              请在浏览器中选择{provider === "onedrive" ? " Microsoft " : " Google "}
+              账号并确认授权，然后返回 PowlShaw。
+            </p>
+            {provider === "gdrive" && <p className="profile-hint">{googleDriveTestingGuidance}</p>}
           </>
         )}
         {!auth.unavailable && (
@@ -1517,14 +1760,16 @@ function GoogleDriveConnectPanel({
           >
             {auth.phase === "starting" ? (
               <ProgressLabel>正在打开浏览器…</ProgressLabel>
-            ) : waiting || auth.error || byos.provider === "gdrive" ? (
+            ) : waiting || auth.error || byos.provider === provider ? (
               "重新授权"
+            ) : provider === "onedrive" ? (
+              "连接 OneDrive"
             ) : (
               "一键连接 Google Drive"
             )}
           </button>
         )}
-        {auth.pending && !byos.connected && (
+        {auth.pending && (
           <button type="button" className="profile-link" onClick={onCancel}>
             取消授权
           </button>
@@ -1575,7 +1820,7 @@ function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | 
   );
 
   useEffect(() => {
-    if (tab === "storage") void refresh();
+    if (tab === "storage" || tab === "history") void refresh(true);
     if (!tab) {
       // A newly configured drive must never inherit the previous drive's records.
       request.current++;
@@ -1611,7 +1856,21 @@ function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | 
     }
   }
 
-  return { entries, loading, historyError, refresh, audit, operation, error, manageSpace };
+  async function clear(clearAudit: boolean) {
+    const id = ++request.current;
+    setLoading(true);
+    try {
+      const result = await port.clearByosHistory({ clearHistory: !clearAudit, clearAudit });
+      if (id !== request.current) return;
+      setEntries(result.entries);
+      setAudit(result.lastAudit);
+      setHistoryError("");
+      setError("");
+    } finally {
+      if (id === request.current) setLoading(false);
+    }
+  }
+  return { entries, loading, historyError, refresh, audit, operation, error, manageSpace, clear };
 }
 
 function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["onListByosContent"]) {
@@ -1654,100 +1913,6 @@ function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["on
   return { inventory, loading, error, refresh, replace };
 }
 
-function useSyncActivity(
-  port: CloudPort,
-  connected: boolean,
-  ownerSyncing: boolean,
-  externalProgress: Props["externalProgress"],
-) {
-  const [activity, setActivity] = useState<ByosActiveSyncState>({ syncing: false, progress: null });
-  const cancellation = useRef<{ cancelled: boolean } | null>(null);
-  const revision = useRef(0);
-
-  const receive = useCallback((progress: ByosSyncProgress | null) => {
-    revision.current++;
-    if (progress?.phase === "cancelled" && cancellation.current) {
-      cancellation.current.cancelled = true;
-    }
-    setActivity({
-      syncing: !!progress && progress.phase !== "completed" && progress.phase !== "cancelled",
-      progress,
-    });
-  }, []);
-
-  const readState = useCallback(async () => {
-    const id = revision.current;
-    try {
-      const snapshot = await port.getByosSyncState?.();
-      // A live event or local completion always wins over an older snapshot.
-      if (id === revision.current && snapshot) {
-        setActivity({
-          syncing: snapshot.syncing,
-          progress: snapshot.syncing ? snapshot.progress : null,
-        });
-      }
-    } catch {
-      // The event stream still works when the device cannot supply a snapshot.
-    }
-  }, [port]);
-
-  useEffect(() => {
-    if (!connected) {
-      receive(null);
-      return;
-    }
-    void readState();
-    const unsubscribe = port.onByosSyncProgress?.(receive);
-    return () => {
-      revision.current++;
-      unsubscribe?.();
-    };
-  }, [port, connected, receive, readState]);
-
-  const previousOwner = useRef(ownerSyncing);
-  const previousProgress = useRef(externalProgress);
-  useEffect(() => {
-    // A reopened sheet can miss the final event when its owner finishes.
-    const ownerFinished = previousOwner.current && !ownerSyncing;
-    const externalFinished = previousProgress.current && !externalProgress;
-    if (ownerFinished || externalFinished) {
-      receive(null);
-    }
-    previousOwner.current = ownerSyncing;
-    previousProgress.current = externalProgress;
-  }, [ownerSyncing, externalProgress, receive]);
-
-  useEffect(() => {
-    if (connected && externalProgress) receive(externalProgress);
-  }, [connected, externalProgress, receive]);
-
-  useEffect(() => {
-    if (!connected || ownerSyncing) return;
-    if (activity.syncing && port.getByosSyncState) {
-      // Recheck after a quiet period, including clients without progress events.
-      let checking = false;
-      const timer = window.setInterval(async () => {
-        if (checking) return;
-        checking = true;
-        await readState();
-        checking = false;
-      }, 4000);
-      return () => window.clearInterval(timer);
-    }
-    if (!activity.syncing && activity.progress) {
-      const timer = window.setTimeout(() => receive(null), 2000);
-      return () => window.clearTimeout(timer);
-    }
-  }, [activity, connected, ownerSyncing, port, readState, receive]);
-
-  return {
-    syncing: ownerSyncing || activity.syncing,
-    syncProgress: activity.progress,
-    clearProgress: () => receive(null),
-    cancellation,
-  };
-}
-
 export function ByosSyncSheet(props: Props) {
   const {
     action,
@@ -1768,23 +1933,21 @@ export function ByosSyncSheet(props: Props) {
   const byos = updated?.source === props.byos ? updated.status : props.byos;
   function publish(status: ByosStatus) {
     setUpdated({ source: props.byos, status });
-    props.onSyncStatusChange?.(status);
+    props.onByosStatusSync?.(status);
   }
 
-  const [selectedPreset, setPreset] = useState<CloudPreset>(() =>
-    props.driveExchange ? "gdrive" : currentPreset(byos),
-  );
+  const [selectedPreset, setPreset] = useState<CloudPreset>(() => currentPreset(byos));
   const [selected, setSelected] = useState<string | null>(null);
   const [configuring, setConfiguring] = useState(false);
   const [disconnect, setDisconnect] = useState(false);
-  const [tab, setTab] = useState<SyncTab>("policy");
+  const [tab, setTab] = useState<SyncTab>(props.cloudSyncSection ?? "overview");
+  useEffect(() => {
+    setTab(props.cloudSyncSection ?? "overview");
+  }, [props.cloudSyncSection, props.openCloudSyncNonce]);
   const [bookView, setBookView] = useState<BookView>({ query: "", filter: "all" });
-  const { syncing, syncProgress, clearProgress, cancellation } = useSyncActivity(
-    port,
-    byos.connected,
-    props.syncing,
-    props.externalProgress,
-  );
+  const syncProgress = props.externalByosProgress ?? null;
+  const syncing = props.syncing || !!syncProgress;
+  const cancellation = useRef<{ cancelled: boolean } | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState("");
   const auto = useAutoSync({ ...props, byos });
@@ -1798,7 +1961,12 @@ export function ByosSyncSheet(props: Props) {
   const lastSyncAt = normalizeSyncTime(byos.lastSyncAt);
   const omittedBooks = byos.omittedBooks ?? [];
   const omitted = Math.max(byos.omittedBookFiles ?? 0, omittedBooks.length);
-  const auth = useGoogleDriveAuth(props, () => setConfiguring(false));
+  const provider = selectedPreset === "onedrive" ? "onedrive" : "gdrive";
+  const driveName = provider === "onedrive" ? "OneDrive" : "Google Drive";
+  const auth = useDriveAuth(props, provider, () => {
+    setConfiguring(false);
+    setTab("overview");
+  });
   const showForm =
     !auth.exchanging &&
     !hasConflicts &&
@@ -1817,7 +1985,7 @@ export function ByosSyncSheet(props: Props) {
     () => inventory?.books.filter((item) => bookFilter(item) === "attention").length ?? 0,
     [inventory],
   );
-  const managing = ["auditing", "pruning", "deleting"].includes(syncProgress?.phase ?? "");
+
   const busy = action.busy || syncing || records.operation !== null || network.saving;
   const bookBusy = busy || content.loading || !!content.error;
 
@@ -1828,7 +1996,7 @@ export function ByosSyncSheet(props: Props) {
   useEffect(() => {
     if (wasRunning.current && !syncing && ready) {
       void refreshInventory();
-      if (tab === "storage" || audit) void refreshHistory(true);
+      if (tab === "storage" || tab === "history" || audit) void refreshHistory(true);
     }
     wasRunning.current = syncing;
   }, [syncing, ready, tab, audit, refreshInventory, refreshHistory]);
@@ -1836,7 +2004,6 @@ export function ByosSyncSheet(props: Props) {
   function finishLocalWork() {
     // Work started here already updates its own inventory or audit.
     wasRunning.current = false;
-    clearProgress();
   }
 
   async function manageSpace(kind: "audit" | "prune") {
@@ -1849,16 +2016,23 @@ export function ByosSyncSheet(props: Props) {
   }
 
   async function cancelSync() {
-    if (!syncing || cancellation.current || !port.cancelByosSync) return;
+    if (!syncProgress?.cancellable || cancellation.current) return;
     const attempt = { cancelled: false };
     cancellation.current = attempt;
     setCancelling(true);
     setCancelError("");
     try {
-      const result = await port.cancelByosSync();
+      const result = props.onCancelByosSync
+        ? await props.onCancelByosSync()
+        : await port.cancelByosSync(syncProgress.jobId);
       if (attempt !== cancellation.current) return;
-      if (!result.cancelled) throw new Error();
-      attempt.cancelled = true;
+      if (!result) throw new Error();
+      attempt.cancelled = result.cancelled;
+      if (!result.cancelled) {
+        cancellation.current = null;
+        setCancelling(false);
+        if (result.state === "committing") setCancelError("正在完成最后提交…");
+      }
     } catch {
       if (attempt !== cancellation.current) return;
       cancellation.current = null;
@@ -1868,21 +2042,14 @@ export function ByosSyncSheet(props: Props) {
   }
 
   useEffect(() => {
-    if (syncing) return;
-    cancellation.current = null;
+    if (syncProgress?.jobId || !props.syncing) cancellation.current = null;
     setCancelling(false);
     setCancelError("");
-  }, [syncing]);
+  }, [syncProgress?.jobId, props.syncing]);
 
-  const googleDriveAvailable = auth.enabled && !auth.unavailable;
-  const preset =
-    selectedPreset === "gdrive" && !googleDriveAvailable ? "jianguoyun" : selectedPreset;
+  const preset = selectedPreset;
   const targetName = presets.find(([key]) => key === preset)?.[1];
-  const showGoogleDriveFirst = !byos.connected && preset === "gdrive" && !auth.error;
-  const presetOptions = presets.filter(
-    ([key]) => key !== "gdrive" || (googleDriveAvailable && !showGoogleDriveFirst),
-  );
-
+  const presetOptions = presets;
   const renderPresetButton = ([key, label, hint]: (typeof presets)[number]) => (
     <button
       key={key}
@@ -1902,7 +2069,7 @@ export function ByosSyncSheet(props: Props) {
       <span>{label}</span>
       <span className="profile-hint">
         {hint}
-        {byos.connected && byos.provider !== "gdrive" && key === currentPreset(byos) && " · 已连接"}
+        {byos.connected && key === currentPreset(byos) && " · 已连接"}
         {preset === key && <Icon name="check" size={14} />}
       </span>
     </button>
@@ -1936,7 +2103,6 @@ export function ByosSyncSheet(props: Props) {
       },
       "同步失败，请检查网络和云盘配置后重试。",
       async () => {
-        clearProgress();
         setSyncing(true);
         try {
           if (item) {
@@ -1967,12 +2133,12 @@ export function ByosSyncSheet(props: Props) {
 
   function updatePolicy(patch: PolicyPatch) {
     if (!ready || bookBusy || !inventory) return;
-    const next = { ...policy, ...patch };
+
     void action.run("正在保存…", "已保存同步设置。", "未能保存同步设置，请重试。", async () => {
       try {
         const status = props.onUpdateByosPolicy
-          ? await props.onUpdateByosPolicy(next)
-          : await port.updateByosPolicy(next);
+          ? await props.onUpdateByosPolicy(patch)
+          : await port.updateByosPolicy(patch);
         if (status) publish(status);
       } finally {
         await content.refresh();
@@ -1980,8 +2146,42 @@ export function ByosSyncSheet(props: Props) {
     });
   }
 
+  // Serialize row writes so a late inventory cannot undo a later row's change.
+  const rowWrites = useRef(Promise.resolve());
+  function toggleBook(item: ByosBookSyncItem, include: boolean) {
+    const task = rowWrites.current.then(async () => {
+      if (item.cloudDeleted && include) {
+        const patch = { restoreBookId: item.bookId, syncBookFiles: true };
+        const status = props.onUpdateByosPolicy
+          ? await props.onUpdateByosPolicy(patch)
+          : await port.updateByosPolicy(patch);
+        if (!status) throw new Error();
+        publish(status);
+        try {
+          const result = await port.syncByosBook?.(item.bookId);
+          if (!result) throw new Error();
+          content.replace(result.inventory);
+          publish(result.status);
+        } catch (error) {
+          // The restore intent may already have been committed before upload failed.
+          await content.refresh();
+          throw error;
+        }
+      } else {
+        const next = await port.batchUpdateByosBooks?.(
+          [item.bookId],
+          include ? "include" : "exclude",
+        );
+        if (!next) throw new Error();
+        content.replace(next);
+      }
+    });
+    rowWrites.current = task.catch(() => {});
+    return task;
+  }
   async function changeBooks(
     kind: BatchAction,
+    ids: string[],
     apply: () => Promise<ByosContentInventory> | undefined,
   ) {
     if (!ready || bookBusy) return false;
@@ -1989,13 +2189,35 @@ export function ByosSyncSheet(props: Props) {
     return runCloudAction(
       action,
       deleting ? "正在清除云端原书…" : "正在更新原书设置…",
-      deleting ? "已清除云端原书，本机书籍已保留。" : "已更新原书设置。",
+      (next: ByosContentInventory): CloudFeedback => {
+        if (!deleting) return { state: "success", message: "已更新原书设置。" };
+        const states = ids.map((id) => next.results?.find((r) => r.bookId === id)?.state);
+        const confirmed = states.filter((state) => state === "confirmed").length;
+        const pending = states.filter((state) => state === "pending").length;
+        const failed = ids.length - confirmed - pending;
+        if (confirmed === ids.length)
+          return {
+            state: "success",
+            message: "已删除 " + confirmed + " 本云端原书，本机书籍已保留。",
+          };
+        return {
+          state: failed ? "error" : "neutral",
+          message: [
+            confirmed && "已删除 " + confirmed + " 本",
+            pending && pending + " 本待确认，下次同步时重试",
+            failed && failed + " 本删除未完成，请检查后重试",
+          ]
+            .filter(Boolean)
+            .join("。"),
+        };
+      },
       deleting ? "清除未完成，请刷新清单后重试。" : "未能更新原书设置，请重试。",
       async () => {
         try {
           const next = await apply();
           if (!next) throw new Error();
           content.replace(next);
+          return next;
         } catch (error) {
           void content.refresh();
           throw error;
@@ -2038,6 +2260,14 @@ export function ByosSyncSheet(props: Props) {
     );
     if (ok) setSelected(null);
   }
+  function clearRecords(audit: boolean) {
+    void action.run(
+      "正在清除…",
+      audit ? "上次检查缓存已清除。" : "本机同步记录已清除。",
+      "清除失败，请重试。",
+      () => records.clear(audit),
+    );
+  }
   if (!isTauriRuntime() || byos.available === false)
     return (
       <WarmDrawer open title="跨设备云同步" onClose={onClose} maxHeightClass="max-h-[92dvh]">
@@ -2071,340 +2301,374 @@ export function ByosSyncSheet(props: Props) {
       presentation="reading"
       title="跨设备云同步"
       onClose={() => guardedClose(onClose)}
-      maxHeightClass="max-h-[92dvh]"
+      maxHeightClass="ps-cloud-page"
     >
-      <div
-        className="profile-stack min-w-0 max-w-full py-4 [overflow-wrap:anywhere] [&_button]:min-h-[44px] [&_button]:min-w-[44px] [&_input]:min-h-[44px] [&_input]:min-w-[44px] [&_input]:max-w-full [&_summary]:min-h-[44px] [&_summary]:min-w-[44px]"
-        style={{ gap: 20 }}
+      <SyncTabs
+        active={tab}
+        onChange={(next) => {
+          setTab(next);
+          action.clear();
+        }}
+        attentionCount={attentionCount}
       >
-        <section className="flex flex-col gap-2">
-          {available ? (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                <span
-                  className="profile-pill min-w-0 max-w-full whitespace-normal"
-                  data-tone="success"
-                >
-                  <Icon name="check" size={14} />
-                  <span className="min-w-0 [overflow-wrap:anywhere]">{connectionStatus(byos)}</span>
-                </span>
-                <span className="profile-hint ps-tabular">待同步 {byos.pendingOps} 条</span>
-              </div>
-              <p className="profile-hint m-0">
-                {lastSyncAt ? "上次同步 " + formatTime(lastSyncAt) : "还没有同步记录"}
-              </p>
-              {omitted > 0 && (
-                <div role="status" className="profile-status">
-                  有 {omitted} 份原书文件未同步，可在「原书管理」查看原因。
-                </div>
-              )}
-              {ready && !syncing && (
-                <button
-                  type="button"
-                  className="profile-button ps-tap-44 mt-2 min-h-12 w-full"
-                  data-tone="accent"
-                  disabled={busy}
-                  onClick={() => void sync()}
-                >
-                  一键同步
-                </button>
-              )}
-            </>
-          ) : byos.connected ? (
-            <div>
-              <p>{connectionStatus(byos)}</p>
-              <p className="profile-hint">如需同步，请更改配置并选择可用的云盘。</p>
-            </div>
-          ) : (
-            <div className="flex items-center gap-3">
-              <Icon
-                name="cloud"
-                size={24}
-                className="shrink-0 text-[var(--accent-vermilion-ink)]"
-              />
-              <p>选择你的个人云盘，在多台设备间同步进度、划线与笔记</p>
-            </div>
-          )}
-          {(syncing || syncProgress) && (
-            <SyncProgressPanel
-              progress={syncProgress}
-              syncing={syncing && syncProgress?.phase !== "cancelled"}
-              cancelling={cancelling && syncProgress?.phase !== "cancelled"}
-              {...(port.cancelByosSync && !managing && { onCancel: () => void cancelSync() })}
-            />
-          )}
-          {cancelError && (
-            <p role="alert" className="profile-status" data-state="error">
-              {cancelError}
-            </p>
-          )}
-          {auth.phase === "syncing-initial" && (
-            <ProgressLabel>已连接 Google Drive，正在首次同步。关闭此页不会中断同步。</ProgressLabel>
-          )}
-          {auth.phase === "exchanging" && !hasConflicts && (
-            <ProgressLabel>正在确认 Google 授权…</ProgressLabel>
-          )}
-          {auth.failedSync && (
-            <p role="alert" className="profile-status" data-state="error">
-              {initialSyncFailed}
-            </p>
-          )}
-          {auth.phase === "complete" &&
-            byos.connected &&
-            byos.provider === "gdrive" &&
-            lastSyncAt &&
-            !hasConflicts && <p role="status">首次同步已完成。</p>}
-          {((!showForm && !syncing) || (showForm && preset === "gdrive")) && action.status}
-        </section>
-        {hasConflicts && (
-          <section>
-            <h3 className="ps-display-title">待处理的版本（{conflicts.length}）</h3>
-            <p className="profile-hint my-2">可一起处理，也可逐项对照两个版本。</p>
-            <BatchConflictBar
-              count={conflicts.length}
-              busy={busy || auth.exchanging || !port.resolveAllByosConflicts}
-              onResolveAll={(resolution) => void resolveAll(resolution)}
-            />
-            {conflicts.map((item) => {
-              const { title, label, local, remote } = conflictPreview(item);
-              const summary =
-                local === remote ? local : `${local.slice(0, 28)} · ${remote.slice(0, 28)}`;
-              return (
-                <ProfileRow
-                  key={item.id}
-                  title={title}
-                  hint={[title !== label && label, summary.slice(0, 60)]
-                    .filter(Boolean)
-                    .join(" · ")}
-                  disabled={busy || auth.exchanging}
-                  onClick={() => {
-                    action.clear();
-                    setSelected(item.id);
-                  }}
-                />
-              );
-            })}
-          </section>
+        {(syncing || syncProgress) && (
+          <SyncProgressPanel
+            progress={syncProgress}
+            syncing={syncing && syncProgress?.phase !== "cancelled"}
+            cancelling={cancelling && syncProgress?.phase !== "cancelled"}
+            {...(syncProgress?.cancellable && { onCancel: () => void cancelSync() })}
+          />
         )}
-        {connected && (
+        {cancelError && (
+          <p role="alert" className="profile-status" data-state="error">
+            {cancelError}
+          </p>
+        )}
+
+        {action.status}
+        {tab === "overview" && (
           <>
-            {ready && (
-              <SyncTabs active={tab} onChange={setTab} attentionCount={attentionCount}>
-                {tab !== "storage" && content.error && (
-                  <div className="flex flex-wrap items-center justify-between gap-2" role="alert">
-                    <span className="profile-hint">{content.error}</span>
+            <section className="flex flex-col gap-2">
+              {available ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                    <span
+                      className="profile-pill min-w-0 max-w-full whitespace-normal"
+                      data-tone="success"
+                    >
+                      <Icon name="check" size={14} />
+                      <span className="min-w-0 [overflow-wrap:anywhere]">
+                        {connectionStatus(byos)}
+                      </span>
+                    </span>
+                    <span className="profile-hint ps-tabular">待同步 {byos.pendingOps} 条</span>
+                  </div>
+                  <p className="profile-hint m-0">
+                    {lastSyncAt ? "上次同步 " + formatTime(lastSyncAt) : "还没有同步记录"}
+                  </p>
+                  {omitted > 0 && (
+                    <div role="status" className="profile-status">
+                      有 {omitted} 份原书文件未同步，可在「原书管理」查看原因。
+                    </div>
+                  )}
+                  {ready && !syncing && (
                     <button
                       type="button"
-                      className={linkClass}
-                      disabled={busy || content.loading}
-                      onClick={() => void content.refresh()}
+                      className="profile-button ps-tap-44 mt-2 min-h-12 w-full"
+                      data-tone="accent"
+                      disabled={busy}
+                      onClick={() => void sync()}
                     >
-                      刷新清单
+                      立即同步
                     </button>
-                  </div>
-                )}
-                {tab === "policy" && (
-                  <SyncPolicySettings
-                    policy={policy}
-                    network={network}
-                    networkDisabled={busy}
-                    autoOnLaunch={props.autoSyncOnLaunch ?? byos.autoSyncOnLaunch ?? auto.checked}
-                    disabled={bookBusy || !inventory || auto.pending}
-                    onUpdate={updatePolicy}
+                  )}
+                </>
+              ) : byos.connected ? (
+                <div>
+                  <p>{connectionStatus(byos)}</p>
+                  <p className="profile-hint">如需同步，请更改配置并选择可用的云盘。</p>
+                </div>
+              ) : (
+                <div className="flex items-center gap-3">
+                  <Icon
+                    name="cloud"
+                    size={24}
+                    className="shrink-0 text-[var(--accent-vermilion-ink)]"
                   />
-                )}
-                {tab === "books" &&
-                  (inventory ? (
-                    <BookManager
-                      inventory={inventory}
-                      attentionCount={attentionCount}
-                      onRetry={() => void sync()}
-                      view={bookView}
-                      onViewChange={setBookView}
-                      busy={bookBusy}
-                      canBatch={!!port.batchUpdateByosBooks}
-                      canSyncBook={!!port.syncByosBook}
-                      onRefresh={() => void content.refresh()}
-                      onUpdate={updatePolicy}
-                      onSync={(item) => void sync(item)}
-                      onDelete={(id) =>
-                        void changeBooks("delete_cloud", () =>
-                          props.onDeleteByosCloudBook
-                            ? props.onDeleteByosCloudBook(id)
-                            : port.deleteByosCloudBook(id),
-                        )
-                      }
-                      onBatch={(ids, kind) =>
-                        changeBooks(kind, () => port.batchUpdateByosBooks?.(ids, kind))
-                      }
+                  <p>选择你的个人云盘，在多台设备间同步进度、划线与笔记</p>
+                </div>
+              )}
+
+              {auth.phase === "syncing-initial" && (
+                <ProgressLabel>
+                  已连接 {driveName}，正在首次同步。关闭此页不会中断同步。
+                </ProgressLabel>
+              )}
+              {auth.phase === "exchanging" && !hasConflicts && (
+                <ProgressLabel>正在确认 {driveName} 授权…</ProgressLabel>
+              )}
+              {auth.failedSync && (
+                <p role="alert" className="profile-status" data-state="error">
+                  {initialSyncFailed}
+                </p>
+              )}
+              {auth.phase === "complete" &&
+                byos.connected &&
+                byos.provider === provider &&
+                lastSyncAt &&
+                !hasConflicts && <p role="status">首次同步已完成。</p>}
+
+              {!available && (
+                <button
+                  className="profile-button"
+                  data-tone="accent"
+                  onClick={() => setTab("settings")}
+                >
+                  连接云盘
+                </button>
+              )}
+              {auth.error && <p role="alert">{auth.error}</p>}
+            </section>
+            {hasConflicts && (
+              <section>
+                <h3 className="ps-display-title">待处理的版本（{conflicts.length}）</h3>
+                <p className="profile-hint my-2">可一起处理，也可逐项对照两个版本。</p>
+                <BatchConflictBar
+                  count={conflicts.length}
+                  busy={busy || auth.exchanging || !port.resolveAllByosConflicts}
+                  onResolveAll={(resolution) => void resolveAll(resolution)}
+                />
+                {conflicts.map((item) => {
+                  const { title, label, local, remote } = conflictPreview(item);
+                  const summary =
+                    local === remote ? local : `${local.slice(0, 28)} · ${remote.slice(0, 28)}`;
+                  return (
+                    <ProfileRow
+                      key={item.id}
+                      title={title}
+                      hint={[title !== label && label, summary.slice(0, 60)]
+                        .filter(Boolean)
+                        .join(" · ")}
+                      disabled={busy || auth.exchanging}
+                      onClick={() => {
+                        action.clear();
+                        setSelected(item.id);
+                      }}
                     />
-                  ) : (
-                    !content.error && <ProgressLabel>正在读取原书清单…</ProgressLabel>
-                  ))}
-                {tab === "storage" && (
-                  <div className="flex min-w-0 flex-col gap-5">
-                    <CloudStoragePanel
-                      audit={records.audit}
-                      auditing={records.operation === "audit" || syncProgress?.phase === "auditing"}
-                      pruning={records.operation === "prune" || syncProgress?.phase === "pruning"}
-                      busy={busy}
-                      error={records.error}
-                      onAudit={() => void manageSpace("audit")}
-                      onPrune={() => void manageSpace("prune")}
-                    />
-                    {records.historyError && (
-                      <p className="profile-status" role="alert" data-state="error">
-                        {records.historyError}
-                      </p>
-                    )}
-                    {!records.loading && !records.historyError && records.entries?.length === 0 ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p role="status" className="profile-hint m-0">
-                          还没有同步记录。
-                        </p>
-                        <button
-                          type="button"
-                          className={linkClass}
-                          onClick={() => void records.refresh()}
-                        >
-                          刷新记录
-                        </button>
-                      </div>
-                    ) : (
-                      <SyncHistoryPanel
-                        entries={records.entries ?? []}
-                        loading={records.loading || (!records.entries && !records.historyError)}
-                        onRefresh={() => void records.refresh()}
-                      />
-                    )}
-                  </div>
-                )}
-              </SyncTabs>
+                  );
+                })}
+              </section>
             )}
-            <div className="flex justify-between border-t border-[var(--border-hair)] pt-3">
-              <button
-                className="profile-link"
-                disabled={busy}
-                onClick={() => {
-                  action.clear();
-                  props.setDriveExchange(null);
-                  setPreset(currentPreset(byos));
-                  setConfiguring(true);
-                }}
-              >
-                更改云盘
-              </button>
-              <button
-                className="profile-link"
-                disabled={busy}
-                onClick={() => {
-                  action.clear();
-                  props.setDriveExchange(null);
-                  setDisconnect(true);
-                }}
-              >
-                断开连接
-              </button>
-            </div>
           </>
         )}
-        {disconnect && byos.connected && !hasConflicts && (
-          <>
-            <p>
-              {available ? "断开连接后，这台设备将停止同步。" : "要解除这台设备与云盘的关联吗？"}
-            </p>
-            <div className="flex justify-between">
-              <button
-                className="profile-button"
-                disabled={action.busy || auth.exchanging}
-                onClick={() => setDisconnect(false)}
-              >
-                取消
-              </button>
-              <button
-                className="profile-link"
-                disabled={action.busy || auth.exchanging}
-                onClick={() =>
-                  void action.run("正在断开…", "已断开云盘连接", "断开失败，请重试。", async () => {
-                    await onDisconnectByos();
-                    setDisconnect(false);
-                    setPreset("gdrive");
-                  })
-                }
-              >
-                确认断开
-              </button>
-            </div>
-          </>
+        {!ready && tab !== "overview" && tab !== "settings" && (
+          <ProfileRow
+            title={hasConflicts ? "处理同步冲突" : "连接云盘"}
+            hint={hasConflicts ? "处理后即可继续管理云盘。" : "请先在同步设置中连接个人云盘。"}
+            onClick={() => setTab(hasConflicts ? "overview" : "settings")}
+          />
         )}
-        {showForm && (
+        {ready && (
           <>
-            {auth.error && (
-              <p role="alert" className="profile-status" data-state="error">
-                {auth.error}
-                <br />
-                在国内可直接连接坚果云、自建 WebDAV 或 Cloudflare R2 / S3，无需代理。
-              </p>
-            )}
-            {(byos.connected || auth.pending) && (
-              <p className="profile-hint" role="status">
-                当前使用：{byos.connected ? connectionName(byos) : "未连接"} / 正在连接：
-                {targetName}
-              </p>
-            )}
-            {!showGoogleDriveFirst && (
-              <div className="profile-presets" role="group" aria-label="选择个人云盘">
-                {presetOptions.map(renderPresetButton)}
+            {(tab === "settings" || tab === "books") && content.error && (
+              <div className="flex flex-wrap items-center justify-between gap-2" role="alert">
+                <span className="profile-hint">{content.error}</span>
+                <button
+                  type="button"
+                  className={linkClass}
+                  disabled={busy || content.loading}
+                  onClick={() => void content.refresh()}
+                >
+                  刷新清单
+                </button>
               </div>
             )}
-            {preset === "gdrive" ? (
-              <GoogleDriveConnectPanel
-                byos={byos}
-                auto={auto}
-                actionBusy={action.busy}
-                auth={auth}
-                onCancel={() => guardedClose()}
-              />
-            ) : (
-              <CloudForm
-                key={preset}
-                {...props}
-                preset={preset}
-                action={action}
-                auto={auto}
-                onConfigureByos={async (input) => {
-                  await onConfigureByos(input);
-                  props.setDriveExchange(null);
-                  auth.cancel();
-                  setPreset(preset);
-                  setConfiguring(false);
-                }}
+            {tab === "settings" && (
+              <SyncPolicySettings
+                policy={policy}
+                autoOnLaunch={props.autoSyncOnLaunch ?? byos.autoSyncOnLaunch ?? auto.checked}
+                disabled={bookBusy || !inventory || auto.pending}
+                onUpdate={updatePolicy}
               />
             )}
-            {showGoogleDriveFirst && (
-              <Disclosure label="选择其他云盘">
-                <div className="profile-presets" role="group" aria-label="选择其他云盘">
-                  {presetOptions.map(renderPresetButton)}
-                </div>
-              </Disclosure>
+            {tab === "books" &&
+              (inventory ? (
+                <BookManager
+                  inventory={inventory}
+                  attentionCount={attentionCount}
+                  onRetry={() => void sync()}
+                  view={bookView}
+                  onViewChange={setBookView}
+                  busy={bookBusy}
+                  canBatch={!!port.batchUpdateByosBooks}
+                  canSyncBook={!!port.syncByosBook}
+                  onRefresh={() => void content.refresh()}
+                  onToggle={toggleBook}
+                  shelf={props.books}
+                  onSync={(item) => void sync(item)}
+                  onDelete={(id) =>
+                    changeBooks("delete_cloud", [id], () =>
+                      props.onDeleteByosCloudBook
+                        ? props.onDeleteByosCloudBook(id)
+                        : port.deleteByosCloudBook(id),
+                    )
+                  }
+                  onBatch={(ids, kind) =>
+                    changeBooks(kind, ids, () => port.batchUpdateByosBooks?.(ids, kind))
+                  }
+                />
+              ) : (
+                !content.error && <ProgressLabel>正在读取原书清单…</ProgressLabel>
+              ))}
+            {tab === "storage" && (
+              <div className="flex min-w-0 flex-col gap-5">
+                <CloudStoragePanel
+                  audit={records.audit}
+                  onClear={() => clearRecords(true)}
+                  auditing={records.operation === "audit" || syncProgress?.phase === "auditing"}
+                  pruning={records.operation === "prune" || syncProgress?.phase === "pruning"}
+                  busy={busy}
+                  error={records.error}
+                  onAudit={() => void manageSpace("audit")}
+                  onPrune={() => void manageSpace("prune")}
+                />
+              </div>
             )}
-            {byos.connected && (
-              <button
-                disabled={action.busy || auth.exchanging}
-                className="profile-link"
-                onClick={() => {
-                  guardedClose();
-                  action.clear();
-                  props.setDriveExchange(null);
-                  setConfiguring(false);
-                }}
-              >
-                取消更改
-              </button>
+            {tab === "history" && (
+              <SyncHistoryPanel
+                entries={records.entries ?? []}
+                loading={records.loading || (!records.entries && !records.historyError)}
+                busy={busy}
+                onRefresh={() => void records.refresh()}
+                onClear={() => clearRecords(false)}
+              />
+            )}
+            {(tab === "storage" || tab === "history") && records.historyError && (
+              <p role="alert" className="profile-status">
+                {records.historyError}
+              </p>
             )}
           </>
         )}
-      </div>
+        {tab === "settings" && (
+          <>
+            <NetworkSection network={network} disabled={busy} />
+            <h3 className="ps-display-title">云盘账号</h3>
+            {hasConflicts && (
+              <button className="profile-link" onClick={() => setTab("overview")}>
+                先处理同步冲突
+              </button>
+            )}
+            {connected && (
+              <>
+                <p>{connectionStatus(byos)}</p>
+                <div className="flex justify-between border-t border-[var(--border-hair)] pt-3">
+                  <button
+                    className="profile-link"
+                    disabled={busy}
+                    onClick={() => {
+                      action.clear();
+                      props.setDriveExchange(null);
+                      setPreset(currentPreset(byos));
+                      setConfiguring(true);
+                    }}
+                  >
+                    更改云盘
+                  </button>
+                  <button
+                    className="profile-link"
+                    disabled={busy}
+                    onClick={() => {
+                      action.clear();
+                      props.setDriveExchange(null);
+                      setDisconnect(true);
+                    }}
+                  >
+                    断开连接
+                  </button>
+                </div>
+              </>
+            )}
+            {disconnect && byos.connected && !hasConflicts && (
+              <>
+                <p>
+                  {available
+                    ? "断开连接后，这台设备将停止同步。"
+                    : "要解除这台设备与云盘的关联吗？"}
+                </p>
+                <div className="flex justify-between">
+                  <button
+                    className="profile-button"
+                    disabled={action.busy || auth.exchanging}
+                    onClick={() => setDisconnect(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className="profile-link"
+                    disabled={action.busy || auth.exchanging}
+                    onClick={() =>
+                      void action.run(
+                        "正在断开…",
+                        "已断开云盘连接",
+                        "断开失败，请重试。",
+                        async () => {
+                          await onDisconnectByos();
+                          setDisconnect(false);
+                          setPreset("gdrive");
+                        },
+                      )
+                    }
+                  >
+                    确认断开
+                  </button>
+                </div>
+              </>
+            )}
+            {showForm && (
+              <>
+                {auth.error && (
+                  <p role="alert" className="profile-status" data-state="error">
+                    {auth.error}
+                    <br />
+                    在国内可直接连接坚果云、自建 WebDAV 或 Cloudflare R2 / S3，无需代理。
+                  </p>
+                )}
+                {(byos.connected || auth.pending) && (
+                  <p className="profile-hint" role="status">
+                    当前使用：{byos.connected ? connectionName(byos) : "未连接"} / 正在连接：
+                    {targetName}
+                  </p>
+                )}
+                <div className="profile-presets" role="group" aria-label="选择个人云盘">
+                  {presetOptions.map(renderPresetButton)}
+                </div>
+                {preset === "gdrive" || preset === "onedrive" ? (
+                  <DriveConnectPanel
+                    provider={preset}
+                    key={preset}
+                    byos={byos}
+                    auto={auto}
+                    actionBusy={action.busy}
+                    auth={auth}
+                    onCancel={() => guardedClose()}
+                  />
+                ) : (
+                  <CloudForm
+                    key={preset}
+                    {...props}
+                    preset={preset}
+                    action={action}
+                    auto={auto}
+                    onConfigureByos={async (input) => {
+                      await onConfigureByos(input);
+                      props.setDriveExchange(null);
+                      auth.cancel();
+                      setPreset(preset);
+                      setConfiguring(false);
+                      setTab("overview");
+                    }}
+                  />
+                )}
+                {byos.connected && (
+                  <button
+                    disabled={action.busy || auth.exchanging}
+                    className="profile-link"
+                    onClick={() => {
+                      guardedClose();
+                      action.clear();
+                      props.setDriveExchange(null);
+                      setConfiguring(false);
+                    }}
+                  >
+                    取消更改
+                  </button>
+                )}
+              </>
+            )}
+          </>
+        )}
+      </SyncTabs>
     </WarmDrawer>
   );
 }

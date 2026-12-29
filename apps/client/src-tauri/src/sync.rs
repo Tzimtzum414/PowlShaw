@@ -9,7 +9,7 @@ use ps_sync_byos::{
     SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate,
 };
 pub(crate) mod management;
-pub use management::cancel_active;
+
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value as V, json};
@@ -62,8 +62,13 @@ impl DriveAuth {
 
     pub(crate) fn before_lock(&self, name: &str, args: &V) -> Result<Option<u64>> {
         let nonce = match name {
-            "byos_gdrive_start_auth" | "byos_configure" | "byos_disconnect" => None,
-            "byos_gdrive_cancel_auth" => Some(nonempty(args, "nonce").ok_or_else(invalid_state)?),
+            "byos_gdrive_start_auth"
+            | "byos_onedrive_auth_start"
+            | "byos_configure"
+            | "byos_disconnect" => None,
+            "byos_gdrive_cancel_auth" | "byos_onedrive_auth_cancel" => {
+                Some(nonempty(args, "nonce").ok_or_else(invalid_state)?)
+            }
             _ => return Ok(None),
         };
         self.invalidate(nonce)
@@ -240,7 +245,10 @@ mod callback {
         ensure!(parts.next() == Some("GET"));
         let path = parts.next().context("callback path")?;
         ensure!(matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) && parts.next().is_none());
-        ensure!(path.starts_with("/oauth/gdrive?") && !path.contains('#'));
+        ensure!(
+            (path.starts_with("/oauth/gdrive?") || path.starts_with("/oauth/onedrive?"))
+                && !path.contains('#')
+        );
         let url = format!("http://127.0.0.1:{port}{path}");
         let parsed = reqwest::Url::parse(&url)?;
         let (received, success) = callback_result(&parsed)?;
@@ -287,7 +295,7 @@ mod callback {
             "授权未完成，请返回 PowlShaw。"
         };
         let body = format!(
-            r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PowlShaw · Google Drive 授权</title></head><body><main><h1>{message}</h1></main></body></html>"#
+            r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PowlShaw · 云盘授权</title></head><body><main><h1>{message}</h1></main></body></html>"#
         );
         // A closed browser tab must not lose an already validated callback.
         let _ = write!(
@@ -301,6 +309,7 @@ mod callback {
         listener: TcpListener,
         port: u16,
         nonce: &str,
+        provider: &str,
         active: impl Fn() -> bool,
     ) -> Result<(TcpStream, String, bool)> {
         while active() {
@@ -328,6 +337,9 @@ mod callback {
                 continue;
             };
             ensure!(active());
+            if !url.starts_with(&format!("http://127.0.0.1:{port}/oauth/{provider}?")) {
+                continue;
+            }
             return Ok((stream, url, success));
         }
         Err(invalid_state().into())
@@ -348,6 +360,7 @@ mod callback {
         nonce: String,
         generation: u64,
         deadline: Instant,
+        provider: String,
     ) -> Result<()> {
         ensure!(valid_nonce(&nonce), invalid_state());
         let port = listener.local_addr()?.port();
@@ -358,9 +371,13 @@ mod callback {
                 let state = app.state::<crate::State>();
                 let auth = &state.drive_auth;
                 let active = || Instant::now() < deadline && auth.check(generation).is_ok();
-                let (url, response) = match receive(listener, port, &nonce, active) {
+                let (url, response) = match receive(listener, port, &nonce, &provider, active) {
                     Ok((stream, url, success)) => (url, Some((stream, success))),
-                    Err(_) => (failure_url(port, &nonce, Instant::now() >= deadline), None),
+                    Err(_) => (
+                        failure_url(port, &nonce, Instant::now() >= deadline)
+                            .replace("gdrive", &provider),
+                        None,
+                    ),
                 };
                 // Cancellation or exchange retires this generation, including its errors.
                 if auth.cache_callback(generation, &url).is_err() {
@@ -523,7 +540,12 @@ fn drive_start_error(error: anyhow::Error) -> anyhow::Error {
     error
 }
 
-pub(crate) fn start_auth(c: &Client, app: &AppHandle, generation: u64) -> Result<V> {
+pub(crate) fn start_auth(
+    c: &Client,
+    app: &AppHandle,
+    generation: u64,
+    provider: &str,
+) -> Result<V> {
     let state = app.state::<crate::State>();
     let auth = &state.drive_auth;
     let options = sync_options(&load_status(&c.personal, &c.vault)?);
@@ -537,14 +559,15 @@ pub(crate) fn start_auth(c: &Client, app: &AppHandle, generation: u64) -> Result
         std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| callback::unavailable())?;
     #[cfg(desktop)]
     let return_to = format!(
-        "http://127.0.0.1:{}/oauth/gdrive",
+        "http://127.0.0.1:{}/oauth/{provider}",
         listener
             .local_addr()
             .map_err(|_| callback::unavailable())?
             .port()
     );
     #[cfg(mobile)]
-    let return_to = "com.powlshaw.app://oauth/gdrive".to_owned();
+    let return_to = format!("com.powlshaw.app://oauth/{provider}");
+    let api = c.api()?;
     let created = now_ms();
     let expires_at_ms = created + AUTH_TIMEOUT.as_millis() as i64;
     #[cfg(desktop)]
@@ -554,14 +577,13 @@ pub(crate) fn start_auth(c: &Client, app: &AppHandle, generation: u64) -> Result
         PKCE_KEY,
         &json!({
             "verifier":verifier, "nonce":nonce, "returnTo":return_to, "createdAtMs":created,
-            "options":options
+            "options":options,"provider":provider,"relayOrigin":api.base_url()
         }),
     )?;
     let started = (|| -> Result<V> {
         auth.begin(generation, &nonce, expires_at_ms)?;
-        let reply = c
-            .api()?
-            .request("GET", "/api/mobile/byos/gdrive/start")?
+        let reply = api
+            .request("GET", &format!("/api/mobile/byos/{provider}/start"))?
             .query(&[
                 ("mode", "json"),
                 ("code_challenge", &challenge),
@@ -571,12 +593,23 @@ pub(crate) fn start_auth(c: &Client, app: &AppHandle, generation: u64) -> Result
             .send()?;
         let data = crate::remote::response(reply).map_err(drive_start_error)?;
         let auth_url = text(&data, "authUrl")?;
-        ensure!(auth_url.starts_with("https://accounts.google.com/o/oauth2/"));
+        ensure!(auth_url.starts_with(if provider == "onedrive" {
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"
+        } else {
+            "https://accounts.google.com/o/oauth2/"
+        }));
         auth.check(generation)?;
         ensure!(now_ms() < expires_at_ms, invalid_state());
         #[cfg(desktop)]
-        callback::listen(app.clone(), listener, nonce.clone(), generation, deadline)
-            .map_err(|_| callback::unavailable())?;
+        callback::listen(
+            app.clone(),
+            listener,
+            nonce.clone(),
+            generation,
+            deadline,
+            provider.into(),
+        )
+        .map_err(|_| callback::unavailable())?;
         native::open_external_url(app, auth_url)?;
         auth.check(generation)?;
         Ok(serde_json::to_value(ByosGdriveAuthStart {
@@ -705,6 +738,9 @@ fn pending_metadata(
     }
     let mut metadata = saved_options(p, &state)?;
     metadata["nonce"] = json!(nonce);
+    if let Some(provider) = state.get("provider") {
+        metadata["provider"] = provider.clone();
+    }
     metadata["expiresAtMs"] = json!(expiry);
     Ok(metadata)
 }
@@ -715,12 +751,14 @@ fn recover_auth(p: &ps_db::Partition, _app: &AppHandle, auth: &DriveAuth) -> Res
         // lifetime. A queued deep link needs no listener.
         #[cfg(desktop)]
         {
+            let provider = nonempty(_state, "provider").unwrap_or("gdrive");
+            ensure!(matches!(provider, "gdrive" | "onedrive"));
             let target = nonempty(_state, "returnTo").ok_or_else(invalid_state)?;
             let port = reqwest::Url::parse(target)
                 .ok()
                 .and_then(|url| url.port())
                 .filter(|&port| {
-                    port != 0 && target == format!("http://127.0.0.1:{port}/oauth/gdrive")
+                    port >= 1024 && target == format!("http://127.0.0.1:{port}/oauth/{provider}")
                 })
                 .ok_or_else(invalid_state)?;
             let ms = u64::try_from(_expiry - now_ms()).map_err(|_| invalid_state())?;
@@ -728,8 +766,15 @@ fn recover_auth(p: &ps_db::Partition, _app: &AppHandle, auth: &DriveAuth) -> Res
             let deadline = std::time::Instant::now() + Duration::from_millis(ms).min(AUTH_TIMEOUT);
             let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
                 .map_err(|_| callback::unavailable())?;
-            callback::listen(_app.clone(), listener, _nonce.to_owned(), 0, deadline)
-                .map_err(|_| callback::unavailable())?;
+            callback::listen(
+                _app.clone(),
+                listener,
+                _nonce.to_owned(),
+                0,
+                deadline,
+                provider.into(),
+            )
+            .map_err(|_| callback::unavailable())?;
         }
         Ok(())
     })
@@ -750,9 +795,9 @@ fn take_pending_callback(p: &ps_db::Partition, app: &AppHandle) -> Result<V> {
     Ok(metadata)
 }
 
-fn drive_token(api: &ApiClient, grant: V) -> Result<V> {
+fn drive_token(api: &ApiClient, provider: &str, grant: V) -> Result<V> {
     let reply = api
-        .request("POST", "/api/mobile/byos/gdrive/token")?
+        .request("POST", &format!("/api/mobile/byos/{provider}/token"))?
         .json(&grant)
         .send()?;
     crate::remote::response(reply)
@@ -780,7 +825,14 @@ fn update_token(config: &mut V, token: &V, at: i64) -> Result<()> {
     Ok(())
 }
 
-fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth) -> Result<V> {
+fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth, provider: &str) -> Result<V> {
+    let pending = get(&c.personal, PKCE_KEY, V::Null)?;
+    ensure!(
+        nonempty(&pending, "provider").unwrap_or("gdrive") == provider,
+        invalid_state()
+    );
+    let api = c.api()?;
+    check_relay_origin(&pending, api.base_url())?;
     let code = text(args, "code")?;
     let at = now_ms();
     let (verifier, generation, mut options) =
@@ -791,14 +843,32 @@ fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth) -> Result<V> {
         }
     }
     let token = drive_token(
-        &c.api()?,
+        &api,
+        provider,
         json!({
             "grantType":"authorization_code", "code":code, "codeVerifier":verifier
         }),
     )?;
     auth.check(generation)?;
-    let mut config =
-        json!({"provider":"gdrive","endpointUrl":"https://www.googleapis.com/drive/v3"});
+    if provider == "onedrive" {
+        let mut config = json!({"provider":provider,"relayOrigin":api.base_url(),"endpointUrl":"https://graph.microsoft.com/v1.0"});
+        update_token(&mut config, &token, at)?;
+        let drive = ps_sync_byos::OneDriveRemote::new(text(&config, "accessToken")?.into(), None)?;
+        let profile = drive.profile()?;
+        drive.root()?;
+        config["accountId"] = json!(text(&profile, "id")?);
+        config["accountName"] = profile["displayName"].clone();
+        let label = nonempty(&profile, "mail")
+            .or_else(|| nonempty(&profile, "userPrincipalName"))
+            .unwrap_or("OneDrive");
+        config["accountEmail"] = json!(label);
+        let status = connected(provider, label, &options);
+        auth.commit(generation, || {
+            commit_config(&c.personal, &mut c.vault, Some(config), &status)
+        })?;
+        return load_status(&c.personal, &c.vault);
+    }
+    let mut config = json!({"provider":"gdrive","relayOrigin":api.base_url(),"endpointUrl":"https://www.googleapis.com/drive/v3"});
     update_token(&mut config, &token, at)?;
     let drive = GoogleDriveRemote::new(text(&config, "accessToken")?.to_owned(), None)?;
     let account = drive.test_connection()?;
@@ -860,6 +930,7 @@ fn settle_config(p: &ps_db::Partition, intent: &V, applied: bool) -> Result<()> 
         "configuration changed"
     );
     if applied {
+        set(p, "byos_history_destination", &intent["target"])?;
         let mut status = if intent["connected"] == true {
             let mut status = connected(
                 text(intent, "provider")?,
@@ -911,6 +982,13 @@ fn load_status(p: &ps_db::Partition, vault: &impl KeyStore) -> Result<V> {
         settle_config(p, &intent, applied)?;
     }
     let mut status = get(p, "byos", empty())?;
+    if status["connected"] == true
+        && get(p, "byos_history_destination", V::Null)?.is_null()
+        && let Ok(cfg) = stored_config(vault)
+        && let Ok(key) = destination_id(&cfg)
+    {
+        set(p, "byos_history_destination", &json!(key))?;
+    }
     SyncPolicy::load(p)?.project(&mut status);
     Ok(status)
 }
@@ -926,7 +1004,8 @@ fn commit_config(
         .map_err(|_| anyhow::anyhow!("configuration locked"))?;
     ensure!(status["connected"] == config.is_some());
     let revision = id();
-    let intent = config_intent(&revision, status);
+    let mut intent = config_intent(&revision, status);
+    intent["target"] = json!(config.as_ref().and_then(|cfg| destination_id(cfg).ok()));
     set(p, COMMIT_KEY, &intent)?;
     if let Some(mut config) = config {
         config["byosRevision"] = json!(revision);
@@ -954,35 +1033,72 @@ fn stored_config(vault: &impl KeyStore) -> Result<V> {
     Ok(serde_json::from_str(&raw)?)
 }
 
+// Only the original relay may receive a verifier or refresh token. Legacy
+// credentials without a binding must be reauthorized, never guessed.
+fn check_relay_origin(config: &V, origin: &str) -> Result<()> {
+    ensure!(
+        config["relayOrigin"] == origin,
+        crate::remote::ApiError("invalid_grant".into())
+    );
+    Ok(())
+}
+
 fn drive_refresh_client(api_origin: &str) -> Result<ApiClient> {
     // The registered exchange route is public. Never attach a site login to a refresh.
     ApiClient::with_base_url(None, env!("CARGO_PKG_VERSION"), api_origin)
 }
 
 fn refresh_drive(app: &AppHandle, destination: &str, api_origin: &str) -> Result<String> {
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _refresh = REFRESH
+        .lock()
+        .map_err(|_| anyhow::anyhow!("refresh locked"))?;
+    if let Some(control) = ps_sync_byos::current_active_control() {
+        control.check_cancelled()?;
+    }
     let mut vault = native::vault(app);
     let mut config = stored_config(&vault)?;
-    ensure!(config["provider"] == "gdrive" && destination_id(&config)? == destination);
+    ensure!(
+        matches!(text(&config, "provider")?, "gdrive" | "onedrive")
+            && destination_id(&config)? == destination
+    );
+    check_relay_origin(&config, api_origin)?;
     let refresh_token = nonempty(&config, "refreshToken").context("missing refresh token")?;
     let at = now_ms();
     let token = drive_token(
         &drive_refresh_client(api_origin)?,
+        text(&config, "provider")?,
         json!({
             "grantType":"refresh_token", "refreshToken":refresh_token
         }),
     )?;
+    // Never hold the configuration mutex across relay I/O or overwrite a newer login.
+    let _guard = CONFIG_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("configuration locked"))?;
+    ensure!(
+        stored_config(&vault)? == config,
+        "cloud configuration changed"
+    );
     update_token(&mut config, &token, at)?;
     vault
         .set(CONFIG_KEY, &config.to_string())
         .context("vault_error")?;
+    if let Some(control) = ps_sync_byos::current_active_control() {
+        control.check_cancelled()?;
+    }
     Ok(text(&config, "accessToken")?.to_owned())
 }
 
 fn cloud(c: &Client, app: &AppHandle, config: &V) -> Result<CloudBackend> {
     let provider = DestinationKind::deserialize(&config["provider"])?;
-    if provider == DestinationKind::GoogleDrive {
+    if matches!(
+        provider,
+        DestinationKind::GoogleDrive | DestinationKind::OneDrive
+    ) {
         let destination = destination_id(config)?;
         let api_origin = crate::remote::get_api_origin(c)?;
+        check_relay_origin(config, &api_origin)?;
         let app = app.clone();
         let refresh = move || refresh_drive(&app, &destination, &api_origin);
         let access = match nonempty(config, "accessToken") {
@@ -991,6 +1107,12 @@ fn cloud(c: &Client, app: &AppHandle, config: &V) -> Result<CloudBackend> {
             }
             _ => refresh()?,
         };
+        if provider == DestinationKind::OneDrive {
+            return Ok(CloudBackend::OneDrive(ps_sync_byos::OneDriveRemote::new(
+                access,
+                Some(Box::new(refresh)),
+            )?));
+        }
         // GoogleDriveRemote invokes the callback once on a 401 and retries the same request.
         return Ok(CloudBackend::GoogleDrive(GoogleDriveRemote::new(
             access,
@@ -1050,6 +1172,12 @@ fn byos_connection_error_message(error_code: &str) -> &'static str {
 }
 
 fn destination_id(config: &V) -> Result<String> {
+    if config["provider"] == "onedrive" {
+        return Ok(format!(
+            "{:x}",
+            Sha256::digest(format!("onedrive|{}", text(config, "accountId")?))
+        ));
+    }
     if DestinationKind::deserialize(&config["provider"])? == DestinationKind::GoogleDrive {
         let account = nonempty(config, "accountEmail")
             .or_else(|| nonempty(config, "accountId"))
@@ -1390,30 +1518,38 @@ fn publish_original_controlled(
         size,
         concurrency,
     };
-    management::upload_original_resumable(remote, source_path, &info, control)?;
-    control.check_cancelled()?;
-    if upload_allowed(remote, hash, tokens)? {
-        remote.put_new(&format!("{prefix}complete"), identity.as_bytes())?;
+    ps_sync_byos::originals::with_upload_reservation(remote, hash, |expires| {
+        management::upload_original_resumable(remote, source_path, &info, control)?;
+        control.check_cancelled()?;
         if upload_allowed(remote, hash, tokens)? {
-            if tokens.is_empty() {
-                return Ok(true);
-            }
-            restore_original(remote, hash, tokens)?;
-            if upload_allowed(remote, hash, &[])? {
-                return Ok(true);
+            // A suspended job must re-list its chunks under a fresh reservation.
+            ensure!(
+                time::OffsetDateTime::now_utc().unix_timestamp() + 60 < expires,
+                "upload reservation expired; retry upload"
+            );
+            remote.put_new(&format!("{prefix}complete"), identity.as_bytes())?;
+            if upload_allowed(remote, hash, tokens)? {
+                if tokens.is_empty() {
+                    return Ok(true);
+                }
+                restore_original(remote, hash, tokens)?;
+                if upload_allowed(remote, hash, &[])? {
+                    return Ok(true);
+                }
             }
         }
-    }
-    discard_stale(
-        remote,
-        hash,
-        size,
-        tokens,
-        &Uuid::new_v4().simple().to_string(),
-    )?;
-    Ok(false)
+        discard_stale(
+            remote,
+            hash,
+            size,
+            tokens,
+            &Uuid::new_v4().simple().to_string(),
+        )?;
+        Ok(false)
+    })
 }
 
+#[derive(Default)]
 struct SyncOriginalsReport {
     omissions: Omissions,
     uploaded_books: usize,
@@ -1460,7 +1596,11 @@ fn sync_originals_controlled(
     let mut uploaded_books = 0;
     let mut downloaded_books = 0;
     let mut bytes_transferred = 0_u64;
-    for book in originals(p)? {
+    let books = originals(p)?;
+    if let Some(target) = only_book_id {
+        ensure!(books.iter().any(|book| book.id == target), "unknown book");
+    }
+    for book in books {
         control.check_cancelled()?;
         if only_book_id.is_some_and(|target| book.id != target) {
             continue;
@@ -1473,8 +1613,9 @@ fn sync_originals_controlled(
         if !policy.sync_book_files
             || matches!(deletion, Some(Deletion::Deleted(_)))
             || policy.excluded_book_ids.contains(&book.id)
-            || matches!(book.source, Source::Released)
+            || (only_book_id.is_none() && matches!(book.source, Source::Released))
         {
+            ensure!(only_book_id.is_none(), "original excluded or deleted");
             continue;
         }
         let identity = &book.identity;
@@ -1484,7 +1625,7 @@ fn sync_originals_controlled(
         };
         let prefix = format!("vault/books/{hash}/");
         let completed = format!("uploaded:{destination}:{device}:{hash}");
-        if !matches!(book.source, Source::Missing) {
+        if !matches!(book.source, Source::Missing | Source::Released) {
             if only_book_id.is_none() && get(p, &completed, V::Null)? == true {
                 continue;
             }
@@ -1545,10 +1686,21 @@ fn sync_originals_controlled(
             } else {
                 format
             };
-            let dest_tmp = tempfile::Builder::new()
-                .suffix(&format!(".{ext}"))
-                .tempfile_in(&p.dir)?
-                .into_temp_path();
+            ensure!(ps_db::safe_key(ext));
+            let mut dir = p.dir.clone();
+            let destination_hash = format!("{:x}", Sha256::digest(destination));
+            for component in ["transfers", &destination_hash, hash] {
+                dir.push(component);
+                if !dir.exists() {
+                    std::fs::create_dir(&dir)?;
+                }
+                ensure!(
+                    dir.symlink_metadata()?.is_dir()
+                        && dir.canonicalize()?.starts_with(p.dir.canonicalize()?),
+                    "invalid transfer directory"
+                );
+            }
+            let dest_tmp = dir.join(format!("original.{ext}"));
             let info = management::BookTransferInfo {
                 book_id: &book.id,
                 title: &book.title,
@@ -1564,7 +1716,11 @@ fn sync_originals_controlled(
                 }
                 Err(error) => return Err(error),
             }
-            ps_importer::import_background(p, &dest_tmp, ps_importer::Mode::Copy)?;
+            ps_importer::import_background(p, &dest_tmp, ps_importer::Mode::Copy)?
+                .context("original not imported")?;
+            let _ = std::fs::remove_file(&dest_tmp);
+            let _ = std::fs::remove_file(dir.join("manifest.json"));
+            let _ = std::fs::remove_dir(dir);
             set(p, &completed, &json!(true))?;
             downloaded_books += 1;
             bytes_transferred = bytes_transferred.saturating_add(size as u64);
@@ -1626,6 +1782,8 @@ fn content_inventory(p: &ps_db::Partition, status: &V) -> Result<V> {
         let mut item = json!({"bookId":book.id,"title":book.title,"author":book.author,"format":book.format,
             "fileSizeBytes":identity.map_or(book.size,|(_,len)|len as i64),"storageMode":book.storage_mode,
             "includeOriginal":include,"remoteStored":stored,"cloudAvailable":stored});
+        item["cloudDeleted"] = json!(matches!(deletion, Some(Deletion::Deleted(_))));
+        item["deletePending"] = json!(cleanup_failed);
         let reason = if identity.is_none() {
             Some("invalid_identity")
         } else {
@@ -1671,20 +1829,109 @@ fn content_inventory(p: &ps_db::Partition, status: &V) -> Result<V> {
     )
 }
 
+fn open_target(c: &Client, app: &AppHandle) -> Result<(CloudBackend, String)> {
+    let config = stored_config(&c.vault)?;
+    let account_key = destination_id(&config)?;
+    let remote = cloud(c, app, &config)?;
+    let checkpoint_key = match &remote {
+        CloudBackend::GoogleDrive(drive) => {
+            let folder_id = drive.ensure_root_folder()?;
+            drive_checkpoint_key(&account_key, &folder_id)
+        }
+        CloudBackend::OneDrive(drive) => drive_checkpoint_key(&account_key, &drive.root()?),
+        CloudBackend::WebDavOrS3(_) => account_key,
+    };
+    Ok((remote, checkpoint_key))
+}
+
+fn delete_target(c: &Client, app: &AppHandle, status: &V, ids: &[String]) -> Result<V> {
+    let (remote, key) = match open_target(c, app) {
+        Ok(target) => target,
+        Err(error) => {
+            let mut inventory = content_inventory(&c.personal, status)?;
+            let summary = management::sanitize_error_summary(&error);
+            let state = if error.is::<SyncCancelled>() {
+                "skipped"
+            } else {
+                "failed"
+            };
+            inventory["results"] = json!(
+                ids.iter()
+                    .map(|id| json!({
+                        "bookId":id,"state":state,"status":state,"errorSummary":summary
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            return Ok(inventory);
+        }
+    };
+    if let [id] = ids {
+        return delete_cloud_book(&c.personal, &remote, &key, status.clone(), id);
+    }
+    delete_books(&c.personal, &remote, &key, status, ids)
+}
+
 fn delete_cloud_book(
     p: &ps_db::Partition,
-    remote: &impl Cloud,
+    remote: &(impl Cloud + Sync),
     destination: &str,
     status: V,
     book_id: &str,
 ) -> Result<V> {
+    delete_books(p, remote, destination, &status, &[book_id.to_string()])
+}
+
+fn delete_books(
+    p: &ps_db::Partition,
+    remote: &(impl Cloud + Sync),
+    destination: &str,
+    status: &V,
+    ids: &[String],
+) -> Result<V> {
     ensure!(status["connected"] == true && p.scope == "device");
-    let book = originals(p)?
-        .into_iter()
-        .find(|b| b.id == book_id)
-        .context("unknown book")?;
-    deletions::begin(p, remote, destination, &book.identity)?;
-    content_inventory(p, &status)
+    let known = originals(p)?;
+    let mut results = Vec::new();
+    for id in ids {
+        let result = (|| -> Result<&str> {
+            if management::active_control().is_some_and(|c| c.is_cancelled()) {
+                return Ok("skipped");
+            }
+            let Some(book) = known.iter().find(|b| b.id == *id) else {
+                return Ok("missing");
+            };
+            let (hash, _) = book_identity(&book.identity).context("identity")?;
+            deletions::begin(p, remote, destination, &book.identity)?;
+            Ok(match deletions::load(p, destination)?.get(hash) {
+                Some(deletions::Deletion::Deleted(_)) => "confirmed",
+                Some(record) if record.pending() => "pending",
+                _ => "failed",
+            })
+        })();
+        let message = result
+            .as_ref()
+            .err()
+            .map(management::sanitize_error_summary);
+        let state = result.unwrap_or("failed");
+        let message = message.or_else(|| {
+            Some(
+                match state {
+                    "missing" => "未找到这本书",
+                    "pending" => "删除已排队，等待云盘确认",
+                    "skipped" => "任务已取消，未处理这本书",
+                    "failed" => "云盘未确认删除",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        });
+        results.push(json!({"bookId":id,"state":state,"status":state,"errorSummary":message}));
+    }
+    let mut inventory = content_inventory(p, status)?;
+    if !management::active_control().is_some_and(|ctrl| ctrl.is_cancelled()) {
+        management::committing(false)?;
+    }
+    inventory["results"] = json!(results);
+    Ok(inventory)
 }
 
 // One durable reservation per destination. Never derive bytes for a
@@ -2042,6 +2289,7 @@ fn upload(
     p: &mut ps_db::Partition,
     app: &AppHandle,
     remote: &CloudBackend,
+    allow_originals: bool,
     status: &mut V,
     destination: &str,
     control: &SyncControl,
@@ -2068,7 +2316,7 @@ fn upload(
     let stream_device = stream_device.as_str().context("stream device")?;
     control.check_cancelled()?;
     let (stream_device, listing) = match remote {
-        CloudBackend::GoogleDrive(_) => {
+        CloudBackend::GoogleDrive(_) | CloudBackend::OneDrive(_) => {
             let (stream, keys) = drive_generation(p, remote, destination, stream_device)?;
             (stream, Some(keys))
         }
@@ -2095,7 +2343,7 @@ fn upload(
     control.check_cancelled()?;
     transfer_listed(p, remote, &stream_device, destination, listing)?;
     set(p, ORIGINALS_DESTINATION, &json!(destination))?;
-    let report = {
+    let report = if allow_originals {
         let generation = if repair_parent(&stream_device).is_some() {
             stream_device.as_str()
         } else {
@@ -2110,6 +2358,8 @@ fn upload(
             None,
             control,
         )?
+    } else {
+        SyncOriginalsReport::default()
     };
     report.omissions.report(status);
     status["lastSyncAt"] = json!(now());
@@ -2408,9 +2658,10 @@ fn backup_export_error(error: anyhow::Error) -> Result<V> {
 }
 
 pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> {
+    management::started()?;
     match name {
         "byos_gdrive_take_pending_callback" => return take_pending_callback(&c.personal, app),
-        "byos_gdrive_cancel_auth" => {
+        "byos_gdrive_cancel_auth" | "byos_onedrive_auth_cancel" => {
             return cancel_auth(
                 &c.personal,
                 &app.state::<crate::State>().drive_auth,
@@ -2442,17 +2693,26 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             }
             return journal_status(p, status);
         }
-        "byos_gdrive_finish_auth" => {
-            let connected = finish_auth(c, a, &app.state::<crate::State>().drive_auth)?;
+        "byos_gdrive_finish_auth" | "byos_onedrive_auth_finish" => {
+            let connected = finish_auth(
+                c,
+                a,
+                &app.state::<crate::State>().drive_auth,
+                if name == "byos_onedrive_auth_finish" {
+                    "onedrive"
+                } else {
+                    "gdrive"
+                },
+            )?;
             return journal_status(&c.personal, connected);
         }
         "byos_configure" => {
             let input = &a["input"];
             let provider = text(input, "provider")?;
-            if provider == "gdrive" {
+            if matches!(provider, "gdrive" | "onedrive") {
                 // Changing sync options must never replace Drive credentials with IPC input.
                 let config = stored_config(&c.vault)?;
-                ensure!(config["provider"] == "gdrive" && status["provider"] == "gdrive");
+                ensure!(config["provider"] == provider && status["provider"] == provider);
                 return journal_status(p, update_policy(p, status, &sync_options(input))?);
             } else {
                 let _ = cloud(c, app, input)?;
@@ -2464,9 +2724,9 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
         }
         "byos_test_connection" => {
             let input = &a["input"];
-            let backend = if input["provider"] == "gdrive" {
+            let backend = if matches!(text(input, "provider")?, "gdrive" | "onedrive") {
                 let config = stored_config(&c.vault)?;
-                ensure!(config["provider"] == "gdrive");
+                ensure!(config["provider"] == input["provider"]);
                 cloud(c, app, &config)?
             } else {
                 cloud(c, app, input)?
@@ -2485,6 +2745,11 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                         "message": byos_connection_error_message(error.error_code),
                     }),
                 }),
+                CloudBackend::OneDrive(drive) => {
+                    let started = std::time::Instant::now();
+                    let r = drive.root().map(|_| ());
+                    drive_probe_result(r, started.elapsed().as_millis() as u64)
+                }
                 CloudBackend::GoogleDrive(drive) => {
                     let started = std::time::Instant::now();
                     let result = drive.test_connection().map(|_| ());
@@ -2501,6 +2766,23 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
         "byos_update_policy" => return journal_status(p, update_policy(p, status, &a["policy"])?),
         "byos_list_content" => return content_inventory(p, &status),
         "byos_list_history" => return management::list_history(p),
+        "byos_clear_history" => return management::clear_history(p, a),
+        "byos_cloud_quota" => {
+            let config = stored_config(&c.vault)?;
+            let mut value = match cloud(c, app, &config)? {
+                CloudBackend::OneDrive(d) => d.quota()?,
+                CloudBackend::GoogleDrive(d) => d.quota()?,
+                CloudBackend::WebDavOrS3(_) => {
+                    let audit = management::list_history(p)?["lastAudit"].clone();
+                    let bytes:u64=p.db.query_row("SELECT coalesce(sum(file_size_bytes),0) FROM local_books WHERE local_file_released=0 AND id NOT IN (SELECT book_id FROM removed_from_shelf)",[],|r|r.get(0))?;
+                    json!({"lastAudit":audit,"localBytes":bytes,"totalBytes":null,"remainingBytes":null,"usedBytes":null})
+                }
+            };
+            value["provider"] = config["provider"].clone();
+            value["checkedAt"] = json!(now());
+            return Ok(value);
+        }
+        "byos_diagnose_network" => return management::diagnose(c, text(a, "provider")?),
         "byos_resolve_all_conflicts" => {
             management::resolve_all_conflicts(p, text(a, "resolution")?)?;
             return journal_status(p, status);
@@ -2523,43 +2805,18 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 )?;
                 return content_inventory(p, &updated);
             }
-            let config = stored_config(&c.vault)?;
-            let account_key = destination_id(&config)?;
-            let remote = cloud(c, app, &config)?;
-            let checkpoint_key = match &remote {
-                CloudBackend::GoogleDrive(drive) => {
-                    let folder_id = drive.ensure_root_folder()?;
-                    drive_checkpoint_key(&account_key, &folder_id)
-                }
-                CloudBackend::WebDavOrS3(_) => account_key,
-            };
-            let known = originals(p)?;
-            for book_id in book_ids {
-                if let Some(book) = known.iter().find(|item| item.id == book_id) {
-                    deletions::begin(p, &remote, &checkpoint_key, &book.identity)?;
-                }
-            }
-            return content_inventory(p, &status);
+            return delete_target(c, app, &status, &book_ids);
         }
         "byos_trigger_sync"
         | "byos_delete_cloud_book"
         | "byos_sync_book"
         | "byos_audit_cloud"
         | "byos_prune_orphans" => {
-            let config = stored_config(&c.vault)?;
-            let account_key = destination_id(&config)?;
-            let remote = cloud(c, app, &config)?;
-            let checkpoint_key = match &remote {
-                CloudBackend::GoogleDrive(drive) => {
-                    let folder_id = drive.ensure_root_folder()?;
-                    drive_checkpoint_key(&account_key, &folder_id)
-                }
-                CloudBackend::WebDavOrS3(_) => account_key,
-            };
             if name == "byos_delete_cloud_book" {
-                return delete_cloud_book(p, &remote, &checkpoint_key, status, text(a, "bookId")?);
+                return delete_target(c, app, &status, &[text(a, "bookId")?.to_owned()]);
             }
-            let (_guard, control) = management::begin_sync_control(app);
+            let (remote, checkpoint_key) = open_target(c, app)?;
+            let control = management::active_control().context("missing job")?;
             if name == "byos_audit_cloud" {
                 let books = local_book_summaries(p)?;
                 return management::audit_cloud(p, &remote, &books, &control);
@@ -2599,6 +2856,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 match outcome {
                     Ok(report) => {
                         let omitted = report.omissions.books.len();
+                        management::committing(omitted > 0)?;
                         let _ = management::append_history(
                             &c.personal,
                             management::SyncHistoryEntry {
@@ -2616,17 +2874,6 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                                 error_summary: None,
                             },
                         );
-                        control.emit(SyncProgressUpdate {
-                            phase: SyncPhase::Completed,
-                            book_id: Some(target_book_id.to_owned()),
-                            book_title: None,
-                            completed_items: 1,
-                            total_items: 1,
-                            completed_bytes: report.bytes_transferred,
-                            total_bytes: report.bytes_transferred,
-                            bytes_per_sec: 0,
-                            message: "单本同步完成".into(),
-                        });
                         if let Some(items) = status["omittedBooks"].as_array() {
                             let mut kept = Omissions::default();
                             for item in items {
@@ -2664,27 +2911,24 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                                 error_summary: Some(management::sanitize_error_summary(&error)),
                             },
                         );
-                        if cancelled {
-                            control.emit(SyncProgressUpdate {
-                                phase: SyncPhase::Cancelled,
-                                book_id: Some(target_book_id.to_owned()),
-                                book_title: None,
-                                completed_items: 0,
-                                total_items: 0,
-                                completed_bytes: 0,
-                                total_bytes: 0,
-                                bytes_per_sec: 0,
-                                message: "已取消同步".into(),
-                            });
-                        }
+
                         return Err(error);
                     }
                 }
             }
+            let trigger = match a["trigger"].as_str() {
+                Some("auto_launch") => "auto_launch",
+                Some("auto_debounced") => "auto_debounced",
+                None | Some("manual") if a["automatic"] == true => "auto_debounced",
+                None | Some("manual") => "manual",
+                _ => anyhow::bail!("trigger"),
+            };
+            let allow = management::allow_originals(&c.personal, a)?;
             let result = upload(
                 &mut c.personal,
                 app,
                 &remote,
+                allow,
                 &mut status,
                 &checkpoint_key,
                 &control,
@@ -2695,6 +2939,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                     let next_status = journal_status(&c.personal, status.clone())?;
                     let conflicts_count = next_status["conflicts"].as_array().map_or(0, Vec::len);
                     let omitted_count = report.omissions.books.len();
+                    management::committing(omitted_count > 0 || conflicts_count > 0)?;
                     let _ = management::append_history(
                         &c.personal,
                         management::SyncHistoryEntry {
@@ -2702,7 +2947,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                             started_at,
                             finished_at: now(),
                             duration_ms,
-                            trigger: "manual".into(),
+                            trigger: trigger.into(),
                             outcome: if omitted_count > 0 || conflicts_count > 0 {
                                 "partial"
                             } else {
@@ -2717,17 +2962,6 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                             error_summary: None,
                         },
                     );
-                    control.emit(SyncProgressUpdate {
-                        phase: SyncPhase::Completed,
-                        book_id: None,
-                        book_title: None,
-                        completed_items: report.uploaded_books + report.downloaded_books,
-                        total_items: report.uploaded_books + report.downloaded_books,
-                        completed_bytes: report.bytes_transferred,
-                        total_bytes: report.bytes_transferred,
-                        bytes_per_sec: 0,
-                        message: "同步已完成".into(),
-                    });
                 }
                 Err(error) => {
                     let cancelled = error.is::<SyncCancelled>();
@@ -2738,7 +2972,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                             started_at,
                             finished_at: now(),
                             duration_ms,
-                            trigger: "manual".into(),
+                            trigger: trigger.into(),
                             outcome: if cancelled { "cancelled" } else { "error" }.into(),
                             uploaded_books: 0,
                             downloaded_books: 0,
@@ -2748,19 +2982,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                             error_summary: Some(management::sanitize_error_summary(&error)),
                         },
                     );
-                    if cancelled {
-                        control.emit(SyncProgressUpdate {
-                            phase: SyncPhase::Cancelled,
-                            book_id: None,
-                            book_title: None,
-                            completed_items: 0,
-                            total_items: 0,
-                            completed_bytes: 0,
-                            total_bytes: 0,
-                            bytes_per_sec: 0,
-                            message: "已取消同步".into(),
-                        });
-                    }
+
                     return Err(error);
                 }
             }
@@ -2785,6 +3007,28 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_authorization_requires_the_same_relay_even_after_refresh() -> Result<()> {
+        for provider in ["onedrive", "gdrive"] {
+            let mut config =
+                json!({"provider":provider,"relayOrigin":"https://mirror.example.org:8443"});
+            update_token(
+                &mut config,
+                &json!({"refreshToken":"test","accessToken":"test","expiresIn":60}),
+                0,
+            )?;
+            check_relay_origin(&config, "https://mirror.example.org:8443")?;
+            let error = check_relay_origin(&config, "https://mirror.example.org").unwrap_err();
+            assert_eq!(
+                crate::request_error_code("byos_sync", &error),
+                "invalid_grant"
+            );
+            assert!(check_relay_origin(&config, "https://other.example.org:8443").is_err());
+            assert!(check_relay_origin(&json!({}), "https://other.example.org").is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn drive_refresh_builds_an_anonymous_request_at_the_custom_origin() -> Result<()> {
@@ -3752,19 +3996,30 @@ mod tests {
         assert!(get(&b, "typography", V::Null)?.is_null());
         update_policy(&b, empty(), &json!({"syncPreferences":true}))?;
         transfer_metadata(&b, &cloud, "b", "dest")?;
-        assert_eq!(get(&b, "typography", V::Null)?, prefs);
+        let mut received = prefs.clone();
+        received["fontSizePx"] = json!(18);
+        received["pageTurnMode"] = json!("slide");
+        received["marginPreset"] = json!("standard");
+        assert_eq!(get(&b, "typography", V::Null)?, received);
         let raw: String = b.db.query_row(
             "SELECT value_json FROM preferences WHERE key='typography.v2'",
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(serde_json::from_str::<V>(&raw)?, v2);
+        assert_eq!(
+            serde_json::from_str::<V>(&raw)?,
+            json!({
+                "version":2,"font":{"weight":450,"publisherMode":"body"},
+                "layout":{"writingDirection":"publisher"},"paragraph":v2["paragraph"]
+            })
+        );
         prefs["fontKey"] = json!("secret-local-font/path");
         prefs["fontSizePx"] = json!(20);
         set(&b, "typography", &prefs)?;
         transfer_metadata(&b, &cloud, "b", "dest")?;
         transfer_metadata(&a, &cloud, "a", "dest")?;
         prefs["fontKey"] = json!("default");
+        prefs["fontSizePx"] = json!(22);
         assert_eq!(get(&a, "typography", V::Null)?, prefs);
         assert!(
             !cloud
@@ -4016,7 +4271,7 @@ mod tests {
     fn cloud_cleanup_survives_restart_and_retries_before_upload() -> Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("source.txt");
-        std::fs::write(&source, vec![b'a'; MAX_SEGMENT + 10])?;
+        std::fs::write(&source, vec![b'a'; (2 << 20) + 10])?;
         for (fail_at, manual) in [("complete", true), ("1", false)] {
             let path = root.path().join(fail_at);
             let (mut p, id, status) = original_fixture(&path, &source, "a")?;

@@ -11,6 +11,7 @@ import {
   ActionButton,
   EmptyPlate,
   Icon,
+  MoonWindowAvatar,
   TopProgressThread,
   WarmDrawer,
   WarmSwitch,
@@ -425,7 +426,16 @@ function AskboxContent({
                     </time>
                   </div>
                   <div className="ps-ask-turn ps-ask-question">
-                    <span className="ps-ask-name ps-ui-label">{group.sender.name}</span>
+                    <span className="ps-ask-name ps-ui-label inline-flex min-w-0 items-center gap-1.5">
+                      {group.sender.profile && (
+                        <MoonWindowAvatar
+                          src={group.sender.profile.avatarUrl}
+                          name={group.sender.name}
+                          size={24}
+                        />
+                      )}
+                      <span className="truncate">{group.sender.name}</span>
+                    </span>
                     <span className="ps-ask-role">问</span>
                     <h2 className="ps-display-title">
                       <button type="button" onClick={() => setActiveGroup(group)}>
@@ -435,7 +445,16 @@ function AskboxContent({
                   </div>
                   {preview?.answer && (
                     <div className="ps-ask-turn ps-ask-answer">
-                      <span className="ps-ask-name ps-ui-label">{preview.answer.author.name}</span>
+                      <span className="ps-ask-name ps-ui-label inline-flex min-w-0 items-center gap-1.5">
+                        {preview.answer.author.profile && (
+                          <MoonWindowAvatar
+                            src={preview.answer.author.profile.avatarUrl}
+                            name={preview.answer.author.name}
+                            size={24}
+                          />
+                        )}
+                        <span className="truncate">{preview.answer.author.name}</span>
+                      </span>
                       <span className="ps-ask-role">答</span>
                       <div className="ps-ask-answer-body">
                         <RichEditorialHtml
@@ -649,7 +668,14 @@ function AskboxDetailSheet({
         <div className="ps-ask-question">
           <div className="ps-ui-label mb-2 flex flex-wrap items-center gap-2 text-[var(--ink-muted)]">
             <span className="ps-ask-role">问</span>
-            <span>{group.sender.name}</span>
+            {group.sender.profile && (
+              <MoonWindowAvatar
+                src={group.sender.profile.avatarUrl}
+                name={group.sender.name}
+                size={28}
+              />
+            )}
+            <span className="text-[var(--ink-primary)]">{group.sender.name}</span>
             <time className="ps-tabular" dateTime={group.createdAt}>
               {group.createdAt.slice(0, 16).replace("T", " ")}
             </time>
@@ -688,8 +714,17 @@ function AskboxDetailSheet({
               <section key={delivery.ref} className="ps-ask-answer">
                 <div className="ps-ui-label mb-2 flex items-center justify-between gap-2 text-[var(--ink-secondary)]">
                   <span className="ps-ask-role">答</span>
-                  <span className="min-w-0 flex-1">
-                    {delivery.recipient ? `致 ${delivery.recipient.name}` : "活动团队"}
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                    {delivery.recipient?.profile && (
+                      <MoonWindowAvatar
+                        src={delivery.recipient.profile.avatarUrl}
+                        name={delivery.recipient.name}
+                        size={24}
+                      />
+                    )}
+                    <span className="truncate">
+                      {delivery.recipient ? `致 ${delivery.recipient.name}` : "活动团队"}
+                    </span>
                   </span>
                   <span className="ps-ask-stamp">{statusLabel(delivery.status)}</span>
                 </div>
@@ -701,10 +736,19 @@ function AskboxDetailSheet({
                       onMedia={onMedia}
                       onRead={onReadWork}
                     />
-                    <p className="ps-ui-label mt-2 mb-0 text-[12px] text-[var(--ink-muted)]">
-                      {delivery.answer.author.name} ·{" "}
-                      {delivery.answer.at.slice(0, 16).replace("T", " ")}
-                      {delivery.answer.edited ? "（已编辑）" : ""}
+                    <p className="ps-ui-label mt-2 mb-0 flex items-center gap-2 text-[12px] text-[var(--ink-muted)]">
+                      {delivery.answer.author.profile && (
+                        <MoonWindowAvatar
+                          src={delivery.answer.author.profile.avatarUrl}
+                          name={delivery.answer.author.name}
+                          size={24}
+                        />
+                      )}
+                      <span>
+                        {delivery.answer.author.name} ·{" "}
+                        {delivery.answer.at.slice(0, 16).replace("T", " ")}
+                        {delivery.answer.edited ? "（已编辑）" : ""}
+                      </span>
                     </p>
                   </div>
                 ) : (
@@ -1325,11 +1369,25 @@ function AskboxComposeSheet({
                 草稿原收件人已关闭提问箱，请明确重新选择收件作者后再发送。
               </p>
             )}
-            {activePerson?.intro ? (
-              <p className="ps-ui-label m-0 text-[12px] text-[var(--ink-muted)]">
-                {activePerson.intro}
-              </p>
-            ) : null}
+            {activePerson && (
+              <div className="mt-1 flex items-center gap-2.5 rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)]/45 px-3 py-2">
+                <MoonWindowAvatar
+                  src={activePerson.avatarUrl}
+                  name={activePerson.nickname}
+                  size={32}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="ps-ui-label truncate text-[13px] text-[var(--ink-primary)]">
+                    {activePerson.nickname}
+                  </div>
+                  {activePerson.intro && (
+                    <p className="ps-ui-label m-0 truncate text-[12px] text-[var(--ink-muted)]">
+                      {activePerson.intro}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
           </label>
         ) : (
           <div className="flex flex-col gap-3">
@@ -1447,13 +1505,18 @@ function AskboxComposeSheet({
                         key={recipient.slug}
                         type="button"
                         aria-pressed={checked}
-                        className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[13px] text-[var(--ink-secondary)] aria-pressed:border-[var(--accent-vermilion)] aria-pressed:text-[var(--accent-vermilion-ink)]"
+                        className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-2 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[13px] text-[var(--ink-secondary)] aria-pressed:border-[var(--accent-vermilion)] aria-pressed:text-[var(--accent-vermilion-ink)]"
                         onClick={() => {
                           setSendAllWorkAuthors(false);
                           setSelectedWorkRecipients([recipient.slug]);
                         }}
                       >
-                        {recipient.nickname}
+                        <MoonWindowAvatar
+                          src={recipient.avatarUrl}
+                          name={recipient.nickname}
+                          size={24}
+                        />
+                        <span>{recipient.nickname}</span>
                       </button>
                     );
                   })}

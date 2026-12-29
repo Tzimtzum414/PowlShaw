@@ -161,6 +161,14 @@ export function ReadingAnnotationsClient({
     }
   };
 
+  // Give otherwise identical choices distinct labels without displaying account IDs.
+  const names = new Set<string>();
+  const namesakes = new Set<string>();
+  for (const { displayName } of data.memberOptions) {
+    if (names.has(displayName)) namesakes.add(displayName);
+    names.add(displayName);
+  }
+
   const hasActiveFilter =
     initialFilters.scope !== "all" ||
     initialFilters.chapter !== null ||
@@ -279,9 +287,10 @@ export function ReadingAnnotationsClient({
             onChange={(e) => navigateWith({ member: e.target.value })}
           >
             <option value="">{p5.annotationsAllMembers}</option>
-            {data.memberOptions.map((m) => (
-              <option key={m.displayName} value={m.displayName}>
-                {m.displayName} ({m.count})
+            {data.memberOptions.map((m, index) => (
+              <option key={m.authorKey} value={m.authorKey}>
+                {m.displayName}
+                {namesakes.has(m.displayName) ? ` · ${index + 1}` : ""} ({m.count})
               </option>
             ))}
           </HairlineSelect>

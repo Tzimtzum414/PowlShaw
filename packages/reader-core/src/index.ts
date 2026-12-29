@@ -3,6 +3,7 @@ export * from "./text-anchor.ts";
 export * from "./highlight-sweepline.ts";
 export * from "./bubble-clustering.ts";
 export * from "./selection-dock-geometry.ts";
+export * from "./progress.ts";
 export {
   utf16ToCodePoint,
   codePointToUtf16,

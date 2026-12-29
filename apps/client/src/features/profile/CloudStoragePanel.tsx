@@ -1,6 +1,7 @@
-import { useId, useState } from "react";
+import { getClientPort } from "@/ports/client-port";
+import type { ByosCloudAudit, ByosQuota } from "@/ports/types";
+import { useEffect, useId, useState } from "react";
 import { ActionButton, PaperCard } from "@/components/primitives";
-import type { ByosCloudAudit } from "@/ports/types";
 import { formatBytes, formatTime, ProgressLabel, SectionHeading } from "./ProfileShared";
 import { SyncErrorNotice } from "./SyncHistoryPanel";
 
@@ -12,6 +13,7 @@ export function CloudStoragePanel({
   error,
   onAudit,
   onPrune,
+  onClear,
 }: Readonly<{
   audit: ByosCloudAudit | null;
   auditing: boolean;
@@ -20,17 +22,76 @@ export function CloudStoragePanel({
   error?: string;
   onAudit: () => void;
   onPrune: () => void;
+  onClear: () => void;
 }>) {
   const disabled = busy || auditing || pruning;
+  const [quota, setQuota] = useState<ByosQuota | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setFailed(false);
+    // Read the cached audit first. A brief delay also avoids starting
+    // network requests for tabs passed through with the keyboard.
+    const timer = window.setTimeout(() => {
+      void getClientPort()
+        .getByosCloudQuota()
+        .then((result) => {
+          if (current) setQuota(result);
+        })
+        .catch(() => {
+          if (current) setFailed(true);
+        });
+    }, 1000);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [refresh]);
 
   return (
     <PaperCard className="profile-sync-card p-4">
+      <div className="ps-cloud-quota">
+        <h3 className="ps-display-title">云盘容量</h3>
+        {quota && (
+          <>
+            <p className="tabular-nums">
+              {quota.usedBytes != null
+                ? "已用 " + formatBytes(quota.usedBytes)
+                : quota.localBytes != null
+                  ? "本机原书 " + formatBytes(quota.localBytes)
+                  : "未提供已用容量"}
+              {quota.totalBytes != null && " / 共 " + formatBytes(quota.totalBytes)}
+              {quota.remainingBytes != null && " · 剩余 " + formatBytes(quota.remainingBytes)}
+            </p>
+            {quota.totalBytes != null && quota.totalBytes > 0 && quota.usedBytes != null && (
+              <progress
+                className="ps-sync-progress w-full"
+                aria-label="云盘已用容量"
+                value={quota.usedBytes}
+                max={quota.totalBytes}
+              />
+            )}
+            <p className="profile-hint">
+              {quota.totalBytes == null ? "云盘未提供总容量 · " : ""}更新于{" "}
+              {formatTime(quota.checkedAt)}
+            </p>
+          </>
+        )}
+        {failed ? (
+          <button className="profile-link" type="button" onClick={() => setRefresh((n) => n + 1)}>
+            容量读取失败，重试
+          </button>
+        ) : (
+          !quota && <ProgressLabel>正在读取云盘容量…</ProgressLabel>
+        )}
+      </div>
       <SectionHeading
-        title="云端空间"
+        title="云端文件"
         action={
           audit?.auditedAt && (
             <time className="profile-hint ps-tabular" dateTime={audit.auditedAt}>
-              上次核查 {formatTime(audit.auditedAt)}
+              上次检查 {formatTime(audit.auditedAt)}
             </time>
           )
         }
@@ -72,8 +133,13 @@ export function CloudStoragePanel({
             disabled={disabled}
             onClick={onAudit}
           >
-            {auditing ? <ProgressLabel>正在核查云端空间</ProgressLabel> : "核查云端空间"}
+            {auditing ? <ProgressLabel>正在核查云端空间</ProgressLabel> : "检查云端文件"}
           </ActionButton>
+          {audit && (
+            <button className="profile-link" type="button" disabled={disabled} onClick={onClear}>
+              清除上次检查缓存
+            </button>
+          )}
           {audit && audit.orphanChunkCount > 0 && (
             <PruneControls
               key={disabled ? "busy" : `${audit.auditedAt}-${audit.orphanChunkCount}`}
@@ -108,7 +174,7 @@ function PruneControls({
         disabled={disabled}
         onClick={() => setConfirming(true)}
       >
-        {pruning ? <ProgressLabel>正在清理未完成碎片</ProgressLabel> : "清理未完成碎片"}
+        {pruning ? <ProgressLabel>正在清理未完成碎片</ProgressLabel> : "清理未完成文件"}
       </ActionButton>
     );
   }

@@ -355,16 +355,16 @@ describe("GET /api/app/version", () => {
     const json = (await response.json()) as Record<string, unknown>;
     expect(json["source"]).toBe("fallback");
     expect(json["latestVersion"]).toBe(clientPkg.version);
-    expect(json["latestVersion"]).toBe("3.4.0");
-    expect(json["tagName"]).toBe("app-v3.4.0");
-    const release = (await import("../apps/web/src/config/mobile-releases/3.4.0.json")).default;
+    expect(json["latestVersion"]).toBe("3.5.0");
+    expect(json["tagName"]).toBe("app-v3.5.0");
+    const release = (await import("../apps/web/src/config/mobile-releases/3.5.0.json")).default;
     expect(json["notesSummary"]).toEqual(release.highlights);
     expect(json["releaseUrl"]).toBe("https://github.com/Tzimtzum414/PowlShaw/releases/latest");
   });
 
-  it("keeps a staged v3.4.0 release filtered by available platform", async () => {
-    const currentTag = "app-v3.4.0";
-    const previousTag = "app-v3.3.9";
+  it("keeps a staged v3.5.0 release filtered by available platform", async () => {
+    const currentTag = "app-v3.5.0";
+    const previousTag = "app-v3.4.0";
     const currentAssets = [
       releaseAsset(currentTag, "android", 1),
       releaseAsset(currentTag, "windows", 2),
@@ -388,7 +388,7 @@ describe("GET /api/app/version", () => {
     );
     const androidJson = (await androidResponse.json()) as Record<string, unknown>;
     expect(androidJson["tagName"]).toBe(currentTag);
-    expect(androidJson["androidApkUrl"]).toContain("PowlShaw-v3.4.0-android-release.apk");
+    expect(androidJson["androidApkUrl"]).toContain("PowlShaw-v3.5.0-android-release.apk");
     const iosResponse = await GET(
       new Request("https://powlshaw.com/api/app/version?platform=ios&fresh=1"),
     );
@@ -397,12 +397,12 @@ describe("GET /api/app/version", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("resolves all v3.4.0 platform assets and SHA256SUMS entries", async () => {
-    const tag = "app-v3.4.0";
+  it("resolves all v3.5.0 platform assets and SHA256SUMS entries", async () => {
+    const tag = "app-v3.5.0";
     const canonicalAssets = testPlatforms.map((platform, index) =>
       releaseAsset(tag, platform, index + 1),
     );
-    const arm64Asset = asset(tag, "PowlShaw-v3.4.0-android-arm64-release.apk", 20);
+    const arm64Asset = asset(tag, "PowlShaw-v3.5.0-android-arm64-release.apk", 20);
     const checksumEntries = [...canonicalAssets, arm64Asset].map(
       (item, index) => String(index + 1).repeat(64) + "  " + item.name,
     );
@@ -414,7 +414,7 @@ describe("GET /api/app/version", () => {
         Response.json([
           {
             tag_name: tag,
-            name: "PowlShaw App v3.4.0",
+            name: "PowlShaw App v3.5.0",
             html_url: "https://github.com/Tzimtzum414/PowlShaw/releases/tag/" + tag,
             assets: [...canonicalAssets, arm64Asset, checksumAsset],
           },
@@ -433,7 +433,7 @@ describe("GET /api/app/version", () => {
     expect(json["tagName"]).toBe(tag);
     expect(Object.keys(platformAssets).sort()).toEqual([...testPlatforms].sort());
     expect(platformAssets["android"]?.["fileName"]).toBe(
-      "PowlShaw-v3.4.0-android-arm64-release.apk",
+      "PowlShaw-v3.5.0-android-arm64-release.apk",
     );
     for (const [index, platform] of testPlatforms.entries()) {
       expect(platformAssets[platform]?.["directUrl"]).toBe(
@@ -445,9 +445,9 @@ describe("GET /api/app/version", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps v3.4.0 fallback highlights non-empty and plain Chinese", async () => {
+  it("keeps v3.5.0 fallback highlights non-empty and plain Chinese", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
-    const release = (await import("../apps/web/src/config/mobile-releases/3.4.0.json")).default;
+    const release = (await import("../apps/web/src/config/mobile-releases/3.5.0.json")).default;
     const { fetchLatestAppRelease } = await import("../apps/web/src/lib/server/app-release");
     const payload = await fetchLatestAppRelease(true);
     expect(payload.source).toBe("fallback");

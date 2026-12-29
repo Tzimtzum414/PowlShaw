@@ -39,11 +39,12 @@ it("keeps measured leaves when a window evicts a chapter and isolates changed la
   await view.open({ mode: "open", chapterIndex: 0 });
   expect(view.chapters[2]).toMatchObject({ deferred: true, wordCount: 1350 });
   // 450 characters per leaf, unknown chapter uses the median (1125).
-  expect(measureBookPages("window", view.chapters, 0, "A", 2)).toEqual({
+  expect(measureBookPages("window", view.chapters, 0, "A", 2)).toMatchObject({
     before: 0,
     chapterTotal: 2,
     bookTotal: 13,
     estimated: true,
+    chapterPages: [2, 1, 3, 4, 3],
   });
   for (const index of [1, 2, 3]) {
     await view.load(index);
@@ -110,11 +111,12 @@ it("uses the work directory, respects the three modes and migrates saved switche
     "off",
     "book",
   ]);
-  expect(formatFolio("book", pages)).toBe("8 / 9");
+  expect(formatFolio("book", pages)).toBe("8 / ≈9");
+  expect(formatFolio("book", { ...pages, estimated: false })).toBe("8 / 9");
   expect(formatFolio("chapter", pages)).toBe("2 / 3");
   expect(formatFolio("off", pages)).toBeNull();
   expect(formatFolio("chapter", pages, 70)).toBe("70%");
-  expect(formatFolio("book", pages, 70)).toBe("8 / 9");
+  expect(formatFolio("book", pages, 70)).toBe("8 / ≈9");
   const single = pageNumbers(measureWorkPages({ ...work, toc: [] }, "wide", 3), 1, false);
   expect(formatFolio("book", single)).toBe(formatFolio("chapter", single));
 });

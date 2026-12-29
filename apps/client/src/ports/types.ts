@@ -35,6 +35,7 @@ export interface BookRemoveOptions {
   readonly mode: BookRemoveMode;
   readonly deleteDiskFile?: boolean;
   readonly deleteCloudCopy?: boolean;
+  readonly purgeReadingData?: boolean;
 }
 
 export interface BookRemoveDiskResult {
@@ -46,6 +47,7 @@ export interface BookRemoveDiskResult {
 }
 
 export interface BookRemoveResult {
+  readonly cloudDeletePendingBookIds?: readonly string[];
   readonly removedBookIds: readonly string[];
   readonly releasedBookIds: readonly string[];
   readonly failedBookIds: readonly string[];
@@ -670,6 +672,11 @@ export interface SalonPost {
   readonly sanitizedHtml?: string;
   readonly authorName: string;
   readonly authorAvatarUrl: string | null;
+  readonly authors?: readonly {
+    readonly name: string;
+    readonly profileSlug?: string | null;
+    readonly avatarUrl?: string | null;
+  }[];
   readonly categoryLabel: string;
   readonly prefixTag?: string | null;
   readonly folioType?: "official_work" | "personal_collection";
@@ -928,7 +935,55 @@ export type ByosAutoSyncMode = "off" | "launch" | "smart";
 
 export type ByosProxyMode = "system" | "direct" | "custom";
 
+export type DriveProvider = "gdrive" | "onedrive";
+export interface DriveFinishInput {
+  code: string;
+  nonce: string;
+  syncBookFiles?: boolean;
+  autoSyncOnLaunch?: boolean;
+}
+export interface PendingDriveAuth {
+  provider?: DriveProvider;
+  nonce: string;
+  expiresAtMs: number;
+  syncBookFiles: boolean;
+  autoSyncOnLaunch: boolean;
+}
+export type PendingDriveCallback = Partial<PendingDriveAuth> & { url: string | null };
+export type ByosPolicyPatch = Partial<ByosSyncPolicy> & {
+  autoSyncOnLaunch?: boolean;
+  restoreBookId?: string;
+};
+export type ByosCancelResult = {
+  cancelled: boolean;
+  state: "accepted" | "queued_cancelled" | "committing" | "already_finished";
+};
+export interface ByosNetworkSegment {
+  ok: boolean;
+  status: number | null;
+  errorCode: string;
+  latencyMs: number;
+}
+export interface ByosDiagnosis {
+  provider: DriveProvider;
+  relay: ByosNetworkSegment;
+  cloud: ByosNetworkSegment;
+}
+export interface ByosQuota {
+  provider: ByosProviderKind;
+  checkedAt: string;
+  usedBytes: number | null;
+  totalBytes: number | null;
+  remainingBytes: number | null;
+  localBytes?: number;
+  lastAudit?: ByosCloudAudit | null;
+}
 export interface ByosNetworkPrefs {
+  readonly mobileDataOriginals?: boolean;
+  readonly apiProxyMode?: ByosProxyMode | "inherit";
+  readonly apiProxyUrl?: string | null;
+  readonly updaterProxyMode?: ByosProxyMode | "inherit";
+  readonly updaterProxyUrl?: string | null;
   readonly proxyMode: ByosProxyMode;
   readonly proxyUrl?: string | null;
   readonly weakNetworkMode: boolean;
@@ -952,6 +1007,9 @@ export type ByosSyncPhase =
   | "originalsDownload"
   | "auditing"
   | "pruning"
+  | "deleting"
+  | "failed"
+  | "partial"
   | "completed"
   | "cancelled";
 
@@ -963,11 +1021,20 @@ export const BYOS_SYNC_PHASES: readonly ByosSyncPhase[] = [
   "originalsDownload",
   "auditing",
   "pruning",
+  "deleting",
+  "failed",
+  "partial",
   "completed",
   "cancelled",
 ];
 
 export interface ByosSyncProgress {
+  readonly jobId: string;
+  readonly seq: number;
+  readonly lastProgressAt: number;
+  readonly queued: boolean;
+  readonly cancellable: boolean;
+  readonly errorSummary?: string;
   readonly phase: ByosSyncPhase;
   readonly bookId?: string | null;
   readonly bookTitle?: string | null;
@@ -980,6 +1047,7 @@ export interface ByosSyncProgress {
 }
 
 export interface ByosActiveSyncState {
+  readonly queue?: readonly ByosSyncProgress[];
   readonly syncing: boolean;
   readonly progress: ByosSyncProgress | null;
 }
@@ -1047,6 +1115,9 @@ export type ByosOmissionReason =
   | "cleanup_failed";
 
 export interface ByosBookSyncItem {
+  readonly cloudAvailable: boolean;
+  readonly cloudDeleted: boolean;
+  readonly deletePending: boolean;
   readonly bookId: string;
   readonly title: string;
   readonly author: string;
@@ -1059,7 +1130,15 @@ export interface ByosBookSyncItem {
   readonly reason?: ByosOmissionReason;
 }
 
+export type DeleteState = "confirmed" | "pending" | "failed" | "skipped" | "missing";
+export interface ByosDeleteResult {
+  bookId: string;
+  state: DeleteState;
+  status: DeleteState;
+  errorSummary: string | null;
+}
 export interface ByosContentInventory {
+  readonly results?: readonly ByosDeleteResult[];
   readonly policy: ByosSyncPolicy;
   readonly counts: {
     readonly books: number;
@@ -1075,6 +1154,7 @@ export interface ByosContentInventory {
 }
 
 export interface ByosStatus {
+  readonly pendingAuth?: PendingDriveAuth;
   readonly syncPolicy?: ByosSyncPolicy;
   readonly omittedBookFiles?: number;
   readonly omissionReasons?: Partial<Record<ByosOmissionReason, number>>;
@@ -1104,7 +1184,30 @@ export interface SyncConflictItem {
   readonly remoteUpdatedAt: string;
 }
 
+export type SnapshotField =
+  "id" | "bookId" | "kind" | "visibility" | "title" | "quote" | "note" | "updatedAt";
+export interface NotesSnapshot {
+  records: readonly ({ id: string; kind?: "mark" | "bookmark" } & (
+    | { scopeKey: string; partition?: "personal" | "account" }
+    | { partition: "personal"; scopeKey?: "device" }
+  ))[];
+  format: "markdown" | "md" | "txt" | "json";
+  fields?: readonly SnapshotField[];
+  public?: boolean;
+}
+export type NotesSnapshotResult =
+  | { status: "saved"; cancelled: false; filename: string; count: number }
+  | { status: "cancelled"; cancelled: true };
 export interface StorageUsageBreakdown {
+  readonly notesAndDbBytes?: number;
+  readonly importedFontsBytes?: number;
+  readonly netCacheBytes?: number;
+  readonly tempFilesBytes?: number;
+  readonly oldInstallersBytes?: number;
+  readonly incompleteTransfersBytes?: number;
+  readonly safeCleanableBytes?: number;
+  readonly totalDiskBytes?: number;
+  readonly freedBytes?: number;
   readonly localBooksBytes: number;
   readonly coReadingCacheBytes: number;
   readonly coverThumbnailsBytes: number;
@@ -1159,6 +1262,23 @@ export interface CustomReadingFont {
   readonly fileName: string;
   readonly url: string;
   readonly bytes: number;
+  readonly familyGroup?: string;
+  readonly weight?: number;
+  readonly weightMin?: number;
+  readonly weightMax?: number;
+  readonly isVariable?: boolean;
+  readonly style?: "normal" | "italic" | "oblique";
+  readonly stretch?: string | number;
+  readonly cssFamily?: string;
+  readonly faces?: readonly {
+    readonly family?: string;
+    readonly weight?: number;
+    readonly stretch?: string | number;
+    readonly italic?: boolean;
+    readonly isVariable?: boolean;
+    readonly weightMin?: number;
+    readonly weightMax?: number;
+  }[];
 }
 
 export interface PngSaveResult {

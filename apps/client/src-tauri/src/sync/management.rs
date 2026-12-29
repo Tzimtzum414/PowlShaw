@@ -12,51 +12,157 @@ use std::{
     collections::HashSet,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 
-#[derive(Default)]
-struct ActiveSyncState {
-    control: Option<SyncControl>,
-    progress: Option<SyncProgressUpdate>,
+struct Job {
+    id: String,
+    control: SyncControl,
+    phase: SyncPhase,
+    snapshot: V,
+    queued: bool,
+    committing: bool,
+    partial: bool,
+    requested: bool,
+}
+static JOBS: Mutex<std::collections::VecDeque<Job>> = Mutex::new(std::collections::VecDeque::new());
+static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn touch(v: &mut V) {
+    v["seq"] = json!(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    v["lastProgressAt"] = json!(super::now_ms());
 }
 
-impl ActiveSyncState {
-    fn owns(&self, flag: &Arc<AtomicBool>) -> bool {
-        self.control
-            .as_ref()
-            .is_some_and(|control| Arc::ptr_eq(&control.cancel, flag))
+fn snapshot(job: &Job, update: &SyncProgressUpdate) -> V {
+    let mut v = json!(update);
+    v["jobId"] = json!(job.id);
+    v["seq"] = json!(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    v["cancellable"] =
+        json!(!job.committing && !is_terminal(update.phase) && !job.control.is_cancelled());
+    v["lastProgressAt"] = json!(super::now_ms());
+    v["queued"] = json!(job.queued);
+    if matches!(update.phase, SyncPhase::Failed | SyncPhase::Partial) {
+        v["errorSummary"] = json!(update.message);
     }
+    v
 }
-
-// Publish and clear both slots while holding ACTIVE_CANCEL, always locking it first.
-static ACTIVE_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
-static ACTIVE_SYNC_STATE: OnceLock<Mutex<ActiveSyncState>> = OnceLock::new();
 
 const HISTORY_KEY: &str = "byos_sync_history";
 const AUDIT_KEY: &str = "byos_last_audit";
 const HISTORY_LIMIT: usize = 30;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 
+type TerminalEmitter = Box<dyn FnOnce(V) + Send>;
 pub struct ActiveSyncGuard {
-    flag: Arc<AtomicBool>,
+    id: String,
+    control: SyncControl,
+    terminal: Option<TerminalEmitter>,
 }
 
+impl ActiveSyncGuard {
+    pub fn enqueue(name: &str, args: &V, app: &AppHandle) -> Option<Self> {
+        if !matches!(
+            name,
+            "byos_trigger_sync"
+                | "byos_sync_book"
+                | "byos_audit_cloud"
+                | "byos_prune_orphans"
+                | "byos_delete_cloud_book"
+        ) && !(name == "byos_batch_update_books" && args["action"] == "delete_cloud")
+        {
+            return None;
+        }
+        let sender = app.clone();
+        let (mut job, control) = begin_sync_with_emitter(move |v| {
+            let _ = sender.emit_to("main", "ps-byos-sync-progress", v);
+        });
+        let sender = app.clone();
+        job.terminal = Some(Box::new(move |event| {
+            let _ = sender.emit_to("main", "ps-byos-sync-progress", event);
+        }));
+        let mut update = sync_progress(SyncPhase::Preparing, "正在准备同步");
+        update.book_id = args["bookId"].as_str().map(str::to_owned);
+        control.emit(update);
+        Some(job)
+    }
+    pub fn run(mut self, task: impl FnOnce() -> Result<V>) -> Result<V> {
+        let result = ps_sync_byos::with_active_control(&self.control, || {
+            loop {
+                self.control.check_cancelled()?;
+                if recover_lock(&JOBS).front().is_some_and(|j| j.id == self.id) {
+                    break;
+                }
+                ps_sync_byos::sleep_cancellable(Duration::from_millis(40), Some(&self.control))?;
+            }
+            task()
+        });
+        self.finish(&result);
+        result
+    }
+    fn finish(&mut self, result: &Result<V>) {
+        let Some(emit) = self.terminal.take() else {
+            return;
+        };
+        let mut jobs = recover_lock(&JOBS);
+        let Some(job) = jobs.iter_mut().find(|j| j.id == self.id) else {
+            return;
+        };
+        let cancelled = job.requested || result.as_ref().is_err_and(|e| e.is::<SyncCancelled>());
+        let (phase, message) = match result {
+            _ if cancelled => (SyncPhase::Cancelled, "已取消同步".into()),
+            Err(e) => (SyncPhase::Failed, sanitize_error_summary(e)),
+            Ok(v)
+                if v["results"]
+                    .as_array()
+                    .is_some_and(|r| !r.is_empty() && r.iter().all(|b| b["state"] == "failed")) =>
+            {
+                (
+                    SyncPhase::Failed,
+                    v["results"][0]["errorSummary"]
+                        .as_str()
+                        .unwrap_or("删除失败")
+                        .to_owned(),
+                )
+            }
+            Ok(v)
+                if job.partial
+                    || v["results"]
+                        .as_array()
+                        .is_some_and(|r| r.iter().any(|b| b["state"] != "confirmed")) =>
+            {
+                (
+                    SyncPhase::Partial,
+                    "部分项目未完成，请检查同步记录和逐书结果".into(),
+                )
+            }
+            _ => (SyncPhase::Completed, "任务已完成".into()),
+        };
+        job.phase = phase;
+        job.queued = false;
+        let mut event = job.snapshot.clone();
+        event["phase"] = json!(phase);
+        event["message"] = json!(message);
+        if !matches!(phase, SyncPhase::Completed) {
+            event["errorSummary"] = json!(message);
+        }
+        touch(&mut event);
+        event["cancellable"] = json!(false);
+        event["queued"] = json!(false);
+        job.snapshot = event.clone();
+        drop(jobs);
+        emit(event);
+    }
+}
 impl Drop for ActiveSyncGuard {
     fn drop(&mut self) {
-        let active = ACTIVE_CANCEL.get_or_init(Mutex::default);
-        let mut current = recover_lock(active);
-        if current
-            .as_ref()
-            .is_some_and(|active_flag| Arc::ptr_eq(active_flag, &self.flag))
-        {
-            *current = None;
+        if self.terminal.is_some() {
+            self.finish(&Err(anyhow::anyhow!("任务意外中止")));
         }
-        clear_active_sync_state(&self.flag);
+        recover_lock(&JOBS).retain(|j| j.id != self.id);
     }
 }
 
@@ -72,24 +178,51 @@ fn recover_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn active_state() -> std::sync::MutexGuard<'static, ActiveSyncState> {
-    recover_lock(ACTIVE_SYNC_STATE.get_or_init(Mutex::default))
-}
-
-fn clear_active_sync_state(flag: &Arc<AtomicBool>) {
-    let mut state = active_state();
-    if state.owns(flag) {
-        *state = ActiveSyncState::default();
-    }
-}
-
 pub fn current_sync_state() -> Result<V> {
-    let state = active_state();
-    Ok(json!({ "syncing": state.control.is_some(), "progress": state.progress }))
+    let jobs = recover_lock(&JOBS);
+    let Some(job) = jobs.front() else {
+        return Ok(json!({"syncing":false,"progress":null}));
+    };
+    let mut state = job.snapshot.clone();
+    state["syncing"] = json!(!is_terminal(job.phase));
+    state["progress"] = job.snapshot.clone();
+    state["queue"] = json!(jobs.iter().skip(1).map(|j| &j.snapshot).collect::<Vec<_>>());
+    Ok(state)
 }
 
 pub fn active_control() -> Option<SyncControl> {
-    active_state().control.clone()
+    ps_sync_byos::current_active_control()
+        .or_else(|| recover_lock(&JOBS).front().map(|j| j.control.clone()))
+}
+pub fn started() -> Result<()> {
+    if let Some(control) = ps_sync_byos::current_active_control() {
+        if let Some(job) = recover_lock(&JOBS)
+            .iter_mut()
+            .find(|j| Arc::ptr_eq(&j.control.cancel, &control.cancel))
+        {
+            job.queued = false;
+            job.snapshot["queued"] = json!(false);
+            touch(&mut job.snapshot);
+        }
+        control.check_cancelled()?;
+    }
+    Ok(())
+}
+pub fn committing(partial: bool) -> Result<()> {
+    if let Some(control) = ps_sync_byos::current_active_control() {
+        let mut jobs = recover_lock(&JOBS);
+        control.check_cancelled()?;
+        if let Some(job) = jobs
+            .iter_mut()
+            .find(|j| Arc::ptr_eq(&j.control.cancel, &control.cancel))
+        {
+            job.committing = true;
+            job.partial = partial;
+            job.snapshot["cancellable"] = json!(false);
+            touch(&mut job.snapshot);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn sync_progress(phase: SyncPhase, message: &str) -> SyncProgressUpdate {
@@ -107,7 +240,10 @@ pub(super) fn sync_progress(phase: SyncPhase, message: &str) -> SyncProgressUpda
 }
 
 fn is_terminal(phase: SyncPhase) -> bool {
-    matches!(phase, SyncPhase::Completed | SyncPhase::Cancelled)
+    matches!(
+        phase,
+        SyncPhase::Completed | SyncPhase::Cancelled | SyncPhase::Failed | SyncPhase::Partial
+    )
 }
 
 fn should_emit(throttle: &mut ProgressThrottle, update: &SyncProgressUpdate) -> bool {
@@ -124,49 +260,76 @@ fn should_emit(throttle: &mut ProgressThrottle, update: &SyncProgressUpdate) -> 
     emit
 }
 
-pub fn begin_sync_control(app: &AppHandle) -> (ActiveSyncGuard, SyncControl) {
-    let app = app.clone();
-    begin_sync_with_emitter(move |update| {
-        let _ = app.emit_to("main", "ps-byos-sync-progress", update);
-    })
-}
-
 fn begin_sync_with_emitter(
-    emit: impl Fn(&SyncProgressUpdate) + Send + Sync + 'static,
+    emit: impl Fn(&V) + Send + Sync + 'static,
 ) -> (ActiveSyncGuard, SyncControl) {
-    let flag = Arc::new(AtomicBool::new(false));
-    let callback_flag = Arc::clone(&flag);
+    let job_id = id();
+    let key = job_id.clone();
     let throttle = Mutex::new(ProgressThrottle::default());
-    let progress = Arc::new(move |update: SyncProgressUpdate| {
-        let mut state = active_state();
-        if !state.owns(&callback_flag) {
-            return;
-        }
-        state.progress = Some(update.clone());
-        drop(state);
-        if should_emit(&mut recover_lock(&throttle), &update) {
-            emit(&update);
-        }
-    });
     let control = SyncControl {
-        cancel: Arc::clone(&flag),
-        progress: Some(progress),
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Some(Arc::new(move |update| {
+            let mut throttle = recover_lock(&throttle);
+            let mut jobs = recover_lock(&JOBS);
+            let Some(job) = jobs.iter_mut().find(|j| j.id == key) else {
+                return;
+            };
+            if is_terminal(job.phase) {
+                return;
+            }
+            job.phase = update.phase;
+            job.snapshot = snapshot(job, &update);
+            let event = job.snapshot.clone();
+            drop(jobs);
+            if should_emit(&mut throttle, &update) {
+                emit(&event);
+            }
+        })),
     };
-    let mut current = recover_lock(ACTIVE_CANCEL.get_or_init(Mutex::default));
-    *current = Some(Arc::clone(&flag));
-    *active_state() = ActiveSyncState {
-        control: Some(control.clone()),
-        progress: Some(sync_progress(SyncPhase::Preparing, "正在准备同步")),
+    let mut job = Job {
+        id: job_id.clone(),
+        control: control.clone(),
+        phase: SyncPhase::Preparing,
+        snapshot: V::Null,
+        queued: true,
+        committing: false,
+        partial: false,
+        requested: false,
     };
-    (ActiveSyncGuard { flag }, control)
+    job.snapshot = snapshot(&job, &sync_progress(SyncPhase::Preparing, "正在准备同步"));
+    recover_lock(&JOBS).push_back(job);
+    (
+        ActiveSyncGuard {
+            id: job_id,
+            control: control.clone(),
+            terminal: None,
+        },
+        control,
+    )
 }
-
-pub fn cancel_active() -> Result<V> {
-    let current = recover_lock(ACTIVE_CANCEL.get_or_init(Mutex::default));
-    if let Some(flag) = current.as_ref() {
-        flag.store(true, Ordering::Release);
-    }
-    Ok(json!({ "cancelled": current.is_some() }))
+pub fn cancel_job(id: Option<&str>) -> Result<V> {
+    let mut jobs = recover_lock(&JOBS);
+    let state = match jobs.iter_mut().find(|j| id.is_none_or(|id| j.id == id)) {
+        None => "already_finished",
+        Some(j) if is_terminal(j.phase) => "already_finished",
+        Some(j) if j.committing => "committing",
+        Some(j) => {
+            j.requested = true;
+            j.control.cancel.store(true, Ordering::Release);
+            j.snapshot["cancellable"] = json!(false);
+            touch(&mut j.snapshot);
+            if j.queued {
+                "queued_cancelled"
+            } else {
+                "accepted"
+            }
+        }
+    };
+    Ok(json!({"cancelled":matches!(state,"accepted"|"queued_cancelled"),"state":state}))
+}
+#[cfg(test)]
+fn cancel_active() -> Result<V> {
+    cancel_job(None)
 }
 
 const NETWORK_PREFS_KEY: &str = "byos_network_prefs";
@@ -189,16 +352,37 @@ fn parse_network_prefs(prefs: &V) -> Result<(NetworkConfig, V)> {
             .filter(|url| !url.is_empty())
             .context("请填写代理地址")?;
         ps_sync_byos::validate_proxy_url(url)
-            .map_err(|_| anyhow::anyhow!("请输入有效的 HTTP 或 HTTPS 代理地址"))?;
+            .map_err(|_| anyhow::anyhow!("请输入有效的 HTTP、HTTPS、SOCKS5 或 SOCKS5h 代理地址"))?;
         Some(url.to_owned())
     } else {
         None
     };
-    let normalized = json!({
+    let mut normalized = json!({
         "proxyMode": mode,
         "proxyUrl": proxy_url,
         "weakNetworkMode": weak_network_mode,
     });
+    normalized["mobileDataOriginals"] = json!(match prefs.get("mobileDataOriginals") {
+        None => false,
+        Some(v) => v.as_bool().context("移动数据开关无效")?,
+    });
+    for key in ["api", "updater"] {
+        let mode_key = format!("{key}ProxyMode");
+        let url_key = format!("{key}ProxyUrl");
+        let mode = prefs[&mode_key].as_str().unwrap_or("inherit");
+        ensure!(
+            matches!(mode, "inherit" | "system" | "direct" | "custom"),
+            "代理模式无效"
+        );
+        normalized[mode_key] = json!(mode);
+        normalized[&url_key] = if mode == "custom" {
+            json!(ps_sync_byos::validate_proxy_url(
+                prefs[&url_key].as_str().context("代理地址")?
+            )?)
+        } else {
+            V::Null
+        };
+    }
     Ok((
         NetworkConfig {
             proxy_mode,
@@ -242,13 +426,143 @@ pub fn save_network_prefs(p: &ps_db::Partition, prefs: &V) -> Result<V> {
         let _ = ps_sync_byos::set_default_network_config(previous);
         return Err(error.into());
     }
+    apply_routes(&normalized)?;
     Ok(normalized)
 }
 
 pub fn load_and_apply_network_prefs(p: &ps_db::Partition) {
-    if let Ok((cfg, _)) = stored_network_prefs(p) {
+    if let Ok((cfg, normalized)) = stored_network_prefs(p) {
         let _ = ps_sync_byos::set_default_network_config(cfg);
+        let _ = apply_routes(&normalized);
     }
+}
+
+static UPDATER: Mutex<Option<NetworkConfig>> = Mutex::new(None);
+static WIFI: AtomicBool = AtomicBool::new(false);
+pub fn network_changed(p: &ps_db::Partition, a: &V) -> Result<V> {
+    WIFI.store(
+        matches!(a["networkType"].as_str(), Some("wifi" | "ethernet")),
+        Ordering::Release,
+    );
+    load_and_apply_network_prefs(p);
+    Ok(json!({"rebuilt":true}))
+}
+pub fn allow_originals(p: &ps_db::Partition, a: &V) -> Result<bool> {
+    Ok((a["automatic"] != true
+        && !matches!(
+            a["trigger"].as_str(),
+            Some("auto_launch" | "auto_debounced")
+        ))
+        || a["networkType"]
+            .as_str()
+            .map(|s| matches!(s, "wifi" | "ethernet"))
+            .unwrap_or_else(|| WIFI.load(Ordering::Acquire))
+        || get_network_prefs(p)?["mobileDataOriginals"] == true)
+}
+pub fn updater_config() -> NetworkConfig {
+    recover_lock(&UPDATER).clone().unwrap_or_default()
+}
+fn apply_routes(prefs: &V) -> Result<()> {
+    let config = |key: &str| {
+        let mode = &prefs[format!("{key}ProxyMode")];
+        let url = &prefs[format!("{key}ProxyUrl")];
+        let mut cfg = ps_sync_byos::default_network_config();
+        cfg.proxy_mode = match mode.as_str() {
+            Some("custom") => {
+                cfg.proxy_url = url.as_str().map(str::to_owned);
+                ProxyMode::Custom
+            }
+            Some("direct") => ProxyMode::Direct,
+            Some("system") => ProxyMode::System,
+            _ => return cfg,
+        };
+        cfg
+    };
+    let api = config("api");
+    *recover_lock(&UPDATER) = Some(config("updater"));
+    ps_api_client::configure_network(
+        match api.proxy_mode {
+            ProxyMode::Direct => Some("direct".into()),
+            ProxyMode::Custom => api.proxy_url,
+            ProxyMode::System => None,
+        },
+        api.weak_network_mode,
+    )
+}
+fn segment(request: reqwest::blocking::RequestBuilder, relay: bool, anonymous: bool) -> V {
+    let start = Instant::now();
+    let timeout = Duration::from_secs(
+        if ps_sync_byos::default_network_config().weak_network_mode {
+            5
+        } else {
+            3
+        },
+    );
+    let res = request.timeout(timeout).send();
+    let status = res.as_ref().ok().map(|r| r.status().as_u16());
+    let error = res.err().map(|e| anyhow::Error::from(e.without_url()));
+    let detail = error
+        .as_ref()
+        .map(|e| {
+            e.chain()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
+        .unwrap_or_default();
+    let code = match status {
+        Some(400) if relay => "ok",
+        Some(200..=299) => "ok",
+        Some(401) => "unauthorized",
+        Some(403) => "forbidden",
+        Some(407) => "proxy_auth",
+        Some(429) => "rate_limited",
+        Some(503) if relay => "not_configured",
+        Some(_) => "http_error",
+        _ if detail.contains("407") => "proxy_auth",
+        _ if detail.contains("reset") || detail.contains("10054") => "connection_reset",
+        _ if detail.contains("unreachable")
+            || detail.contains("offline")
+            || detail.contains("10051") =>
+        {
+            "offline"
+        }
+        _ => error
+            .as_ref()
+            .and_then(ps_api_client::network_error_code)
+            .unwrap_or("network_error"),
+    };
+    json!({"ok":code=="ok"||(anonymous && status==Some(401)),"status":status,"errorCode":code,"latencyMs":start.elapsed().as_millis()})
+}
+pub fn diagnose(c: &crate::commands::Client, provider: &str) -> Result<V> {
+    let endpoint = match provider {
+        "onedrive" => "https://graph.microsoft.com/v1.0/me/drive?select=quota",
+        "gdrive" => "https://www.googleapis.com/drive/v3/about?fields=storageQuota",
+        _ => anyhow::bail!("provider"),
+    };
+    let api = c.api()?;
+    let relay = api.request("GET", &format!("/api/mobile/byos/{provider}/start"))?;
+    let client = ps_sync_byos::apply_network_config(
+        reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        &ps_sync_byos::default_network_config(),
+    )?
+    .build()?;
+    let mut direct = client.get(endpoint);
+    let mut anonymous = true;
+    if let Ok(config) = super::stored_config(&c.vault)
+        && config["provider"] == provider
+        && let Some(token) = super::nonempty(&config, "accessToken")
+    {
+        direct = direct.bearer_auth(token);
+        anonymous = false;
+    }
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| segment(relay, true, false));
+        let cloud = segment(direct, false, anonymous);
+        let relay = handle.join().map_err(|_| anyhow::anyhow!("relay probe"))?;
+        Ok(json!({"provider":provider,"relay":relay,"cloud":cloud}))
+    })
 }
 
 pub const DEFAULT_AUTO_SYNC_MODE: &str = "smart";
@@ -317,6 +631,10 @@ pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
         "云端请求过于频繁".into()
     } else if detail.contains("timeout") || detail.contains("timed out") {
         "云端请求超时".into()
+    } else if detail.contains("reset") || detail.contains("10054") {
+        "云盘连接已重置".into()
+    } else if detail.contains("offline") || detail.contains("unreachable") {
+        "网络已离线".into()
     } else if detail.contains("network")
         || detail.contains("connection")
         || detail.contains("broken pipe")
@@ -336,12 +654,35 @@ pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
     }
 }
 
+fn target_key(p: &ps_db::Partition, key: &str) -> Result<String> {
+    let target = get(p, "byos_history_destination", V::Null)?;
+    Ok(format!(
+        "{key}:{}",
+        target.as_str().unwrap_or("unconfigured")
+    ))
+}
+pub fn clear_history(p: &ps_db::Partition, a: &V) -> Result<V> {
+    let tx = p.db.unchecked_transaction()?;
+    for (key, clear) in [
+        (HISTORY_KEY, a["clearHistory"] != false),
+        (AUDIT_KEY, a["clearAudit"] == true),
+    ] {
+        if clear {
+            tx.execute(
+                "DELETE FROM client_settings WHERE key=?",
+                [target_key(p, key)?],
+            )?;
+        }
+    }
+    tx.commit()?;
+    list_history(p)
+}
 pub fn append_history(p: &ps_db::Partition, entry: SyncHistoryEntry) -> Result<()> {
     let tx = p.db.unchecked_transaction()?;
     let existing = tx
         .query_row(
             "SELECT value FROM client_settings WHERE key=?",
-            [HISTORY_KEY],
+            [target_key(p, HISTORY_KEY)?],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
@@ -353,15 +694,19 @@ pub fn append_history(p: &ps_db::Partition, entry: SyncHistoryEntry) -> Result<(
     entries.truncate(HISTORY_LIMIT);
     tx.execute(
         "INSERT OR REPLACE INTO client_settings VALUES(?,?)",
-        params![HISTORY_KEY, serde_json::to_string(&entries)?],
+        params![
+            target_key(p, HISTORY_KEY)?,
+            serde_json::to_string(&entries)?
+        ],
     )?;
     tx.commit()?;
     Ok(())
 }
 
 pub fn list_history(p: &ps_db::Partition) -> Result<V> {
-    let entries: Vec<SyncHistoryEntry> = serde_json::from_value(get(p, HISTORY_KEY, json!([]))?)?;
-    let last_audit = get(p, AUDIT_KEY, V::Null)?;
+    let entries: Vec<SyncHistoryEntry> =
+        serde_json::from_value(get(p, &target_key(p, HISTORY_KEY)?, json!([]))?)?;
+    let last_audit = get(p, &target_key(p, AUDIT_KEY)?, V::Null)?;
     Ok(json!({ "entries": entries, "lastAudit": last_audit }))
 }
 
@@ -408,8 +753,9 @@ pub fn audit_cloud(
             }
         }
     }
+    committing(false)?;
     audit["auditedAt"] = json!(now());
-    set(p, AUDIT_KEY, &audit)?;
+    set(p, &target_key(p, AUDIT_KEY)?, &audit)?;
     Ok(audit)
 }
 
@@ -470,7 +816,7 @@ pub fn upload_original_resumable(
         book_id: info.book_id,
         book_title: info.title,
     };
-    originals::upload_chunks_resumable(remote, source, &existing_keys, &params)
+    originals::upload_versioned(remote, source, &existing_keys, &params)
 }
 
 pub fn download_original_resumable(
@@ -487,7 +833,7 @@ pub fn download_original_resumable(
         book_id: info.book_id,
         book_title: info.title,
     };
-    originals::download_chunks_resumable(remote, dest, &params)
+    originals::download_versioned(remote, dest, &params)
 }
 
 pub fn resolve_all_conflicts(p: &ps_db::Partition, resolution: &str) -> Result<usize> {
@@ -567,12 +913,18 @@ mod tests {
         old.emit(sync_progress(SyncPhase::Completed, "stale"));
         assert_eq!(current_sync_state()?["progress"]["phase"], "preparing");
         assert!(Arc::ptr_eq(&active_control().unwrap().cancel, &new.cancel));
-        assert_eq!(cancel_active()?, json!({ "cancelled": true }));
+        assert_eq!(
+            cancel_active()?,
+            json!({ "cancelled": true,"state":"queued_cancelled" })
+        );
         assert!(new.is_cancelled());
         assert!(!old.is_cancelled());
         drop(new_guard);
         assert!(active_control().is_none());
-        assert_eq!(cancel_active()?, json!({ "cancelled": false }));
+        assert_eq!(
+            cancel_active()?,
+            json!({ "cancelled": false,"state":"already_finished" })
+        );
         Ok(())
     }
 
@@ -580,7 +932,10 @@ mod tests {
     fn dropping_cancelled_sync_clears_progress_and_cancellation_flag() -> Result<()> {
         let _lock = recover_lock(&SYNC_TEST_LOCK);
         let (guard, control) = begin_sync_with_emitter(|_| {});
-        assert_eq!(cancel_active()?, json!({ "cancelled": true }));
+        assert_eq!(
+            cancel_active()?,
+            json!({ "cancelled": true,"state":"queued_cancelled" })
+        );
         assert!(control.is_cancelled());
 
         drop(guard);
@@ -588,7 +943,10 @@ mod tests {
             current_sync_state()?,
             json!({ "syncing": false, "progress": null })
         );
-        assert_eq!(cancel_active()?, json!({ "cancelled": false }));
+        assert_eq!(
+            cancel_active()?,
+            json!({ "cancelled": false,"state":"already_finished" })
+        );
         Ok(())
     }
 
@@ -610,7 +968,10 @@ mod tests {
         control.emit(update.clone());
         update.completed_items = 1;
         control.emit(update.clone());
-        assert_eq!(current_sync_state()?["progress"], json!(update));
+        assert_eq!(
+            current_sync_state()?["progress"]["completedItems"],
+            json!(update.completed_items)
+        );
         drop(guard);
         control.emit(sync_progress(SyncPhase::Completed, "late"));
         assert_eq!(current_sync_state()?, idle);
@@ -677,10 +1038,10 @@ mod tests {
         let _lock = recover_lock(&SYNC_TEST_LOCK);
         let (_root, p) = test_partition()?;
         let previous = ps_sync_byos::default_network_config();
-        let defaults = json!({"proxyMode":"system","proxyUrl":null,"weakNetworkMode":false});
+        let defaults = json!({"proxyMode":"system","proxyUrl":null,"weakNetworkMode":false,"mobileDataOriginals":false,"apiProxyMode":"inherit","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
         assert_eq!(get_network_prefs(&p)?, defaults);
         assert_eq!(save_network_prefs(&p, &defaults)?, defaults);
-        let direct = json!({"proxyMode":"direct","proxyUrl":null,"weakNetworkMode":true});
+        let direct = json!({"proxyMode":"direct","proxyUrl":null,"weakNetworkMode":true,"mobileDataOriginals":false,"apiProxyMode":"inherit","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
         let mut input = direct.clone();
         input["proxyUrl"] = json!("unused");
         assert_eq!(save_network_prefs(&p, &input)?, direct);
@@ -691,12 +1052,12 @@ mod tests {
         assert!(cfg.weak_network_mode);
 
         let url = "http://127.0.0.1:7890";
-        let custom = json!({"proxyMode":"custom","proxyUrl":url,"weakNetworkMode":true});
+        let custom = json!({"proxyMode":"custom","proxyUrl":url,"weakNetworkMode":true,"mobileDataOriginals":false,"apiProxyMode":"inherit","updaterProxyMode":"inherit","apiProxyUrl":null,"updaterProxyUrl":null});
         let mut input = custom.clone();
         input["proxyUrl"] = json!(format!(" {url} "));
         assert_eq!(save_network_prefs(&p, &input)?, custom);
         for bad in [
-            json!("socks5://127.0.0.1:7890"),
+            json!("socks4://127.0.0.1:7890"),
             json!(""),
             json!("  "),
             V::Null,
@@ -789,6 +1150,131 @@ mod tests {
         assert_eq!(sanitize_error_summary(&missing), "云端文件缺失");
     }
 
+    #[test]
+    fn every_job_exit_emits_exactly_one_unthrottled_terminal() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        for phase in ["completed", "failed", "partial", "cancelled", "dropped"] {
+            let (mut job, control) = begin_sync_with_emitter(|_| {});
+            let (tx, rx) = std::sync::mpsc::channel();
+            job.terminal = Some(Box::new(move |value| tx.send(value).unwrap()));
+            let id = job.id.clone();
+            for _ in 0..2 {
+                control.emit(sync_progress(SyncPhase::Preparing, "准备"));
+            }
+            let seq = current_sync_state()?["seq"].as_u64().unwrap();
+            if phase == "cancelled" {
+                assert_eq!(cancel_job(Some(&id))?["state"], "queued_cancelled");
+            }
+            if phase == "dropped" {
+                drop(job);
+            } else {
+                let _ = job.run(|| match phase {
+                    "failed" => anyhow::bail!("network failure"),
+                    "partial" => Ok(json!({"results":[{"state":"pending"}]})),
+                    "cancelled" => panic!("cancelled before start"),
+                    _ => Ok(V::Null),
+                });
+            }
+            let events = rx.try_iter().collect::<Vec<_>>();
+            assert_eq!(events.len(), 1);
+            let event = &events[0];
+            assert_eq!(
+                event["phase"],
+                if phase == "dropped" { "failed" } else { phase }
+            );
+            assert_eq!(event["jobId"], id);
+            assert!(event["seq"].as_u64().unwrap() > seq);
+            assert_eq!(event["cancellable"], false);
+            assert_eq!(event["errorSummary"].is_string(), phase != "completed");
+            assert_eq!(cancel_job(Some(&id))?["state"], "already_finished");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_reject_late_cancel_and_preserve_order() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (first, control) = begin_sync_with_emitter(|_| {});
+        let seq = current_sync_state()?["seq"].as_u64().unwrap();
+        let (second, queued) = begin_sync_with_emitter(|_| {});
+        assert_eq!(cancel_job(Some(&second.id))?["state"], "queued_cancelled");
+        assert!(queued.is_cancelled() && !control.is_cancelled());
+        ps_sync_byos::with_active_control(&control, || -> Result<()> {
+            started()?;
+            control.emit(sync_progress(SyncPhase::Auditing, "核查"));
+            assert!(current_sync_state()?["seq"].as_u64().unwrap() > seq);
+            committing(false)?;
+            assert_eq!(cancel_job(Some(&first.id))?["state"], "committing");
+            assert_eq!(current_sync_state()?["cancellable"], false);
+            Ok(())
+        })?;
+        drop(second);
+        drop(first);
+        assert_eq!(cancel_active()?["state"], "already_finished");
+        for phase in [
+            SyncPhase::Failed,
+            SyncPhase::Partial,
+            SyncPhase::Cancelled,
+            SyncPhase::Completed,
+        ] {
+            let mut throttle = ProgressThrottle::default();
+            let terminal = sync_progress(phase, "结束");
+            assert!(should_emit(&mut throttle, &terminal) && should_emit(&mut throttle, &terminal));
+        }
+        Ok(())
+    }
+    #[test]
+    fn history_and_audit_are_target_scoped_and_independently_clearable() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        set(&p, "byos_history_destination", &json!("one"))?;
+        set(&p, "byos_last_audit:one", &json!({"bookCount":3}))?;
+        set(&p, "byos_originals_destination", &json!("checkpoint"))?;
+        set(&p, "byos_history_destination", &json!("two"))?;
+        assert!(list_history(&p)?["lastAudit"].is_null());
+        clear_history(&p, &json!({"clearAudit":true}))?;
+        set(&p, "byos_history_destination", &json!("one"))?;
+        assert_eq!(clear_history(&p, &json!({}))?["lastAudit"]["bookCount"], 3);
+        assert!(
+            clear_history(&p, &json!({"clearAudit":true,"clearHistory":false}))?["lastAudit"]
+                .is_null()
+        );
+        assert_eq!(
+            get(&p, "byos_originals_destination", V::Null)?,
+            "checkpoint"
+        );
+        Ok(())
+    }
+    #[test]
+    fn routes_validate_socks_and_mobile_policy() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        for scheme in ["socks5", "socks5h", "https", "http"] {
+            let url = format!("{scheme}://127.0.0.1:1080");
+            let (_, v) = parse_network_prefs(
+                &json!({"proxyMode":"custom","proxyUrl":url,"weakNetworkMode":false,
+                "apiProxyMode":"direct","updaterProxyMode":"custom","updaterProxyUrl":url}),
+            )?;
+            assert_eq!(v["mobileDataOriginals"], false);
+            assert_eq!(v["updaterProxyUrl"], url);
+        }
+        assert!(!allow_originals(
+            &p,
+            &json!({"automatic":true,"networkType":"cellular"})
+        )?);
+        assert!(allow_originals(
+            &p,
+            &json!({"automatic":true,"networkType":"wifi"})
+        )?);
+        assert!(allow_originals(&p, &json!({"networkType":"cellular"}))?);
+        assert!(!allow_originals(
+            &p,
+            &json!({"networkType":"cellular","trigger":"auto_launch"})
+        )?);
+        assert!(!allow_originals(
+            &p,
+            &json!({"networkType":"unknown","trigger":"auto_debounced"})
+        )?);
+        Ok(())
+    }
     #[test]
     fn policy_helpers_accept_known_modes_and_bound_concurrency() -> Result<()> {
         assert_eq!(DEFAULT_AUTO_SYNC_MODE, "smart");

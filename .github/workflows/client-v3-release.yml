@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 3.4.0)"
+        description: "Release version without leading v (e.g. 3.5.0)"
         required: false
-        default: "3.4.0"
+        default: "3.5.0"
       source_ref:
-        description: "Optional existing release tag to backfill (e.g. app-v3.4.0); defaults to current ref"
+        description: "Optional existing release tag to backfill (e.g. app-v3.5.0); defaults to current ref"
         required: false
         default: ""
       platform:
@@ -418,13 +418,15 @@ jobs:
 
   # A queue timeout can leave the result cancelled or skipped and the marker empty.
   # Both Apple chains stop at the first success or runner that started work.
+  # Prefer macos-26-intel / macos-26 first (warm rust-cache + high availability),
+  # falling back to macos-15 / macos-15-intel so Apple builds avoid 30m cold queue stalls.
   build-macos:
     needs: [prepare, gates]
     if: needs.prepare.outputs.platform == 'all' || needs.prepare.outputs.platform == 'apple' || needs.prepare.outputs.platform == 'macos'
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: macos
-      runner: ${{ needs.prepare.outputs.macos_runner == 'auto' && 'macos-15' || needs.prepare.outputs.macos_runner }}
+      runner: ${{ needs.prepare.outputs.macos_runner == 'auto' && 'macos-26-intel' || needs.prepare.outputs.macos_runner }}
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-macos
@@ -442,7 +444,7 @@ jobs:
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: macos
-      runner: macos-15-intel
+      runner: macos-26
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-macos-fb1
@@ -462,7 +464,7 @@ jobs:
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: macos
-      runner: macos-26-intel
+      runner: macos-15
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-macos-fb2
@@ -484,7 +486,7 @@ jobs:
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: macos
-      runner: macos-26
+      runner: macos-15-intel
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-macos-fb3
@@ -543,7 +545,7 @@ jobs:
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: ios
-      runner: ${{ needs.prepare.outputs.macos_runner == 'auto' && 'macos-15' || needs.prepare.outputs.macos_runner }}
+      runner: ${{ needs.prepare.outputs.macos_runner == 'auto' && 'macos-26-intel' || needs.prepare.outputs.macos_runner }}
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-ios
@@ -561,7 +563,7 @@ jobs:
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: ios
-      runner: macos-15-intel
+      runner: macos-26
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-ios-fb1
@@ -581,7 +583,7 @@ jobs:
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: ios
-      runner: macos-26-intel
+      runner: macos-15
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-ios-fb2
@@ -603,7 +605,7 @@ jobs:
     uses: ./.github/workflows/_client-v3-apple-build.yml
     with:
       target_os: ios
-      runner: macos-26
+      runner: macos-15-intel
       version: ${{ needs.prepare.outputs.version }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       artifact_name: powlshaw-v3-ios-fb3

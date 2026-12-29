@@ -20,6 +20,7 @@ import {
 } from "@powlshaw/contracts";
 
 import type { LibsqlClient } from "../db/index.ts";
+import { loadPublicAccountBadges } from "../auth/public-badges.ts";
 import { loadPenProfileSlugs, withProfileLinks } from "../auth/profile-links.ts";
 import { sanitizeReadingEssayHtml } from "./essays.ts";
 import {
@@ -343,6 +344,7 @@ export async function loadReadingProgressMatrixView(
 
   const rows = await client.execute({
     sql: `SELECT enr.*, u.profile_nickname AS profile_nickname,
+                 CASE WHEN enr.author_id IS NULL THEN u.id ELSE a.claimed_by_user_id END AS badge_owner,
                  a.slug AS author_slug, a.display_name AS author_display_name
             FROM reading_enrollments enr
             JOIN users u ON u.id = enr.user_id
@@ -353,16 +355,19 @@ export async function loadReadingProgressMatrixView(
     args: [book.id, actorId],
   });
 
-  type ProgressRow = ReadingProgressMatrixPrivateDto["memberProgressRows"][number] & {
-    readonly authorProfileSlug?: string;
-  };
-  const progressRows: ProgressRow[] = [];
+  const badges = await loadPublicAccountBadges(
+    client,
+    rows.rows.map((row) => s(row["badge_owner"])),
+  );
+  const memberProgressRows: ReadingProgressMatrixPrivateDto["memberProgressRows"][number][] = [];
   for (const row of rows.rows) {
     const authorSlug = row["author_slug"] === null ? null : s(row["author_slug"]);
     const authorName = row["author_display_name"] === null ? null : s(row["author_display_name"]);
     const nickname = s(row["profile_nickname"]);
     const enrollment: ReadingEnrollmentRow = enrollmentFromRow(row);
-    progressRows.push({
+    const badge = badges.get(s(row["badge_owner"]));
+    memberProgressRows.push({
+      ...(badge ? { authorProfileSlug: badge.slug, authorAvatarUrl: badge.avatarUrl } : {}),
       displayName: formatVisibleDisplayName(authorName ?? nickname, "共读成员"),
       authorSlug,
       isSelf: enrollment.user_id === actorId,
@@ -371,18 +376,6 @@ export async function loadReadingProgressMatrixView(
       readingSeconds: enrollment.reading_seconds ?? 0,
     });
   }
-  // The co-reading strip links a pen to the account homepage only when that
-  // account really opted the pen in; everyone else keeps a plain name.
-  const enrollmentLinks = await loadPenProfileSlugs(
-    client,
-    progressRows.map((entry) => entry.authorSlug).filter((slug): slug is string => slug !== null),
-  );
-  const memberProgressRows: ReadingProgressMatrixPrivateDto["memberProgressRows"][number][] =
-    progressRows.map((entry) => {
-      const profileSlug =
-        entry.authorSlug === null ? undefined : enrollmentLinks.get(entry.authorSlug);
-      return profileSlug === undefined ? entry : { ...entry, authorProfileSlug: profileSlug };
-    });
 
   const myEnrollment: ReadingProgressMatrixPrivateDto["myEnrollment"] = {
     lastChapterIndex: mine.last_chapter_index,

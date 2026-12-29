@@ -302,27 +302,18 @@ pub fn typography_defaults() -> Value {
 // arbitrary strings from older clients must never become cloud data.
 fn portable_typography(input: &Value) -> Value {
     let mut result = typography_defaults();
-    result
-        .as_object_mut()
-        .unwrap()
-        .remove("immersiveHideStatusBar");
+    let fields = result.as_object_mut().unwrap();
+    for key in SCREEN_FIELDS {
+        fields.remove(key);
+    }
+    if typography::custom_font(&input["fontKey"]) {
+        fields.remove("fontKey");
+    }
     for (key, default) in result.as_object_mut().unwrap() {
         let value = &input[key];
         let valid = match key.as_str() {
-            "fontSizePx" => matches!(value.as_u64(), Some(13..=28)),
             "lineHeight" => value.as_f64().is_some_and(|n| (1.0..=3.0).contains(&n)),
-            "marginPreset" => matches!(value.as_str(), Some("compact" | "standard" | "wide")),
-            "fontKey" => matches!(
-                value.as_str(),
-                Some(
-                    "default"
-                        | "genryumin"
-                        | "fangsong"
-                        | "wenkai"
-                        | "system_sans"
-                        | "system_serif"
-                )
-            ),
+            "fontKey" => typography::builtin_font(value),
             "dayPaper" => matches!(
                 value.as_str(),
                 Some(
@@ -355,7 +346,6 @@ fn portable_typography(input: &Value) -> Value {
                 )
             ),
             "extraDim" => matches!(value.as_u64(), Some(0 | 15 | 30 | 45)),
-            "pageTurnMode" => matches!(value.as_str(), Some("cover" | "slide" | "none" | "scroll")),
             "writingDirection" => matches!(value.as_str(), Some("horizontal" | "vertical-rl")),
             "defaultHighlightStyle" => matches!(value.as_str(), Some("fill" | "line" | "wave")),
             _ => default.is_boolean() && value.is_boolean(),
@@ -367,20 +357,39 @@ fn portable_typography(input: &Value) -> Value {
     result
 }
 
+const SCREEN_FIELDS: [&str; 5] = [
+    "fontSizePx",
+    "marginPreset",
+    "twoColumnDesktop",
+    "pageTurnMode",
+    "immersiveHideStatusBar",
+];
+
 fn restore_typography(mut input: Value, local: Option<&str>) -> Result<Value> {
-    // Ignore the device flag in older segments. Preserve the receiving screen's choice.
-    input
-        .as_object_mut()
-        .context("typography")?
-        .remove("immersiveHideStatusBar");
+    let fields = input.as_object_mut().context("typography")?;
+    for key in SCREEN_FIELDS {
+        fields.remove(key);
+    }
     let mut prefs = portable_typography(&input);
+    if input.get("fontKey").is_none() || typography::custom_font(&input["fontKey"]) {
+        prefs.as_object_mut().unwrap().remove("fontKey");
+        input.as_object_mut().unwrap().remove("fontKey");
+    }
     ensure!(prefs == input, "invalid portable typography");
     let current: Value = local
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
-    prefs["immersiveHideStatusBar"] =
-        json!(current["immersiveHideStatusBar"].as_bool().unwrap_or(false));
+    let defaults = typography_defaults();
+    for key in SCREEN_FIELDS {
+        prefs[key] = current.get(key).unwrap_or(&defaults[key]).clone();
+    }
+    if typography::custom_font(&current["fontKey"]) || prefs.get("fontKey").is_none() {
+        prefs["fontKey"] = current
+            .get("fontKey")
+            .unwrap_or(&defaults["fontKey"])
+            .clone();
+    }
     Ok(prefs)
 }
 
@@ -395,7 +404,7 @@ fn screen_flag_stays_local_even_for_legacy_segments() -> Result<()> {
     assert_eq!(restore_typography(portable, Some(&old.to_string()))?, old);
     let restored = restore_typography(old, None)?;
     assert_eq!(restored["immersiveHideStatusBar"], false);
-    assert_eq!(restored["pageTurnMode"], "cover");
+    assert_eq!(restored["pageTurnMode"], "slide");
     Ok(())
 }
 
@@ -414,33 +423,32 @@ fn typography_row(db: &Connection) -> Result<Option<Value>> {
         )
         .optional()?;
     raw.map(|raw| {
-        let prefs = portable_typography(&serde_json::from_str(&raw)?);
-        Ok(
-            json!({"scope_key":"device","target_kind":"global","target_id":"reader",
-            "key":"typography.v1","value_json":prefs.to_string(),"revision":1}),
-        )
+        let local = serde_json::from_str(&raw)?;
+        let mut prefs = portable_typography(&local);
+        let mut row = json!({"scope_key":"device","target_kind":"global","target_id":"reader",
+            "key":"typography.v1","revision":1});
+        typography::preserve_family(db, &row, &local, &mut prefs)?;
+        row["value_json"] = json!(prefs.to_string());
+        Ok(row)
     })
     .transpose()
 }
 
-fn normalize(table: &str, row: &mut Value) -> bool {
-    match table {
+fn normalize(db: &Connection, table: &str, row: &mut Value) -> Result<bool> {
+    Ok(match table {
         "marks" => row["owned"] == 1,
-        "preferences" if row["target_kind"] == "book" && row["key"] == "typography.v1" => {
-            typography::valid_book_switch(row)
-        }
-        "preferences" if row["key"] == "typography.v2" => typography::portable(row),
+        "preferences" if typography::sparse(row) => typography::portable(db, row)?,
         "preferences" => row["key"] != "golden_metadata" && !is_typography(row),
         "local_books" => {
             if row["availability"] == "quarantine" || row["status"] == "taken_down" {
-                return false;
+                return Ok(false);
             }
             row["availability"] = json!("missing");
             row["storage_mode"] = json!("copy");
             true
         }
         _ => true,
-    }
+    })
 }
 
 fn setting_key(row: &Value) -> Result<String> {
@@ -541,7 +549,7 @@ fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
             let mut row = json_row(r, &cols)?;
-            if normalize(table, &mut row) {
+            if normalize(db, table, &mut row)? {
                 snapshot_row(db, &writer, table, row, false)?;
             }
         }
@@ -647,25 +655,37 @@ fn current(db: &Connection, op: &Operation, cols: &[String]) -> Result<Option<Va
         return Ok(None);
     };
     let mut row = json_row(r, cols)?;
-    ensure!(normalize(&op.table, &mut row), "protected row");
+    ensure!(normalize(db, &op.table, &mut row)?, "protected row");
     Ok(Some(row))
 }
 
 fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Result<()> {
     let table = &op.table;
-    if table == "preferences" && op.row["target_kind"] == "book" && op.row["key"] == "typography.v1"
-    {
-        ensure!(
-            typography::valid_book_switch(&op.row),
-            "invalid book typography switch"
-        );
-    }
-    if table == "preferences" && op.row["key"] == "typography.v2" {
-        let mut row = op.row.clone();
-        ensure!(
-            typography::portable(&mut row) && row == op.row,
-            "invalid portable typography v2"
-        );
+    if table == "preferences" && typography::sparse(&op.row) {
+        ensure!(!op.deleted());
+        let kind = op.row["target_kind"].as_str().context("preference kind")?;
+        let id = op.row["target_id"].as_str().context("preference target")?;
+        let key = op.row["key"].as_str().context("preference key")?;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT value_json FROM preferences WHERE target_kind=? AND target_id=? AND key=?",
+                params![kind, id, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let local = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let merged = typography::merge(&op.row, &local).context("invalid portable typography")?;
+        db.execute(
+            "INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES(?,?,?,?)
+             ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET
+             value_json=excluded.value_json,revision=preferences.revision+1",
+            params![kind, id, key, merged.to_string()],
+        )?;
+        return Ok(());
     }
     if table == "preferences" && is_typography(&op.row) {
         ensure!(!op.deleted());
@@ -727,7 +747,7 @@ fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Resu
         ensure!(db.execute(&sql, [op.row.to_string()])? == 1, "missing row");
     } else {
         let mut row = op.row.clone();
-        ensure!(normalize(table, &mut row), "protected row");
+        ensure!(normalize(db, table, &mut row)?, "protected row");
         ensure!(insert_row(db, table, cols, &row)? == 1, "row unavailable");
     }
     Ok(())

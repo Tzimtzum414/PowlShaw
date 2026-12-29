@@ -83,7 +83,7 @@ describe("Google Drive and connection regressions", () => {
     [true, "gdrive", "测试", true, "已连接 · Google Drive（测试）"],
     [true, "webdav", "https://example.invalid", true, "已配置 · WebDAV"],
     [true, "s3", "https://example.invalid", true, "已配置 · S3"],
-    [true, "onedrive", "", false, "需更换云盘 · OneDrive"],
+    [true, "onedrive", "", true, "已连接 · OneDrive"],
     [true, null, "", false, "需更换云盘 · 个人云盘"],
   ] as const)(
     "reports eligibility and status for %s / %s / %s",
@@ -161,14 +161,17 @@ describe("browser storage and background state", () => {
     await expect(read()).resolves.toStrictEqual(custom);
   });
 
-  it.each(["http", "https"])("trims and persists a custom %s proxy", async (scheme) => {
-    const proxyUrl = scheme + "://example.invalid:8080";
-    const expected = { ...custom, proxyUrl };
-    const saved = await save({ ...custom, proxyUrl: "  " + proxyUrl + "  " });
-    expect(saved).toStrictEqual(expected);
-    expect(JSON.parse(localStorage.getItem(key)!)).toStrictEqual(expected);
-    await expect(read()).resolves.toStrictEqual(expected);
-  });
+  it.each(["http", "https", "socks5", "socks5h"])(
+    "trims and persists a custom %s proxy",
+    async (scheme) => {
+      const proxyUrl = scheme + "://example.invalid:8080";
+      const expected = { ...custom, proxyUrl };
+      const saved = await save({ ...custom, proxyUrl: "  " + proxyUrl + "  " });
+      expect(saved).toStrictEqual(expected);
+      expect(JSON.parse(localStorage.getItem(key)!)).toStrictEqual(expected);
+      await expect(read()).resolves.toStrictEqual(expected);
+    },
+  );
 
   it("toggles weak-network mode without changing the saved proxy", async () => {
     await save(custom);
@@ -186,7 +189,7 @@ describe("browser storage and background state", () => {
   });
 
   it.each([
-    "socks5://example.invalid:1080",
+    "socks5://user:pass@example.invalid:1080",
     "not-a-url",
     "https://",
     "http:///missing-host",
@@ -296,40 +299,15 @@ describe("profile source contracts", () => {
     }
   });
 
-  it("rehydrates active progress and gives newer events priority", () => {
-    check(
-      "ByosSyncSheet",
-      /const receive = useCallback\(\(progress:[^)]*\) => \{ revision\.current\+\+/,
-      "const id = revision.current;",
-      "const snapshot = await port.getByosSyncState?.()",
-      "if (id === revision.current && snapshot) { setActivity({ syncing: snapshot.syncing,",
-      "progress: snapshot.syncing ? snapshot.progress : null",
-      "void readState(); const unsubscribe = port.onByosSyncProgress?.(receive)",
-      "revision.current++; unsubscribe?.()",
-      "syncProgress: activity.progress",
-      '<SyncProgressPanel progress={syncProgress} syncing={syncing && syncProgress?.phase !== "cancelled"}',
-    );
+  it("keeps one background owner through sheet remounts and foreground reconciliation", () => {
+    const app = readFileSync(new URL("../apps/client/src/App.tsx", import.meta.url), "utf8");
+    expect(app).toContain("port.getByosSyncState()");
+    expect(app).toContain("before !== revision");
+    expect(app).toContain("window.clearInterval(poll)");
+    expect(app).toContain('window.removeEventListener("focus", visible)');
+    expect(app).toContain("sequences.get(jobId)");
+    check("ByosSyncSheet", "props.externalByosProgress", "syncProgress?.cancellable");
   });
-
-  it("clears stale progress when a reopened sheet misses the final event", () => {
-    check(
-      "ByosSyncSheet",
-      "const ownerFinished = previousOwner.current && !ownerSyncing",
-      "const externalFinished = previousProgress.current && !externalProgress",
-      "if (ownerFinished || externalFinished) { receive(null); }",
-    );
-  });
-
-  it("avoids overlapping background state reads and stops polling on cleanup", () => {
-    check(
-      "ByosSyncSheet",
-      "if (!connected || ownerSyncing) return;",
-      "if (activity.syncing && port.getByosSyncState)",
-      "if (checking) return; checking = true; await readState(); checking = false;",
-      "return () => window.clearInterval(timer)",
-    );
-  });
-
   it("connects all proxy modes and accessible URL validation to saved settings", () => {
     check(
       "ByosSyncSheet",
@@ -396,7 +374,7 @@ describe("profile source contracts", () => {
   it("disables repeat cancellation while the background sync is stopping", () => {
     check(
       "SyncProgressPanel",
-      "syncing && onCancel && ( <ActionButton",
+      "syncing && progress?.cancellable && onCancel && ( <ActionButton",
       "disabled={cancelling} onClick={onCancel}",
       '{cancelling ? "正在取消同步" : "取消同步"}',
     );

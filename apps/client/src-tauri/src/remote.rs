@@ -156,8 +156,17 @@ pub(crate) fn response(r: reqwest::blocking::Response) -> Result<V> {
 
 fn app_update(origin: &str, fresh: bool) -> V {
     let load = || -> Result<V> {
-        let mut request = client(None, origin)?
-            .request("GET", "/api/app/version")?
+        let origin = normalize_base_url(origin)?;
+        let client = ps_sync_byos::apply_network_config(
+            reqwest::blocking::Client::builder()
+                .user_agent(concat!("PowlShawClient/", env!("CARGO_PKG_VERSION")))
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none()),
+            &crate::sync::management::updater_config(),
+        )?
+        .build()?;
+        let mut request = client
+            .get(format!("{origin}/api/app/version"))
             .query(&[("platform", crate::updater::update_asset_platform())]);
         if fresh {
             request = request.query(&[("fresh", "1")]);
@@ -399,6 +408,7 @@ pub struct ReadingAccess {
     closed: bool,
     refresh: refresh::Queue,
     writes: Arc<std::sync::Mutex<()>>,
+    download_gate: Arc<std::sync::Mutex<()>>,
     sockets: HashMap<u64, std::net::TcpStream>,
     socket_epoch: Arc<std::sync::atomic::AtomicU64>,
     next_socket: u64,
@@ -1545,7 +1555,89 @@ fn public_image(origin: &str, value: &V) -> V {
     {
         return V::Null;
     }
+    if origin != DEFAULT_BASE_URL && avatar_path(path) {
+        return json!(reader::url("avatar", path.trim_start_matches('/')));
+    }
     json!(format!("{origin}{path}"))
+}
+
+fn avatar_path(path: &str) -> bool {
+    if path.len() > 1024 || path.contains(['#', '\\']) || path.chars().any(char::is_control) {
+        return false;
+    }
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    if !query
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"=&_-.".contains(&c))
+    {
+        return false;
+    }
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+    };
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["", "api", "media", "avatars", parts @ ..] => {
+            !parts.is_empty() && parts.iter().all(|p| valid(p))
+        }
+        ["", "api", "people", slug, "avatar"] => valid(slug),
+        _ => false,
+    }
+}
+fn map_avatars(origin: &str, value: &mut V) {
+    match value {
+        V::Array(items) => {
+            for item in items {
+                map_avatars(origin, item)
+            }
+        }
+        V::Object(obj) => {
+            for (key, value) in obj {
+                if key.to_ascii_lowercase().ends_with("avatarurl") {
+                    if !value
+                        .as_str()
+                        .is_some_and(|v| v.starts_with(&reader::url("avatar", "")))
+                    {
+                        *value = public_image(origin, value);
+                    }
+                } else {
+                    map_avatars(origin, value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn avatar(state: &State, uri: &tauri::http::Uri) -> Result<(&'static str, Vec<u8>)> {
+    ensure!(matches!(
+        uri.host(),
+        Some("localhost" | "psreader.localhost")
+    ));
+    let path = uri
+        .path_and_query()
+        .context("path")?
+        .as_str()
+        .strip_prefix("/v3/avatar")
+        .context("avatar")?;
+    ensure!(avatar_path(path));
+    let origin = state.local(|c| get_api_origin(c))?;
+    let api = client(None, &origin)?;
+    let response = api.public_image(path)?;
+    ensure!(response.status() == 200);
+    let mut data = Vec::new();
+    response.take((2 << 20) + 1).read_to_end(&mut data)?;
+    ensure!(data.len() <= 2 << 20);
+    let mime = match image::guess_format(&data)? {
+        image::ImageFormat::WebP => "image/webp",
+        image::ImageFormat::Png => "image/png",
+        image::ImageFormat::Jpeg => "image/jpeg",
+        _ => anyhow::bail!("invalid avatar"),
+    };
+    ensure!(state.local(|c| get_api_origin(c))? == origin);
+    Ok((mime, data))
 }
 
 fn co_reading_html(ch: &V) -> Result<String> {
@@ -3411,7 +3503,16 @@ fn salon(origin: &str, v: &V) -> V {
         _ => raw_summary,
     };
     let summary = cleaned_summary.chars().take(120).collect::<String>();
-    json!({"id": v["postRef"], "kind": v["kind"], "title": v["title"].as_str().unwrap_or(""), "summary": summary, "body": body, "sanitizedHtml": v["sanitizedHtml"], "authorName": v["author"], "authorAvatarUrl": public_image(origin, &v["authorAvatarUrl"]), "categoryLabel": category, "prefixTag": v["prefixTag"], "folioType": v["folioType"], "workSlug": v["workSlug"], "quoteText": v["quoteText"], "sourceWork": v["sourceWork"], "linkedWorks": v["linkedWorks"], "visibility": v["visibility"], "isPublic": v["isPublic"], "sourceWorkPublic": v["sourceWorkPublic"].as_bool().or_else(|| v["sourceWork"]["isPublic"].as_bool()), "publishedMonth": v["publishedMonth"], "likeCount": v["likeCount"].as_u64().unwrap_or(0), "viewerLiked": v["viewerLiked"].as_bool().unwrap_or(false), "replyCount": v["replyCount"].as_u64().unwrap_or(replies.len() as u64), "pinned": v["pinned"].as_bool().unwrap_or(false), "createdAt": v["createdAt"], "lastReplyAt": v["lastReplyAt"], "replies": replies, "repliesNextCursor": v["replies"]["nextCursor"]})
+    let mut post = json!({"id": v["postRef"], "kind": v["kind"], "title": v["title"].as_str().unwrap_or(""), "summary": summary, "body": body, "sanitizedHtml": v["sanitizedHtml"], "authorName": v["author"], "authorAvatarUrl": public_image(origin, &v["authorAvatarUrl"]), "categoryLabel": category, "prefixTag": v["prefixTag"], "folioType": v["folioType"], "workSlug": v["workSlug"], "quoteText": v["quoteText"], "sourceWork": v["sourceWork"], "linkedWorks": v["linkedWorks"], "visibility": v["visibility"], "isPublic": v["isPublic"], "sourceWorkPublic": v["sourceWorkPublic"].as_bool().or_else(|| v["sourceWork"]["isPublic"].as_bool()), "publishedMonth": v["publishedMonth"], "likeCount": v["likeCount"].as_u64().unwrap_or(0), "viewerLiked": v["viewerLiked"].as_bool().unwrap_or(false), "replyCount": v["replyCount"].as_u64().unwrap_or(replies.len() as u64), "pinned": v["pinned"].as_bool().unwrap_or(false), "createdAt": v["createdAt"], "lastReplyAt": v["lastReplyAt"], "replies": replies, "repliesNextCursor": v["replies"]["nextCursor"]});
+    if let Some(mut authors) = v["authors"].as_array().cloned() {
+        for author in &mut authors {
+            if let Some(avatar) = author.get_mut("avatarUrl") {
+                *avatar = public_image(origin, avatar);
+            }
+        }
+        post["authors"] = V::Array(authors);
+    }
+    post
 }
 fn sanitize_editorial_html(raw: &str) -> String {
     let mut marked = raw.to_owned();
@@ -4103,7 +4204,14 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
 
     // Serialize account writes that carry a revision or retry id. Reads,
     // logout and local commands stay independent of this queue.
-    let writes = c.reconciler.lock().unwrap().writes.clone();
+    let writes = {
+        let gate = c.reconciler.lock().unwrap();
+        if name == "reading_download_offline" {
+            gate.download_gate.clone()
+        } else {
+            gate.writes.clone()
+        }
+    };
     let _writer = if a.get("operationId").is_some()
         || matches!(
             name,
@@ -4125,6 +4233,9 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
     ) && !(name == "auth_get_session" && value.is_null())
     {
         c.check_scope()?;
+    }
+    if name.starts_with("askbox_") || name.starts_with("powlshaw_") || name.starts_with("circle_") {
+        map_avatars(&get_api_origin(c)?, &mut value);
     }
     // Existing list ports consume bare arrays. New callers can opt into the
     // envelope; legacy screens can subscribe without changing their data type.
@@ -5174,6 +5285,28 @@ mod mapping_tests {
     }
 
     #[test]
+    fn nested_mirror_avatars_use_only_public_routes() {
+        let mut v = json!({"comments":[{"authorAvatarUrl":"/api/media/avatars/name/hash-96.webp"}],"ask":{"recipientAvatarUrl":"/api/people/name/avatar?size=96"}});
+        map_avatars("https://mirror.example", &mut v);
+        assert_eq!(
+            v["comments"][0]["authorAvatarUrl"],
+            reader::url("avatar", "api/media/avatars/name/hash-96.webp")
+        );
+        assert_eq!(
+            v["ask"]["recipientAvatarUrl"],
+            reader::url("avatar", "api/people/name/avatar?size=96")
+        );
+        for path in [
+            "/api/people/a/other",
+            "/api/media/avatars/../private",
+            "/api/media/avatars/a%2fb",
+            "/api/people/a/avatar?redirect=https://other",
+            "//evil.example/a",
+        ] {
+            assert!(!avatar_path(path));
+        }
+    }
+    #[test]
     fn public_images_use_the_configured_origin_and_reject_unsafe_paths() -> Result<()> {
         let api = client(None, "https://mirror.example.org:8443/")?;
         let origin = api.base_url();
@@ -6115,6 +6248,30 @@ mod mapping_tests {
             assert_eq!(v["replies"][0]["body"], "reply");
         }
     }
+    #[test]
+    fn salon_preserves_all_folio_authors_and_proxies_avatars() {
+        let authors = json!([
+            {"name":"A","slug":"one","avatarUrl":"/api/people/one/avatar"},
+            {"name":"B","slug":"two","avatarUrl":"https://powlshaw.com/api/media/avatars/b.png"},
+            {"name":"C","avatarUrl":"//invalid.example/b.png"},
+            {"name":"D"}
+        ]);
+        let post = json!({"kind":"folio","authors":authors});
+        let result = salon("https://mirror.example.org", &post);
+        assert_eq!(
+            result["authors"],
+            json!([
+                {"name":"A","slug":"one","avatarUrl":reader::url("avatar","api/people/one/avatar")},
+                {"name":"B","slug":"two","avatarUrl":reader::url("avatar","api/media/avatars/b.png")},
+                {"name":"C","avatarUrl":null},{"name":"D"}
+            ])
+        );
+        assert_eq!(
+            salon(DEFAULT_BASE_URL, &post)["authors"][0]["avatarUrl"],
+            "https://powlshaw.com/api/people/one/avatar"
+        );
+    }
+
     #[test]
     fn salon_labels_follow_kind() {
         for (kind, label) in [

@@ -28,11 +28,20 @@ function scale(key: keyof typeof typographyScales) {
 }
 const font = z.strictObject({
   family: z
-    .enum(["default", "genryumin", "fangsong", "wenkai", "system_sans", "system_serif"])
+    .enum([
+      "default",
+      "genryumin",
+      "fangsong",
+      "wenkai",
+      "sans",
+      "rounded",
+      "system_sans",
+      "system_serif",
+    ])
     .or(z.string().regex(/^[a-fA-F0-9]{32}$/)),
   size: scale("size"),
   weight: scale("weight"),
-  publisherMode: z.enum(["preserve", "body", "uniform"]),
+  publisherMode: z.enum(["preserve", "smart", "body", "uniform"]),
 });
 const paragraph = z.strictObject({
   // 2.08 was the v1 loose preset. Keep the exact value until the reader adjusts it.
@@ -100,7 +109,7 @@ export const DEFAULT_READER_TYPOGRAPHY_V2: ReaderTypographyV2 = {
     family: "default",
     size: typographyScales.size[3],
     weight: typographyScales.weight[3],
-    publisherMode: "preserve",
+    publisherMode: "smart",
   },
   paragraph: {
     lineHeight: typographyScales.lineHeight[3],
@@ -125,6 +134,98 @@ export const DEFAULT_READER_TYPOGRAPHY_V2: ReaderTypographyV2 = {
   },
   navigation: { turnMode: "slide", motionSpeed: "standard" },
 };
+
+/** Normalize legacy `body` mode to `smart` when rendering or presenting modes. */
+export function normalizePublisherMode(
+  mode: ReaderTypographyV2["font"]["publisherMode"] | undefined,
+): "preserve" | "smart" | "uniform" {
+  if (mode === "preserve" || mode === "uniform") return mode;
+  return "smart";
+}
+
+/**
+ * Screen/hardware-dependent fields stay local per device (phone / tablet / desktop)
+ * so resizing desktop fonts or margins never disrupts mobile reading.
+ */
+export const DEVICE_LOCAL_TYPOGRAPHY_FIELDS: readonly TypographyField[] = [
+  "size",
+  "left",
+  "right",
+  "top",
+  "bottom",
+  "maxLineWidth",
+  "columnGap",
+  "columns",
+  "turnMode",
+  "motionSpeed",
+] as const;
+
+/**
+ * Reading-habit & content-level fields sync across devices via BYOS.
+ * Note: local 32-hex device font keys are omitted from cloud sync by default unless
+ * matched via portable family preferences on the client.
+ */
+export const SYNCABLE_TYPOGRAPHY_FIELDS: readonly TypographyField[] = [
+  "family",
+  "weight",
+  "publisherMode",
+  "lineHeight",
+  "paragraphBefore",
+  "paragraphAfter",
+  "letterSpacing",
+  "wordSpacing",
+  "firstLineIndent",
+  "textAlign",
+  "writingDirection",
+] as const;
+
+export function pickSyncableTypographyOverride(value: TypographyOverride): TypographyOverride {
+  const parsed = typographyOverrideSchema.parse(value);
+  const out: TypographyOverride = { version: 2 };
+  if (parsed.font) {
+    const f: NonNullable<TypographyOverride["font"]> = {};
+    if (parsed.font.family !== undefined && !/^[a-fA-F0-9]{32}$/.test(parsed.font.family)) {
+      f.family = parsed.font.family;
+    }
+    if (parsed.font.weight !== undefined) f.weight = parsed.font.weight;
+    if (parsed.font.publisherMode !== undefined) f.publisherMode = parsed.font.publisherMode;
+    if (Object.keys(f).length > 0) out.font = f;
+  }
+  if (parsed.paragraph && Object.keys(parsed.paragraph).length > 0) {
+    out.paragraph = { ...parsed.paragraph };
+  }
+  if (parsed.layout?.writingDirection !== undefined) {
+    out.layout = { writingDirection: parsed.layout.writingDirection };
+  }
+  return out;
+}
+
+export function pickDeviceLocalTypographyOverride(value: TypographyOverride): TypographyOverride {
+  const parsed = typographyOverrideSchema.parse(value);
+  const out: TypographyOverride = { version: 2 };
+  if (parsed.font) {
+    const f: NonNullable<TypographyOverride["font"]> = {};
+    if (parsed.font.size !== undefined) f.size = parsed.font.size;
+    if (parsed.font.family !== undefined && /^[a-fA-F0-9]{32}$/.test(parsed.font.family)) {
+      f.family = parsed.font.family;
+    }
+    if (Object.keys(f).length > 0) out.font = f;
+  }
+  if (parsed.layout) {
+    const l: NonNullable<TypographyOverride["layout"]> = {};
+    if (parsed.layout.margins && Object.keys(parsed.layout.margins).length > 0) {
+      l.margins = { ...parsed.layout.margins };
+    }
+    if (parsed.layout.maxLineWidth !== undefined) l.maxLineWidth = parsed.layout.maxLineWidth;
+    if (parsed.layout.columnGap !== undefined) l.columnGap = parsed.layout.columnGap;
+    if (parsed.layout.columns !== undefined) l.columns = parsed.layout.columns;
+    if (Object.keys(l).length > 0) out.layout = l;
+  }
+  if (parsed.navigation && Object.keys(parsed.navigation).length > 0) {
+    out.navigation = { ...parsed.navigation };
+  }
+  return out;
+}
 
 export function mergeTypographyOverrides(
   base: TypographyOverride,

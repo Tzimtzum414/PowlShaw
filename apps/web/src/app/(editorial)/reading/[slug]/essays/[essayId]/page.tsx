@@ -135,6 +135,7 @@ export default async function ReadingEssayDetailPage(props: {
           <PublicSignature
             name={essay.author.displayName}
             profileSlug={projectedProfileSlug(essay.author)}
+            avatarUrl={essay.author.avatarUrl}
             nameClassName="text-[var(--ink-secondary)]"
             linkClassName="text-[var(--ink-secondary)] no-underline hover:text-[var(--ink-primary)] hover:underline"
           />

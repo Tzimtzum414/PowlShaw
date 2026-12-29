@@ -590,6 +590,7 @@ export interface BookAnnotationListItemDto {
   readonly bubbleRef: string;
   readonly chapterIndex: number;
   readonly chapterTitle: string;
+  readonly authorKey: string;
   readonly displayName: string;
   readonly publicProfile?: PublicAccountBadge;
   readonly isMine: boolean;
@@ -618,7 +619,11 @@ export interface BookAnnotationsPageDto {
   readonly pageSize: number;
   readonly totalPages: number;
   readonly chapterOptions: readonly { readonly chapterIndex: number; readonly title: string }[];
-  readonly memberOptions: readonly { readonly displayName: string; readonly count: number }[];
+  readonly memberOptions: readonly {
+    readonly authorKey: string;
+    readonly displayName: string;
+    readonly count: number;
+  }[];
 }
 
 const ANNOTATIONS_DEFAULT_PAGE_SIZE = 40;
@@ -736,7 +741,10 @@ export async function loadAllBookBubblesPage(
       })),
   );
 
-  const memberCounter = new Map<string, number>();
+  const memberCounter = new Map<
+    string,
+    { authorKey: string; displayName: string; count: number }
+  >();
   const allItems: BookAnnotationListItemDto[] = rawRows.map((row) => {
     const id = s(row["id"]);
     const chIdx = n(row["chapter_index"]);
@@ -745,10 +753,17 @@ export async function loadAllBookBubblesPage(
     const badge = visibility === "co_reading_shared" ? badges.get(id) : undefined;
     const authorId = row["author_id"] === null ? null : s(row["author_id"]);
     const displayName = authorId === null && badge ? badge.nickname : s(row["display_name"]);
-    memberCounter.set(displayName, (memberCounter.get(displayName) ?? 0) + 1);
+    const userId = s(row["user_id"]);
+    let reader = memberCounter.get(userId);
+    if (!reader) {
+      reader = { authorKey: readingReaderKey(book.id, userId), displayName, count: 0 };
+      memberCounter.set(userId, reader);
+    }
+    reader.count++;
     return {
       bubbleRef: id,
       chapterIndex: chIdx,
+      authorKey: reader.authorKey,
       chapterTitle: s(row["chapter_title"]),
       displayName,
       ...(badge ? { publicProfile: badge } : {}),
@@ -767,7 +782,7 @@ export async function loadAllBookBubblesPage(
   });
 
   let filtered = allItems.filter((item) => {
-    if (member && item.displayName !== member) return false;
+    if (member && item.authorKey !== member) return false;
     if (qLower) {
       const haystack = [
         item.displayName,
@@ -815,9 +830,12 @@ export async function loadAllBookBubblesPage(
     chapterIndex: n(row["chapter_index"]),
     title: s(row["title"]),
   }));
-  const memberOptions = [...memberCounter.entries()]
-    .map(([displayName, count]) => ({ displayName, count }))
-    .sort((a, b) => b.count - a.count || a.displayName.localeCompare(b.displayName));
+  const memberOptions = [...memberCounter.values()].sort(
+    (a, b) =>
+      b.count - a.count ||
+      a.displayName.localeCompare(b.displayName) ||
+      a.authorKey.localeCompare(b.authorKey),
+  );
 
   return {
     ok: true,

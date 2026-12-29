@@ -284,7 +284,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             val uri = intent?.data ?: return
             if (intent.action != Intent.ACTION_VIEW || uri.scheme != "com.powlshaw.app" ||
                 uri.host != "oauth" || uri.encodedAuthority != "oauth" ||
-                uri.encodedPath != "/gdrive" || !uri.fragment.isNullOrEmpty()) return
+                (uri.encodedPath != "/gdrive" && uri.encodedPath != "/onedrive") || !uri.fragment.isNullOrEmpty()) return
 
             // Match Rust's form decoding. Split before decoding so escaped separators stay in the value.
             val fields = uri.encodedQuery?.split('&', limit = 3) ?: return
@@ -978,10 +978,16 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             val stage = File(invoke.parseArgs(BackupArgs::class.java).path).canonicalFile
             val dir = requireNotNull(stage.parentFile)
             require(dir.parentFile == appContext.noBackupFilesDir.canonicalFile && dir.name.startsWith(".backup-"))
-            require(stage.isFile && stage.extension in setOf("psv3", "md") && stage.length() >= 16)
+            require(stage.isFile && stage.extension in setOf("psv3", "md", "txt", "json"))
+            require(stage.length() >= (if (stage.extension == "psv3") 16L else 1L))
             val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
-                type = if (stage.extension == "md") "text/markdown" else "application/octet-stream"
+                type = when (stage.extension) {
+                    "md" -> "text/markdown"
+                    "txt" -> "text/plain"
+                    "json" -> "application/json"
+                    else -> "application/octet-stream"
+                }
                 putExtra(Intent.EXTRA_TITLE, stage.name)
             }
             startActivityForResult(invoke, intent, "backupDocument")
@@ -1008,7 +1014,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                     created = true
                     ParcelFileDescriptor.AutoCloseOutputStream(fd).use { out ->
                         val size = stage.length()
-                        check(size >= 16 && stage.inputStream().use { it.copyTo(out) } == size)
+                        check(size >= (if (stage.extension == "psv3") 16L else 1L) && stage.inputStream().use { it.copyTo(out) } == size)
                         out.flush()
                         out.fd.sync()
                         check(fd.statSize == size)
@@ -1150,7 +1156,8 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             require(url.none { it.isWhitespace() || it.isISOControl() || it in "\"'<>" })
             require(url.startsWith("https://powlshaw.com/") ||
                 url.startsWith("https://github.com/Tzimtzum414/PowlShaw/") ||
-                url.startsWith("https://accounts.google.com/o/oauth2/"))
+                url.startsWith("https://accounts.google.com/o/oauth2/") ||
+                url.startsWith("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"))
             val uri = Uri.parse(url)
             // Keep browser path normalization inside the allowed prefix, including encoded dots.
             val path = requireNotNull(uri.path)

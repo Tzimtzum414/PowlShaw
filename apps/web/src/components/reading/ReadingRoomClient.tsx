@@ -1,4 +1,6 @@
 "use client";
+
+import { Avatar } from "@/components/primitives/Avatar";
 import { excerptAnnotation } from "@powlshaw/reader-core";
 import { excerptDate } from "@powlshaw/reader-core";
 
@@ -1462,7 +1464,14 @@ export function ReadingRoomClient({
                 key={bubble.bubbleRef}
                 className="border-l-2 border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 py-2.5"
               >
-                <p className="m-0 font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
+                <p className="m-0 flex items-center gap-1.5 font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
+                  {bubble.publicProfile ? (
+                    <Avatar
+                      nickname={bubble.displayName}
+                      avatarUrl={bubble.publicProfile.avatarUrl}
+                      size={24}
+                    />
+                  ) : null}
                   {bubble.displayName} · {bubble.createdDateLabel}
                 </p>
                 {bubble.anchor.exact ? (

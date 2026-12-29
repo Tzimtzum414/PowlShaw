@@ -2,7 +2,9 @@ mod changes;
 #[path = "gdrive.rs"]
 pub mod drive;
 mod library;
+pub mod onedrive;
 pub mod originals;
+pub use onedrive::OneDriveRemote;
 mod transport;
 use anyhow::{Context, Result, ensure};
 pub use drive::{DriveAccountInfo, GoogleDriveRemote};
@@ -27,13 +29,15 @@ use std::{
 pub use transport::{
     Cloud, CloudBackend, CloudObjectMissing, Credentials, GoogleDrive, NetworkConfig, OneDrive,
     ProxyMode, Remote, SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate,
-    default_network_config, is_transient_transport_error, read_cloud_response, safe_cloud_path,
-    send_cloud_request, send_cloud_request_controlled, set_default_network_config,
-    sleep_cancellable, validate_proxy_url, with_active_control,
+    current_active_control, default_network_config, is_transient_transport_error,
+    read_cloud_response, safe_cloud_path, send_cloud_request, send_cloud_request_controlled,
+    set_default_network_config, sleep_cancellable, validate_proxy_url, with_active_control,
 };
 // The Drive integration target compiles the production adapter against this crate.
 #[doc(hidden)]
-pub use transport::{apply_network_config, proxy_failure};
+pub use transport::{
+    apply_network_config, chunk_timeout, object_limit, proxy_failure, quota_timeout,
+};
 
 /// Successful WebDAV/S3 probe. IPC serializes the elapsed time as latencyMs.
 #[derive(Debug, Serialize)]
@@ -76,6 +80,7 @@ pub enum DestinationKind {
     S3,
     #[serde(rename = "gdrive")]
     GoogleDrive,
+    OneDrive,
 }
 
 pub const MAX_SEGMENT: usize = 256 * 1024;

@@ -3,6 +3,9 @@ import { formatFolio } from "@/reader/book-pages";
 import { ReaderFilament } from "@/reader/ReaderHud";
 import { useCallback } from "react";
 import { useLocalChoice } from "@/lib/use-local-choice";
+import { getFontCustomScale } from "@/lib/local-fonts";
+import { formatWholeBookPercent, resolveOpticalFontSize } from "@powlshaw/reader-core";
+import { rememberLibraryWorkMeta } from "@/features/profile/notesIndex";
 import { focusModes, useReadingFocus } from "@/reader/useReadingFocus";
 import { attachLocalMarks } from "@powlshaw/reader-core";
 import { HIGHLIGHT_SWATCHES, markStrength } from "@/lib/v3-tokens";
@@ -284,7 +287,9 @@ function LibraryReaderSession(props: Props) {
     ...typographyVars(prefs),
     "--local-mark-strength": markStrength(palette) + "%",
     "--ps-reader-font": proseFamily,
-    "--leaf-size": prefs.fontSizePx + "px",
+    "--leaf-size":
+      resolveOpticalFontSize(prefs.fontSizePx, font.opticalScale, getFontCustomScale(font.key)) +
+      "px",
     "--leaf-leading": prefs.lineHeight,
     "--leaf-margin": { compact: 16, standard: 26, wide: 40 }[prefs.marginPreset] + "px",
     colorScheme: dark ? "dark" : "light",
@@ -315,6 +320,13 @@ function LibraryReaderSession(props: Props) {
   useLayoutEffect(() => {
     const root = article.current?.querySelector<HTMLElement>(".ps-editorial-html");
     if (!root || !work || (view.isLoggedIn && !view.accountScope)) return;
+    rememberLibraryWorkMeta(
+      work.slug,
+      work.title,
+      work.penNames?.filter(Boolean).join("、") || work.penName || "",
+      chapterOf(work) ?? undefined,
+      work.currentChapter?.title || work.toc.find((item) => item.isCurrent)?.title || "",
+    );
     const store = attachLocalMarks(
       root,
       JSON.stringify(["library", view.accountScope ?? "guest", work.slug, chapterOf(work)]),
@@ -430,10 +442,17 @@ function LibraryReaderSession(props: Props) {
     setTypePage("main");
     setPanel(value);
   }
-  function chapter(slug: string, direction?: -1 | 1, toc?: TocAction) {
+  function chapter(slug: string, direction?: -1 | 1, toc?: TocAction, targetRatio?: number) {
     if (!work || busy) return;
     openPanel(null);
-    const ratio = toc?.kind === "return" ? toc.origin.ratio : direction === -1 ? 1 : 0;
+    const ratio =
+      targetRatio !== undefined
+        ? Math.max(0, Math.min(1, targetRatio))
+        : toc?.kind === "return"
+          ? toc.origin.ratio
+          : direction === -1
+            ? 1
+            : 0;
     const prose = frame.current;
     if (chapterOf(work) === slug) {
       if (!pages.seek(ratio)) {
@@ -589,8 +608,10 @@ function LibraryReaderSession(props: Props) {
       notify(lookup ? "暂时无法查词" : "复制失败，请重试");
     }
   }
-  const scrubValue = Math.round(ratio * 1000);
-  const pct = scrubValue / 10;
+  const workPct = pages.snapshot?.percent ?? Math.round(ratio * 1000) / 10;
+  const scrubValue = Math.round(workPct * 10);
+  const pct = workPct;
+  const pctText = formatWholeBookPercent(pct);
   const lastPage = layout.paged ? pages.pages === 1 || ratio >= 1 : atEnd;
   const shown = (hud || !work) && !passage && !blocked;
   const actions = [
@@ -761,14 +782,30 @@ function LibraryReaderSession(props: Props) {
                   type="range"
                   className="ps-range min-w-[44px] flex-1"
                   aria-label="阅读进度"
-                  style={{ "--range-pct": scrubValue / 10 + "%" } as CSSProperties}
+                  style={{ "--range-pct": pct + "%" } as CSSProperties}
                   min={0}
                   max={1000}
                   value={scrubValue}
-                  aria-valuetext={pct + "%"}
-                  onChange={(e) => pages.seek(e.currentTarget.valueAsNumber / 1000)}
+                  aria-valuetext={pctText}
+                  onChange={(e) => {
+                    const targetFrac = e.currentTarget.valueAsNumber / 1000;
+                    if (multi && pages.snapshot && work.toc.length > 1) {
+                      const resolved = pages.resolveWholeWork(targetFrac);
+                      if (resolved && resolved.slug !== chapterOf(work)) {
+                        chapter(resolved.slug, undefined, undefined, resolved.chapterFraction);
+                        return;
+                      }
+                      if (resolved) {
+                        pages.seek(resolved.chapterFraction);
+                        return;
+                      }
+                    }
+                    pages.seek(targetFrac);
+                  }}
                 />
-                <span className="ps-ui-label ps-tabular w-[5ch] shrink-0 text-right">{pct}%</span>
+                <span className="ps-ui-label ps-tabular w-[6ch] shrink-0 text-right">
+                  {pctText}
+                </span>
                 {multi && (
                   <button
                     className={control}

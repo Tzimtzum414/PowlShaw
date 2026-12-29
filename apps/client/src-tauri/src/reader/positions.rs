@@ -128,6 +128,7 @@ pub(super) fn toggle(p: &Partition, book: &str, input: &V) -> Result<bool> {
         || !input["startUtf16"].is_null()
         || !input["offsetUtf16"].is_null();
     let point = bookmark_locator(input)?;
+    let mut nearest: Option<(usize, String)> = None;
     {
         let mut stmt = tx.prepare_cached(
             "SELECT b.id,l.value_json FROM bookmarks b LEFT JOIN preferences l
@@ -146,9 +147,13 @@ pub(super) fn toggle(p: &Partition, book: &str, input: &V) -> Result<bool> {
                 key,
             );
             if positioned {
-                // One bookmark per paragraph, even when a retry uses another offset.
-                if position.map_or(0, |(paragraph, _)| paragraph) == point.paragraph_index {
-                    return Ok(true);
+                if let Some((paragraph, offset)) = position
+                    && paragraph == point.paragraph_index
+                {
+                    let distance = offset.abs_diff(point.offset_utf16);
+                    if distance <= 12 && nearest.as_ref().is_none_or(|(best, _)| distance < *best) {
+                        nearest = Some((distance, old.to_owned()));
+                    }
                 }
             } else if position.is_none() {
                 // Only chapter-only legacy callers toggle chapter-only rows.
@@ -164,24 +169,41 @@ pub(super) fn toggle(p: &Partition, book: &str, input: &V) -> Result<bool> {
         }
     }
 
-    let mark = if positioned {
-        format!(
-            "rb:{}:{}:{}",
-            point.paragraph_index,
-            point.offset_utf16,
-            id()
-        )
+    let mark = if let Some((_, mark)) = nearest {
+        tx.execute(
+            "UPDATE bookmarks SET chapter_title=?,excerpt=? WHERE id=? AND book_id=?",
+            params![
+                text(input, "chapterTitle")?,
+                text(input, "excerpt")?,
+                mark,
+                book
+            ],
+        )?;
+        mark
     } else {
-        id()
+        let mark = if positioned {
+            format!(
+                "rb:{}:{}:{}",
+                point.paragraph_index,
+                point.offset_utf16,
+                id()
+            )
+        } else {
+            id()
+        };
+        tx.execute(
+            "INSERT INTO bookmarks(id,book_id,chapter_index,chapter_key,chapter_title,excerpt,created_at)
+             VALUES(?,?,?,?,?,?,unixepoch()*1000)",
+            params![mark, book, index, key, text(input, "chapterTitle")?, text(input, "excerpt")?],
+        )?;
+        mark
     };
-    tx.execute(
-        "INSERT INTO bookmarks(id,book_id,chapter_index,chapter_key,chapter_title,excerpt,created_at)
-         VALUES(?,?,?,?,?,?,unixepoch()*1000)",
-        params![mark, book, index, key, text(input, "chapterTitle")?, text(input, "excerpt")?],
-    )?;
     if positioned {
         tx.execute(
-            "INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('book',?,?,?)",
+            "INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('book',?,?,?)
+             ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET
+             value_json=excluded.value_json, revision=preferences.revision+1
+             WHERE preferences.value_json<>excluded.value_json",
             params![
                 book,
                 format!("bookmark.locator:{mark}"),

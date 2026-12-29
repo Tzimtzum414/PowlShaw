@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { clampCustomFontScale } from "@powlshaw/reader-core";
 import { READING_FONT_PRESETS, type ReadingFontPreset } from "./v3-tokens";
 import type { ReaderParagraph } from "../ports/types";
 
@@ -8,7 +9,25 @@ export interface LocalFace {
   postscriptName?: string;
   style: string;
   weight?: number;
+  stretch?: string;
+  italic?: boolean;
+  isVariable?: boolean;
+  weightMin?: number;
+  weightMax?: number;
 }
+
+export interface LocalFontFamilyGroup {
+  readonly family: string;
+  readonly key: string;
+  readonly faces: readonly LocalFace[];
+  readonly weights: readonly number[];
+  readonly stretches: readonly string[];
+  readonly isVariable: boolean;
+  readonly weightMin?: number;
+  readonly weightMax?: number;
+  readonly defaultFace: LocalFace;
+}
+
 export function validFace(face: LocalFace) {
   return (
     !!face &&
@@ -20,20 +39,104 @@ export function validFace(face: LocalFace) {
     (!face.weight || (Number.isInteger(face.weight) && face.weight >= 1 && face.weight <= 1000))
   );
 }
-export function weightOf(f: LocalFace) {
-  if (f.weight) return f.weight;
+
+export function weightOf(f: Pick<LocalFace, "weight" | "style" | "fullName">) {
+  if (f.weight) return Math.max(100, Math.min(900, Math.round(f.weight / 50) * 50));
   const s = (f.style + " " + f.fullName).replaceAll(/[\s_-]/g, "");
   if (/thin|极细/i.test(s)) return 100;
-  if (/(extra|ultra)light/i.test(s)) return 200;
-  if (/light|细体/i.test(s)) return 300;
-  if (/medium|中黑/i.test(s)) return 500;
+  if (/(extra|ultra)light|特细/i.test(s)) return 200;
+  if (/light|细体|细/i.test(s)) return 300;
+  if (/medium|中黑|中等|中/i.test(s)) return 500;
   if (/(semi|demi)bold|半粗/i.test(s)) return 600;
   if (/(extra|ultra)bold|特粗/i.test(s)) return 800;
-  if (/black|heavy/i.test(s)) return 900;
-  return /bold|粗体/i.test(s) ? 700 : 400;
+  if (/black|heavy|浓黑|极粗/i.test(s)) return 900;
+  return /bold|粗体|粗/i.test(s) ? 700 : 400;
 }
+
+export function stretchOf(f: Pick<LocalFace, "stretch" | "style" | "fullName">): string {
+  if (f.stretch?.trim()) return f.stretch.trim();
+  const s = (f.style + " " + f.fullName).toLowerCase();
+  if (/condensed|narrow|窄/.test(s)) return "condensed";
+  if (/expanded|extended|wide|宽/.test(s)) return "expanded";
+  return "normal";
+}
+
+export function isItalicFace(f: Pick<LocalFace, "italic" | "style" | "fullName">): boolean {
+  if (typeof f.italic === "boolean") return f.italic;
+  return /\b(italic|oblique)\b|斜体/i.test(`${f.style} ${f.fullName}`);
+}
+
+/** Normalize GDI/subfamily suffixes (e.g. "Source Han Serif SC Light" -> "Source Han Serif SC"). */
+export function canonicalFamilyName(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(
+      /\s+(?:Thin|Extra\s*Light|Ultra\s*Light|Light|Regular|Normal|Book|Medium|Semi\s*Bold|Demi\s*Bold|Bold|Extra\s*Bold|Ultra\s*Bold|Black|Heavy|Italic|Oblique|Condensed|Narrow|Expanded)$/i,
+      "",
+    )
+    .trim();
+  return cleaned || raw.trim();
+}
+
+export function familyKeySync(family: string): string {
+  // Deterministic 32-hex FNV-1a double-64 key so families remain stable synchronously across restarts.
+  const norm = family.trim().toLowerCase();
+  let h1 = 0x811c9dc5n;
+  let h2 = 0x01000193n;
+  const prime = 0x01000193n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < norm.length; i++) {
+    const code = BigInt(norm.charCodeAt(i));
+    h1 = ((h1 ^ code) * prime) & mask;
+    h2 = ((h2 ^ (code + BigInt(i * 31))) * 0x100000001b3n) & mask;
+  }
+  return h1.toString(16).padStart(16, "0") + h2.toString(16).padStart(16, "0");
+}
+
+export function groupLocalFaces(faces: readonly LocalFace[]): LocalFontFamilyGroup[] {
+  const byFamily = new Map<string, LocalFace[]>();
+  for (const face of faces) {
+    if (!validFace(face)) continue;
+    const canonical = canonicalFamilyName(face.family);
+    const list = byFamily.get(canonical) ?? [];
+    list.push({
+      ...face,
+      weight: weightOf(face),
+      stretch: stretchOf(face),
+      italic: isItalicFace(face),
+    });
+    byFamily.set(canonical, list);
+  }
+  const groups: LocalFontFamilyGroup[] = [];
+  for (const [family, list] of byFamily) {
+    const upright = list.filter((f) => !f.italic);
+    const pool = upright.length ? upright : list;
+    const sorted = [...pool].sort((a, b) => weightOf(a) - weightOf(b));
+    const weights = [...new Set(sorted.map((f) => weightOf(f)))].sort((a, b) => a - b);
+    const stretches = [...new Set(list.map((f) => stretchOf(f)))];
+    const variableFace = sorted.find((f) => f.isVariable && f.weightMin && f.weightMax);
+    const defaultFace =
+      sorted.find((f) => weightOf(f) === 400 && stretchOf(f) === "normal") ??
+      sorted.find((f) => weightOf(f) === 400) ??
+      sorted[0]!;
+    groups.push({
+      family,
+      key: familyKeySync(family),
+      faces: list,
+      weights: weights.length ? weights : [400],
+      stretches: stretches.length ? stretches : ["normal"],
+      isVariable: Boolean(variableFace),
+      ...(variableFace?.weightMin ? { weightMin: variableFace.weightMin } : {}),
+      ...(variableFace?.weightMax ? { weightMax: variableFace.weightMax } : {}),
+      defaultFace,
+    });
+  }
+  return groups.sort((a, b) => a.family.localeCompare(b.family, "zh"));
+}
+
 export function filterFaces(faces: LocalFace[], query: string) {
-  const terms = query.toLocaleLowerCase().trim().split(/\s+/);
+  const terms = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (!terms.length) return faces;
   return faces.filter((f) => {
     const text = [f.family, f.fullName, f.postscriptName, f.style, weightOf(f)]
       .join(" ")
@@ -41,12 +144,37 @@ export function filterFaces(faces: LocalFace[], query: string) {
     return terms.every((t) => text.includes(t));
   });
 }
+
+export function filterFamilies(groups: readonly LocalFontFamilyGroup[], query: string) {
+  const terms = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (!terms.length) return groups;
+  return groups.filter((group) => {
+    const text = [
+      group.family,
+      ...group.faces.map(
+        (f) => `${f.fullName} ${f.postscriptName ?? ""} ${f.style} ${weightOf(f)}`,
+      ),
+    ]
+      .join(" ")
+      .toLocaleLowerCase();
+    return terms.every((t) => text.includes(t));
+  });
+}
+
 export async function browseFonts(native?: () => Promise<LocalFace[]>) {
   const win = window as Window & { queryLocalFonts?: () => Promise<LocalFace[]> };
-  let fonts: LocalFace[] | undefined;
-  if (win.isSecureContext && win.queryLocalFonts) {
+  let browserFonts: LocalFace[] | undefined;
+  let nativeFonts: LocalFace[] | undefined;
+  if (native) {
     try {
-      fonts = await win.queryLocalFonts();
+      nativeFonts = await native();
+    } catch {
+      nativeFonts = undefined;
+    }
+  }
+  if (!nativeFonts?.length && win.isSecureContext && win.queryLocalFonts) {
+    try {
+      browserFonts = await win.queryLocalFonts();
     } catch (error) {
       if (
         (error as Error)?.name === "NotAllowedError" ||
@@ -55,16 +183,170 @@ export async function browseFonts(native?: () => Promise<LocalFace[]>) {
         throw new Error("未获得字体访问权限。可改用导入字体文件。");
       if (!native) throw new Error("无法读取已安装字体，请导入字体文件。");
     }
-  } else if (!native) throw new Error("当前环境不支持浏览已安装字体，请导入字体文件。");
-  // Chrome can resolve with [] on denial. Never bypass that decision via IPC.
-  if (fonts?.length === 0) throw new Error("未读取到字体，请检查字体访问权限或导入字体文件。");
-  fonts ??= (await native?.()) ?? [];
-  return fonts
-    .filter(validFace)
-    .sort((a, b) => a.family.localeCompare(b.family, "zh") || weightOf(a) - weightOf(b));
+    if (browserFonts?.length === 0) {
+      throw new Error("未读取到字体，请检查字体访问权限或导入字体文件。");
+    }
+  } else if (!nativeFonts?.length && !native) {
+    throw new Error("当前环境不支持浏览已安装字体，请导入字体文件。");
+  }
+  const merged = [...(nativeFonts ?? []), ...(browserFonts ?? [])].filter(validFace);
+  const dedup = new Map<string, LocalFace>();
+  for (const face of merged) {
+    const id = `${face.postscriptName || face.fullName}|${weightOf(face)}|${stretchOf(face)}|${isItalicFace(face)}`;
+    if (!dedup.has(id)) dedup.set(id, face);
+  }
+  return [...dedup.values()].sort(
+    (a, b) => a.family.localeCompare(b.family, "zh") || weightOf(a) - weightOf(b),
+  );
 }
 
 const prefix = "ps_v3_local_face_";
+const libraryIndexKey = "ps_v3_local_font_library_v2";
+const favoritesKey = "ps_v3_font_favorites_v1";
+const recentsKey = "ps_v3_font_recents_v1";
+const scalesKey = "ps_v3_font_scales_v1";
+const autoScalesKey = "ps_v3_font_auto_scales_v1";
+
+export interface SavedLocalFamilyRecord {
+  readonly key: string;
+  readonly family: string;
+  readonly faces: readonly LocalFace[];
+  readonly weights: readonly number[];
+  readonly isVariable?: boolean;
+  readonly weightMin?: number;
+  readonly weightMax?: number;
+  readonly stretches?: readonly string[];
+  readonly savedAt: number;
+}
+
+function readJsonStore<T>(storageKey: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonStore(storageKey: string, value: unknown) {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(value));
+  } catch {
+    /* ignore quota/private-mode errors */
+  }
+}
+
+export function listSavedLocalFamilies(): SavedLocalFamilyRecord[] {
+  const list = readJsonStore<SavedLocalFamilyRecord[]>(libraryIndexKey, []);
+  return list.filter(
+    (entry) =>
+      entry &&
+      typeof entry.key === "string" &&
+      /^[a-f0-9]{32}$/.test(entry.key) &&
+      Array.isArray(entry.faces) &&
+      entry.faces.some(validFace),
+  );
+}
+
+export function saveLocalFamily(group: LocalFontFamilyGroup): ReadingFontPreset {
+  const existing = listSavedLocalFamilies().filter((item) => item.key !== group.key);
+  const record: SavedLocalFamilyRecord = {
+    key: group.key,
+    family: group.family,
+    faces: group.faces,
+    weights: group.weights,
+    isVariable: group.isVariable,
+    ...(group.weightMin ? { weightMin: group.weightMin } : {}),
+    ...(group.weightMax ? { weightMax: group.weightMax } : {}),
+    stretches: group.stretches,
+    savedAt: Date.now(),
+  };
+  writeJsonStore(libraryIndexKey, [record, ...existing].slice(0, 64));
+  // Keep legacy single-face key populated for compatibility with older readers.
+  writeJsonStore(prefix + group.key, group.defaultFace);
+  recordRecentFont(group.key);
+  return familyRecordToPreset(record);
+}
+
+export function removeSavedLocalFamily(key: string) {
+  const next = listSavedLocalFamilies().filter((item) => item.key !== key);
+  writeJsonStore(libraryIndexKey, next);
+  try {
+    localStorage.removeItem(prefix + key);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function listFavoriteFontKeys(): string[] {
+  return readJsonStore<string[]>(favoritesKey, []).filter((k) => typeof k === "string" && !!k);
+}
+
+export function toggleFavoriteFont(key: string): string[] {
+  const prev = listFavoriteFontKeys();
+  const next = prev.includes(key) ? prev.filter((k) => k !== key) : [key, ...prev].slice(0, 32);
+  writeJsonStore(favoritesKey, next);
+  return next;
+}
+
+export function listRecentFontKeys(): string[] {
+  return readJsonStore<string[]>(recentsKey, []).filter((k) => typeof k === "string" && !!k);
+}
+
+export function recordRecentFont(key: string): string[] {
+  const prev = listRecentFontKeys().filter((k) => k !== key);
+  const next = [key, ...prev].slice(0, 12);
+  writeJsonStore(recentsKey, next);
+  return next;
+}
+
+export function getFontCustomScale(key: string): number {
+  const manual = readJsonStore<Record<string, number>>(scalesKey, {})[key];
+  if (typeof manual === "number" && Number.isFinite(manual)) return clampCustomFontScale(manual);
+  const auto = readJsonStore<Record<string, number>>(autoScalesKey, {})[key];
+  if (typeof auto === "number" && Number.isFinite(auto)) return clampCustomFontScale(auto);
+  return 1;
+}
+
+export function hasManualFontScale(key: string): boolean {
+  const manual = readJsonStore<Record<string, number>>(scalesKey, {})[key];
+  return typeof manual === "number" && Number.isFinite(manual);
+}
+
+export function setFontCustomScale(key: string, scale: number) {
+  const map = readJsonStore<Record<string, number>>(scalesKey, {});
+  map[key] = clampCustomFontScale(scale);
+  writeJsonStore(scalesKey, map);
+}
+
+export function resetFontCustomScale(key: string) {
+  const map = readJsonStore<Record<string, number>>(scalesKey, {});
+  delete map[key];
+  writeJsonStore(scalesKey, map);
+}
+
+function setAutoFontScale(key: string, scale: number) {
+  const map = readJsonStore<Record<string, number>>(autoScalesKey, {});
+  map[key] = clampCustomFontScale(scale);
+  writeJsonStore(autoScalesKey, map);
+}
+
+function familyRecordToPreset(record: SavedLocalFamilyRecord): ReadingFontPreset {
+  return {
+    key: record.key,
+    label: record.family,
+    source: "system",
+    sample: "",
+    opticalScale: 1,
+    cssFamily: '"PSLocal_' + record.key + '", var(--font-body-serif)',
+    weights: record.weights.length ? record.weights : [400],
+    ...(record.isVariable ? { isVariable: true } : {}),
+    ...(record.weightMin ? { weightMin: record.weightMin } : {}),
+    ...(record.weightMax ? { weightMax: record.weightMax } : {}),
+    ...(record.stretches ? { stretches: record.stretches } : {}),
+  };
+}
+
 function preset(key: string, face: LocalFace): ReadingFontPreset {
   return {
     key,
@@ -73,17 +355,31 @@ function preset(key: string, face: LocalFace): ReadingFontPreset {
     sample: "",
     opticalScale: 1,
     cssFamily: '"PSLocal_' + key + '", var(--font-body-serif)',
+    weights: [weightOf(face)],
+    ...(face.isVariable ? { isVariable: true } : {}),
+    ...(face.weightMin ? { weightMin: face.weightMin } : {}),
+    ...(face.weightMax ? { weightMax: face.weightMax } : {}),
   };
 }
+
 export function selectedLocalFont(key: string) {
   if (!/^[a-f0-9]{32}$/.test(key)) return;
+  const savedFamily = listSavedLocalFamilies().find((entry) => entry.key === key);
+  if (savedFamily) {
+    return {
+      face: savedFamily.faces[0]!,
+      faces: savedFamily.faces,
+      font: familyRecordToPreset(savedFamily),
+    };
+  }
   try {
     const face = JSON.parse(localStorage.getItem(prefix + key) ?? "null") as LocalFace;
-    if (validFace(face)) return { face, font: preset(key, face) };
+    if (validFace(face)) return { face, faces: [face], font: preset(key, face) };
   } catch {
     /* a cleared or unavailable store leaves the reference intact */
   }
 }
+
 export function sampleSentence(paragraphs?: readonly ReaderParagraph[]) {
   const visible = paragraphs?.filter(
     (p) => !p.hasHeimu && !p.text.includes("[黑幕]") && p.text.trim(),
@@ -95,34 +391,49 @@ export function sampleSentence(paragraphs?: readonly ReaderParagraph[]) {
   );
 }
 
-const registered = new WeakMap<Document, Map<string, Promise<FontFace>>>();
-function register(doc: Document, key: string, face: LocalFace) {
-  const map = registered.get(doc) ?? new Map<string, Promise<FontFace>>();
+const registered = new WeakMap<Document, Map<string, Promise<FontFace[]>>>();
+
+function registerFaces(doc: Document, key: string, faces: readonly LocalFace[]) {
+  const map = registered.get(doc) ?? new Map<string, Promise<FontFace[]>>();
   registered.set(doc, map);
   let pending = map.get(key);
   if (!pending) {
-    const sources = [face.postscriptName, face.fullName, face.family]
-      .filter(Boolean)
-      .map((name) => "local(" + JSON.stringify(name) + ")")
-      .join(",");
-    const font = new FontFace("PSLocal_" + key, sources, { weight: "300 700" });
-    pending = font.load().then(
-      (loaded) => {
-        doc.fonts.add(loaded);
-        return loaded;
-      },
-      (error) => {
+    const unique = faces.filter(validFace);
+    const loads = unique.map((face) => {
+      const sources = [face.postscriptName, face.fullName, face.family]
+        .filter(Boolean)
+        .map((name) => "local(" + JSON.stringify(name) + ")")
+        .join(",");
+      const weightDescriptor =
+        face.isVariable && face.weightMin && face.weightMax
+          ? `${face.weightMin} ${face.weightMax}`
+          : String(weightOf(face));
+      const font = new FontFace("PSLocal_" + key, sources, {
+        weight: weightDescriptor,
+        style: isItalicFace(face) ? "italic" : "normal",
+        stretch: stretchOf(face),
+      });
+      return font.load().then(
+        (loaded) => {
+          doc.fonts.add(loaded);
+          return loaded;
+        },
+        () => null,
+      );
+    });
+    pending = Promise.all(loads).then((results) => {
+      const loaded = results.filter((item): item is FontFace => item !== null);
+      if (!loaded.length) {
         map.delete(key);
-        throw error;
-      },
-    );
+        throw new Error(missingFont);
+      }
+      return loaded;
+    });
     map.set(key, pending);
   }
   return pending;
 }
 
-// FontFaceSet.check also succeeds when the OS silently supplies missing glyphs.
-// Use two different bundled CJK fallbacks. A covered glyph is independent of the fallback.
 export function glyphSample(text: string) {
   return [...new Set(Array.from(text).filter((ch) => /\p{L}/u.test(ch)))].slice(0, 24).join("");
 }
@@ -177,62 +488,131 @@ async function measureCoverage(
   return !checked ? "unknown" : covered === checked ? "full" : covered ? "partial" : "missing";
 }
 
+/**
+ * Measure ink bounding-box height against Source Han Serif SC on common CJK glyphs
+ * so imported/system fonts optically match built-in fonts (`0.88–1.15`).
+ */
+export async function measureFontOpticalScale(
+  doc: Document,
+  fontKey: string,
+  cssFamily: string,
+): Promise<number> {
+  const existing = readJsonStore<Record<string, number>>(autoScalesKey, {})[fontKey];
+  if (typeof existing === "number" && Number.isFinite(existing))
+    return clampCustomFontScale(existing);
+  const sample = "国明永书阅读微光";
+  try {
+    const baseline = '"Source Han Serif SC", serif';
+    await Promise.all([
+      doc.fonts.load("40px " + baseline, sample),
+      doc.fonts.load("40px " + cssFamily, sample),
+    ]);
+    const canvas = doc.createElement("canvas");
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return 1;
+    const inkHeight = (family: string) => {
+      let sum = 0;
+      let count = 0;
+      for (const ch of sample) {
+        ctx.clearRect(0, 0, 64, 64);
+        ctx.font = `40px ${family}`;
+        ctx.fillText(ch, 8, 48);
+        const data = ctx.getImageData(0, 0, 64, 64).data;
+        let top = 64;
+        let bottom = -1;
+        for (let y = 0; y < 64; y++) {
+          for (let x = 0; x < 64; x++) {
+            if ((data[(y * 64 + x) * 4 + 3] ?? 0) > 24) {
+              if (y < top) top = y;
+              if (y > bottom) bottom = y;
+            }
+          }
+        }
+        if (bottom >= top) {
+          sum += bottom - top + 1;
+          count++;
+        }
+      }
+      return count ? sum / count : 0;
+    };
+    const refH = inkHeight(baseline);
+    const targetH = inkHeight(cssFamily);
+    if (refH > 8 && targetH > 8) {
+      const ratio = clampCustomFontScale(refH / targetH);
+      setAutoFontScale(fontKey, ratio);
+      return ratio;
+    }
+  } catch {
+    /* fall back to 1 */
+  }
+  return 1;
+}
+
 export const missingFont = "字体不可用，已使用默认字体。原选择已保留。";
 export async function ensureFace(font: ReadingFontPreset, doc = document) {
   const item = selectedLocalFont(font.key);
   if (item) {
-    await register(doc, font.key, item.face);
+    await registerFaces(doc, font.key, item.faces);
+    void measureFontOpticalScale(doc, font.key, faceFamily(font));
     return;
   }
   if (font.source !== "custom") return;
   const faces = await doc.fonts.load("18px " + faceFamily(font));
   if (!faces.length) throw new Error(missingFont);
+  void measureFontOpticalScale(doc, font.key, faceFamily(font));
 }
 export function faceFamily(font: ReadingFontPreset) {
   return font.cssFamily.replace(/,\s*var\(--font-body-serif\)$/, "");
 }
+
 const previews = new Map<string, number>();
-export async function previewFace(f: LocalFace) {
-  if (!validFace(f)) throw new Error("字体名称无效");
-  const { family, fullName, style, postscriptName } = f;
-  const data = {
-    family,
-    fullName,
-    style,
-    ...(postscriptName && { postscriptName }),
-    weight: weightOf(f),
+
+export async function previewFamily(group: LocalFontFamilyGroup) {
+  const loaded = await registerFaces(document, group.key, group.faces);
+  const font: ReadingFontPreset = {
+    key: group.key,
+    label: group.family,
+    source: "system",
+    sample: "",
+    opticalScale: 1,
+    cssFamily: '"PSLocal_' + group.key + '", var(--font-body-serif)',
+    weights: group.weights,
+    isVariable: group.isVariable,
+    ...(group.weightMin ? { weightMin: group.weightMin } : {}),
+    ...(group.weightMax ? { weightMax: group.weightMax } : {}),
+    stretches: group.stretches,
   };
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(JSON.stringify(data)),
-  );
-  const key = Array.from(new Uint8Array(digest, 0, 16), (n) =>
-    n.toString(16).padStart(2, "0"),
-  ).join("");
-  const loaded = await register(document, key, data);
-  const font = preset(key, data);
-  previews.set(key, (previews.get(key) ?? 0) + 1);
+  previews.set(group.key, (previews.get(group.key) ?? 0) + 1);
   let released = false;
   return {
     font,
     save() {
-      localStorage.setItem(prefix + key, JSON.stringify(data));
+      return saveLocalFamily(group);
     },
     release() {
       if (released) return;
       released = true;
-      const remaining = (previews.get(key) ?? 1) - 1;
+      const remaining = (previews.get(group.key) ?? 1) - 1;
       if (remaining) {
-        previews.set(key, remaining);
+        previews.set(group.key, remaining);
         return;
       }
-      previews.delete(key);
-      if (!selectedLocalFont(key)) {
-        document.fonts.delete(loaded);
-        registered.get(document)?.delete(key);
+      previews.delete(group.key);
+      if (!selectedLocalFont(group.key)) {
+        for (const face of loaded) document.fonts.delete(face);
+        registered.get(document)?.delete(group.key);
       }
     },
   };
+}
+
+export async function previewFace(f: LocalFace) {
+  if (!validFace(f)) throw new Error("字体名称无效");
+  const group = groupLocalFaces([f])[0];
+  if (!group) throw new Error("字体名称无效");
+  return previewFamily(group);
 }
 
 export function useReaderFont(

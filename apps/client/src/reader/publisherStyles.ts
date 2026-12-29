@@ -19,12 +19,9 @@ export type PublisherMode = ReaderTypographyV2["font"]["publisherMode"];
 export function publisherMode(
   prefs: Pick<ReaderTypographyPrefs, "typographyV2" | "fontKey" | "usePublisherStyles">,
 ): PublisherMode {
-  // V1 defaulted to false even for untouched imports. Honor a selected body
-  // face without treating every existing user as having requested uniformity.
-  return (
-    prefs.typographyV2?.font?.publisherMode ??
-    (!prefs.usePublisherStyles && prefs.fontKey !== "default" ? "body" : "preserve")
-  );
+  if (prefs.typographyV2?.font?.publisherMode) return prefs.typographyV2.font.publisherMode;
+  if (prefs.usePublisherStyles) return "preserve";
+  return prefs.fontKey !== "default" ? "smart" : "smart";
 }
 
 export interface PublisherRun {
@@ -83,21 +80,78 @@ export function uniformSemantics(chapter: ReaderChapter) {
   return blocks;
 }
 
+const SMART_PROSE_ROLES = new Set(["body", "quote", "letter", "monologue", "epigraph", "verse"]);
+
+function smartNormalizedCss(s: PublisherStyle, base?: PublisherStyle): CSSProperties {
+  const result: CSSProperties = {};
+  const role = s.semanticRole;
+  // Unify all body, blockquote, letter, monologue, epigraph, and verse text to the user's
+  // chosen font & size so mixed EPUB fonts (e.g. oversized KaiTi quotes) read harmoniously.
+  if (role === "code") {
+    result.fontFamily = fallbacks.monospace;
+    result.fontSize = "0.92em";
+  } else if (role === "heading") {
+    const scale =
+      s.relativeFontSize && s.relativeFontSize >= 1.45
+        ? 1.32
+        : s.relativeFontSize && s.relativeFontSize >= 1.2
+          ? 1.2
+          : 1.12;
+    result.fontSize = `${scale}em`;
+    result.fontWeight = 600;
+  } else if (role === "sup" || role === "sub") {
+    result.fontSize = "0.78em";
+  } else if (role === "ruby") {
+    result.fontSize = "0.55em";
+  }
+
+  if (s.fontStyle === "italic") result.fontStyle = "italic";
+  if (role === "heading" || (base && s.fontWeight && s.fontWeight >= 600)) {
+    result.fontWeight = Math.min(700, Math.max(500, s.fontWeight ?? 600));
+  }
+  if (!base) {
+    if (role === "epigraph" || role === "heading") {
+      if (s.textAlign) result.textAlign = s.textAlign;
+      result.textIndent = "0em";
+    } else if (role === "quote" || role === "letter" || role === "monologue") {
+      result.textIndent = "0em";
+    } else if (role === "verse") {
+      result.textIndent = "0em";
+      result.whiteSpace = "pre-line";
+    }
+  }
+  if (s.ruby) result.rubyPosition = s.ruby;
+  if (s.whiteSpace && (role === "verse" || role === "code")) {
+    result.whiteSpace = s.whiteSpace === "normal" ? "pre-line" : s.whiteSpace;
+  }
+  if (s.emphasis) {
+    result.textEmphasisStyle = s.emphasis;
+    result.WebkitTextEmphasisStyle = s.emphasis;
+  }
+  return result;
+}
+
 export function publisherPresentation(
   chapter: ReaderChapter,
   mode: PublisherMode,
   edits?: TypographyOverride,
 ) {
-  if (!chapter.publisher || mode === "uniform") return null;
+  if (!chapter.publisher) return null;
   const parsed = publisherChapterSchema.safeParse(chapter.publisher);
   if (!parsed.success) return null;
   const { manifest, fonts, layout } = parsed.data;
+  const flow = layout.fixedFlow;
+  const canvas = flow?.canvas ?? layout.canvas;
+  // Always protect fixed-layout EPUB canvases even when uniform mode is selected.
+  if (mode === "uniform" && !canvas) return null;
+  const effectiveMode: PublisherMode = canvas && mode === "uniform" ? "preserve" : mode;
+  const isSmart = effectiveMode === "smart";
   const faces = new Map<string, EmbeddedFace>();
   // Class names need not be meaningful. Also preserve distinct paragraph
   // typefaces in converters that emit only opaque names such as "p17".
   const signature = (style: PublisherStyle) => style.fontRef ?? style.fallbackFamily ?? "";
   const weights = new Map<string, number>();
-  if (mode === "body")
+  if (effectiveMode === "body")
     for (const p of chapter.paragraphs) {
       const id = layout.paragraphs[p.index]?.styleId;
       const style = (id && manifest.styles[id]) || {};
@@ -107,13 +161,26 @@ export function publisherPresentation(
     }
   const mainFamily = Array.from(weights).sort((a, b) => b[1] - a[1])[0]?.[0];
   function css(s: PublisherStyle, base?: PublisherStyle): CSSProperties {
+    if (isSmart && !canvas) {
+      const normalized = smartNormalizedCss(s, base);
+      const { font, paragraph } = edits ?? {};
+      if (font?.weight !== undefined && s.semanticRole !== "heading") delete normalized.fontWeight;
+      if (
+        paragraph?.textAlign &&
+        paragraph.textAlign !== "publisher" &&
+        s.semanticRole !== "heading"
+      ) {
+        delete normalized.textAlign;
+      }
+      return normalized;
+    }
     const result: CSSProperties = {};
     const distinct =
       base && (base.fontRef !== s.fontRef || base.fallbackFamily !== s.fallbackFamily);
     const role = s.semanticRole;
     const special = role && !["body", "sup", "sub", "ruby"].includes(role);
     if (
-      mode === "preserve" ||
+      effectiveMode === "preserve" ||
       special ||
       (!base && signature(s) !== mainFamily) ||
       distinct ||
@@ -146,20 +213,18 @@ export function publisherPresentation(
       result.textEmphasisStyle = s.emphasis;
       result.WebkitTextEmphasisStyle = s.emphasis;
     }
-    const { font, paragraph, layout } = edits ?? {};
+    const { font, paragraph, layout: layoutEdit } = edits ?? {};
     if (font?.size !== undefined) delete result.fontSize;
     if (font?.weight !== undefined) delete result.fontWeight;
     if (paragraph?.lineHeight !== undefined) delete result.lineHeight;
     if (paragraph?.letterSpacing !== undefined) delete result.letterSpacing;
     if (paragraph?.textAlign && paragraph.textAlign !== "publisher") delete result.textAlign;
     if (paragraph?.firstLineIndent !== undefined) delete result.textIndent;
-    if (layout?.writingDirection && layout.writingDirection !== "publisher")
+    if (layoutEdit?.writingDirection && layoutEdit.writingDirection !== "publisher")
       delete result.writingMode;
     return result;
   }
   const paragraphs = new Map<number, PublisherParagraph>();
-  const flow = layout.fixedFlow;
-  const canvas = flow?.canvas ?? layout.canvas;
   if (flow && flow.containers.at(-1)?.endExclusive !== chapter.paragraphs.length) return null;
   const containers = flow?.containers.map(({ start, endExclusive, box }) => ({
     start,
@@ -176,12 +241,28 @@ export function publisherPresentation(
     if (!row) continue;
     const style = (row.styleId && manifest.styles[row.styleId]) || {};
     const container: CSSProperties = {};
-    const spacing = style.blockSpacing;
-    if (spacing) {
-      if (edits?.paragraph?.paragraphBefore === undefined)
-        container.marginBlockStart = spacing.before + "em";
-      if (edits?.paragraph?.paragraphAfter === undefined)
-        container.marginBlockEnd = spacing.after + "em";
+    const role = style.semanticRole;
+    if (isSmart && !canvas) {
+      if (role === "quote" || role === "letter" || role === "monologue") {
+        container.paddingInlineStart = "1.1em";
+        container.borderInlineStart = "1px solid var(--border-hair)";
+        container.marginBlockStart = "0.75em";
+        container.marginBlockEnd = "0.95em";
+      } else if (role === "heading") {
+        container.marginBlockStart = "1.15em";
+        container.marginBlockEnd = "0.65em";
+      } else if (role === "epigraph") {
+        container.marginBlockStart = "0.75em";
+        container.marginBlockEnd = "1em";
+      }
+    } else {
+      const spacing = style.blockSpacing;
+      if (spacing) {
+        if (edits?.paragraph?.paragraphBefore === undefined)
+          container.marginBlockStart = spacing.before + "em";
+        if (edits?.paragraph?.paragraphAfter === undefined)
+          container.marginBlockEnd = spacing.after + "em";
+      }
     }
     const box = flow ? undefined : row.box;
     if (canvas && box && box.x < canvas.width && box.y < canvas.height) {
@@ -194,12 +275,21 @@ export function publisherPresentation(
     const line = css(style);
     // Special paragraphs opt out of the normal body rules. Apply explicit
     // values on the block and leave its inline runs free to inherit them.
-    if (edits?.font?.weight !== undefined) line.fontWeight = "var(--type-weight)";
+    if (edits?.font?.weight !== undefined && !(isSmart && role === "heading")) {
+      line.fontWeight = "var(--type-weight)";
+    }
     const paragraph = edits?.paragraph;
     if (paragraph?.letterSpacing !== undefined) line.letterSpacing = "var(--type-letter)";
-    if (paragraph?.textAlign && paragraph.textAlign !== "publisher")
+    if (
+      paragraph?.textAlign &&
+      paragraph.textAlign !== "publisher" &&
+      !(isSmart && role === "heading")
+    ) {
       line.textAlign = paragraph.textAlign;
-    if (paragraph?.firstLineIndent !== undefined) line.textIndent = "var(--type-indent)";
+    }
+    if (paragraph?.firstLineIndent !== undefined && (!isSmart || !role || role === "body")) {
+      line.textIndent = "var(--type-indent)";
+    }
     const valid = (at: number) =>
       at <= p.text.length && !/[\uDC00-\uDFFF]/u.test(p.text.charAt(at));
     const runs: PublisherRun[] = [];
@@ -207,17 +297,24 @@ export function publisherPresentation(
       const s = manifest.styles[styleId];
       if (!s || start < (runs.at(-1)?.end ?? 0) || end <= start || !valid(start) || !valid(end))
         return null;
-      runs.push({ start, end, css: css(s, style) });
+      const runCss = css(s, style);
+      if (!isSmart || Object.keys(runCss).length > 0) {
+        runs.push({ start, end, css: runCss });
+      }
     }
     const breaks = new Set((row.breaks ?? []).filter((at) => at > 0 && valid(at)));
+    const isSpecialBlock =
+      isSmart && !canvas ? !!role && !SMART_PROSE_ROLES.has(role) : !!role && role !== "body";
     paragraphs.set(p.index, {
+      semanticOnly: isSmart && !canvas && (!role || role === "body") && runs.length === 0,
       line,
       container,
       runs,
       breaks,
-      special: !!style.semanticRole && style.semanticRole !== "body",
+      special: isSpecialBlock,
     });
   }
-  const cursive = Object.values(manifest.styles).some((s) => s.fallbackFamily === "cursive");
+  const cursive =
+    !isSmart && Object.values(manifest.styles).some((s) => s.fallbackFamily === "cursive");
   return { paragraphs, containers, fonts: Array.from(faces.values()), canvas, cursive };
 }

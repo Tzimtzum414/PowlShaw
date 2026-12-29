@@ -288,7 +288,7 @@ describe("native ClientPort IPC", () => {
     ]);
   });
 
-  it("keeps byos_trigger_sync argument-free for old callers and scheduled syncs", async () => {
+  it("passes manual and automatic triggers with conservative network detection", async () => {
     const port = await client("native");
     await port.triggerByosSync();
     await port.triggerByosSync("manual");
@@ -296,8 +296,15 @@ describe("native ClientPort IPC", () => {
     await port.triggerByosSync("auto_debounced");
     expect(invoke.mock.calls).toHaveLength(4);
     for (const call of invoke.mock.calls) {
-      expect(call).toStrictEqual(["byos_trigger_sync", undefined]);
+      expect(call[0]).toBe("byos_trigger_sync");
     }
+    expect(invoke.mock.calls.map((call) => call[1])).toStrictEqual(
+      ["manual", "manual", "auto_launch", "auto_debounced"].map((trigger) => ({
+        trigger,
+        automatic: trigger !== "manual",
+        networkType: "unknown",
+      })),
+    );
   });
 
   it("maps sync policy, book management, audit, history and conflict commands", async () => {
@@ -386,6 +393,11 @@ describe("native ClientPort IPC", () => {
       bytesPerSec: 0,
     };
     const syncEvent: ByosSyncProgress = {
+      jobId: "sync",
+      seq: 1,
+      cancellable: true,
+      lastProgressAt: 1,
+      queued: false,
       phase: "auditing",
       completedItems: 0,
       totalItems: 1,
@@ -503,7 +515,10 @@ describe("browser ClientPort fallback", () => {
     });
     const status = await port.triggerByosSync("auto_launch");
     expect(status).toMatchObject({ available: false, connected: false, pendingOps: 0 });
-    await expect(port.cancelByosSync()).resolves.toEqual({ cancelled: false });
+    await expect(port.cancelByosSync()).resolves.toEqual({
+      cancelled: false,
+      state: "already_finished",
+    });
     const inventory = await port.listByosContent();
     expect(inventory.books).toEqual([]);
     await expect(port.syncByosBook("missing")).resolves.toEqual({ status, inventory });

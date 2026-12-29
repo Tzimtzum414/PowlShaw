@@ -696,6 +696,7 @@ pub fn import_with_options(
     };
     ensure!(sink.n > 0, "import_no_readable_content (no chapters)");
     restore::reanchor(&tx, &id, prior_marks)?;
+    ps_db::reattach_reading_data(&tx, &id)?;
     if meta.cover.is_none() {
         for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
             let candidate = path.with_extension(ext);

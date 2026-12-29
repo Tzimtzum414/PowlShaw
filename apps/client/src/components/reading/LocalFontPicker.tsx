@@ -1,61 +1,88 @@
 import "../../styles/reader-controls.css";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   browseFonts,
-  previewFace,
-  fontCoverage,
   faceFamily,
-  filterFaces,
-  weightOf,
+  filterFamilies,
+  fontCoverage,
+  groupLocalFaces,
+  previewFamily,
   type LocalFace,
+  type LocalFontFamilyGroup,
 } from "../../lib/local-fonts";
 import { getClientPort, nativePlatform } from "@/ports/client-port";
 import type { ReadingFontPreset } from "../../lib/v3-tokens";
 
-function usePreview(face?: LocalFace) {
+const WEIGHT_LABELS: Record<number, string> = {
+  100: "极细",
+  200: "特细",
+  300: "细",
+  400: "常规",
+  500: "中等",
+  600: "半粗",
+  700: "粗",
+  800: "特粗",
+  900: "极粗",
+};
+
+function weightName(weight: number): string {
+  return WEIGHT_LABELS[weight] ?? String(weight);
+}
+
+function useFamilyPreview(group?: LocalFontFamilyGroup) {
   const [preview, setPreview] = useState<{
-    face: LocalFace;
-    value?: Awaited<ReturnType<typeof previewFace>>;
+    group: LocalFontFamilyGroup;
+    value?: Awaited<ReturnType<typeof previewFamily>>;
   }>();
   useEffect(() => {
-    if (!face) return;
+    if (!group) return;
     let active = true;
     let release: (() => void) | undefined;
-    void previewFace(face).then(
+    void previewFamily(group).then(
       (value) => {
         if (!active) {
           value.release();
           return;
         }
         release = value.release;
-        setPreview({ face, value });
+        setPreview({ group, value });
       },
       () => {
-        if (active) setPreview({ face });
+        if (active) setPreview({ group });
       },
     );
     return () => {
       active = false;
       release?.();
     };
-  }, [face]);
-  return preview?.face === face ? preview : undefined;
+  }, [group]);
+  return preview?.group === group ? preview : undefined;
 }
-function PreviewText({ face, text }: { face: LocalFace; text: string }) {
-  const preview = usePreview(face);
+
+function FamilyPreviewSample({
+  group,
+  weight,
+  text,
+}: {
+  group: LocalFontFamilyGroup;
+  weight: number;
+  text: string;
+}) {
+  const preview = useFamilyPreview(group);
   return (
-    <span style={{ fontFamily: preview?.value?.font.cssFamily, fontWeight: weightOf(face) }}>
+    <span style={{ fontFamily: preview?.value?.font.cssFamily, fontWeight: weight }}>
       {preview?.value ? text : preview ? "字体无法载入" : "正在载入…"}
     </span>
   );
 }
-function FaceRow({
-  face,
+
+function FamilyRow({
+  group,
   text,
   choose,
   disabled,
 }: {
-  face: LocalFace;
+  group: LocalFontFamilyGroup;
   text: string;
   choose: () => void;
   disabled: boolean;
@@ -69,15 +96,28 @@ function FaceRow({
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+  const badge = group.isVariable
+    ? `可变字重 ${group.weightMin ?? 300}–${group.weightMax ?? 700}`
+    : group.weights.length > 1
+      ? `${group.weights.length} 种字重（${group.weights.map(weightName).join(" / ")}）`
+      : weightName(group.weights[0] ?? 400);
   return (
     <button ref={row} type="button" disabled={disabled} onClick={choose}>
-      <span className="ps-ui-label">
-        {face.fullName} · {weightOf(face)}
+      <span className="ps-ui-label flex items-baseline justify-between gap-2">
+        <span className="truncate font-medium text-[var(--ink-primary)]">{group.family}</span>
+        <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">{badge}</span>
       </span>
-      {visible && <PreviewText face={face} text={text} />}
+      {visible && (
+        <FamilyPreviewSample
+          group={group}
+          weight={group.weights.includes(400) ? 400 : (group.weights[0] ?? 400)}
+          text={text}
+        />
+      )}
     </button>
   );
 }
+
 export function LocalFontPicker({
   text,
   current,
@@ -91,33 +131,41 @@ export function LocalFontPicker({
 }) {
   const [faces, setFaces] = useState<LocalFace[]>();
   const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState(24);
+  const [limit, setLimit] = useState(32);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
-  const [trial, setTrial] = useState<LocalFace>();
-  const preview = usePreview(trial);
-  const [warning, setWarning] = useState<LocalFace>();
+  const [trial, setTrial] = useState<LocalFontFamilyGroup>();
+  const [trialWeight, setTrialWeight] = useState(400);
+  const preview = useFamilyPreview(trial);
+  const [warning, setWarning] = useState<LocalFontFamilyGroup>();
   const generation = useRef(0);
+
   useEffect(
     () => () => {
       generation.current++;
     },
     [],
   );
-  const matches = faces && filterFaces(faces, query);
-  async function run(face?: LocalFace) {
+
+  const families = useMemo(() => (faces ? groupLocalFaces(faces) : undefined), [faces]);
+  const matches = useMemo(
+    () => (families ? filterFamilies(families, query) : undefined),
+    [families, query],
+  );
+
+  async function run(group?: LocalFontFamilyGroup) {
     const id = ++generation.current;
     setBusy(true);
-    setStatus(face ? "正在检查样句字形…" : "正在读取字体列表…");
+    setStatus(group ? "正在检查样句字形…" : "正在读取已安装字体家族…");
     try {
-      if (face) {
+      if (group) {
         const valid = onStart?.();
-        if (!preview?.value || preview.face !== face) throw new Error("字体无法载入");
+        if (!preview?.value || preview.group !== group) throw new Error("字体无法载入");
         const { font, save } = preview.value;
         const grade = await fontCoverage(document, faceFamily(font), text);
         if (generation.current !== id) return;
-        if (grade !== "full" && warning !== face) {
-          setWarning(face);
+        if (grade !== "full" && warning !== group) {
+          setWarning(group);
           setStatus(
             grade === "unknown"
               ? "无法确认样句字形是否完整。"
@@ -132,16 +180,21 @@ export function LocalFontPicker({
           return;
         }
         if (generation.current !== id) return;
-        save();
-        onSelect(font, weightOf(face));
-        setStatus("已选择 " + font.label);
+        const savedPreset = save();
+        onSelect(savedPreset, trialWeight);
+        setStatus(`已加入本机字体库并启用「${savedPreset.label}」`);
         setTrial(undefined);
         setFaces(undefined);
       } else {
         const fonts = await browseFonts(getClientPort().listSystemFonts);
         if (generation.current !== id) return;
         setFaces(fonts);
-        setStatus(fonts.length ? "" : "未找到字体，请导入字体文件。");
+        const groupedCount = groupLocalFaces(fonts).length;
+        setStatus(
+          groupedCount
+            ? `已找到 ${groupedCount} 个字体家族（共 ${fonts.length} 枚字形）`
+            : "未找到可用本机字体，请导入字体文件。",
+        );
       }
     } catch (e) {
       if (generation.current === id)
@@ -154,24 +207,26 @@ export function LocalFontPicker({
       if (generation.current === id) setBusy(false);
     }
   }
+
   if (
     ["android", "ios"].includes(nativePlatform()) ||
     /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
   )
     return null;
+
   return (
     <section className="local-fonts" aria-label="本机字体">
       <button type="button" disabled={busy} onClick={() => void run()}>
-        浏览已安装字体 ›
+        {families ? "重新扫描本机字体" : "浏览本机已安装字体 ›"}
       </button>
       <div className="ps-ui-label" role="status">
         {status}
       </div>
-      {!!matches && !!faces?.length && (
+      {!!matches && !!families?.length && (
         <>
           <search>
             <label>
-              搜索字体
+              搜索本机字体家族
               <input
                 disabled={busy}
                 type="search"
@@ -179,7 +234,7 @@ export function LocalFontPicker({
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
-                  setLimit(24);
+                  setLimit(32);
                   setTrial(undefined);
                   setStatus("");
                 }}
@@ -187,7 +242,7 @@ export function LocalFontPicker({
             </label>
           </search>
           {trial && (
-            <>
+            <div className="space-y-2.5 rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)]/40 p-3">
               <div className="local-comparison">
                 <div>
                   <span className="ps-ui-label">{current ? "当前字体" : "默认字体示例"}</span>
@@ -196,44 +251,70 @@ export function LocalFontPicker({
                   </p>
                 </div>
                 <div>
-                  <span className="ps-ui-label">{trial.fullName}</span>
+                  <span className="ps-ui-label">
+                    {trial.family} · {weightName(trialWeight)}
+                  </span>
                   <p
                     style={{
                       fontFamily: preview?.value?.font.cssFamily,
-                      fontWeight: weightOf(trial),
+                      fontWeight: trialWeight,
                     }}
                   >
                     {preview?.value ? text : preview ? "字体无法载入" : "正在载入…"}
                   </p>
                 </div>
               </div>
+              {trial.weights.length > 1 && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="group"
+                  aria-label="选择字重"
+                >
+                  <span className="ps-ui-label mr-1 text-[12px] text-[var(--ink-secondary)]">
+                    字重
+                  </span>
+                  {trial.weights.map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      aria-pressed={trialWeight === w}
+                      className="reader-action reader-choice min-h-[36px] px-2.5 text-[12px]"
+                      onClick={() => setTrialWeight(w)}
+                    >
+                      {weightName(w)} {w}
+                    </button>
+                  ))}
+                </div>
+              )}
               <button
                 type="button"
+                className="ps-cta ps-cta--compact w-full"
                 disabled={busy || !preview?.value}
                 onClick={() => void run(trial)}
               >
-                {warning === trial ? "仍然使用" : "使用这款本机字体"}
+                {warning === trial ? "仍然启用并保存" : "启用并保存到本机字体库"}
               </button>
-            </>
+            </div>
           )}
           <div className="local-results">
-            {!matches.length && <p role="status">没有匹配的字体</p>}
-            {matches.slice(0, limit).map((face, i) => (
-              <FaceRow
-                key={face.fullName + i}
-                face={face}
+            {!matches.length && <p role="status">没有匹配的字体家族</p>}
+            {matches.slice(0, limit).map((group) => (
+              <FamilyRow
+                key={group.key}
+                group={group}
                 text={text}
                 disabled={busy}
                 choose={() => {
                   setWarning(undefined);
-                  setTrial(face);
+                  setTrial(group);
+                  setTrialWeight(group.weights.includes(400) ? 400 : (group.weights[0] ?? 400));
                   setStatus("");
                 }}
               />
             ))}
             {matches.length > limit && (
-              <button type="button" onClick={() => setLimit((n) => n + 24)}>
-                显示更多字体
+              <button type="button" onClick={() => setLimit((n) => n + 32)}>
+                显示更多字体家族（剩余 {matches.length - limit} 个）
               </button>
             )}
           </div>

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ensureFtsTable } from "../packages/db/src/fts";
 import { clearAuthFailures, recordAuthFailure } from "../apps/web/src/server/auth/rate-limit";
+import { loadRecentComments } from "../apps/web/src/server/queries/home";
 import { searchPublicGroups } from "../apps/web/src/server/queries/search";
 import { rebuildWorkSearchDocument } from "../apps/web/src/server/search/documents";
 import {
@@ -145,6 +146,9 @@ it("binds every admin tab, both works search paths and both auth counters exactl
       throw new Error("MATCH unavailable");
     return typeof stmt === "string" ? execute(stmt, args) : execute(stmt);
   });
+  await loadRecentComments(client);
+  expect(queries.some((sql) => sql.includes("FROM review_postscripts p"))).toBe(true);
+  expect(queries.join("\n")).not.toMatch(/\breviewer_user_id\b/iu);
   for (const tab of ["invites", "claims", "users", "takedown"]) {
     const data = await loadAdminConsoleData(actor, { tab, q: "Lantern" });
     expect(data?.tab).toBe(tab);

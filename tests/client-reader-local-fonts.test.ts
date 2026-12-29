@@ -15,16 +15,17 @@ afterEach(() => vi.unstubAllGlobals());
 it("enumerates metadata on explicit request without touching a font blob", async () => {
   const blob = vi.fn(),
     queryLocalFonts = vi.fn(async () => [{ ...face, blob }]),
-    native = vi.fn();
+    native = vi.fn(async () => []);
   vi.stubGlobal("window", { isSecureContext: true, queryLocalFonts });
   expect(queryLocalFonts).not.toHaveBeenCalled();
   const list = await browseFonts(native);
   expect(blob).not.toHaveBeenCalled();
-  expect(native).not.toHaveBeenCalled();
+  expect(native).toHaveBeenCalledTimes(1);
+  expect(queryLocalFonts).toHaveBeenCalledOnce();
   for (const q of ["宋", "simsun", "400", "宋 400"]) expect(filterFaces(list, q)).toHaveLength(1);
   expect(weightOf({ ...face, style: "Semi Bold" })).toBe(600);
 });
-it("respects permission denials and falls back when the web API is absent", async () => {
+it("prefers native OpenType metadata and respects permission denials on web fallback", async () => {
   const native = vi.fn(async () => [face]);
   vi.stubGlobal("window", {
     isSecureContext: true,
@@ -32,10 +33,11 @@ it("respects permission denials and falls back when the web API is absent", asyn
       throw new DOMException("", "NotAllowedError");
     },
   });
-  await expect(browseFonts(native)).rejects.toThrow(/权限/);
+  await expect(browseFonts(native)).resolves.toEqual([face]);
+  await expect(browseFonts(async () => [])).rejects.toThrow(/权限/);
   vi.stubGlobal("window", { isSecureContext: true, queryLocalFonts: async () => [] });
-  await expect(browseFonts(native)).rejects.toThrow(/权限/);
-  expect(native).not.toHaveBeenCalled();
+  await expect(browseFonts()).rejects.toThrow(/权限/);
+  expect(native).toHaveBeenCalledOnce();
   vi.stubGlobal("window", { isSecureContext: false });
   await expect(browseFonts(native)).resolves.toEqual([face]);
   await expect(browseFonts()).rejects.toThrow(/不支持/);
@@ -44,7 +46,9 @@ it("rejects path-like metadata, preserves opaque IDs, and never previews conceal
   for (const family of ["C:\\Windows\\test.ttf", "/opt/fonts", "a\nb", 'x";url(a)'])
     expect(validFace({ ...face, family })).toBe(false);
   const id = "4".repeat(32);
-  vi.stubGlobal("localStorage", { getItem: () => JSON.stringify(face) });
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => (key === "ps_v3_local_face_" + id ? JSON.stringify(face) : null),
+  });
   expect(selectedLocalFont(id)?.font.key).toBe(id);
   expect(selectedLocalFont("path")).toBeUndefined();
   expect(

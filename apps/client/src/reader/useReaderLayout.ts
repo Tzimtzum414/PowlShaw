@@ -7,6 +7,8 @@ import {
   useState,
   type Ref,
 } from "react";
+import { getFontCustomScale } from "../lib/local-fonts";
+import { READING_FONT_PRESETS } from "../lib/v3-tokens";
 import { layoutFingerprint, measureBookPages, scrollLeaves, type BookPages } from "./book-pages";
 import { clusterAnnotationDots } from "@powlshaw/reader-core";
 import type { CoReadingBubbleItem, ReaderChapter, ReaderTypographyPrefs } from "@/ports/types";
@@ -52,9 +54,18 @@ export function useReaderLayout({
   onPrefetch,
 }: LayoutOptions) {
   const prefetch = useEffectEvent(onPrefetch);
-  const measurePages = useEffectEvent((el: HTMLElement, spread: boolean, leaves: number) =>
-    measureBookPages(bookId, chapters, ordinal, layoutFingerprint(el, prefs, spread), leaves),
-  );
+  const measurePages = useEffectEvent((el: HTMLElement, spread: boolean, leaves: number) => {
+    const presetScale =
+      READING_FONT_PRESETS.find((item) => item.key === prefs.fontKey)?.opticalScale ?? 1;
+    const optical = Math.round(presetScale * getFontCustomScale(prefs.fontKey) * 1000) / 1000;
+    return measureBookPages(
+      bookId,
+      chapters,
+      ordinal,
+      layoutFingerprint(el, prefs, spread, optical),
+      leaves,
+    );
+  });
   const frame = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLElement>(null);
   const typeSignature = JSON.stringify(prefs.typographyV2);

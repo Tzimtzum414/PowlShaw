@@ -144,7 +144,33 @@ export function SalonEntry({
         !preview && collection && works.length > 0 && `收录 ${works.length} 篇`,
       ]
     : [...new Set([thread ? "讨论" : "随笔", post.prefixTag?.trim(), post.categoryLabel?.trim()])];
-  const author = (
+  const authorList = post.authors?.length ? post.authors : null;
+  const visibleAuthors = authorList ? (preview ? authorList.slice(0, 3) : authorList) : null;
+  const extraAuthorCount =
+    authorList && visibleAuthors ? Math.max(0, authorList.length - visibleAuthors.length) : 0;
+  const author = visibleAuthors ? (
+    <div className="ps-entry-meta ps-ui-label flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[var(--ink-secondary)]">
+      {visibleAuthors.map((entry, idx) => (
+        <span
+          key={`${entry.profileSlug ?? entry.name}-${idx}`}
+          className="inline-flex min-w-0 items-center gap-1.5"
+        >
+          {(entry.avatarUrl || entry.profileSlug) && (
+            <MoonWindowAvatar
+              name={entry.name}
+              src={entry.avatarUrl}
+              size={preview ? 20 : 26}
+              className="pointer-events-none"
+            />
+          )}
+          <span className="ps-entry-author min-w-0 truncate">{entry.name}</span>
+        </span>
+      ))}
+      {extraAuthorCount > 0 && (
+        <span className="text-[12px] text-[var(--ink-muted)]">+{extraAuthorCount}</span>
+      )}
+    </div>
+  ) : (
     <div className="ps-entry-meta ps-ui-label flex min-w-0 items-center gap-2 text-[var(--ink-secondary)]">
       <MoonWindowAvatar
         name={post.authorName}

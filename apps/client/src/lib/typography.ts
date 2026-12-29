@@ -17,10 +17,33 @@ export const marginWidths = { compact: 18, standard: 26, wide: 40 };
 
 export function typographyValue(p: Prefs) {
   const migrated = migrateReaderTypographyV1(p);
-  // Prior to WP-03 false was the default, not an explicit request to flatten an EPUB.
-  migrated.font.publisherMode =
-    !p.usePublisherStyles && p.fontKey !== "default" ? "body" : "preserve";
+  migrated.font.publisherMode = p.usePublisherStyles ? "preserve" : "smart";
   return mergeReaderTypography(migrated, p.typographyV2 ?? { version: 2 });
+}
+
+const deviceTypographyStorageKey = "ps_v3_device_typography_v1";
+
+/**
+ * Persist screen-dependent typography fields (size, margins, line width, columns, turn mode)
+ * strictly per device so desktop adjustments never blow up mobile screens via BYOS sync.
+ */
+export function loadDeviceTypographyOverride(): TypographyOverride {
+  try {
+    const raw = localStorage.getItem(deviceTypographyStorageKey);
+    if (!raw) return { version: 2 };
+    const parsed = JSON.parse(raw) as TypographyOverride;
+    return parsed?.version === 2 ? parsed : { version: 2 };
+  } catch {
+    return { version: 2 };
+  }
+}
+
+export function saveDeviceTypographyOverride(override: TypographyOverride) {
+  try {
+    localStorage.setItem(deviceTypographyStorageKey, JSON.stringify(override));
+  } catch {
+    /* ignore quota/private errors */
+  }
 }
 
 export function bookFields(b: BookTypographyOverride): TypographyOverride {

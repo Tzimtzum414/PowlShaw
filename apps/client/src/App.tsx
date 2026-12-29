@@ -24,7 +24,7 @@ import {
 import { ToastViewport, type ToastItem } from "@/components/primitives";
 import { useOverlayViewport } from "@/components/primitives/useOverlayViewport";
 import type { NativeAuthModalHandle } from "@/features/auth/AuthAndGlobalOverlays";
-import { BookshelfView } from "@/features/bookshelf/BookshelfView";
+
 import type { BookRemoveConfirmPlan } from "@/features/bookshelf/BookRemoveDialog";
 import {
   formatRemoveOutcomeNotice,
@@ -34,12 +34,25 @@ import type { CoReadingViewProps } from "@/features/coreading/CoReadingView";
 import type { PowlshawSpaceViewProps } from "@/features/powlshaw/PowlshawSpaceView";
 import type { AskboxFocusTarget } from "@/features/powlshaw/AskboxView";
 import type { ProfileDashboardViewProps } from "@/features/profile/ProfileDashboardView";
-import { autoSyncKey, readAutoSyncOnLaunch } from "@/features/profile/cloudPresets";
+import {
+  mergeTypographyOverrides,
+  pickDeviceLocalTypographyOverride,
+  pickSyncableTypographyOverride,
+} from "@powlshaw/contracts";
+import type { CloudSyncFocusTarget } from "@/components/layout/BackgroundJobsPill";
+import type { DriveProvider } from "@/ports/types";
+import { driveCallback, autoSyncKey, readAutoSyncOnLaunch } from "@/features/profile/cloudPresets";
 import { WishProvider } from "@/features/wishlist/WishProvider";
 import { ProgressQueue } from "@/reader/reading-progress";
 import { BookWindow } from "@/reader/book-window";
 import { useAppCommands, type OpenTarget } from "@/lib/useAppCommands";
-import { delayedSave, legacySize, publisherEdits, storedTypography } from "@/lib/typography";
+import {
+  delayedSave,
+  publisherEdits,
+  storedTypography,
+  loadDeviceTypographyOverride,
+  saveDeviceTypographyOverride,
+} from "@/lib/typography";
 import { publisherMessages } from "./reader/publisherStyles";
 import { useBookTypography } from "@/lib/useBookTypography";
 import { useWishList } from "@/lib/useWishList";
@@ -58,6 +71,7 @@ import {
   type ClientPort,
   getClientPort,
   normalizeRemoveResult,
+  networkConnection,
   onImportFailures,
   fontImportNotice,
   importFontFiles,
@@ -106,6 +120,9 @@ import type {
   WatchRootItem,
 } from "@/ports/types";
 
+const BookshelfView = lazy(() =>
+  import("@/features/bookshelf/BookshelfView").then((m) => ({ default: m.BookshelfView })),
+);
 const LazyBackgroundJobsPill = lazy(() =>
   import("@/components/layout/BackgroundJobsPill").then((m) => ({
     default: m.BackgroundJobsPill,
@@ -424,10 +441,69 @@ async function requireRefresh(result: Promise<boolean>) {
   if (!(await result)) throw new Error("刷新失败，请重试");
 }
 
+// The native V1 mirrors also travel with preferences. Keep their screen-specific
+// values here, and project only neutral defaults into the portable payload.
+const deviceKeys = [
+  "fontSizePx",
+  "marginPreset",
+  "pageTurnMode",
+  "twoColumnDesktop",
+  "oneHandNextOnly",
+  "immersiveHideStatusBar",
+  "volumeKeyTurn",
+  "extraDim",
+] as const;
+const deviceKey = "ps_v35_device_reading";
+function localMirrors(value: ReaderTypographyPrefs) {
+  return Object.fromEntries(deviceKeys.map((key) => [key, value[key]]));
+}
+function saveDeviceReading(value: ReaderTypographyPrefs) {
+  const local = pickDeviceLocalTypographyOverride(value.typographyV2 ?? { version: 2 });
+  if (/^[a-f0-9]{32}$/i.test(value.fontKey)) local.font = { ...local.font, family: value.fontKey };
+  localStorage.setItem(deviceKey, JSON.stringify(localMirrors(value)));
+  saveDeviceTypographyOverride(local);
+}
+function restoreDeviceReading(value: ReaderTypographyPrefs) {
+  let mirrors = localMirrors(DEFAULT_TYPOGRAPHY_PREFS);
+  try {
+    const raw = localStorage.getItem(deviceKey);
+    if (!raw) {
+      // Migrate once, before the first automatic sync can replace legacy settings.
+      const local = pickDeviceLocalTypographyOverride(loadDeviceTypographyOverride());
+      saveDeviceReading({
+        ...value,
+        typographyV2: mergeTypographyOverrides(value.typographyV2 ?? { version: 2 }, local),
+      });
+      mirrors = localMirrors(value);
+    } else {
+      const saved = JSON.parse(raw);
+      for (const key of deviceKeys)
+        if (typeof saved[key] === typeof DEFAULT_TYPOGRAPHY_PREFS[key]) mirrors[key] = saved[key];
+    }
+  } catch {
+    /* use defaults if the device store is unavailable */
+  }
+  const portable = pickSyncableTypographyOverride(value.typographyV2 ?? { version: 2 });
+  let local;
+  try {
+    local = pickDeviceLocalTypographyOverride(loadDeviceTypographyOverride());
+  } catch {
+    local = pickDeviceLocalTypographyOverride({ version: 2 });
+  }
+  return storedTypography({
+    ...value,
+    ...mirrors,
+    fontKey: /^[a-f0-9]{32}$/i.test(value.fontKey) ? "default" : value.fontKey,
+    typographyV2: mergeTypographyOverrides(portable, local),
+  });
+}
+
 function withSyncPreference(status: ByosStatus) {
   return {
     ...status,
-    autoSyncOnLaunch: readAutoSyncOnLaunch(status.autoSyncOnLaunch ?? true),
+    autoSyncOnLaunch: status.syncPolicy?.autoSyncMode
+      ? status.syncPolicy.autoSyncMode !== "off"
+      : readAutoSyncOnLaunch(status.autoSyncOnLaunch ?? true),
   };
 }
 
@@ -500,6 +576,9 @@ export function App() {
   const appLockSaveRef = useRef({ readGeneration: 0, chain: Promise.resolve() });
 
   const [activeTab, setActiveTab] = useState<PrimaryTab>("shelf");
+  const [openCloudSyncNonce, setOpenCloudSyncNonce] = useState(0);
+  const [cloudSyncSection, setCloudSyncSection] = useState<CloudSyncFocusTarget>("overview");
+  const reconcileSync = useRef<() => void>(() => {});
   const [openSettingsNonce, setOpenSettingsNonce] = useState(0);
   const [systemTheme, setSystemTheme] = useState<"light" | "dark">(() =>
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -684,9 +763,12 @@ export function App() {
     result: Promise<ByosStatus | void>;
   } | null>(null);
   const [autoSyncDraft, setAutoSyncDraft] = useState<boolean | null>(null);
-  const driveAttempt = useRef<{ nonce: string; expiresAtMs: number; finishing: boolean } | null>(
-    null,
-  );
+  const driveAttempt = useRef<{
+    provider: DriveProvider;
+    nonce: string;
+    expiresAtMs: number;
+    finishing: boolean;
+  } | null>(null);
   const [byos, setByos] = useState<ByosStatus>({
     connected: false,
     provider: null,
@@ -759,8 +841,9 @@ export function App() {
   const [nativeDragging, setNativeDragging] = useState(false);
   const [libraryOp, setLibraryOp] = useState<LibraryOpProgress | null>(null);
   const [ftsStatus, setFtsStatus] = useState<LibraryFtsStatus | null>(null);
-  const [byosBgSyncing, setByosBgSyncing] = useState(false);
+
   const [byosBgProgress, setByosBgProgress] = useState<ByosSyncProgress | null>(null);
+  const byosBgSyncing = !!byosBgProgress;
   const hasBackgroundJobs = Boolean(
     libraryOp || byosBgSyncing || byosBgProgress || (ftsStatus?.pendingBooks ?? 0) > 0,
   );
@@ -1154,29 +1237,109 @@ export function App() {
 
   useEffect(() => {
     if (appLockLoaded !== "ready" || isAppLocked) {
-      setByosBgSyncing(false);
       setByosBgProgress(null);
       return;
     }
-    let clearProgress: number | undefined;
-    const stopCloud = observeJob<ByosActiveSyncState | null>(
-      (listener) => port.onByosSyncProgress?.((progress) => listener({ progress })),
-      () => (changingSession.current ? undefined : port.getByosSyncState?.()),
-      (state) => {
-        if (accountVersion !== accountGeneration.current || changingSession.current) return;
-        window.clearTimeout(clearProgress);
-        const progress = state?.progress ?? null;
-        const finished = progress?.phase === "completed" || progress?.phase === "cancelled";
-        setByosBgSyncing(!finished && (state?.syncing ?? state?.active ?? !!progress));
-        setByosBgProgress(progress);
-        if (finished) clearProgress = window.setTimeout(() => setByosBgProgress(null), 1200);
-      },
-    );
+    let disposed = false,
+      revision = 0,
+      reading = false,
+      again = false;
+    let head: ByosSyncProgress | null = null;
+    const sequences = new Map<string, number>();
+    let newestHeadSeq = -1;
+    const current = () =>
+      !disposed && accountVersion === accountGeneration.current && !changingSession.current;
+    function show(progress: ByosSyncProgress | null) {
+      head = progress;
+      setByosBgProgress(progress);
+    }
+    function receive(progress: ByosSyncProgress, snapshot = false) {
+      if (!current()) return;
+      const { jobId, seq, phase } = progress;
+      if (!jobId || !Number.isSafeInteger(seq) || seq <= (sequences.get(jobId) ?? -1)) return;
+      const terminal = ["completed", "cancelled", "failed", "partial"].includes(phase);
+      if (!terminal && !snapshot && seq <= newestHeadSeq) return;
+      if (terminal) {
+        sequences.set(jobId, Infinity);
+        if (head?.jobId === jobId) {
+          revision++;
+          newestHeadSeq = Math.max(newestHeadSeq, seq);
+          show(null);
+        }
+        if (!snapshot) void reconcile();
+        return;
+      }
+      // A queued event never displaces the running job. Only the native
+      // snapshot can promote a different job while the previous one is active.
+      if (!snapshot && (progress.queued || (head && head.jobId !== jobId))) {
+        void reconcile();
+        return;
+      }
+      sequences.set(jobId, seq);
+      newestHeadSeq = Math.max(newestHeadSeq, seq);
+      revision++;
+      show(progress);
+    }
+    async function reconcile() {
+      if (!current() || !port.getByosSyncState) return;
+      if (reading) {
+        again = true;
+        return;
+      }
+      reading = true;
+      const before = revision;
+      try {
+        const state = await port.getByosSyncState();
+        if (!current() || before !== revision) return;
+        if (state?.progress) receive(state.progress, true);
+        else {
+          if (head) sequences.set(head.jobId, Infinity);
+          show(null);
+        }
+      } catch {
+        /* A failed read must not hide an active job. */
+      } finally {
+        reading = false;
+        if (again) {
+          again = false;
+          void reconcile();
+        }
+      }
+    }
+    const stop = port.onByosSyncProgress?.((progress) => receive(progress));
+    reconcileSync.current = reconcile;
+    void reconcile();
+    const poll = window.setInterval(() => {
+      if (head && !document.hidden) void reconcile();
+    }, 2500);
+    const visible = () => {
+      if (!document.hidden) void reconcile();
+    };
+    window.addEventListener("focus", visible);
+    document.addEventListener("visibilitychange", visible);
     return () => {
-      stopCloud();
-      window.clearTimeout(clearProgress);
+      disposed = true;
+      stop?.();
+      window.clearInterval(poll);
+      reconcileSync.current = () => {};
+      window.removeEventListener("focus", visible);
+      document.removeEventListener("visibilitychange", visible);
     };
   }, [accountVersion, appLockLoaded, isAppLocked, port]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const connection = networkConnection();
+    const changed = () => {
+      void port.byosNetworkChanged().catch(() => {});
+    };
+    window.addEventListener("online", changed);
+    connection?.addEventListener("change", changed);
+    return () => {
+      window.removeEventListener("online", changed);
+      connection?.removeEventListener("change", changed);
+    };
+  }, [port]);
 
   const cancelLibraryOp = useCallback(() => {
     const scan = activeFolderScan.current;
@@ -1190,9 +1353,22 @@ export function App() {
       });
   }, [finishFolderScan, notify, port]);
 
-  const cancelByosBackground = useCallback(() => {
-    void port.cancelByosSync?.().catch(() => notify("取消同步失败，请重试", "error"));
-  }, [notify, port]);
+  const cancelByosBackground = useCallback(async () => {
+    const id = byosBgProgress?.jobId;
+    try {
+      const { cancelled, state } = await port.cancelByosSync(id);
+      if (accountVersion !== accountGeneration.current) return;
+      if (state === "already_finished") {
+        setByosBgProgress((previous) => (previous?.jobId === id ? null : previous));
+      } else if (state === "committing") notify("正在完成最后提交…", "neutral");
+      else if (cancelled)
+        notify(state === "queued_cancelled" ? "已取消排队任务" : "正在停止同步…", "neutral");
+      reconcileSync.current();
+      return { cancelled, state };
+    } catch {
+      notify("取消同步失败，请重试", "error");
+    }
+  }, [accountVersion, byosBgProgress?.jobId, notify, port]);
 
   // A reconnect can change the cloud destination without changing the app account.
   const captureByosOwner = useCallback(() => {
@@ -1229,7 +1405,10 @@ export function App() {
     const pending = driveAttempt.current;
     driveAttempt.current = null;
     setToasts((prev) => prev.filter((item) => !["sync", "cloud", "cloudStatus"].includes(item.id)));
-    if (pending) void port.byosGdriveCancelAuth(pending.nonce).catch(() => {});
+    if (pending && !pending.finishing)
+      void (pending.provider === "onedrive" ? port.cancelOneDriveAuth : port.byosGdriveCancelAuth)(
+        pending.nonce,
+      ).catch(() => {});
   }, [cancelSmartByosSync, port]);
 
   const refreshCloudStatus = useCallback(
@@ -1323,6 +1502,9 @@ export function App() {
     ]);
   }, [port, read, refreshMarks, refreshShelf, refreshStats, invalidateStats]);
 
+  const refreshStorage = useCallback(() => {
+    void read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage);
+  }, [port, read]);
   const refreshAllLocal = useCallback(
     async function reloadLocal(launch = false): Promise<void> {
       // Local preferences and the lock must not wait for session verification.
@@ -1333,7 +1515,7 @@ export function App() {
           typographySaveRef.current,
           () => port.getTypographyPrefs(),
           (value) => {
-            savedTypography.current = storedTypography(value);
+            savedTypography.current = restoreDeviceReading(value);
             setTypography(savedTypography.current);
           },
         ),
@@ -1752,7 +1934,7 @@ export function App() {
   }, [port, read]);
 
   const syncCloud = useCallback(
-    (quiet = false) => {
+    (trigger: "manual" | "auto_launch" | "auto_debounced" = "manual") => {
       const current = captureByosOwner();
       if (!current()) return Promise.resolve();
       const account = accountGeneration.current;
@@ -1760,13 +1942,13 @@ export function App() {
       const pending = syncInFlight.current;
       if (pending?.account === account && pending.connection === connection) return pending.result;
       const result = port
-        .triggerByosSync()
+        .triggerByosSync(trigger)
         .then((next) => {
           if (!current()) return;
           requests.current.delete("cloudStatus");
           setByos(withSyncPreference(next));
           void refreshAllLocal();
-          if (quiet) return next;
+          if (trigger === "auto_debounced") return next;
           if (next.conflicts.length) {
             notify("云盘同步完成，有冲突待处理", "neutral");
           } else if (next.omittedBookFiles && next.omittedBookFiles > 0) {
@@ -1799,7 +1981,7 @@ export function App() {
       const now = Date.now();
       if (now - lastAutoSyncAtRef.current < 3 * 60 * 1000) return;
       lastAutoSyncAtRef.current = now;
-      void syncCloud(true).catch(() => {});
+      void syncCloud("auto_debounced").catch(() => {});
     }, 20_000);
   }, [cancelSmartByosSync, captureByosOwner, syncCloud]);
 
@@ -1852,7 +2034,6 @@ export function App() {
       setAccountVersion(++accountGeneration.current);
       if (activeFolderScan.current) finishFolderScan(activeFolderScan.current);
       setFolderScanPreview(null);
-      setByosBgSyncing(false);
       setByosBgProgress(null);
       setNativeDragging(false);
       coReadingDownloadsRef.current = {};
@@ -2065,13 +2246,13 @@ export function App() {
         const cloud = withSyncPreference(await port.getByosStatus());
         if (!current()) return;
         setByos(cloud);
-        if (!cloud.connected || !cloud.autoSyncOnLaunch) return;
+        if (cloud.pendingAuth || !cloud.connected || !cloud.autoSyncOnLaunch) return;
         if (!navigator.onLine) {
           offerRetry("sync", "当前离线，云盘尚未同步", retry);
           return;
         }
         try {
-          await syncCloud();
+          await syncCloud("auto_launch");
           if (current()) lastAutoSyncAtRef.current = Date.now();
         } catch {
           if (current()) offerRetry("sync", "云盘自动同步失败", retry);
@@ -2094,7 +2275,7 @@ export function App() {
   useEffect(() => {
     if (appLockLoaded !== "ready" || isAppLocked || started.current) return;
     started.current = true;
-    void refreshAllLocal(true);
+    const migrated = refreshAllLocal(true);
     // The vault and the active partition are already checked on open. Start
     // offline reading immediately while the server refreshes the account.
     const expected = sessionRequest.current;
@@ -2106,7 +2287,7 @@ export function App() {
         if (changingSession.current || sessionRequest.current !== expected) return;
         applySession(cached);
         void refreshPartition();
-        void verifySession(false, true).then(() => {
+        void Promise.all([verifySession(false, true), migrated]).then(() => {
           if (connection === byosConnectionGeneration.current) void startCloud();
         });
       });
@@ -2523,7 +2704,14 @@ export function App() {
           .then(async () => {
             if (sequence !== typographySaveRef.current.sequence) return;
             try {
-              await port.saveTypographyPrefs({ ...next, fontSizePx: legacySize(next.fontSizePx) });
+              const portable = pickSyncableTypographyOverride(next.typographyV2 ?? { version: 2 });
+              await port.saveTypographyPrefs({
+                ...next,
+                ...localMirrors(DEFAULT_TYPOGRAPHY_PREFS),
+                fontKey: /^[a-f0-9]{32}$/i.test(next.fontKey) ? "default" : next.fontKey,
+                typographyV2: portable,
+              });
+              saveDeviceReading(next);
               savedTypography.current = next;
             } catch {
               if (sequence === typographySaveRef.current.sequence) {
@@ -2599,60 +2787,80 @@ export function App() {
     },
     [invalidateByosConnection, notify],
   );
-  const onStartGoogleDriveAuth = useCallback(async () => {
-    if (accountVersion !== accountGeneration.current || changingSession.current)
-      throw new Error("账号切换中，请稍后重试");
-    invalidateByosConnection();
-    const current = captureByosOwner();
-    const { started, nonce, expiresAtMs } = await port.startGoogleDriveAuth();
-    if (
-      !started ||
-      !nonce ||
-      !Number.isFinite(expiresAtMs) ||
-      expiresAtMs <= Date.now() ||
-      !current()
-    ) {
-      if (nonce) await port.byosGdriveCancelAuth(nonce);
-      throw new Error("gdrive_invalid_state");
-    }
-    driveAttempt.current = { nonce, expiresAtMs, finishing: false };
-    return { started, nonce, expiresAtMs };
-  }, [accountVersion, captureByosOwner, invalidateByosConnection, port]);
+  const onStartGoogleDriveAuth = useCallback(
+    async (provider: DriveProvider = "gdrive") => {
+      if (accountVersion !== accountGeneration.current || changingSession.current)
+        throw new Error("账号切换中，请稍后重试");
+      invalidateByosConnection();
+      const current = captureByosOwner();
+      const { started, nonce, expiresAtMs } = await (provider === "onedrive"
+        ? port.startOneDriveAuth()
+        : port.startGoogleDriveAuth());
+      if (
+        !started ||
+        !nonce ||
+        !Number.isFinite(expiresAtMs) ||
+        expiresAtMs <= Date.now() ||
+        !current()
+      ) {
+        if (nonce)
+          await (provider === "onedrive" ? port.cancelOneDriveAuth : port.byosGdriveCancelAuth)(
+            nonce,
+          );
+        throw new Error("gdrive_invalid_state");
+      }
+      driveAttempt.current = { provider, nonce, expiresAtMs, finishing: false };
+      return { started, nonce, expiresAtMs };
+    },
+    [accountVersion, captureByosOwner, invalidateByosConnection, port],
+  );
   const onCancelGoogleDriveAuth = useCallback(
-    async (nonce: string) => {
+    async (nonce: string, provider: DriveProvider = "gdrive") => {
       if (driveAttempt.current?.nonce === nonce) {
         driveAttempt.current = null;
         setAutoSyncDraft(null);
         invalidateByosConnection();
       }
-      await port.byosGdriveCancelAuth(nonce);
+      await (provider === "onedrive" ? port.cancelOneDriveAuth : port.byosGdriveCancelAuth)(nonce);
     },
     [invalidateByosConnection, port],
   );
   const onFinishGoogleDriveAuth = useCallback(
-    async (input: Parameters<typeof port.finishGoogleDriveAuth>[0]) => {
+    async (
+      input: Parameters<typeof port.finishGoogleDriveAuth>[0],
+      provider: DriveProvider = "gdrive",
+    ) => {
+      const name = provider === "onedrive" ? "OneDrive" : "Google Drive";
       const attempt = driveAttempt.current;
       const current = captureByosOwner();
-      if (!current() || !attempt || attempt.nonce !== input.nonce || attempt.finishing)
+      if (
+        !current() ||
+        !attempt ||
+        attempt.provider !== provider ||
+        attempt.nonce !== input.nonce ||
+        attempt.finishing
+      )
         throw new Error("gdrive_invalid_state");
       if (attempt.expiresAtMs <= Date.now()) {
-        await onCancelGoogleDriveAuth(attempt.nonce);
+        await onCancelGoogleDriveAuth(attempt.nonce, provider);
         throw new Error("gdrive_invalid_state");
       }
       attempt.finishing = true;
       try {
-        const next = await port.finishGoogleDriveAuth(input);
+        const next = await (provider === "onedrive"
+          ? port.finishOneDriveAuth(input)
+          : port.finishGoogleDriveAuth(input));
         if (
           !current() ||
           driveAttempt.current !== attempt ||
           attempt.expiresAtMs <= Date.now() ||
-          next.provider !== "gdrive"
+          next.provider !== provider
         )
           throw new Error("gdrive_invalid_state");
         driveAttempt.current = null;
         commitByosConnection(next, input.autoSyncOnLaunch);
         if (next.conflicts.length) {
-          notify("Google Drive 已连接，请先处理同步冲突");
+          notify(name + " 已连接，请先处理同步冲突");
           return;
         }
       } finally {
@@ -2668,7 +2876,7 @@ export function App() {
           await syncCloud();
         } catch {
           if (connected())
-            offerRetry("sync", "Google Drive 已连接，首次同步失败", () => void initialSync());
+            offerRetry("sync", name + " 已连接，首次同步失败", () => void initialSync());
         }
       };
       await initialSync();
@@ -2683,7 +2891,85 @@ export function App() {
       syncCloud,
     ],
   );
-  const onTakePendingOAuthUrl = useCallback(() => port.takePendingOAuthUrl(), [port]);
+  const onTakePendingOAuthUrl = useCallback(
+    async (provider: DriveProvider = "gdrive") => {
+      const callback = await port.byosGdriveTakePendingCallback();
+      return (callback.provider ?? "gdrive") === provider ? callback.url : null;
+    },
+    [port],
+  );
+
+  // After a mobile process restart there may be no mounted sheet to
+  // receive the callback. Resume only the attempt restored by the native vault.
+  useEffect(() => {
+    const pending = byos.pendingAuth;
+    if (!pending || driveAttempt.current || isAppLocked || appLockLoaded !== "ready") return;
+    const provider = pending.provider ?? "gdrive";
+    let disposed = false,
+      reading = false;
+    const current = captureByosOwner();
+    async function resume() {
+      if (!pending || disposed || reading || !current() || driveAttempt.current) return;
+      reading = true;
+      try {
+        const callback = await port.byosGdriveTakePendingCallback();
+        if (
+          disposed ||
+          !current() ||
+          driveAttempt.current ||
+          !callback.url ||
+          (callback.provider ?? "gdrive") !== provider ||
+          (callback.nonce && callback.nonce !== pending.nonce)
+        )
+          return;
+        const result = driveCallback(callback.url, provider);
+        if (!result || result.nonce !== pending.nonce) return;
+        if (result.error || !result.code || pending.expiresAtMs <= Date.now()) {
+          await onCancelGoogleDriveAuth(pending.nonce, provider);
+          notify("云盘授权未完成，请重新授权", "error");
+          return;
+        }
+        driveAttempt.current = {
+          provider,
+          nonce: pending.nonce,
+          expiresAtMs: pending.expiresAtMs,
+          finishing: false,
+        };
+        await onFinishGoogleDriveAuth(
+          {
+            code: result.code,
+            nonce: pending.nonce,
+            syncBookFiles: pending.syncBookFiles,
+            autoSyncOnLaunch: pending.autoSyncOnLaunch,
+          },
+          provider,
+        );
+      } catch {
+        if (!disposed && current()) notify("云盘授权未完成，请重新授权", "error");
+      } finally {
+        reading = false;
+      }
+    }
+    void resume();
+    window.addEventListener("focus", resume);
+    window.addEventListener("ps-oauth-callback", resume);
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", resume);
+      window.removeEventListener("ps-oauth-callback", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [
+    byos.pendingAuth,
+    appLockLoaded,
+    isAppLocked,
+    port,
+    captureByosOwner,
+    onCancelGoogleDriveAuth,
+    onFinishGoogleDriveAuth,
+    notify,
+  ]);
 
   const apiOriginActions = useMemo(
     () => ({
@@ -2943,22 +3229,6 @@ export function App() {
     }
   }
 
-  async function deleteCloudCopies(localIds: readonly string[], current: () => boolean) {
-    try {
-      if (port.batchUpdateByosBooks) {
-        await port.batchUpdateByosBooks(localIds, "delete_cloud");
-      } else {
-        for (const id of localIds) {
-          if (!current()) return;
-          await port.deleteByosCloudBook(id);
-        }
-      }
-      if (current()) notify("已删除云盘中的原书副本", "success");
-    } catch {
-      if (current()) notify("部分云盘副本可能仍保留，请在云盘同步中查看", "neutral");
-    }
-  }
-
   async function removeBooks(bookIds: readonly string[], plan?: BookRemoveConfirmPlan) {
     const generation = accountGeneration.current;
     if (!sameView() || changingSession.current) return;
@@ -2995,6 +3265,7 @@ export function App() {
       mode: plan?.mode ?? "remove_entry",
       deleteDiskFile: Boolean(plan?.deleteDiskFile),
       deleteCloudCopy: Boolean(plan?.deleteCloudCopy),
+      purgeReadingData: Boolean(plan?.purgeReadingData),
     };
     const ownsCloud = captureByosOwner();
     let raw: BookRemoveResult | void;
@@ -3035,8 +3306,11 @@ export function App() {
       if (book.coReadingBookId) linkedIds.add(book.coReadingBookId);
       if (book.coReadingSlug) linkedSlugs.add(book.coReadingSlug);
     }
-    if (options.deleteCloudCopy && byos.connected && localIds.length && ownsCloud()) {
-      void deleteCloudCopies(localIds, ownsCloud);
+    if (options.deleteCloudCopy && localIds.length && ownsCloud()) {
+      const pending = result.cloudDeletePendingBookIds?.length;
+      if (pending === undefined) notify("云端删除状态待确认，请在原书管理中查看", "neutral");
+      else if (pending) notify(pending + " 本原书已排队删除，下次同步时确认", "neutral");
+      else notify("云端原书已删除", "success");
     }
     if (linkedIds.size || linkedSlugs.size) {
       setLobbyBooks((prev) =>
@@ -3153,6 +3427,11 @@ export function App() {
       }
     }
     if (reader.current === leaving) closeReader();
+  }
+  function openCloudSync(section: CloudSyncFocusTarget = "overview") {
+    setCloudSyncSection(byosBgProgress?.phase === "deleting" ? "books" : section);
+    setOpenCloudSyncNonce((n) => n + 1);
+    selectTab("profile");
   }
   function selectTab(tab: PrimaryTab) {
     if (!sameView() || privateScreen) return;
@@ -3739,9 +4018,11 @@ export function App() {
                   byosSyncing={byosBgSyncing}
                   byosProgress={byosBgProgress}
                   onGoShelf={() => selectTab("shelf")}
-                  onOpenCloudSync={() => selectTab("profile")}
+                  onOpenCloudSync={openCloudSync}
                   onCancelLibraryOp={cancelLibraryOp}
-                  onCancelByosSync={cancelByosBackground}
+                  onCancelByosSync={async () => {
+                    await cancelByosBackground();
+                  }}
                 />
               </Suspense>
             )
@@ -3883,7 +4164,7 @@ export function App() {
                   }}
                   onOpenGlobalSearch={openSearch}
                   onGoCoReading={() => selectTab("coreading")}
-                  onGoByosRestore={() => selectTab("profile")}
+                  onGoByosRestore={() => openCloudSync("overview")}
                 />
               </Activity>
             ) : null}
@@ -3937,6 +4218,12 @@ export function App() {
                     });
                   }}
                   openSettingsNonce={openSettingsNonce}
+                  openCloudSyncNonce={openCloudSyncNonce}
+                  cloudSyncSection={cloudSyncSection}
+                  onCloudSyncOpened={() => setOpenCloudSyncNonce(0)}
+                  onByosStatusSync={(next) => {
+                    if (sameView()) setByos(withSyncPreference(next));
+                  }}
                   session={session}
                   isDark={isDark}
                   appearance={appearance}
@@ -3950,6 +4237,7 @@ export function App() {
                   onFinishGoogleDriveAuth={onFinishGoogleDriveAuth}
                   onTakePendingOAuthUrl={onTakePendingOAuthUrl}
                   storage={storage}
+                  onRefreshStorage={refreshStorage}
                   appLock={appLock}
                   watchRoots={watchRoots}
                   devices={devices}
@@ -4051,7 +4339,7 @@ export function App() {
                     setByos(withSyncPreference(next));
                     return next;
                   }}
-                  onListByosContent={() => port.listByosContent()}
+                  onListByosContent={port.listByosContent}
                   onDeleteByosCloudBook={(bookId) => port.deleteByosCloudBook(bookId)}
                   onResolveConflict={async (id, res) => {
                     if (!sameView() || changingSession.current) return;
@@ -4100,9 +4388,13 @@ export function App() {
                   onOpenExternalUrl={(url) => port.openExternalUrl(url)}
                   onDownloadUpdate={(url) => port.openExternalUrl(url)}
                   onIgnoreUpdateVersion={(ver) => void updater.ignoreVersion(ver)}
-                  onClearCache={async () => {
-                    const usage = await port.clearCache();
-                    if (sameView()) setStorage(usage);
+                  onClearCache={async (clearIncompleteTransfers = false) => {
+                    const usage = await port.clearCache(clearIncompleteTransfers);
+                    if (sameView()) {
+                      requests.current.delete("storage");
+                      setStorage(usage);
+                    }
+                    return usage;
                   }}
                   onSaveAppLock={async (cfg, pin) => {
                     const state = appLockSaveRef.current;

@@ -24,6 +24,8 @@ export interface ReadingBubbleSearchHitDto {
   readonly chapterTitle: string;
   readonly paragraphIndex: number;
   readonly displayName: string;
+  readonly profileSlug?: string;
+  readonly avatarUrl?: string | null;
   readonly isChapterNote: boolean;
   readonly isMine: boolean;
   readonly quoteExact: string;
@@ -171,6 +173,7 @@ export async function searchReadingBook(
         chapterTitle: s(row["chapter_title"]),
         paragraphIndex,
         displayName: authorId === null && badge ? badge.nickname : s(row["display_name"]),
+        ...(badge ? { profileSlug: badge.slug, avatarUrl: badge.avatarUrl } : {}),
         isChapterNote: paragraphIndex === CHAPTER_NOTE_PARAGRAPH_INDEX,
         isMine: s(row["user_id"]) === actorId,
         quoteExact: s(row["quote_exact"]),

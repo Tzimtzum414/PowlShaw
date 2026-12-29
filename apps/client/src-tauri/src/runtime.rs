@@ -69,12 +69,17 @@ fn personal_only(name: &str) -> bool {
     matches!(
         name,
         "byos_gdrive_cancel_auth"
+            | "byos_onedrive_auth_cancel"
+            | "byos_network_changed"
+            | "byos_diagnose_network"
+            | "byos_cloud_quota"
             | "byos_get_network_prefs"
             | "byos_save_network_prefs"
             | "library_fts_status"
             | "byos_gdrive_take_pending_callback"
             | "byos_test_connection"
             | "byos_list_history"
+            | "byos_clear_history"
             | "app_get_update_prefs"
             | "app_save_update_prefs"
             | "app_download_update"
@@ -121,13 +126,15 @@ fn lane(name: &str) -> Lane {
         | "app_download_update"
         | "app_install_update" => Lane::Personal,
         "auth_logout" | "auth_get_cached_session" | "reading_get_download_states" => Lane::Local,
-        "app_check_update" => Lane::Remote,
+        "app_check_update" | "export_notes_snapshot" => Lane::Remote,
         "backup_export_local" | "backup_import_local" => Lane::Sync,
+        "byos_network_changed" | "byos_diagnose_network" | "byos_cloud_quota" => Lane::Personal,
         "byos_get_status"
         | "byos_get_network_prefs"
         | "byos_save_network_prefs"
         | "library_fts_status"
         | "byos_list_history"
+        | "byos_clear_history"
         | "app_get_update_prefs"
         | "app_save_update_prefs"
         | "app_set_foreground_state" => Lane::Local,
@@ -350,7 +357,9 @@ impl State {
     fn run_command(&self, name: &str, args: &Value, app: &AppHandle) -> Result<Value> {
         if matches!(
             name,
-            "byos_gdrive_cancel_auth" | "byos_gdrive_take_pending_callback"
+            "byos_gdrive_cancel_auth"
+                | "byos_onedrive_auth_cancel"
+                | "byos_gdrive_take_pending_callback"
         ) {
             return self.oauth_command(name, args, app);
         }
@@ -374,6 +383,9 @@ impl State {
                 let mut worker = self.local(|client| client.worker(false))?;
                 worker.execute(name, args, app)
             }
+            Lane::Remote if name == "export_notes_snapshot" => {
+                self.run_remote(|worker| worker.execute(name, args, app))
+            }
             Lane::Remote => self.run_remote(|worker| remote::execute(worker, name, args, app)),
             lane => {
                 let gate = if lane == Lane::Library {
@@ -381,12 +393,37 @@ impl State {
                 } else {
                     &self.sync
                 };
-                let _guard = gate.lock().map_err(|_| anyhow::anyhow!("worker busy"))?;
+                let _guard = if let Some(control) = ps_sync_byos::current_active_control() {
+                    loop {
+                        control.check_cancelled()?;
+                        match gate.try_lock() {
+                            Ok(lock) => break lock,
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                ps_sync_byos::sleep_cancellable(
+                                    std::time::Duration::from_millis(40),
+                                    Some(&control),
+                                )?
+                            }
+                            Err(_) => anyhow::bail!("worker busy"),
+                        }
+                    }
+                } else {
+                    gate.lock().map_err(|_| anyhow::anyhow!("worker busy"))?
+                };
                 let mut worker = self.local(|client| client.worker(false))?;
                 let result = if let Some(generation) = generation {
                     self.drive_auth.check(generation)?;
-                    if name == "byos_gdrive_start_auth" {
-                        sync::start_auth(&worker, app, generation)
+                    if matches!(name, "byos_gdrive_start_auth" | "byos_onedrive_auth_start") {
+                        sync::start_auth(
+                            &worker,
+                            app,
+                            generation,
+                            if name == "byos_onedrive_auth_start" {
+                                "onedrive"
+                            } else {
+                                "gdrive"
+                            },
+                        )
                     } else {
                         worker.execute(name, args, app)
                     }
@@ -520,7 +557,7 @@ mod tests {
     #[test]
     fn v33_ipc_argument_names() {
         for (name, args) in [
-            ("byos_cancel_sync", &[] as &[&str]),
+            ("byos_cancel_sync", &["jobId"] as &[&str]),
             ("byos_sync_book", &["bookId"]),
             ("byos_batch_update_books", &["bookIds", "action"]),
             ("byos_audit_cloud", &[]),

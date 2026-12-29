@@ -1,12 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Icon, PaperCard } from "@/components/primitives";
 import { INTERFACE_PAPERS, type HighlightColor } from "@/lib/v3-tokens";
-import {
-  getClientPort,
-  getCurrentAppVersion,
-  isTauriRuntime,
-  nativePlatform,
-} from "@/ports/client-port";
+import { getClientPort, getCurrentAppVersion, isTauriRuntime } from "@/ports/client-port";
 import type {
   ApiConnectionProbeResult,
   ApiOriginInfo,
@@ -23,7 +18,9 @@ import type {
   ByosRestoreResult,
   ByosStatus,
   ByosSyncPhase,
-  ByosSyncPolicy,
+  ByosPolicyPatch,
+  ByosCancelResult,
+  DriveProvider,
   ByosSyncProgress,
   CustomReadingFont,
   FontBatchImportResult,
@@ -93,6 +90,9 @@ export interface ReaderNoteLocation {
 
 export interface ProfileDashboardViewProps {
   readonly openSettingsNonce?: number;
+  readonly openCloudSyncNonce?: number;
+  readonly cloudSyncSection?: import("@/components/layout/BackgroundJobsPill").CloudSyncFocusTarget;
+  readonly onCloudSyncOpened?: () => void;
   readonly session: UserSession | null;
   readonly isDark: boolean;
   readonly appearance: AppearancePrefs;
@@ -106,9 +106,10 @@ export interface ProfileDashboardViewProps {
   readonly byosSyncing?: boolean;
   readonly externalByosSyncing?: boolean;
   readonly externalByosProgress?: ByosSyncProgress | null;
-  readonly onCancelByosSync?: () => void;
+  readonly onCancelByosSync?: () => Promise<ByosCancelResult | undefined>;
   readonly onByosStatusSync?: (next: ByosStatus) => void;
   readonly storage: StorageUsageBreakdown;
+  readonly onRefreshStorage?: () => void;
   readonly appLock: AppLockConfig;
   readonly watchRoots: readonly WatchRootItem[];
   readonly devices: readonly DeviceSessionInfo[];
@@ -156,26 +157,27 @@ export interface ProfileDashboardViewProps {
     },
   ) => Promise<void>;
   readonly onTestByosConnection?: (input: CloudConnection) => Promise<ByosConnectionTestResult>;
-  readonly onStartGoogleDriveAuth?: () => Promise<{
+  readonly onStartGoogleDriveAuth?: (provider?: DriveProvider) => Promise<{
     readonly started: boolean;
     readonly nonce: string;
     readonly expiresAtMs: number;
   }>;
-  readonly onCancelGoogleDriveAuth?: (nonce: string) => Promise<void>;
+  readonly onCancelGoogleDriveAuth?: (nonce: string, provider?: DriveProvider) => Promise<void>;
   /** App owns the exchange and first sync, including retries. */
-  readonly onFinishGoogleDriveAuth?: (input: {
-    code: string;
-    nonce: string;
-    syncBookFiles?: boolean;
-    autoSyncOnLaunch?: boolean;
-  }) => Promise<void | ByosStatus>;
-  readonly onTakePendingOAuthUrl?: () => Promise<string | null>;
+  readonly onFinishGoogleDriveAuth?: (
+    input: {
+      code: string;
+      nonce: string;
+      syncBookFiles?: boolean;
+      autoSyncOnLaunch?: boolean;
+    },
+    provider?: DriveProvider,
+  ) => Promise<void | ByosStatus>;
+  readonly onTakePendingOAuthUrl?: (provider?: DriveProvider) => Promise<string | null>;
   readonly autoSyncOnLaunch?: boolean;
   readonly onToggleAutoSync?: (enabled: boolean) => void | Promise<void>;
   readonly onTriggerByosSync: () => Promise<ByosStatus | void>;
-  readonly onUpdateByosPolicy?: (
-    policy: ByosSyncPolicy & { readonly autoSyncOnLaunch?: boolean },
-  ) => Promise<ByosStatus | void>;
+  readonly onUpdateByosPolicy?: (policy: ByosPolicyPatch) => Promise<ByosStatus | void>;
   readonly onListByosContent?: () => Promise<ByosContentInventory>;
   readonly onDeleteByosCloudBook?: (bookId: string) => Promise<ByosContentInventory>;
   readonly onResolveConflict: (
@@ -187,7 +189,7 @@ export interface ProfileDashboardViewProps {
   readonly onImportBackup?: (request: LocalBackupRequest) => Promise<LocalBackupImportResult>;
   readonly backupPreviewLocal?: LocalBackupPreview | null;
   readonly restoreReviewed?: boolean;
-  readonly onClearCache: () => Promise<void>;
+  readonly onClearCache: (clearIncompleteTransfers?: boolean) => Promise<StorageUsageBreakdown>;
   readonly onSaveAppLock: (config: AppLockConfig, newPin?: string) => Promise<void>;
   readonly onAddWatchRoot: () => Promise<void>;
   readonly onRemoveWatchRoot: (id: string) => Promise<void>;
@@ -231,7 +233,7 @@ export function settingsTitles() {
     fonts: "本地阅读字体",
     backup: "导出本地备份",
     restore: "从本地备份恢复",
-    storage: nativePlatform() === "desktop" ? "本机存储与文件夹" : "本机存储",
+    storage: "存储与缓存",
     privacy: "应用锁与隐私",
     about: "关于破晓",
     account: "账号与资料",
@@ -483,6 +485,10 @@ export function ProfileDashboardView(props: ProfileDashboardViewProps) {
 
 function ProfileSession(props: ProfileDashboardViewProps) {
   const [page, setPage] = useState<Page | null>(null);
+  const refreshStorage = props.onRefreshStorage;
+  useEffect(() => {
+    if (page === "storage") refreshStorage?.();
+  }, [page, refreshStorage]);
   const handledSettingsNonce = useRef(props.openSettingsNonce ?? 0);
   useEffect(() => {
     const next = props.openSettingsNonce ?? 0;
@@ -491,6 +497,14 @@ function ProfileSession(props: ProfileDashboardViewProps) {
       setPage("settings");
     }
   }, [props.openSettingsNonce]);
+  const [cloudTarget, setCloudTarget] =
+    useState<ProfileDashboardViewProps["cloudSyncSection"]>("overview");
+  useEffect(() => {
+    if (!props.openCloudSyncNonce) return;
+    setCloudTarget(props.cloudSyncSection ?? "overview");
+    setPage("sync");
+    props.onCloudSyncOpened?.();
+  }, [props.openCloudSyncNonce, props.cloudSyncSection, props.onCloudSyncOpened]);
   // Each drawer reconnects to its own operation, including results settled while closed.
   const cloudAction = useProfileAction();
   const [driveExchange, setDriveExchange] = useState<DriveExchange | null>(null);
@@ -534,7 +548,10 @@ function ProfileSession(props: ProfileDashboardViewProps) {
           <SyncCard
             {...props}
             byosSyncing={effectiveSyncing || props.byosSyncing === true}
-            onOpen={() => setPage("sync")}
+            onOpen={() => {
+              setCloudTarget("overview");
+              setPage("sync");
+            }}
           />
         </div>
       </div>
@@ -558,6 +575,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
         <Suspense fallback={null}>
           <ByosSyncSheet
             {...props}
+            cloudSyncSection={cloudTarget ?? "overview"}
             action={cloudAction}
             driveExchange={driveExchange}
             setDriveExchange={setDriveExchange}

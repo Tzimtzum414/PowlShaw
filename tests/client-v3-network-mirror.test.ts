@@ -255,7 +255,7 @@ describe("cloud connection status", () => {
 
   it("carries Drive configuration failures into the sheet and drops stale errors after reconnect", () => {
     const sheet = source("features/profile/ByosSyncSheet.tsx");
-    expect(sheet).toContain("const failure = classifyGoogleDriveError(reason)");
+    expect(sheet).toContain("const failure = driveFailure(reason, provider)");
     expect(sheet).toContain("error: failure.message");
     expect(sheet).toContain("failureKind: failure.kind");
     expect(sheet).toContain("!connected ? driveExchange?.error : undefined");
@@ -275,7 +275,7 @@ describe("cloud connection status", () => {
     [true, "webdav", "dav.example.invalid", "已配置 · WebDAV"],
     [true, "s3", "store.r2.cloudflarestorage.com", "已配置 · Cloudflare R2"],
     [true, "s3", "store.example.invalid", "已配置 · S3"],
-    [true, "onedrive", "", "需更换云盘 · OneDrive"],
+    [true, "onedrive", "", "已连接 · OneDrive"],
     [true, null, "", "需更换云盘 · 个人云盘"],
   ] as const)("formats %s / %s / %s", (connected, provider, endpointLabel, expected) => {
     expect(connectionStatus({ connected, provider, endpointLabel })).toBe(expected);

@@ -109,6 +109,41 @@ async function rawCall<I extends Id>(
 ) {
   return handlers[id](requestFor(id, input, token, cookie, extraHeaders));
 }
+it("projects official folio portraits only from claimed pens, for list and detail", async () => {
+  const workId = await seedWork(db, { slug: "signed-folio", visibility: "published" });
+  await db.execute("UPDATE works SET folio_listed=1");
+  await db.execute({
+    sql: "UPDATE users SET public_profile_slug=id,profile_avatar_key=? WHERE id IN ('alice','bob')",
+    args: [`avatars/${"a".repeat(64)}/512/${"b".repeat(36)}.webp`],
+  });
+  const read = async () => {
+    const list = await ok("GET powlshaw/salon/list", { kind: "folio" }, "");
+    const detail = await ok("GET powlshaw/salon/detail", { postRef: "work:signed-folio" }, "");
+    return [list.items[0], detail];
+  };
+  const id = await seedAuthor(db, { displayName: "First", claimedByUserId: "bob" });
+  await seedWorkAuthor(db, { workId, authorId: id });
+  for (const post of await read())
+    expect(post).toMatchObject({
+      author: "First",
+      authorAvatarUrl: expect.stringContaining("/bob/"),
+    });
+  const second = await seedAuthor(db, { displayName: "Second", claimedByUserId: "alice" });
+  await seedWorkAuthor(db, { workId, authorId: second, role: "coauthor", sortOrder: 1 });
+  for (const post of await read())
+    expect(post).toMatchObject({
+      author: "First / Second",
+      authorAvatarUrl: null,
+      authors: [
+        { name: "First", profileSlug: "bob", avatarUrl: expect.stringContaining("/bob/") },
+        { name: "Second", profileSlug: "alice", avatarUrl: expect.stringContaining("/alice/") },
+      ],
+    });
+  await db.execute("UPDATE authors SET claimed_by_user_id=NULL");
+  for (const post of await read())
+    expect(post).toMatchObject({ authorAvatarUrl: null, authors: [] });
+});
+
 beforeEach(async () => {
   db = (await createP2Database()).client;
   for (const userId of ["alice", "bob"]) {

@@ -1,4 +1,5 @@
-import { ensureFace } from "../lib/local-fonts";
+import { resolveOpticalFontSize } from "@powlshaw/reader-core";
+import { ensureFace, getFontCustomScale } from "../lib/local-fonts";
 import { useEffect, useRef, useState } from "react";
 import {
   resolveReadingPaperPalette,
@@ -111,7 +112,11 @@ export function FontComparison({
                 backgroundColor: paper.sheet,
                 color: paper.ink1,
                 fontFamily: font?.cssFamily ?? defaultFamily,
-                fontSize: prefs.fontSizePx,
+                fontSize: resolveOpticalFontSize(
+                  prefs.fontSizePx,
+                  font?.opticalScale ?? 1,
+                  font ? getFontCustomScale(font.key) : 1,
+                ),
                 lineHeight: prefs.lineHeight,
                 writingMode: vertical ? "vertical-rl" : "horizontal-tb",
                 height: vertical ? prefs.fontSizePx * 15 : undefined,

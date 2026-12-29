@@ -175,3 +175,19 @@ END;
 CREATE VIEW IF NOT EXISTS removed_from_shelf AS
  SELECT target_id AS book_id FROM preferences
  WHERE scope_key='device' AND target_kind='book' AND key='shelf.removed' AND value_json='true';
+
+-- Local only. A personal shelf removal must not cascade into reading history.
+CREATE TABLE IF NOT EXISTS detached_mark_links(
+ id TEXT PRIMARY KEY REFERENCES marks(id) ON DELETE CASCADE,
+ identity TEXT NOT NULL, anchor TEXT NOT NULL, locator TEXT, quote TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS detached_by_identity ON detached_mark_links(identity);
+CREATE TABLE IF NOT EXISTS detached_bookmarks(
+ identity TEXT NOT NULL,id TEXT PRIMARY KEY,chapter_index INTEGER NOT NULL,chapter_key TEXT NOT NULL,
+ chapter_title TEXT NOT NULL,excerpt TEXT NOT NULL,created_at INTEGER NOT NULL,locator TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS detached_bookmarks_by_identity ON detached_bookmarks(identity);
+CREATE TABLE IF NOT EXISTS detached_progress(
+ identity TEXT PRIMARY KEY,current_locator TEXT,furthest_locator TEXT,completed_json TEXT NOT NULL,
+ reading_round INTEGER NOT NULL,updated_at INTEGER NOT NULL,furthest_index INTEGER,furthest_offset INTEGER
+) STRICT;

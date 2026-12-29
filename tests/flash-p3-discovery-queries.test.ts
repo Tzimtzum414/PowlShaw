@@ -192,6 +192,23 @@ describe("loadPrologueData", () => {
 });
 
 describe("loadRecentComments", () => {
+  it("keeps anonymous work comments separate from public badges", async () => {
+    const userId = await seedUser(client, { profileNickname: "读者" });
+    await client.execute({
+      sql: "UPDATE users SET public_profile_slug='public-reader',profile_avatar_key=? WHERE id=?",
+      args: [`avatars/${"a".repeat(64)}/512/${"b".repeat(36)}.webp`, userId],
+    });
+    const workId = await seedWork(client, { slug: "signed-work" });
+    await seedComment(client, { workId, userId, contentHtml: "signed" });
+    await seedComment(client, { workId, userId, isWorkAuthorAnon: 1, contentHtml: "anonymous" });
+    const items = await loadRecentComments(client);
+    expect(items.find((x) => x.excerpt === "signed")).toMatchObject({
+      authorProfileSlug: "public-reader",
+      authorAvatarUrl: expect.stringContaining("/public-reader/"),
+    });
+    expect(items.find((x) => x.excerpt === "anonymous")).not.toHaveProperty("authorProfileSlug");
+    expect(JSON.stringify(items)).not.toContain(userId);
+  });
   it("fills eight safe slots past a full invalid batch and suppresses heimu descendants", async () => {
     const workId = await seedWork(client, { slug: "home-comments" });
     const userId = await seedUser(client, { username: "private-name" });
@@ -262,7 +279,7 @@ describe("loadRecentComments", () => {
   it("uses only postscript aliases and valid published event, track and submission links", async () => {
     const userId = await seedUser(client, { username: "private-review-login" });
     await client.execute({
-      sql: "UPDATE users SET profile_nickname='昵称不能公开' WHERE id=?",
+      sql: "UPDATE users SET profile_nickname='昵称不能公开', public_profile_slug='private-review-login' WHERE id=?",
       args: [userId],
     });
     const eventId = await seedEventExtra(client, { id: "evt", slug: "edition", title: "正赛" });
@@ -272,6 +289,7 @@ describe("loadRecentComments", () => {
     const submissionId = await seedSubmission(client, { eventId, trackId, workId });
     const reviewId = await seedReview(client, {
       id: "review-id",
+      judgeDisplayName: "临时署名",
       eventId,
       trackId,
       submissionId,
@@ -292,6 +310,34 @@ describe("loadRecentComments", () => {
       href: "/reviews/edition?track=main&work=essay#review-review-id",
     });
     expect(JSON.stringify(items)).not.toMatch(/private-review-login|昵称不能公开|reviewer_user_id/);
+    expect(items?.[0]).not.toHaveProperty("authorAvatarUrl");
+    await client.execute("UPDATE reviews SET as_self=1");
+    expect((await loadRecentComments(client))[0]).toMatchObject({
+      authorProfileSlug: "private-review-login",
+    });
+    await client.execute("UPDATE reviews SET as_self=0");
+    const owner = await seedUser(client, { profileNickname: "署名作者" });
+    const pen = await seedAuthor(client, { claimedByUserId: owner, displayName: "笔名" });
+    await seedWorkAuthor(client, { workId, authorId: pen, role: "coauthor", sortOrder: 1 });
+    await client.execute({
+      sql: "UPDATE users SET public_profile_slug='signed-pen',profile_avatar_key=? WHERE id=?",
+      args: [`avatars/${"a".repeat(64)}/512/${"b".repeat(36)}.webp`, owner],
+    });
+    for (const alias of ["匿名作者", "笔名"]) {
+      await client.execute({
+        sql: "INSERT INTO review_postscripts(id,review_id,user_id,author_id,is_work_author,display_alias,content_text,created_at) VALUES(?,?,?,?,1,?,'回应',?)",
+        args: [alias, reviewId, owner, pen, alias, P2_NOW],
+      });
+    }
+    const signed = await loadRecentComments(client);
+    expect(signed.find((x) => x.authorName === "笔名")).toMatchObject({
+      authorProfileSlug: "signed-pen",
+      authorAvatarUrl: expect.stringContaining("/signed-pen/"),
+    });
+    expect(signed.find((x) => x.authorName === "匿名作者")).not.toHaveProperty("authorProfileSlug");
+    expect(JSON.stringify(signed)).not.toMatch(
+      /private-review-login|昵称不能公开|reviewer_user_id|badgeOwner/,
+    );
     await client.execute("UPDATE reviews SET body_html='<span data-heimu>剧透</span>'");
     expect(await loadRecentComments(client)).toEqual([]);
     await client.execute("UPDATE reviews SET body_html='普通'");

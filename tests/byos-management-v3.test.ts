@@ -39,8 +39,6 @@ describe("BYOS management port", () => {
   const port = compact(read("ports/client-port.ts"));
   const types = compact(read("ports/types.ts"));
   const commands = [
-    ["triggerByosSync", "byos_trigger_sync", ""],
-    ["cancelByosSync", "byos_cancel_sync", ""],
     ["syncByosBook", "byos_sync_book", "bookId"],
     ["batchUpdateByosBooks", "byos_batch_update_books", "bookIds,action"],
     ["auditByosCloud", "byos_audit_cloud", ""],
@@ -55,6 +53,17 @@ describe("BYOS management port", () => {
     expect(port.includes(call), method).toBe(true);
   });
 
+  it("maps triggerByosSync and cancelByosSync with v3.5.0 trigger/jobId payloads", () => {
+    expect(port).toContain(
+      compact(
+        'tauriInvoke("byos_trigger_sync",{trigger,automatic:trigger!=="manual",networkType:networkType()})',
+      ),
+    );
+    expect(port).toContain(
+      compact('cancelByosSync:(jobId)=>tauriInvoke("byos_cancel_sync",jobId?{jobId}:undefined)'),
+    );
+  });
+
   it("routes progress through the listener with cleanup", () => {
     const subscription = compact(`
       onByosSyncProgress: (listener) =>
@@ -67,7 +76,7 @@ describe("BYOS management port", () => {
 
   it.each([
     'triggerByosSync(trigger?: "manual" | "auto_launch" | "auto_debounced"): Promise<ByosStatus>',
-    "cancelByosSync?(): Promise<{ readonly cancelled: boolean }>",
+    "cancelByosSync(jobId?: string): Promise<ByosCancelResult>",
     `syncByosBook?(bookId: string): Promise<{
       readonly status: ByosStatus;
       readonly inventory: ByosContentInventory;
@@ -168,14 +177,14 @@ describe("cloud connection identity", () => {
     ["s3", "notr2.cloudflarestorage.com", "S3", "已配置 · S3"],
     ["s3", "r2.cloudflarestorage.com.invalid", "S3", "已配置 · S3"],
     ["s3", "https://objects.invalid", "S3", "已配置 · S3"],
-    ["onedrive", "", "OneDrive", "需更换云盘 · OneDrive"],
+    ["onedrive", "", "OneDrive", "已连接 · OneDrive"],
     [null, "", "个人云盘", "需更换云盘 · 个人云盘"],
   ] satisfies [ByosProviderKind | null, string, string, string][];
 
   it.each(cases)("identifies %s at %s", (provider, endpointLabel, name, status) => {
     const connected = { provider, endpointLabel, connected: true };
     expect(connectionName(connected)).toBe(name);
-    expect(canSync(connected)).toBe(provider !== null && provider !== "onedrive");
+    expect(canSync(connected)).toBe(provider !== null);
     expect(connectionStatus(connected)).toBe(status);
 
     const disconnected = { ...connected, connected: false };

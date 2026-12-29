@@ -1,6 +1,11 @@
 import { DisplayOptions, HudStats, type ReaderDisplay } from "./ReaderDisplay";
 import { focusModes, type ReadingFocusMode } from "./useReadingFocus";
 import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
+import {
+  formatWholeBookPercent,
+  resolveFractionToBookTarget,
+  type ReadingProgressSnapshot,
+} from "@powlshaw/reader-core";
 import { Icon } from "@/components/primitives";
 import type { ReaderViewport } from "./ReaderNavigation";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
@@ -96,15 +101,21 @@ export function bookmarkAtPosition(
   { bookmarks, book }: Pick<UnifiedReaderViewProps, "bookmarks" | "book">,
   chapterIndex: number,
   paragraphIndex: number | undefined,
+  offsetUtf16?: number,
 ) {
   // Native storage maps legacy chapter bookmarks and comic pages to paragraph zero.
   const paragraph = Math.max(0, paragraphIndex ?? 0);
-  return bookmarks.find(
-    (b) =>
-      b.bookId === book.id &&
-      b.chapterIndex === chapterIndex &&
-      (b.paragraphIndex ?? 0) === paragraph,
-  );
+  return bookmarks.find((b) => {
+    if (
+      b.bookId !== book.id ||
+      b.chapterIndex !== chapterIndex ||
+      (b.paragraphIndex ?? 0) !== paragraph
+    ) {
+      return false;
+    }
+    if (offsetUtf16 === undefined || b.offsetUtf16 === undefined) return true;
+    return Math.abs(b.offsetUtf16 - offsetUtf16) <= 12;
+  });
 }
 
 interface HudProps {
@@ -118,6 +129,7 @@ interface HudProps {
   comic: boolean;
   comicGroup?: (page: number) => readonly number[];
   overallPercent?: number;
+  progressSnapshot?: ReadingProgressSnapshot | null;
   menuOpen: boolean;
   setMenu: (open: boolean) => void;
   restMinutes: ReadingRestMinutes;
@@ -144,32 +156,61 @@ function ReaderScrubber({
   step,
   canStep,
   overallPercent,
+  progressSnapshot,
 }: Pick<
   HudProps,
-  "reader" | "ordinal" | "comic" | "comicGroup" | "jump" | "step" | "canStep" | "overallPercent"
+  | "reader"
+  | "ordinal"
+  | "comic"
+  | "comicGroup"
+  | "jump"
+  | "step"
+  | "canStep"
+  | "overallPercent"
+  | "progressSnapshot"
 >) {
   const [preview, setPreview] = useState<number | null>(null);
   const pointer = useRef<number | null>(null);
   const { chapters } = reader;
   const last = chapters.length - 1;
-  const current = Number(Math.max(0, Math.min(100, overallPercent ?? 0)).toFixed(1));
+  const current = Number(
+    Math.max(0, Math.min(100, progressSnapshot?.percent ?? overallPercent ?? 0)).toFixed(1),
+  );
   const pct = preview ?? current;
+  const useWholeBookPages = !comic && Boolean(progressSnapshot?.chapterPages.length);
+  const pageTarget = useWholeBookPages
+    ? resolveFractionToBookTarget(progressSnapshot!.chapterPages, pct / 100)
+    : null;
   const offset = (pct * chapters.length) / 100;
-  const target = comic ? Math.max(0, Math.ceil(offset) - 1) : Math.floor(offset);
-  const value = preview === null || pct === current ? ordinal : Math.min(last, target);
-  const progress = `${pct}%`;
+  const fallbackTarget = comic ? Math.max(0, Math.ceil(offset) - 1) : Math.floor(offset);
+  const value =
+    preview === null || pct === current
+      ? ordinal
+      : Math.min(last, pageTarget ? pageTarget.chapterOrdinal : fallbackTarget);
+  const progress = formatWholeBookPercent(pct);
   const chapter = chapters[value]!;
   const group = comic && comicGroup ? comicGroup(value) : [value];
   const pageLabel =
     group.length > 1
       ? `第 ${Math.min(...group) + 1}–${Math.max(...group) + 1} 页`
       : `第 ${value + 1} 页`;
+  const bookTotalLabel = progressSnapshot
+    ? progressSnapshot.isEstimated
+      ? `≈${progressSnapshot.bookTotal}`
+      : String(progressSnapshot.bookTotal)
+    : null;
   const cancel = () => {
     pointer.current = null;
     setPreview(null);
   };
   const commit = () => {
-    if (preview !== null && pct !== current) jump(chapter.index, comic ? 0 : offset - value);
+    if (preview !== null && pct !== current) {
+      if (pageTarget) {
+        jump(chapter.index, pageTarget.chapterFraction);
+      } else {
+        jump(chapter.index, comic ? 0 : Math.max(0, Math.min(1, offset - value)));
+      }
+    }
     cancel();
   };
   return (
@@ -184,7 +225,9 @@ function ReaderScrubber({
           ) : (
             <>
               <span className="ps-tabular">
-                {value + 1} / {chapters.length}
+                {pageTarget && bookTotalLabel
+                  ? `第 ${pageTarget.bookPage} / ${bookTotalLabel} 页`
+                  : `${value + 1} / ${chapters.length}`}
               </span>
               <span className="truncate">{chapter.title}</span>
             </>
@@ -349,12 +392,24 @@ export function ReaderHud(props: HudProps) {
   const isCoReading = book.origin === "coreading";
   const { display } = props;
   const { viewport, overallPercent } = props;
-  const [paragraphIndex, setParagraphIndex] = useState<number>();
+  const [bookmarkPos, setBookmarkPos] = useState<{
+    paragraphIndex?: number | undefined;
+    offsetUtf16?: number | undefined;
+  }>({});
   useLayoutEffect(() => {
     if (!reader.bookmarks.some((b) => b.chapterIndex === chapter.index)) return;
-    setParagraphIndex(viewport.current?.snapshot().paragraphIndex);
+    const snap = viewport.current?.snapshot();
+    setBookmarkPos({
+      paragraphIndex: snap?.paragraphIndex,
+      offsetUtf16: snap?.startUtf16,
+    });
   }, [viewport, reader.bookmarks, chapter.index, overallPercent]);
-  const bookmarked = !!bookmarkAtPosition(reader, chapter.index, paragraphIndex);
+  const bookmarked = !!bookmarkAtPosition(
+    reader,
+    chapter.index,
+    bookmarkPos.paragraphIndex,
+    bookmarkPos.offsetUtf16,
+  );
   const toggleLabel = book.hideAnnotations ? "显示批注" : "隐藏批注";
   const quote = excerptPrefix(
     chapter.paragraphs.find((p) => !p.hasHeimu && p.text.trim())?.text ?? "",
@@ -522,7 +577,11 @@ export function ReaderHud(props: HudProps) {
         )}
         {display.line.enabled && (
           <ReaderFilament
-            overallPercent={props.overallPercent ?? ((ordinal + 1) * 100) / chapters.length}
+            overallPercent={
+              props.progressSnapshot?.percent ??
+              props.overallPercent ??
+              ((ordinal + 1) * 100) / Math.max(1, chapters.length)
+            }
           />
         )}
       </header>

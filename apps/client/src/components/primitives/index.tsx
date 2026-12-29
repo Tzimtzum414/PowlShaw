@@ -91,6 +91,7 @@ import {
   SortAsc,
   Sparkles,
   Square,
+  Star,
   Sun,
   Tag,
   Trash2,
@@ -186,6 +187,7 @@ const ICON_REGISTRY = {
   "sort-asc": SortAsc,
   sparkles: Sparkles,
   square: Square,
+  star: Star,
   sun: Sun,
   tag: Tag,
   trash: Trash2,
@@ -285,6 +287,17 @@ export function BrandMark({
   );
 }
 
+function sizedAvatarSrc(raw: string, size: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const target = size <= 48 ? 96 : size <= 96 ? 192 : 512;
+  if (target === 512) return trimmed;
+  return trimmed.replace(
+    /(\/api\/media\/avatars\/[^/?#]+\/[a-f0-9]{64})-512\.webp$/i,
+    `$1-${target}.webp`,
+  );
+}
+
 /** D80 Privileged Moon-Window Double-Ring Circular Avatar */
 export function MoonWindowAvatar({
   src,
@@ -303,10 +316,37 @@ export function MoonWindowAvatar({
   const displayName = name.trim();
   const isGuest = guest ?? /^(?:破|破晓|未登录|游客|访客|guest)$/i.test(displayName);
   const initial = isGuest ? undefined : Array.from(displayName)[0]?.toUpperCase();
+  const originalSrc = src?.trim() ?? "";
+  const preferredSrc = originalSrc ? sizedAvatarSrc(originalSrc, size) : "";
+  const [fallbackToOriginal, setFallbackToOriginal] = useState(false);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [retryEpoch, setRetryEpoch] = useState(0);
+
+  useEffect(() => {
+    setFallbackToOriginal(false);
+    setFailedSrc(null);
+  }, [originalSrc, size]);
+
+  useEffect(() => {
+    if (!failedSrc || typeof window === "undefined") return;
+    const onOnline = () => {
+      setFailedSrc(null);
+      setFallbackToOriginal(false);
+      setRetryEpoch((n) => n + 1);
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [failedSrc]);
+
+  const activeSrc =
+    preferredSrc && !fallbackToOriginal && preferredSrc !== originalSrc
+      ? preferredSrc
+      : originalSrc;
+  const ringPadding = size < 28 ? "p-[1.5px]" : "p-[2px]";
+
   return (
     <span
-      className={`relative inline-flex shrink-0 items-center justify-center rounded-full p-[2px] ${className}`}
+      className={`relative inline-flex shrink-0 items-center justify-center rounded-full ${ringPadding} ${className}`}
       style={{
         width: size,
         height: size,
@@ -321,11 +361,17 @@ export function MoonWindowAvatar({
           backgroundColor: "var(--bg-whisper)",
         }}
       >
-        {src?.trim() && src !== failedSrc ? (
+        {activeSrc && activeSrc !== failedSrc ? (
           <img
-            key={src}
-            src={src}
-            onError={() => setFailedSrc(src)}
+            key={`${activeSrc}#${retryEpoch}`}
+            src={activeSrc}
+            onError={() => {
+              if (!fallbackToOriginal && preferredSrc && preferredSrc !== originalSrc) {
+                setFallbackToOriginal(true);
+              } else {
+                setFailedSrc(activeSrc);
+              }
+            }}
             alt={name}
             className="h-full w-full object-cover"
             loading="lazy"
@@ -333,7 +379,7 @@ export function MoonWindowAvatar({
         ) : initial ? (
           <span
             className="ps-display-title select-none text-[var(--ink-primary)]"
-            style={{ fontSize: Math.max(12, Math.round(size * 0.38)) }}
+            style={{ fontSize: Math.max(11, Math.round(size * 0.4)) }}
           >
             {initial}
           </span>

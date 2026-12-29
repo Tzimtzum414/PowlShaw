@@ -692,6 +692,15 @@ function Backup({
   );
 }
 
+function totalUsage(storage: Dashboard["storage"]) {
+  return (
+    storage.totalDiskBytes ??
+    storage.localBooksBytes +
+      storage.coReadingCacheBytes +
+      storage.coverThumbnailsBytes +
+      storage.ftsIndexBytes
+  );
+}
 function Storage({
   storage,
   watchRoots,
@@ -703,41 +712,101 @@ function Storage({
   "storage" | "watchRoots" | "onAddWatchRoot" | "onRemoveWatchRoot" | "onClearCache"
 >) {
   const { run, status, busy } = useProfileAction();
+  const groups = [
+    [
+      "书籍与个人数据（绝不自动删）",
+      [
+        ["本地电子书", storage.localBooksBytes],
+        ["共读离线正文", storage.coReadingCacheBytes],
+        ["笔记与数据库", storage.notesAndDbBytes],
+        ["导入的字体", storage.importedFontsBytes],
+      ],
+    ],
+    [
+      "可清理缓存",
+      [
+        ["封面缩略图", storage.coverThumbnailsBytes],
+        ["社区与共读列表", storage.netCacheBytes],
+        ["临时文件与分享缓存", storage.tempFilesBytes],
+        ["旧安装包", storage.oldInstallersBytes],
+      ],
+    ],
+    [
+      "其他",
+      [
+        ["未完成下载", storage.incompleteTransfersBytes],
+        ["全文索引", storage.ftsIndexBytes],
+      ],
+    ],
+  ] as const;
+  function clean(transfers: boolean) {
+    void run(
+      "正在清理…",
+      (usage) => ({
+        state: "success",
+        message:
+          usage.freedBytes == null
+            ? "清理完成，书籍和笔记均已保留。"
+            : "已释放 " + formatBytes(usage.freedBytes) + "，书籍和笔记均已保留。",
+      }),
+      "清理失败，请重试。",
+      () => onClearCache(transfers),
+    );
+  }
   return (
     <div className="profile-stack">
-      <dl className="border-y border-[var(--border-hair)]">
-        {(
-          [
-            ["本地电子书", storage.localBooksBytes],
-            ["共读离线正文", storage.coReadingCacheBytes],
-            ["封面缩略图", storage.coverThumbnailsBytes],
-            ["全文索引缓存", storage.ftsIndexBytes],
-          ] as const
-        ).map(([label, bytes]) => (
-          <div
-            className="flex min-h-12 items-center justify-between gap-2 border-t border-[var(--border-hair)] py-1.5 first:border-t-0"
-            key={label}
-          >
-            <dt>{label}</dt>
-            <dd className="tabular-nums">{formatBytes(bytes)}</dd>
-          </div>
-        ))}
-      </dl>
-      <button
-        className="profile-button"
-        disabled={busy}
-        onClick={() =>
-          void run(
-            "正在清理…",
-            "临时缓存已清理，书籍和笔记均已保留。",
-            "清理失败，请重试。",
-            onClearCache,
-          )
-        }
-      >
-        清理临时缓存
-      </button>
+      <div className="ps-storage-summary">
+        <div>
+          <p className="profile-hint">总磁盘占用</p>
+          <strong>{formatBytes(totalUsage(storage))}</strong>
+        </div>
+        <div>
+          <p className="profile-hint">可安全清理</p>
+          <strong>
+            {storage.safeCleanableBytes == null
+              ? "未统计"
+              : formatBytes(storage.safeCleanableBytes)}
+          </strong>
+        </div>
+        <button
+          className="profile-button"
+          data-tone="accent"
+          disabled={busy || storage.safeCleanableBytes === 0}
+          onClick={() => clean(false)}
+        >
+          清理缓存
+        </button>
+      </div>
       {status}
+      {groups.map(([title, items]) => (
+        <SettingsGroup key={title} title={title}>
+          <dl>
+            {items.map(([label, bytes]) => (
+              <div
+                className="flex min-h-12 items-center justify-between gap-2 border-t border-[var(--border-hair)] py-1.5 first:border-t-0"
+                key={label}
+              >
+                <dt>{label}</dt>
+                <dd className="tabular-nums">{bytes == null ? "未统计" : formatBytes(bytes)}</dd>
+              </div>
+            ))}
+          </dl>
+          {title === "其他" && (
+            <>
+              <p className="profile-hint">
+                仅清理至少 7 天未更新的下载。同步期间保留断点。此操作也会清理可安全清理的缓存。
+              </p>
+              <button
+                className="profile-link min-h-[44px]"
+                disabled={busy || !storage.incompleteTransfersBytes}
+                onClick={() => clean(true)}
+              >
+                清理过期的未完成下载
+              </button>
+            </>
+          )}
+        </SettingsGroup>
+      ))}
       {nativePlatform() === "desktop" && (
         <>
           <div className="flex items-center justify-between gap-3">
@@ -1415,12 +1484,7 @@ function SettingsIndex({
   const titles = settingsTitles();
   const platform = nativePlatform();
   const release = newRelease(updateInfo, updateIgnoredVersion);
-  const used =
-    storage.localBooksBytes +
-    storage.coReadingCacheBytes +
-    storage.ftsIndexBytes +
-    storage.coverThumbnailsBytes;
-
+  const used = totalUsage(storage);
   return (
     <div className="profile-stack">
       <SettingsGroup title="备份与存储">

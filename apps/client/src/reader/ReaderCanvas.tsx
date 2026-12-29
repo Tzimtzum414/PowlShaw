@@ -1,8 +1,10 @@
 import type { ReaderDisplay } from "./ReaderDisplay";
 import { ReaderFilament } from "./ReaderHud";
 import { typographyVars } from "../lib/typography";
-import { formatFolio, pageNumbers } from "./book-pages";
+import { buildProgressSnapshot, formatFolio, pageNumbers } from "./book-pages";
 import { readingPercent } from "./reading-progress";
+import { getFontCustomScale } from "../lib/local-fonts";
+import { resolveOpticalFontSize, type ReadingProgressSnapshot } from "@powlshaw/reader-core";
 import {
   Fragment,
   memo,
@@ -68,6 +70,7 @@ type CanvasProps = {
   hudVisible: boolean;
   obstructed: boolean;
   onProgress?: ((percent: number) => void) | undefined;
+  onProgressSnapshot?: ((snapshot: ReadingProgressSnapshot | null) => void) | undefined;
   viewport: Ref<ReaderViewport>;
   onPositionChange: () => void;
   onPrefetch: (delta: -1 | 1) => boolean | Promise<boolean>;
@@ -458,7 +461,11 @@ function RunningHeader({
   atChapterEnd,
   showFinis,
   onProgress,
-}: Pick<CanvasProps, "display" | "reader" | "ordinal" | "chapter" | "hudVisible" | "onProgress"> &
+  onProgressSnapshot,
+}: Pick<
+  CanvasProps,
+  "display" | "reader" | "ordinal" | "chapter" | "hudVisible" | "onProgress" | "onProgressSnapshot"
+> &
   Pick<
     ReturnType<typeof useReaderLayout>,
     "frame" | "paged" | "vertical" | "layout" | "atChapterEnd"
@@ -496,16 +503,41 @@ function RunningHeader({
   const pages =
     layout.bookPages &&
     pageNumbers(layout.bookPages, layout.page, layout.spread, paged ? undefined : scrolled);
-  const fraction = paged ? layout.page / layout.total : scrolled;
-  const overallPercent = readingPercent(
-    ordinal,
-    reader.chapters.length,
-    fraction,
-    reader.book.isFinished && atChapterEnd && ordinal === reader.chapters.length - 1,
+  const snapshot = useMemo(
+    () =>
+      layout.bookPages
+        ? buildProgressSnapshot(
+            layout.bookPages,
+            ordinal,
+            layout.page,
+            layout.spread,
+            paged ? undefined : scrolled,
+            reader.book.isFinished,
+          )
+        : null,
+    [
+      layout.bookPages,
+      ordinal,
+      layout.page,
+      layout.spread,
+      paged,
+      scrolled,
+      reader.book.isFinished,
+    ],
   );
+  const fraction = paged ? layout.page / Math.max(1, layout.total) : scrolled;
+  const overallPercent =
+    snapshot?.percent ??
+    readingPercent(
+      ordinal,
+      reader.chapters.length,
+      fraction,
+      reader.book.isFinished && atChapterEnd && ordinal === reader.chapters.length - 1,
+    );
   useLayoutEffect(() => {
+    onProgressSnapshot?.(snapshot);
     if (hudVisible) onProgress?.(overallPercent);
-  }, [onProgress, hudVisible, overallPercent]);
+  }, [onProgress, onProgressSnapshot, hudVisible, overallPercent, snapshot]);
   return (
     <>
       {display.line.enabled && !hudVisible && (
@@ -516,7 +548,11 @@ function RunningHeader({
           className="reader-running reader-folio ps-ui-label ps-tabular"
           aria-hidden={hudVisible}
         >
-          {formatFolio(display.folioMode, pages, paged ? undefined : overallPercent)}
+          {formatFolio(
+            display.folioMode,
+            pages,
+            display.folioMode === "chapter" && !paged ? scrolled * 100 : undefined,
+          )}
         </div>
       )}
       {display.showHeader && (
@@ -529,9 +565,13 @@ function RunningHeader({
 }
 
 export function ReaderCanvas(props: CanvasProps) {
-  const { reader, chapterState = "ready", ordinal, onRetryChapter, onNext } = props;
+  const { reader, chapterState = "ready", ordinal, onRetryChapter, onNext, activeFont } = props;
   const { prefs, chapters } = reader;
-  const fontSize = prefs.fontSizePx;
+  const fontSize = resolveOpticalFontSize(
+    prefs.fontSizePx,
+    activeFont.opticalScale,
+    getFontCustomScale(activeFont.key),
+  );
   // Mount frame observers and the viewport handle only when the chapter has a track.
   if (chapterState === "ready") return <ReadyReaderCanvas {...props} fontSize={fontSize} />;
 
@@ -581,6 +621,7 @@ function ReadyReaderCanvas({
   hudVisible,
   obstructed,
   onProgress,
+  onProgressSnapshot,
   onSelect,
   onImage,
   onDiscuss,
@@ -604,11 +645,11 @@ function ReadyReaderCanvas({
     () => publisherPresentation(chapter, mode, reader.publisherEdits),
     [chapter, mode, reader.publisherEdits],
   );
-  const blocks = useMemo(
-    () => (mode === "uniform" ? uniformSemantics(chapter) : presentation?.paragraphs),
-    [chapter, mode, presentation],
-  );
   const canvas = presentation?.canvas;
+  const blocks = useMemo(
+    () => (mode === "uniform" && !canvas ? uniformSemantics(chapter) : presentation?.paragraphs),
+    [chapter, mode, presentation, canvas],
+  );
   const bodyFont = (chapter.publisher ? mode === "preserve" : prefs.usePublisherStyles)
     ? "var(--font-body-serif)"
     : activeFont.cssFamily;
@@ -818,6 +859,7 @@ function ReadyReaderCanvas({
         reader={reader}
         hudVisible={hudVisible}
         onProgress={onProgress}
+        onProgressSnapshot={onProgressSnapshot}
       />
       <div
         ref={frame}

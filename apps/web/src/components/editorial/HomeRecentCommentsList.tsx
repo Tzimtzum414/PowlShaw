@@ -1,5 +1,7 @@
 "use client";
 
+import { Avatar } from "@/components/primitives/Avatar";
+
 import { useState } from "react";
 import Link from "@/components/primitives/IntentLink";
 import type { HomeRecentCommentDto } from "@powlshaw/contracts";
@@ -59,6 +61,13 @@ export function HomeRecentCommentsList({
               <Link href={item.href} className="ps-home-comment-link">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
+                    {item.authorProfileSlug ? (
+                      <Avatar
+                        nickname={item.authorName}
+                        avatarUrl={item.authorAvatarUrl}
+                        size={24}
+                      />
+                    ) : null}
                     <span className="truncate font-[family-name:var(--font-ui)] text-[12.5px] font-medium text-[var(--ink-primary)]">
                       {item.authorName}
                     </span>

@@ -24,6 +24,7 @@ export function useReaderDisplay(chrome: ReaderChrome) {
   }, [savedFolio, folioMode, setFolioMode]);
   const time = useFlag("time", false);
   const line = useFlag("line", false);
+  const quickHighlight = useFlag("quick_highlight", false);
   const [zone, setZone] = useLocalChoice(
     "ps_v3_reader_zone",
     ["narrow", "normal", "wide"] as const,
@@ -38,6 +39,7 @@ export function useReaderDisplay(chrome: ReaderChrome) {
     setFolioMode,
     time,
     line,
+    quickHighlight,
     zone,
     setZone,
     chrome,
@@ -94,6 +96,11 @@ export function DisplayOptions({ display }: { display: ReaderDisplay }) {
         label="进度细线"
         checked={display.line.enabled}
         onCheckedChange={display.line.set}
+      />
+      <WarmSwitch
+        label="快速划线（选字后立即按上次样式落笔）"
+        checked={display.quickHighlight.enabled}
+        onCheckedChange={display.quickHighlight.set}
       />
       <WarmSwitch
         label={chrome.fullscreen ? "全屏阅读" : "隐藏状态栏"}

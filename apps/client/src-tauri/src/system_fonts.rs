@@ -5,6 +5,13 @@ use serde_json::{Value, json};
 pub fn list() -> Result<Value> {
     #[cfg(desktop)]
     {
+        #[cfg(windows)]
+        {
+            let faces = windows_faces();
+            if !faces.is_empty() {
+                return Ok(Value::Array(faces));
+            }
+        }
         let mut names = Vec::new();
         platform::enumerate(&mut names)?;
         names.sort_unstable();
@@ -368,6 +375,236 @@ mod platform {
     }
 }
 
+fn face_info(face: &ttf_parser::Face<'_>) -> Option<Value> {
+    let name = |id| {
+        face.names()
+            .into_iter()
+            .filter(|n| n.name_id == id)
+            .filter_map(|n| {
+                Some((
+                    match n.language_id {
+                        0x804 => 0,
+                        0x409 => 1,
+                        _ => 2,
+                    },
+                    n.to_string()?,
+                ))
+            })
+            .filter(|(_, n)| {
+                !n.trim().is_empty()
+                    && n.len() <= 512
+                    && !n
+                        .chars()
+                        .any(|c| c.is_control() || "/\\:;{}<>\"".contains(c))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, n)| n)
+    };
+    let family = name(16).or_else(|| name(1))?;
+    let style = name(17)
+        .or_else(|| name(2))
+        .unwrap_or_else(|| "Regular".into());
+    let full = name(4).unwrap_or_else(|| format!("{family} {style}"));
+    let ps = name(6).unwrap_or_else(|| full.clone());
+    let weight = face.weight().to_number().clamp(1, 1000);
+    let width = face.width().to_number();
+    let stretch = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0]
+        [usize::from(width.clamp(1, 9) - 1)];
+    let axis = face
+        .variation_axes()
+        .into_iter()
+        .find(|a| a.tag == ttf_parser::Tag::from_bytes(b"wght"));
+    let (min, max) = axis
+        .map(|a| {
+            (
+                (a.min_value as u16).clamp(1, 1000),
+                (a.max_value as u16).clamp(1, 1000),
+            )
+        })
+        .unwrap_or((weight, weight));
+    Some(
+        json!({"family":family,"fullName":full,"postscriptName":ps,"style":style,"subfamily":style,
+        "weight":weight,"width":width,"stretch":stretch,"italic":face.is_italic()||face.is_oblique(),
+        "isVariable":face.is_variable(),"weightMin":min,"weightMax":max}),
+    )
+}
+
+pub(crate) fn faces(bytes: &[u8]) -> Vec<Value> {
+    if bytes.starts_with(b"wOFF") || bytes.starts_with(b"wOF2") {
+        return webfont(bytes).into_iter().collect();
+    }
+    (0..ttf_parser::fonts_in_collection(bytes).unwrap_or(1).min(512))
+        .filter_map(|i| {
+            let mut info = face_info(&ttf_parser::Face::parse(bytes, i).ok()?)?;
+            info["faceIndex"] = json!(i);
+            Some(info)
+        })
+        .collect()
+}
+
+// Only name, metrics and axes are needed. Skip transformed glyph tables.
+fn webfont(data: &[u8]) -> Option<Value> {
+    use std::io::Read;
+    let word = |i| Some(u32::from_be_bytes(data.get(i..i + 4)?.try_into().ok()?) as usize);
+    let count = u16::from_be_bytes(data.get(12..14)?.try_into().ok()?) as usize;
+    if count > 128 || word(16)? > 64 << 20 {
+        return None;
+    }
+    let mut tables = std::collections::HashMap::<[u8; 4], Vec<u8>>::new();
+    let wanted = |tag: &[u8; 4]| {
+        matches!(
+            tag,
+            b"head" | b"hhea" | b"maxp" | b"name" | b"OS/2" | b"fvar" | b"post"
+        )
+    };
+    if data.starts_with(b"wOFF") {
+        for i in (44..).step_by(20).take(count) {
+            let tag = data.get(i..i + 4)?.try_into().ok()?;
+            if !wanted(&tag) {
+                continue;
+            }
+            let (start, len, size) = (word(i + 4)?, word(i + 8)?, word(i + 12)?);
+            if size > 4 << 20 || len > size || tables.contains_key(&tag) {
+                return None;
+            }
+            let raw = data.get(start..start.checked_add(len)?)?;
+            let mut bytes = Vec::new();
+            if len == size {
+                bytes.extend_from_slice(raw)
+            } else {
+                flate2::read::ZlibDecoder::new(raw)
+                    .take(size as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+            }
+            if bytes.len() != size {
+                return None;
+            }
+            tables.insert(tag, bytes);
+        }
+    } else {
+        fn length(input: &mut &[u8]) -> Option<usize> {
+            let mut value = 0usize;
+            for _ in 0..5 {
+                let (&b, rest) = input.split_first()?;
+                *input = rest;
+                value = value.checked_mul(128)?.checked_add(usize::from(b & 127))?;
+                if b < 128 {
+                    return Some(value);
+                }
+            }
+            None
+        }
+        let mut input = data.get(48..)?;
+        let mut offsets = Vec::new();
+        let mut total = 0usize;
+        for _ in 0..count {
+            let (&flags, rest) = input.split_first()?;
+            input = rest;
+            let tag = match flags & 63 {
+                1 => *b"head",
+                2 => *b"hhea",
+                3 => *b"hmtx",
+                4 => *b"maxp",
+                5 => *b"name",
+                6 => *b"OS/2",
+                7 => *b"post",
+                10 => *b"glyf",
+                11 => *b"loca",
+                47 => *b"fvar",
+                63 => {
+                    let t = input.get(..4)?.try_into().ok()?;
+                    input = &input[4..];
+                    t
+                }
+                _ => *b"----",
+            };
+            let mut len = length(&mut input)?;
+            if matches!(&tag, b"glyf" | b"loca") == (flags >> 6 == 0) {
+                len = length(&mut input)?;
+            }
+            let end = total.checked_add(len)?;
+            if end > 64 << 20 {
+                return None;
+            }
+            if wanted(&tag) {
+                offsets.push((tag, total..end));
+            }
+            total = end;
+        }
+        let mut decoded = Vec::new();
+        brotli::Decompressor::new(input.get(..word(20)?)?, 4096)
+            .take(total as u64 + 1)
+            .read_to_end(&mut decoded)
+            .ok()?;
+        if decoded.len() != total {
+            return None;
+        }
+        for (tag, range) in offsets {
+            tables.insert(tag, decoded[range].to_vec());
+        }
+    }
+    let get = |tag: &[u8; 4]| tables.get(tag).map(Vec::as_slice);
+    face_info(
+        &ttf_parser::Face::from_raw_tables(ttf_parser::RawFaceTables {
+            head: get(b"head")?,
+            hhea: get(b"hhea")?,
+            maxp: get(b"maxp")?,
+            name: get(b"name"),
+            os2: get(b"OS/2"),
+            fvar: get(b"fvar"),
+            post: get(b"post"),
+            ..Default::default()
+        })
+        .ok()?,
+    )
+}
+#[cfg(windows)]
+fn windows_faces() -> Vec<Value> {
+    use std::{env, fs, path::PathBuf};
+    let mut faces_by_name = std::collections::BTreeMap::new();
+    for (base, folder) in [
+        ("WINDIR", "Fonts"),
+        ("LOCALAPPDATA", "Microsoft/Windows/Fonts"),
+    ] {
+        let Some(root) = env::var_os(base) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(PathBuf::from(root).join(folder)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if faces_by_name.len() >= 20000 {
+                break;
+            }
+            let path = entry.path();
+            if !path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "otf" | "ttf" | "ttc" | "otc"
+                )
+            }) || !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 128 << 20)
+            {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(path) {
+                for face in faces(&bytes) {
+                    faces_by_name.insert(
+                        (
+                            face["family"].to_string(),
+                            face["postscriptName"].to_string(),
+                        ),
+                        face,
+                    );
+                }
+            }
+        }
+    }
+    faces_by_name.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,11 +654,12 @@ mod tests {
     }
     #[cfg(target_os = "windows")]
     #[test]
-    fn gdi_returns_only_metadata() -> Result<()> {
+    fn windows_returns_only_metadata() -> Result<()> {
         let result = list()?;
         let faces = result.as_array().unwrap();
         assert!(!faces.is_empty());
-        assert!(faces.iter().all(|f| f.as_object().unwrap().len() == 5
+        assert!(faces.iter().all(|f| f.get("path").is_none()
+            && f["weight"].is_number()
             && f["family"].is_string()
             && f["postscriptName"].as_str().is_some_and(|s| !s.is_empty())));
         Ok(())

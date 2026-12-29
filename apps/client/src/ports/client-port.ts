@@ -39,6 +39,15 @@ import type {
   BookTypographyOverride,
   BookTypographyPatch,
   ByosActiveSyncState,
+  ByosDiagnosis,
+  ByosQuota,
+  DriveProvider,
+  PendingDriveCallback,
+  ByosPolicyPatch,
+  DriveFinishInput,
+  ByosCancelResult,
+  NotesSnapshot,
+  NotesSnapshotResult,
   ByosCloudAudit,
   ByosGdriveAuthStart,
   ByosHistoryResult,
@@ -545,26 +554,29 @@ export interface ClientPort {
   getByosSyncState?(): Promise<ByosActiveSyncState>;
   getByosNetworkPrefs?(): Promise<ByosNetworkPrefs>;
   saveByosNetworkPrefs?(prefs: ByosNetworkPrefs): Promise<ByosNetworkPrefs>;
-  updateByosPolicy(
-    policy: ByosSyncPolicy & { readonly autoSyncOnLaunch?: boolean },
-  ): Promise<ByosStatus>;
+  updateByosPolicy(policy: ByosPolicyPatch): Promise<ByosStatus>;
   listByosContent(): Promise<ByosContentInventory>;
   deleteByosCloudBook(bookId: string): Promise<ByosContentInventory>;
   byosGdriveStartAuth(): Promise<ByosGdriveAuthStart>;
   startGoogleDriveAuth(): Promise<ByosGdriveAuthStart>;
   byosGdriveCancelAuth(nonce: string): Promise<void>;
-  byosGdriveTakePendingCallback(): Promise<{ url: string | null }>;
-  finishGoogleDriveAuth(input: {
-    code: string;
-    nonce: string;
-    syncBookFiles?: boolean;
-    autoSyncOnLaunch?: boolean;
-  }): Promise<ByosStatus>;
+  byosGdriveTakePendingCallback(): Promise<PendingDriveCallback>;
+  finishGoogleDriveAuth(input: DriveFinishInput): Promise<ByosStatus>;
+  startOneDriveAuth(): Promise<ByosGdriveAuthStart>;
+  finishOneDriveAuth(input: DriveFinishInput): Promise<ByosStatus>;
+  cancelOneDriveAuth(nonce: string): Promise<void>;
+  clearByosHistory(options: {
+    clearHistory: boolean;
+    clearAudit: boolean;
+  }): Promise<ByosHistoryResult>;
+  getByosCloudQuota(): Promise<ByosQuota>;
+  byosNetworkChanged(): Promise<{ rebuilt: true }>;
+  diagnoseByosNetwork(provider: DriveProvider): Promise<ByosDiagnosis>;
   takePendingOAuthUrl(): Promise<string | null>;
   configureByos(input: ByosSyncConfigInput): Promise<ByosStatus>;
   testByosConnection(input: ByosSyncConfigInput): Promise<ByosConnectionTestResult>;
   triggerByosSync(trigger?: "manual" | "auto_launch" | "auto_debounced"): Promise<ByosStatus>;
-  cancelByosSync?(): Promise<{ readonly cancelled: boolean }>;
+  cancelByosSync(jobId?: string): Promise<ByosCancelResult>;
   syncByosBook?(bookId: string): Promise<{
     readonly status: ByosStatus;
     readonly inventory: ByosContentInventory;
@@ -594,7 +606,8 @@ export interface ClientPort {
   exportNotes(markdown: string): Promise<NotesExportResult>;
   exportNotesMarkdown(markdown: string): Promise<NotesExportResult>;
   getStorageUsage(): Promise<StorageUsageBreakdown>;
-  clearCache(): Promise<StorageUsageBreakdown>;
+  clearCache(clearIncompleteTransfers?: boolean): Promise<StorageUsageBreakdown>;
+  exportNotesSnapshot?(snapshot: NotesSnapshot): Promise<NotesSnapshotResult>;
   getAppLockConfig(): Promise<AppLockConfig>;
   saveAppLockConfig(config: AppLockConfig, newPin?: string): Promise<AppLockConfig>;
   verifyAppLockPin(pin: string): Promise<boolean>;
@@ -620,7 +633,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.4.0";
+const CURRENT_APP_VERSION = "3.5.0";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -1134,6 +1147,11 @@ export function normalizeRemoveResult(
     removedBookIds,
     releasedBookIds,
     failedBookIds,
+    ...(Array.isArray(result.cloudDeletePendingBookIds) && {
+      cloudDeletePendingBookIds: uniqueBookIds(result.cloudDeletePendingBookIds).filter((id) =>
+        removedBookIds.includes(id),
+      ),
+    }),
     ...(failedDetails && { failedDetails }),
     ...(diskFileResults && { diskFileResults }),
     partial: result.partial === true || failedBookIds.length > 0,
@@ -1475,6 +1493,31 @@ function previewOrigin(input: string | null): ApiOriginInfo {
   return { origin, defaultOrigin: DEFAULT_API_ORIGIN, isCustom: origin !== DEFAULT_API_ORIGIN };
 }
 
+export function networkConnection() {
+  return typeof navigator === "undefined"
+    ? undefined
+    : (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection;
+}
+function networkType() {
+  return networkConnection()?.type?.toLowerCase() || "unknown";
+}
+
+export function validProxyUrl(raw: string) {
+  const url = raw.trim();
+  if (
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw) ||
+    [...url].length > 512 ||
+    !/^(https?|socks5h?):\/\/[^\s\\/@?#]+\/?$/i.test(url) ||
+    /:\/?$/.test(url)
+  )
+    return false;
+  try {
+    const parsed = new URL(url);
+    return !!parsed.hostname && parsed.port !== "0";
+  } catch {
+    return false;
+  }
+}
 function normalizeByosNetworkPrefs(
   prefs: ByosNetworkPrefs | null,
   action: "read" | "write" = "read",
@@ -1489,20 +1532,37 @@ function normalizeByosNetworkPrefs(
   if (proxyMode === "custom") {
     const raw = typeof prefs?.proxyUrl === "string" ? prefs.proxyUrl : "";
     const url = raw.trim();
-    // Check the original input before trimming can hide control characters.
-    if (
-      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw) ||
-      /[\s\\]/.test(url) ||
-      !/^https?:\/\/[^/?#]/i.test(url) ||
-      !URL.canParse(url)
-    ) {
+    if (!validProxyUrl(raw)) {
       if (action === "write") throw new Error("请输入有效的代理地址");
       proxyMode = "system";
     } else {
       proxyUrl = url;
     }
   }
-  return { proxyMode, proxyUrl, weakNetworkMode: prefs?.weakNetworkMode === true };
+  function route(mode: ByosNetworkPrefs["apiProxyMode"], url: string | null | undefined) {
+    if (!mode || mode === "inherit") return { proxyMode: "inherit" as const, proxyUrl: null };
+    return normalizeByosNetworkPrefs(
+      { proxyMode: mode, proxyUrl: url ?? null, weakNetworkMode: false },
+      action,
+    );
+  }
+  const base = { proxyMode, proxyUrl, weakNetworkMode: prefs?.weakNetworkMode === true };
+  if (
+    !prefs ||
+    typeof prefs !== "object" ||
+    !("mobileDataOriginals" in prefs || "apiProxyMode" in prefs || "updaterProxyMode" in prefs)
+  )
+    return base;
+  const api = route(prefs.apiProxyMode, prefs.apiProxyUrl),
+    updater = route(prefs.updaterProxyMode, prefs.updaterProxyUrl);
+  return {
+    ...base,
+    mobileDataOriginals: prefs.mobileDataOriginals === true,
+    apiProxyMode: api.proxyMode,
+    apiProxyUrl: api.proxyUrl ?? null,
+    updaterProxyMode: updater.proxyMode,
+    updaterProxyUrl: updater.proxyUrl ?? null,
+  };
 }
 
 function previewUpdatePrefs(patch: Partial<AppUpdatePrefs> = {}): AppUpdatePrefs {
@@ -1586,6 +1646,9 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
           storageMode: b.storageMode,
           includeOriginal,
           remoteStored: false,
+          cloudAvailable: false,
+          cloudDeleted: false,
+          deletePending: false,
           state:
             policy.syncBookFiles && includeOriginal
               ? ("pending_upload" as const)
@@ -1846,6 +1909,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       lsSetStrict("books", books);
     },
     async removeBooks(bookIds, options) {
+      if (options?.deleteCloudCopy) throw new Error("请在客户端中删除云端原书");
       const books = lsGet<ShelfBook[]>("books", []);
       const release = options?.mode === "release_copy";
       const requested = uniqueBookIds(bookIds);
@@ -1867,11 +1931,20 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
         lsSetStrict("books", updated);
       } else {
         // Keep notes and detach them atomically with their shelf entries.
-        const marks = lsGet<ReaderHighlightMark[]>("marks", []).map((m) =>
-          m.bookId && idSet.has(m.bookId)
-            ? { ...m, bookId: null, anchorState: "detached" as const, originLabel: m.bookTitle }
-            : m,
+        const purge = new Set(
+          books
+            .filter(
+              (book) => book.origin === "local" && idSet.has(book.id) && options?.purgeReadingData,
+            )
+            .map((book) => book.id),
         );
+        const marks = lsGet<ReaderHighlightMark[]>("marks", [])
+          .filter((m) => !m.bookId || !purge.has(m.bookId))
+          .map((m) =>
+            m.bookId && idSet.has(m.bookId)
+              ? { ...m, bookId: null, anchorState: "detached" as const, originLabel: m.bookTitle }
+              : m,
+          );
         const kept = books.filter((book) => !idSet.has(book.id));
         lsSetPairStrict("marks", marks, "books", kept);
       }
@@ -2514,8 +2587,13 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
         days,
       };
     },
-    async updateByosPolicy({ autoSyncOnLaunch: launch, ...next }) {
-      policy = next;
+    async updateByosPolicy({ autoSyncOnLaunch: launch, restoreBookId, ...next }) {
+      policy = { ...policy, ...next };
+      if (restoreBookId)
+        policy = {
+          ...policy,
+          excludedBookIds: policy.excludedBookIds.filter((id) => id !== restoreBookId),
+        };
       autoSyncOnLaunch = launch ?? autoSyncOnLaunch;
       return previewByosStatus();
     },
@@ -2537,6 +2615,13 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     },
     byosGdriveStartAuth: nativeOnly,
     startGoogleDriveAuth: nativeOnly,
+    startOneDriveAuth: nativeOnly,
+    finishOneDriveAuth: nativeOnly,
+    cancelOneDriveAuth: nativeOnly,
+    byosNetworkChanged: nativeOnly,
+    diagnoseByosNetwork: nativeOnly,
+    getByosCloudQuota: nativeOnly,
+    clearByosHistory: nativeOnly,
     async byosGdriveCancelAuth() {},
     async byosGdriveTakePendingCallback() {
       return { url: null };
@@ -2548,7 +2633,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     configureByos: nativeOnly,
     triggerByosSync: previewByosStatus,
     async cancelByosSync() {
-      return { cancelled: false };
+      return { cancelled: false, state: "already_finished" };
     },
     async syncByosBook() {
       return { status: await previewByosStatus(), inventory: previewInventory() };
@@ -2596,7 +2681,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     async getStorageUsage() {
       const books = lsGet<ShelfBook[]>("books", []);
       const localBooksBytes = books
-        .filter((b) => b.origin === "local")
+        .filter((b) => b.origin === "local" && !b.localFileReleased)
         .reduce((s, b) => s + b.fileSizeBytes, 0);
       return {
         localBooksBytes,
@@ -3152,8 +3237,8 @@ function createTauriClientAdapter(): ClientPort {
     const result = await tauriInvoke("backup_export_local", { includeOriginals });
     return normalizeLocalBackupExport(result);
   };
-  const byosGdriveTakePendingCallback = async (): Promise<{ url: string | null }> =>
-    (await tauriInvoke("byos_gdrive_take_pending_callback")) as { url: string | null };
+  const byosGdriveTakePendingCallback = (): Promise<PendingDriveCallback> =>
+    tauriInvoke("byos_gdrive_take_pending_callback");
   let account: string | null = null;
   let authRevision = 0;
   let sessionRequest: Promise<UserSession | null> | null = null;
@@ -3306,8 +3391,20 @@ function createTauriClientAdapter(): ClientPort {
       }),
     clearShareCacheForBook: (bookKey, scopeKey) =>
       tauriInvoke<void>("media_clear_share_cache", { bookKey, ...(scopeKey ? { scopeKey } : {}) }),
-    listSystemFonts: () => tauriInvoke("fonts_list_system"),
-    listCustomFonts: () => tauriInvoke("fonts_list_custom"),
+    async listSystemFonts() {
+      // OpenType widths arrive as percentages. The browser font API and
+      // LocalFace both consume CSS strings, including for variable fonts.
+      const faces =
+        await tauriInvoke<
+          Array<Omit<LocalFace, "stretch"> & { stretch?: number | string; familyGroup?: string }>
+        >("fonts_list_system");
+      return faces.map((face) =>
+        typeof face.stretch === "number"
+          ? { ...face, stretch: face.stretch + "%" }
+          : (face as LocalFace),
+      );
+    },
+    listCustomFonts: () => tauriInvoke<CustomReadingFont[]>("fonts_list_custom"),
     importCustomFont: (filename, base64Font) =>
       tauriInvoke("fonts_import_custom", { filename, base64Font }),
     importCustomFontFile: importNativeFontFile,
@@ -3524,7 +3621,7 @@ function createTauriClientAdapter(): ClientPort {
         options,
       )) as ClientPort["listSalonPosts"],
     getSalonPostDetail: (postId, cursor) =>
-      tauriInvoke("powlshaw_get_salon_detail", { postId, cursor }),
+      tauriInvoke<SalonPostItem>("powlshaw_get_salon_detail", { postId, cursor }),
     publishSalonNote: (input) => submit("powlshaw_publish_salon_note", { input }),
     replySalonPost: (postId, body, parentReplyId) =>
       submit("powlshaw_reply_salon_post", { postId, body, parentReplyId }),
@@ -3557,7 +3654,10 @@ function createTauriClientAdapter(): ClientPort {
     getByosStatus: () => tauriInvoke("byos_get_status"),
     getByosSyncState: () =>
       tauriInvoke<ByosActiveSyncState | null>("byos_get_sync_state")
-        .catch(() => null)
+        .catch((error) => {
+          if (/unknown.command|not found/i.test(String(error))) return null;
+          throw error;
+        })
         .then(normalizeByosSyncState),
     getByosNetworkPrefs: () =>
       tauriInvoke<ByosNetworkPrefs | null>("byos_get_network_prefs").then(
@@ -3573,6 +3673,15 @@ function createTauriClientAdapter(): ClientPort {
     listByosContent: () => tauriInvoke("byos_list_content"),
     deleteByosCloudBook: (bookId) => tauriInvoke("byos_delete_cloud_book", { bookId }),
     byosGdriveStartAuth,
+    startOneDriveAuth: () => tauriInvoke("byos_onedrive_auth_start", {}),
+    finishOneDriveAuth: ({ code, nonce, syncBookFiles, autoSyncOnLaunch }) =>
+      tauriInvoke("byos_onedrive_auth_finish", { code, nonce, syncBookFiles, autoSyncOnLaunch }),
+    cancelOneDriveAuth: (nonce) => tauriInvoke("byos_onedrive_auth_cancel", { nonce }),
+    byosNetworkChanged: () => tauriInvoke("byos_network_changed", { networkType: networkType() }),
+    diagnoseByosNetwork: (provider) => tauriInvoke("byos_diagnose_network", { provider }),
+    getByosCloudQuota: () => tauriInvoke("byos_cloud_quota", {}),
+    clearByosHistory: ({ clearHistory, clearAudit }) =>
+      tauriInvoke("byos_clear_history", { clearHistory, clearAudit }),
     startGoogleDriveAuth: byosGdriveStartAuth,
     byosGdriveCancelAuth: (nonce) => tauriInvoke("byos_gdrive_cancel_auth", { nonce }),
     byosGdriveTakePendingCallback,
@@ -3587,9 +3696,13 @@ function createTauriClientAdapter(): ClientPort {
     takePendingOAuthUrl: async () => (await byosGdriveTakePendingCallback()).url,
     configureByos: (input) => tauriInvoke("byos_configure", { input }),
     testByosConnection: (input) => tauriInvoke("byos_test_connection", { input }),
-    // The native command accepts no arguments, including for scheduled syncs.
-    triggerByosSync: () => tauriInvoke("byos_trigger_sync"),
-    cancelByosSync: () => tauriInvoke("byos_cancel_sync"),
+    triggerByosSync: (trigger = "manual") =>
+      tauriInvoke("byos_trigger_sync", {
+        trigger,
+        automatic: trigger !== "manual",
+        networkType: networkType(),
+      }),
+    cancelByosSync: (jobId) => tauriInvoke("byos_cancel_sync", jobId ? { jobId } : undefined),
     syncByosBook: (bookId) => tauriInvoke("byos_sync_book", { bookId }),
     batchUpdateByosBooks: (bookIds, action) =>
       tauriInvoke("byos_batch_update_books", { bookIds, action }),
@@ -3611,7 +3724,10 @@ function createTauriClientAdapter(): ClientPort {
     exportNotesMarkdown: exportNotes,
     exportLocalBackup,
     getStorageUsage: () => tauriInvoke("storage_get_usage"),
-    clearCache: () => tauriInvoke("storage_clear_cache"),
+    clearCache: (clearIncompleteTransfers = false) =>
+      tauriInvoke("storage_clear_cache", { clearIncompleteTransfers }),
+    exportNotesSnapshot: ({ records, format, fields, public: shared = false }) =>
+      tauriInvoke("export_notes_snapshot", { records, format, fields, public: shared }),
     getAppLockConfig: async () =>
       validateLockConfig(await tauriInvoke<AppLockConfig>("applock_get_config")),
     saveAppLockConfig: (config, newPin) => tauriInvoke("applock_save_config", { config, newPin }),

@@ -1,4 +1,10 @@
-import { snapGraphemeEnd } from "@powlshaw/reader-core";
+import {
+  resolveFractionToBookTarget,
+  roundTenths,
+  snapGraphemeEnd,
+  type BookFractionTarget,
+  type ReadingProgressSnapshot,
+} from "@powlshaw/reader-core";
 import type { ReaderChapter, ReadingProgress } from "@/ports/types";
 import type { ReaderPosition } from "./readerAnchor";
 
@@ -11,11 +17,24 @@ export function readingPoint(chapter: ReaderChapter, position?: Partial<ReaderPo
   };
 }
 
-/** A jump can land on the last page without completing the book. */
+/** Legacy fallback when page measurements are not yet available. */
 export function readingPercent(ordinal: number, count: number, fraction: number, finished = false) {
   if (finished) return 100;
   const value = (100 * (ordinal + Math.max(0, Math.min(1, fraction)))) / Math.max(1, count);
   return Math.min(99, Math.max(0, Math.floor(value)));
+}
+
+/** Whole-book page-based percentage (1 decimal, decoupled from finished status). */
+export function wholeBookPercent(snapshot: Pick<ReadingProgressSnapshot, "percent">): number {
+  return roundTenths(snapshot.percent);
+}
+
+/** Maps a scrubber percentage `[0, 100]` via cumulative chapter page counts. */
+export function resolveScrubberTarget(
+  chapterPages: readonly number[],
+  percent: number,
+): BookFractionTarget {
+  return resolveFractionToBookTarget(chapterPages, Math.max(0, Math.min(100, percent)) / 100);
 }
 
 interface Pending {

@@ -388,7 +388,7 @@ fn detach_metadata_without_deleting_row(db: &Connection, id: &str) -> Result<()>
                  WHERE (last_delete IS NULL OR b.created_at>last_delete)
                    AND NOT EXISTS(
                      SELECT 1 FROM marks
-                     WHERE (book_id=?1 OR id=?2 OR
+                     WHERE (book_id=?1 OR id IN (SELECT id FROM detached_mark_links WHERE identity=b.stable_identity) OR id=?2 OR
                             (id>=?2||':' AND id<?2||';' AND length(id)=length(?2)+33))
                        AND coalesce(book_id,?1)=?1 AND owned=1 AND kind='book_note' AND note=?3
                    )",
@@ -511,6 +511,97 @@ fn with_delete_settings(
         return Err(error);
     }
     deletion
+}
+
+fn preserve_reading_data(db: &Connection, id: &str, purge: bool) -> Result<()> {
+    let identity: String = db.query_row(
+        "SELECT stable_identity FROM local_books WHERE id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    if purge {
+        db.execute("DELETE FROM marks WHERE book_id=?1 OR id IN (SELECT id FROM detached_mark_links WHERE identity=?2)",params![id,identity])?;
+        db.execute(
+            "DELETE FROM detached_bookmarks WHERE identity=?",
+            [&identity],
+        )?;
+        db.execute(
+            "DELETE FROM detached_progress WHERE identity=?",
+            [&identity],
+        )?;
+        if db.table_exists(None, "client_settings")? {
+            db.execute("DELETE FROM client_settings WHERE key='memo:'||?1", [id])?;
+        }
+    } else {
+        db.execute("INSERT OR REPLACE INTO detached_progress
+            SELECT ?1,current_locator,furthest_locator,completed_json,reading_round,updated_at,furthest_index,furthest_offset
+            FROM reading_progress WHERE book_id=?2",params![identity,id])?;
+        db.execute("INSERT OR REPLACE INTO detached_bookmarks
+            SELECT ?1,b.id,b.chapter_index,b.chapter_key,b.chapter_title,b.excerpt,b.created_at,p.value_json
+            FROM bookmarks b LEFT JOIN preferences p ON p.target_kind='book' AND p.target_id=b.book_id
+            AND p.key='bookmark.locator:'||b.id WHERE b.book_id=?2",params![identity,id])?;
+        db.execute("INSERT OR REPLACE INTO detached_mark_links
+            SELECT id,?1,anchor_state,locator_json,quote FROM marks WHERE book_id=?2 AND owned=1
+            AND (kind IN ('highlight','bookmark') OR trim(coalesce(note,''))<>'' OR coalesce(quote,'')<>'')",params![identity,id])?;
+        db.execute("UPDATE marks SET book_id=NULL,anchor_state='detached',detached_at=unixepoch()*1000,
+            origin_label=(SELECT title FROM local_books WHERE id=?1),visibility='private_self',
+            quote=CASE WHEN kind='highlight' OR trim(coalesce(note,''))='' THEN quote END,locator_json=NULL
+            WHERE book_id=?1 AND id IN (SELECT id FROM detached_mark_links WHERE identity=?2)",params![id,identity])?;
+    }
+    db.execute("DELETE FROM reading_progress WHERE book_id=?", [id])?;
+    db.execute("DELETE FROM bookmarks WHERE book_id=?", [id])?;
+    Ok(())
+}
+
+pub fn reattach_reading_data(db: &Connection, id: &str) -> Result<()> {
+    let identity:String=db.query_row("SELECT stable_identity FROM local_books WHERE id=? AND source_kind IN ('local','personal_cloud') AND scope_key='device'",[id],|r|r.get(0))?;
+    db.execute(
+        "UPDATE marks SET book_id=?1,anchor_state=l.anchor,detached_at=NULL,
+        locator_json=l.locator,quote=l.quote FROM detached_mark_links l
+        WHERE marks.id=l.id AND l.identity=?2 AND marks.owned=1 AND marks.book_id IS NULL",
+        params![id, identity],
+    )?;
+    db.execute("INSERT OR IGNORE INTO reading_progress(book_id,current_locator,furthest_locator,completed_json,reading_round,updated_at,furthest_index,furthest_offset)
+        SELECT ?1,current_locator,furthest_locator,completed_json,reading_round,updated_at,furthest_index,furthest_offset FROM detached_progress WHERE identity=?2",params![id,identity])?;
+    db.execute("INSERT OR IGNORE INTO bookmarks SELECT id,?1,chapter_index,chapter_key,chapter_title,excerpt,created_at FROM detached_bookmarks WHERE identity=?2",params![id,identity])?;
+    db.execute("INSERT OR IGNORE INTO preferences(target_kind,target_id,key,value_json)
+        SELECT 'book',?1,'bookmark.locator:'||id,locator FROM detached_bookmarks WHERE identity=?2 AND locator IS NOT NULL",params![id,identity])?;
+    for table in [
+        "detached_mark_links",
+        "detached_bookmarks",
+        "detached_progress",
+    ] {
+        db.execute(
+            &format!("DELETE FROM {table} WHERE identity=?"),
+            [&identity],
+        )?;
+    }
+    Ok(())
+}
+
+fn queue_cloud_delete(db: &Connection, id: &str) -> Result<()> {
+    let (identity, target): (String, String) = db.query_row(
+        "SELECT stable_identity,json_extract(value,'$') FROM local_books,client_settings
+        WHERE id=? AND key='byos_originals_destination'",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let hash = identity
+        .strip_prefix("sha256:")
+        .and_then(|s| s.split_once(':'))
+        .filter(|(h, n)| {
+            h.len() == 64
+                && h.bytes().all(|b| b.is_ascii_hexdigit())
+                && n.parse::<u64>().is_ok_and(|n| n > 0)
+        })
+        .ok_or_else(|| anyhow::anyhow!("invalid book identity"))?
+        .0;
+    ensure!(!target.is_empty(), "no cloud destination");
+    db.execute("INSERT INTO client_settings(key,value) VALUES(?1,json_object('Pending',json_object(
+        'identity',?2,'token',lower(hex(randomblob(16))),'published',json('false'))))
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE json_type(client_settings.value,'$.Pending') IS NULL",
+        params![format!("byos_delete:{target}:{hash}"),identity])?;
+    Ok(())
 }
 
 fn record_shelf_removal(db: &Connection, id: &str) -> Result<()> {
@@ -915,6 +1006,15 @@ impl Partition {
         ids: &[&str],
         mode: RemoveMode,
     ) -> Result<Vec<StagedBookRemoval>> {
+        self.stage_remove_with_options(ids, mode, false, false)
+    }
+    pub fn stage_remove_with_options(
+        &mut self,
+        ids: &[&str],
+        mode: RemoveMode,
+        purge: bool,
+        delete_cloud: bool,
+    ) -> Result<Vec<StagedBookRemoval>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -982,7 +1082,18 @@ impl Partition {
                     "release_copy"
                 }
                 RemoveMode::RemoveEntry => {
+                    if self.scope == "device" && sync_removal {
+                        if delete_cloud {
+                            queue_cloud_delete(&tx, id)?;
+                        }
+                        preserve_reading_data(&tx, id, purge)?;
+                    }
                     detach_metadata_without_deleting_row(&tx, id)?;
+                    if self.scope == "device" && sync_removal && !purge {
+                        tx.execute("INSERT OR IGNORE INTO detached_mark_links(id,identity,anchor)
+                            SELECT m.id,b.stable_identity,'anchored' FROM marks m JOIN local_books b ON b.id=?1
+                            WHERE m.kind='book_note' AND m.book_id IS NULL AND (m.id='memo:'||?1 OR substr(m.id,1,length(?1)+6)='memo:'||?1||':')",[id])?;
+                    }
                     if self.scope == "device" && sync_removal {
                         record_shelf_removal(&tx, id)?;
                     }
@@ -1140,6 +1251,9 @@ impl Partition {
         };
         let personal = sync_removal.is_some();
         with_delete_settings(&self.db, personal, || {
+            if sync_removal == Some(true) {
+                preserve_reading_data(&tx, id, false)?;
+            }
             detach_and_delete(&tx, id)?;
             if sync_removal == Some(true) {
                 record_shelf_removal(&tx, id)?;

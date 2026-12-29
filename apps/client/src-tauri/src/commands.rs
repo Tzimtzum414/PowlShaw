@@ -328,6 +328,7 @@ impl Client {
                 }
                 Ok(json!({ "active": active }))
             }
+            "export_notes_snapshot" => native::export_notes_snapshot(app, self, a),
             "notes_export_markdown" => {
                 let name = format!("powlshaw-notes-{}.md", &now()[..10]);
                 let markdown = text(a, "markdown")?;
@@ -624,6 +625,17 @@ impl Client {
                 #[cfg(all(desktop, not(target_os = "macos")))]
                 Ok(json!(false))
             }
+            #[cfg(target_os = "android")]
+            "storage_get_usage" | "storage_clear_cache" => {
+                #[cfg(target_os = "android")]
+                let cache = {
+                    use tauri::Manager;
+                    Some(app.path().cache_dir()?)
+                };
+                #[cfg(not(target_os = "android"))]
+                let cache: Option<std::path::PathBuf> = None;
+                reader::storage::usage(self, name == "storage_clear_cache", a, cache.as_deref())
+            }
             n if n.starts_with("reader_")
                 || n.starts_with("stats_")
                 || n.starts_with("storage_") =>
@@ -669,6 +681,7 @@ impl Client {
                 Ok(api_origin_info(&origin))
             }
             "api_origin_probe" => remote::probe_api_origin(self, optional_origin(a)?),
+            "byos_network_changed" => sync::management::network_changed(p, a),
             "byos_get_network_prefs" => sync::management::get_network_prefs(p),
             "byos_save_network_prefs" => sync::management::save_network_prefs(p, &a["prefs"]),
             n if n.starts_with("byos_")

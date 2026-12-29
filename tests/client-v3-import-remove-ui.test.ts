@@ -638,9 +638,10 @@ describe("bookshelf UI source contracts", () => {
       const buttons = source.match(/<button\b[^>]*>/g) ?? [];
       const focused = buttons.filter((button) => /\bautoFocus(?=\s|>)/.test(button));
       expect(focused).toHaveLength(1);
-      expect(focused[0]).toContain("ref={cancel}");
+      const ref = focused[0]?.match(/ref=\{(\w+)\}/)?.[1];
+      expect(ref).toBeTruthy();
       expect(focused[0]).toContain("onClick={onClose}");
-      expect(source).toMatch(/useLayoutEffect\(\(\) => cancel\.current\?\.focus\(\), \[\]\)/);
+      expect(source).toContain("useLayoutEffect(() => " + ref + ".current?.focus(), [])");
       expect(source).toContain("aria-busy={busy}");
       expect(source).toContain('role="alert"');
     },
@@ -651,7 +652,7 @@ describe("bookshelf UI source contracts", () => {
     (name) => {
       const source = componentSource(name);
       const overlayButton = source.match(/const overlayButton\s*=\s*"([^"]+)"/)?.[1] ?? "";
-      const controls = source.match(/<(?:button|label)\b[^>]*>/g) ?? [];
+      const controls = source.replaceAll("=>", "⇒").match(/<(?:button|label)\b[^>]*>/g) ?? [];
       expect(controls.length).toBeGreaterThan(0);
       for (const control of controls) {
         const classes = control.replace("className={overlayButton}", overlayButton);
@@ -706,9 +707,11 @@ describe("bookshelf UI source contracts", () => {
     expect(dialog).toMatch(
       /deleteDiskFile\s*\?\s*["']delete_with_file["']\s*:\s*["']remove_entry["']/,
     );
-    expect(dialog).toContain("withdrawCoReadingBookId: first.coReadingBookId ?? first.id");
-    expect(dialog).toContain("保留书架条目、阅读进度与笔记");
-    expect(dialog).toContain("保留条目、进度与笔记");
+    expect(dialog).not.toContain("withdrawCoReadingBookId: first.coReadingBookId ?? first.id");
+    expect(dialog).toContain("purgeReadingData: !releasing && purgeReadingData");
+    expect(dialog).toContain("deleteCloudCopy: !releasing && deleteCloudCopy");
+    expect(dialog).toContain("保留书架条目、阅读进度、书签、划线与笔记");
+    expect(dialog).toContain("重新导入同一本书时自动恢复");
   });
 
   it("offers link and copy choices and submits only available grouping and watch options", () => {

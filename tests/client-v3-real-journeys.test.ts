@@ -1144,7 +1144,7 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
 
     const byos = clientSource("features/profile/ByosSyncSheet.tsx");
     expect(byos).toContain('title="跨设备云同步"');
-    expect(byos).toContain("一键同步");
+    expect(byos).toContain("立即同步");
     expect(byos).toContain("选择你的个人云盘，在多台设备间同步进度、划线与笔记");
     expect(byos).toContain("PowlShaw 只能访问它在 Google Drive 中创建的文件");
     expect(byos).toContain("min-h-12");

@@ -330,19 +330,23 @@ html:has(.ps-reader-root) {
   font-family: inherit;
   font-size: inherit;
   line-height: inherit;
-}
-.reader-paragraph:not([data-special], [data-poetry], [data-quoted]) > p {
   font-weight: var(--type-weight);
   font-synthesis-weight: none;
   letter-spacing: var(--type-letter);
   word-spacing: var(--type-word);
+}
+.reader-paragraph:not([data-special], [data-poetry], [data-quoted]) > p {
   text-align: var(--type-align);
 }
 .reader-paragraph:is([data-special], [data-poetry], [data-quoted]) {
-  padding-block-start: 0;
-  margin-block-end: 0.9em;
+  padding-block-start: var(--type-before, 0);
+  margin-block-end: var(--type-after, 0.9em);
 }
-.reader-paragraph:is([data-special], [data-quoted]) > p {
+.reader-paragraph[data-quoted] {
+  padding-inline-start: 1.05em;
+  border-inline-start: 1px solid var(--border-hair);
+}
+.reader-paragraph:is([data-special], [data-poetry], [data-quoted]) > p {
   text-indent: 0;
 }
 .reader-frame[data-full-image] .reader-measure {

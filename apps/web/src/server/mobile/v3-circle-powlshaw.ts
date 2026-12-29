@@ -942,19 +942,36 @@ export const bulletinsV3 = endpoint(
 );
 
 // Restrict byline projection to claimed pens and sort rows before assembling the array.
-async function penNames(db: DB, slugs: string[]) {
+type FolioAuthor = { name: string; profileSlug: string | null; avatarUrl: string | null };
+
+async function penNames(db: DB, slugs: string[], official?: Map<string, FolioAuthor[]>) {
   const names = new Map<string, string[]>();
   if (!slugs.length) return names;
   const { rows } = await db.execute({
-    sql: `SELECT w.slug,a.display_name FROM works w JOIN work_authors wa ON wa.work_id=w.id
+    sql: `SELECT w.slug,a.display_name,a.claimed_by_user_id FROM works w JOIN work_authors wa ON wa.work_id=w.id
     JOIN authors a ON a.id=wa.author_id AND a.claimed_by_user_id IS NOT NULL
     WHERE w.slug IN (SELECT value FROM json_each(?)) ORDER BY w.slug,wa.sort_order,wa.id`,
     args: [JSON.stringify(normalizeAnthologySlugs(slugs))],
   });
+  const badges = official?.size
+    ? await loadPublicAccountBadges(
+        db,
+        rows
+          .filter((row) => official.has(String(row.slug)))
+          .map((row) => String(row.claimed_by_user_id)),
+      )
+    : null;
   for (const row of rows) {
     const slug = String(row.slug);
     const list = names.get(slug) ?? [];
-    if (list.length < 12 && String(row.display_name).trim()) list.push(String(row.display_name));
+    if (list.length < 12 && String(row.display_name).trim()) {
+      const name = String(row.display_name);
+      list.push(name);
+      const badge = badges?.get(String(row.claimed_by_user_id));
+      official
+        ?.get(slug)
+        ?.push({ name, profileSlug: badge?.slug ?? null, avatarUrl: badge?.avatarUrl ?? null });
+    }
     if (list.length) names.set(slug, list);
   }
   return names;
@@ -1337,6 +1354,7 @@ type SalonRich = {
   prefixTag: string | null;
   folioType?: "official_work" | "personal_collection";
   workSlug?: string;
+  authors?: FolioAuthor[];
   quoteText?: string;
   sourceWork?: {
     slug: string;
@@ -1524,8 +1542,13 @@ async function salonRichRows(db: DB, rows: readonly Row[], user: string | null, 
   const byId = new Map(workRows.map((row) => [String(row.id), row]));
   // Resolve official folios and referenced works in a single byline query.
   const slugs = new Set(workRows.map((row) => String(row.slug)));
-  for (const row of rows) if (row.slug) slugs.add(String(row.slug));
-  const names = await penNames(db, [...slugs]);
+  const official = new Map<string, FolioAuthor[]>();
+  for (const row of rows)
+    if (row.slug) {
+      slugs.add(String(row.slug));
+      official.set(String(row.slug), []);
+    }
+  const names = await penNames(db, [...slugs], official);
   const penName = (slug: string) => (names.get(slug) ?? []).join(" / ") || "Anonymous";
   const prefixes = rows.map((row) => ({ id: row.ref, prefix: salonLikePrefix(String(row.ref)) }));
   const likes = rows.length
@@ -1592,7 +1615,9 @@ async function salonRichRows(db: DB, rows: readonly Row[], user: string | null, 
       bodyMarkdown: safeBodyMarkdown,
       prefixTag,
       ...(folioType ? { folioType } : {}),
-      ...(kind === "folio" && row.slug ? { workSlug: String(row.slug) } : {}),
+      ...(kind === "folio" && row.slug
+        ? { workSlug: String(row.slug), authors: official.get(String(row.slug)) ?? [] }
+        : {}),
       ...(typeof snapshot.quoteText === "string" && snapshot.quoteText.length > 0
         ? { quoteText: snapshot.quoteText }
         : {}),
@@ -1625,7 +1650,14 @@ function postCard(
     author: row.slug
       ? (names.get(String(row.slug))?.join(" / ") ?? "Anonymous")
       : row.author || "Member",
-    ...(badge ? { authorAvatarUrl: badge.avatarUrl } : {}),
+    ...(row.slug
+      ? {
+          authorAvatarUrl: rich.authors?.length === 1 ? (rich.authors[0]?.avatarUrl ?? null) : null,
+          authors: rich.authors ?? [],
+        }
+      : badge
+        ? { authorAvatarUrl: badge.avatarUrl }
+        : {}),
     visibility: row.visibility,
     isPublic:
       row.visibility === "public" &&

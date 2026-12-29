@@ -30,6 +30,7 @@ import {
   type InterfacePaper,
 } from "@/lib/v3-tokens";
 import { readingPoint } from "./reading-progress";
+import type { ReadingProgressSnapshot } from "@powlshaw/reader-core";
 import { validChapter, type ChapterRequest } from "./book-window";
 import type {
   CustomReadingFont,
@@ -612,6 +613,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const layout = useComicLayout(comic ? chapters : emptyPages, ordinal, direction);
   const [hud, setHud] = useState(false);
   const [overallPercent, setOverallPercent] = useState(0);
+  const [progressSnapshot, setProgressSnapshot] = useState<ReadingProgressSnapshot | null>(null);
   const [menu, setMenu] = useState(false);
   const [panel, setPanel] = useState<Exclude<Overlay, PinnablePanel> | null>(null);
   const [side, setSide] = useState<PinnablePanel | null>(null);
@@ -1115,7 +1117,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     try {
       const point = readingPoint(chapter, viewport.current?.snapshot());
       const { paragraphIndex, offsetUtf16 = 0 } = point;
-      const current = bookmarkAtPosition(reader, chapter.index, paragraphIndex);
+      const current = bookmarkAtPosition(reader, chapter.index, paragraphIndex, offsetUtf16);
       const bookmarkId = current?.bookmarkId ?? current?.id;
       const paragraph =
         paragraphIndex === undefined ? undefined : paragraphIndexFor(chapter).get(paragraphIndex);
@@ -1241,6 +1243,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             onPositionChange={checkpoint}
             onPrefetch={prefetchNeighbor}
             onProgress={setOverallPercent}
+            onProgressSnapshot={setProgressSnapshot}
             onSelect={select}
             onImage={openImage}
             onDiscuss={(paragraphs) => open({ paragraphs, chapterKey: chapter.key })}
@@ -1298,6 +1301,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           comic={comic}
           comicGroup={layout.groupFor}
           overallPercent={comic ? layout.completionPercent : overallPercent}
+          progressSnapshot={comic ? null : progressSnapshot}
           menuOpen={menu}
           setMenu={setMenu}
           restMinutes={restMinutes}

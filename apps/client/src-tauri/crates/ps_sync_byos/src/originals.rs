@@ -27,6 +27,8 @@ pub struct BookDeletion {
     pub pending: Vec<String>,
     pub markers: Vec<String>,
     restoring: Vec<String>,
+    uploading: bool,
+    pruning: bool,
 }
 
 fn valid_hex(value: &str, len: usize) -> bool {
@@ -42,6 +44,30 @@ fn list_deletions(remote: &impl Cloud) -> Result<BTreeMap<String, BookDeletion>>
     let mut result = deletion_states(remote)?;
     result.retain(|_, entry| !entry.markers.is_empty() || !entry.pending.is_empty());
     Ok(result)
+}
+
+// Independent immutable names per writer. The high half expires abandoned
+// reservations without GETs or provider-specific file timestamps.
+fn reservation(hash: &str, kind: &str, lifetime: i64) -> (String, i64) {
+    use std::hash::{BuildHasher, RandomState};
+    let expires = time::OffsetDateTime::now_utc().unix_timestamp() + lifetime;
+    let nonce = RandomState::new().hash_one(hash);
+    (
+        format!("{PREFIX}{hash}.{expires:016x}{nonce:016x}.{kind}"),
+        expires,
+    )
+}
+
+fn active(token: &str) -> bool {
+    valid_hex(token, 32)
+        && i64::from_str_radix(&token[..16], 16)
+            .is_ok_and(|expires| expires > time::OffsetDateTime::now_utc().unix_timestamp())
+}
+
+pub(crate) fn active_barrier(suffix: &str) -> bool {
+    suffix.split_once('.').is_some_and(|(token, state)| {
+        matches!(state, "pending" | "restoring") || (state == "uploading" && active(token))
+    })
 }
 
 // A standalone restore reservation still protects chunks during an audit.
@@ -66,6 +92,8 @@ fn deletion_states(remote: &impl Cloud) -> Result<BTreeMap<String, BookDeletion>
                 .or_default()
                 .pending
                 .push(token.into()),
+            "uploading" if active(token) => result.entry(hash.into()).or_default().uploading = true,
+            "pruning" if active(token) => result.entry(hash.into()).or_default().pruning = true,
             "restoring" => result
                 .entry(hash.into())
                 .or_default()
@@ -94,10 +122,20 @@ fn sweep(remote: &impl Cloud, hash: &str, size: usize) -> Result<()> {
     Ok(())
 }
 
+// Publish the reservation first. Writers invalidate a running prune before
+// touching any shared chunks. A stale guard never blocks a writer or retry.
+fn invalidate_prune(remote: &impl Cloud, hash: &str) -> Result<()> {
+    if remote.needs_prune_guard() {
+        remote.delete(&format!("{PREFIX}{hash}.pruning"))?;
+    }
+    Ok(())
+}
+
 pub fn reserve_delete(remote: &impl Cloud, hash: &str, token: &str) -> Result<()> {
     ensure!(valid_hex(hash, 64) && valid_hex(token, 32));
     remote.collection(PREFIX)?;
-    remote.put_new(&format!("{PREFIX}{hash}.{token}.pending"), b"pending")
+    remote.put_new(&format!("{PREFIX}{hash}.{token}.pending"), b"pending")?;
+    invalidate_prune(remote, hash)
 }
 
 pub fn finish_delete(
@@ -139,9 +177,15 @@ fn sweep_controlled(
     control.check_cancelled()?;
     // Keep the expected range implicit. Only unexpected children need
     // storage after listing, even when the whole book is still present.
-    let count = size.div_ceil(MAX_SEGMENT);
+    let listing = remote.list(&prefix)?;
+    let chunk = if listing.contains(&format!("{prefix}manifest.json")) {
+        read_manifest(remote, hash, Some(size))?
+    } else {
+        MAX_SEGMENT
+    };
+    let count = size.div_ceil(chunk);
     let mut extra = BTreeSet::new();
-    for key in remote.list(&prefix)? {
+    for key in listing {
         control.check_cancelled()?;
         let Some(name) = key.strip_prefix(&prefix) else {
             continue;
@@ -165,8 +209,11 @@ fn sweep_controlled(
     } else {
         3
     };
-    run_workers(control, 0..width.min(total), |_| {
+    run_workers(control, 0..width.min(total), |_, stopped| {
         loop {
+            if stopped() {
+                return Ok(());
+            }
             control.check_cancelled()?;
             let key = keys
                 .lock()
@@ -217,6 +264,7 @@ fn finish_reserved_delete(
         }
         return Ok(observed.markers);
     }
+    invalidate_prune(remote, hash)?;
     sweep()?;
     control.check_cancelled()?;
     remote.put_new(&marker, b"deleted")?;
@@ -237,9 +285,40 @@ fn finish_reserved_delete(
 }
 
 impl BookDeletion {
+    fn protects_chunks(&self) -> bool {
+        self.uploading || !self.pending.is_empty() || !self.restoring.is_empty()
+    }
+
     fn blocks(&self, acknowledged: &[String]) -> bool {
         !self.pending.is_empty() || self.markers.iter().any(|t| !acknowledged.contains(t))
     }
+}
+
+/// Reserve before the resume listing, through publication of complete.
+/// A pruner could already have issued a DELETE. Don't reuse its chunks
+/// until it finishes, even when we invalidated its next guard check.
+pub fn with_upload_reservation<T>(
+    remote: &impl Cloud,
+    hash: &str,
+    publish: impl FnOnce(i64) -> Result<T>,
+) -> Result<T> {
+    ensure!(valid_digest(hash));
+    remote.collection(PREFIX)?;
+    let (key, expires) = reservation(hash, "uploading", 24 * 60 * 60);
+    remote.put_new(&key, b"uploading")?;
+    invalidate_prune(remote, hash)?;
+    let state = deletion_states(remote)?
+        .remove(hash)
+        .context("upload reservation missing")?;
+    if state.pruning {
+        remote.delete(&key)?;
+        anyhow::bail!("original pruning in progress; retry upload");
+    }
+    ensure!(state.uploading, "upload reservation expired");
+    // On interruption protect resumable chunks until expiry.
+    let result = publish(expires)?;
+    remote.delete(&key)?;
+    Ok(result)
 }
 
 /// A restore announces its acknowledged generation before writing any shared
@@ -249,6 +328,7 @@ pub fn begin_restore(remote: &impl Cloud, hash: &str, tokens: &[String]) -> Resu
     for token in tokens {
         ensure!(valid_hex(token, 32));
         remote.put_new(&format!("{PREFIX}{hash}.{token}.restoring"), b"restoring")?;
+        invalidate_prune(remote, hash)?;
     }
     Ok(())
 }
@@ -271,6 +351,7 @@ pub fn discard_stale(
     ensure!(valid_hex(hash, 64) && valid_hex(claim, 32));
     let pending = format!("{PREFIX}{hash}.{claim}.pending");
     remote.put_new(&pending, b"pending")?;
+    invalidate_prune(remote, hash)?;
     let mut state = list_deletions(remote)?.remove(hash).unwrap_or_default();
     if state.pending.iter().any(|t| t == claim) {
         state.pending.retain(|t| t != claim);
@@ -357,19 +438,19 @@ fn weak_network_limits_both_transfer_directions_even_with_a_large_override() {
 fn run_workers(
     control: &SyncControl,
     indices: std::ops::Range<usize>,
-    task: impl Fn(usize) -> Result<()> + Sync,
+    task: impl Fn(usize, &dyn Fn() -> bool) -> Result<()> + Sync,
 ) -> Result<()> {
     control.check_cancelled()?;
     let failure = OnceLock::new();
     let stop = |error| {
         let _ = failure.set(error);
-        control.cancel.store(true, Ordering::Release);
+        // Worker failure stops only this batch. Only the user cancels the parent job.
     };
     let run = |index| {
         // Active transport controls are thread-local and are not inherited.
         if let Err(error) = crate::with_active_control(control, || {
             control.check_cancelled()?;
-            task(index)
+            task(index, &|| failure.get().is_some())
         }) {
             stop(error);
         }
@@ -377,7 +458,7 @@ fn run_workers(
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(indices.len());
         for index in indices {
-            if control.is_cancelled() {
+            if control.is_cancelled() || failure.get().is_some() {
                 break;
             }
             match thread::Builder::new().spawn_scoped(scope, move || run(index)) {
@@ -411,8 +492,8 @@ fn chunk_index(name: &str) -> Option<usize> {
     }
 }
 
-fn chunk_len(size: usize, index: usize) -> usize {
-    (size - index * MAX_SEGMENT).min(MAX_SEGMENT)
+fn chunk_len(size: usize, index: usize, chunk: usize) -> usize {
+    (size - index * chunk).min(chunk)
 }
 
 fn progress(phase: SyncPhase, total_items: usize, message: &str) -> SyncProgressUpdate {
@@ -436,13 +517,13 @@ struct ChunkProgress {
 }
 
 impl ChunkProgress {
-    fn new(phase: SyncPhase, params: &ChunkTransferParams<'_>) -> Self {
+    fn new(phase: SyncPhase, params: &ChunkTransferParams<'_>, chunk: usize) -> Self {
         let message = if phase == SyncPhase::OriginalsUpload {
             "Uploading original"
         } else {
             "Downloading original"
         };
-        let mut update = progress(phase, params.size.div_ceil(MAX_SEGMENT), message);
+        let mut update = progress(phase, params.size.div_ceil(chunk), message);
         update.book_id = Some(params.book_id.into());
         update.book_title = Some(params.book_title.into());
         update.total_bytes = params.size as u64;
@@ -508,6 +589,73 @@ pub fn upload_chunks_resumable(
     existing_keys: &HashSet<String>,
     params: &ChunkTransferParams<'_>,
 ) -> Result<()> {
+    upload_chunks(remote, source, existing_keys, params, MAX_SEGMENT)
+}
+
+#[derive(serde::Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    version: u8,
+    hash: String,
+    size: usize,
+    chunk_size: usize,
+}
+fn read_manifest(remote: &impl Cloud, hash: &str, size: Option<usize>) -> Result<usize> {
+    let body = remote.get(&format!("{BOOKS}{hash}/manifest.json"))?;
+    let m: Manifest = serde_json::from_slice(&body)?;
+    ensure!(
+        m.version == 2
+            && m.hash == hash
+            && size.is_none_or(|n| n == m.size)
+            && matches!(m.chunk_size, 524288 | 2097152),
+        "invalid original manifest"
+    );
+    Ok(m.chunk_size)
+}
+
+/// Existing objects pin their chunk size across network changes. Never reinterpret
+/// an unversioned prefix as v2, even if an earlier v1 writer was interrupted.
+pub fn upload_versioned(
+    remote: &(impl Cloud + Sync),
+    source: &Path,
+    keys: &HashSet<String>,
+    params: &ChunkTransferParams<'_>,
+) -> Result<()> {
+    params.control.check_cancelled()?;
+    ensure!(valid_digest(params.hash));
+    let prefix = format!("{BOOKS}{}/", params.hash);
+    let key = format!("{prefix}manifest.json");
+    let chunk = if keys.contains(&key) {
+        read_manifest(remote, params.hash, Some(params.size))?
+    } else if keys.iter().any(|k| {
+        k.strip_prefix(&prefix)
+            .is_some_and(|n| n == "complete" || chunk_index(n).is_some())
+    }) {
+        MAX_SEGMENT
+    } else {
+        let chunk_size = if crate::default_network_config().weak_network_mode {
+            512 << 10
+        } else {
+            2 << 20
+        };
+        let manifest = Manifest {
+            version: 2,
+            hash: params.hash.into(),
+            size: params.size,
+            chunk_size,
+        };
+        remote.put_new(&key, &serde_json::to_vec(&manifest)?)?;
+        chunk_size
+    };
+    upload_chunks(remote, source, keys, params, chunk)
+}
+fn upload_chunks(
+    remote: &(impl Cloud + Sync),
+    source: &Path,
+    existing_keys: &HashSet<String>,
+    params: &ChunkTransferParams<'_>,
+    chunk: usize,
+) -> Result<()> {
     let ChunkTransferParams {
         hash,
         size,
@@ -524,7 +672,7 @@ pub fn upload_chunks_resumable(
         ensure!(crate::digest([]) == hash, "original digest mismatch");
     }
     let prefix = format!("{BOOKS}{hash}/");
-    let mut progress = ChunkProgress::new(SyncPhase::OriginalsUpload, params);
+    let mut progress = ChunkProgress::new(SyncPhase::OriginalsUpload, params, chunk);
     let count = progress.update.total_items;
     for key in existing_keys {
         control.check_cancelled()?;
@@ -532,7 +680,7 @@ pub fn upload_chunks_resumable(
             && index < count
         {
             progress.update.completed_items += 1;
-            progress.resumed += chunk_len(size, index) as u64;
+            progress.resumed += chunk_len(size, index, chunk) as u64;
         }
     }
     progress.update.completed_bytes = progress.resumed;
@@ -543,15 +691,18 @@ pub fn upload_chunks_resumable(
     }
     let progress = Mutex::new(progress);
     let next = AtomicUsize::new(0);
-    run_workers(control, 0..workers, |_| {
+    run_workers(control, 0..workers, |_, stopped| {
         let mut file = File::open(source)?;
         ensure!(
             file.metadata()?.len() == size as u64,
             "original size changed"
         );
-        let mut buf = vec![0; size.min(MAX_SEGMENT)];
+        let mut buf = vec![0; size.min(chunk)];
         loop {
             control.check_cancelled()?;
+            if stopped() {
+                return Ok(());
+            }
             let index = next.fetch_add(1, Ordering::Relaxed);
             if index >= count {
                 return Ok(());
@@ -560,8 +711,8 @@ pub fn upload_chunks_resumable(
             if existing_keys.contains(&key) {
                 continue;
             }
-            let len = chunk_len(size, index);
-            file.seek(SeekFrom::Start((index * MAX_SEGMENT) as u64))?;
+            let len = chunk_len(size, index, chunk);
+            file.seek(SeekFrom::Start((index * chunk) as u64))?;
             file.read_exact(&mut buf[..len])?;
             put_chunk(remote, &key, &buf[..len], control)?;
             // Increment and notify under the same lock to preserve callback order.
@@ -578,6 +729,7 @@ pub fn upload_chunks_resumable(
 const PARTIAL_TAG: &[u8] = b"PS-BYOS-PARTIAL-1";
 
 fn resume_prefix(
+    chunk: usize,
     path: &Path,
     output: &mut tempfile::NamedTempFile,
     digest: &mut Sha256,
@@ -589,9 +741,7 @@ fn resume_prefix(
         _ => return Ok(()),
     };
     let length = metadata.len().saturating_sub(PARTIAL_TAG.len() as u64);
-    if length == 0
-        || length >= progress.update.total_bytes
-        || !length.is_multiple_of(MAX_SEGMENT as u64)
+    if length == 0 || length >= progress.update.total_bytes || !length.is_multiple_of(chunk as u64)
     {
         return Ok(());
     }
@@ -603,8 +753,8 @@ fn resume_prefix(
         return Ok(());
     }
     file.rewind()?;
-    let mut buf = vec![0; MAX_SEGMENT];
-    let chunks = length as usize / MAX_SEGMENT;
+    let mut buf = vec![0; chunk];
+    let chunks = length as usize / chunk;
     for _ in 0..chunks {
         control.check_cancelled()?;
         file.read_exact(&mut buf)?;
@@ -621,10 +771,51 @@ fn resume_prefix(
 
 /// Stage ordered batches beside the destination. An interrupted transfer can
 /// reuse its whole chunks. Only the verified original replaces the destination.
+pub fn download_versioned(
+    remote: &(impl Cloud + Sync),
+    dest: &Path,
+    params: &ChunkTransferParams<'_>,
+) -> Result<()> {
+    params.control.check_cancelled()?;
+    ensure!(valid_digest(params.hash));
+    let chunk = match read_manifest(remote, params.hash, Some(params.size)) {
+        Ok(n) => n,
+        Err(e) if e.is::<CloudObjectMissing>() => MAX_SEGMENT,
+        Err(e) => return Err(e),
+    };
+    let dir = dest.parent().context("transfer directory")?;
+    let manifest = dir.join("manifest.json");
+    let partial = dir.join("original.part");
+    let bytes = serde_json::to_vec(&Manifest {
+        version: if chunk == MAX_SEGMENT { 1 } else { 2 },
+        hash: params.hash.into(),
+        size: params.size,
+        chunk_size: chunk,
+    })?;
+    ensure!(!partial.is_symlink() && !manifest.is_symlink() && !dest.is_symlink());
+    if std::fs::read(&manifest).ok().as_deref() != Some(&bytes) {
+        if partial.is_file() {
+            std::fs::remove_file(&partial)?;
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(&bytes)?;
+        file.persist(&manifest).map_err(|e| e.error)?;
+    }
+    download_chunks(remote, dest, params, chunk, Some(&partial))
+}
 pub fn download_chunks_resumable(
+    remote: &(impl Cloud + Sync),
+    dest: &Path,
+    params: &ChunkTransferParams<'_>,
+) -> Result<()> {
+    download_chunks(remote, dest, params, MAX_SEGMENT, None)
+}
+fn download_chunks(
     remote: &(impl Cloud + Sync),
     dest_path: &Path,
     params: &ChunkTransferParams<'_>,
+    chunk: usize,
+    checkpoint: Option<&Path>,
 ) -> Result<()> {
     let ChunkTransferParams {
         hash,
@@ -634,7 +825,7 @@ pub fn download_chunks_resumable(
     } = *params;
     control.check_cancelled()?;
     ensure!(valid_digest(hash), "invalid original digest");
-    let mut progress = ChunkProgress::new(SyncPhase::OriginalsDownload, params);
+    let mut progress = ChunkProgress::new(SyncPhase::OriginalsDownload, params, chunk);
     let count = progress.update.total_items;
     let width = params.width();
     let parent = dest_path.parent().context("invalid original destination")?;
@@ -642,24 +833,31 @@ pub fn download_chunks_resumable(
     let mut digest = Sha256::new();
     let mut name = dest_path.as_os_str().to_owned();
     name.push(format!(".byos-{hash}.part"));
-    let partial = Path::new(&name);
-    resume_prefix(partial, &mut output, &mut digest, &mut progress, control)?;
+    let partial = checkpoint.unwrap_or_else(|| Path::new(&name));
+    resume_prefix(
+        chunk,
+        partial,
+        &mut output,
+        &mut digest,
+        &mut progress,
+        control,
+    )?;
     let result = (|| -> Result<()> {
         progress.advance(control, 0)?;
         for start in (progress.update.completed_items..count).step_by(width) {
             let end = (start + width).min(count);
             let batch: Vec<_> = (start..end).map(|_| OnceLock::new()).collect();
-            let fetched = run_workers(control, start..end, |index| {
+            let fetched = run_workers(control, start..end, |index, _| {
                 let buf = remote.get(&format!("{BOOKS}{hash}/{index}"))?;
                 ensure!(
-                    buf.len() == chunk_len(size, index),
+                    buf.len() == chunk_len(size, index, chunk),
                     "invalid original chunk size"
                 );
                 // Exactly one writer per slot. Never checkpoint across a gap.
                 let _ = batch[index - start].set(buf);
                 Ok(())
             });
-            // A worker failure sets the shared cancel flag. Flush only the
+            // After a worker failure, flush only the
             // verified-length prefix before propagating that original error.
             let flushed = batch
                 .into_iter()
@@ -776,6 +974,7 @@ fn journal_count(remote: &impl Cloud, control: &SyncControl) -> Result<usize> {
 #[derive(Default)]
 struct BookObjects {
     complete: bool,
+    versioned: bool,
     chunks: BTreeSet<usize>,
 }
 
@@ -790,7 +989,9 @@ impl BookObjects {
     }
 
     fn record(&mut self, name: &str) {
-        if name == "complete" {
+        if name == "manifest.json" {
+            self.versioned = true;
+        } else if name == "complete" {
             self.complete = true;
         } else if let Some(index) = chunk_index(name) {
             self.chunks.insert(index);
@@ -853,7 +1054,9 @@ fn inspect_storage(
         stale_pending_deletions: states
             .iter()
             .filter(|(hash, state)| {
-                state.restoring.is_empty() && !books.get(*hash).is_some_and(|b| b.complete)
+                !state.uploading
+                    && state.restoring.is_empty()
+                    && !books.get(*hash).is_some_and(|b| b.complete)
             })
             .map(|(_, state)| state.pending.len())
             .sum(),
@@ -870,10 +1073,14 @@ fn inspect_storage(
         let has_deletion_marker = state.is_some_and(|d| !d.markers.is_empty());
         let has_pending_delete = state.is_some_and(|d| !d.pending.is_empty());
         let is_orphan = !complete
-            && !has_pending_delete
-            && state.is_none_or(|d| d.restoring.is_empty())
+            && !state.is_some_and(BookDeletion::protects_chunks)
             && !known_local_hashes.contains(hash);
-        let estimated_bytes = chunk_count as u64 * MAX_SEGMENT as u64;
+        let chunk = if objects.versioned {
+            read_manifest(remote, hash, None)?
+        } else {
+            MAX_SEGMENT
+        };
+        let estimated_bytes = chunk_count as u64 * chunk as u64;
         audit.complete_book_count += usize::from(complete);
         audit.total_book_chunks += chunk_count;
         audit.estimated_book_bytes += estimated_bytes;
@@ -898,18 +1105,9 @@ fn inspect_storage(
 
 fn still_inactive(remote: &impl Cloud, hash: &str, control: &SyncControl) -> Result<bool> {
     control.check_cancelled()?;
-    if deletion_states(remote)?
+    Ok(!deletion_states(remote)?
         .get(hash)
-        .is_some_and(|state| !state.pending.is_empty() || !state.restoring.is_empty())
-    {
-        return Ok(false);
-    }
-    control.check_cancelled()?;
-    match remote.get(&format!("{BOOKS}{hash}/complete")) {
-        Ok(_) => Ok(false),
-        Err(error) if error.is::<CloudObjectMissing>() => Ok(true),
-        Err(error) => Err(error),
-    }
+        .is_some_and(BookDeletion::protects_chunks))
 }
 
 /// Re-audit and fail closed on any ambiguous lookup. Never sweep a whole
@@ -937,8 +1135,19 @@ pub fn prune_cloud_orphans(
                     live.record(name);
                 }
             }
+            let guard = format!("{PREFIX}{}.pruning", book.hash);
+            let guarded = remote.needs_prune_guard();
+            // Announce before the final check. A new uploader must see this
+            // intent or we must see its uploading marker (or complete).
+            remote.collection(PREFIX)?;
+            let (intent, expires) = reservation(&book.hash, "pruning", 15 * 60);
+            remote.put_new(&intent, b"prune")?;
+            if guarded {
+                remote.put_new(&guard, b"prune")?;
+            }
             let book_end = update.completed_items + book.chunk_count;
             if live.complete
+                || !still_inactive(remote, &book.hash, control)?
                 || known_local_hashes.contains(&book.hash)
                 || snapshot
                     .get(&book.hash)
@@ -947,18 +1156,47 @@ pub fn prune_cloud_orphans(
                 report.skipped_active += 1;
             } else {
                 for index in live.chunks {
-                    if !still_inactive(remote, &book.hash, control)? {
+                    control.check_cancelled()?;
+                    // A concurrent writer may reserve a delete or restore after our first DELETE.
+                    // Query only this hash on stores with server-side prefix filters.
+                    let interrupted = if guarded {
+                        match remote.get(&guard) {
+                            Ok(value) => value != b"prune",
+                            Err(e) if e.is::<CloudObjectMissing>() => true,
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        remote.has_new_barrier(&book.hash)?
+                    };
+                    if interrupted {
                         report.skipped_active += 1;
                         break;
                     }
+                    match remote.get(&format!("{prefix}complete")) {
+                        Ok(_) => {
+                            report.skipped_active += 1;
+                            break;
+                        }
+                        Err(e) if e.is::<CloudObjectMissing>() => {}
+                        Err(e) => return Err(e),
+                    }
                     control.check_cancelled()?;
+                    if time::OffsetDateTime::now_utc().unix_timestamp() + 60 >= expires {
+                        report.skipped_active += 1;
+                        break;
+                    }
                     remote.delete(&format!("{prefix}{index}"))?;
                     report.removed_chunks += 1;
-                    report.freed_estimated_bytes += MAX_SEGMENT as u64;
+                    report.freed_estimated_bytes +=
+                        book.estimated_bytes / (book.chunk_count as u64);
                     update.completed_items += 1;
                     control.emit(update.clone());
                 }
             }
+            if guarded {
+                remote.delete(&guard)?;
+            }
+            remote.delete(&intent)?;
             // Count skipped chunks toward progress, never toward reclaimed space.
             if update.completed_items < book_end {
                 update.completed_items = book_end;

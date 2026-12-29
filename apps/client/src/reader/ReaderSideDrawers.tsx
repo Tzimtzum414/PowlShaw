@@ -21,7 +21,7 @@ import {
   filterContents,
   initialChapterWindow,
 } from "./contentsIndex";
-import { Icon, WarmDialog, WarmDrawer } from "@/components/primitives";
+import { Icon, MoonWindowAvatar, WarmDialog, WarmDrawer } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { ReaderChapter, ReaderHighlightMark, SearchHit } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
@@ -919,33 +919,219 @@ function PersonalNotes({
   jump,
   openExcerpt,
 }: Pick<Props, "reader" | "jump" | "openExcerpt">) {
-  const groups = useMemo(() => {
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<"all" | "noted" | "highlight" | "bookmarks">("all");
+  const [color, setColor] = useState<"all" | "red" | "green" | "yellow" | "gray" | "custom">("all");
+  const [collapsedChapters, setCollapsedChapters] = useState<Set<number>>(() => new Set());
+  const needle = query.trim().toLowerCase();
+
+  const { attachedGroups, unanchored } = useMemo(() => {
     const byChapter = new Map<number, ReaderHighlightMark[]>();
+    const loose: ReaderHighlightMark[] = [];
     for (const mark of reader.marks) {
+      if (kind === "noted" && !mark.note.trim()) continue;
+      if (kind === "highlight" && mark.note.trim()) continue;
+      if (color === "custom") {
+        if (!mark.customColor) continue;
+      } else if (color !== "all") {
+        if (mark.customColor || mark.color !== color) continue;
+      }
+      if (
+        needle &&
+        ![mark.exact, mark.note, mark.chapterTitle]
+          .filter(Boolean)
+          .some((t) => t.toLowerCase().includes(needle))
+      ) {
+        continue;
+      }
+      if (mark.anchorState === "detached" || mark.anchorState === "needs_relocation") {
+        loose.push(mark);
+        continue;
+      }
       const group = byChapter.get(mark.chapterIndex) ?? [];
       group.push(mark);
       byChapter.set(mark.chapterIndex, group);
     }
-    return Array.from(byChapter).sort(([a], [b]) => a - b);
-  }, [reader.marks]);
-  if (!groups.length) return <p>选中正文即可划线或写笔记。</p>;
-  return groups.map(([index, items]) => (
-    <section key={index}>
-      <h3 className="reader-note-heading ps-display-title">
-        {items[0]!.chapterTitle}
-        <span className="ps-ui-label ps-tabular">{items.length} 条</span>
-      </h3>
-      {items.map((mark) => (
-        <PersonalMark
-          key={(mark.partition ?? "legacy") + ":" + mark.id}
-          reader={reader}
-          jump={jump}
-          openExcerpt={openExcerpt}
-          mark={mark}
+    return {
+      attachedGroups: Array.from(byChapter).sort(([a], [b]) => a - b),
+      unanchored: loose,
+    };
+  }, [reader.marks, kind, color, needle]);
+
+  const matchingBookmarks = useMemo(() => {
+    if (kind !== "bookmarks") return [];
+    return reader.bookmarks.filter(
+      (b) =>
+        b.bookId === reader.book.id &&
+        (!needle ||
+          [b.chapterTitle, b.excerpt]
+            .filter(Boolean)
+            .some((t) => t!.toLowerCase().includes(needle))),
+    );
+  }, [reader.bookmarks, reader.book.id, kind, needle]);
+
+  if (!reader.marks.length && !reader.bookmarks.length) {
+    return (
+      <p className="ps-ui-label text-[var(--ink-secondary)]">
+        选中正文即可划线、写笔记或添加书签。
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="space-y-2 border-b border-[var(--border-hair)] pb-2.5">
+        <SearchField
+          value={query}
+          onValueChange={setQuery}
+          placeholder="搜索本书划线、笔记或书签…"
+          aria-label="搜索本书笔记"
         />
-      ))}
-    </section>
-  ));
+        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="笔记类型筛选">
+          {(
+            [
+              ["all", "全部"],
+              ["noted", "笔记"],
+              ["highlight", "划线"],
+              [
+                "bookmarks",
+                `书签 (${reader.bookmarks.filter((b) => b.bookId === reader.book.id).length})`,
+              ],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={kind === k}
+              onClick={() => setKind(k)}
+              className="reader-action reader-choice min-h-[34px] px-2.5 text-[12px]"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {kind !== "bookmarks" && (
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="划线颜色筛选">
+            {(
+              [
+                ["all", "全色"],
+                ["red", "浅红"],
+                ["green", "浅绿"],
+                ["yellow", "浅黄"],
+                ["gray", "蓝灰"],
+                ["custom", "自选"],
+              ] as const
+            ).map(([c, label]) => (
+              <button
+                key={c}
+                type="button"
+                aria-pressed={color === c}
+                onClick={() => setColor(c)}
+                className="reader-action reader-choice min-h-[32px] px-2 text-[12px]"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {kind === "bookmarks" ? (
+        matchingBookmarks.length ? (
+          <ul className="m-0 list-none divide-y divide-[var(--border-hair)] p-0">
+            {matchingBookmarks.map((b) => (
+              <li key={b.id} className="py-2.5">
+                <button
+                  type="button"
+                  className="block w-full cursor-pointer border-0 bg-transparent p-0 text-left"
+                  onClick={() =>
+                    jump({
+                      chapterIndex: b.chapterIndex,
+                      ...(b.chapterKey ? { chapterKey: b.chapterKey } : {}),
+                      ...(b.paragraphIndex !== undefined
+                        ? { paragraphIndex: b.paragraphIndex }
+                        : {}),
+                      ...(b.offsetUtf16 !== undefined ? { startUtf16: b.offsetUtf16 } : {}),
+                    })
+                  }
+                >
+                  <div className="ps-ui-label text-[13px] font-medium text-[var(--ink-primary)]">
+                    {b.chapterTitle || `第 ${b.chapterIndex + 1} 章`}
+                  </div>
+                  {b.excerpt && (
+                    <p className="ps-marginalia m-0 mt-1 line-clamp-2 text-[13px] text-[var(--ink-secondary)]">
+                      {b.excerpt}
+                    </p>
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="ps-ui-label text-[var(--ink-secondary)]">没有匹配的书签。</p>
+        )
+      ) : !attachedGroups.length && !unanchored.length ? (
+        <p className="ps-ui-label text-[var(--ink-secondary)]">没有匹配的划线或笔记。</p>
+      ) : (
+        <>
+          {attachedGroups.map(([index, items]) => {
+            const collapsed = collapsedChapters.has(index);
+            return (
+              <section key={index}>
+                <h3 className="reader-note-heading ps-display-title">
+                  <button
+                    type="button"
+                    aria-expanded={!collapsed}
+                    onClick={() =>
+                      setCollapsedChapters((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(index)) next.delete(index);
+                        else next.add(index);
+                        return next;
+                      })
+                    }
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent p-0 text-left text-inherit"
+                  >
+                    <span className="min-w-0 truncate">{items[0]!.chapterTitle}</span>
+                    <span className="ps-ui-label ps-tabular shrink-0 text-[12px] text-[var(--ink-muted)]">
+                      {items.length} 条 {collapsed ? "▸" : "▾"}
+                    </span>
+                  </button>
+                </h3>
+                {!collapsed &&
+                  items.map((mark) => (
+                    <PersonalMark
+                      key={(mark.partition ?? "legacy") + ":" + mark.id}
+                      reader={reader}
+                      jump={jump}
+                      openExcerpt={openExcerpt}
+                      mark={mark}
+                    />
+                  ))}
+              </section>
+            );
+          })}
+          {unanchored.length > 0 && (
+            <section className="border-t border-[var(--border-hair)] pt-3">
+              <h3 className="reader-note-heading ps-display-title">
+                未定位笔记
+                <span className="ps-ui-label ps-tabular">{unanchored.length} 条</span>
+              </h3>
+              {unanchored.map((mark) => (
+                <PersonalMark
+                  key={(mark.partition ?? "legacy") + ":" + mark.id}
+                  reader={reader}
+                  jump={jump}
+                  openExcerpt={openExcerpt}
+                  mark={mark}
+                />
+              ))}
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
 }
 
 function Composer({
@@ -1220,7 +1406,8 @@ function Thread({
 
   return (
     <article className="reader-thread">
-      <header>
+      <header className="flex items-center gap-2">
+        <MoonWindowAvatar src={bubble.authorAvatarUrl} name={bubble.authorName} size={28} />
         <strong>{bubble.authorName}</strong>
         {bubble.visibility === "private_self" && (
           <span aria-label="仅自己可见" role="img">
@@ -1254,9 +1441,17 @@ function Thread({
       {bubble.replies.length > 0 && (
         <div className="reader-replies">
           {bubble.replies.map((r) => (
-            <p key={r.id}>
-              <strong>{r.authorName}</strong> · {r.body}
-            </p>
+            <div key={r.id} className="flex items-start gap-2 py-1">
+              <MoonWindowAvatar
+                src={r.authorAvatarUrl}
+                name={r.authorName}
+                size={22}
+                className="mt-0.5"
+              />
+              <p className="m-0 min-w-0 flex-1">
+                <strong>{r.authorName}</strong> · {r.body}
+              </p>
+            </div>
           ))}
         </div>
       )}

@@ -20,6 +20,8 @@ fn validate_typography(patch: &V) -> Result<()> {
                         | "genryumin"
                         | "fangsong"
                         | "wenkai"
+                        | "sans"
+                        | "rounded"
                         | "system_sans"
                         | "system_serif"
                 ) || custom_font(key)
@@ -520,6 +522,70 @@ mod tests {
     }
 
     #[test]
+    fn smart_and_builtin_fonts_round_trip_globally_and_per_book() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = Partition::open(root.path(), "device")?;
+        for family in ["sans", "rounded"] {
+            let v2 = json!({"version":2,"font":{"family":family,"publisherMode":"smart"}});
+            typography_v2(&p, "global", "reader", Some(&v2))?;
+            assert_eq!(typography_v2(&p, "global", "reader", None)?, v2);
+            let patch = json!({"fontFamily":family,"typographyV2":v2});
+            typography(&p, "b", Some(&patch))?;
+            assert_eq!(typography(&p, "b", None)?, patch);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn device_font_and_size_do_not_reset_a_peers_portable_family() -> Result<()> {
+        use ps_sync_byos::{Journal, Segment};
+        let root = tempfile::tempdir()?;
+        let a = Partition::open(&root.path().join("a"), "device")?;
+        let b = Partition::open(&root.path().join("b"), "device")?;
+        super::super::prepare(&a)?;
+        super::super::prepare(&b)?;
+        let local = Journal::open(&a.db)?;
+        let peer = Journal::open(&b.db)?;
+        let source = json!({"fontFamily":"sans","fontSizePx":21,"typographyV2":{"version":2,
+            "font":{"family":"sans","publisherMode":"smart","size":21}}});
+        typography(&a, "b", Some(&source))?;
+        local.capture_local()?;
+        let first = Segment::new("a", 1, 1, None, &local.versions()?)?;
+        peer.replay(&first.path, &first.bytes)?;
+        peer.apply_cloud()?;
+        let custom = "b".repeat(32);
+        typography(
+            &b,
+            "b",
+            Some(&json!({"fontFamily":custom,"fontSizePx":16,"typographyV2":
+            {"version":2,"font":{"family":custom,"size":16},"layout":{"columns":"single"}}})),
+        )?;
+        peer.capture_local()?;
+        assert_eq!(json!(peer.versions()?), json!(local.versions()?));
+        typography(
+            &a,
+            "b",
+            Some(&json!({"fontFamily":"rounded","typographyV2":{"version":2,
+            "font":{"family":"rounded","weight":600}}})),
+        )?;
+        local.capture_local()?;
+        let second = Segment::new("a", 1, 2, Some(&first.digest()), &local.versions()?)?;
+        peer.replay(&second.path, &second.bytes)?;
+        peer.apply_cloud()?;
+        let prefs = typography(&b, "b", None)?;
+        assert_eq!(prefs["fontFamily"], custom);
+        assert_eq!(prefs["fontSizePx"], 16);
+        assert_eq!(
+            prefs["typographyV2"]["font"],
+            json!({"family":custom,"publisherMode":"smart","size":16,"weight":600})
+        );
+        assert_eq!(prefs["typographyV2"]["layout"]["columns"], "single");
+        peer.capture_local()?;
+        assert_eq!(json!(peer.versions()?), json!(local.versions()?));
+        Ok(())
+    }
+
+    #[test]
     fn book_typography_reset_and_reenable_survive_cloud_replay() -> Result<()> {
         use ps_sync_byos::{Journal, Segment};
         let root = tempfile::tempdir()?;
@@ -564,6 +630,13 @@ mod tests {
             previous = Some(segment.digest());
             peer.replay(&segment.path, &segment.bytes)?;
             peer.apply_cloud()?;
+            if i < 3 {
+                expected = if i == 0 {
+                    json!({})
+                } else {
+                    json!({"enabled":patch["enabled"]})
+                };
+            }
             assert_eq!(typography(&b, "b", None)?, expected);
         }
         Ok(())

@@ -222,7 +222,8 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
             .union(CharacterSet(charactersIn: "\"'<>"))
         guard raw.hasPrefix("https://powlshaw.com/") ||
                 raw.hasPrefix("https://github.com/Tzimtzum414/PowlShaw/") ||
-                raw.hasPrefix("https://accounts.google.com/o/oauth2/"),
+                raw.hasPrefix("https://accounts.google.com/o/oauth2/") ||
+                raw.hasPrefix("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"),
               raw.rangeOfCharacter(from: forbidden) == nil,
               let url = URL(string: raw), url.scheme == "https" else {
             invoke.reject("Unsupported update URL")
@@ -346,7 +347,7 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
         let storage = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                   appropriateFor: nil, create: false)
         guard directory.deletingLastPathComponent().path == storage.resolvingSymlinksInPath().path,
-              directory.lastPathComponent.hasPrefix(".backup-"), ["psv3", "md"].contains(source.pathExtension),
+              directory.lastPathComponent.hasPrefix(".backup-"), ["psv3", "md", "txt", "json"].contains(source.pathExtension),
               FileManager.default.isReadableFile(atPath: source.path) else {
             invoke.reject("Backup unavailable")
             return

@@ -32,6 +32,7 @@ pub(crate) fn url(token: &str, key: &str) -> String {
     };
     format!("{prefix}/v3/{token}/{key}")
 }
+pub(crate) mod storage;
 mod zip_cache;
 
 fn account_image(p: &Partition, path: &str) -> Result<Loader> {
@@ -930,31 +931,7 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
             );
         }
         "storage_get_usage" | "storage_clear_cache" => {
-            let (mut local, mut cache, mut covers, mut fts) = (0u64, 0u64, 0u64, 0u64);
-            for p in c.parts() {
-                if name == "storage_clear_cache" {
-                    p.db.execute("DELETE FROM remote_cache", [])?;
-                    p.finish_cleanup()?;
-                    p.db.execute_batch("PRAGMA shrink_memory;")?;
-                }
-                let bytes=p.db.query_row("SELECT coalesce(sum(file_size_bytes),0) FROM local_books WHERE storage_mode='copy'",[],|r|r.get::<_,u64>(0))?;
-                if p.scope == "device" {
-                    local += bytes
-                } else {
-                    cache += bytes
-                }
-                for f in std::fs::read_dir(p.dir.join("covers"))? {
-                    covers += f?.metadata()?.len()
-                }
-                fts += p.db.query_row(
-                    "SELECT coalesce(sum(length(block)),0) FROM chapter_fts_data",
-                    [],
-                    |r| r.get::<_, u64>(0),
-                )?;
-            }
-            return Ok(
-                json!({"localBooksBytes":local,"coReadingCacheBytes":cache,"coverThumbnailsBytes":covers,"ftsIndexBytes":fts}),
-            );
+            return storage::usage(c, name == "storage_clear_cache", a, None);
         }
         _ => anyhow::bail!("command"),
     }
@@ -982,12 +959,16 @@ mod tests {
         assert!(positions::toggle(&p, "book", &legacy)?);
         assert!(positions::toggle(&p, "book", &positioned)?);
         assert!(positions::toggle(&p, "book", &positioned)?);
-        positioned["startUtf16"] = json!(42);
+        positioned["startUtf16"] = json!(21);
+        positioned["excerpt"] = json!("updated");
+        assert!(positions::toggle(&p, "book", &positioned)?);
+        positioned["startUtf16"] = json!(34);
         assert!(positions::toggle(&p, "book", &positioned)?);
         let items = positions::bookmarks(&p, "book")?;
-        assert_eq!(items.len(), 2);
-        let mark = items.iter().find(|m| m["paragraphIndex"] == 2).unwrap();
-        assert_eq!(mark["startUtf16"], 9);
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().any(|m| m["startUtf16"] == 34));
+        let mark = items.iter().find(|m| m["startUtf16"] == 21).unwrap();
+        assert_eq!(mark["excerpt"], "updated");
         assert!(mark.get("offsetUtf16").is_none());
         let selected: String = p.db.query_row(
             "SELECT id FROM bookmarks WHERE instr(id,'rb:2:9:')=1",
@@ -1001,16 +982,15 @@ mod tests {
         };
         let mut remove = json!({"chapterIndex":1,"chapterKey":"ch-0","bookmarkId":selected});
         assert!(!positions::toggle(&p, "book", &remove)?);
-        assert_eq!(count()?, 2);
+        assert_eq!(count()?, 3);
         remove["chapterIndex"] = json!(0);
         assert!(!positions::toggle(&p, "book", &remove)?);
         assert!(!positions::toggle(&p, "book", &remove)?);
-        assert_eq!(count()?, 1);
+        assert_eq!(count()?, 2);
         assert!(!positions::toggle(&p, "book", &legacy)?);
-        assert_eq!(count()?, 0);
-        assert!(positions::toggle(&p, "book", &positioned)?);
+        assert_eq!(count()?, 1);
         let items = positions::bookmarks(&p, "book")?;
-        assert_eq!(items[0]["startUtf16"], 42);
+        assert_eq!(items[0]["startUtf16"], 34);
         let mut sibling = positioned.clone();
         sibling["paragraphIndex"] = json!(3);
         sibling["startUtf16"] = V::Null;
@@ -1020,7 +1000,7 @@ mod tests {
         assert_eq!(other["startUtf16"], 9);
         sibling["bookmarkId"] = other["id"].clone();
         assert!(!positions::toggle(&p, "book", &sibling)?);
-        assert_eq!(positions::bookmarks(&p, "book")?[0]["startUtf16"], 42);
+        assert_eq!(positions::bookmarks(&p, "book")?[0]["startUtf16"], 34);
         // Older device data can have only a preference or only an rb: id.
         p.db.execute("UPDATE bookmarks SET id='old'", [])?;
         p.db.execute(
@@ -1029,7 +1009,7 @@ mod tests {
         )?;
         assert!(positions::toggle(&p, "book", &positioned)?);
         assert_eq!(count()?, 1);
-        assert_eq!(positions::bookmarks(&p, "book")?[0]["startUtf16"], 42);
+        assert_eq!(positions::bookmarks(&p, "book")?[0]["startUtf16"], 34);
         p.db.execute("UPDATE bookmarks SET id='rb:4:3:restored'", [])?;
         assert_eq!(positions::bookmarks(&p, "book")?[0]["paragraphIndex"], 4);
         Ok(())

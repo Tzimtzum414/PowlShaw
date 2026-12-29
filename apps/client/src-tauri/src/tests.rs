@@ -14,6 +14,12 @@ fn port_argument_keys(tail: &str) -> Vec<&str> {
     if args.starts_with("options?.cacheOnly") {
         return vec!["cacheOnly"];
     }
+    // The cancellation adapter omits the entire object without a job id.
+    let args = args.strip_prefix("jobId ? ").unwrap_or(args);
+    assert!(
+        args.starts_with('{'),
+        "expected a literal argument object: {args:.80}"
+    );
     // Conditional spreads contain nested object literals.
     let mut depth = 0;
     let end = args
@@ -86,7 +92,13 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
         if adapter == "submit" {
             keys.push("operationId");
         }
-        if name == "notes_export_markdown" {
+        if matches!(
+            name,
+            "byos_trigger_sync" | "byos_cancel_sync" | "storage_clear_cache" | "byos_clear_history"
+        ) {
+            let allowed = fields(name).unwrap();
+            assert!(keys.iter().all(|key| allowed.contains(key)), "{name}");
+        } else if name == "notes_export_markdown" {
             let allowed = fields(name).unwrap();
             assert!(keys.contains(&"markdown"), "{name}");
             assert!(keys.iter().all(|key| allowed.contains(key)), "{name}");
@@ -99,6 +111,27 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
             first || name == "fonts_import_custom",
             "duplicate command: {name}"
         );
+    }
+    // These native extensions are also callable by newer ports. Check their
+    // exact allowlists even when building with the previous compatible port.
+    for (name, keys) in [
+        ("byos_onedrive_auth_start", &[] as &[&str]),
+        (
+            "byos_onedrive_auth_finish",
+            &["code", "nonce", "syncBookFiles", "autoSyncOnLaunch"],
+        ),
+        ("byos_onedrive_auth_cancel", &["nonce"]),
+        ("byos_diagnose_network", &["provider"]),
+        ("byos_network_changed", &["networkType"]),
+        ("byos_cloud_quota", &[]),
+        ("byos_clear_history", &["clearAudit", "clearHistory"]),
+        (
+            "export_notes_snapshot",
+            &["records", "format", "fields", "public"],
+        ),
+    ] {
+        assert_eq!(fields(name), Some(keys));
+        found.insert(format!("allow-{}", name.replace('_', "-")));
     }
     for platform in [
         include_str!("../capabilities/desktop.json"),
@@ -826,5 +859,151 @@ fn windows_send_only_requested_text_and_keep_concurrent_images_live() -> Result<
     assert!(c.host.handle(second).is_ok());
     c.close_book(&comic);
     assert!(c.host.handle(second).is_err() && c.sessions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn shelf_removal_restores_by_identity_and_queues_cloud_delete_atomically() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut client = offline_client(root.path())?;
+    let p = &mut client.personal;
+    let path = root.path().join("test.txt");
+    std::fs::write(&path, "A line from a book")?;
+    let id = ps_importer::import(p, &path, ps_importer::Mode::Copy)?;
+    p.db.execute("INSERT INTO marks(id,book_id,kind,quote,locator_json,updated_at) VALUES('plain',?1,'highlight','line','{}',1)",[&id])?;
+    p.db.execute(
+        "INSERT INTO bookmarks VALUES('bm',?,0,'a','chapter','line',1)",
+        [&id],
+    )?;
+    p.db.execute("INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('book',?,'bookmark.locator:bm','42')",[&id])?;
+    p.db.execute(
+        "INSERT INTO reading_progress(book_id,updated_at,furthest_offset) VALUES(?,1,42)",
+        [&id],
+    )?;
+    assert!(
+        p.stage_remove_with_options(&[&id], ps_db::RemoveMode::RemoveEntry, false, true)
+            .is_err()
+    );
+    assert_eq!(p.books()?.len(), 1);
+    crate::commands::set(p, "byos_originals_destination", &json!("dest"))?;
+    p.db.execute_batch("CREATE TEMP TRIGGER ensure_intent BEFORE INSERT ON preferences WHEN NEW.key='shelf.removed' AND NOT EXISTS(SELECT 1 FROM client_settings WHERE key GLOB 'byos_delete:dest:*' AND json_extract(value,'$.Pending.identity') IS NOT NULL) BEGIN SELECT RAISE(ABORT,'missing intent'); END;")?;
+    p.stage_remove_with_options(&[&id], ps_db::RemoveMode::RemoveEntry, false, true)?;
+    p.flush_purge_for_book(&id)?;
+    assert!(p.db.query_row(
+        "SELECT book_id IS NULL AND quote='line' FROM marks WHERE id='plain'",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
+    let book = ps_importer::import(p, &path, ps_importer::Mode::Copy)?;
+    assert!(p.db.query_row("SELECT EXISTS(SELECT 1 FROM marks WHERE id='plain' AND book_id=?1 AND locator_json='{}')
+        AND EXISTS(SELECT 1 FROM bookmarks WHERE id='bm' AND book_id=?1)
+        AND EXISTS(SELECT 1 FROM preferences WHERE target_id=?1 AND key='bookmark.locator:bm' AND value_json='42')
+        AND EXISTS(SELECT 1 FROM reading_progress WHERE book_id=?1 AND furthest_offset=42)",[&book],|r|r.get::<_,bool>(0))?);
+    p.stage_remove_with_options(&[&book], ps_db::RemoveMode::RemoveEntry, true, false)?;
+    p.flush_purge_for_book(&book)?;
+    ps_importer::import(p, &path, ps_importer::Mode::Copy)?;
+    assert!(p.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM marks) AND NOT EXISTS(SELECT 1 FROM bookmarks) AND NOT EXISTS(SELECT 1 FROM reading_progress)",[],|r|r.get::<_,bool>(0))?);
+    Ok(())
+}
+
+#[test]
+fn disk_usage_counts_real_files_and_only_cleans_rebuildable_data() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut c = offline_client(root.path())?;
+    let path = root.path().join("source.txt");
+    std::fs::write(&path, "123456789")?;
+    let id = ps_importer::import(&mut c.personal, &path, ps_importer::Mode::Copy)?;
+    let dir = &c.personal.dir;
+    for name in ["net-cache", "fonts", "updates", "tmp", "transfers/a/b"] {
+        std::fs::create_dir_all(dir.join(name))?;
+    }
+    for name in [
+        "net-cache/a",
+        "fonts/face.ttf",
+        "tmp/fresh",
+        "updates/old.exe",
+        "transfers/a/b/original.part",
+    ] {
+        std::fs::write(dir.join(name), b"abc")?;
+    }
+    c.personal.db.execute(
+        "UPDATE local_books SET file_size_bytes=99 WHERE id=?",
+        [&id],
+    )?;
+    let stale_manifest = dir.join("transfers/a/b/manifest.json");
+    std::fs::write(&stale_manifest, b"{}")?;
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_manifest)?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400))?;
+    let usage = reader::execute(&c, "storage_get_usage", &json!({}))?;
+    assert_eq!(usage["localBooksBytes"], 9);
+    assert_eq!(usage["safeCleanableBytes"], 6);
+    let after = reader::execute(
+        &c,
+        "storage_clear_cache",
+        &json!({"clearIncompleteTransfers":true}),
+    )?;
+    assert_eq!(after["freedBytes"], 6);
+    assert_eq!(after["importedFontsBytes"], 3);
+    assert_eq!(after["incompleteTransfersBytes"], 5);
+    assert!(stale_manifest.exists());
+    assert_eq!(after["localBooksBytes"], 9);
+    c.personal.db.execute(
+        "UPDATE local_books SET local_file_released=1 WHERE id=?",
+        [id],
+    )?;
+    assert_eq!(
+        reader::execute(&c, "storage_get_usage", &json!({}))?["localBooksBytes"],
+        0
+    );
+    assert!(path.is_file());
+    Ok(())
+}
+
+#[test]
+fn note_exports_recheck_ownership_permissions_and_public_budget() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut c = offline_client(root.path())?;
+    c.personal.db.execute_batch("INSERT INTO marks(id,kind,note,updated_at,owned) VALUES('mine','note','original',0,1),('theirs','note','other',0,0)")?;
+    let mut args = json!({"records":[{"scopeKey":"device","id":"mine","note":"forged"}]});
+    assert_eq!(native::notes_snapshot(&c, &args)?[0]["note"], "original");
+    args["public"] = json!(true);
+    assert!(native::notes_snapshot(&c, &args).is_err());
+    args["public"] = json!(false);
+    args["records"][0]["id"] = json!("theirs");
+    assert!(native::notes_snapshot(&c, &args).is_err());
+    let account = ps_db::Partition::open(&root.path().join("acct"), "acct:user")?;
+    prepare(&account)?;
+    crate::commands::set(
+        &account,
+        "session",
+        &json!({"authenticated":true,"accountScope":"user"}),
+    )?;
+    account.db.execute_batch("INSERT INTO local_books(id,remote_ref,source_kind,stable_identity,title,format,created_at,enrolled,status) VALUES('b','ref','reading_book','reading:b','book','TXT',1,1,'concluded');
+        INSERT INTO marks(id,book_id,kind,note,quote,visibility,updated_at) VALUES('mark','b','note','text','ok','public',1)")?;
+    c.account = Some(account);
+    let args = json!({"records":[{"id":"mark","scopeKey":"user"}],"fields":["quote"]});
+    assert_eq!(native::notes_snapshot(&c, &args)?[0]["quote"], "ok");
+    let p = c.account.as_ref().unwrap();
+    p.db.execute("UPDATE marks SET quote=?", ["字".repeat(1001)])?;
+    assert!(native::notes_snapshot(&c, &args).is_err());
+    p.db.execute("UPDATE marks SET quote=?", ["𠀀".repeat(500)])?;
+    assert!(native::notes_snapshot(&c, &args).is_ok());
+    p.db.execute("UPDATE marks SET quote=quote||'x'", [])?;
+    assert!(native::notes_snapshot(&c, &args).is_err());
+    p.db.execute(
+        r#"UPDATE marks SET quote='short',locator_json='{"publicationStatus":"unpublished"}'"#,
+        [],
+    )?;
+    let mut unpublished = json!({"records":args["records"]});
+    assert_eq!(
+        native::notes_snapshot(&c, &unpublished)?[0]["visibility"],
+        "private_self"
+    );
+    unpublished["public"] = json!(true);
+    assert!(native::notes_snapshot(&c, &unpublished).is_err());
+    p.record_denied_book("ref", None, "taken_down")?;
+    assert!(native::notes_snapshot(&c, &args).is_err());
     Ok(())
 }

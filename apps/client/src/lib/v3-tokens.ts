@@ -379,6 +379,14 @@ export interface ReadingFontPreset {
   readonly opticalScale: number;
   readonly cssFamily: string;
   readonly source: "bundled" | "system" | "custom";
+  /** Real installed weights for this font family (sorted ascending). */
+  readonly weights?: readonly number[];
+  /** True only when backed by a variable font `wght` axis. */
+  readonly isVariable?: boolean;
+  readonly weightMin?: number;
+  readonly weightMax?: number;
+  /** Optional width/stretch styles available inside a grouped family. */
+  readonly stretches?: readonly string[];
 }
 
 // React shares one stylesheet link per URL, including during repeated renders.
@@ -397,6 +405,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
     opticalScale: 1.0,
     cssFamily: "var(--font-body-serif)",
     source: "bundled",
+    weights: [400, 600],
   },
   {
     key: "genryumin",
@@ -406,6 +415,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
     cssFamily:
       '"PS-CJK-Punct-Display", "Newsreader", "GenRyuMin", "Source Han Serif SC", Georgia, serif',
     source: "bundled",
+    weights: [400, 500],
   },
   {
     key: "fangsong",
@@ -417,6 +427,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
       return '"PS-CJK-Punct-Fangsong", "Newsreader", "Zhuque Fangsong", "STFangsong", "FangSong", serif';
     },
     source: "bundled",
+    weights: [400],
   },
   {
     key: "wenkai",
@@ -428,6 +439,31 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
       return '"PS-CJK-Punct-Wenkai", "LXGW WenKai", "Kaiti SC", "STKaiti", serif';
     },
     source: "bundled",
+    weights: [400],
+  },
+  {
+    key: "sans",
+    label: "思源黑体",
+    sample: "微风拂过素纸，行间留白如晨光。",
+    opticalScale: 0.97,
+    get cssFamily() {
+      ensureOptionalReadingFontsLoaded();
+      return '"PS-CJK-Punct-Sans", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+    },
+    source: "bundled",
+    weights: [400, 600],
+  },
+  {
+    key: "rounded",
+    label: "资源圆体",
+    sample: "微风拂过素纸，行间留白如晨光。",
+    opticalScale: 0.98,
+    get cssFamily() {
+      ensureOptionalReadingFontsLoaded();
+      return '"PS-CJK-Punct-Rounded", "Resource Han Rounded CN", "PingFang SC", "Microsoft YaHei", sans-serif';
+    },
+    source: "bundled",
+    weights: [400],
   },
   {
     key: "system_sans",
@@ -436,6 +472,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
     opticalScale: 0.97,
     cssFamily: "var(--font-ui)",
     source: "system",
+    weights: [300, 400, 500, 600, 700],
   },
   {
     key: "system_serif",
@@ -444,6 +481,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
     opticalScale: 1.0,
     cssFamily: '"Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", Georgia, serif',
     source: "system",
+    weights: [400, 700],
   },
 ];
 

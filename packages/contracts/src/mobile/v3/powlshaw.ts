@@ -44,6 +44,16 @@ const post = z.strictObject({
   title: ref.nullable(),
   author: displayByline,
   authorAvatarUrl: z.string().nullable().optional(),
+  authors: z
+    .array(
+      z.strictObject({
+        name: displayByline,
+        profileSlug: ref.nullable().optional(),
+        avatarUrl: z.string().nullable().optional(),
+      }),
+    )
+    .max(12)
+    .optional(),
   visibility,
   isPublic: z.boolean().optional(),
   createdAt: timestamp,

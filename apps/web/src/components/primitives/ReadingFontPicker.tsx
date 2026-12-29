@@ -15,11 +15,10 @@ import {
   deleteCustomReadingFont,
   ensureReadingFontReadyForText,
   extractCustomFontId,
-  importCustomReadingFontBytes,
+  importInstalledReadingFont,
   importCustomReadingFontFile,
   isLocalFontAccessSupported,
   listCustomReadingFonts,
-  MAX_CUSTOM_READING_FONT_BYTES,
   MAX_CUSTOM_READING_FONTS,
   queryInstalledLocalFonts,
   quoteCssFontFamily,
@@ -181,16 +180,8 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
     setFeedback(null);
     setInstalledError(null);
     try {
-      const blob = await item.blob();
-      if (blob.size > MAX_CUSTOM_READING_FONT_BYTES) {
-        setInstalledError(readingPaperCopy.readingFontSizeError);
-        return;
-      }
-      const buffer = await blob.arrayBuffer();
-      const outcome = await importCustomReadingFontBytes(
-        buffer,
-        item.fullName || item.family,
-        `${item.postscriptName || item.family}.ttf`,
+      const outcome = await importInstalledReadingFont(
+        item,
         readingPaperCopy.readingFontCustomSectionTitle,
       );
       if (!outcome.ok) {
@@ -241,8 +232,11 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
       ? installedFonts.filter(
           (item) =>
             item.family.toLowerCase().includes(q) ||
-            item.fullName.toLowerCase().includes(q) ||
-            item.postscriptName.toLowerCase().includes(q),
+            item.faces.some(
+              (face) =>
+                face.fullName.toLowerCase().includes(q) ||
+                face.postscriptName.toLowerCase().includes(q),
+            ),
         )
       : installedFonts;
     return list;
@@ -456,10 +450,10 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
                         fontFamily: `${quoteCssFontFamily(item.family)}, var(--font-body-serif)`,
                       }}
                     >
-                      {item.fullName || item.family}
+                      {item.family}
                     </span>
-                    <span className="shrink-0 text-[12px] text-[var(--ink-muted)]">
-                      {item.style}
+                    <span className="max-w-[50%] truncate text-[12px] font-medium text-[var(--ink-muted)]">
+                      {item.faces.map((face) => face.style).join(" / ")}
                     </span>
                   </button>
                 ))}

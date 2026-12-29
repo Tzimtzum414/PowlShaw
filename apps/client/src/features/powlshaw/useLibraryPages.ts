@@ -9,12 +9,14 @@ import {
   readerColumns,
 } from "@/reader/readerAnchor";
 import {
+  buildProgressSnapshot,
   layoutFingerprint,
   measureWorkPages,
   pageNumbers,
   scrollLeaves,
   type BookPages,
 } from "@/reader/book-pages";
+import { resolveFractionToBookTarget } from "@powlshaw/reader-core";
 import { savePlace } from "./libraryHistory";
 import { createPageMotion, offset, type PageMotion } from "@/reader/pageMotion";
 
@@ -294,6 +296,32 @@ export function useLibraryPages(
     },
     [paged],
   );
+  const currentOrdinal = work
+    ? Math.max(
+        0,
+        work.toc.findIndex(
+          (entry) =>
+            entry.slug === (work.currentChapter?.slug ?? work.chapterSlug) || entry.isCurrent,
+        ),
+      )
+    : 0;
+  const snapshot = measurement
+    ? buildProgressSnapshot(
+        measurement.pages,
+        currentOrdinal,
+        Math.round(ratio * Math.max(0, pages - 1)),
+        measurement.spread,
+        paged ? undefined : ratio,
+        false,
+      )
+    : null;
+  const resolveWholeWork = (fraction: number) => {
+    if (!work || !measurement) return null;
+    const target = resolveFractionToBookTarget(measurement.pages.chapterPages, fraction);
+    const tocEntry = work.toc[target.chapterOrdinal];
+    if (!tocEntry) return null;
+    return { slug: tocEntry.slug, chapterFraction: target.chapterFraction };
+  };
   return {
     retain,
     motion,
@@ -302,6 +330,8 @@ export function useLibraryPages(
     ratio,
     getRatio,
     pages,
+    snapshot,
+    resolveWholeWork,
     folio:
       measurement &&
       pageNumbers(

@@ -86,14 +86,38 @@ export function NoteQuickEditor({
     [open],
   );
   const [error, setError] = useState("");
+  const [draftSaved, setDraftSaved] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const initialDraftRef = useRef(initialNote);
+  // Hash key with FNV-1a and keep in sessionStorage so raw quote text never persists in
+  // localStorage across accounts or after a D94 takedown.
+  const draftKey = (() => {
+    let h = 2166136261;
+    const seed = `${isCoReading ? "co" : "loc"}|${initialColor}|${quoteText.length}|${quoteText}`;
+    for (let i = 0; i < seed.length; i++) {
+      h ^= seed.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `ps_v3_note_draft_${(h >>> 0).toString(16)}`;
+  })();
 
   useEffect(() => {
     if (!open) return;
-    setNote(initialNote);
+    let restored = initialNote;
+    try {
+      const saved = sessionStorage.getItem(draftKey);
+      if (!initialNote.trim() && saved && saved.trim()) {
+        restored = saved;
+        setDraftSaved(true);
+      } else {
+        setDraftSaved(false);
+      }
+    } catch {
+      setDraftSaved(false);
+    }
+    setNote(restored);
     setError("");
     initialDraftRef.current = initialNote;
     setColor(initialColor);
@@ -102,7 +126,33 @@ export function NoteQuickEditor({
     setVisibility(initialVisibility);
     const id = window.setTimeout(() => textareaRef.current?.focus(), 60);
     return () => window.clearTimeout(id);
-  }, [open, initialNote, initialColor, initialVisibility, initialCustomColor, initialStyle]);
+  }, [
+    open,
+    initialNote,
+    initialColor,
+    initialVisibility,
+    initialCustomColor,
+    initialStyle,
+    draftKey,
+  ]);
+
+  useEffect(() => {
+    if (!open) return;
+    const timer = window.setTimeout(() => {
+      try {
+        if (note.trim() && note !== initialDraftRef.current) {
+          sessionStorage.setItem(draftKey, note);
+          setDraftSaved(true);
+        } else {
+          sessionStorage.removeItem(draftKey);
+          setDraftSaved(false);
+        }
+      } catch {
+        /* ignore storage restrictions */
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [open, note, draftKey]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -188,7 +238,14 @@ export function NoteQuickEditor({
           });
       if (inFlight.current !== request) return;
       if (warning) setError(warning);
-      else onClose();
+      else {
+        try {
+          sessionStorage.removeItem(draftKey);
+        } catch {
+          /* ignore */
+        }
+        onClose();
+      }
     } catch {
       if (inFlight.current === request)
         setError(remove ? "删除失败，请重试。" : "笔记未能保存，请重试。");
@@ -278,11 +335,14 @@ export function NoteQuickEditor({
             className="ps-prose w-full resize-none rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-page)] p-3 text-[16px] leading-relaxed text-[var(--ink-primary)] focus-visible:outline-2 focus-visible:outline-[var(--border-control)] focus-visible:outline-offset-2"
           />
           <div
-            className="ps-ui-label mt-1 text-right ps-tabular text-[12px] text-[var(--ink-secondary)]"
+            className="ps-ui-label mt-1 flex items-center justify-between gap-2 ps-tabular text-[12px] text-[var(--ink-secondary)]"
             aria-live="polite"
           >
-            {tooLong && "内容过长，请缩短后再保存。"}
-            {note.length} / {limit}
+            <span>{draftSaved ? "草稿已自动暂存本机" : ""}</span>
+            <span>
+              {tooLong && "内容过长，请缩短后再保存。"}
+              {note.length} / {limit}
+            </span>
           </div>
           {published && effectiveVisibility === "public" && note.trim() && (
             <p className="ps-ui-label mt-1">修改本机笔记不会更改已发布的批注。</p>

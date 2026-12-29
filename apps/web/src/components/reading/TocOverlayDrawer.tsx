@@ -1,5 +1,7 @@
 "use client";
 
+import { Avatar } from "@/components/primitives/Avatar";
+
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
 import Link from "@/components/primitives/IntentLink";
@@ -627,7 +629,16 @@ export function TocOverlayDrawer({
                         className="block space-y-1 p-3 no-underline hover:bg-[var(--bg-whisper)]"
                       >
                         <div className="flex items-center justify-between gap-2 font-[family-name:var(--font-ui)] text-[12px] font-medium">
-                          <span className="text-[var(--ink-primary)]">{hit.displayName}</span>
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-[var(--ink-primary)]">
+                            {hit.profileSlug ? (
+                              <Avatar
+                                nickname={hit.displayName}
+                                avatarUrl={hit.avatarUrl}
+                                size={24}
+                              />
+                            ) : null}
+                            <span className="truncate">{hit.displayName}</span>
+                          </span>
                           <span className="text-[var(--ink-muted)]">第 {hit.chapterIndex} 章</span>
                         </div>
                         {hit.quoteExact ? (

@@ -1,3 +1,8 @@
+import {
+  buildWholeBookProgressSnapshot,
+  formatWholeBookFolio,
+  type ReadingProgressSnapshot,
+} from "@powlshaw/reader-core";
 import type { LibraryWorkContent, ReaderChapter, ReaderTypographyPrefs } from "@/ports/types";
 
 export const folioModes = ["book", "chapter", "off"] as const;
@@ -16,6 +21,7 @@ export type BookPages = {
   chapterTotal: number;
   bookTotal: number;
   estimated: boolean;
+  chapterPages: readonly number[];
 };
 
 // Keep only numbers and chapter keys across window evictions. Limit the number of
@@ -26,11 +32,13 @@ export function layoutFingerprint(
   frame: Pick<HTMLElement, "clientWidth" | "clientHeight">,
   prefs: ReaderTypographyPrefs,
   spread: boolean,
+  opticalScale = 1,
 ) {
   const type = prefs.typographyV2;
   return [
     frame.clientWidth + "x" + frame.clientHeight,
     prefs.fontSizePx,
+    opticalScale,
     prefs.lineHeight,
     prefs.fontKey,
     JSON.stringify(type?.layout ?? prefs.marginPreset),
@@ -103,15 +111,17 @@ export function measureBookPages(
   let before = 0;
   let bookTotal = 0;
   let estimated = false;
+  const chapterPages: number[] = [];
   chapters.forEach((chapter, i) => {
     const sample = measured.get(chapter.key);
     if (!sample) estimated = true;
     const count =
       sample?.leaves ?? Math.max(1, Math.round((weights[i] || fallback) / weightPerLeaf));
+    chapterPages.push(count);
     if (i < ordinal) before += count;
     bookTotal += count;
   });
-  return { before, chapterTotal, bookTotal, estimated };
+  return { before, chapterTotal, bookTotal, estimated, chapterPages };
 }
 
 type WorkPagesInput = Pick<
@@ -142,7 +152,34 @@ export function pageNumbers(pages: BookPages, page: number, spread: boolean, scr
       ? page * (spread ? 2 : 1)
       : Math.round(scrolled * (pages.chapterTotal - 1));
   const chapterPage = Math.max(1, Math.min(pages.chapterTotal, index + 1));
-  return { ...pages, chapterPage, bookPage: pages.before + chapterPage };
+  const bookPage = pages.before + chapterPage;
+  const spreadEndBookPage =
+    scrolled === undefined &&
+    spread &&
+    chapterPage < pages.chapterTotal &&
+    bookPage < pages.bookTotal
+      ? bookPage + 1
+      : null;
+  return { ...pages, chapterPage, bookPage, spreadEndBookPage };
+}
+
+export function buildProgressSnapshot(
+  pages: BookPages,
+  ordinal: number,
+  page: number,
+  spread: boolean,
+  scrolled?: number,
+  isFinished = false,
+): ReadingProgressSnapshot {
+  return buildWholeBookProgressSnapshot({
+    chapterOrdinal: ordinal,
+    chapterPages: pages.chapterPages,
+    pageIndex: page,
+    spread,
+    ...(scrolled !== undefined ? { scrollFraction: scrolled } : {}),
+    isEstimated: pages.estimated,
+    isFinished,
+  });
 }
 
 export function formatFolio(
@@ -154,6 +191,16 @@ export function formatFolio(
   if (mode === "chapter")
     return scrollPercent === undefined
       ? `${pages.chapterPage} / ${pages.chapterTotal}`
-      : `${scrollPercent}%`;
-  return `${pages.bookPage} / ${pages.bookTotal}`;
+      : `${Number(scrollPercent.toFixed(1))}%`;
+  return formatWholeBookFolio(
+    {
+      bookPage: pages.bookPage,
+      spreadEndBookPage: pages.spreadEndBookPage,
+      bookTotal: pages.bookTotal,
+      chapterPage: pages.chapterPage,
+      chapterTotal: pages.chapterTotal,
+      isEstimated: pages.estimated,
+    },
+    mode,
+  );
 }

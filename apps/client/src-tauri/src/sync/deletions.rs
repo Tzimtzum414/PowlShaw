@@ -1,7 +1,7 @@
 //! Local intent survives a restart, account switch, or removal from the shelf.
 //! A peer only observes the markers. It never executes a remote delete request.
 use super::*;
-use ps_sync_byos::originals::{book_deletions, finish_delete, reserve_delete};
+use ps_sync_byos::originals::{book_deletions, finish_delete_controlled, reserve_delete};
 use ps_sync_byos::{SyncControl, SyncPhase, SyncProgressUpdate};
 use std::collections::BTreeMap;
 
@@ -68,7 +68,7 @@ fn confirm(p: &ps_db::Partition, destination: &str, hash: &str, deleted: &Deleti
 
 fn finish(
     p: &ps_db::Partition,
-    remote: &impl Cloud,
+    remote: &(impl Cloud + Sync),
     destination: &str,
     identity: &str,
     token: &str,
@@ -113,8 +113,13 @@ fn finish(
         if cancelled() {
             return Ok(());
         }
-        if let Ok(markers) = finish_delete(remote, hash, size, token)
-            && !cancelled()
+        if let Ok(markers) = finish_delete_controlled(
+            remote,
+            hash,
+            size,
+            token,
+            &control.clone().unwrap_or_default(),
+        ) && !cancelled()
         {
             confirm(p, destination, hash, &Deletion::Deleted(markers))?;
             report(1);
@@ -129,7 +134,7 @@ fn finish(
 
 pub(super) fn begin(
     p: &ps_db::Partition,
-    remote: &impl Cloud,
+    remote: &(impl Cloud + Sync),
     destination: &str,
     identity: &str,
 ) -> Result<()> {
@@ -155,7 +160,7 @@ pub(super) fn begin(
 
 pub(super) fn reconcile(
     p: &ps_db::Partition,
-    remote: &impl Cloud,
+    remote: &(impl Cloud + Sync),
     destination: &str,
 ) -> Result<Records> {
     let cancelled = || crate::sync::management::active_control().is_some_and(|c| c.is_cancelled());

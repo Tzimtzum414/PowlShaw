@@ -18,8 +18,19 @@ pub struct Vault(AppHandle);
 
 pub fn platform_script() -> String {
     format!(
-        "Object.defineProperty(window,'__PS_PLATFORM__',{{value:'{}'}});",
-        std::env::consts::OS
+        "Object.defineProperty(window,'__PS_PLATFORM__',{{value:'{}'}});{}",
+        std::env::consts::OS,
+        r#"if (window === window.top) {
+          const network = navigator.connection;
+          const refresh = () => {
+            const networkType = navigator.onLine === false ? 'offline' : network?.type || 'unknown';
+            window.__TAURI_INTERNALS__?.invoke('byos_network_changed', {networkType}).catch(() => {});
+          };
+          window.addEventListener('online', refresh);
+          window.addEventListener('offline', refresh);
+          network?.addEventListener('change', refresh);
+          window.addEventListener('DOMContentLoaded', refresh, {once: true});
+        }"#
     )
 }
 
@@ -211,7 +222,11 @@ type PendingOAuth = std::sync::Mutex<Option<String>>;
 
 #[cfg(any(mobile, test))]
 pub(crate) fn mobile_oauth_nonce(url: &reqwest::Url) -> Option<String> {
-    if !url.as_str().starts_with("com.powlshaw.app://oauth/gdrive?") {
+    if !url.as_str().starts_with("com.powlshaw.app://oauth/gdrive?")
+        && !url
+            .as_str()
+            .starts_with("com.powlshaw.app://oauth/onedrive?")
+    {
         return None;
     }
     crate::sync::callback_result(url)
@@ -277,6 +292,7 @@ fn valid_external_url(url: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '<' | '>'))
         && (url.starts_with("https://powlshaw.com/")
             || url.starts_with("https://github.com/Tzimtzum414/PowlShaw/")
+            || url.starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?")
             || url.starts_with("https://accounts.google.com/o/oauth2/"))
 }
 
@@ -833,6 +849,8 @@ fn is_save_cancelled(error: &anyhow::Error) -> bool {
                 cause.to_string().trim().to_ascii_lowercase().as_str(),
                 "backup export cancelled"
                     | "backup export canceled"
+                    | "plugin rejected invoke: backup export cancelled"
+                    | "plugin rejected invoke: backup export canceled"
                     | "cancelled"
                     | "canceled"
                     | "user_cancelled"
@@ -881,7 +899,186 @@ fn verify_notes_export_access(
     Ok(())
 }
 
-/// Returns null when the reader closes the picker, so the page never claims a save.
+/// Resolve every ID in the requested partition, never trusting IPC text.
+pub(crate) fn notes_snapshot(c: &crate::commands::Client, args: &V) -> Result<Vec<V>> {
+    use crate::commands::text;
+    let records = args["records"]
+        .as_array()
+        .filter(|r| !r.is_empty() && r.len() <= 5000)
+        .context("records")?;
+    let mut output = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut quote_chars = 0usize;
+    let mut size = 0;
+    let public = match args.get("public") {
+        None => false,
+        Some(value) => value.as_bool().context("public")?,
+    };
+    let fields = args
+        .get("fields")
+        .map(|fields| fields.as_array().context("fields"))
+        .transpose()?;
+    if let Some(fields) = fields {
+        ensure!(
+            !fields.is_empty()
+                && fields.iter().all(|field| matches!(
+                    field.as_str(),
+                    Some(
+                        "id" | "bookId"
+                            | "kind"
+                            | "visibility"
+                            | "title"
+                            | "quote"
+                            | "note"
+                            | "updatedAt"
+                    )
+                )),
+            "invalid fields"
+        );
+    }
+    for item in records {
+        let scope = match item["partition"].as_str() {
+            Some("personal") if item["scopeKey"].is_null() => "device",
+            Some("personal") if item["scopeKey"] == "device" => "device",
+            Some("account") if item["scopeKey"] != "device" => text(item, "scopeKey")?,
+            None if item["partition"].is_null() => text(item, "scopeKey")?,
+            _ => anyhow::bail!("invalid partition"),
+        };
+        let id = text(item, "id")?;
+        let kind = item["kind"].as_str().unwrap_or("mark");
+        ensure!(seen.insert((scope, id, kind)), "duplicate record");
+        let p = if scope == "device" {
+            &c.personal
+        } else {
+            let p = c.account.as_ref().context("account unavailable")?;
+            ensure!(
+                !c.cached_session()?.is_null()
+                    && (p.scope == scope || p.scope.strip_prefix("acct:") == Some(scope)),
+                "account changed"
+            );
+            p
+        };
+        let sql = match kind {
+            "mark" => {
+                "SELECT m.book_id,m.kind,CASE WHEN json_extract(m.locator_json,'$.publicationStatus')='unpublished' THEN 'private_self' ELSE m.visibility END,coalesce(b.title,m.origin_label,''),m.quote,m.note,m.updated_at FROM marks m LEFT JOIN local_books b ON b.id=m.book_id WHERE m.id=?1 AND m.scope_key=?2 AND m.owned=1 AND m.state='active'"
+            }
+            "bookmark" => {
+                "SELECT b.id,'bookmark','private_self',b.title,m.excerpt,m.chapter_title,m.created_at FROM bookmarks m JOIN local_books b ON b.id=m.book_id WHERE m.id=?1 AND b.scope_key=?2"
+            }
+            _ => anyhow::bail!("invalid record type"),
+        };
+        let mut row = p.db.query_row(sql, rusqlite::params![id, p.scope], |r| {
+            Ok(json!({
+                "id":id,"bookId":r.get::<_,Option<String>>(0)?,"kind":r.get::<_,String>(1)?,
+                "visibility":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,
+                "quote":r.get::<_,Option<String>>(4)?,"note":r.get::<_,Option<String>>(5)?,
+                "updatedAt":r.get::<_,i64>(6)?
+            }))
+        })?;
+        if let Some(book) = row["bookId"].as_str() {
+            ensure!(
+                c.part(book)?.scope == p.scope && !p.is_book_denied(book)?,
+                "book unavailable"
+            );
+        } else if p.scope != "device" {
+            ensure!(
+                row["quote"].is_null() && row["visibility"] == "private_self",
+                "book unavailable"
+            );
+            row["title"] = V::Null;
+        }
+        ensure!(!public || row["visibility"] == "public", "private record");
+        let public_quote = public || row["visibility"] == "public";
+        if let Some(fields) = fields {
+            row.as_object_mut()
+                .context("row")?
+                .retain(|k, _| fields.iter().any(|f| f == k));
+        }
+        if public_quote {
+            quote_chars += row["quote"]
+                .as_str()
+                .map_or(0, |v| v.encode_utf16().count());
+        }
+        ensure!(quote_chars <= 1000, "public quote limit");
+        size += serde_json::to_vec(&row)?.len();
+        ensure!(size <= 16 << 20, "snapshot too large");
+        output.push(row);
+    }
+    Ok(output)
+}
+
+pub fn export_notes_snapshot(app: &AppHandle, c: &crate::commands::Client, args: &V) -> Result<V> {
+    let ext = match args["format"].as_str() {
+        Some("markdown" | "md") => "md",
+        Some("txt") => "txt",
+        Some("json") => "json",
+        _ => anyhow::bail!("format"),
+    };
+    notes_snapshot(c, args)?;
+    let name = format!("powlshaw-notes-{}.{ext}", &crate::commands::now()[..10]);
+    let mut file = match backup_file(app, &name) {
+        Ok(file) => file,
+        Err(e) if is_save_cancelled(&e) => {
+            return Ok(json!({"status":"cancelled","cancelled":true}));
+        }
+        Err(e) => return Err(e),
+    };
+    // Picker can outlive the session. Resolve IDs again after it returns.
+    let rows = app
+        .state::<crate::State>()
+        .active(&c.reconciler, |live| notes_snapshot(live, args))?;
+    let body = if ext == "json" {
+        serde_json::to_string_pretty(&rows)?
+    } else {
+        let mut text = String::new();
+        for row in &rows {
+            for (key, label) in [
+                ("title", "书名"),
+                ("quote", "引文"),
+                ("note", "笔记"),
+                ("kind", "类型"),
+                ("updatedAt", "时间"),
+                ("id", "编号"),
+                ("bookId", "书籍编号"),
+                ("visibility", "可见性"),
+            ] {
+                if row[key].is_null() {
+                    continue;
+                }
+                let raw = row[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| row[key].to_string());
+                let value = if ext == "md" {
+                    raw.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('[', "&#91;")
+                        .replace(']', "&#93;")
+                } else {
+                    raw
+                };
+                text.push_str(&format!("{label}　{value}\n"));
+            }
+            text.push('\n');
+        }
+        text
+    };
+    file.file.write_all(body.as_bytes())?;
+    file.file.sync_all()?;
+    app.state::<crate::State>().active(&c.reconciler, |live| {
+        ensure!(notes_snapshot(live, args)? == rows, "snapshot changed");
+        Ok(())
+    })?;
+    // On mobile publication opens a system picker. Never keep the client mutex while it is visible.
+    match file.publish.take().context("already closed")?() {
+        Ok(()) => {
+            Ok(json!({"status":"saved","filename":name,"count":rows.len(),"cancelled":false}))
+        }
+        Err(e) if is_save_cancelled(&e) => Ok(json!({"status":"cancelled","cancelled":true})),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn save_notes(app: &AppHandle, name: &str, markdown: &str) -> Result<V> {
     save_notes_with_context(app, name, markdown, None, None, None)
 }

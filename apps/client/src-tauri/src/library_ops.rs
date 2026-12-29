@@ -463,6 +463,8 @@ enum Removal {
 struct RemovalOptions {
     mode: Removal,
     delete_disk_file: bool,
+    purge_reading_data: bool,
+    delete_cloud_copy: bool,
 }
 
 #[derive(Deserialize)]
@@ -485,13 +487,19 @@ fn stage_batch(
     p: &mut Partition,
     ids: &[&str],
     mode: RemoveMode,
+    options: &RemovalOptions,
     staged: &mut HashMap<String, StagedBookRemoval>,
     failures: &mut HashMap<String, &'static str>,
 ) {
     if ids.is_empty() {
         return;
     }
-    match p.stage_remove_books(ids, mode) {
+    match p.stage_remove_with_options(
+        ids,
+        mode,
+        options.purge_reading_data,
+        options.delete_cloud_copy,
+    ) {
         Ok(books) => {
             for book in books {
                 staged.insert(book.book_id.clone(), book);
@@ -551,7 +559,7 @@ fn stage_removals(
         RemoveMode::RemoveEntry
     };
     let mut staged = HashMap::new();
-    stage_batch(personal, &local, mode, &mut staged, &mut failures);
+    stage_batch(personal, &local, mode, &opts, &mut staged, &mut failures);
     // Co-reading entries represent only this device's cache. Never follow a
     // binding from the account database or mutate its remote enrollment.
     let personal_ids: HashSet<_> = local.into_iter().collect();
@@ -560,6 +568,7 @@ fn stage_removals(
             p,
             &offline,
             RemoveMode::RemoveEntry,
+            &RemovalOptions::default(),
             &mut staged,
             &mut failures,
         );
@@ -603,6 +612,7 @@ fn stage_removals(
         op.publish("removing");
     }
     Ok(json!({
+        "cloudDeletePendingBookIds":removed.iter().filter(|id|opts.delete_cloud_copy && personal_ids.contains(id.as_str())).collect::<Vec<_>>(),
         "removedBookIds": removed, "releasedBookIds": released,
         "failedBookIds": failed, "failedDetails": details,
         "diskFileResults": disk, "partial": !failed.is_empty() || disk_failed

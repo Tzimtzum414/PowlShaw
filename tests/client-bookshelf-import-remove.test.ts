@@ -615,6 +615,11 @@ describe("background operation state", () => {
     const sync: ByosActiveSyncState = {
       syncing: true,
       progress: {
+        jobId: "upload",
+        seq: 1,
+        cancellable: true,
+        lastProgressAt: 1,
+        queued: false,
         phase: "originalsUpload",
         completedItems: 1,
         totalItems: 2,
@@ -747,7 +752,7 @@ describe("cloud network preferences", () => {
     const direct = { ...custom, proxyMode: "direct" };
     localStorage.setItem(key, JSON.stringify(direct));
     expect(await port.getByosNetworkPrefs!()).toEqual({ ...direct, proxyUrl: null });
-    localStorage.setItem(key, JSON.stringify({ ...custom, proxyUrl: "socks5://127.0.0.1" }));
+    localStorage.setItem(key, JSON.stringify({ ...custom, proxyUrl: "socks4://127.0.0.1" }));
     expect(await port.getByosNetworkPrefs!()).toEqual({ ...defaults, weakNetworkMode: true });
   });
 
@@ -762,7 +767,7 @@ describe("cloud network preferences", () => {
         "请选择有效的代理模式",
       );
       for (const proxyUrl of [
-        "socks5://127.0.0.1:7890",
+        "socks5://user:pass@127.0.0.1:7890",
         "javascript:void(0)",
         "https://:8080",
         "https://bad host",

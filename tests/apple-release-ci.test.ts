@@ -147,7 +147,7 @@ describe("Apple release workflows", () => {
     );
   });
 
-  const pools = ["macos-15", "macos-15-intel", "macos-26-intel", "macos-26"];
+  const pools = ["macos-26-intel", "macos-26", "macos-15", "macos-15-intel"];
   for (const os of ["macos", "ios"]) {
     const primary = `build-${os}`;
     const attempts = [primary, ...[1, 2, 3].map((n) => `${primary}-fallback-${n}`)];
@@ -210,7 +210,7 @@ describe("Apple release workflows", () => {
       const call = job(release, primary);
       assert.ok(
         call.includes(
-          "runner: ${{ needs.prepare.outputs.macos_runner == 'auto' && 'macos-15' || " +
+          "runner: ${{ needs.prepare.outputs.macos_runner == 'auto' && 'macos-26-intel' || " +
             "needs.prepare.outputs.macos_runner }}",
         ),
       );

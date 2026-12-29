@@ -85,7 +85,7 @@ fn font_dir(c: &Client) -> Result<PathBuf> {
     Ok(dir)
 }
 
-// Read only the header when listing fonts. The loader rechecks the file at use time.
+// Check the signature before parsing metadata or loading a face.
 fn open_font(path: &Path, ext: &str) -> Result<(File, u64, &'static str)> {
     ensure!(path.symlink_metadata()?.is_file());
     let mut file = File::open(path)?;
@@ -172,9 +172,13 @@ fn register_font(
         c.sessions.insert(slot, t.clone());
         t
     };
-    Ok(
-        json!({"id":id,"name":name,"family":format!("PowlShawCustom_{id}"),"fileName":filename,"url":reader::url(&token,"font"),"bytes":len}),
-    )
+    let faces = crate::system_fonts::faces(&fs::read(&path)?);
+    let mut data = faces
+        .first()
+        .cloned()
+        .unwrap_or_else(|| json!({"family":format!("PowlShawCustom_{id}")}));
+    data.as_object_mut().context("font")?.extend(json!({"id":id,"name":name,"cssFamily":format!("PowlShawCustom_{id}"),"fileName":filename,"url":reader::url(&token,"font"),"bytes":len,"faces":faces}).as_object().context("font")?.clone());
+    Ok(data)
 }
 
 fn copy_font(

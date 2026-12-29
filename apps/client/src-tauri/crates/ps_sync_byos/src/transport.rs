@@ -60,8 +60,8 @@ pub fn validate_proxy_url(raw: &str) -> Result<String> {
     );
     let url = Url::parse(raw).context("invalid proxy URL")?;
     ensure!(
-        matches!(url.scheme(), "http" | "https"),
-        "proxy URL must use http:// or https://"
+        matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h"),
+        "unsupported proxy protocol"
     );
     // URL parsing can otherwise turn a missing authority or dot segments into a valid root.
     let (_, authority) = raw.split_once("://").context("missing proxy host")?;
@@ -125,9 +125,9 @@ pub fn apply_network_config(
         }
     };
     let (builder, connect, timeout, keepalive, idle) = if config.weak_network_mode {
-        (builder.http1_only(), 25, 120, 20, 30)
+        (builder.http1_only(), 5, 10, 20, 30)
     } else {
-        (builder, 15, 60, 30, 45)
+        (builder, 3, 5, 30, 45)
     };
     Ok(builder
         .connect_timeout(Duration::from_secs(connect))
@@ -148,6 +148,8 @@ pub enum SyncPhase {
     Pruning,
     Completed,
     Cancelled,
+    Failed,
+    Partial,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -234,7 +236,43 @@ pub fn sleep_cancellable(delay: Duration, control: Option<&SyncControl>) -> Resu
     }
 }
 
+pub fn object_limit(key: &str) -> usize {
+    if key
+        .strip_prefix("vault/books/")
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(hash, index)| hash.len() == 64 && index.parse::<usize>().is_ok())
+    {
+        2 << 20
+    } else {
+        MAX_SEGMENT
+    }
+}
+pub fn chunk_timeout() -> Duration {
+    Duration::from_secs(if default_network_config().weak_network_mode {
+        30
+    } else {
+        15
+    })
+}
+pub fn quota_timeout() -> Duration {
+    Duration::from_secs(if default_network_config().weak_network_mode {
+        8
+    } else {
+        4
+    })
+}
 pub trait Cloud {
+    // Flat Graph folders and Depth:1 WebDAV cannot list a single key prefix.
+    fn needs_prune_guard(&self) -> bool {
+        false
+    }
+    fn has_new_barrier(&self, hash: &str) -> Result<bool> {
+        let prefix = format!("vault/book-deletions/{hash}.");
+        Ok(self.list(&prefix)?.iter().any(|k| {
+            k.strip_prefix(&prefix)
+                .is_some_and(crate::originals::active_barrier)
+        }))
+    }
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()>;
     fn get(&self, key: &str) -> Result<Vec<u8>>;
@@ -256,6 +294,7 @@ pub trait OneDrive: Cloud {
 pub enum CloudBackend {
     WebDavOrS3(Remote),
     GoogleDrive(GoogleDriveRemote),
+    OneDrive(crate::OneDriveRemote),
 }
 
 impl CloudBackend {
@@ -263,6 +302,7 @@ impl CloudBackend {
         match self {
             Self::WebDavOrS3(remote) => remote,
             Self::GoogleDrive(remote) => remote,
+            Self::OneDrive(remote) => remote,
         }
     }
 
@@ -271,12 +311,19 @@ impl CloudBackend {
     pub fn test_connection(&self) -> Result<()> {
         match self {
             Self::WebDavOrS3(remote) => remote.test_connection().map(|_| ()).map_err(Into::into),
+            Self::OneDrive(remote) => remote.root().map(|_| ()),
             Self::GoogleDrive(remote) => remote.test_connection().map(|_| ()),
         }
     }
 }
 
 impl Cloud for CloudBackend {
+    fn needs_prune_guard(&self) -> bool {
+        self.cloud().needs_prune_guard()
+    }
+    fn has_new_barrier(&self, hash: &str) -> Result<bool> {
+        self.cloud().has_new_barrier(hash)
+    }
     fn collection(&self, path: &str) -> Result<()> {
         self.cloud().collection(path)
     }
@@ -343,11 +390,11 @@ struct RetryBudget {
 }
 
 const NORMAL: RetryBudget = RetryBudget {
-    delays_ms: &[350, 900, 2000],
+    delays_ms: &[300, 600],
     max_after_secs: 10,
 };
 const WEAK: RetryBudget = RetryBudget {
-    delays_ms: &[400, 1000, 2200, 4000],
+    delays_ms: &[500, 1000],
     max_after_secs: 10,
 };
 const THROTTLED_WRITE: RetryBudget = RetryBudget {
@@ -531,7 +578,15 @@ pub fn send_cloud_request_controlled(
         };
         drop(result);
         attempt += 1;
-        sleep_cancellable(delay, control.as_ref())?;
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
+            % 180;
+        sleep_cancellable(
+            delay + Duration::from_millis(jitter.into()),
+            control.as_ref(),
+        )?;
     }
 }
 
@@ -683,7 +738,7 @@ impl Remote {
             .header("Depth", "0")
             .header("Content-Length", "0")
         };
-        Ok(request.timeout(Duration::from_secs(12)))
+        Ok(request.timeout(Duration::from_secs(5)))
     }
 
     /// Test the configured root once without writing, listing children or invoking
@@ -806,6 +861,10 @@ fn next_s3_token(
 }
 
 impl Cloud for Remote {
+    fn needs_prune_guard(&self) -> bool {
+        matches!(self.credentials, Credentials::Basic(..))
+    }
+
     fn collection(&self, path: &str) -> Result<()> {
         Remote::collection(self, path)
     }
@@ -823,9 +882,10 @@ impl Cloud for Remote {
         Ok(())
     }
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
-        ensure!(body.len() <= MAX_SEGMENT);
+        ensure!(body.len() <= object_limit(key));
         let response = send_cloud_request(
-            self.request(Method::PUT, key, "", body, OffsetDateTime::now_utc())?,
+            self.request(Method::PUT, key, "", body, OffsetDateTime::now_utc())?
+                .timeout(chunk_timeout()),
             true,
         )?;
         if response.status().as_u16() == 412 {
@@ -841,13 +901,14 @@ impl Cloud for Remote {
     }
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         let response = send_cloud_request(
-            self.request(Method::GET, key, "", &[], OffsetDateTime::now_utc())?,
+            self.request(Method::GET, key, "", &[], OffsetDateTime::now_utc())?
+                .timeout(chunk_timeout()),
             true,
         )?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(CloudObjectMissing.into());
         }
-        read_cloud_response(response, MAX_SEGMENT)
+        read_cloud_response(response, object_limit(key))
     }
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
         ensure!(safe_cloud_path(prefix));
@@ -954,7 +1015,7 @@ fn proxy_authority_allows_ipv6_and_only_usable_ports() -> Result<()> {
         "http://[::1]:7890/a",
         "http://[::1]?",
         "https://[::1]#fragment",
-        "socks5://[::1]:7890",
+        "socks4://[::1]:7890",
         "ftp://[::1]",
     ] {
         assert!(validate_proxy_url(invalid).is_err());
@@ -1028,7 +1089,7 @@ fn proxy_urls_and_defaults_are_validated_before_publication() -> Result<()> {
     for raw in [
         "",
         " ",
-        "socks5://127.0.0.1:1080",
+        "socks4://127.0.0.1:1080",
         "ftp://proxy.example",
         "file:///local",
         "http://",
@@ -1109,10 +1170,7 @@ fn active_control_is_thread_local_and_restored_after_unwinding() {
 
 #[test]
 fn retry_schedules_and_server_limits_are_bounded() {
-    for (budget, expected) in [
-        (NORMAL, &[350, 900, 2000][..]),
-        (WEAK, &[400, 1000, 2200, 4000]),
-    ] {
+    for (budget, expected) in [(NORMAL, &[300, 600][..]), (WEAK, &[500, 1000])] {
         for status in [408, 429, 500, 502, 503, 504] {
             for (attempt, ms) in expected.iter().enumerate() {
                 assert_eq!(
@@ -1233,7 +1291,7 @@ fn requests() -> Result<()> {
     let probe = s.probe_request()?.build()?;
     assert_eq!(probe.method(), Method::HEAD);
     assert!(probe.headers().contains_key("authorization"));
-    assert_eq!(probe.timeout(), Some(&Duration::from_secs(12)));
+    assert_eq!(probe.timeout(), Some(&Duration::from_secs(5)));
     let req = s.request(Method::PUT, "a.ndjson", "", b"abc", t)?.build()?;
     assert_eq!(req.headers()["if-none-match"], "*");
     assert_eq!(req.headers()["x-amz-date"], "20130524T000000Z");
@@ -1251,7 +1309,7 @@ fn requests() -> Result<()> {
     assert_eq!(probe.method().as_str(), "PROPFIND");
     assert_eq!(probe.headers()["Depth"], "0");
     assert!(probe.headers().contains_key("authorization"));
-    assert_eq!(probe.timeout(), Some(&Duration::from_secs(12)));
+    assert_eq!(probe.timeout(), Some(&Duration::from_secs(5)));
     for (status, expected) in [
         (401, "auth_failed"),
         (403, "auth_failed"),

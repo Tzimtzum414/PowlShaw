@@ -174,13 +174,7 @@ describe("v3.3 updater", () => {
 describe("v3.3 cloud sync", () => {
   it("only drops the active sync's own cancellation flag", () => {
     const drop = block(block(sync, "impl Drop for ActiveSyncGuard"), "fn drop(");
-    ordered(
-      drop,
-      "let mut current = recover_lock(active);",
-      "if current.as_ref().is_some_and(|active_flag| Arc::ptr_eq(active_flag, &self.flag))",
-      "{ *current = None; }",
-    );
-    assert.strictEqual(drop.split("*current=None;").length, 2);
+    ordered(drop, "recover_lock(&JOBS).retain(|j| j.id != self.id);");
   });
 
   it("persists at most the 30 newest history entries", () => {
@@ -235,8 +229,8 @@ describe("v3.3 cloud sync", () => {
       block(originals, "fn inspect_storage("),
       "let complete = objects.complete;",
       "let has_pending_delete = state.is_some_and(|d| !d.pending.is_empty());",
-      "let is_orphan = !complete && !has_pending_delete",
-      "&& state.is_none_or(|d| d.restoring.is_empty()) && !known_local_hashes.contains(hash);",
+      "let is_orphan = !complete && !state.is_some_and(BookDeletion::protects_chunks)",
+      "&& !known_local_hashes.contains(hash);",
     );
     for (const name of ["journal_count", "list_books", "inspect_storage", "still_inactive"]) {
       assert.ok(!block(originals, `fn ${name}(`).includes(".delete("), name);
@@ -246,13 +240,9 @@ describe("v3.3 cloud sync", () => {
   it("checks live barriers and complete marker before every individual chunk delete", () => {
     ordered(
       block(originals, "fn still_inactive("),
-      "if deletion_states(remote)?.get(hash)",
-      ".is_some_and(|state| !state.pending.is_empty() || !state.restoring.is_empty())",
-      "{ return Ok(false); }",
-      'match remote.get(&format!("{BOOKS}{hash}/complete"))',
-      "Ok(_) => Ok(false)",
-      "Err(error) if error.is::<CloudObjectMissing>() => Ok(true)",
-      "Err(error) => Err(error)",
+      "deletion_states(remote)?",
+      ".get(hash)",
+      ".is_some_and(BookDeletion::protects_chunks)",
     );
     const prune = block(originals, "fn prune_cloud_orphans(");
     ordered(
@@ -262,18 +252,16 @@ describe("v3.3 cloud sync", () => {
       'let prefix = format!("{BOOKS}{}/", book.hash);',
       "remote.list(&prefix)?",
       "live.record(name)",
-      "if live.complete || known_local_hashes.contains(&book.hash)",
+      "if live.complete",
+      "!still_inactive(remote, &book.hash, control)?",
+      "known_local_hashes.contains(&book.hash)",
       "prior.chunks != live.chunks",
-      "} else { for index in live.chunks {",
-    );
-    assert.ok(!/JOURNALS|vault\/journals\//.test(prune));
-    assert.strictEqual(prune.split(".delete(").length, 2);
-    ordered(
-      block(prune, "for index in live.chunks"),
-      "if !still_inactive(remote, &book.hash, control)? { report.skipped_active += 1; break; }",
+      "} else {",
+      'match remote.get(&format!("{prefix}complete"))',
       "control.check_cancelled()?;",
       'remote.delete(&format!("{prefix}{index}"))?;',
     );
+    assert.ok(!/JOURNALS|vault\/journals\//.test(prune));
   });
 });
 
@@ -330,11 +318,12 @@ describe("IPC cancellation", () => {
     assert.ok(execute > 0);
     const fast = dispatch.slice(0, execute);
     assert.ok(!/\.lock\(|\.execute\(|\.run_command\(/.test(fast));
-    ordered(fast, 'if name == "byos_cancel_sync" { return sync::cancel_active(); }');
+    ordered(
+      fast,
+      'if name == "byos_cancel_sync" { return sync::management::cancel_job(args["jobId"].as_str()); }',
+    );
     ordered(fast, 'if name == "app_cancel_update_download" { return updater::cancel_active(); }');
-    for (const source of [sync, updater]) {
-      ordered(block(source, "fn cancel_active("), "flag.store(true, Ordering::Release);");
-    }
+    ordered(block(updater, "fn cancel_active("), "flag.store(true, Ordering::Release);");
     ordered(block(runtime, "fn execute("), "self.run_command(name, args, app)?");
     ordered(
       block(runtime, "fn run_command("),

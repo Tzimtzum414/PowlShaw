@@ -53,7 +53,11 @@ it("keeps migrated choices under sparse book edits and clears only requested lea
     twoColumnDesktop: false,
     typographyV2: { version: 2, layout: { margins: { left: 135 } }, font: { weight: 450 } },
   });
-  expect(global.typographyV2?.font).toMatchObject({ size: 23, weight: 450, publisherMode: "body" });
+  expect(global.typographyV2?.font).toMatchObject({
+    size: 23,
+    weight: 450,
+    publisherMode: "smart",
+  });
   expect(global.typographyV2?.layout?.columns).toBe("single");
   const book = applyBookTypographyPatch(
     { marginLevel: "compact", fontSizePx: 21, spreadColumns: 2 },

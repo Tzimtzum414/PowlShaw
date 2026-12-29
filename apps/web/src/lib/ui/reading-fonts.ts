@@ -1,5 +1,7 @@
 "use client";
 
+import { readingFaceDescriptors } from "./reading-font-face";
+
 import {
   BUILTIN_READING_FONTS,
   DEFAULT_READING_FONT,
@@ -104,9 +106,14 @@ export interface CustomReadingFontMeta {
   readonly createdAt: number;
 }
 
-interface CustomReadingFontBlobRecord {
-  readonly id: string;
+interface FontSource {
   readonly data: ArrayBuffer;
+  readonly hint?: string;
+}
+
+interface CustomReadingFontBlobRecord extends FontSource {
+  readonly id: string;
+  readonly additionalFaces?: readonly FontSource[];
 }
 
 interface LegacyCustomFontRecord extends CustomReadingFontMeta {
@@ -120,7 +127,11 @@ export interface FontValidationResult {
   readonly code?: FontValidationErrorCode;
 }
 
-export interface InstalledLocalFontOption {
+export interface InstalledLocalFontOption extends InstalledFontFace {
+  readonly faces: readonly InstalledFontFace[];
+}
+
+interface InstalledFontFace {
   readonly postscriptName: string;
   readonly fullName: string;
   readonly family: string;
@@ -128,7 +139,7 @@ export interface InstalledLocalFontOption {
   readonly blob: () => Promise<Blob>;
 }
 
-const loadedCustomFaces = new Map<string, FontFace>();
+const loadedCustomFaces = new Map<string, FontFace[]>();
 const inFlightCustomLoads = new Map<string, Promise<string | null>>();
 let cachedDbPromise: Promise<IDBDatabase | null> | null = null;
 let scrollPreserveGeneration = 0;
@@ -366,7 +377,7 @@ export async function listCustomReadingFonts(
   });
 }
 
-async function readCustomFontBuffer(id: string): Promise<ArrayBuffer | null> {
+async function readCustomFontBuffer(id: string): Promise<CustomReadingFontBlobRecord | null> {
   if (!CUSTOM_FONT_ID_RE.test(id)) return null;
   const db = await openFontDb();
   if (!db) return null;
@@ -377,7 +388,7 @@ async function readCustomFontBuffer(id: string): Promise<ArrayBuffer | null> {
       tx.onabort = () => resolve(null);
       req.onsuccess = () => {
         const rec = req.result as CustomReadingFontBlobRecord | undefined;
-        resolve(rec && rec.data instanceof ArrayBuffer ? rec.data : null);
+        resolve(rec && rec.data instanceof ArrayBuffer ? rec : null);
       };
       req.onerror = () => resolve(null);
     } catch {
@@ -387,10 +398,10 @@ async function readCustomFontBuffer(id: string): Promise<ArrayBuffer | null> {
 }
 
 function unregisterCustomFontFace(id: string): void {
-  const face = loadedCustomFaces.get(id);
-  if (face && typeof document !== "undefined" && document.fonts) {
+  const faces = loadedCustomFaces.get(id);
+  if (faces && typeof document !== "undefined" && document.fonts) {
     try {
-      document.fonts.delete(face);
+      for (const face of faces) document.fonts.delete(face);
     } catch {
       // Ignore FontFaceSet removal quirks
     }
@@ -401,26 +412,25 @@ function unregisterCustomFontFace(id: string): void {
 export async function registerCustomFontBuffer(
   id: string,
   buffer: ArrayBuffer,
+  hint = "",
+  additionalFaces: readonly FontSource[] = [],
 ): Promise<string | null> {
   if (typeof window === "undefined" || typeof FontFace === "undefined" || !document.fonts) {
     return null;
   }
   const familyName = customFontCssFamilyName(id);
-  const existing = loadedCustomFaces.get(id);
-  if (existing && existing.status === "loaded") {
-    return familyName;
-  }
+  if (loadedCustomFaces.has(id)) return familyName;
   try {
-    const face = new FontFace(familyName, buffer.slice(0), {
-      style: "normal",
-      weight: "100 900",
-      display: "swap",
-    });
-    const loaded = await face.load();
-    document.fonts.add(loaded);
+    const loaded = await Promise.all(
+      [{ data: buffer, hint }, ...additionalFaces].map(({ data, hint }) =>
+        new FontFace(familyName, data, readingFaceDescriptors(data, hint)).load(),
+      ),
+    );
     loadedCustomFaces.set(id, loaded);
+    for (const face of loaded) document.fonts.add(face);
     return familyName;
   } catch {
+    unregisterCustomFontFace(id);
     return null;
   }
 }
@@ -432,8 +442,7 @@ export async function registerCustomFontBuffer(
  */
 export async function ensureCustomReadingFontLoaded(id: string): Promise<string | null> {
   if (!CUSTOM_FONT_ID_RE.test(id)) return null;
-  const existing = loadedCustomFaces.get(id);
-  if (existing && existing.status === "loaded") {
+  if (loadedCustomFaces.has(id)) {
     return customFontCssFamilyName(id);
   }
   const inFlight = inFlightCustomLoads.get(id);
@@ -442,7 +451,7 @@ export async function ensureCustomReadingFontLoaded(id: string): Promise<string 
   const task = (async () => {
     const buffer = await readCustomFontBuffer(id);
     if (!buffer) return null;
-    return await registerCustomFontBuffer(id, buffer);
+    return await registerCustomFontBuffer(id, buffer.data, buffer.hint, buffer.additionalFaces);
   })().finally(() => {
     if (inFlightCustomLoads.get(id) === task) {
       inFlightCustomLoads.delete(id);
@@ -523,11 +532,38 @@ export type ImportCustomFontOutcome =
         | "storage_unavailable";
     };
 
+export async function importInstalledReadingFont(
+  family: InstalledLocalFontOption,
+  fallbackLabel: string,
+): Promise<ImportCustomFontOutcome> {
+  const sources: FontSource[] = [];
+  for (const face of family.faces) {
+    const blob = await face.blob();
+    if (blob.size > MAX_CUSTOM_READING_FONT_BYTES) return { ok: false, code: "too_large" };
+    const data = await blob.arrayBuffer();
+    const valid = validateCustomFontBytes(new Uint8Array(data));
+    if (!valid.ok) return { ok: false, code: valid.code ?? "invalid_format" };
+    sources.push({ data, hint: face.style });
+  }
+  const first = sources.shift();
+  if (!first) return { ok: false, code: "invalid_format" };
+  return importCustomReadingFontBytes(
+    first.data,
+    family.family,
+    `${family.postscriptName || family.family}.ttf`,
+    fallbackLabel,
+    sources,
+    first.hint,
+  );
+}
+
 export async function importCustomReadingFontBytes(
   buffer: ArrayBuffer,
   rawLabel: string,
   fileName: string,
   fallbackLabel = "Custom Font",
+  additionalFaces: readonly FontSource[] = [],
+  hint = fileName,
 ): Promise<ImportCustomFontOutcome> {
   const bytes = new Uint8Array(buffer);
   const validation = validateCustomFontBytes(bytes, fileName);
@@ -539,7 +575,7 @@ export async function importCustomReadingFontBytes(
     return { ok: false, code: "storage_unavailable" };
   }
   const id = generateCustomFontId();
-  const familyName = await registerCustomFontBuffer(id, buffer);
+  const familyName = await registerCustomFontBuffer(id, buffer, hint, additionalFaces);
   if (!familyName) {
     return { ok: false, code: "load_failed" };
   }
@@ -548,7 +584,10 @@ export async function importCustomReadingFontBytes(
     id,
     label: cleanCustomFontLabel(rawLabel || fileName, fallbackLabel),
     fileName,
-    byteLength: bytes.byteLength,
+    byteLength: additionalFaces.reduce(
+      (size, face) => size + face.data.byteLength,
+      bytes.byteLength,
+    ),
     createdAt: Date.now(),
   };
 
@@ -571,7 +610,12 @@ export async function importCustomReadingFontBytes(
           return;
         }
         metaStore.put(meta);
-        blobStore.put({ id, data: buffer } satisfies CustomReadingFontBlobRecord);
+        blobStore.put({
+          id,
+          data: buffer,
+          hint,
+          additionalFaces,
+        } satisfies CustomReadingFontBlobRecord);
       };
       countReq.onerror = () => {
         result = "error";
@@ -658,7 +702,7 @@ export async function queryInstalledLocalFonts(): Promise<readonly InstalledLoca
     .queryLocalFonts;
   if (!fn) return [];
   const raw = await fn.call(window);
-  const byFamily = new Map<string, InstalledLocalFontOption>();
+  const byFamily = new Map<string, InstalledFontFace[]>();
   for (const item of raw) {
     const family = typeof item.family === "string" ? item.family.trim() : "";
     const fullName = typeof item.fullName === "string" ? item.fullName.trim() : family;
@@ -666,24 +710,20 @@ export async function queryInstalledLocalFonts(): Promise<readonly InstalledLoca
       typeof item.postscriptName === "string" ? item.postscriptName.trim() : fullName;
     const style = typeof item.style === "string" ? item.style.trim() : "Regular";
     if (!family || typeof item.blob !== "function") continue;
-    const existing = byFamily.get(family);
-    const isRegular = /^regular$|^normal$|^book$|^r$|^w4$|^400$|^常规$/i.test(style);
-    if (!existing || isRegular) {
-      byFamily.set(family, {
-        postscriptName,
-        fullName,
-        family,
-        style,
-        blob: item.blob.bind(item),
-      });
-    }
+    const faces = byFamily.get(family) ?? [];
+    const face = { postscriptName, fullName, family, style, blob: item.blob.bind(item) };
+    if (/^(regular|normal|book|r|w4|400|常规)$/i.test(style)) faces.unshift(face);
+    else faces.push(face);
+    byFamily.set(family, faces);
   }
-  return [...byFamily.values()].sort((a, b) => {
-    const aCjk = CJK_FONT_HINT_RE.test(`${a.family} ${a.fullName}`) ? 0 : 1;
-    const bCjk = CJK_FONT_HINT_RE.test(`${b.family} ${b.fullName}`) ? 0 : 1;
-    if (aCjk !== bCjk) return aCjk - bCjk;
-    return a.family.localeCompare(b.family, "zh-CN");
-  });
+  return [...byFamily.values()]
+    .map((faces) => ({ ...faces[0]!, faces }))
+    .sort((a, b) => {
+      const aCjk = CJK_FONT_HINT_RE.test(`${a.family} ${a.fullName}`) ? 0 : 1;
+      const bCjk = CJK_FONT_HINT_RE.test(`${b.family} ${b.fullName}`) ? 0 : 1;
+      if (aCjk !== bCjk) return aCjk - bCjk;
+      return a.family.localeCompare(b.family, "zh-CN");
+    });
 }
 
 /**

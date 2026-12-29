@@ -200,6 +200,54 @@ describe("V6 governance & reader hardening", () => {
       return { admin, reader, outsider, readerPen, bookId, ch1, ch2 };
     }
 
+    it("separates namesakes by reader key and limits search portraits to shared notes", async () => {
+      const f = await seedCoReadingFixture();
+      const db = handle.client;
+      for (const [user, slug] of [
+        [f.reader, "one-reader"],
+        [f.outsider, "two-reader"],
+      ] as const) {
+        await db.execute({
+          sql: "UPDATE users SET profile_nickname='同名',public_profile_slug=?,profile_avatar_key=? WHERE id=?",
+          args: [slug, `avatars/${"a".repeat(64)}/512/${"b".repeat(36)}.webp`, user],
+        });
+        await db.execute({
+          sql: `INSERT INTO margin_bubbles
+          (id,target_type,target_id,user_id,display_name,visibility,paragraph_index,char_offset_start,char_offset_end,quote_exact,quote_prefix,quote_suffix,note_text,created_at,updated_at)
+          VALUES (?,'book_chapter',?,?,'同名','co_reading_shared',0,0,2,'摘录','','','matching',?,?)`,
+          args: [slug, f.ch1, user, P2_NOW, P2_NOW],
+        });
+      }
+      const list = (member = "") => loadAllBookBubblesPage(db, f.reader, "mirror-test", { member });
+      const page = await list();
+      if (!page.ok) throw new Error("missing page");
+      const options = page.data.memberOptions;
+      expect(options.map((m) => [m.displayName, m.count])).toEqual([
+        ["同名", 1],
+        ["同名", 1],
+      ]);
+      expect(new Set(options.map((m) => m.authorKey)).size).toBe(2);
+      for (const { authorKey } of options) {
+        expect(authorKey).toMatch(/^[a-zA-Z0-9_-]{22}$/);
+        expect(await list(authorKey)).toMatchObject({
+          data: { totalFilteredCount: 1, items: [{ authorKey }] },
+        });
+      }
+      expect(await list("同名")).toMatchObject({ data: { totalFilteredCount: 0 } });
+      expect(JSON.stringify(page)).not.toContain(f.outsider);
+      await db.execute("UPDATE margin_bubbles SET visibility='private_self' WHERE id='one-reader'");
+      const results = await searchReadingBook(db, f.reader, "mirror-test", {
+        scope: "bubbles",
+        q: "matching",
+      });
+      if (!results.ok) throw new Error("missing search");
+      expect(results.bubbleHits.find((x) => x.isMine)).not.toHaveProperty("avatarUrl");
+      expect(results.bubbleHits.find((x) => !x.isMine)).toMatchObject({
+        profileSlug: "two-reader",
+        avatarUrl: expect.stringContaining("/two-reader/"),
+      });
+    });
+
     it("denies non-enrolled members on active books even when access_mode=concluded_members_readonly, then allows once concluded", async () => {
       const f = await seedCoReadingFixture();
       const activeBook = await findReadingBookBySlug(handle.client, "mirror-test");

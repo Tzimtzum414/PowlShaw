@@ -629,8 +629,8 @@ fn prune_rechecks_barriers_before_each_chunk_and_reports_progress() -> Result<()
     let (control, log) = monitor(false);
     let report = prune_cloud_orphans(&remote, &HashSet::from([local.clone()]), &control)?;
     assert_eq!(report.removed_chunks, 8);
-    // One global audit, then one barrier listing and complete probe per chunk.
-    assert_eq!(remote.list_count("vault/book-deletions/"), 1 + 8);
+    // One global audit, then one full barrier listing per book and a complete probe per chunk.
+    assert_eq!(remote.list_count("vault/book-deletions/"), 1 + 2);
     assert_eq!(remote.gets.load(Ordering::Relaxed), 8);
     for h in [&first, &second] {
         assert_eq!(remote.list_count(&format!("vault/books/{h}/")), 1);
@@ -747,6 +747,62 @@ fn audit_and_prune_respect_journals_local_books_and_all_barriers() -> Result<()>
 }
 
 #[test]
+fn uploading_protects_first_and_resumed_chunks_until_complete() -> Result<()> {
+    use ps_sync_byos::originals::with_upload_reservation;
+    let remote = Memory::default();
+    let control = SyncControl::default();
+    let local = HashSet::new();
+    let h = hash(b"book");
+    let prefix = format!("vault/books/{h}/");
+    let markers = format!("vault/book-deletions/{h}.");
+    with_upload_reservation(&remote, &h, |_| {
+        remote.seed(&format!("{prefix}0"), b"a");
+        assert_eq!(
+            audit_cloud_storage(&remote, &local, &control)?.orphan_book_count,
+            0
+        );
+        assert_eq!(
+            prune_cloud_orphans(&remote, &local, &control)?.removed_chunks,
+            0
+        );
+        with_upload_reservation(&remote, &h, |_| {
+            assert_eq!(remote.list(&markers)?.len(), 2);
+            remote.seed(&format!("{prefix}1"), b"b");
+            assert_eq!(
+                prune_cloud_orphans(&remote, &local, &control)?.removed_chunks,
+                0
+            );
+            Ok(())
+        })?;
+        assert_eq!(remote.list(&markers)?.len(), 1);
+        assert!(remote.has(&format!("{prefix}0")) && remote.has(&format!("{prefix}1")));
+        remote.seed(&format!("{prefix}complete"), b"book");
+        Ok(())
+    })?;
+    assert!(remote.list(&markers)?.is_empty());
+    assert_eq!(
+        prune_cloud_orphans(&remote, &local, &control)?.removed_chunks,
+        0
+    );
+    let old = hash(b"old");
+    remote.seed(&format!("vault/books/{old}/0"), b"orphan");
+    remote.seed(
+        &format!("vault/book-deletions/{old}.{}.uploading", "0".repeat(32)),
+        b"uploading",
+    );
+    assert_eq!(
+        prune_cloud_orphans(&remote, &local, &control)?.removed_chunks,
+        1
+    );
+    remote.seed(
+        &format!("{markers}7fffffffffffffffffffffffffffffff.pruning"),
+        b"prune",
+    );
+    assert!(with_upload_reservation::<()>(&remote, &h, |_| panic!("DELETE in flight")).is_err());
+    Ok(())
+}
+
+#[test]
 fn a_complete_pending_or_restore_after_the_live_listing_blocks_the_book() -> Result<()> {
     let h = hash(b"book");
     let marker = format!("vault/book-deletions/{h}.{}", "f".repeat(32));
@@ -755,6 +811,7 @@ fn a_complete_pending_or_restore_after_the_live_listing_blocks_the_book() -> Res
         format!("{prefix}complete"),
         format!("{marker}.pending"),
         format!("{marker}.restoring"),
+        format!("vault/book-deletions/{h}.7fffffffffffffffffffffffffffffff.uploading"),
     ] {
         let remote = Memory {
             protect_after_listing: Some(barrier.clone()),
@@ -781,6 +838,7 @@ fn a_complete_pending_or_restore_between_deletes_protects_remaining_chunks() -> 
         format!("{prefix}complete"),
         format!("{marker}.pending"),
         format!("{marker}.restoring"),
+        format!("vault/book-deletions/{h}.7fffffffffffffffffffffffffffffff.uploading"),
     ] {
         let remote = Memory {
             protect_after_delete: Some(barrier.clone()),
@@ -1096,5 +1154,52 @@ fn original_deletion_and_restore_protocol_is_unchanged() -> Result<()> {
     begin_restore(&remote, &h, tokens)?;
     restore_original(&remote, &h, tokens)?;
     assert!(book_deletions(&remote)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn versioned_resume_reuses_previous_job_and_reads_legacy() -> Result<()> {
+    use ps_sync_byos::originals::{download_versioned, upload_versioned};
+    let data = vec![37; (2 << 20) + 17];
+    let digest = hash(&data);
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("book");
+    let dest = dir.path().join("original.epub");
+    fs::write(&source, &data)?;
+    let remote = Memory::default();
+    let clean = SyncControl::default();
+    let params = ChunkTransferParams {
+        concurrency: 1,
+        ..ChunkTransferParams::new(&digest, data.len(), &clean, "b", "Book")
+    };
+    upload_versioned(&remote, &source, &HashSet::new(), &params)?;
+    let prefix = format!("vault/books/{digest}/");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&remote.get(&format!("{prefix}manifest.json"))?)?;
+    assert_eq!(manifest["version"], 2);
+    assert!(matches!(
+        manifest["chunkSize"].as_u64(),
+        Some(2097152 | 524288)
+    ));
+    let (interrupt, _) = monitor(true);
+    let interrupted = ChunkTransferParams {
+        control: &interrupt,
+        ..params
+    };
+    assert!(
+        download_versioned(&remote, &dest, &interrupted)
+            .unwrap_err()
+            .is::<SyncCancelled>()
+    );
+    assert!(dir.path().join("original.part").exists() && !dest.exists());
+    remote.delete(&format!("{prefix}0"))?;
+    download_versioned(&remote, &dest, &params)?;
+    assert_eq!(fs::read(&dest)?, data);
+    let old = Memory::default();
+    for (i, chunk) in data.chunks(MAX_SEGMENT).enumerate() {
+        old.seed(&format!("{prefix}{i}"), chunk);
+    }
+    download_versioned(&old, &dest, &params)?;
+    assert_eq!(fs::read(&dest)?, data);
     Ok(())
 }

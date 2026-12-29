@@ -30,6 +30,7 @@ import {
 import type { LibsqlClient } from "../../../../../packages/db/src/client";
 import { SITE_COPY } from "../../config/site-copy";
 import { getDatabase } from "../db/index.ts";
+import { loadPublicAccountBadges } from "../auth/public-badges.ts";
 import { ELIGIBLE_REVIEW_PREDICATE_SQL } from "../reviews/queries.ts";
 import {
   isoDay,
@@ -453,7 +454,10 @@ function safeParentsSql(
 }
 
 // Keyset pagination fills the rail even when a whole batch contains unusable HTML.
-type RecentCommentCandidate = HomeRecentCommentDto & { readonly threadReplyId?: string };
+type RecentCommentCandidate = HomeRecentCommentDto & {
+  readonly threadReplyId?: string;
+  readonly badgeOwner?: string | null;
+};
 
 async function recentFrom(
   client: LibsqlClient,
@@ -478,7 +482,7 @@ async function recentFrom(
       const excerpt = toPlainCommentExcerpt(content);
       if (!excerpt) continue;
       const item = project(row, excerpt);
-      if (item) items.push(item);
+      if (item) items.push({ ...item, badgeOwner: readNullableString(row, "badge_owner") });
       if (items.length === RECENT_COMMENTS_LIMIT) break;
     }
     const last = result.rows.at(-1);
@@ -493,6 +497,7 @@ export async function loadRecentComments(client: LibsqlClient): Promise<HomeRece
     recentFrom(
       client,
       `SELECT c.id, c.content_html AS content, c.created_at,
+                   CASE WHEN c.is_work_author_anon = 0 THEN COALESCE(a.claimed_by_user_id,u.id) END AS badge_owner,
                    CASE WHEN c.is_work_author_anon = 1 THEN '匿名作者'
                         WHEN c.author_id IS NOT NULL THEN a.display_name
                         ELSE u.profile_nickname END AS display_name,
@@ -525,6 +530,7 @@ export async function loadRecentComments(client: LibsqlClient): Promise<HomeRece
     recentFrom(
       client,
       `SELECT r.id, r.post_id, r.content_html AS content, r.created_at,
+                   COALESCE(a.claimed_by_user_id,u.id) AS badge_owner,
                    CASE WHEN r.author_id IS NOT NULL THEN a.display_name ELSE u.profile_nickname END AS display_name,
                    p.channel, p.title, p.prefix_tag, p.created_at AS post_created_at,
               p.source_work_id, w.slug AS source_work_slug, p.source_ref_json
@@ -565,11 +571,18 @@ export async function loadRecentComments(client: LibsqlClient): Promise<HomeRece
       },
       (rows) => filterVisibleSalonQuotes(client, rows, "post_id"),
     ),
-    // A postscript's stored alias is its only public identity, even for a signed-in reviewer;
-    // omit unclaimed historical author pen names.
+    // D85: only an explicit signed pen or self attribution permits a badge.
+    // A postscript account alone is never evidence that an alias is public.
     recentFrom(
       client,
       `SELECT p.id, p.review_id, p.content_text AS content, p.created_at,
+                   CASE
+                     WHEN p.display_alias IN ('匿名作者','匿名','编务') THEN NULL
+                     WHEN p.author_id IS NOT NULL AND p.is_work_author = 1 THEN pa.claimed_by_user_id
+                     WHEN p.author_id IS NULL AND p.is_work_author = 0 AND p.display_alias = r.judge_display_name
+                       THEN CASE WHEN r.as_self = 1 THEN p.user_id
+                                 WHEN ja.claimed_by_user_id = p.user_id THEN ja.claimed_by_user_id END
+                   END AS badge_owner,
                    CASE WHEN p.author_id IS NOT NULL AND pa.claimed_by_user_id IS NULL
                         THEN '历史作者' ELSE p.display_alias END AS display_alias,
                    e.slug AS event_slug, e.title AS event_title,
@@ -577,6 +590,8 @@ export async function loadRecentComments(client: LibsqlClient): Promise<HomeRece
               FROM review_postscripts p
               LEFT JOIN authors pa ON pa.id = p.author_id
               JOIN reviews r ON r.id = p.review_id
+              LEFT JOIN event_judges ej ON ej.id = r.judge_id AND ej.event_id = r.event_id
+              LEFT JOIN authors ja ON ja.id = ej.author_id
               JOIN events e ON e.id = r.event_id AND e.taken_down_at IS NULL
               JOIN event_tracks et ON et.id = r.track_id
               LEFT JOIN event_submissions es ON es.id = r.submission_id
@@ -610,9 +625,19 @@ export async function loadRecentComments(client: LibsqlClient): Promise<HomeRece
       },
     ),
   ]);
-  const selected = [...work, ...salon, ...review]
+  const candidates = [...work, ...salon, ...review]
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
     .slice(0, RECENT_COMMENTS_LIMIT);
+  const badges = await loadPublicAccountBadges(
+    client,
+    candidates.map((item) => item.badgeOwner ?? null),
+  );
+  const selected = candidates.map(({ badgeOwner, ...item }) => {
+    const badge = badgeOwner ? badges.get(badgeOwner) : undefined;
+    return badge
+      ? { ...item, authorProfileSlug: badge.slug, authorAvatarUrl: badge.avatarUrl }
+      : item;
+  });
   const threadIds = selected.flatMap((item) => (item.threadReplyId ? [item.threadReplyId] : []));
   if (threadIds.length === 0) return selected;
 

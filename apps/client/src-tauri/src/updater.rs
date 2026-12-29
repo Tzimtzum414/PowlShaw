@@ -77,7 +77,7 @@ fn valid_sha256(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn safe_file_name(name: &str) -> bool {
+pub(crate) fn safe_file_name(name: &str) -> bool {
     safe_asset_name(name) && !name.ends_with(".ipa")
 }
 
@@ -321,7 +321,7 @@ impl Default for UpdatePrefs {
 }
 
 impl UpdatePrefs {
-    fn load(partition: &Partition) -> Result<Self> {
+    pub(crate) fn load(partition: &Partition) -> Result<Self> {
         let mut prefs: Self =
             serde_json::from_value(commands::get(partition, PREFS_KEY, json!({}))?)?;
         prefs.check_interval_hours = prefs.check_interval_hours.clamp(1, 168);
@@ -403,6 +403,9 @@ fn confined_path(dir: &Path, path: &Path) -> Result<PathBuf> {
 
 static ACTIVE_DOWNLOAD: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 
+pub(crate) fn downloading() -> bool {
+    active_download().is_some()
+}
 fn active_download() -> std::sync::MutexGuard<'static, Option<Arc<AtomicBool>>> {
     ACTIVE_DOWNLOAD
         .get_or_init(Mutex::default)
@@ -590,16 +593,16 @@ fn request_download(url: Url, origin: &str) -> Result<blocking::Response> {
             attempt.follow()
         }
     });
-    let client = blocking::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .no_gzip()
-        .dns_resolver(Arc::new(PublicDns))
-        .redirect(policy)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|_| ApiError("update_client_failed".into()))?;
+    let client = ps_sync_byos::apply_network_config(
+        blocking::Client::builder().https_only(true),
+        &crate::sync::management::updater_config(),
+    )?
+    .no_gzip()
+    .dns_resolver(Arc::new(PublicDns))
+    .redirect(policy)
+    .timeout(Duration::from_secs(30))
+    .build()
+    .map_err(|_| ApiError("update_client_failed".into()))?;
     let response = client
         .get(url)
         .send()

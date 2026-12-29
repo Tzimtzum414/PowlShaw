@@ -78,7 +78,7 @@ describe("HTML readers", () => {
     vi.stubGlobal("window", host);
     try {
       expect(await queryInstalledLocalFonts()).toMatchObject([
-        { family: "Song", style: "Regular" },
+        { family: "Song", style: "Regular", faces: [{ style: "Regular" }, { style: "Bold" }] },
       ]);
       expect(blob).not.toHaveBeenCalled();
       host.isSecureContext = false;

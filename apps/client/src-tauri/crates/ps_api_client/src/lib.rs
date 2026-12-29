@@ -284,10 +284,18 @@ fn send_read_with_retry<T>(
                 || (expected == Method::POST && request.url().path() == READING_STATUS_PATH)),
         "expected bodyless GET or reading status POST"
     );
-    for delay in READ_BACKOFF_MS {
+    for mut delay in READ_BACKOFF_MS {
         let result = client.execute(request.try_clone().context("unrepeatable read")?);
         let error = match result {
-            Ok(response) if retry_status(response.status()) => None,
+            Ok(response) if retry_status(response.status()) => {
+                if let Some(after) = retry_header(&response) {
+                    let Some(sec) = after.parse::<u64>().ok().filter(|n| *n <= 5) else {
+                        return read(response);
+                    };
+                    delay = delay.max(sec * 1000);
+                }
+                None
+            }
             Ok(response) if !response.status().is_success() => return read(response),
             Ok(response) => match read(response) {
                 Ok(value) => return Ok(value),
@@ -303,7 +311,12 @@ fn send_read_with_retry<T>(
         {
             return Err(error);
         }
-        std::thread::sleep(Duration::from_millis(delay));
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
+            % 160;
+        std::thread::sleep(Duration::from_millis(delay + u64::from(jitter)));
     }
     read(
         client
@@ -364,23 +377,54 @@ pub fn read_json(response: Response, limit: usize) -> Result<serde_json::Value> 
 }
 const MAX_DENIAL_WRITE_ATTEMPTS: usize = 3;
 
+static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
+static API_NETWORK: Mutex<(Option<String>, bool)> = Mutex::new((None, false));
+pub fn configure_network(proxy: Option<String>, weak: bool) -> Result<()> {
+    if let Some(value) = proxy.as_deref().filter(|s| *s != "direct") {
+        let url = reqwest::Url::parse(value)?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        );
+        reqwest::Proxy::all(value).map_err(reqwest::Error::without_url)?;
+    }
+    *API_NETWORK.lock().unwrap_or_else(|e| e.into_inner()) = (proxy, weak);
+    POOL.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    Ok(())
+}
+
 fn shared_http_client(user_agent: &str) -> Result<Client> {
-    static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(existing) = guard.get(user_agent) {
         return Ok(existing.clone());
     }
     // Never bind credentials or cookies to the shared client pool.
-    let client = Client::builder()
+    let (proxy, weak) = API_NETWORK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let builder = match proxy.as_deref() {
+        None => Client::builder(),
+        Some("direct") => Client::builder().no_proxy(),
+        Some(url) => Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(url).map_err(reqwest::Error::without_url)?),
+    };
+    let client = builder
         .user_agent(user_agent)
         .redirect(Policy::none())
         .https_only(true)
         .gzip(true)
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(if weak { 5 } else { 3 }))
         // The blocking client applies this timeout to reads as well.
-        .timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(if weak { 10 } else { 5 }))
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(45))
         .build()?;
@@ -421,6 +465,14 @@ impl ApiClient {
         })
     }
 
+    pub fn public_image(&self, path: &str) -> Result<Response> {
+        ensure!(path.starts_with("/api/media/avatars/") || path.starts_with("/api/people/"));
+        Ok(self
+            .client
+            .get(format!("{}{path}", self.base_url))
+            .send()
+            .map_err(reqwest::Error::without_url)?)
+    }
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -1277,7 +1329,7 @@ mod tests {
 
     #[test]
     fn allowlist() -> Result<()> {
-        assert_eq!(ROUTES.len(), 60);
+        assert_eq!(ROUTES.len(), 62);
         assert!(ROUTES.contains(&("POST", "/api/mobile/reading/media-bundle", "required")));
         let guest = ApiClient::with_client_version(None, "3.0.1")?;
         assert_eq!(guest.base_url(), "https://powlshaw.com");

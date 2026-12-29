@@ -231,6 +231,7 @@ export type ReadingEssayDetailResult =
           readonly slug: string;
           readonly displayName: string;
           readonly profileSlug?: string;
+          readonly avatarUrl?: string;
         };
         readonly visibility: ReadingEssayRow["visibility"];
         readonly hasSpoilerWarning: boolean;

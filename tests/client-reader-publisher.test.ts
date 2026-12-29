@@ -103,8 +103,15 @@ describe("publisher presentation", () => {
     });
     expect(structural.get(3)?.special).toBe(true);
     const initial = { fontKey: "default", usePublisherStyles: false };
-    expect(publisherMode(initial)).toBe("preserve");
-    expect(publisherMode({ ...initial, fontKey: "wenkai" })).toBe("body");
+    expect(publisherMode(initial)).toBe("smart");
+    expect(publisherMode({ ...initial, usePublisherStyles: true })).toBe("preserve");
+    expect(publisherMode({ ...initial, fontKey: "wenkai" })).toBe("smart");
+    expect(
+      publisherMode({
+        ...initial,
+        typographyV2: { version: 2, font: { publisherMode: "body" } },
+      }),
+    ).toBe("body");
     expect(
       publisherMode({
         ...initial,

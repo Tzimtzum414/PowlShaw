@@ -203,6 +203,23 @@ describe("every read surface points at the same homepage", () => {
     const overview = await loadReadingBookOverview(db.client, "byline-book");
     if (overview === null) throw new Error("book missing");
     expect(overview.essays).toHaveLength(1);
+    await db.client.execute({
+      sql: "UPDATE users SET profile_avatar_key=? WHERE id=?",
+      args: [`avatars/${"a".repeat(64)}/512/${"b".repeat(36)}.webp`, fixture.userId],
+    });
+    const { loadReadingEssayDetail } = await import("../apps/web/src/server/reading/essays");
+    const essayId = (await db.client.execute("SELECT id FROM reading_essays LIMIT 1")).rows[0]!.id;
+    expect(
+      await loadReadingEssayDetail(db.client, null, "byline-book", String(essayId)),
+    ).toMatchObject({
+      kind: "ok",
+      essay: {
+        author: {
+          profileSlug: PROFILE_SLUG,
+          avatarUrl: expect.stringContaining("/core-account-home/"),
+        },
+      },
+    });
     expect(overview.essays[0]?.author).toMatchObject({
       slug: "byline-qinghe",
       displayName: "青禾",
@@ -220,7 +237,11 @@ describe("every read surface points at the same homepage", () => {
     const matrix = await loadReadingProgressMatrix(db.client, reader, "byline-book");
     if (matrix === null) throw new Error("matrix missing");
     const row = matrix.memberProgressRows[0];
-    expect(row).toMatchObject({ displayName: "青禾", authorSlug: "byline-qinghe" });
+    expect(row).toMatchObject({
+      displayName: "青禾",
+      authorSlug: "byline-qinghe",
+      authorAvatarUrl: expect.stringContaining("/core-account-home/"),
+    });
     expect((row as { readonly authorProfileSlug?: string }).authorProfileSlug).toBe(PROFILE_SLUG);
   });
 

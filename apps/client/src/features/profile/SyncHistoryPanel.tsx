@@ -58,11 +58,16 @@ export function SyncHistoryPanel({
   entries,
   loading,
   onRefresh,
+  onClear,
+  busy,
 }: Readonly<{
   entries: readonly ByosSyncHistoryEntry[];
   loading: boolean;
   onRefresh: () => void;
+  onClear: () => void;
+  busy: boolean;
 }>) {
+  const [confirm, setConfirm] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const visible = expanded ? entries : entries.slice(0, previewCount);
 
@@ -74,7 +79,7 @@ export function SyncHistoryPanel({
           <ActionButton
             appearance="quiet"
             className="min-h-[44px] min-w-[44px]"
-            disabled={loading}
+            disabled={loading || busy}
             onClick={onRefresh}
           >
             {loading ? <ProgressLabel>正在刷新记录</ProgressLabel> : "刷新记录"}
@@ -117,6 +122,27 @@ export function SyncHistoryPanel({
             </li>
           ))}
         </ol>
+        {!!entries.length && (
+          <div className="border-t border-[var(--border-hair)] pt-3">
+            <p className="profile-hint">只清除本机当前云盘的同步记录，不会删除云盘文件与笔记。</p>
+            {confirm && (
+              <button type="button" className="profile-link mr-4" onClick={() => setConfirm(false)}>
+                取消
+              </button>
+            )}
+            <button
+              type="button"
+              className="profile-link"
+              disabled={loading || busy}
+              onClick={() => {
+                if (confirm) onClear();
+                setConfirm(!confirm);
+              }}
+            >
+              {confirm ? "确认清除" : "清除本机同步记录"}
+            </button>
+          </div>
+        )}
         {entries.length > previewCount && (
           <ActionButton
             appearance="quiet"

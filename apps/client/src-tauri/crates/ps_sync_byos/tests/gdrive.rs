@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, ensure};
+use ps_sync_byos::MAX_SEGMENT;
 use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, ConnectionTestError, GoogleDrive, Journal,
-    MAX_SEGMENT, NetworkConfig, Operation, ProxyMode, Segment, SyncCancelled, SyncControl,
-    apply_network_config, default_network_config, proxy_failure, read_cloud_response,
-    safe_cloud_path, send_cloud_request, send_cloud_request_controlled, set_default_network_config,
-    with_active_control,
+    NetworkConfig, Operation, ProxyMode, Segment, SyncCancelled, SyncControl, apply_network_config,
+    chunk_timeout, default_network_config, object_limit, proxy_failure, quota_timeout,
+    read_cloud_response, safe_cloud_path, send_cloud_request, send_cloud_request_controlled,
+    set_default_network_config, with_active_control,
 };
 use reqwest::{Method, Url, blocking::Client};
 use serde_json::{Value, json};
@@ -616,7 +617,7 @@ fn binary_book_chunk_round_trips_across_clients_and_enforces_size_limits() -> Re
         root(),
         ok(json!({"files":[file]})),
         (200, bytes.clone()),
-        (200, vec![0; MAX_SEGMENT + 1]),
+        (200, vec![0; (2 << 20) + 1]),
         (200, vec![b' '; (4 << 20) + 1]),
     ];
     let requests = exchange(replies, |port| {

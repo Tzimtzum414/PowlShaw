@@ -1,8 +1,8 @@
 //! Drive's drive.file namespace is flat. The complete BYOS path is the file name.
 use super::{
-    Cloud, CloudObjectMissing, GoogleDrive, MAX_SEGMENT, NetworkConfig, apply_network_config,
-    default_network_config, proxy_failure, read_cloud_response, safe_cloud_path as safe,
-    send_cloud_request,
+    Cloud, CloudObjectMissing, GoogleDrive, NetworkConfig, apply_network_config, chunk_timeout,
+    default_network_config, object_limit, proxy_failure, quota_timeout, read_cloud_response,
+    safe_cloud_path as safe, send_cloud_request,
 };
 use anyhow::{Context, Result, ensure};
 use reqwest::{
@@ -380,6 +380,30 @@ impl GoogleDriveRemote {
             })
     }
 
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn quota(&self) -> Result<serde_json::Value> {
+        let v: serde_json::Value = self.json(
+            self.client
+                .get(format!("{}/about", self.api))
+                .query(&[(
+                    "fields",
+                    "storageQuota(limit,usage,usageInDrive,usageInDriveTrash)",
+                )])
+                .timeout(quota_timeout()),
+            false,
+        )?;
+        let q = &v["storageQuota"];
+        let parse = |k: &str| {
+            q[k].as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| q[k].as_u64())
+        };
+        let used = parse("usage").context("missing storage quota")?;
+        let total = parse("limit");
+        Ok(
+            serde_json::json!({"totalBytes":total,"usedBytes":used,"remainingBytes":total.map(|n|n.saturating_sub(used))}),
+        )
+    }
     fn probe(&self) -> Result<DriveAccountInfo> {
         let about: About = self.json(
             self.client
@@ -395,7 +419,8 @@ impl GoogleDriveRemote {
         let request = self
             .client
             .get(format!("{}/files/{id}", self.api))
-            .query(&[("alt", "media")]);
+            .query(&[("alt", "media")])
+            .timeout(chunk_timeout());
         let response = self.send(request, true)?;
         // A range was never requested. A partial or bodyless success cannot
         // establish equality for immutable objects, including empty ones.
@@ -407,8 +432,8 @@ impl GoogleDriveRemote {
         Ok(response)
     }
 
-    fn media(&self, id: &str) -> Result<Vec<u8>> {
-        read_cloud_response(self.download(id)?, MAX_SEGMENT)
+    fn media(&self, id: &str, key: &str) -> Result<Vec<u8>> {
+        read_cloud_response(self.download(id)?, object_limit(key))
     }
 
     // Drive permits duplicate names, e.g. simultaneous creates on two devices.
@@ -417,7 +442,10 @@ impl GoogleDriveRemote {
         check_id(&file.id)?;
         if let Some(old) = ids.get(&file.name) {
             if *old != file.id {
-                ensure!(self.media(old)? == self.media(&file.id)?, "cloud conflict");
+                ensure!(
+                    self.media(old, &file.name)? == self.media(&file.id, &file.name)?,
+                    "cloud conflict"
+                );
             }
         } else {
             ids.insert(file.name, file.id);
@@ -472,7 +500,7 @@ impl GoogleDriveRemote {
             self.ids.write().map_err(poisoned)?.remove(key);
             return Ok(None);
         };
-        let bytes = self.media(&id)?;
+        let bytes = self.media(&id, key)?;
         self.remember(key, id)?;
         Ok(Some(bytes))
     }
@@ -549,7 +577,7 @@ impl Cloud for GoogleDriveRemote {
         if let Some(id) = cached {
             let response = self.download(&id)?;
             if response.status() != StatusCode::NOT_FOUND {
-                return read_cloud_response(response, MAX_SEGMENT);
+                return read_cloud_response(response, object_limit(key));
             }
             // Another client may have restored the same name under a new id.
             self.ids.write().map_err(poisoned)?.remove(key);
@@ -560,7 +588,7 @@ impl Cloud for GoogleDriveRemote {
 
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
         ensure!(valid_key(key), "invalid Drive key");
-        ensure!(body.len() <= MAX_SEGMENT, "Drive segment too large");
+        ensure!(body.len() <= object_limit(key), "Drive segment too large");
         let _guard = self.mutation_lock(key).lock().map_err(poisoned)?;
         // A cached id can still serve bytes after a move, rename or trash.
         // Verify the live parent and name before acknowledging a write.
@@ -574,7 +602,8 @@ impl Cloud for GoogleDriveRemote {
                 .post(format!("{}/files", self.upload))
                 .query(&[("uploadType", "multipart"), ("fields", "id,name")])
                 .header(CONTENT_TYPE, content_type)
-                .body(bytes),
+                .body(bytes)
+                .timeout(chunk_timeout()),
             false,
         )?;
         ensure!(file.name == key, "unexpected Drive upload name");

@@ -46,7 +46,13 @@ fn request_error_code(name: &str, error: &anyhow::Error) -> String {
         return "app_locked".into();
     }
     if let Some(api) = error.downcast_ref::<remote::ApiError>() {
-        return safe_api_code(&api.0).unwrap_or_else(|| format!("{name}_failed"));
+        let code = safe_api_code(&api.0).unwrap_or_else(|| format!("{name}_failed"));
+        if name.starts_with("byos_onedrive_")
+            && let Some(suffix) = code.strip_prefix("gdrive_")
+        {
+            return format!("onedrive_{suffix}");
+        }
+        return code;
     }
     if matches!(
         name,
@@ -130,6 +136,7 @@ async fn dispatch(
     }
     let app = webview.app_handle().clone();
     let args = args.clone();
+    let job = sync::management::ActiveSyncGuard::enqueue(name, &args, &app);
     tauri::async_runtime::spawn_blocking(move || {
         if name == "chrome_status" {
             return native::chrome_status(&app);
@@ -152,7 +159,7 @@ async fn dispatch(
             return sync::management::current_sync_state();
         }
         if name == "byos_cancel_sync" {
-            return sync::cancel_active();
+            return sync::management::cancel_job(args["jobId"].as_str());
         }
         if name == "app_cancel_update_download" {
             return updater::cancel_active();
@@ -167,7 +174,11 @@ async fn dispatch(
                 native::volume_turn(&app, enabled)
             };
         }
-        app.state::<State>().execute(name, &args, &app)
+        let run = || app.state::<State>().execute(name, &args, &app);
+        match job {
+            Some(job) => job.run(run),
+            None => run(),
+        }
     })
     .await
     .map_err(|_| "task_failed")?
@@ -222,12 +233,25 @@ pub fn run() {
     register(builder)
         .register_asynchronous_uri_scheme_protocol("psreader", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
+
             tauri::async_runtime::spawn_blocking(move || {
                 let state = app.state::<State>();
                 let resource = || state.privacy.lock().ok()?.resource_epoch();
                 let result = {
                     let mut response = tauri::http::Response::builder();
                     if request.method() == "GET"
+                        && let Some(epoch) = resource()
+                        && request.uri().path().starts_with("/v3/avatar/")
+                        && let Ok((mime, bytes)) = remote::avatar(&state, request.uri())
+                        && resource() == Some(epoch)
+                    {
+                        response
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "private, no-store")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .body(bytes)
+                            .unwrap()
+                    } else if request.method() == "GET"
                         && let Some(epoch) = resource()
                         && let Ok(r) = state.host.handle(&request.uri().to_string())
                         && resource() == Some(epoch)

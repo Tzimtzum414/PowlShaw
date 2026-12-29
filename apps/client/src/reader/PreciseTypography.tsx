@@ -9,6 +9,91 @@ import {
 } from "@powlshaw/contracts";
 import { fieldPatch, fieldValue } from "../lib/typography";
 import { WarmSwitch } from "@/components/primitives";
+import type { ReadingFontPreset } from "@/lib/v3-tokens";
+
+const WEIGHT_NAMES: Record<number, string> = {
+  100: "极细",
+  200: "特细",
+  300: "细",
+  400: "常规",
+  500: "中等",
+  600: "半粗",
+  700: "粗",
+  800: "特粗",
+  900: "极粗",
+};
+
+function WeightCapabilityControl({
+  activeFont,
+  value,
+  onChange,
+}: {
+  activeFont?: ReadingFontPreset | undefined;
+  value: number;
+  onChange: (weight: number) => void;
+}) {
+  if (activeFont?.isVariable && activeFont.weightMin && activeFont.weightMax) {
+    const min = Math.max(300, activeFont.weightMin);
+    const max = Math.min(700, activeFont.weightMax);
+    return (
+      <div className="type-number">
+        <label htmlFor="reader-variable-weight">
+          可变字重（{min}–{max}）
+        </label>
+        <output className="ps-tabular">{value}</output>
+        <input
+          id="reader-variable-weight"
+          aria-label="可变字重滑杆"
+          type="range"
+          min={min}
+          max={max}
+          step={10}
+          value={Math.max(min, Math.min(max, value))}
+          onChange={(e) => onChange(e.currentTarget.valueAsNumber)}
+        />
+      </div>
+    );
+  }
+  const available = (activeFont?.weights ?? [400]).filter((w) => w >= 300 && w <= 700);
+  const effective = available.length ? available : [400];
+  if (effective.length <= 1) {
+    const only = effective[0] ?? 400;
+    return (
+      <div className="flex min-h-11 items-center justify-between gap-2 py-1">
+        <span className="ps-ui-label text-[13px] text-[var(--ink-primary)]">字重</span>
+        <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+          {WEIGHT_NAMES[only] ?? only} · 此字体仅一种字重
+        </span>
+      </div>
+    );
+  }
+  const nearest = effective.reduce((best, w) =>
+    Math.abs(w - value) < Math.abs(best - value) ? w : best,
+  );
+  return (
+    <div className="flex flex-col gap-1.5 py-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="ps-ui-label text-[13px] text-[var(--ink-primary)]">字重</span>
+        <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+          {WEIGHT_NAMES[nearest] ?? nearest}（{nearest}）
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-1.5" role="group" aria-label="选择字体字重">
+        {effective.map((w) => (
+          <button
+            key={w}
+            type="button"
+            className="reader-action reader-choice min-h-[40px] px-3 text-[13px]"
+            aria-pressed={nearest === w}
+            onClick={() => onChange(w)}
+          >
+            {WEIGHT_NAMES[w] ?? w}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 type Scale = keyof typeof typographyScales;
 const labels: Record<Scale, string> = {
@@ -172,6 +257,7 @@ export function PreciseTypography({
   local,
   linked,
   setLinked,
+  activeFont,
 }: {
   section: "precision" | "paragraph" | "margins";
   margins: { top?: number | undefined; bottom?: number | undefined } | undefined;
@@ -181,6 +267,7 @@ export function PreciseTypography({
   local: boolean;
   linked: boolean;
   setLinked: (next: boolean) => void;
+  activeFont?: ReadingFontPreset;
 }) {
   const [automatic, setAutomatic] = useState<{ top?: number; bottom?: number }>({});
   useLayoutEffect(() => {
@@ -208,7 +295,9 @@ export function PreciseTypography({
   return (
     <div className="precise-type">
       <p className="ps-ui-label">
-        {local ? "仅本书 · 重置后继承全局排版" : "全局排版 · 重置后使用初始值"}
+        {local
+          ? "仅本书 · 修改参数自动启用，重置后继承本机默认"
+          : "本机默认 · 字号、边距与分栏按设备独立保存"}
       </p>
       {groups
         .filter(
@@ -238,6 +327,16 @@ export function PreciseTypography({
                   ? (margins?.[field] ?? (automatic[field] || fieldValue(value, field)))
                   : fieldValue(value, field);
               if (field === "family" || field === "publisherMode") return null;
+              if (field === "weight") {
+                return (
+                  <WeightCapabilityControl
+                    key={field}
+                    activeFont={activeFont}
+                    value={typeof v === "number" ? v : 400}
+                    onChange={(weight) => adjust("weight", weight)}
+                  />
+                );
+              }
               if (field in choices) {
                 const [label, options] = choices[field as keyof typeof choices];
                 return (

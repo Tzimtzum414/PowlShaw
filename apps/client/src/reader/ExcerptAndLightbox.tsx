@@ -10,6 +10,7 @@ import {
   type ExcerptPreferences,
 } from "@powlshaw/reader-core";
 import { ReaderDisplayName } from "./ReaderDisplayName";
+import { getFontCustomScale } from "../lib/local-fonts";
 import type { ReadingFontPreset } from "../lib/v3-tokens";
 import {
   useCallback,
@@ -870,7 +871,8 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       if (!ctx) throw new Error();
       const measure = (text: string) => ctx.measureText(text).width;
       const size = Math.round(
-        (quote.length > 240 ? 36 : 42) * (readingFamily && follow ? follow.opticalScale : 1),
+        (quote.length > 240 ? 36 : 42) *
+          (readingFamily && follow ? follow.opticalScale * getFontCustomScale(follow.key) : 1),
       );
       const lineHeight = Math.round(size * 1.8);
       const bodyFont = `400 ${size}px ${readingFamily ? readingFamily + ", " : ""}${serif}`;

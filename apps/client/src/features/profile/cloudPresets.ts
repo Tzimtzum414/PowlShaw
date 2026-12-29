@@ -1,15 +1,16 @@
-import type { ByosStatus } from "@/ports/types";
+import type { DriveProvider, ByosStatus } from "@/ports/types";
 import type { CloudConnection } from "./ProfileDashboardView";
 
 export const presets = [
   ["gdrive", "Google Drive", "授权后立即同步"],
+  ["onedrive", "OneDrive", "授权访问应用文件夹"],
   ["jianguoyun", "坚果云", "邮箱与应用密码"],
   ["s3", "Cloudflare R2 / S3", "对象存储"],
   ["webdav", "自建 WebDAV / NAS", "个人服务器"],
 ] as const;
 
 export type CloudPreset = (typeof presets)[number][0];
-export type DirectPreset = Exclude<CloudPreset, "gdrive">;
+export type DirectPreset = Exclude<CloudPreset, DriveProvider>;
 
 export type GoogleDriveFailure = {
   kind: "configuration" | "expired" | "denied" | "temporary" | "unknown";
@@ -101,12 +102,19 @@ type CloudIdentity = Pick<ByosStatus, "connected" | "provider" | "endpointLabel"
 export function canSync(byos: CloudIdentity) {
   return (
     byos.connected &&
-    (byos.provider === "gdrive" || byos.provider === "webdav" || byos.provider === "s3")
+    (byos.provider === "onedrive" ||
+      byos.provider === "gdrive" ||
+      byos.provider === "webdav" ||
+      byos.provider === "s3")
   );
 }
 
 export function connectionStatus(byos: CloudIdentity) {
   if (!byos.connected) return "未连接";
+  if (byos.provider === "onedrive")
+    return byos.endpointLabel && byos.endpointLabel !== "OneDrive"
+      ? "已连接 · OneDrive（" + byos.endpointLabel + "）"
+      : "已连接 · OneDrive";
   if (byos.provider === "gdrive") {
     return byos.endpointLabel && byos.endpointLabel !== "Google Drive"
       ? `已连接 · Google Drive（${byos.endpointLabel}）`
@@ -135,7 +143,7 @@ export function connectionName({ provider, endpointLabel }: CloudIdentity) {
 export function currentPreset(byos: CloudIdentity): CloudPreset {
   if (!byos.connected || byos.provider === "gdrive") return "gdrive";
   if (byos.provider === "s3") return "s3";
-  if (byos.provider === "onedrive") return "gdrive";
+  if (byos.provider === "onedrive") return "onedrive";
   return hostName(byos.endpointLabel) === nutCloud.hostname ? "jianguoyun" : "webdav";
 }
 
@@ -188,4 +196,53 @@ export function readAutoSyncOnLaunch(initial = false) {
   } catch {
     return initial;
   }
+}
+
+export function driveCallback(url: string, provider: DriveProvider) {
+  try {
+    const parsed = new URL(url);
+    const mobile =
+      parsed.protocol === "com.powlshaw.app:" &&
+      parsed.host === "oauth" &&
+      parsed.pathname === "/" + provider;
+    const desktop =
+      parsed.protocol === "http:" &&
+      parsed.hostname === "127.0.0.1" &&
+      !!parsed.port &&
+      parsed.pathname === "/oauth/" + provider;
+    const params = parsed.searchParams;
+    if (
+      (!mobile && !desktop) ||
+      parsed.username ||
+      parsed.password ||
+      params.getAll("nonce").length !== 1 ||
+      params.getAll("code").length > 1
+    )
+      return null;
+    return {
+      nonce: params.get("nonce"),
+      code: params.get("code"),
+      error: params.has("error") ? params.get("error") || "access_denied" : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function driveFailure(error: unknown, provider: DriveProvider): GoogleDriveFailure {
+  if (provider === "gdrive") return classifyGoogleDriveError(error);
+  const reason = error as { code?: unknown; message?: unknown; status?: unknown } | null;
+  const value = [error, reason?.code, reason?.message, reason?.status].join(" ");
+  if (value.includes("onedrive_not_configured"))
+    return {
+      kind: "configuration",
+      message: "OneDrive 授权尚未配置，请联系管理员或选择其他云盘。",
+    };
+  if (/access_denied|403/.test(value))
+    return { kind: "denied", message: "OneDrive 未授予访问权限，请重新授权。" };
+  if (/expired|invalid_state|invalid_grant/.test(value)) return classifyGoogleDriveError("expired");
+  return {
+    kind: "temporary",
+    message: classifyCloudNetworkError(value) || "OneDrive 授权未完成，请重新授权。",
+  };
 }

@@ -177,12 +177,19 @@ describe("custom reading fonts", () => {
     );
   });
 
+  it("registers a weight range only for variable faces", () => {
+    const font = { ...customFont("ttf"), weight: 600, weightMin: 200, weightMax: 900 };
+    expect(ReaderFontFaces({ fonts: [font] }).props.children).toContain("font-weight:600;");
+    expect(ReaderFontFaces({ fonts: [{ ...font, isVariable: true }] }).props.children).toContain(
+      "font-weight:200 900;",
+    );
+  });
   it.each(["ttf", "otf", "woff", "woff2", "ttc"])("quotes the family and .%s URL in CSS", (ext) => {
     const style = ReaderFontFaces({ fonts: [customFont(ext)] });
     const url = String.raw`"asset://localhost/\"甲\"\\乙\3c /style>/sample.${ext}"`;
     expect(style.type).toBe("style");
     expect(style.props.children).toBe(
-      `@font-face{font-family:${escapedFamily};src:url(${url});font-weight:300 700;font-display:swap}`,
+      `@font-face{font-family:${escapedFamily};src:url(${url});font-weight:400;font-style:normal;font-display:swap}`,
     );
   });
 });

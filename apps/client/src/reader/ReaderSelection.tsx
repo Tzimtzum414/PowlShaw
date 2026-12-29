@@ -923,10 +923,42 @@ function SelectionSession({
   ) => {
     const queue = writes.current;
     if (queue.deleting || !requireVisible()) return;
+    try {
+      localStorage.setItem(
+        "ps_v3_last_highlight_paint",
+        JSON.stringify({ color, style, ...(customColor ? { customColor } : {}) }),
+      );
+    } catch {
+      /* ignore */
+    }
     queue.sequence++;
     queue.pending = { color, style, ...(customColor && { customColor }) };
     queue.running ??= flushHighlightWrites();
   };
+  const autoAppliedSession = useRef<number | null>(null);
+  useEffect(() => {
+    if (selection.excerptOnly || activeMark || autoAppliedSession.current === selection.sessionId)
+      return;
+    let enabled = false;
+    let paint: {
+      color: NoteTarget["color"];
+      style: NoteTarget["style"];
+      customColor?: NoteTarget["customColor"];
+    } = { color: "yellow", style: prefs.defaultHighlightStyle };
+    try {
+      enabled = localStorage.getItem("ps_v3_reader_quick_highlight") === "on";
+      const raw = localStorage.getItem("ps_v3_last_highlight_paint");
+      if (raw) {
+        const parsed = JSON.parse(raw) as typeof paint;
+        if (parsed?.color && parsed?.style) paint = parsed;
+      }
+    } catch {
+      enabled = false;
+    }
+    if (!enabled) return;
+    autoAppliedSession.current = selection.sessionId;
+    scheduleHighlight(paint.color, paint.style, paint.customColor);
+  });
   return (
     <>
       {pickingColor && (

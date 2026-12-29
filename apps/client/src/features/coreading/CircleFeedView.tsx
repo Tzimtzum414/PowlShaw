@@ -533,8 +533,11 @@ function ReplyThread({
     >
       <section className="space-y-3 [overflow-wrap:anywhere]">
         <div className="ps-ui-label text-[13px] text-[var(--ink-secondary)]">
-          {entry.authorName}
-          <p className="ps-prose my-1 line-clamp-2 text-[15px]">
+          <div className="flex items-center gap-2">
+            <MoonWindowAvatar src={entry.authorAvatarUrl} name={entry.authorName} size={28} />
+            <span className="min-w-0 truncate text-[var(--ink-primary)]">{entry.authorName}</span>
+          </div>
+          <p className="ps-prose my-1.5 line-clamp-2 text-[15px]">
             {entry.commentary || entry.quoteText || entry.listTitle}
           </p>
         </div>
@@ -543,7 +546,8 @@ function ReplyThread({
             {entry.replies.map((r) => (
               <li key={r.id} className="py-3">
                 <div className="ps-ui-label flex items-center gap-2 text-[13px]">
-                  <span className="min-w-0 flex-1">{r.authorName}</span>
+                  <MoonWindowAvatar src={r.authorAvatarUrl} name={r.authorName} size={24} />
+                  <span className="min-w-0 flex-1 truncate">{r.authorName}</span>
                   <time className="ps-tabular text-[12px] text-[var(--ink-muted)]">
                     {r.createdAt.slice(0, 10)}
                   </time>
@@ -557,7 +561,7 @@ function ReplyThread({
                     回复
                   </button>
                 </div>
-                <p className="ps-prose m-0 text-[15px] leading-relaxed whitespace-pre-wrap">
+                <p className="ps-prose m-0 mt-1 pl-8 text-[15px] leading-relaxed whitespace-pre-wrap">
                   {r.body}
                 </p>
               </li>

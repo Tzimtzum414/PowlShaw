@@ -1,5 +1,7 @@
 "use client";
 
+import { Avatar } from "@/components/primitives/Avatar";
+
 import { useSiteCopy, useExtraCopy } from "@/lib/ui/site-copy-context";
 import { useMemo, useState } from "react";
 import type { ReadingProgressMatrixPrivateDto } from "@powlshaw/contracts";
@@ -370,6 +372,13 @@ export function ProgressMatrixSection({
                           className="px-3 py-1.5 text-left font-[family-name:var(--font-ui)] text-[12px] font-medium whitespace-nowrap text-[var(--ink-primary)]"
                         >
                           <span className="inline-flex items-center gap-1.5">
+                            {row.authorProfileSlug ? (
+                              <Avatar
+                                nickname={row.displayName}
+                                avatarUrl={row.authorAvatarUrl}
+                                size={28}
+                              />
+                            ) : null}
                             <span>{row.displayName}</span>
                             {isSelf ? (
                               <span className="border border-[var(--accent-vermilion)] px-1 py-0.5 font-[family-name:var(--font-ui)] text-[12px] leading-none font-medium text-[var(--accent-vermilion-ink)]">
