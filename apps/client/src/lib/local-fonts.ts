@@ -576,38 +576,45 @@ export function selectedLocalFont(key: string) {
   }
 }
 
-const DEFAULT_SPECIMEN =
-  "微风拂过素纸，行间留白如晨光。她轻声问道：“第 12 页的那句话，你还记得吗？”";
+const DEFAULT_SPECIMEN = "中文正文排版预览，包含标点、数字 123 与 English。";
 
 const FRONT_MATTER_NOISE =
-  /copyright|©|\(c\)|all rights reserved|published by|joint publishing|sdx joint|isbn|issn|cip\b|图书在版编目|版权所有|侵权必究|未经许可|不得翻印|出版发行|出版社|责任编辑|装帧设计|封面设计|印次|版次|定价|书号|印张|字数|开本|地址：|邮编|传真|电话|https?:\/\/|www\.|@/i;
+  /copyright|©|\(c\)|all rights reserved|published by|joint publishing|sdx joint|isbn|issn|cip\b|图书在版编目|版权所有|侵权必究|未经许可|不得翻印|出版发行|出版社|责任编辑|装帧设计|封面设计|印次|版次|定价|书号|印张|字数|开本|地址：|邮编|传真|电话|https?:\/\/|www\.|[\w.-]+@[\w.-]+/i;
 
 function isCleanSpecimenText(raw: string): boolean {
   const text = raw.trim();
   if (text.length < 6) return false;
   if (FRONT_MATTER_NOISE.test(text)) return false;
   const cjkCount = (text.match(/[\u3400-\u4dbf\u4e00-\u9fff]/g) ?? []).length;
-  const latinCount = (text.match(/[A-Za-z]/g) ?? []).length;
-  // Reject English/ASCII boilerplate lines (e.g. publisher credits) when looking for CJK reading samples.
-  if (cjkCount === 0 && latinCount >= 8) return false;
-  if (cjkCount > 0 && latinCount > cjkCount * 2) return false;
-  return cjkCount >= 4 || text.length >= 12;
+  const letterCount = (text.match(/\p{L}/gu) ?? []).length;
+  if (cjkCount >= 4) return true;
+  // Allow clean English / non-CJK book prose (e.g. pure English editions).
+  return letterCount >= 10 && text.length >= 12;
+}
+
+function firstReadableSentence(paragraph: string): string {
+  const sentences = paragraph
+    .split(/(?<=[。！？])|(?<=[.!?])(?=\s|$)|\n/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const picked = sentences.find((s) => isCleanSpecimenText(s)) ?? paragraph;
+  return picked.slice(0, 96) || DEFAULT_SPECIMEN;
 }
 
 export function sampleSentence(paragraphs?: readonly ReaderParagraph[]) {
   const visible = paragraphs
     ?.filter((p) => !p.hasHeimu && !p.text.includes("[黑幕]") && p.text.trim())
     .map((p) => p.text.trim());
-  const clean =
-    visible?.find((p) => p.length >= 12 && isCleanSpecimenText(p)) ??
-    visible?.find(isCleanSpecimenText);
-  if (!clean) return DEFAULT_SPECIMEN;
-  const sentences = clean
-    .split(/(?<=[。！？!?])|\n/u)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const picked = sentences.find((s) => s.length >= 5 && isCleanSpecimenText(s)) ?? clean;
-  return picked.slice(0, 84) || DEFAULT_SPECIMEN;
+  if (!visible?.length) return DEFAULT_SPECIMEN;
+  const cleanList = visible.filter(isCleanSpecimenText);
+  if (!cleanList.length) return DEFAULT_SPECIMEN;
+  const hasChineseProse = cleanList.some((p) => /[\u3400-\u4dbf\u4e00-\u9fff]{4,}/.test(p));
+  const preferred = hasChineseProse
+    ? (cleanList.find((p) => /[\u3400-\u4dbf\u4e00-\u9fff]{4,}/.test(p) && p.length >= 12) ??
+      cleanList.find((p) => /[\u3400-\u4dbf\u4e00-\u9fff]{4,}/.test(p)) ??
+      cleanList[0]!)
+    : (cleanList.find((p) => p.length >= 20) ?? cleanList[0]!);
+  return firstReadableSentence(preferred);
 }
 
 export function findReadingFont(

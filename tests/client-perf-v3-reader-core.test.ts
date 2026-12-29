@@ -154,7 +154,7 @@ describe("Grapheme boundaries", () => {
 
   it("matches Intl.Segmenter on a mixed 10,000-char CJK+ASCII+Emoji string", () => {
     const chunks = [
-      "微风拂过素纸，行间留白如晨光。",
+      "中文正文排版预览，包含标点、数字 123 与 English。",
       "Hello, world! 2026-12-26 ",
       "山\u302A海",
       "👨‍👩‍👧‍👦",

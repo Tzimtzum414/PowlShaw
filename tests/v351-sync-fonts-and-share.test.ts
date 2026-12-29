@@ -147,17 +147,30 @@ describe("v3.5.1 font R/M/B aggregation, CSS validity & copyright specimen filte
     expect(css).toContain("PowlShawCustom_f-b");
   });
 
-  it("filters out copyright, ISBN, CIP and English colophon metadata from font specimen", () => {
+  it("filters out copyright, ISBN, CIP metadata while preserving original English sentences in English books", () => {
     expect(
       sampleSentence([
         { index: 0, id: "0", text: "Copyright © 2023 by SDX Joint Publishing Company" },
         { index: 1, id: "1", text: "图书在版编目（CIP）数据 ISBN 978-7-108-00000-0" },
         { index: 2, id: "2", text: "版权所有，未经许可不得翻印。" },
-        { index: 3, id: "3", text: "夜雨落在石阶上，檐下灯火微明。她缓缓合上了手中的旧书。" },
+        { index: 3, id: "3", text: "正文第一句用于测试字体效果。正文第二句。" },
       ]),
-    ).toBe("夜雨落在石阶上，檐下灯火微明。");
+    ).toBe("正文第一句用于测试字体效果。");
 
-    // Falls back to clean Chinese literary specimen if all paragraphs are copyright metadata
+    // Pure English book should display its own original English prose sentence, not Chinese fallback
+    expect(
+      sampleSentence([
+        { index: 0, id: "0", text: "Copyright © 2024 Example Press. All rights reserved." },
+        { index: 1, id: "1", text: "ISBN 978-0-123456-78-9" },
+        {
+          index: 2,
+          id: "2",
+          text: "It was a bright cold day in April, and the clocks were striking thirteen. Winston Smith walked briskly home.",
+        },
+      ]),
+    ).toBe("It was a bright cold day in April, and the clocks were striking thirteen.");
+
+    // Falls back to plain functional preview sentence if all paragraphs are copyright metadata
     const fallback = sampleSentence([
       {
         index: 0,
@@ -165,8 +178,8 @@ describe("v3.5.1 font R/M/B aggregation, CSS validity & copyright specimen filte
         text: "Copyright © 2023 by SDX Joint Publishing Company. All rights reserved.",
       },
     ]);
-    expect(fallback).not.toMatch(/copyright|sdx/i);
-    expect((fallback.match(/[\u4e00-\u9fff]/g) ?? []).length).toBeGreaterThanOrEqual(8);
+    expect(fallback).toBe("中文正文排版预览，包含标点、数字 123 与 English。");
+    expect(fallback).not.toMatch(/copyright|sdx|微风|素纸|晨光/i);
   });
 });
 

@@ -8,7 +8,7 @@ import {
 } from "@/lib/v3-tokens";
 import type { ReaderTypographyPrefs } from "@/ports/types";
 
-const specimen = "雨停了。她问：“第 12 页的那句话，你还记得吗？”\n他翻回去，慢慢读了一遍。";
+const specimen = "中文正文排版预览，包含标点、数字 123 与 English。";
 const defaultFamily = "var(--font-body-serif)";
 
 type Props = {

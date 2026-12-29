@@ -417,7 +417,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "default",
     label: "思源宋体",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 1.0,
     cssFamily: "var(--font-body-serif)",
     source: "bundled",
@@ -426,7 +426,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "genryumin",
     label: "源流明体",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 1.02,
     cssFamily:
       '"PS-CJK-Punct-Display", "Newsreader", "GenRyuMin", "Source Han Serif SC", Georgia, serif',
@@ -436,7 +436,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "fangsong",
     label: "朱雀仿宋",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 1.05,
     get cssFamily() {
       ensureOptionalReadingFontsLoaded();
@@ -448,7 +448,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "wenkai",
     label: "霞鹜文楷",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 1.03,
     get cssFamily() {
       ensureOptionalReadingFontsLoaded();
@@ -460,7 +460,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "sans",
     label: "思源黑体",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 0.97,
     get cssFamily() {
       ensureOptionalReadingFontsLoaded();
@@ -472,7 +472,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "rounded",
     label: "资源圆体",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 0.98,
     get cssFamily() {
       ensureOptionalReadingFontsLoaded();
@@ -484,7 +484,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "system_sans",
     label: "系统黑体",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 0.97,
     cssFamily: "var(--font-ui)",
     source: "system",
@@ -493,7 +493,7 @@ export const READING_FONT_PRESETS: readonly ReadingFontPreset[] = [
   {
     key: "system_serif",
     label: "系统宋体",
-    sample: "微风拂过素纸，行间留白如晨光。",
+    sample: "中文正文排版预览，包含标点、数字 123 与 English。",
     opticalScale: 1.0,
     cssFamily: '"Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", Georgia, serif',
     source: "system",
