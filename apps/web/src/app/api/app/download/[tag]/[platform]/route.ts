@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { burstLimit } from "../../../../../../server/http/burst";
 import { connection, NextResponse } from "next/server";
 import {
@@ -5,7 +6,7 @@ import {
   APP_TAG_RE,
   SAFE_ASSET_FILENAME_RE,
   buildDirectDownloadPath,
-  fetchLatestAppRelease,
+  fetchInstallableRelease,
   fetchReleaseFile,
   readBoundedBody,
   resolveCanonicalDirectOrigin,
@@ -23,7 +24,10 @@ export const maxDuration = 120;
 
 const MAX_BINARY_BYTES = 96 * 1024 * 1024;
 /** Larger assets bypass R2 and download directly from GitHub unless relay is requested. */
-const MAX_R2_MIRROR_BYTES = 32 * 1024 * 1024;
+function mirrorLimit(platform: AppDownloadPlatform) {
+  // ARM64 builds exceed 32 MiB. Keep large desktop and universal packages off the function.
+  return (platform === "android" ? 48 : 32) * 1024 * 1024;
+}
 const R2_DOWNLOAD_URL_TTL_SECONDS = 15 * 60;
 const RELAY_CONNECT_TIMEOUT_MS = 15_000;
 const RELAY_HEAD_TIMEOUT_MS = 10_000;
@@ -65,7 +69,14 @@ interface MirroredAsset {
   readonly byteSize: number;
 }
 
-const mirroredAssets = new Map<string, MirroredAsset>();
+const mirroredAssets = new Map<string, MirroredAsset & { expires: number }>();
+function rememberMirror(asset: MirroredAsset) {
+  if (mirroredAssets.size >= 64) {
+    const oldest = mirroredAssets.keys().next().value;
+    if (oldest) mirroredAssets.delete(oldest);
+  }
+  mirroredAssets.set(asset.key, { ...asset, expires: Date.now() + 300_000 });
+}
 const inFlightMirrors = new Map<string, Promise<MirroredAsset | null>>();
 
 function parseRequestedRange(raw: string | undefined, maxBytes: number): ParsedByteRange | null {
@@ -286,6 +297,7 @@ async function fetchWithHeaderTimeout(
 }
 
 async function resolveMirrorFingerprint(
+  platform: AppDownloadPlatform,
   tag: string,
   target: TaggedAssetTarget,
 ): Promise<string | null> {
@@ -293,7 +305,10 @@ async function resolveMirrorFingerprint(
   try {
     const probe = await fetchWithHeaderTimeout(tag, target.fileName, "HEAD", 6_000);
     if (probe.status !== 200 || !hasAllowedBinaryMime(probe.headers)) return null;
-    const byteSize = parsePositiveLength(probe.headers.get("content-length"), MAX_R2_MIRROR_BYTES);
+    const byteSize = parsePositiveLength(
+      probe.headers.get("content-length"),
+      mirrorLimit(platform),
+    );
     const etag = sanitizeFingerprint(probe.headers.get("etag") ?? "");
     if (!byteSize || !etag) return null;
     return `etag-${etag}-s${byteSize}`;
@@ -311,15 +326,15 @@ async function ensureR2Mirror(input: {
   readonly allowPopulate: boolean;
 }): Promise<MirroredAsset | null> {
   const { storage, tag, platform, target, allowPopulate } = input;
-  if (target.byteSize !== null && target.byteSize > MAX_R2_MIRROR_BYTES) {
+  if (target.byteSize !== null && target.byteSize > mirrorLimit(platform)) {
     return null;
   }
-  const fingerprint = await resolveMirrorFingerprint(tag, target);
+  const fingerprint = await resolveMirrorFingerprint(platform, tag, target);
   if (!fingerprint) return null;
 
   const mirrorKey = `app-releases/${tag}/${platform}/${fingerprint}/${target.fileName}`;
   const warm = mirroredAssets.get(mirrorKey);
-  if (warm) return warm;
+  if (warm && warm.expires > Date.now()) return warm;
 
   // Share cold metadata probes too. A HEAD miss must never suppress a concurrent GET upload.
   const requestKey = `${allowPopulate ? "GET" : "HEAD"}:${mirrorKey}`;
@@ -333,13 +348,13 @@ async function ensureR2Mirror(input: {
         if (
           !Number.isSafeInteger(existing.byteSize) ||
           existing.byteSize <= 0 ||
-          existing.byteSize > MAX_R2_MIRROR_BYTES ||
+          existing.byteSize > mirrorLimit(platform) ||
           (target.byteSize !== null && target.byteSize !== existing.byteSize)
         ) {
           return null;
         }
         const hit: MirroredAsset = { key: mirrorKey, byteSize: existing.byteSize };
-        mirroredAssets.set(mirrorKey, hit);
+        rememberMirror(hit);
         return hit;
       }
       if (!allowPopulate) return null;
@@ -355,7 +370,7 @@ async function ensureR2Mirror(input: {
       }
       const declaredLength = parsePositiveLength(
         upstream.headers.get("content-length"),
-        MAX_R2_MIRROR_BYTES,
+        mirrorLimit(platform),
       );
       if (
         declaredLength === null ||
@@ -368,6 +383,9 @@ async function ensureR2Mirror(input: {
       if (bytes?.byteLength !== declaredLength || !isValidPlatformPackageMagic(platform, bytes)) {
         return null;
       }
+      if (target.sha256 && createHash("sha256").update(bytes).digest("hex") !== target.sha256) {
+        return null;
+      }
       await storage.putObject("media", mirrorKey, bytes, {
         contentType: contentTypeForPlatform(platform),
         contentLength: bytes.byteLength,
@@ -375,7 +393,7 @@ async function ensureR2Mirror(input: {
         cacheControl: "public, max-age=86400, immutable",
       });
       const stored: MirroredAsset = { key: mirrorKey, byteSize: bytes.byteLength };
-      mirroredAssets.set(mirrorKey, stored);
+      rememberMirror(stored);
       return stored;
     } catch {
       return null;
@@ -426,8 +444,12 @@ async function handleDownload(
 
   const tag = rawTag.trim();
   if (tag === "latest") {
-    const latest = await fetchLatestAppRelease(false);
-    if (!APP_TAG_RE.test(latest.tagName)) {
+    const latest = await fetchInstallableRelease(platform);
+    if (
+      latest.source !== "github" ||
+      !latest.platformAssets?.[platform] ||
+      !APP_TAG_RE.test(latest.tagName)
+    ) {
       return errorJson(503, "release_unavailable");
     }
     const targetUrl = new URL(buildDirectDownloadPath(latest.tagName, platform), canonicalOrigin);
@@ -485,7 +507,7 @@ async function handleDownload(
 
   // R2 supplies Content-Length and native Range support without a function body stream.
   const r2Storage =
-    !relayMode && (target.byteSize ?? 0) <= MAX_R2_MIRROR_BYTES ? tryGetR2Storage() : null;
+    !relayMode && (target.byteSize ?? 0) <= mirrorLimit(platform) ? tryGetR2Storage() : null;
   if (r2Storage) {
     const mirrored = await ensureR2Mirror({
       storage: r2Storage,
@@ -552,7 +574,7 @@ async function handleDownload(
   }
 
   const isMobilePlatform = platform === "android" || platform === "ios";
-  const oversizedForRelay = target.byteSize !== null && target.byteSize > MAX_R2_MIRROR_BYTES;
+  const oversizedForRelay = target.byteSize !== null && target.byteSize > mirrorLimit(platform);
   const shouldRedirectGithubDirect = !relayMode && (!isMobilePlatform || oversizedForRelay);
 
   if (resolveJson) {
@@ -578,7 +600,8 @@ async function handleDownload(
         // Keep the download available even when the size probe fails.
       }
     }
-    const directGithub = !relayMode && (!isMobilePlatform || (byteSize ?? 0) > MAX_R2_MIRROR_BYTES);
+    const directGithub =
+      !relayMode && (!isMobilePlatform || (byteSize ?? 0) > mirrorLimit(platform));
     return resolutionJson({
       ...info,
       url: relayMode ? canonicalRelayUrl : directGithub ? assetUrl : canonicalDirectUrl,

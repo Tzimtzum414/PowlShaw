@@ -2557,11 +2557,12 @@ export const MOBILE_APP_COPY = {
   updateDialogIosHint:
     "默认通过破晓国内直连通道下载未签名 IPA（配合 AltStore / SideStore / Sideloadly / TrollStore 安装），亦可前往 GitHub 备用页或使用 Safari 主屏 PWA。",
   updateDialogDesktopHint:
-    "点击下方即可通过破晓国内直连通道下载客户端安装包（无需代理）；如遇异常可复制直链或切换至 GitHub 备用页。",
+    "优先使用站内镜像。若跳转到 GitHub 后无法下载，可改用备用下载或复制链接到系统浏览器。",
   updateDialogDownloadIos: "国内直连下载 iOS IPA",
   updateDialogDownloadAndroid: "国内直连下载 Android APK",
   updateDialogPreparingAction: "正在准备直连下载…",
   updateDialogCopyLinkAction: "复制直连链接",
+  updateDialogRelayAction: "改用备用下载",
   updateDialogCopiedStatus: "已复制直连链接",
   updateDialogCopyFailedStatus: "复制失败，请长按上方地址手动复制",
   updateDialogHandoffNotice:

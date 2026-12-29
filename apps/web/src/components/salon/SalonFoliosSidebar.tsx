@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { PublicSignature } from "@/components/editorial/PublicSignature";
 
 import { getResolvedExtraCopyCached } from "@/lib/ui/site-copy-server";

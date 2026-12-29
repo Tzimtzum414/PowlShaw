@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useTransition } from "react";
 import type { BoxAction, BoxPage, BoxPerson, BoxResult } from "@powlshaw/contracts";

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 
 export interface ArictiaButtonProps {
   buttonRef?: import("react").Ref<HTMLButtonElement>;

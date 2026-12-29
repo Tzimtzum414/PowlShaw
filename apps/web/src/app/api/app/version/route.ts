@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { connection, NextResponse } from "next/server";
-import { fetchLatestAppRelease, type AppVersionPayload } from "../../../../lib/server/app-release";
+import {
+  APP_DOWNLOAD_PLATFORMS,
+  fetchInstallableRelease,
+  type AppVersionPayload,
+} from "../../../../lib/server/app-release";
 
 export type { AppVersionPayload };
 
@@ -18,15 +22,17 @@ function matchesIfNoneMatch(header: string | null | undefined, etag: string): bo
 export async function GET(request?: Request): Promise<Response> {
   await connection();
   let fresh = false;
+  let platform: (typeof APP_DOWNLOAD_PLATFORMS)[number] | undefined;
   if (request?.url) {
     try {
       const searchParams = new URL(request.url).searchParams;
+      platform = APP_DOWNLOAD_PLATFORMS.find((key) => key === searchParams.get("platform"));
       fresh = searchParams.get("refresh") === "1" || searchParams.get("fresh") === "1";
     } catch {
       fresh = false;
     }
   }
-  const payload = await fetchLatestAppRelease(fresh, { publicRefresh: fresh });
+  const payload = await fetchInstallableRelease(platform, fresh);
   const json = JSON.stringify(payload);
   const digest = createHash("sha256").update(json).digest("hex").slice(0, 16);
   const etag = `W/"${digest}"`;

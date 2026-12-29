@@ -1,5 +1,7 @@
 "use client";
 
+import { allowIntentPrefetch } from "@/lib/ui/background-requests";
+
 import {
   useCallback,
   useEffect,
@@ -87,7 +89,7 @@ export function TimeMachineReturnButton() {
   }, [armed]);
 
   const prefetchPrologue = () => {
-    router.prefetch("/");
+    if (allowIntentPrefetch()) router.prefetch("/");
   };
 
   const handleWarpComplete = useCallback(() => {

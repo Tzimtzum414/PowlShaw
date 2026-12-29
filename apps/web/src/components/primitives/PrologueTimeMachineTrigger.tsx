@@ -1,5 +1,7 @@
 "use client";
 
+import { allowIntentPrefetch } from "@/lib/ui/background-requests";
+
 import {
   useCallback,
   useEffect,
@@ -93,7 +95,7 @@ export function PrologueTimeMachineTrigger({ className = "" }: Readonly<{ classN
   }, [armed]);
 
   const prefetchPast = () => {
-    router.prefetch("/past");
+    if (allowIntentPrefetch()) router.prefetch("/past");
   };
 
   const handleWarpComplete = useCallback(() => {

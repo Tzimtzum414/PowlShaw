@@ -284,11 +284,32 @@ async function loadWorkTitleMap(
   return map;
 }
 
+type CollectionOptions = {
+  readonly limit?: number;
+  readonly offset?: number;
+  readonly query?: string;
+};
+
 export async function folioCollections(
   client: Reader,
   member: boolean,
-  options?: { readonly limit?: number; readonly offset?: number; readonly query?: string },
+  options?: CollectionOptions,
 ): Promise<FolioCollectionItem[]> {
+  return (await readCollections(client, member, options, false)).items;
+}
+
+// The preview always starts at offset zero, so an empty result also means zero total.
+// Use a single visibility-filtered snapshot without caching deleted or private posts.
+export function folioCollectionPreview(client: Reader, member: boolean, limit: number) {
+  return readCollections(client, member, { limit }, true);
+}
+
+async function readCollections(
+  client: Reader,
+  member: boolean,
+  options: CollectionOptions | undefined,
+  withTotal: boolean,
+) {
   const trimmed = options?.query?.trim().slice(0, 80) ?? "";
   const hasQuery = trimmed.length > 0;
   const pattern = `%${escapeLikePattern(trimmed)}%`;
@@ -306,6 +327,7 @@ export async function folioCollections(
   const { rows } = await client.execute({
     sql: `SELECT p.id, p.title, p.body_markdown, p.prefix_tag, p.referenced_work_ids_json,
                  p.is_pinned, p.created_at,
+                 ${withTotal ? "COUNT(*) OVER () AS total," : ""}
                  coalesce(u.profile_nickname, p.display_name) AS name, p.visibility
             FROM salon_posts p
             LEFT JOIN users u ON p.user_id = u.id AND u.status = 'active' AND u.is_active = 1
@@ -330,7 +352,7 @@ export async function folioCollections(
   const sampleIds = parsedRefs.flatMap((refs) => refs.slice(0, 3));
   const titleMap = await loadWorkTitleMap(client, sampleIds, member);
 
-  return rows.map((row, idx) => {
+  const items = rows.map((row, idx) => {
     const refs = parsedRefs[idx] ?? [];
     const previewTitles = refs
       .slice(0, 3)
@@ -348,6 +370,7 @@ export async function folioCollections(
       createdAt: String(row["created_at"] ?? ""),
     };
   });
+  return { items, total: Number(rows[0]?.["total"] ?? 0) };
 }
 
 export async function collectionDraft(

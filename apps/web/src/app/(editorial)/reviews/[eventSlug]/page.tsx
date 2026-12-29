@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
 import { cacheLife, cacheTag } from "next/cache";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { notFound, redirect } from "next/navigation";
 import { CACHE_TAGS, isCacheTag, type EventDto } from "@powlshaw/contracts";
 import { getOptionalServerActor } from "@/app/(editorial)/desk/_data";

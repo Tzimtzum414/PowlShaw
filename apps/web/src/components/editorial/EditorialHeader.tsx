@@ -9,7 +9,13 @@ import {
   useSyncExternalStore,
   type CSSProperties,
 } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
+import {
+  canRefreshInBackground,
+  constrainedNetwork,
+  hasNavigationBudget,
+  noteBackgroundFailure,
+} from "@/lib/ui/background-requests";
 import { useRouter } from "next/navigation";
 import type { CurrentReadingNavItem, EventNavigation } from "@/app/(editorial)/_lib/events-data";
 import { Avatar } from "@/components/primitives/Avatar";
@@ -45,7 +51,8 @@ function readInboxSummary(force: boolean) {
     !force &&
     inboxSummary &&
     inboxSummary.scope === scope &&
-    Date.now() - inboxSummary.at < 60_000
+    Date.now() - inboxSummary.at <
+      (!constrainedNetwork() && hasNavigationBudget() ? 60_000 : 180_000)
   )
     return inboxSummary;
   const request = fetch("/api/private/inbox/summary", {
@@ -55,13 +62,19 @@ function readInboxSummary(force: boolean) {
     priority: "low",
   })
     .then(async (res) => {
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) noteBackgroundFailure(res);
+        return null;
+      }
       const data = (await res.json()) as { unreadCount?: unknown };
       return typeof data?.unreadCount === "number" && Number.isFinite(data.unreadCount)
         ? Math.max(0, Math.trunc(data.unreadCount))
         : null;
     })
-    .catch(() => null);
+    .catch(() => {
+      noteBackgroundFailure();
+      return null;
+    });
   inboxSummary = { scope, at: Date.now(), request };
   return inboxSummary;
 }
@@ -270,6 +283,7 @@ export function EditorialHeader({
 
     let disposed = false;
     const syncInboxSummary = (force = false) => {
+      if (!force && !canRefreshInBackground()) return;
       const summary = readInboxSummary(force);
       void summary.request.then((value) => {
         if (disposed || summary !== inboxSummary) return;
@@ -290,6 +304,7 @@ export function EditorialHeader({
     };
     const onInboxChange = () => syncInboxSummary(true);
     const onAuthChange = () => {
+      inboxSummary = undefined;
       setLiveUnreadCount(null);
       syncInboxSummary(true);
     };

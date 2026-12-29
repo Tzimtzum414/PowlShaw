@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useState, type ReactNode } from "react";
 import type { BoxDelivery, BoxGroup, BoxPage, BoxSignature } from "@powlshaw/contracts";
 import { PublicSignature } from "@/components/editorial/PublicSignature";

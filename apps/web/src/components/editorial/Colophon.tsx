@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { SiteCopyCatalog } from "@powlshaw/contracts";
 import type { EXTENDED_COPY_SOURCES } from "@/config/copy-atlas";
 import { MOBILE_APP_COPY, P3_UI_COPY, SITE_COPY } from "@/config/site-copy";

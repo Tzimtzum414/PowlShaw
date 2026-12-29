@@ -1,6 +1,9 @@
 {
   "name": "powlshaw-revocation-hub",
   "main": "src/index.ts",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "push.powlshaw.com", "custom_domain": true }],
   "compatibility_date": "2026-12-25",
   "durable_objects": {
     "bindings": [{ "name": "REVOCATION_HUB", "class_name": "RevocationHub" }],

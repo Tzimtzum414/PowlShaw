@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useState } from "react";
 import type { BoxPage } from "@powlshaw/contracts";
 import { ArictiaButton, EmptyState, HairlineInput, IndexTab } from "@/components/primitives";

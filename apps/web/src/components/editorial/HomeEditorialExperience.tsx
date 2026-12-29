@@ -1,5 +1,5 @@
 import type { EventNavigation } from "@/app/(editorial)/_lib/events-data";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { boxHref } from "@/components/askbox/box-route";
 import type { HomePageViewDto, LiteraryClockQuoteDto, SiteCopyCatalog } from "@powlshaw/contracts";
 import { ArictiaButton } from "@/components/primitives/ArictiaButton";

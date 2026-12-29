@@ -4,7 +4,7 @@ export interface ResolvedDownloadTarget {
   readonly relayUrl: string;
   readonly fileName: string;
   readonly byteSize: number | null;
-  readonly delivery: "r2" | "relay";
+  readonly delivery: "r2" | "relay" | "github-direct";
 }
 
 const DEFAULT_CANONICAL_ORIGIN = "https://powlshaw.com";
@@ -100,9 +100,9 @@ export async function resolveDirectDownloadTarget(
       data["byteSize"] > 0
         ? data["byteSize"]
         : null;
-    const delivery =
-      data["delivery"] === "r2" ? "r2" : data["delivery"] === "relay" ? "relay" : null;
-    if (!delivery || !fileName || !/^https?:\/\//i.test(url) || !/^https?:\/\//i.test(directUrl)) {
+    const delivery = data["delivery"];
+    if (delivery !== "r2" && delivery !== "relay" && delivery !== "github-direct") return null;
+    if (!fileName || !/^https?:\/\//i.test(url) || !/^https?:\/\//i.test(directUrl)) {
       return null;
     }
     return {

@@ -4,6 +4,9 @@ B0 原型 2 通过一个名为 `global-v3` 的 SQLite Durable Object 处理撤�
 
 ## 服务端
 
+- 生产入口为 `https://push.powlshaw.com`，主站生产环境配置 `REVOCATION_HUB_URL`。仅使用此自定义域名，关闭 workers.dev 和预览链接。发布时保留现有密钥与 SQLite 对象绑定。
+- 回退时先移除主站的 `REVOCATION_HUB_URL` 并重新部署，确认新核验返回空订阅，再关闭已有连接。保留下架事件与对象数据，勿删除命名空间。
+
 - 在 Worker 和主站分别配置同一对独立密钥 `SUBSCRIPTION_SECRET`、`PUSH_SECRET`。各自至少使用 32 字节随机值，以相同的文本编码保存。Worker 端用 Wrangler secret 管理，密钥不得放入客户端或 `wrangler.jsonc`。
 - 主站批量核验阅读权限后调用 [signSubscription](src/token.ts)，传入订阅密钥和 `{sub, scope, books, exp}`。使用不透明标识，`books` 按响应顺序给出 1–100 个互异的 bookRef，`exp` 为 Unix 秒，最长 300 秒。载荷上限 64 KiB。签名不隐藏载荷。
 - 主站事务提交后，将 `{bookRef, status, revision}` 序列化一次，用 [signPush](src/token.ts) 对原始 JSON 字符串签名。通过 HTTPS 向 `POST /internal/revoke` 发送相同的 UTF-8 正文，头 `X-Revocation-Signature` 传签名函数返回的完整字符串。正文上限 4096 字节，允许时差 60 秒。超时重试时重新签名，保持相同 revision。

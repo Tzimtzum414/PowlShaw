@@ -1,7 +1,7 @@
 "use client";
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { PublicSignature } from "@/components/editorial/PublicSignature";
 import type { ReactNode } from "react";
 import type { SalonPortalViewDto } from "@powlshaw/contracts";

@@ -1,7 +1,7 @@
 "use client";
 
 import { useSyncExternalStore, type MouseEvent } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { Icon, type IconName } from "@/components/primitives/Icon";
 import { useClientPathname } from "@/lib/ui/client-pathname";
 import {

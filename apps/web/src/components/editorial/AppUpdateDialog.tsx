@@ -242,8 +242,7 @@ export function AppUpdateDialog({
       try {
         const resolved = await resolveDirectDownloadTarget(targetUrl, controller.signal);
         if (controller.signal.aborted) return;
-        const handoffUrl =
-          resolved?.delivery === "r2" ? resolved.url : (resolved?.directUrl ?? canonicalUrl);
+        const handoffUrl = resolved?.delivery === "r2" ? resolved.url : canonicalUrl;
         if (isDifferentOrigin(handoffUrl)) {
           onNotify(mobileAppCopy.updateDialogHandoffNotice);
           window.location.assign(handoffUrl);
@@ -428,6 +427,17 @@ export function AppUpdateDialog({
                     <Icon name={copyState === "copied" ? "check" : "copy"} size={13} />
                     <span>{mobileAppCopy.updateDialogCopyLinkAction}</span>
                   </PaperButton>
+                  {isDirectDownloadApiPath(primary.url) &&
+                  (release.platformAssets?.[primary.platform]?.byteSize ?? 0) <=
+                    96 * 1024 * 1024 ? (
+                    <PaperButton
+                      type="button"
+                      variant="secondary"
+                      onClick={() => openWebPage(canonicalPrimaryUrl + "?relay=1")}
+                    >
+                      {mobileAppCopy.updateDialogRelayAction}
+                    </PaperButton>
+                  ) : null}
                   <span
                     role="status"
                     aria-live="polite"

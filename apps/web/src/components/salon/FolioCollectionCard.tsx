@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { FolioCollectionItem } from "@/server/salon/collections";
 import { getResolvedExtraCopyCached, getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 import { SalonPinButton } from "./SalonPinButton";

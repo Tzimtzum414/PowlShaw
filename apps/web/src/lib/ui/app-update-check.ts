@@ -1,9 +1,25 @@
 import type { AppVersionPayload } from "../../app/api/app/version/route";
-import { getNativeAppVersion, isCapacitorNative } from "./native-bridge";
+import { getNativeAppVersion, getNativePlatform, isCapacitorNative } from "./native-bridge";
+
+import {
+  canRefreshInBackground,
+  constrainedNetwork,
+  noteBackgroundFailure,
+} from "./background-requests";
 
 const LAST_CHECK_KEY = "ps-app-update-last-check";
 export const IGNORED_VERSION_KEY = "ps-app-update-ignored";
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+// Browser downloads must also follow their own platform during a staged rollout.
+// macOS can mask Apple Silicon as Intel. Keep both builds on the complete manifest.
+export function browserUpdatePlatform(ua: string, touchPoints: number) {
+  if (/Android/i.test(ua)) return "android";
+  if (/iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && touchPoints > 1)) return "ios";
+  if (/Windows/i.test(ua)) return "windows";
+  if (/Linux/i.test(ua)) return "linux";
+  return undefined;
+}
 
 export function compareSemver(a: string, b: string): number {
   const parse = (raw: string) => {
@@ -44,7 +60,7 @@ export function createAppUpdateCheck(
     }
     const native = isCapacitorNative();
     if (!manual) {
-      if (!native) return;
+      if (!native || !canRefreshInBackground() || constrainedNetwork()) return;
       try {
         const last = Number(window.localStorage.getItem(LAST_CHECK_KEY) ?? "0");
         if (last > 0 && Date.now() - last < CHECK_INTERVAL_MS) return;
@@ -57,7 +73,17 @@ export function createAppUpdateCheck(
     try {
       const installed = native ? await getNativeAppVersion() : null;
       if (signal.aborted || (!request.manual && !installed)) return;
-      const url = request.manual ? "/api/app/version?fresh=1&_t=" + Date.now() : "/api/app/version";
+      const query = new URLSearchParams();
+      const platform = getNativePlatform();
+      const target =
+        platform !== "web"
+          ? platform
+          : typeof navigator !== "undefined"
+            ? browserUpdatePlatform(navigator.userAgent, navigator.maxTouchPoints)
+            : undefined;
+      if (target) query.set("platform", target);
+      if (request.manual) query.set("fresh", "1");
+      const url = query.size ? "/api/app/version?" + query.toString() : "/api/app/version";
       const timeoutController = new AbortController();
       const timeoutMs = request.manual ? 10_000 : 8_000;
       const timeoutId = setTimeout(() => timeoutController.abort(), timeoutMs);
@@ -75,11 +101,14 @@ export function createAppUpdateCheck(
         clearTimeout(timeoutId);
         signal.removeEventListener("abort", onParentAbort);
       }
-      if (!response.ok) throw new Error("Version lookup failed");
+      if (!response.ok) {
+        if (response.status === 429 || response.status >= 500) noteBackgroundFailure(response);
+        throw new Error("Version lookup failed");
+      }
       const payload = (await response.json()) as AppVersionPayload;
       if (signal.aborted) return;
       if (
-        (payload.source !== "github" && payload.source !== "atom") ||
+        (payload.source !== "github" && (payload.source !== "atom" || !request.manual)) ||
         !/^\d+\.\d+\.\d+$/.test(payload.latestVersion)
       ) {
         if (request.manual) notify("updateErrorStatus");

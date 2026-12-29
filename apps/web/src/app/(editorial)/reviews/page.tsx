@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { loadReviewsOverviewData } from "@/app/(editorial)/reviews/_data";
 import { BreadcrumbBar } from "@/components/editorial/BreadcrumbBar";
 import { ReviewJump } from "@/components/reviews/ReviewJump";

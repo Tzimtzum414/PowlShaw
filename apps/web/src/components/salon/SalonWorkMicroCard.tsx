@@ -2,7 +2,7 @@
 
 import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
 import { useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type { SalonWorkMicroCardDto } from "@powlshaw/contracts";
 import { formatSiteCopy } from "@/config/site-copy";
 import { useBinderyBasket } from "@/lib/ui/bindery-basket";

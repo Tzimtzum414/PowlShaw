@@ -1,4 +1,4 @@
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 
 import { PublicSignature, projectedProfileSlug } from "@/components/editorial/PublicSignature";
 import { formatSiteCopy } from "@/config/site-copy";

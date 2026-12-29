@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { getDatabase } from "@/server/db";
-import { countFolioCollections, folioCollections } from "@/server/salon/collections";
+import { folioCollectionPreview } from "@/server/salon/collections";
 import { connection } from "next/server";
 import { loadSalonFoliosPageData } from "@/app/(editorial)/salon/_data";
 import { SalonFoliosBoard } from "@/components/salon/SalonFoliosBoard";
@@ -53,11 +53,11 @@ async function SalonFoliosStream({ searchParams }: Readonly<SalonFoliosPageProps
   };
   const { view, query, viewer } = await loadSalonFoliosPageData(raw);
   const { client } = await getDatabase();
-  const isMember = Boolean(viewer.actor);
-  const [collections, totalCollections] = await Promise.all([
-    folioCollections(client, isMember, { limit: FOLIOS_COLLECTIONS_PREVIEW_LIMIT }),
-    countFolioCollections(client, isMember),
-  ]);
+  const { items: collections, total: totalCollections } = await folioCollectionPreview(
+    client,
+    Boolean(viewer.actor),
+    FOLIOS_COLLECTIONS_PREVIEW_LIMIT,
+  );
   return (
     <SalonFoliosBoard
       collections={collections}

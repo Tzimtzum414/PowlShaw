@@ -1,5 +1,5 @@
 import type { FolioCollectionItem } from "@/server/salon/collections";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import Form from "next/form";
 import { getResolvedExtraCopyCached, getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 

@@ -646,7 +646,76 @@ describe("download distribution", () => {
     expect(upstream).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps a complete manifest for legacy clients while serving each platform its own published tag", async () => {
+    const oldTag = "app-v3.2.0";
+    const previous = release(
+      platforms.map(([, suffix]) => asset("old-" + suffix, 42, oldTag)),
+      oldTag,
+    );
+    upstream.mockResolvedValueOnce(Response.json([release([asset(linux)]), previous]));
+    const latest = (platform: string) =>
+      version(new Request(origin + "/api/app/version" + platform)).then((res) => res.json());
+    expect((await latest("")).tagName).toBe(oldTag);
+    expect((await latest("?platform=linux")).tagName).toBe(tag);
+    expect((await latest("?platform=android")).directAndroidApkUrl).toBe(
+      "/api/app/download/" + oldTag + "/android",
+    );
+    const direct = await download("android", "", "GET", "", "latest");
+    expect(direct.headers.get("location")).toBe(
+      origin + "/api/app/download/" + oldTag + "/android",
+    );
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes a 35 MB Android ARM64 package to R2 without transferring the body on HEAD", async () => {
+    const size = 35_000_846;
+    storage.mockReturnValue({
+      mode: "r2",
+      headObject: async () => ({ byteSize: size }),
+      signHeadUrl: async () => "https://storage.example/apk",
+    });
+    upstream.mockResolvedValueOnce(
+      Response.json(release([asset("current-android-arm64-release.apk", size)])),
+    );
+    const head = await download("android", "", "HEAD");
+    expect(head.headers.get("x-powlshaw-download-relay")).toBe("r2-presigned");
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the relay path on a GitHub redirect", async () => {
+    const { resolveDirectDownloadTarget } = await import("../apps/web/src/lib/ui/app-download");
+    const directUrl = origin + "/api/app/download/" + tag + "/windows";
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        delivery: "github-direct",
+        url: asset(windows).browser_download_url,
+        directUrl,
+        relayUrl: directUrl + "?relay=1",
+        fileName: windows,
+        byteSize: 42,
+      }),
+    );
+    expect(
+      await resolveDirectDownloadTarget("/api/app/download/" + tag + "/windows"),
+    ).toMatchObject({ delivery: "github-direct", relayUrl: directUrl + "?relay=1" });
+  });
+
+  it("refuses to populate a mirror with a mismatched published hash", async () => {
+    const putObject = vi.fn();
+    storage.mockReturnValue({ mode: "r2", headObject: async () => null, putObject });
+    upstream.mockResolvedValueOnce(
+      Response.json(release([asset("wrong-" + windows, 2), asset(sums)])),
+    );
+    upstream.mockResolvedValueOnce(new Response(hash + "  wrong-" + windows));
+    upstream.mockResolvedValueOnce(binary("MZ", "application/octet-stream"));
+    expect((await download("windows")).headers.get("x-powlshaw-download-relay")).toBe(
+      "github-direct",
+    );
+    expect(putObject).not.toHaveBeenCalled();
+  });
+
   it("mirrors a small validated installer and returns the checksum with the R2 URL", async () => {
+    const hash = createHash("sha256").update("MZ").digest("hex");
     const signed = "https://storage.example/object";
     const putObject = vi.fn<StorageProvider["putObject"]>();
     storage.mockReturnValue({

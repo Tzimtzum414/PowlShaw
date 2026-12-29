@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import { useRouter } from "next/navigation";
 import { Icon } from "@/components/primitives/Icon";
 import { popPreviousInAppUrl } from "@/lib/ui/nav-history";

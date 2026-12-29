@@ -10,7 +10,7 @@ import { deleteReviewAction } from "@/app/(editorial)/reviews/[eventSlug]/action
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import Link from "@/components/primitives/IntentLink";
 import type {
   ReviewEntryViewDto,
   ReviewMatrixRowDto,

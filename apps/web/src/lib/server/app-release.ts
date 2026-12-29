@@ -405,6 +405,7 @@ type PlatformTargets = Partial<Record<AppDownloadPlatform, Omit<TaggedAssetTarge
 type ReleaseChecksums = ReadonlyMap<string, string | null>;
 
 interface CachedTargets {
+  readonly release: GitHubReleaseItem;
   readonly at: number;
   readonly assets: PlatformTargets;
   readonly tagName: string;
@@ -412,6 +413,7 @@ interface CachedTargets {
   checksums?: Promise<ReleaseChecksums>;
 }
 interface ReleaseSnapshot {
+  readonly releaseOrder?: readonly string[];
   readonly at: number;
   readonly payload: AppVersionPayload;
   readonly targets: Map<string, CachedTargets>;
@@ -580,7 +582,7 @@ function platformTargets(tag: string, item: GitHubReleaseItem): CachedTargets {
       fingerprint: buildGithubAssetFingerprint(asset),
     };
   }
-  return { at: Date.now(), assets, tagName: tag, hasChecksums };
+  return { at: Date.now(), assets, tagName: tag, hasChecksums, release: item };
 }
 
 async function buildPlatformAssets(
@@ -600,6 +602,47 @@ async function buildPlatformAssets(
     };
   }
   return result;
+}
+
+async function manifestFor(entry: CachedTargets): Promise<AppVersionPayload> {
+  const match = entry.release;
+  const platformAssets = await buildPlatformAssets(entry);
+  const { android, ios } = platformAssets;
+  return {
+    latestVersion: entry.tagName.replace(/^app-v/, ""),
+    tagName: entry.tagName,
+    title: match.name?.trim() || `破晓 PowlShaw App ${entry.tagName}`,
+    notesSummary: typeof match.body === "string" ? extractSummaryLines(match.body) : [],
+    releaseUrl: safeGithubReleaseUrl(match.html_url) ?? LATEST_RELEASE_PAGE_URL,
+    androidApkUrl: android?.url ?? null,
+    iosIpaUrl: ios?.url ?? null,
+    directAndroidApkUrl: android?.directUrl ?? null,
+    directIosIpaUrl: ios?.directUrl ?? null,
+    androidApkSizeBytes: android?.byteSize ?? null,
+    iosIpaSizeBytes: ios?.byteSize ?? null,
+    platformAssets,
+    publishedAt: match.published_at ?? null,
+    source: "github",
+  };
+}
+
+// During a staged release, never advertise a version with another tag's bytes.
+// Older clients without a platform parameter need a complete release if available.
+export async function fetchInstallableRelease(
+  platform: AppDownloadPlatform | undefined,
+  fresh = false,
+): Promise<AppVersionPayload> {
+  const latest = await fetchLatestAppRelease(fresh, { publicRefresh: fresh });
+  if (latest.source !== "github" || latest !== snapshot.payload) return latest;
+  for (const tag of snapshot.releaseOrder ?? []) {
+    const entry = snapshot.targets.get(tag);
+    if (!entry) continue;
+    const available = platform
+      ? entry.assets[platform]
+      : APP_DOWNLOAD_PLATFORMS.every((key) => entry.assets[key]);
+    if (available) return tag === latest.tagName ? latest : manifestFor(entry);
+  }
+  return platform ? FALLBACK_PAYLOAD : latest;
 }
 
 async function lookupRelease(): Promise<ReleaseSnapshot | null> {
@@ -638,25 +681,8 @@ async function lookupRelease(): Promise<ReleaseSnapshot | null> {
         for (const match of valid) {
           const entry = targets.get(match.tag_name);
           if (!entry || Object.keys(entry.assets).length === 0) continue;
-          const platformAssets = await buildPlatformAssets(entry);
-          const { android, ios } = platformAssets;
-          const payload: AppVersionPayload = {
-            latestVersion: match.tag_name.replace(/^app-v/, ""),
-            tagName: match.tag_name,
-            title: match.name?.trim() || `破晓 PowlShaw App ${match.tag_name}`,
-            notesSummary: typeof match.body === "string" ? extractSummaryLines(match.body) : [],
-            releaseUrl: safeGithubReleaseUrl(match.html_url) ?? LATEST_RELEASE_PAGE_URL,
-            androidApkUrl: android?.url ?? null,
-            iosIpaUrl: ios?.url ?? null,
-            directAndroidApkUrl: android?.directUrl ?? null,
-            directIosIpaUrl: ios?.directUrl ?? null,
-            androidApkSizeBytes: android?.byteSize ?? null,
-            iosIpaSizeBytes: ios?.byteSize ?? null,
-            platformAssets,
-            publishedAt: match.published_at ?? null,
-            source: "github",
-          };
-          return { at, payload, targets };
+          const payload = await manifestFor(entry);
+          return { at, payload, targets, releaseOrder: [...targets.keys()] };
         }
         return { at, payload: FALLBACK_PAYLOAD, targets };
       }

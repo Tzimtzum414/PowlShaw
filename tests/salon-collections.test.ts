@@ -4,11 +4,13 @@ import {
   collectionOptions,
   collectionDraft,
   folioCollections,
+  folioCollectionPreview,
 } from "../apps/web/src/server/salon/collections";
 import { createSalonPost, updateSalonPost } from "../apps/web/src/server/salon/write";
 it("publishes ordered collections with ownership, membership and visibility checked in the transaction", async () => {
   const { client } = await createP2Database();
   try {
+    expect(await folioCollectionPreview(client, false, 4)).toEqual({ items: [], total: 0 });
     const actor = {
       id: await seedUser(client),
       username: "writer",
@@ -49,7 +51,9 @@ it("publishes ordered collections with ownership, membership and visibility chec
       "second",
       "first",
     ]);
-    expect(await folioCollections(client, false)).toHaveLength(1);
+    const original = await folioCollections(client, false);
+    expect(original).toHaveLength(1);
+    expect(await folioCollectionPreview(client, false, 1)).toEqual({ items: original, total: 1 });
     for (const slug of ["private", "another", "unpublished"]) {
       expect(
         await updateSalonPost(client, {
@@ -77,6 +81,7 @@ it.each(["个人合集", "书单", "文章单"] as const)(
   async (kind) => {
     const { client } = await createP2Database();
     try {
+      expect(await folioCollectionPreview(client, false, 4)).toEqual({ items: [], total: 0 });
       const actor = {
         id: await seedUser(client),
         username: "writer",
