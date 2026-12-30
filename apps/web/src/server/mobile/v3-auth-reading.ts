@@ -1266,7 +1266,8 @@ async function sync(
       scrollRatio: result.currentScrollRatio,
     },
     furthestLocator:
-      furthest.chapterIndex === result.lastChapterIndex
+      furthest.chapterIndex === result.lastChapterIndex &&
+      furthest.paragraphIndex === result.lastScrollParagraph
         ? furthest
         : {
             chapterIndex: result.lastChapterIndex,

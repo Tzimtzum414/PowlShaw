@@ -35,6 +35,20 @@ describe("HTML readers", () => {
     expect(localMarkHex(custom!, true)).toBe("#88b7a7");
     expect(localMarkKey("one")).not.toBe(localMarkKey("two"));
   });
+  it("preserves a legacy gray preset when migrating and saving it again", () => {
+    const text = "旧版灰色划线";
+    const legacy = [{ start: 0, end: 2, color: "gray" }];
+    const anchored = anchorLocalMarks(text, updateLocalMarks(legacy, 0, 0, null));
+    const { marks } = restoreLocalMarks(text, JSON.parse(JSON.stringify(anchored)));
+    expect(marks).toEqual([{ start: 0, end: 2, color: "blue" }]);
+    expect(localMarkHex(marks[0]!, true)).toBe(localMarkHex(legacy[0]!, true));
+    expect(anchorLocalMarks(text, marks)).toEqual(anchored);
+    const migrated = [{ ...anchored[0]!, color: "gray", customColor: "gray" }];
+    expect(restoreLocalMarks(text, migrated)).toEqual({ marks, orphans: [] });
+    expect(restoreLocalMarks(text, [{ ...migrated[0]!, customColor: "invalid" }]).marks).toEqual(
+      [],
+    );
+  });
   it("keeps legacy storage keys separate without embedding prose", () => {
     const key = localMarkKey("one", "第一行");
     expect(key).not.toContain("第一行");

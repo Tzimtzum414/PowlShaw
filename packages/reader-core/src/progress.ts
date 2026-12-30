@@ -19,7 +19,7 @@ export interface ReadingProgressSnapshot {
   readonly spreadEndBookPage: number | null;
   /** Total whole-book pages under the current layout. */
   readonly bookTotal: number;
-  /** Normalized whole-book display fraction in `[0, 1]` matching `bookPage / bookTotal`. */
+  /** Whole-book fraction based on the first visible page, interpolated in scroll mode. */
   readonly displayFraction: number;
   /** Whole-book percentage with 1 decimal place (e.g. `7.9`), decoupled from finished badge. */
   readonly percent: number;
@@ -54,15 +54,24 @@ export function roundTenths(percent: number): number {
   return Math.round(clamped * 10) / 10;
 }
 
+function normalizeChapterPages(counts: readonly number[]): number[] {
+  if (!counts.length) return [1];
+  return Array.from(counts, (count) => {
+    const pages = Math.round(count);
+    return Number.isSafeInteger(pages) && pages > 0 ? pages : 1;
+  });
+}
+
+function clampIndex(index: number, count: number): number {
+  return Number.isFinite(index) ? Math.max(0, Math.min(count - 1, Math.trunc(index))) : 0;
+}
+
 export function buildWholeBookProgressSnapshot(
   input: WholeBookProgressInput,
 ): ReadingProgressSnapshot {
-  const safeCounts =
-    input.chapterPages.length > 0
-      ? input.chapterPages.map((count) => Math.max(1, Math.round(count)))
-      : [1];
+  const safeCounts = normalizeChapterPages(input.chapterPages);
   const chapterCount = safeCounts.length;
-  const chapterOrdinal = Math.max(0, Math.min(chapterCount - 1, Math.trunc(input.chapterOrdinal)));
+  const chapterOrdinal = clampIndex(input.chapterOrdinal, chapterCount);
   const chapterTotal = safeCounts[chapterOrdinal] ?? 1;
 
   let before = 0;
@@ -72,27 +81,18 @@ export function buildWholeBookProgressSnapshot(
     if (i < chapterOrdinal) before += count;
     bookTotal += count;
   }
-  bookTotal = Math.max(1, bookTotal);
 
   const spread = Boolean(input.spread && input.scrollFraction === undefined);
-  let chapterPage: number;
-  let displayFraction: number;
-  if (input.scrollFraction !== undefined) {
-    const frac = clamp01(input.scrollFraction);
-    chapterPage = Math.max(1, Math.min(chapterTotal, Math.round(frac * (chapterTotal - 1)) + 1));
-    const exactPosition =
-      before + (chapterTotal <= 1 ? Math.max(frac, 1 / bookTotal) : 1 + frac * (chapterTotal - 1));
-    displayFraction = clamp01(exactPosition / bookTotal);
-  } else {
-    const rawPage = Math.max(0, Math.trunc(input.pageIndex ?? 0)) * (spread ? 2 : 1);
-    chapterPage = Math.max(1, Math.min(chapterTotal, rawPage + 1));
-    const effectiveBookPage = spread
-      ? Math.min(before + chapterTotal, before + chapterPage + 1)
-      : before + chapterPage;
-    displayFraction = clamp01(effectiveBookPage / bookTotal);
-  }
-
-  const bookPage = Math.max(1, Math.min(bookTotal, before + chapterPage));
+  const pagesPerSlot = spread ? 2 : 1;
+  // A one-page chapter has no scroll distance. In spread mode clamp the slot
+  // before converting to pages so a stale index cannot land on the right leaf.
+  const offset =
+    input.scrollFraction !== undefined
+      ? clamp01(input.scrollFraction) * (chapterTotal - 1)
+      : clampIndex(input.pageIndex ?? 0, Math.ceil(chapterTotal / pagesPerSlot)) * pagesPerSlot;
+  const chapterPage = 1 + Math.round(offset);
+  const bookPage = before + chapterPage;
+  const displayFraction = (before + 1 + offset) / bookTotal;
   const spreadEndBookPage =
     spread && chapterPage < chapterTotal && bookPage < bookTotal ? bookPage + 1 : null;
   const percent = roundTenths(displayFraction * 100);
@@ -131,8 +131,7 @@ export function resolveFractionToBookTarget(
   chapterPages: readonly number[],
   fraction: number,
 ): BookFractionTarget {
-  const safeCounts =
-    chapterPages.length > 0 ? chapterPages.map((count) => Math.max(1, Math.round(count))) : [1];
+  const safeCounts = normalizeChapterPages(chapterPages);
   const prefix: number[] = new Array(safeCounts.length);
   let total = 0;
   for (let i = 0; i < safeCounts.length; i++) {

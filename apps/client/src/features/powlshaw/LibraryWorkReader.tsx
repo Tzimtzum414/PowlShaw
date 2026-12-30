@@ -326,6 +326,7 @@ function LibraryReaderSession(props: Props) {
       work.penNames?.filter(Boolean).join("、") || work.penName || "",
       chapterOf(work) ?? undefined,
       work.currentChapter?.title || work.toc.find((item) => item.isCurrent)?.title || "",
+      view.accountScope,
     );
     const store = attachLocalMarks(
       root,

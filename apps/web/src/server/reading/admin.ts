@@ -391,6 +391,12 @@ function countHtmlProseBlocks(html: string): number {
   return count;
 }
 
+interface ChapterMerge {
+  readonly source: number;
+  readonly destination: number;
+  readonly paragraphOffset: number;
+}
+
 async function remapEnrollmentsAndEssaysAndNotifications(
   tx: Reader,
   bookId: string,
@@ -398,6 +404,7 @@ async function remapEnrollmentsAndEssaysAndNotifications(
   activeTotalChapters: number,
   newIndexByOld: ReadonlyMap<number, number>,
   chapterNewIndexById: ReadonlyMap<string, number>,
+  merge?: ChapterMerge,
 ): Promise<void> {
   await tx.execute({
     sql: "UPDATE reading_books SET total_chapters = ? WHERE id = ?",
@@ -416,27 +423,36 @@ async function remapEnrollmentsAndEssaysAndNotifications(
     });
   }
   const enrRows = await tx.execute({
-    sql: "SELECT id, last_chapter_index, last_scroll_paragraph, completed_chapters_json FROM reading_enrollments WHERE book_id = ?",
+    sql: `SELECT id, last_chapter_index, last_scroll_paragraph, completed_chapters_json,
+                 current_chapter_index, current_scroll_paragraph, current_scroll_ratio
+            FROM reading_enrollments WHERE book_id = ?`,
     args: [bookId],
   });
-  for (const row of enrRows.rows) {
-    const oldLast = Number(row["last_chapter_index"] ?? 1);
-    const mappedLast = newIndexByOld.get(oldLast);
-    let nextLast = oldLast;
-    if (activeTotalChapters === 0) {
-      nextLast = 1;
-    } else if (mappedLast !== undefined) {
-      nextLast = Math.min(Math.max(1, mappedLast), activeTotalChapters);
-    } else {
-      let fallback = 1;
-      for (const [oldIdx, newIdx] of newIndexByOld.entries()) {
-        if (oldIdx < oldLast && newIdx > fallback) fallback = newIdx;
-      }
-      nextLast = Math.min(Math.max(1, fallback), activeTotalChapters);
+  function remapPosition(oldChapter: number, paragraph: number, ratio = 0) {
+    const chapter = newIndexByOld.get(oldChapter);
+    if (chapter !== undefined && chapter <= activeTotalChapters) {
+      // A merge preserves block anchors but changes the length of both chapters.
+      if (oldChapter === merge?.source)
+        return { chapter, paragraph: paragraph + merge.paragraphOffset, ratio: 0 };
+      return { chapter, paragraph, ratio: oldChapter === merge?.destination ? 0 : ratio };
     }
-
-    const oldParagraph = Number(row["last_scroll_paragraph"] ?? 0);
-    const nextParagraph = mappedLast === undefined ? 0 : oldParagraph;
+    let fallback = 1;
+    for (const [oldIdx, newIdx] of newIndexByOld) {
+      if (oldIdx < oldChapter && newIdx <= activeTotalChapters)
+        fallback = Math.max(fallback, newIdx);
+    }
+    return { chapter: fallback, paragraph: 0, ratio: 0 };
+  }
+  for (const row of enrRows.rows) {
+    const last = remapPosition(
+      Number(row["last_chapter_index"]),
+      Number(row["last_scroll_paragraph"]),
+    );
+    const current = remapPosition(
+      Number(row["current_chapter_index"]),
+      Number(row["current_scroll_paragraph"]),
+      Number(row["current_scroll_ratio"]),
+    );
     const completed = parseCompletedIndices(String(row["completed_chapters_json"] ?? "[]"));
     const remapped = new Set<number>();
     for (const ch of completed) {
@@ -448,12 +464,26 @@ async function remapEnrollmentsAndEssaysAndNotifications(
     const nextJson = JSON.stringify([...remapped].sort((a, b) => a - b));
     if (
       nextJson !== String(row["completed_chapters_json"] ?? "[]") ||
-      nextLast !== oldLast ||
-      nextParagraph !== oldParagraph
+      last.chapter !== row["last_chapter_index"] ||
+      last.paragraph !== row["last_scroll_paragraph"] ||
+      current.chapter !== row["current_chapter_index"] ||
+      current.paragraph !== row["current_scroll_paragraph"] ||
+      current.ratio !== row["current_scroll_ratio"]
     ) {
       await tx.execute({
-        sql: "UPDATE reading_enrollments SET last_chapter_index = ?, last_scroll_paragraph = ?, completed_chapters_json = ? WHERE id = ?",
-        args: [nextLast, nextParagraph, nextJson, String(row["id"])],
+        sql: `UPDATE reading_enrollments
+                 SET last_chapter_index = ?, last_scroll_paragraph = ?, completed_chapters_json = ?,
+                     current_chapter_index = ?, current_scroll_paragraph = ?, current_scroll_ratio = ?
+               WHERE id = ?`,
+        args: [
+          last.chapter,
+          last.paragraph,
+          nextJson,
+          current.chapter,
+          current.paragraph,
+          current.ratio,
+          String(row["id"]),
+        ],
       });
     }
   }
@@ -520,7 +550,7 @@ async function compactChapterIndices(
   orderedIds: readonly string[],
   oldIndexById: ReadonlyMap<string, number>,
   activeChapterIds: ReadonlySet<string>,
-  mergedTargetOldToSurvivorOld?: ReadonlyMap<number, number>,
+  merge?: ChapterMerge,
 ): Promise<void> {
   // Shift all chapter_index values negative first so UNIQUE(book_id, chapter_index) never collides.
   await tx.execute({
@@ -590,13 +620,9 @@ async function compactChapterIndices(
       });
     }
   }
-  if (mergedTargetOldToSurvivorOld) {
-    for (const [mergedOldIdx, survivorOldIdx] of mergedTargetOldToSurvivorOld) {
-      const survivorNewIdx = newIndexByOld.get(survivorOldIdx);
-      if (survivorNewIdx !== undefined) {
-        newIndexByOld.set(mergedOldIdx, survivorNewIdx);
-      }
-    }
+  if (merge) {
+    const survivor = newIndexByOld.get(merge.destination);
+    if (survivor !== undefined) newIndexByOld.set(merge.source, survivor);
   }
   const activeCount = orderedIds.filter((id) => activeChapterIds.has(id)).length;
   await remapEnrollmentsAndEssaysAndNotifications(
@@ -606,6 +632,7 @@ async function compactChapterIndices(
     activeCount,
     newIndexByOld,
     chapterNewIndexById,
+    merge,
   );
 }
 
@@ -824,12 +851,6 @@ export async function mutateAdminReadingChapter(
                WHERE target_type = 'book_chapter' AND target_id = ?`,
         args: [prev.id, paraOffset, target.id],
       });
-      await tx.execute({
-        sql: `UPDATE reading_enrollments
-                 SET last_chapter_index = ?, last_scroll_paragraph = last_scroll_paragraph + ?
-               WHERE book_id = ? AND last_chapter_index = ?`,
-        args: [prev.chapterIndex, paraOffset, bookId, target.chapterIndex],
-      });
       const bmRows = await tx.execute({
         sql: "SELECT id, user_id, paragraph_index FROM reading_bookmarks WHERE chapter_id = ?",
         args: [target.id],
@@ -877,7 +898,11 @@ export async function mutateAdminReadingChapter(
         remaining,
         oldIndexById,
         activeChapterIds,
-        new Map([[target.chapterIndex, prev.chapterIndex]]),
+        {
+          source: target.chapterIndex,
+          destination: prev.chapterIndex,
+          paragraphOffset: paraOffset,
+        },
       );
       await rebuildBookChapterSearchDocument(tx, prev.id, nowIso);
     } else if (op.action === "move") {

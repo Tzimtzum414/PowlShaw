@@ -241,6 +241,8 @@ export interface MarkSpan {
 }
 
 export interface ReaderHighlightMark {
+  /** Local library metadata only. Never include this scope in exported files. */
+  readonly localLibraryScope?: string;
   /** A multi-paragraph mark is still one annotation. The first span also fills
    * the legacy position fields. The quotation joins the spans with newlines. */
   readonly spans?: readonly MarkSpan[];

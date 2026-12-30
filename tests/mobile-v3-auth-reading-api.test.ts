@@ -985,6 +985,28 @@ it("recounts quotes, serves unmasked public essays and enforces revisions and vi
   await api("GET reading/essays/detail", ref, "", 404);
   expect((await api("GET reading/essays", book, "")).items).toEqual([]);
 });
+it("keeps the furthest paragraph across devices while accepting an earlier resume point", async () => {
+  await enroll();
+  const syncPosition = (paragraphIndex: number) => {
+    const locator = { chapterIndex: 1, paragraphIndex, offsetUtf16: 2 };
+    return api("POST reading/sync", {
+      ...book,
+      operationId: "read-" + paragraphIndex,
+      currentLocator: locator,
+      furthestLocator: locator,
+      chapterCompletions: [],
+      readingTimeIntervals: [],
+    });
+  };
+  await syncPosition(7);
+  const expected = {
+    currentLocator: { chapterIndex: 1, paragraphIndex: 2 },
+    furthestLocator: { chapterIndex: 1, paragraphIndex: 7, offsetUtf16: 0 },
+  };
+  expect(await syncPosition(2)).toMatchObject(expected);
+  expect((await api("GET reading/overview", progressQuery)).viewerProgress).toMatchObject(expected);
+});
+
 it("merges position and 5-minute spans, preserves bookmarks and legacy transport", async () => {
   await enroll();
   await db.execute("UPDATE reading_enrollments SET enrolled_at='2026-01-01T00:00:00Z'");
