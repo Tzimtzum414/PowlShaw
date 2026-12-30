@@ -741,7 +741,7 @@ h1[tabindex="-1"]:focus-visible {
 
 .ps-excerpt-actions .ps-arictia-btn {
   --offset: 0px;
-  padding-inline: 4px;
+  padding-inline: 12px;
   letter-spacing: 0.04em;
   white-space: nowrap;
 }

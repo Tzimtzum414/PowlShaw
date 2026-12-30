@@ -299,10 +299,14 @@ describe("excerpt cards", () => {
     }
   });
 
-  it("trims attribution and omits separators for missing fields", () => {
+  it("trims attribution and omits separators for missing or placeholder fields", () => {
+    expect(formatExcerptAttribution(" 诗集 ", " 白居易 ", " 卷一 ")).toEqual({
+      title: "《诗集》",
+      byline: "白居易 · 卷一",
+    });
     expect(formatExcerptAttribution(" 诗集 ", " 佚名 ", " 卷一 ")).toEqual({
       title: "《诗集》",
-      byline: "佚名 · 卷一",
+      byline: "卷一",
     });
     expect(formatExcerptAttribution(" ", " ", "卷一")).toEqual({ title: "", byline: "卷一" });
   });

@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { excerptDefaults, SHARE_CARD_PALETTES } from "@powlshaw/reader-core";
+import { P5_UI_COPY } from "../apps/web/src/config/site-copy";
 import {
+  EXCERPT_CARD_PALETTES,
   READING_BOOK_EXCERPT_MAX_CHARS,
   WORK_EXCERPT_MAX_CHARS,
   clampExcerptText,
@@ -56,9 +59,16 @@ describe("Excerpt card limits & cross-paragraph text extraction", () => {
     vi.restoreAllMocks();
   });
 
+  it("uses the shared paper colors and clear labels with cover opt-in", () => {
+    expect(excerptDefaults.includeCover).toBe(false);
+    expect(P5_UI_COPY.reading.shareCardIncludeReaderLabel).toBe("读者署名");
+    expect(P5_UI_COPY.reading.shareCardIncludeDateLabel).toBe("日期");
+    expect(EXCERPT_CARD_PALETTES).toMatchObject(SHARE_CARD_PALETTES);
+  });
+
   it("raises excerpt card caps to 900 chars for reading books and 1500 chars for works/articles", () => {
-    expect(READING_BOOK_EXCERPT_MAX_CHARS).toBeGreaterThanOrEqual(800);
-    expect(WORK_EXCERPT_MAX_CHARS).toBeGreaterThanOrEqual(1200);
+    expect(READING_BOOK_EXCERPT_MAX_CHARS).toBe(900);
+    expect(WORK_EXCERPT_MAX_CHARS).toBe(1500);
     expect(getExcerptMaxChars("reading_book")).toBe(900);
     expect(getExcerptMaxChars("work")).toBe(1500);
 

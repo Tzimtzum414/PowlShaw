@@ -53,6 +53,13 @@ describe("excerpt source policy", () => {
     expect(formatExcerptAttribution("书名", "作者", "第一章").byline).toBe("作者 · 第一章");
   });
 
+  it.each(["Unknown", "佚名", "Anonymous", "无名氏", "匿名"])(
+    "omits the placeholder author %s without hiding the chapter",
+    (author) => {
+      expect(formatExcerptAttribution("书名", author, "第一章").byline).toBe("第一章");
+    },
+  );
+
   it("keeps quotation marks with the quoted words across lines", () => {
     expect(wrapKinsokuLines("甲乙“丙丁戊”\r\n\r\n末", (line: string) => line.length, 3)).toEqual([
       "甲乙",

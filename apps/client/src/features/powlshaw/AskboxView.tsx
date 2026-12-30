@@ -378,7 +378,7 @@ function AskboxContent({
                 key={key}
                 type="button"
                 aria-pressed={filter === key && !focusItemId}
-                className="ps-choice px-2.5"
+                className="ps-choice whitespace-nowrap"
                 onClick={() => {
                   setFocus(null);
                   setFilter(key);

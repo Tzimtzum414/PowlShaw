@@ -23,6 +23,7 @@ export function BookDetailSheet({
   onOpenBook,
   onOpenBookAtLocation,
   onLoadBookJourney,
+  onOpenBookplate,
   ...actions
 }: BookJourneyActions &
   BookActionHandlers &
@@ -30,6 +31,7 @@ export function BookDetailSheet({
     book: ShelfBook | null;
     onClose: () => void;
     onOpenBook: (book: ShelfBook) => void;
+    onOpenBookplate?: (book: ShelfBook) => void;
   }>) {
   const started =
     book &&
@@ -121,6 +123,16 @@ export function BookDetailSheet({
             >
               {started && !book.isFinished ? "继续阅读" : "开始阅读"}
             </button>
+            {book.isFinished && !book.coReadingTakenDown && onOpenBookplate ? (
+              <button
+                type="button"
+                onClick={() => onOpenBookplate(book)}
+                className="ps-cta ps-cta--quiet min-h-[44px] w-full min-w-[44px]"
+              >
+                <Icon name="image" size={16} />
+                生成藏书票
+              </button>
+            ) : null}
             {canSubmitCoReading ? (
               <button
                 type="button"

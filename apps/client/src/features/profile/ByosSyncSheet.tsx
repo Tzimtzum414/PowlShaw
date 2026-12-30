@@ -258,7 +258,7 @@ function SyncTabs({
             aria-controls={`${id}-panel-${key}`}
             aria-selected={active === key}
             tabIndex={active === key ? 0 : -1}
-            className="ps-ui-label flex min-h-[44px] min-w-[44px] flex-auto flex-wrap items-center justify-center gap-x-1 rounded-[var(--ps-radius-control)] border-0 bg-transparent px-0.5 text-[13px] text-[var(--ink-secondary)] aria-selected:bg-[var(--bg-sheet)] aria-selected:font-semibold aria-selected:text-[var(--ink-primary)]"
+            className="ps-ui-label flex min-h-[44px] min-w-[44px] flex-auto items-center justify-center gap-x-1 rounded-[var(--ps-radius-control)] border-0 bg-transparent px-3 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] aria-selected:bg-[var(--bg-sheet)] aria-selected:font-semibold aria-selected:text-[var(--ink-primary)]"
             onClick={() => onChange(key)}
             onKeyDown={(event) => {
               const positions: Record<string, number> = {
@@ -1062,7 +1062,7 @@ function BookManager({
             key={key}
             type="button"
             aria-pressed={filter === key}
-            className="ps-ui-label min-h-[44px] min-w-[44px] flex-auto rounded-[var(--ps-radius-control)] border-0 bg-transparent px-1 text-[13px] text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:font-semibold aria-pressed:text-[var(--ink-primary)]"
+            className="ps-ui-label min-h-[44px] min-w-[44px] flex-none rounded-[var(--ps-radius-control)] border-0 bg-transparent px-3 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] aria-pressed:bg-[var(--bg-whisper)] aria-pressed:font-semibold aria-pressed:text-[var(--ink-primary)]"
             onClick={() => {
               if (key === filter) return;
               onViewChange({ query, filter: key });

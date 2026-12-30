@@ -1,5 +1,5 @@
 commands!(
-    media_save_png("filename", "base64Png"),
+    media_save_png("filename", "base64Png", "bookKey", "scopeKey"),
     export_notes_snapshot("records","format","fields","public"),
     notes_export_markdown("markdown", "bookId", "scopeKey"),
     media_share_png("filename", "base64Png", "bookKey", "scopeKey"),
@@ -29,6 +29,7 @@ commands!(
     prefs_get_book_typography("bookId"),
     prefs_patch_book_typography("bookId", "patch"),
     library_get_book_journey("bookId", "cursor"),
+    library_get_export_cover("bookId", "purpose"),
     wishlist_list(),
     wishlist_set("input"),
     library_list_shelf(),

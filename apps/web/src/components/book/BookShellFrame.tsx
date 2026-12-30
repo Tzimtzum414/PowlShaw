@@ -1098,7 +1098,7 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
                             applyReadingDayPaperToDom(opt.key as ReadingDayPaperKey, true);
                           }
                         }}
-                        className={`flex min-h-[48px] w-full cursor-pointer flex-col items-center justify-center gap-1 border px-1 py-1 transition-colors duration-[140ms] ${
+                        className={`flex min-h-[52px] w-full cursor-pointer flex-col items-center justify-center gap-1.5 border px-2 py-1.5 transition-colors duration-[140ms] ${
                           active
                             ? "border-[var(--zone-accent)] bg-[var(--bg-whisper)]"
                             : "border-[var(--border-control)] bg-[var(--bg-sheet)] hover:border-[var(--ink-primary)]"
@@ -1155,7 +1155,7 @@ function BookShellFrameInner({ children }: Readonly<BookShellFrameProps>) {
                       aria-label={label}
                       title={label}
                       onClick={() => applyPaperToDom(p.key, true)}
-                      className={`flex min-h-[48px] w-full cursor-pointer flex-col items-center justify-center gap-1 border px-1 py-1 transition-colors duration-[140ms] ${
+                      className={`flex min-h-[52px] w-full cursor-pointer flex-col items-center justify-center gap-1.5 border px-2 py-1.5 transition-colors duration-[140ms] ${
                         active
                           ? "border-[var(--zone-accent)] bg-[var(--bg-whisper)]"
                           : "border-[var(--border-control)] bg-[var(--bg-sheet)] hover:border-[var(--ink-primary)]"

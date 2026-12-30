@@ -243,7 +243,7 @@ export function CoReadingSubmitDrawer({
   }
 
   const segmentBtn = (active: boolean) =>
-    `ps-ui-label ps-focus-inset ps-pressable min-h-[44px] min-w-[44px] flex-1 cursor-pointer rounded-[var(--ps-radius-control)] border px-1 py-2 text-[13px] text-balance motion-safe:transition-colors ${
+    `ps-ui-label ps-focus-inset ps-pressable min-h-[44px] min-w-[44px] flex-1 cursor-pointer rounded-[var(--ps-radius-control)] border px-3 py-2 text-[13px] text-balance motion-safe:transition-colors ${
       active
         ? "border-[var(--accent-vermilion)] bg-[color-mix(in_oklab,var(--accent-vermilion)_8%,var(--bg-sheet))] text-[var(--accent-vermilion-ink)]"
         : "border-[var(--border-hair)] bg-[var(--bg-sheet)] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)]"
@@ -486,11 +486,7 @@ export function CoReadingSubmitDrawer({
               <span className="ps-ui-label block text-[12px] text-[var(--ink-secondary)]">
                 版权来源声明
               </span>
-              <div
-                className="grid grid-cols-[1.4fr_0.8fr_1fr] gap-1.5"
-                role="group"
-                aria-label="版权来源声明"
-              >
+              <div className="flex flex-wrap gap-2" role="group" aria-label="版权来源声明">
                 {(
                   [
                     ["club_internal_study", "社团内部研读"],
@@ -503,7 +499,7 @@ export function CoReadingSubmitDrawer({
                     type="button"
                     disabled={submitting}
                     aria-pressed={copyrightBasis === value}
-                    className={segmentBtn(copyrightBasis === value)}
+                    className={`${segmentBtn(copyrightBasis === value)} basis-[104px] whitespace-nowrap`}
                     onClick={() => setCopyrightBasis(value)}
                   >
                     {label}

@@ -208,6 +208,7 @@ function QuoteButton({ slug, onSavePng, onSharePng, onCopyPng, ...card }: QuoteC
               <ExcerptCardModal
                 open
                 onClose={close}
+                brandKind="salon"
                 {...card}
                 source={{ visibility: "public", available: true, canShareNote: false }}
                 onSavePng={save}

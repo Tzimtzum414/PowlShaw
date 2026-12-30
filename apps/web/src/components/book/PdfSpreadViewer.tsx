@@ -145,7 +145,7 @@ export function PdfSpreadViewer({
           <button
             type="button"
             onClick={() => setSpreadMode((prev) => (prev === "double" ? "single" : "double"))}
-            className="hidden min-h-[38px] cursor-pointer items-center gap-1 border border-[var(--border-control)] bg-[var(--bg-sheet)] px-2.5 text-[12px] text-[var(--ink-primary)] lg:inline-flex"
+            className="hidden min-h-[44px] cursor-pointer items-center gap-1.5 border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[12px] text-[var(--ink-primary)] lg:inline-flex"
           >
             <Icon name="columns-2" size={13} />
             <span>

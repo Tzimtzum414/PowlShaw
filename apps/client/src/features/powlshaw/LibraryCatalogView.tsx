@@ -210,7 +210,7 @@ function LibraryCatalogContent({
                   key={name}
                   type="button"
                   aria-pressed={selectedTrack === name}
-                  className="ps-choice shrink-0 px-2 whitespace-nowrap last:me-6"
+                  className="ps-choice shrink-0 whitespace-nowrap last:me-6"
                   onClick={() => setTrack(name)}
                 >
                   {name || "全部赛道"}

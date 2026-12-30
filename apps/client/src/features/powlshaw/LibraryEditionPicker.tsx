@@ -179,7 +179,7 @@ export function LibraryEditionPicker({
                   ? !hasPersonal
                   : key !== "all" && !editions.some((ed) => ed.kind === key))
               }
-              className="ps-choice shrink-0 px-2 whitespace-nowrap disabled:text-[var(--ink-muted)]"
+              className="ps-choice shrink-0 whitespace-nowrap disabled:text-[var(--ink-muted)]"
               onClick={() => {
                 if (key !== category) onChoose(key, "");
               }}

@@ -1,24 +1,35 @@
 import {
+  BOOKPLATE_REFLECTION_MAX_CHARS,
+  SHARE_CARD_PALETTES,
+  clampBookplateReflection,
   clampExcerptQuote,
-  excerptCanvasScale,
-  excerptMetadata,
-  excerptDisplayName,
-  safeExcerptText,
+  drawBookplateB1,
+  drawExcerptCardE1,
   excerptDate,
+  excerptDisplayName,
+  excerptMetadata,
   excerptPreferenceKey,
+  formatExcerptDate,
+  normalizeExcerptAuthor,
   readExcerptPreferences,
+  safeExcerptText,
+  wrapKinsokuLines as wrapKinsokuCore,
   type ExcerptPreferences,
+  type ExcerptSourceBrandKind,
+  type ShareCardFonts,
+  type ShareCardPaperKey,
+  type ShareCoverImage,
 } from "@powlshaw/reader-core";
 import { ReaderDisplayName } from "./ReaderDisplayName";
 import { getFontCustomScale } from "../lib/local-fonts";
-import type { ReadingFontPreset } from "../lib/v3-tokens";
+import { ensureOptionalReadingFontsLoaded, type ReadingFontPreset } from "../lib/v3-tokens";
 import {
   useCallback,
-  useEffect,
   useContext,
+  useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
-  useId,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -26,68 +37,25 @@ import {
 } from "react";
 import { Icon, SegmentTrack, WarmDialog } from "@/components/primitives";
 import { getClientPort, isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
-import type { PngSaveResult, ReaderHighlightMark, RevocationEvent } from "@/ports/types";
+import type {
+  ExportCoverAsset,
+  PngSaveResult,
+  ReaderHighlightMark,
+  RevocationEvent,
+} from "@/ports/types";
 
-type ExcerptThemeKey = "washi" | "vermilion" | "inkstone" | "celadon";
+type ExcerptThemeKey = ShareCardPaperKey;
 
 const EXCERPT_THEMES: readonly {
   readonly key: ExcerptThemeKey;
   readonly label: string;
   readonly bg: string;
-  readonly noteBg: string;
-  readonly fg: string;
-  readonly muted: string;
-  readonly accent: string;
-  readonly border: string;
 }[] = [
-  {
-    key: "washi",
-    label: "素白",
-    bg: "#fffefa",
-    noteBg: "#f5f3ed",
-    fg: "#1e1c19",
-    muted: "#64615d",
-    accent: "#b2342c",
-    border: "rgba(30,28,25,0.14)",
-  },
-  {
-    key: "vermilion",
-    label: "暖纸",
-    bg: "#fbf3e5",
-    noteBg: "#f4e9d7",
-    fg: "#201d19",
-    muted: "#66615b",
-    accent: "#982820",
-    border: "rgba(32,29,25,0.16)",
-  },
-  {
-    key: "inkstone",
-    label: "墨黑",
-    bg: "#1c1a18",
-    noteBg: "#292623",
-    fg: "#edebea",
-    muted: "#9f9d9c",
-    accent: "#cc6258",
-    border: "rgba(237,235,234,0.16)",
-  },
-  {
-    key: "celadon",
-    label: "浅青",
-    bg: "#edf6f2",
-    noteBg: "#e1efe9",
-    fg: "#181f1d",
-    muted: "#5e6764",
-    accent: "#245a51",
-    border: "rgba(36,90,81,0.20)",
-  },
+  { key: "washi", label: "素白", bg: SHARE_CARD_PALETTES.washi.cardBg },
+  { key: "vermilion", label: "暖纸", bg: SHARE_CARD_PALETTES.vermilion.cardBg },
+  { key: "inkstone", label: "墨黑", bg: SHARE_CARD_PALETTES.inkstone.cardBg },
+  { key: "celadon", label: "浅青", bg: SHARE_CARD_PALETTES.celadon.cardBg },
 ];
-
-const KINSOKU_START = new Set("，。！？；：、·）】』」〉》”’".split(""));
-const KINSOKU_END = new Set("（【『「〈《“‘".split(""));
-const GRAPHEMES =
-  typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-    : null;
 
 export interface ExcerptSourceAccess {
   readonly visibility:
@@ -107,15 +75,22 @@ export interface ExcerptSourceAccess {
 
 const BUNDLED_SERIF = '"Source Han Serif SC"';
 const SYSTEM_SERIF = '"Songti SC", "SimSun", serif';
+const MONO_STACK = '"JetBrains Mono", ui-monospace, monospace';
 
 async function loadCardSerif(text: string) {
   try {
-    // Load the unicode-range subsets for the actual text before measuring.
+    ensureOptionalReadingFontsLoaded();
+    const sample = text + "《》·第章序完读纪念藏书票我的想法笔记共读文库展厅";
     const [, body, title] = await Promise.all([
-      document.fonts.load('400 31px "Zhuque Fangsong"', text).catch(() => []),
-      document.fonts.load(`400 34px ${BUNDLED_SERIF}`, text),
-      document.fonts.load(`500 24px ${BUNDLED_SERIF}`, text),
-      document.fonts.load('500 42px "Newsreader"', "PowlShaw · EX LIBRIS").catch(() => []),
+      document.fonts.load('400 35px "Zhuque Fangsong"', sample).catch(() => []),
+      document.fonts.load(`400 48px ${BUNDLED_SERIF}`, sample),
+      document.fonts.load(`500 36px ${BUNDLED_SERIF}`, sample),
+      document.fonts
+        .load('500 36px "Newsreader"', "PowlShaw · EX LIBRIS 0123456789")
+        .catch(() => []),
+      document.fonts
+        .load('400 28px "JetBrains Mono"', "POWLSHAW EX LIBRIS 2026-12-30")
+        .catch(() => []),
     ]);
     if (body.length && title.length) return `${BUNDLED_SERIF}, ${SYSTEM_SERIF}`;
   } catch {
@@ -123,6 +98,7 @@ async function loadCardSerif(text: string) {
   }
   return SYSTEM_SERIF;
 }
+
 /** Canvas has no element from which to inherit CSS variables. */
 export async function loadExcerptFont(font: ReadingFontPreset | undefined, text: string) {
   if (!font || font.key === "default") return null;
@@ -140,7 +116,7 @@ export async function loadExcerptFont(font: ReadingFontPreset | undefined, text:
         ? family.split(",").find((part) => !/PS-CJK-Punct|Newsreader/.test(part))
         : family;
     if (!target) return null;
-    const faces = await document.fonts.load(`400 42px ${target}`, text);
+    const faces = await document.fonts.load(`400 48px ${target}`, text);
     if (!faces.some((face) => face.status === "loaded")) return null;
     return family;
   } catch {
@@ -155,7 +131,7 @@ async function loadCardFonts(text: string, font?: ReadingFontPreset) {
     return await Promise.race([
       ready,
       new Promise<[string, null]>((resolve) => {
-        timer = setTimeout(() => resolve([SYSTEM_SERIF, null]), 1200);
+        timer = setTimeout(() => resolve([SYSTEM_SERIF, null]), 1500);
       }),
     ]);
   } finally {
@@ -163,14 +139,42 @@ async function loadCardFonts(text: string, font?: ReadingFontPreset) {
   }
 }
 
+function resolveCardFontStacks(
+  serif: string,
+  readingFamily?: string | null,
+  follow?: ReadingFontPreset,
+): ShareCardFonts {
+  const rootStyle =
+    typeof document !== "undefined" ? getComputedStyle(document.documentElement) : null;
+  const ui =
+    rootStyle?.getPropertyValue("--font-ui").trim() ||
+    'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei UI", sans-serif';
+  const marginalia =
+    rootStyle?.getPropertyValue("--font-marginalia").trim() || '"Zhuque Fangsong", "FangSong"';
+  return {
+    display: `"Newsreader", ${serif}`,
+    ui,
+    mono: MONO_STACK,
+    note: `"Newsreader Italic", ${marginalia}, ${serif}`,
+    ...(readingFamily
+      ? {
+          readingFont: `${readingFamily}, ${serif}`,
+          readingFontOpticalScale: follow
+            ? follow.opticalScale * getFontCustomScale(follow.key)
+            : 1,
+        }
+      : {}),
+  };
+}
+
 const excerptUnavailable = "这段引文暂时无法制作书摘图";
+const bookplateUnavailable = "这本书暂时无法制作藏书票";
 const HIDDEN_TEXT = /\[\/?黑幕\]|data-heimu|ps-block-heimu/iu;
 
 type CardPaper = (typeof EXCERPT_THEMES)[number];
 
 function initialExcerptTheme(): ExcerptThemeKey {
   if (typeof document === "undefined") return "washi";
-  // Extra dim can force a night paper independently of the shell preference.
   const sheet = document
     .querySelector<HTMLElement>('.ps-reader-root[data-reading-surface="true"]')
     ?.style.getPropertyValue("--bg-sheet")
@@ -217,7 +221,7 @@ function CardPaperSelector({
         >
           <span
             aria-hidden="true"
-            className="size-3 shrink-0 rounded-[5px] border border-[var(--border-control)]"
+            className="size-3.5 shrink-0 rounded-[5px] border border-[var(--border-control)]"
             style={{ backgroundColor: paper.bg }}
           />
           {paper.label}
@@ -225,6 +229,89 @@ function CardPaperSelector({
       ))}
     </SegmentTrack>
   );
+}
+
+/** Decode validated raster bytes into an origin-clean image that never taints Canvas 2D. */
+async function decodeExportCover(
+  asset: ExportCoverAsset,
+  signal: AbortSignal,
+): Promise<{ image: ShareCoverImage; dispose: () => void } | null> {
+  try {
+    const raw = atob(asset.base64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+    const blob = new Blob([bytes], { type: asset.mime });
+    signal.throwIfAborted();
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        if (signal.aborted) {
+          bitmap.close();
+          return null;
+        }
+        return { image: bitmap, dispose: () => bitmap.close() };
+      } catch {
+        // Fall through to HTMLImageElement decoding.
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.decoding = "async";
+    img.src = url;
+    try {
+      await img.decode();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    if (signal.aborted) return null;
+    return { image: img, dispose: () => {} };
+  } catch {
+    return null;
+  }
+}
+
+function useExportCover(
+  bookId: string | undefined,
+  purpose: "excerpt" | "bookplate",
+  enabled: boolean,
+) {
+  const [coverImage, setCoverImage] = useState<ShareCoverImage | null>(null);
+  const [loaded, setLoaded] = useState(!bookId || !enabled);
+  useEffect(() => {
+    if (!bookId || !enabled) {
+      setCoverImage(null);
+      setLoaded(true);
+      return;
+    }
+    const controller = new AbortController();
+    let dispose: (() => void) | null = null;
+    setLoaded(false);
+    void getClientPort()
+      .getExportCover(bookId, purpose)
+      .then((asset) =>
+        asset && !controller.signal.aborted ? decodeExportCover(asset, controller.signal) : null,
+      )
+      .then((decoded) => {
+        if (controller.signal.aborted) {
+          decoded?.dispose();
+          return;
+        }
+        dispose = decoded?.dispose ?? null;
+        setCoverImage(decoded?.image ?? null);
+        setLoaded(true);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setCoverImage(null);
+          setLoaded(true);
+        }
+      });
+    return () => {
+      controller.abort();
+      dispose?.();
+    };
+  }, [bookId, purpose, enabled]);
+  return { coverImage, loaded };
 }
 
 /** A null result means the full quote can be shown. Never shorten it for export. */
@@ -253,7 +340,7 @@ export function formatExcerptAttribution(
 ) {
   return {
     title: bookTitle.trim() ? `《${bookTitle.trim()}》` : "",
-    byline: [author?.trim(), chapterTitle?.trim()].filter(Boolean).join(" · "),
+    byline: [normalizeExcerptAuthor(author), chapterTitle?.trim()].filter(Boolean).join(" · "),
   };
 }
 
@@ -263,48 +350,7 @@ export function wrapKinsokuLines(
   measure: (value: string) => number,
   maxWidth: number,
 ): string[] {
-  const lines: string[] = [];
-  const safeWidth = Math.max(1, maxWidth);
-  let parts: string[] = [];
-  const flush = () => {
-    lines.push(parts.join(""));
-    parts = [];
-  };
-  const chars = GRAPHEMES
-    ? Array.from(GRAPHEMES.segment(text.replace(/\r\n?/g, "\n")), (part) => part.segment)
-    : Array.from(text.replace(/\r\n?/g, "\n"));
-  for (const char of chars) {
-    if (char === "\n") {
-      flush();
-      continue;
-    }
-    if (!parts.length) {
-      parts = [char];
-      continue;
-    }
-    const candidate = `${parts.join("")}${char}`;
-    if (measure(candidate) <= safeWidth) {
-      parts.push(char);
-      continue;
-    }
-
-    const previous = parts[parts.length - 1]!;
-    if (KINSOKU_START.has(char) || KINSOKU_END.has(previous)) {
-      const before = parts.slice(0, -1).join("");
-      const carry = previous + char;
-      if (before) lines.push(before);
-      if (measure(carry) <= safeWidth) {
-        parts = [carry];
-      } else {
-        lines.push(previous);
-        parts = [char];
-      }
-    } else {
-      flush();
-      parts = [char];
-    }
-  }
-  if (parts.length) lines.push(parts.join(""));
+  const lines = wrapKinsokuCore(measure, text, maxWidth).map((line) => line.text);
   return lines.length > 0 ? lines : [""];
 }
 
@@ -375,13 +421,16 @@ function downloadBase64(filename: string, base64: string) {
 }
 
 type PngResult = boolean | PngSaveResult | { readonly cancelled: true; readonly saved?: false };
-type SavePng = (filename: string, base64Png: string) => Promise<PngResult>;
+type SavePng = (
+  filename: string,
+  base64Png: string,
+  bookKey?: string,
+  scopeKey?: string,
+) => Promise<PngResult>;
 
 export function resolvePngSave(result: PngResult | undefined, native: boolean) {
   if (typeof result === "object" && "cancelled" in result && result.cancelled) return "cancelled";
   if (result === true || (typeof result === "object" && result.saved)) return "saved";
-  // The web adapter returns saved:false. A native dialog can return the same
-  // value on dismissal, so a second download is only safe in a browser.
   return native ? "unsaved" : "download";
 }
 
@@ -390,10 +439,13 @@ async function saveCardPng(
   base64: string,
   onSavePng?: SavePng,
   canExport?: () => boolean,
+  scope?: ShareScope,
 ) {
   if (!base64) return "图片生成失败，请重试";
   if (canExport && !canExport()) return "图片未保存";
-  const result = await onSavePng?.(filename, base64);
+  const result = scope
+    ? await onSavePng?.(filename, base64, scope.bookKey, scope.scopeKey)
+    : await onSavePng?.(filename, base64);
   switch (resolvePngSave(result, isTauriRuntime())) {
     case "cancelled":
       return "已取消保存";
@@ -475,10 +527,9 @@ async function exportCardPng(
 ) {
   const expired = "图片已失效，请重新打开";
   if (!canExport() || (scope && (!(await scope.recheck()) || !canExport()))) return expired;
-  if (action === "save") return saveCardPng(filename, base64, onSavePng, canExport);
+  if (action === "save") return saveCardPng(filename, base64, onSavePng, canExport, scope);
 
   if (action === "share") {
-    // Desktop returns shared:false. Keep the original activation for Web Share.
     if (onSharePng && nativePlatform() !== "desktop") {
       try {
         const result = scope
@@ -518,8 +569,9 @@ async function exportCardPng(
   return "图片已复制";
 }
 
-const pngButton = "ps-cta ps-cta--quiet ps-cta--compact w-full min-h-[44px]";
-const pngPrimaryButton = "ps-cta ps-cta--compact w-full min-h-[44px]";
+const pngButton =
+  "ps-cta ps-cta--quiet ps-cta--compact ps-cta--export w-full lg:w-auto lg:min-w-[112px]";
+const pngPrimaryButton = "ps-cta ps-cta--compact ps-cta--export w-full lg:w-auto lg:min-w-[116px]";
 const lightboxControl =
   "ps-action-btn flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border border-[#807f86] bg-[#1d1d21] text-[#ebe6de] hover:bg-[#28282e] disabled:cursor-not-allowed disabled:opacity-45";
 
@@ -537,7 +589,6 @@ function useCardPng(
   const [busy, setBusy] = useState(false);
   const current = useRef<AbortController | null>(null);
 
-  // Encode before the tap so browser share and clipboard calls keep user activation.
   useLayoutEffect(() => {
     setPng(null);
     setMessage("");
@@ -594,36 +645,34 @@ function useCardPng(
 
   const disabled = busy || !png;
   const actions = (
-    <div className="reader-export-actions sticky bottom-0 z-10 -mx-5 mt-4 border-t border-[var(--border-hair)] bg-[var(--bg-sheet)] px-5 pt-3 pb-[var(--ps-safe-bottom)]">
+    <div className="flex flex-col gap-2">
       <div
         role="status"
-        className="ps-ui-label empty:hidden mb-2 min-h-5 text-[13px] text-[var(--ink-secondary)]"
+        className="ps-ui-label empty:hidden text-[13px] text-[var(--ink-secondary)]"
       >
         {message ||
           (!png ? "正在生成图片…" : png.fontFallback ? "阅读字体不可用，已使用默认字体" : "")}
       </div>
-      <div className={`grid gap-2 ${kind === "excerpt" ? "grid-cols-3" : "grid-cols-2"}`}>
+      <div className="grid grid-cols-3 gap-2 lg:flex lg:justify-end lg:gap-2.5">
         <button
           type="button"
-          className={pngPrimaryButton}
+          className={`${pngPrimaryButton} lg:order-3`}
           disabled={disabled}
           onClick={() => void run("share")}
         >
           分享图片
         </button>
-        {kind === "excerpt" && (
-          <button
-            type="button"
-            className={pngButton}
-            disabled={disabled}
-            onClick={() => void run("copy")}
-          >
-            复制图片
-          </button>
-        )}
         <button
           type="button"
-          className={pngButton}
+          className={`${pngButton} lg:order-1`}
+          disabled={disabled}
+          onClick={() => void run("copy")}
+        >
+          复制图片
+        </button>
+        <button
+          type="button"
+          className={`${pngButton} lg:order-2`}
           disabled={disabled}
           onClick={() => void run("save")}
         >
@@ -635,86 +684,29 @@ function useCardPng(
   return { actions, busy, close, png };
 }
 
-export interface ExcerptCardModalProps extends CardPngProps {
-  readonly activeFont?: ReadingFontPreset;
-  readonly quote: string;
-  readonly source?: ExcerptSourceAccess;
-  readonly note?: string;
-  readonly privateNote?: boolean;
-  readonly personalNote?: boolean;
-  readonly noteAuthor?: string;
-  readonly author?: string;
-  readonly chapterTitle?: string;
-}
-
-export function ExcerptCardModal(props: ExcerptCardModalProps) {
-  if (!props.open) return null;
-  const { source } = props;
-  const error = source
-    ? validateExcerptSource({ ...source, quote: props.quote })
-    : excerptUnavailable;
-  if (!source || error !== null) {
-    return (
-      <WarmDialog
-        open
-        onClose={props.onClose}
-        title="书摘图"
-        widthClass="w-[min(460px,calc(100vw-24px))]"
-      >
-        <p role="alert" className="ps-ui-label text-[14px] text-[var(--ink-secondary)]">
-          {error}
-        </p>
-      </WarmDialog>
-    );
-  }
-  const note =
-    source.canShareNote === true && props.note && !HIDDEN_TEXT.test(props.note)
-      ? props.note.trim()
-      : "";
-  return (
-    <ExcerptPreview
-      key={JSON.stringify([
-        source.visibility,
-        source.bookId,
-        source.bookKey,
-        source.bookScope,
-        source.bookSlug,
-        source.mark?.bookId,
-        props.quote,
-        props.bookTitle,
-        props.author,
-        props.chapterTitle,
-        props.privateNote,
-        props.noteAuthor,
-        props.personalNote,
-        note,
-      ])}
-      {...props}
-      source={source}
-      note={note}
-    />
+function useVerifiedCoReadingScope({
+  enabled,
+  bookId,
+  bookKey,
+  bookSlug,
+  bookScope,
+  requireCoReading,
+}: {
+  enabled: boolean;
+  bookId?: string;
+  bookKey?: string;
+  bookSlug?: string;
+  bookScope?: string;
+  requireCoReading: boolean;
+}) {
+  const [access, setAccess] = useState<ShareScope | "local" | "denied" | undefined>(
+    enabled ? undefined : "local",
   );
-}
-
-type PreviewProps = ExcerptCardModalProps & { source: ExcerptSourceAccess };
-
-function ExcerptPreview(props: PreviewProps) {
-  const { source } = props;
-  const bookId = source.bookId ?? source.mark?.bookId;
-  // The global notes sheet supplies a mark without the reader's origin.
-  const verify =
-    source.visibility === "circle" ||
-    (source.visibility === "public" && !source.bookId && !!bookId && isTauriRuntime());
-  if (!verify) return <ReadyExcerpt {...props} />;
-  return <CheckedExcerpt {...props} bookId={bookId ?? ""} />;
-}
-
-function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string }) {
-  const { bookKey, bookSlug, bookScope, visibility } = props.source;
-  const [access, setAccess] = useState<ShareScope | "local" | "denied">();
   useLayoutEffect(() => {
-    // Each opening owns a single generation across theme and note changes.
-    // A restore, account switch or remount cannot revive an old PNG.
+    if (!enabled) {
+      setAccess("local");
+      return;
+    }
     const generation = new AbortController();
     const { signal } = generation;
     const port = getClientPort();
@@ -761,10 +753,8 @@ function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string })
       signal.throwIfAborted();
       const book = await readBook();
       if (signal.aborted) return;
-      if (book?.origin === "local" && visibility !== "circle") return setAccess("local");
+      if (book?.origin === "local" && !requireCoReading) return setAccess("local");
       if (book?.origin !== "coreading") return deny();
-      // A downloaded book belongs to its mounted account partition. The network
-      // token may have expired, but changing partitions must invalidate the PNG.
       const currentScope = async (mounted?: string) =>
         mounted ?? (await port.getCachedSession())?.accountScope;
       scopeKey = await currentScope(book.coReadingScope);
@@ -799,20 +789,118 @@ function CheckedExcerpt({ bookId, ...props }: PreviewProps & { bookId: string })
     };
     void prepare().catch(deny);
     return () => generation.abort();
-  }, [bookId, bookKey, bookSlug, bookScope, visibility]);
+  }, [enabled, bookId, bookKey, bookSlug, bookScope, requireCoReading]);
+  return access;
+}
 
-  if (!access || access === "denied") {
+export interface ExcerptCardModalProps extends CardPngProps {
+  readonly activeFont?: ReadingFontPreset;
+  readonly quote: string;
+  readonly source?: ExcerptSourceAccess;
+  readonly brandKind?: ExcerptSourceBrandKind;
+  readonly note?: string;
+  readonly privateNote?: boolean;
+  readonly personalNote?: boolean;
+  readonly noteAuthor?: string;
+  readonly author?: string;
+  readonly chapterTitle?: string;
+  readonly chapterNumber?: number | null;
+}
+
+export function ExcerptCardModal(props: ExcerptCardModalProps) {
+  if (!props.open) return null;
+  const { source } = props;
+  const error = source
+    ? validateExcerptSource({ ...source, quote: props.quote })
+    : excerptUnavailable;
+  if (!source || error !== null) {
+    return (
+      <WarmDialog
+        open
+        onClose={props.onClose}
+        title="书摘图"
+        widthClass="w-[min(460px,calc(100vw-24px))]"
+      >
+        <p role="alert" className="ps-ui-label text-[14px] text-[var(--ink-secondary)]">
+          {error}
+        </p>
+      </WarmDialog>
+    );
+  }
+  const note =
+    source.canShareNote === true && props.note && !HIDDEN_TEXT.test(props.note)
+      ? props.note.trim()
+      : "";
+  return (
+    <ExcerptPreview
+      key={JSON.stringify([
+        source.visibility,
+        source.bookId,
+        source.bookKey,
+        source.bookScope,
+        source.bookSlug,
+        source.mark?.bookId,
+        props.brandKind,
+        props.quote,
+        props.bookTitle,
+        props.author,
+        props.chapterTitle,
+        props.chapterNumber,
+        props.privateNote,
+        props.noteAuthor,
+        props.personalNote,
+        note,
+      ])}
+      {...props}
+      source={source}
+      note={note}
+    />
+  );
+}
+
+type PreviewProps = ExcerptCardModalProps & { source: ExcerptSourceAccess };
+
+function ExcerptPreview(props: PreviewProps) {
+  const { source } = props;
+  const bookId = source.bookId ?? source.mark?.bookId;
+  const verify =
+    source.visibility === "circle" ||
+    (source.visibility === "public" && !source.bookId && !!bookId && isTauriRuntime());
+  const access = useVerifiedCoReadingScope({
+    enabled: verify,
+    ...(bookId ? { bookId } : {}),
+    ...(source.bookKey ? { bookKey: source.bookKey } : {}),
+    ...(source.bookSlug ? { bookSlug: source.bookSlug } : {}),
+    ...(source.bookScope ? { bookScope: source.bookScope } : {}),
+    requireCoReading: source.visibility === "circle",
+  });
+  if (verify && (!access || access === "denied")) {
     return (
       <WarmDialog open onClose={props.onClose} title="书摘图">
         <p role="status">{access === "denied" ? excerptUnavailable : "正在检查书目…"}</p>
       </WarmDialog>
     );
   }
-  return <ReadyExcerpt {...props} {...(access !== "local" && { scope: access })} />;
+  return (
+    <ReadyExcerpt
+      {...props}
+      {...(access && access !== "local" && access !== "denied" ? { scope: access } : {})}
+    />
+  );
 }
 
+type ExcerptStudioTab = "style" | "content" | "thought";
+
 function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
-  const { source, note: permittedNote, bookTitle, author, chapterTitle, activeFont } = props;
+  const {
+    source,
+    note: permittedNote,
+    bookTitle,
+    author,
+    chapterTitle,
+    chapterNumber,
+    activeFont,
+  } = props;
   const {
     text: quote,
     truncated,
@@ -820,6 +908,8 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
   } = useMemo(() => clampExcerptQuote(props.quote), [props.quote]);
   const readerDisplayName = useContext(ReaderDisplayName);
   const [theme, setTheme] = useState(initialCardPaper);
+  const [tab, setTab] = useState<ExcerptStudioTab>("style");
+  const [zoomOpen, setZoomOpen] = useState(false);
   const [options, setOptions] = useState(() => {
     try {
       return readExcerptPreferences(localStorage.getItem(excerptPreferenceKey));
@@ -837,134 +927,121 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       /* Session only. */
     }
   }, [options]);
+
+  const coverBookId = (source.bookId ?? source.mark?.bookId) || undefined;
+  const { coverImage } = useExportCover(coverBookId, "excerpt", Boolean(coverBookId));
+
   const [dateLabel] = useState(() => excerptDate());
-  const {
-    source: attribution,
-    chapter,
-    signature,
-  } = excerptMetadata({
+  const { source: attribution, chapter } = excerptMetadata({
     ...options,
     readerDisplayName,
     dateLabel,
     sourceTitle: bookTitle,
     sourceAuthor: author,
     chapterTitle,
+    ...(chapterNumber != null ? { chapterNumber } : {}),
   });
   const [consent, setConsent] = useState(false);
   const [thought, setThought] = useState("");
   const attach = props.privateNote ? consent : options.includeNote;
   const attached = attach ? permittedNote : "";
-  const name = excerptDisplayName(props.noteAuthor);
-  const label = attached
-    ? props.personalNote
-      ? "笔记"
-      : name
-        ? "批注 · @" + name
-        : "批注"
-    : "想法";
+  const peerName = excerptDisplayName(props.noteAuthor);
+  const cleanReader = excerptDisplayName(readerDisplayName);
   const idea = safeExcerptText(thought);
-  const note = [attached, idea && attached ? "我的想法 · " + idea : idea]
-    .filter(Boolean)
-    .join("\n\n");
-  const indent = options.firstLineIndent;
+
+  const entries = useMemo(() => {
+    const list: { text: string; attribution?: string }[] = [];
+    if (attached) {
+      list.push({
+        text: attached,
+        attribution: props.personalNote
+          ? options.includeReader && cleanReader
+            ? cleanReader
+            : "我的笔记"
+          : peerName || "共读批注",
+      });
+    }
+    if (idea) {
+      list.push({
+        text: idea,
+        attribution: options.includeReader && cleanReader ? cleanReader : "我的想法",
+      });
+    }
+    return list;
+  }, [attached, idea, props.personalNote, options.includeReader, cleanReader, peerName]);
+
+  const brandKind: ExcerptSourceBrandKind =
+    props.brandKind ??
+    (source.visibility === "circle"
+      ? "coreading"
+      : source.visibility === "local"
+        ? "local"
+        : "unknown");
+
   const follow = options.followReadingFont ? activeFont : undefined;
   const draw = useCallback(
     (canvas: HTMLCanvasElement, serif: string, readingFamily?: string | null) => {
-      const width = 1080;
-      const margin = 96;
-      const contentW = width - margin * 2;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error();
-      const measure = (text: string) => ctx.measureText(text).width;
-      const size = Math.round(
-        (quote.length > 240 ? 36 : 42) *
-          (readingFamily && follow ? follow.opticalScale * getFontCustomScale(follow.key) : 1),
+      const fonts = resolveCardFontStacks(serif, readingFamily, follow);
+      drawExcerptCardE1(
+        canvas,
+        {
+          quoteText: quote,
+          sourceTitle: bookTitle,
+          sourceAuthor: author ?? null,
+          chapterTitle: chapterTitle ?? null,
+          chapterNumber: chapterNumber ?? null,
+          entries,
+          paper: theme.key,
+          kind: brandKind,
+          firstLineIndent: options.firstLineIndent,
+          includeChapter: options.includeChapter,
+          includeSource: options.includeSource,
+          includeDate: options.includeDate,
+          includeReader: options.includeReader,
+          readerDisplayName,
+          dateLabel,
+          showCover: Boolean(options.includeCover && coverImage),
+          coverImage,
+        },
+        fonts,
       );
-      const lineHeight = Math.round(size * 1.8);
-      const bodyFont = `400 ${size}px ${readingFamily ? readingFamily + ", " : ""}${serif}`;
-      ctx.font = bodyFont;
-      const prose = indent ? quote.trim().replace(/^[^\S\r\n]*(?=\S)/gmu, "　　") : quote.trim();
-      const lines = wrapKinsokuLines(prose, measure, contentW);
-      const marginalia =
-        getComputedStyle(document.documentElement).getPropertyValue("--font-marginalia").trim() ||
-        '"Zhuque Fangsong", "FangSong"';
-      const noteFont = `400 34px ${marginalia}, ${serif}`;
-      ctx.font = noteFont;
-      const noteLines = note ? wrapKinsokuLines(note, measure, contentW - 68) : [];
-      const noteHeight = noteLines.length ? 104 + noteLines.length * 52 : 0;
-      const titleFont = `500 32px ${serif}`;
-      ctx.font = titleFont;
-      const titleLines = attribution ? wrapKinsokuLines(attribution, measure, contentW) : [];
-      const detailFont = "500 27px sans-serif";
-      ctx.font = detailFont;
-      const chapterLines = chapter ? wrapKinsokuLines(chapter, measure, contentW) : [];
-      const footerH =
-        (titleLines.length || chapterLines.length ? 88 : 0) +
-        titleLines.length * 52 +
-        chapterLines.length * 44 +
-        88;
-      const bodyH = lines.length * lineHeight;
-      const height = 172 + bodyH + (noteHeight ? noteHeight + 44 : 0) + footerH + 80;
-      const scale = excerptCanvasScale(width, height, window.devicePixelRatio || 1);
-      canvas.width = Math.floor(width * scale);
-      canvas.height = Math.floor(height * scale);
-      ctx.scale(scale, scale);
-      ctx.fillStyle = theme.bg;
-      ctx.fillRect(0, 0, width, height);
-      ctx.fillStyle = theme.border;
-      ctx.fillRect(margin, 82, contentW, 2);
-      ctx.fillRect(margin, 90, contentW, 1);
-      ctx.fillStyle = theme.accent;
-      ctx.fillRect(margin, 78, 48, 16);
-      ctx.textBaseline = "middle";
-      let y = 172;
-      function block(rows: string[], font: string, color: string, step: number, x = margin) {
-        if (!ctx) return;
-        ctx.fillStyle = color;
-        ctx.font = font;
-        for (const row of rows) {
-          ctx.fillText(row, x, y + step / 2);
-          y += step;
-        }
-      }
-      block(lines, bodyFont, theme.fg, lineHeight);
-      if (noteHeight) {
-        y += 44;
-        ctx.fillStyle = theme.noteBg;
-        ctx.fillRect(margin, y, contentW, noteHeight);
-        ctx.fillStyle = theme.accent;
-        ctx.fillRect(margin, y, contentW, 2);
-        ctx.font = detailFont;
-        ctx.fillStyle = theme.muted;
-        ctx.fillText(label, margin + 34, y + 42, contentW - 68);
-        y += 76;
-        block(noteLines, noteFont, theme.fg, 52, margin + 34);
-        y += 28;
-      }
-      if (titleLines.length || chapterLines.length) {
-        ctx.fillStyle = theme.border;
-        ctx.fillRect(margin, y + 48, contentW, 2);
-        y += 88;
-        block(titleLines, titleFont, theme.fg, 52);
-        block(chapterLines, detailFont, theme.muted, 44);
-      }
-      {
-        ctx.fillStyle = theme.muted;
-        ctx.font = detailFont;
-        ctx.fillText(signature, margin, y + 68, contentW - 200);
-        ctx.textAlign = "right";
-        ctx.font = '500 30px "Newsreader", Georgia, serif';
-        ctx.fillText("PowlShaw", width - margin, y + 68);
-      }
       return null;
     },
-    [quote, note, label, theme, attribution, chapter, signature, indent, follow],
+    [
+      quote,
+      bookTitle,
+      author,
+      chapterTitle,
+      chapterNumber,
+      entries,
+      theme.key,
+      brandKind,
+      options.firstLineIndent,
+      options.includeChapter,
+      options.includeSource,
+      options.includeDate,
+      options.includeReader,
+      options.includeCover,
+      readerDisplayName,
+      dateLabel,
+      coverImage,
+      follow,
+    ],
   );
+
+  const fontSample = [
+    quote,
+    ...entries.map((item) => item.text + (item.attribution ?? "")),
+    attribution,
+    chapter,
+    cleanReader,
+  ].join("");
+
   const { actions, busy, close, png } = useCardPng(
     "excerpt",
     { ...props, bookTitle: options.includeSource ? bookTitle : "书摘图" },
     draw,
-    [quote, note, label, attribution, chapter, signature].join(""),
+    fontSample,
     props.scope,
     () => {
       const access = { ...source, quote: props.quote };
@@ -972,69 +1049,99 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
     },
     follow,
   );
-  const switches: [keyof ExcerptPreferences, string, boolean][] = [
-    ["includeReader", "ID", !!readerDisplayName],
-    ["includeDate", "时间", true],
+
+  const contentSwitches: [keyof ExcerptPreferences, string, boolean][] = [
+    ["includeSource", "出处", !!(bookTitle.trim() || normalizeExcerptAuthor(author))],
     ["includeChapter", "章节", !!chapterTitle?.trim()],
-    ["includeSource", "出处", !!(bookTitle.trim() || author?.trim())],
+    ["includeDate", "日期", true],
+    ["includeReader", "读者署名", !!cleanReader],
     ["includeNote", props.personalNote ? "笔记" : "批注", !!permittedNote],
-    ["firstLineIndent", "首行缩进", true],
   ];
-  const [editingThought, setEditingThought] = useState(false);
   const privacyId = useId();
-  const fontLabel = activeFont && options.followReadingFont ? "跟随阅读" : "默认宋体";
-  const summary = [
-    fontLabel,
-    attached && (props.personalNote ? "笔记" : "批注"),
-    idea && "想法",
-    attribution && "出处",
-    options.includeDate && "时间",
-    chapter && "章节",
-    options.includeReader && readerDisplayName && "ID",
-    options.firstLineIndent && "首行缩进",
-  ]
-    .filter(Boolean)
-    .slice(0, 3)
-    .join(" · ");
-  const toggle = "ps-choice min-h-[44px] min-w-[44px] gap-1 px-2 disabled:cursor-wait";
+  const chipClass = "ps-choice w-full justify-start min-h-[44px] disabled:cursor-wait";
+  const tabList: readonly [ExcerptStudioTab, string][] = [
+    ["style", "样式"],
+    ["content", "内容"],
+    ["thought", idea ? "想法 · 已填" : "想法"],
+  ];
+  const previewSrc = png ? `data:image/png;base64,${png.base64}` : null;
+
   return (
-    <WarmDialog open onClose={close} title="书摘图" widthClass="w-[min(864px,calc(100vw-24px))]">
-      {truncated && (
-        <p role="status" className="ps-ui-label">
-          引文较长，书摘图已缩至 {limit} 字以内，原文不变。
-        </p>
-      )}
-      <div className="flex max-h-[max(320px,calc(100dvh-240px))] min-w-0 flex-col gap-3 lg:grid lg:h-[min(58dvh,520px)] lg:grid-cols-[minmax(0,1fr)_minmax(0,38%)] lg:items-center lg:gap-6">
-        <div className="min-h-24 min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] lg:max-h-full">
-          {png && (
-            <img
-              className="block h-auto w-full"
-              src={`data:image/png;base64,${png.base64}`}
-              alt={quote}
-            />
-          )}
-        </div>
-        <div className="min-w-0 shrink-0 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-primary)] lg:max-h-full lg:overflow-y-auto lg:overscroll-contain">
-          <CardPaperSelector theme={theme} onChange={setTheme} busy={busy} />
-          <details className="group mt-3 border-t border-[var(--border-hair)]">
-            <summary className="flex min-h-[44px] cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
-              <span className="shrink-0 text-[14px]">版式与内容</span>
-              <span className="ml-auto truncate text-[12px] text-[var(--ink-muted)]">
-                {summary}
-              </span>
-              <Icon
-                name="chevron-down"
-                size={14}
-                className="shrink-0 text-[var(--ink-muted)] group-open:rotate-180"
-              />
-            </summary>
-            <div className="max-h-[max(180px,calc(100dvh-480px))] overflow-y-auto overscroll-contain lg:max-h-none lg:overflow-visible">
+    <>
+      <WarmDialog
+        open
+        onClose={close}
+        title="书摘图"
+        fullHeightMobile
+        widthClass="w-[min(980px,calc(100vw-32px))]"
+        footer={actions}
+      >
+        {truncated && (
+          <p role="status" className="ps-ui-label mb-3 text-[13px] text-[var(--ink-secondary)]">
+            引文较长，书摘图已缩至 {limit} 字以内，原文不变。
+          </p>
+        )}
+        <div className="ps-share-studio-body">
+          <div className="ps-share-studio-stage">
+            {previewSrc ? (
+              <>
+                <button
+                  type="button"
+                  aria-label="全屏查看书摘图"
+                  onClick={() => setZoomOpen(true)}
+                  className="block w-full cursor-zoom-in border-0 bg-transparent p-0"
+                >
+                  <img className="mx-auto" src={previewSrc} alt={quote} />
+                </button>
+                <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+                  点按图片可全屏查看
+                </span>
+              </>
+            ) : (
+              <div className="flex min-h-[200px] items-center justify-center text-[13px] text-[var(--ink-muted)]">
+                正在生成预览…
+              </div>
+            )}
+          </div>
+
+          <div className="flex min-w-0 flex-col gap-4 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-primary)]">
+            <CardPaperSelector theme={theme} onChange={setTheme} busy={busy} />
+
+            <div className="lg:hidden">
+              <SegmentTrack
+                role="tablist"
+                aria-label="书摘图编辑分区"
+                count={tabList.length}
+                index={tabList.findIndex(([key]) => key === tab)}
+              >
+                {tabList.map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === key}
+                    className="ps-choice min-h-[44px] whitespace-nowrap"
+                    onClick={() => setTab(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </SegmentTrack>
+            </div>
+
+            {/* Section 1: Style (Font + Indent + Optional Cover) */}
+            <section
+              aria-label="样式"
+              className={
+                tab === "style" ? "flex flex-col gap-3" : "hidden lg:flex lg:flex-col lg:gap-3"
+              }
+            >
               {activeFont && (
-                <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hair)]">
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[12px] text-[var(--ink-muted)]">引文字体</span>
                   <SegmentTrack
                     role="group"
                     aria-label="字体"
-                    className="flex-1 basis-36"
                     count={2}
                     index={Number(options.followReadingFont)}
                   >
@@ -1042,7 +1149,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                       <button
                         key={String(value)}
                         type="button"
-                        className={toggle}
+                        className="ps-choice min-h-[44px] whitespace-nowrap disabled:cursor-wait"
                         disabled={busy}
                         aria-pressed={options.followReadingFont === value}
                         onClick={() => change("followReadingFont", value)}
@@ -1051,20 +1158,55 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                       </button>
                     ))}
                   </SegmentTrack>
-                  <span
-                    className="truncate text-[12px] text-[var(--ink-muted)]"
-                    title={activeFont.label}
-                  >
-                    {activeFont.label}
-                  </span>
+                  <p className="m-0 text-[12px] leading-relaxed text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+                    当前阅读字体：{activeFont.label}
+                  </p>
                 </div>
               )}
-              <div
-                className="flex flex-wrap items-center gap-x-3 py-1"
-                role="group"
-                aria-label="显示选项"
-              >
-                {switches.map(([key, label, visible]) => {
+
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label="排版样式">
+                <button
+                  type="button"
+                  className={chipClass}
+                  data-local=""
+                  disabled={busy}
+                  aria-pressed={options.firstLineIndent}
+                  onClick={() => change("firstLineIndent", !options.firstLineIndent)}
+                >
+                  <Icon name={options.firstLineIndent ? "check" : "square"} size={14} />
+                  首行缩进
+                </button>
+                {coverImage && (
+                  <button
+                    type="button"
+                    className={chipClass}
+                    data-local=""
+                    disabled={busy || !options.includeSource}
+                    aria-pressed={Boolean(options.includeCover && options.includeSource)}
+                    onClick={() => change("includeCover", !options.includeCover)}
+                  >
+                    <Icon
+                      name={options.includeCover && options.includeSource ? "check" : "square"}
+                      size={14}
+                    />
+                    显示书封
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {/* Section 2: Content switches */}
+            <section
+              aria-label="显示内容"
+              className={
+                tab === "content"
+                  ? "flex flex-col gap-2.5 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+                  : "hidden lg:flex lg:flex-col lg:gap-2.5 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+              }
+            >
+              <span className="hidden text-[12px] text-[var(--ink-muted)] lg:block">显示内容</span>
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label="显示选项">
+                {contentSwitches.map(([key, label, visible]) => {
                   if (!visible) return null;
                   const isPrivate = key === "includeNote" && props.privateNote;
                   const checked = key === "includeNote" ? attach : options[key];
@@ -1072,7 +1214,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                     <button
                       key={key}
                       type="button"
-                      className={toggle}
+                      className={chipClass}
                       data-local=""
                       disabled={busy}
                       aria-pressed={checked}
@@ -1084,7 +1226,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                     </button>
                   );
                   return isPrivate ? (
-                    <div key={key} className="flex w-full items-center gap-3">
+                    <div key={key} className="col-span-2 flex flex-col gap-1.5">
                       {button}
                       <span
                         id={privacyId}
@@ -1098,222 +1240,472 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                   );
                 })}
               </div>
-              <div className="border-t border-[var(--border-hair)]">
-                {editingThought ? (
-                  <textarea
-                    rows={2}
-                    maxLength={140}
-                    className="mt-2 block min-h-[44px] w-full resize-none rounded-none border border-[var(--border-control)] bg-transparent p-2 text-[16px] lg:text-[14px]"
-                    disabled={busy}
-                    placeholder="补充一句想法…"
-                    aria-label="补充一句想法"
-                    value={thought}
-                    onChange={(e) => setThought(e.target.value)}
-                    autoFocus
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] disabled:cursor-wait"
-                    disabled={busy}
-                    onClick={() => setEditingThought(true)}
-                  >
-                    <Icon name="plus" size={15} />
-                    补充一句想法
-                  </button>
-                )}
-                {thought.trim() && !idea && <p role="status">黑幕内容不会写入图片</p>}
+            </section>
+
+            {/* Section 3: Personal thought */}
+            <section
+              aria-label="补充想法"
+              className={
+                tab === "thought"
+                  ? "flex flex-col gap-2 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+                  : "hidden lg:flex lg:flex-col lg:gap-2 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+              }
+            >
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor={`${privacyId}-thought`}
+                  className="text-[12px] text-[var(--ink-muted)]"
+                >
+                  补充一句想法（选填）
+                </label>
+                <span className="ps-tabular text-[12px] text-[var(--ink-muted)]">
+                  {Array.from(thought).length} / 140
+                </span>
               </div>
-            </div>
-          </details>
+              <textarea
+                id={`${privacyId}-thought`}
+                rows={3}
+                maxLength={140}
+                className="block min-h-[84px] w-full resize-y rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 py-2.5 text-[16px] leading-relaxed text-[var(--ink-primary)] lg:text-[14px]"
+                disabled={busy}
+                placeholder="写一句关于这段引文的想法…"
+                value={thought}
+                onChange={(e) => setThought(e.target.value)}
+              />
+              {thought.trim() && !idea && (
+                <p role="status" className="m-0 text-[12px] text-[var(--accent-vermilion-ink)]">
+                  黑幕内容不会写入图片
+                </p>
+              )}
+            </section>
+          </div>
         </div>
-      </div>
-      {actions}
-    </WarmDialog>
+      </WarmDialog>
+      {zoomOpen && previewSrc && (
+        <ImageLightbox src={previewSrc} alt={quote} onClose={() => setZoomOpen(false)} />
+      )}
+    </>
   );
 }
 
-// The same silhouette as apps/web/public/brand-mark.svg and the launcher icon,
-// positioned in the 1080 × 1440 print grid.
-// Paper strokes knock the bird out of the crescent before the ink is laid down.
-const SUN_BIRD =
-  "M375 195.8C415.6 211.5 455.5 202.2 494.6 208.6C525.3 213.6 546.6 229.3 560.9 249.2C576.5 231.4 590.8 220.7 602.1 215.1C592.2 211.5 582.2 208.6 573 205.1C599.3 200.1 620.7 191.6 639.2 192.3C658.4 193 675.5 201.5 689.7 211.5C668.4 211.5 653.4 223.6 642.7 248.5C627.1 286.3 609.3 330.4 569.4 358.9C543.1 377.4 513.9 386.6 486.8 395.9C474 410.1 458.3 425.8 437.7 434.3C445.5 420.8 454.8 407.3 466.2 395.9C446.9 411.6 427.7 427.9 408.5 434.3C424.1 413 443.4 393.1 466.9 376.7C496.8 356 524.5 334.7 531.7 316.9C536.6 305.5 532.4 294.8 517.4 289.1C488.9 278.4 452.6 275.6 419.9 273.4C404.2 272 394.2 264.9 388.5 252.8C409.2 254.9 429.8 252.1 447.6 246.4C412.8 242.1 387.8 223.6 375 195.8Z";
-const SUN_BIRD_WING =
-  "M472.6 157.4C516.7 169.5 550.9 195.8 565.8 232.9C548.7 213.6 525.3 201.5 494.6 198C488.2 197.3 483.2 197.3 478.3 197.3C471.1 183.7 469.7 170.2 472.6 157.4Z";
-const CRESCENT = "M604.4 158.4A148 148 0 1 1 415.8 347A136 136 0 1 0 604.4 158.4Z";
-
-function bookplatePaths(theme: CardPaper) {
-  return [
-    {
-      d: "M56 56H1024V1384H56Z M440 1168H640",
-      stroke: theme.muted,
-      strokeWidth: 2,
-    },
-    { d: CRESCENT, fill: theme.key === "inkstone" ? "#cc6258" : "#b2342c" },
-    { d: SUN_BIRD, stroke: theme.bg, strokeWidth: 11.4 },
-    { d: SUN_BIRD_WING, stroke: theme.bg, strokeWidth: 20 },
-    { d: SUN_BIRD + SUN_BIRD_WING, fill: theme.fg },
-  ];
-}
-
-interface BookplateLine {
-  text: string;
-  y: number;
-  font: string;
-  ink: "fg" | "muted";
-}
-
-function bookplateLines(
-  ctx: CanvasRenderingContext2D,
-  serif: string,
-  bookTitle: string,
-  author: string,
-  reflection: string,
-  footer: string,
-) {
-  const lines: BookplateLine[] = [];
-  let height = 0;
-  const addBlock = (
-    text: string,
-    size: number,
-    limit: number,
-    gap: number,
-    ink: BookplateLine["ink"],
-  ) => {
-    if (!text.trim()) return;
-    const font = `${ink === "fg" ? 500 : 400} ${size}px ${serif}`;
-    ctx.font = font;
-    // Reserve space for an ellipsis even on a full last line.
-    const wrapped = wrapKinsokuLines(text.trim(), (value) => ctx.measureText(value).width, 800);
-    if (lines.length) height += gap;
-    for (const [index, line] of wrapped.slice(0, limit).entries()) {
-      const truncated = index === limit - 1 && wrapped.length > limit;
-      lines.push({ text: truncated ? `${line}…` : line, font, ink, y: height + size });
-      height += Math.round(size * 1.3);
-    }
-  };
-  addBlock(bookTitle, 64, 3, 0, "fg");
-  addBlock(author, 42, 2, 18, "muted");
-  addBlock(reflection, 40, 3, 32, "muted");
-  for (const line of lines) line.y += 850 - height / 2;
-  lines.unshift({
-    text: "POWLSHAW · EX LIBRIS",
-    y: 532,
-    font: '500 42px "Newsreader", Georgia, serif',
-    ink: "fg",
-  });
-  lines.push({ text: footer, y: 1264, font: "500 40px sans-serif", ink: "muted" });
-  return lines;
-}
-
-function bookplateDuration(seconds: number) {
-  if (seconds <= 0) return "阅读完成";
-  if (seconds < 60) return "不到1分钟";
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  return hours ? `${hours}小时${minutes}分` : `${minutes}分钟`;
-}
-
 export interface FinisBookplateModalProps extends CardPngProps {
+  readonly bookId?: string;
   readonly author: string;
+  readonly stableIdentity?: string;
+  readonly format?: string;
+  readonly origin?: "local" | "coreading";
+  readonly finished?: boolean;
+  readonly coReadingBookId?: string;
+  readonly coReadingSlug?: string;
+  readonly coReadingScope?: string;
   readonly durationSeconds?: number;
-  readonly completedAt?: string;
+  readonly completedAt?: string | null;
+  readonly bookMemo?: string;
   readonly reflection?: string;
 }
 
 export function FinisBookplateModal(props: FinisBookplateModalProps) {
-  return props.open ? <FinisBookplate {...props} /> : null;
+  if (!props.open) return null;
+  const verify = props.origin === "coreading" && Boolean(props.bookId);
+  return (
+    <CheckedBookplate
+      key={JSON.stringify([
+        props.bookId,
+        props.bookTitle,
+        props.author,
+        props.origin,
+        props.finished,
+        props.coReadingBookId,
+        props.coReadingScope,
+      ])}
+      {...props}
+      verify={verify}
+    />
+  );
 }
 
-function FinisBookplate(props: FinisBookplateModalProps) {
-  const { bookTitle, author, durationSeconds = 0, completedAt, reflection = "" } = props;
+function CheckedBookplate(props: FinisBookplateModalProps & { verify: boolean }) {
+  const access = useVerifiedCoReadingScope({
+    enabled: props.verify,
+    ...(props.bookId ? { bookId: props.bookId } : {}),
+    ...(props.coReadingBookId ? { bookKey: props.coReadingBookId } : {}),
+    ...(props.coReadingSlug ? { bookSlug: props.coReadingSlug } : {}),
+    ...(props.coReadingScope ? { bookScope: props.coReadingScope } : {}),
+    requireCoReading: props.origin === "coreading",
+  });
+  if (props.verify && (!access || access === "denied")) {
+    return (
+      <WarmDialog open onClose={props.onClose} title="藏书票">
+        <p role="status">{access === "denied" ? bookplateUnavailable : "正在检查书目…"}</p>
+      </WarmDialog>
+    );
+  }
+  return (
+    <ReadyBookplate
+      {...props}
+      {...(access && access !== "local" && access !== "denied" ? { scope: access } : {})}
+    />
+  );
+}
+
+type BookplateStudioTab = "style" | "content" | "reflection";
+
+function ReadyBookplate(props: FinisBookplateModalProps & { scope?: ShareScope }) {
+  const {
+    bookId,
+    bookTitle,
+    author,
+    stableIdentity,
+    format,
+    origin = "local",
+    finished = true,
+  } = props;
+  const readerDisplayName = useContext(ReaderDisplayName);
+  const cleanReader = excerptDisplayName(readerDisplayName);
   const [theme, setTheme] = useState(initialCardPaper);
-  const paths = useMemo(() => bookplatePaths(theme), [theme]);
-  const [lines, setLines] = useState<BookplateLine[]>([]);
-  const date = (completedAt ? new Date(completedAt) : new Date()).toLocaleDateString("zh-CN");
-  const footer = `${bookplateDuration(durationSeconds)} · ${date}`;
+  const [tab, setTab] = useState<BookplateStudioTab>("style");
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const [coverStyle, setCoverStyle] = useState<"real" | "typographic">("real");
+  const [includeDuration, setIncludeDuration] = useState(true);
+  const [includeDate, setIncludeDate] = useState(finished);
+  const [includeReader, setIncludeReader] = useState(false);
+  const [reflection, setReflection] = useState("");
+  const [journeyDuration, setJourneyDuration] = useState<number | null>(null);
+  const [customDate, setCustomDate] = useState<string>(() =>
+    formatExcerptDate(props.completedAt ?? ""),
+  );
+
+  // Load authoritative cumulative reading duration & true completion date from BookJourneySummary.
+  useEffect(() => {
+    if (!bookId) return;
+    let active = true;
+    void getClientPort()
+      .getBookJourney(bookId)
+      .then((journey) => {
+        if (!active) return;
+        setJourneyDuration(Math.max(0, journey.totalCreditedSeconds ?? 0));
+        const storedDate = formatExcerptDate(journey.completedAt ?? "");
+        if (storedDate) {
+          setCustomDate((prev) => prev || storedDate);
+          setIncludeDate(true);
+        }
+      })
+      .catch(() => {
+        if (active) setJourneyDuration(0);
+      });
+    return () => {
+      active = false;
+    };
+  }, [bookId]);
+
+  const { coverImage } = useExportCover(bookId, "bookplate", Boolean(bookId));
+  const memoSource = safeExcerptText(props.bookMemo ?? props.reflection);
+  const cleanReflection = safeExcerptText(reflection);
+  const clampedReflection = useMemo(
+    () => clampBookplateReflection(cleanReflection),
+    [cleanReflection],
+  );
+  const effectiveDuration = bookId
+    ? (journeyDuration ?? 0)
+    : Math.max(0, props.durationSeconds ?? 0);
+  const effectiveDate = customDate || formatExcerptDate(props.completedAt ?? "");
+  const effectiveCoverStyle: "real" | "typographic" =
+    coverImage && coverStyle === "real" ? "real" : "typographic";
+
   const draw = useCallback(
     (canvas: HTMLCanvasElement, serif: string) => {
-      canvas.width = 1080;
-      canvas.height = 1440;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("canvas-context");
-      ctx.fillStyle = theme.bg;
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.lineJoin = "round";
-      for (const { d, fill, stroke, strokeWidth } of paths) {
-        const path = new Path2D(d);
-        if (stroke !== undefined) {
-          ctx.strokeStyle = stroke;
-          ctx.lineWidth = strokeWidth;
-          ctx.stroke(path);
-        } else {
-          ctx.fillStyle = fill;
-          ctx.fill(path);
-        }
-      }
-      // Measure only after the export fonts load. SVG uses the very same baselines and breaks.
-      const measured = bookplateLines(ctx, serif, bookTitle, author, reflection, footer);
-      ctx.textAlign = "center";
-      for (const line of measured) {
-        ctx.font = line.font;
-        ctx.fillStyle = theme[line.ink];
-        ctx.fillText(line.text, 540, line.y);
-      }
-      setLines(measured);
+      const fonts = resolveCardFontStacks(serif);
+      drawBookplateB1(
+        canvas,
+        {
+          title: bookTitle,
+          author,
+          ...(stableIdentity ? { stableIdentity } : {}),
+          ...(format ? { format } : {}),
+          kind: origin === "coreading" ? "coreading" : "local",
+          paper: theme.key,
+          finished,
+          coverStyle: effectiveCoverStyle,
+          coverImage,
+          reflection: clampedReflection.text,
+          includeDuration: includeDuration && effectiveDuration > 0,
+          durationSeconds: effectiveDuration,
+          includeDate: includeDate && Boolean(effectiveDate),
+          dateLabel: effectiveDate || null,
+          includeReader: includeReader && Boolean(cleanReader),
+          readerDisplayName: cleanReader || null,
+        },
+        fonts,
+      );
       return null;
     },
-    [theme, paths, bookTitle, author, reflection, footer],
+    [
+      bookTitle,
+      author,
+      stableIdentity,
+      format,
+      origin,
+      theme.key,
+      finished,
+      effectiveCoverStyle,
+      coverImage,
+      clampedReflection.text,
+      includeDuration,
+      effectiveDuration,
+      includeDate,
+      effectiveDate,
+      includeReader,
+      cleanReader,
+    ],
   );
-  const { actions, busy, close } = useCardPng(
-    "finis",
-    props,
-    draw,
-    [bookTitle, author, reflection, footer].join(""),
+
+  const fontSample = [bookTitle, author, clampedReflection.text, cleanReader, effectiveDate].join(
+    "",
   );
+  const { actions, busy, close, png } = useCardPng("finis", props, draw, fontSample, props.scope);
+  const previewSrc = png ? `data:image/png;base64,${png.base64}` : null;
+  const reflectionId = useId();
+  const dateId = useId();
+  const chipClass = "ps-choice w-full justify-start min-h-[44px] disabled:cursor-wait";
+  const tabList: readonly [BookplateStudioTab, string][] = [
+    ["style", "样式"],
+    ["content", "内容"],
+    ["reflection", cleanReflection ? "读后感 · 已填" : "读后感"],
+  ];
+
   return (
-    <WarmDialog
-      open
-      onClose={close}
-      title="读完藏书票"
-      subtitle="竖版 3:4 · 1080 × 1440"
-      widthClass="w-[min(460px,calc(100vw-24px))]"
-    >
-      <div className="flex flex-col gap-4">
-        <svg
-          role="img"
-          aria-label={lines.map((line) => line.text).join(" ") || bookTitle}
-          viewBox="0 0 1080 1440"
-          className="reader-bookplate mx-auto block aspect-[3/4] w-full max-w-[clamp(260px,46dvh,336px)] rounded-[5px]"
-          style={{ backgroundColor: theme.bg }}
-        >
-          {paths.map(({ d, fill, stroke, strokeWidth }) => (
-            <path
-              key={d}
-              d={d}
-              fill={fill ?? "none"}
-              stroke={stroke}
-              strokeWidth={strokeWidth}
-              strokeLinejoin="round"
-            />
-          ))}
-          {lines.map((line, index) => (
-            <text
-              key={index}
-              x={540}
-              y={line.y}
-              textAnchor="middle"
-              fill={theme[line.ink]}
-              style={{ font: line.font, whiteSpace: "pre" }}
+    <>
+      <WarmDialog
+        open
+        onClose={close}
+        title={finished ? "读完藏书票" : "藏书票"}
+        subtitle="竖版 3:4 · 1080 × 1440"
+        fullHeightMobile
+        widthClass="w-[min(980px,calc(100vw-32px))]"
+        footer={actions}
+      >
+        <div className="ps-share-studio-body">
+          <div className="ps-share-studio-stage">
+            {previewSrc ? (
+              <>
+                <button
+                  type="button"
+                  aria-label="全屏查看藏书票"
+                  onClick={() => setZoomOpen(true)}
+                  className="block w-full cursor-zoom-in border-0 bg-transparent p-0"
+                >
+                  <img
+                    className="reader-bookplate mx-auto"
+                    src={previewSrc}
+                    alt={`${bookTitle} 藏书票`}
+                  />
+                </button>
+                <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
+                  点按图片可全屏查看
+                </span>
+              </>
+            ) : (
+              <div className="flex min-h-[240px] items-center justify-center text-[13px] text-[var(--ink-muted)]">
+                正在生成藏书票…
+              </div>
+            )}
+          </div>
+
+          <div className="flex min-w-0 flex-col gap-4 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-primary)]">
+            <CardPaperSelector theme={theme} onChange={setTheme} busy={busy} />
+
+            <div className="lg:hidden">
+              <SegmentTrack
+                role="tablist"
+                aria-label="藏书票编辑分区"
+                count={tabList.length}
+                index={tabList.findIndex(([key]) => key === tab)}
+              >
+                {tabList.map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === key}
+                    className="ps-choice min-h-[44px] whitespace-nowrap"
+                    onClick={() => setTab(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </SegmentTrack>
+            </div>
+
+            {/* Section 1: Cover Style */}
+            <section
+              aria-label="封面样式"
+              className={
+                tab === "style" ? "flex flex-col gap-2.5" : "hidden lg:flex lg:flex-col lg:gap-2.5"
+              }
             >
-              {line.text}
-            </text>
-          ))}
-        </svg>
-        <CardPaperSelector theme={theme} onChange={setTheme} busy={busy} />
-        {actions}
-      </div>
-    </WarmDialog>
+              <span className="text-[12px] text-[var(--ink-muted)]">封面样式</span>
+              {coverImage ? (
+                <SegmentTrack
+                  role="group"
+                  aria-label="封面样式"
+                  count={2}
+                  index={coverStyle === "real" ? 0 : 1}
+                >
+                  {(
+                    [
+                      ["real", "原书封面"],
+                      ["typographic", "排版封面"],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className="ps-choice min-h-[44px] whitespace-nowrap disabled:cursor-wait"
+                      disabled={busy}
+                      aria-pressed={coverStyle === value}
+                      onClick={() => setCoverStyle(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </SegmentTrack>
+              ) : (
+                <p className="m-0 rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
+                  此书暂无可导出的原书封面，已自动使用精装排版封面。
+                </p>
+              )}
+            </section>
+
+            {/* Section 2: Ledger metadata toggles */}
+            <section
+              aria-label="显示内容"
+              className={
+                tab === "content"
+                  ? "flex flex-col gap-3 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+                  : "hidden lg:flex lg:flex-col lg:gap-3 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+              }
+            >
+              <span className="hidden text-[12px] text-[var(--ink-muted)] lg:block">显示内容</span>
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label="藏书票显示项">
+                <button
+                  type="button"
+                  className={chipClass}
+                  data-local=""
+                  disabled={busy || effectiveDuration <= 0}
+                  aria-pressed={includeDuration && effectiveDuration > 0}
+                  onClick={() => setIncludeDuration(!includeDuration)}
+                >
+                  <Icon
+                    name={includeDuration && effectiveDuration > 0 ? "check" : "square"}
+                    size={14}
+                  />
+                  阅读时长
+                </button>
+                <button
+                  type="button"
+                  className={chipClass}
+                  data-local=""
+                  disabled={busy}
+                  aria-pressed={includeDate}
+                  onClick={() => setIncludeDate(!includeDate)}
+                >
+                  <Icon name={includeDate ? "check" : "square"} size={14} />
+                  {finished ? "完读日期" : "日期"}
+                </button>
+                {cleanReader && (
+                  <button
+                    type="button"
+                    className={chipClass}
+                    data-local=""
+                    disabled={busy}
+                    aria-pressed={includeReader}
+                    onClick={() => setIncludeReader(!includeReader)}
+                  >
+                    <Icon name={includeReader ? "check" : "square"} size={14} />
+                    读者署名
+                  </button>
+                )}
+              </div>
+              {includeDate && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <label htmlFor={dateId} className="text-[12.5px] text-[var(--ink-secondary)]">
+                      {finished ? "完读日期" : "记录日期"}
+                    </label>
+                    <input
+                      id={dateId}
+                      type="date"
+                      disabled={busy}
+                      value={effectiveDate}
+                      onChange={(e) => setCustomDate(formatExcerptDate(e.target.value))}
+                      className="min-h-[44px] rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[14px] text-[var(--ink-primary)]"
+                    />
+                  </div>
+                  {!effectiveDate && (
+                    <p className="m-0 text-[12px] text-[var(--ink-muted)]">
+                      暂无记录日期，请选择实际日期后显示在藏书票上。
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
+
+            {/* Section 3: Editable Reflection */}
+            <section
+              aria-label="读后感"
+              className={
+                tab === "reflection"
+                  ? "flex flex-col gap-2 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+                  : "hidden lg:flex lg:flex-col lg:gap-2 lg:border-t lg:border-[var(--border-hair)] lg:pt-3.5"
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor={reflectionId} className="text-[12px] text-[var(--ink-muted)]">
+                  读后感（选填，仅用于本次出图）
+                </label>
+                <div className="flex items-center gap-3">
+                  {memoSource && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setReflection(clampBookplateReflection(memoSource).text)}
+                      className="min-h-[44px] cursor-pointer border-0 bg-transparent px-1 text-[12.5px] font-medium text-[var(--accent-vermilion-ink)] underline-offset-4 hover:underline"
+                    >
+                      从本书备注导入
+                    </button>
+                  )}
+                  <span className="ps-tabular text-[12px] text-[var(--ink-muted)]">
+                    {Array.from(reflection).length} / {BOOKPLATE_REFLECTION_MAX_CHARS}
+                  </span>
+                </div>
+              </div>
+              <textarea
+                id={reflectionId}
+                rows={3}
+                maxLength={BOOKPLATE_REFLECTION_MAX_CHARS}
+                className="block min-h-[88px] w-full resize-y rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 py-2.5 text-[16px] leading-relaxed text-[var(--ink-primary)] lg:text-[14px]"
+                disabled={busy}
+                placeholder="写几句读完这本书的感受…"
+                value={reflection}
+                onChange={(e) => setReflection(e.target.value)}
+              />
+              {reflection.trim() && !cleanReflection && (
+                <p role="status" className="m-0 text-[12px] text-[var(--accent-vermilion-ink)]">
+                  黑幕内容不会写入图片
+                </p>
+              )}
+            </section>
+          </div>
+        </div>
+      </WarmDialog>
+      {zoomOpen && previewSrc && (
+        <ImageLightbox
+          src={previewSrc}
+          alt={`${bookTitle} 藏书票`}
+          onClose={() => setZoomOpen(false)}
+        />
+      )}
+    </>
   );
 }
 

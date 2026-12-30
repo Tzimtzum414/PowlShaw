@@ -7,6 +7,7 @@ import {
   normalizeCustomMarkColor,
 } from "../../../packages/contracts/src/mobile/extra-dim.ts";
 import { localMarkHex } from "../../../packages/reader-core/src/local-marks.ts";
+import { SHARE_CARD_PALETTES } from "../../../packages/reader-core/src/share-card-theme.ts";
 import postcss from "postcss";
 import culori from "culori/require";
 import {
@@ -1036,6 +1037,24 @@ export async function verifyTokensContrast() {
     checkContrast(label, actual, min);
   };
 
+  for (const paper of ["washi", "vermilion", "inkstone", "celadon"]) {
+    const palette = SHARE_CARD_PALETTES[paper];
+    for (const bg of ["cardBg", "noteBg"]) {
+      for (const ink of ["inkPrimary", "inkSecondary", "inkMuted", "accentInk"]) {
+        runContrast(
+          `[share card ${paper}] ${ink} on ${bg}`,
+          wcagContrast(palette[ink], palette[bg]),
+          4.5,
+        );
+      }
+    }
+    runContrast(
+      `[share card ${paper}] accent on cardBg`,
+      wcagContrast(palette.accent, palette.cardBg),
+      3,
+    );
+  }
+
   const rules = readRules(tokensCss, issues);
   const mobile = {
     reading: mobileCategory("reading", 120, issues),
@@ -1695,18 +1714,18 @@ export async function verifyTokensContrast() {
   );
   const totalAssertions = legacyAssertions + v3.assertions;
   if (
-    contrastChecks - webMarkChecks < 1142 ||
+    contrastChecks - webMarkChecks < 1178 ||
     webMarkChecks !== 720 ||
     mobileGroups !== 404 ||
     matrixAssertions !== 1732 ||
     running.assertions !== 20 ||
     mobile.paletteChecks !== 30 ||
-    totalContrast < 2670 ||
-    legacyAssertions < 2924
+    totalContrast < 2706 ||
+    legacyAssertions < 2960
   ) {
     issues.push("[contrast] incomplete web or mobile coverage");
   }
-  if (!(v3.readingPalettes === 40 && v3.assertions >= 1264 && totalAssertions >= 4188)) {
+  if (!(v3.readingPalettes === 40 && v3.assertions >= 1264 && totalAssertions >= 4224)) {
     issues.push(
       `[contrast] incomplete V3 coverage: ${v3.readingPalettes} reading palettes, ${v3.assertions} V3 assertions, ${totalAssertions} total assertions`,
     );

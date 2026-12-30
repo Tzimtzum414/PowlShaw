@@ -21,7 +21,7 @@ import { ArictiaButton } from "@/components/primitives/ArictiaButton";
 import { Icon, PaperDialog, StatusNotice } from "@/components/primitives";
 import { formatSiteCopy } from "@/config/site-copy";
 import { useAppearanceState } from "@/lib/ui/appearance";
-import { useExtraCopy, useSiteCopy } from "@/lib/ui/site-copy-context";
+import { useExtraCopy } from "@/lib/ui/site-copy-context";
 import {
   canvasToPngBlob,
   EXCERPT_CARD_PALETTES,
@@ -56,7 +56,8 @@ const getIsCoarseServer = () => false;
 export interface ExcerptShareSeed {
   readonly quoteText: string;
   readonly privateNote?: boolean;
-  readonly bookSlug?: string;
+  /** null means a cached reading URL could not be validated. */
+  readonly bookSlug?: string | null;
   readonly noteText?: string | null;
   readonly noteAuthor?: string | null;
   readonly sourceTitle: string;
@@ -133,6 +134,7 @@ function CheckedExcerpt({ seed, onClose }: { seed: ExcerptShareSeed; onClose: ()
   const pending = seed.bookSlug && checked?.seed !== seed;
   if (
     !safeExcerptText(seed.quoteText) ||
+    seed.bookSlug === null ||
     pending ||
     (seed.bookSlug && !checked?.ok) ||
     (seed.privateNote && (!loggedIn || scope !== owner.scope || !owner.loggedIn))
@@ -190,7 +192,6 @@ function ExcerptEditor({
     return () => request.abort();
   }, [loggedIn]);
   const p5 = useExtraCopy("p5").reading;
-  const brandLabel = useSiteCopy().prologue.brandLatin;
   const mobileAppCopy = useExtraCopy("mobileApp");
   const readingPaperCopy = useExtraCopy("readingPaper");
   const { readingFont } = useAppearanceState();
@@ -246,55 +247,56 @@ function ExcerptEditor({
 
   const [consent, setConsent] = useState(false);
   const [thought, setThought] = useState("");
-  const hasNote = !!safeExcerptText(seed.noteText);
+  const peerNote = safeExcerptText(seed.noteText);
+  const hasNote = !!peerNote;
   const attach = hasNote && (seed.privateNote ? consent : options.includeNote);
   const idea = safeExcerptText(thought);
-  const noteText = [
-    attach ? seed.noteText : null,
-    idea && attach ? p5.shareCardThoughtLabel + " · " + idea : idea,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
   const noteAuthor = attach ? excerptDisplayName(seed.noteAuthor) : "";
-  const noteLabel = attach
-    ? p5.shareCardNoteTag + (noteAuthor ? " · @" + noteAuthor : "")
-    : p5.shareCardThoughtLabel;
   const hasChapter = Boolean(seed.chapterTitle?.trim());
   const hasPublicUrl = Boolean(
     seed.sourceKind === "work" && seed.publicUrlLabel && seed.publicUrlLabel.trim().length > 0,
   );
   const clamped = clampExcerptText(seed.quoteText, seed.sourceKind);
   const customFontId = extractCustomFontId(readingFont);
-  const payload: ExcerptCardInput = useMemo(
-    () => ({
+  const payload: ExcerptCardInput = useMemo(() => {
+    const noteEntries = [];
+    if (attach) {
+      noteEntries.push({ text: peerNote, attribution: noteAuthor || p5.shareCardNoteTag });
+    }
+    if (idea) {
+      noteEntries.push({
+        text: idea,
+        attribution:
+          options.includeReader && readerDisplayName ? readerDisplayName : p5.shareCardThoughtLabel,
+      });
+    }
+    return {
       ...seed,
       ...options,
-      brandLabel: seed.brandLabel ?? brandLabel,
-      noteText,
-      noteAuthor,
-      noteLabel,
+      noteEntries,
       style,
       readingFont,
       readerDisplayName,
       includeReader: !!readerDisplayName && options.includeReader,
-      includeNote: !!noteText,
+      includeNote: noteEntries.length > 0,
       includeChapter: hasChapter && options.includeChapter,
       includePublicUrl: hasPublicUrl && options.includePublicUrl,
-    }),
-    [
-      seed,
-      brandLabel,
-      options,
-      style,
-      readingFont,
-      readerDisplayName,
-      noteText,
-      noteAuthor,
-      noteLabel,
-      hasChapter,
-      hasPublicUrl,
-    ],
-  );
+    };
+  }, [
+    seed,
+    attach,
+    peerNote,
+    idea,
+    p5.shareCardNoteTag,
+    p5.shareCardThoughtLabel,
+    options,
+    style,
+    readingFont,
+    readerDisplayName,
+    noteAuthor,
+    hasChapter,
+    hasPublicUrl,
+  ]);
   const renderKey = JSON.stringify(payload);
   const previewUrl = previewState?.key === renderKey ? previewState.url : null;
   const previewReady = Boolean(previewUrl);
@@ -581,7 +583,7 @@ function ExcerptEditor({
     .slice(0, 3)
     .join(" · ");
   const toggle =
-    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 text-[var(--ink-secondary)] underline-offset-[6px] hover:text-[var(--ink-primary)] aria-pressed:text-[var(--accent-vermilion-ink)] aria-pressed:underline disabled:cursor-wait";
+    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 px-3 text-[var(--ink-secondary)] underline-offset-[6px] hover:text-[var(--ink-primary)] aria-pressed:text-[var(--accent-vermilion-ink)] aria-pressed:underline disabled:cursor-wait";
   const action =
     "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-none border border-[var(--border-control)] text-[14px] font-medium disabled:cursor-wait";
   const title = options.includeSource ? seed.sourceTitle : p5.shareCardDialogTitle;
@@ -617,8 +619,8 @@ function ExcerptEditor({
         </div>
       }
     >
-      <div className="flex max-h-[max(320px,calc(100dvh-240px))] min-w-0 flex-col gap-3 lg:grid lg:h-[min(58dvh,520px)] lg:grid-cols-[minmax(0,1fr)_minmax(0,38%)] lg:items-center lg:gap-6">
-        <div className="min-h-24 min-w-0 overflow-y-auto overscroll-contain border border-[var(--border-hair)] bg-[var(--bg-whisper)] lg:max-h-full">
+      <div className="flex min-w-0 flex-col gap-4 lg:grid lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] lg:items-start lg:gap-6">
+        <div className="min-h-24 min-w-0 border border-[var(--border-hair)] bg-[var(--bg-whisper)]">
           <canvas
             ref={canvasRef}
             role="img"
@@ -630,7 +632,7 @@ function ExcerptEditor({
             <img src={previewUrl} alt={title} className="block h-auto w-full select-none" />
           )}
         </div>
-        <div className="min-w-0 shrink-0 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-primary)] lg:max-h-full lg:overflow-y-auto lg:overscroll-contain">
+        <div className="min-w-0 font-[family-name:var(--font-ui)] text-[13px] font-medium text-[var(--ink-primary)]">
           <div
             className="grid grid-cols-4 gap-1.5"
             role="group"
@@ -642,7 +644,7 @@ function ExcerptEditor({
                 <button
                   key={opt.id}
                   type="button"
-                  className="min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] aria-pressed:underline aria-pressed:underline-offset-4 disabled:cursor-wait"
+                  className="min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-control)] px-2.5 py-2 aria-pressed:border-[var(--accent-vermilion)] aria-pressed:ring-1 aria-pressed:ring-[var(--accent-vermilion)] aria-pressed:underline aria-pressed:underline-offset-4 disabled:cursor-wait"
                   style={{ backgroundColor: palette.cardBg, color: palette.inkPrimary }}
                   disabled={exporting}
                   aria-pressed={style === opt.id}
@@ -669,9 +671,9 @@ function ExcerptEditor({
                 className="shrink-0 text-[var(--ink-muted)] group-open:rotate-180"
               />
             </summary>
-            <div className="max-h-[max(180px,calc(100dvh-480px))] overflow-y-auto overscroll-contain lg:max-h-none lg:overflow-visible">
+            <div className="min-w-0">
               <div
-                className="flex items-center gap-4 border-b border-[var(--border-hair)]"
+                className="flex flex-wrap items-center gap-x-2 border-b border-[var(--border-hair)]"
                 role="group"
                 aria-label={p5.shareCardFontLabel}
               >
@@ -688,14 +690,14 @@ function ExcerptEditor({
                   </button>
                 ))}
                 <span
-                  className="truncate text-[12px] text-[var(--ink-muted)]"
+                  className="w-full px-3 pb-2 text-[12px] leading-relaxed text-[var(--ink-muted)] [overflow-wrap:anywhere]"
                   title={activeReadingFontLabel}
                 >
                   {activeReadingFontLabel}
                 </span>
               </div>
               <div
-                className="flex flex-wrap items-center gap-x-3 py-1"
+                className="flex flex-wrap items-center gap-2 py-2"
                 role="group"
                 aria-label={p5.shareCardOptionsLabel}
               >
@@ -718,7 +720,7 @@ function ExcerptEditor({
                     </button>
                   );
                   return isPrivate ? (
-                    <div key={key} className="flex w-full items-center gap-3">
+                    <div key={key} className="flex w-full flex-wrap items-center gap-x-2">
                       {button}
                       <span
                         id={privacyId}

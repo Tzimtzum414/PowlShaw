@@ -661,19 +661,21 @@
 .ps-space-masthead {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(50px, 1fr) clamp(132px, 46%, 280px) minmax(88px, 1fr);
+  grid-template-columns: minmax(48px, 1fr) auto minmax(88px, 1fr);
+  gap: 8px;
   min-height: 56px;
   border-bottom: 1px solid var(--border-hair);
 }
 .ps-space-masthead > .ps-segment {
-  --ps-choice-inset: 1px;
+  --ps-choice-inset: 2px;
+  --ps-choice-clearance: 6px;
 }
 .ps-space-masthead .ps-choice:focus-visible {
   outline-offset: 0;
 }
 .ps-space-masthead [role="radio"] {
-  padding-inline: 0;
-  font: 500 clamp(13px, 3.9cqi, 16px)/1.4 var(--font-ui);
+  padding-inline: var(--ps-choice-pad-x);
+  font: 500 clamp(13px, 3.6cqi, 15px)/1.4 var(--font-ui);
 }
 .ps-space .ps-space-control {
   border-radius: 5px;
@@ -689,17 +691,14 @@
   width: 44px;
   padding-inline: 0;
 }
-@container ps-space (max-width: 310px) {
+@container ps-space (max-width: 356px) {
   .ps-space-masthead {
-    grid-template-columns: 1fr 132px 88px;
+    grid-template-columns: 1fr auto;
+    row-gap: 4px;
+    padding-bottom: 6px;
   }
   .ps-space-masthead h1 {
     font-size: 21px;
-  }
-}
-@container ps-space (width < max(272px, 17em)) {
-  .ps-space-masthead {
-    grid-template-columns: 1fr auto;
   }
   .ps-space-masthead > .ps-segment {
     grid-column: 1 / -1;
@@ -979,8 +978,8 @@
 
 /* Salon */
 .ps-salon-sections .ps-choice {
-  padding-inline: 8px;
-  font: 500 16px/1.4 var(--font-display-serif);
+  padding-inline: var(--ps-choice-pad-x, 12px);
+  font: 500 15px/1.4 var(--font-display-serif);
 }
 .ps-salon-toolbar {
   display: flex;
@@ -1584,15 +1583,13 @@
   margin-inline-start: auto;
 }
 .ps-ask-sections .ps-choice {
-  padding-inline: 6px;
+  padding-inline: var(--ps-choice-pad-x, 12px);
   font: 500 14px/1.5 var(--font-display-serif);
 }
 @container ps-space (max-width: 390px) {
   .ps-ask-toolbar .ps-ask-sections .ps-choice {
     font: 500 13px/1.5 var(--font-ui);
-  }
-  .ps-ask-toolbar > .ps-cta {
-    padding-inline: 9px;
+    padding-inline: var(--ps-choice-pad-x-compact, 10px);
   }
 }
 .ps-ask-list {

@@ -1089,10 +1089,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       sessionActiveSince.current === null ? 0 : Math.max(0, now - sessionActiveSince.current);
     setFinisMeta({
       durationSeconds: Math.floor((sessionElapsedMs.current + liveMs) / 1000),
-      completedAt: new Date().toISOString(),
+      completedAt: book.completedAt ?? (book.isFinished ? "" : ""),
     });
     open("finis");
-  }, [open]);
+  }, [open, book.completedAt, book.isFinished]);
   const isSelectionRevealed = useCallback(
     (value: Pick<PendingSelectionState, "paragraphIndex" | "spans">) => {
       const root = stage.current?.querySelector<HTMLElement>(".reader-track");
@@ -1937,15 +1937,24 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           <FinisBookplateModal
             open
             onClose={closePanel}
+            bookId={book.id}
             bookTitle={book.title}
             author={book.author}
+            stableIdentity={book.stableIdentity}
+            format={book.format}
+            origin={book.origin}
+            finished={book.isFinished}
+            {...(book.coReadingBookId ? { coReadingBookId: book.coReadingBookId } : {})}
+            {...(book.coReadingSlug ? { coReadingSlug: book.coReadingSlug } : {})}
+            {...(book.coReadingScope ? { coReadingScope: book.coReadingScope } : {})}
             {...(finisMeta
               ? {
                   durationSeconds: finisMeta.durationSeconds,
-                  completedAt: finisMeta.completedAt,
+                  ...(finisMeta.completedAt ? { completedAt: finisMeta.completedAt } : {}),
                 }
               : {})}
-            {...(book.bookMemo ? { reflection: book.bookMemo } : {})}
+            {...(book.completedAt ? { completedAt: book.completedAt } : {})}
+            {...(book.bookMemo ? { bookMemo: book.bookMemo } : {})}
             {...png}
           />
         ) : excerptSource?.deferred ? (
@@ -1956,6 +1965,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             open
             onClose={closePanel}
             {...readerExcerptProps(controls, panel.excerpt)}
+            brandKind={book.origin === "coreading" ? "coreading" : "local"}
             bookTitle={book.title}
             author={book.author}
             {...png}

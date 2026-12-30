@@ -488,6 +488,7 @@ export function ReadingBookClient({
                                 noteText: noteText || null,
                                 noteAuthor: item.displayName,
                                 sourceTitle: overview.book.title,
+                                bookSlug: overview.book.slug,
                                 sourceAuthor: overview.book.bookAuthor,
                                 chapterTitle: item.chapterTitle?.trim() ? chapterLabel : null,
                                 sourceKind: "reading_book",

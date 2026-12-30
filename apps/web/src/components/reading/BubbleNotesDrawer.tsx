@@ -715,7 +715,7 @@ export function BubbleNotesDrawer({
               aria-controls="ps-notes-panel-quote"
               onClick={() => switchTab("quote")}
               onKeyDown={handleModeTabKeyDown}
-              className={`relative -mb-px inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 border-0 border-b-2 bg-transparent px-0.5 transition-colors duration-[140ms] max-sm:min-h-[44px] ${
+              className={`relative -mb-px inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 border-0 border-b-2 bg-transparent px-2 transition-colors duration-[140ms] ${
                 effectiveComposeMode === "quote"
                   ? "border-[var(--accent-vermilion)] text-[var(--accent-vermilion-ink)]"
                   : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
@@ -737,7 +737,7 @@ export function BubbleNotesDrawer({
               aria-controls="ps-notes-panel-chapter"
               onClick={() => switchTab("chapter_note")}
               onKeyDown={handleModeTabKeyDown}
-              className={`relative -mb-px inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 border-0 border-b-2 bg-transparent px-0.5 transition-colors duration-[140ms] max-sm:min-h-[44px] ${
+              className={`relative -mb-px inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 border-0 border-b-2 bg-transparent px-2 transition-colors duration-[140ms] ${
                 effectiveComposeMode === "chapter_note"
                   ? "border-[var(--accent-vermilion)] text-[var(--accent-vermilion-ink)]"
                   : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"

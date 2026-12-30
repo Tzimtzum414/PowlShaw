@@ -359,6 +359,14 @@ impl State {
         self.share_fence().invalidate()
     }
 
+    pub(crate) fn recheck_png(&self, args: &Value, filename: &str, generation: u64) -> Result<()> {
+        self.local(|client| {
+            ensure!(generation == self.share_fence().current(), "PNG expired");
+            client.prepare_png(args, filename, generation)?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn run_media(
         &self,
         name: &str,

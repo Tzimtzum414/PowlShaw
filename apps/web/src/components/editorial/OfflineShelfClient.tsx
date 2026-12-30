@@ -33,6 +33,11 @@ function subscribeOfflineSettings(onStoreChange: () => void): () => void {
 
 const getAutoCacheServer = () => true;
 
+// Match the book or chapter path and the server's isReadingSlug constraint.
+function offlineBookSlug(href: string): string | null {
+  return /^\/reading\/([a-z0-9-]{2,80})(?:\/\d+)?\/?(?:[?#].*)?$/.exec(href)?.[1] ?? null;
+}
+
 function formatCachedDate(timestamp: number): string {
   try {
     return new Intl.DateTimeFormat("zh-CN", {
@@ -151,6 +156,7 @@ export function OfflineShelfClient({
         sourceAuthor: activeEntry.authorLabel ?? "",
         chapterTitle: activeEntry.subtitle ?? null,
         sourceKind: activeEntry.kind === "reading" ? "reading_book" : "work",
+        ...(activeEntry.kind === "reading" ? { bookSlug: offlineBookSlug(activeEntry.href) } : {}),
         publicUrlLabel: safePublicUrl,
         dateLabel: excerptDate(),
       });

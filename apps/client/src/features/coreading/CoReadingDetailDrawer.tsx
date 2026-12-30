@@ -337,7 +337,7 @@ function BookDetail({
             if (!event.repeat) cancelWithdrawal();
           }}
         >
-          <div className="border-b border-[var(--border-hair)]">
+          <div className="ps-no-scrollbar overflow-x-auto border-b border-[var(--border-hair)]">
             <SlidingSegmentedControl
               ariaLabel="共读详情"
               variant="flat"

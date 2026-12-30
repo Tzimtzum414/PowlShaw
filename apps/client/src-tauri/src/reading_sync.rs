@@ -264,7 +264,7 @@ pub(crate) fn save_account(
     if moved || input["completedChapterKey"].is_string() {
         put_position(p, &b, &local, &far, now)?;
         if let Some(k) = input["completedChapterKey"].as_str() {
-            p.complete(key, k, true)?;
+            p.complete_chapter(key, k)?;
         }
         let completed=p.db.prepare(
             "SELECT s.ordinal+1 FROM chapter_completions c JOIN spine_items s ON s.book_id=c.book_id
@@ -1052,6 +1052,7 @@ mod tests {
     fn fixture() -> Result<(TempDir, Partition, Book)> {
         let dir = tempdir()?;
         let p = Partition::open(dir.path(), "acct:alice")?;
+        crate::commands::prepare(&p)?;
         p.db.execute_batch("INSERT INTO local_books(id,remote_ref,source_kind,stable_identity,title,format,content_revision,created_at,slug,enrolled)
             VALUES('local','ref','reading_book','reading:book','Test','COREADING',7,1000,'book',1);
             INSERT INTO spine_items(id,book_id,ordinal,kind,href,stable_chapter_key,fts_rowid,title,paragraphs_json)

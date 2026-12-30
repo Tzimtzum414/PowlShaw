@@ -33,7 +33,7 @@ html:has(.ps-reader-root) {
   margin-right: auto;
   font-size: 16px;
 }
-.reader-type-pinned header .reader-action {
+.reader-type-pinned header .reader-action:not(.reader-scope) {
   padding-inline: 4px;
 }
 .reader-stage {
@@ -578,6 +578,8 @@ html:has(.ps-reader-root) {
 }
 .reader-tab {
   flex: 1;
+  padding-inline: 8px;
+  white-space: nowrap;
   border-bottom: 2px solid transparent;
   color: var(--ink-secondary);
 }
@@ -1130,12 +1132,14 @@ html:has(.ps-reader-root) {
 }
 .reader-action.reader-choice {
   flex: 1 0 max-content;
-  padding-inline: 6px;
+  padding-inline: var(--ps-choice-pad-x, 12px);
   white-space: nowrap;
 }
 .reader-action.reader-scope {
   flex-shrink: 0;
-  padding-inline: 10px;
+  gap: var(--ps-choice-gap, 6px);
+  padding-inline: var(--ps-choice-pad-x, 12px);
+  white-space: nowrap;
 }
 .reader-drill,
 .reader-font-import {
@@ -1198,9 +1202,9 @@ html:has(.ps-reader-root) {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 4px;
   min-height: 44px;
-  padding: 2px;
+  padding: 4px 6px;
   border: 1px solid;
   border-radius: var(--ps-radius-control);
   font: 500 12px/1.35 var(--font-ui);
@@ -1364,10 +1368,7 @@ html:has(.ps-reader-root) {
     padding-block: 0;
   }
   .reader-quick-sheet .ps-drawer-heading > div {
-    gap: 2px;
-  }
-  .reader-quick-sheet .reader-scope {
-    padding-inline: 2px;
+    gap: 6px;
   }
   .reader-quick-sheet .reader-more-type {
     margin-top: 3px;
@@ -1496,8 +1497,9 @@ html:has(.ps-reader-root) {
 }
 .reader-font-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   min-height: 56px;
   padding-inline: 2px 0;
   border-bottom: 1px solid var(--border-hair);
@@ -1758,9 +1760,12 @@ html:has(.ps-reader-root) {
   .reader-chip,
   .reader-figure,
   .reader-field,
-  .reader-rest-setting select {
+  .reader-rest-setting select,
+  .reader-menu .reader-rest-setting select {
     min-width: 44px;
     min-height: 44px;
+    height: 44px;
+    line-height: 42px;
   }
 }
 

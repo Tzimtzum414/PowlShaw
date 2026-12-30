@@ -598,6 +598,37 @@ fn fonts_list_custom_reopens_all_five_imported_formats_after_restart() -> Result
 }
 
 #[test]
+fn export_cover_rejects_untrusted_overrides_and_invalid_requests() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let client = offline_client(temp.path())?;
+    let p = &client.personal;
+    p.db.execute_batch(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+         VALUES('b','local','b','B','TXT',0);
+         INSERT INTO cover_variants VALUES('b',240,240,'covers/book.png');",
+    )?;
+    std::fs::write(
+        p.dir.join("covers/book.png"),
+        include_bytes!("../icons/32x32.png"),
+    )?;
+    let asset = client.export_cover("b", &json!("excerpt"))?;
+    assert_eq!(asset["mime"], "image/png");
+    assert_eq!(asset["width"], 32);
+    assert_eq!(client.export_cover("b", &json!("bookplate"))?, asset);
+    assert!(client.export_cover("absent", &json!("excerpt")).is_err());
+    assert!(client.export_cover("b", &json!("other")).is_err());
+    for url in [
+        "data:image/svg+xml;base64,PHN2Zy8+",
+        "data:image/png;base64,PHN2Zy8+",
+        "https://example.org/img.png",
+    ] {
+        crate::commands::set(p, "cover:b", &json!(url))?;
+        assert!(client.export_cover("b", &json!("excerpt")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn shelf_rolls_back_only_new_covers() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut c = offline_client(temp.path())?;

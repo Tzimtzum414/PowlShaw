@@ -83,7 +83,7 @@ function WeightCapabilityControl({
           <button
             key={w}
             type="button"
-            className="reader-action reader-choice min-h-[40px] px-3 text-[13px]"
+            className="reader-action reader-choice min-h-[44px] text-[13px]"
             aria-pressed={nearest === w}
             onClick={() => onChange(w)}
           >

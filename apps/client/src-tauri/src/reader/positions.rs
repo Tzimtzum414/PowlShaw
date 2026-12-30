@@ -60,7 +60,7 @@ pub(super) fn save(p: &Partition, book: &str, input: &V) -> Result<()> {
     let tx = begin_save(&p.db)?;
     p.save_locator(book, &point, percent)?;
     if let Some(k) = input["completedChapterKey"].as_str() {
-        p.complete(book, k, true)?;
+        p.complete_chapter(book, k)?;
     }
     for (session, start, seconds) in intervals {
         p.record_session(&session, book, start, seconds)?;
@@ -270,6 +270,7 @@ mod tests {
 
     fn book(dir: &Path) -> Result<Partition> {
         let p = Partition::open(dir, "device")?;
+        crate::commands::prepare(&p)?;
         p.db.execute_batch(
             "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
              VALUES('b','local','b','Book','TXT',0);

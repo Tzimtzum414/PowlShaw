@@ -4,6 +4,7 @@ export const excerptDefaults = {
   includeDate: true,
   includeChapter: true,
   includeSource: true,
+  includeCover: false,
   includeNote: false,
   includePublicUrl: true,
   firstLineIndent: false,
@@ -76,15 +77,79 @@ export function excerptDisplayName(value?: string | null) {
     : "";
 }
 
-export function excerptDate(date = new Date()) {
+export function normalizeExcerptAuthor(value?: string | null): string {
+  const name = value?.trim() ?? "";
+  return /^(?:unknown|unknown\s+author|未知|未知作者|佚名|匿名|无名氏|anonymous|n\/a|null|undefined|-)$/iu.test(
+    name,
+  )
+    ? ""
+    : name;
+}
+
+export function excerptDate(date = new Date()): string {
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
-    .map((n) => String(n).padStart(2, "0"))
-    .join(".");
+    .map((n, i) => String(n).padStart(i === 0 ? 4 : 2, "0"))
+    .join("-");
+}
+
+export function formatExcerptDate(value?: string | null): string {
+  const label = value?.trim() ?? "";
+  const parts = /^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:T.+)?$/u.exec(label);
+  if (!parts) return "";
+  const year = Number(parts[1]),
+    month = Number(parts[2]),
+    day = Number(parts[3]);
+  const date = new Date(year, month - 1, day);
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+    ? excerptDate(date)
+    : "";
+}
+
+export function formatExcerptChapter(
+  chapterTitle?: string | null,
+  chapterNumber?: number | null,
+): string {
+  const title = chapterTitle?.trim() ?? "";
+  if (
+    !chapterNumber ||
+    !Number.isSafeInteger(chapterNumber) ||
+    chapterNumber < 1 ||
+    /^第\s*[\d０-９零〇一二三四五六七八九十百千万亿两壹贰叁肆伍陆柒捌玖拾佰仟]+\s*[章节回卷篇部]/u.test(
+      title,
+    )
+  )
+    return title;
+  return ["第 " + chapterNumber + " 章", title].filter(Boolean).join(" · ");
+}
+
+const brandNames = {
+  coreading: "共读",
+  library_work: "文库",
+  salon: "展厅",
+  essay: "随笔",
+  past: "时光机",
+  local: "",
+  unknown: "",
+} as const;
+export type ExcerptSourceBrandKind = keyof typeof brandNames;
+
+export function resolveExcerptBrandLabel(input: {
+  kind?: ExcerptSourceBrandKind;
+  explicitBrandLabel?: string | null;
+  includeSource?: boolean;
+  isBookplate?: boolean;
+}): string {
+  if (input.includeSource === false && !input.isBookplate) return "POWLSHAW";
+  const explicit = input.explicitBrandLabel?.trim();
+  if (explicit) return explicit;
+  const suffix = brandNames[input.kind ?? "unknown"] || (input.isBookplate ? "EX LIBRIS" : "");
+  return suffix ? "POWLSHAW · " + suffix : "POWLSHAW";
 }
 
 export function excerptMetadata(input: {
   sourceTitle: string;
-  sourceAuthor?: string | undefined;
+  sourceAuthor?: string | null | undefined;
+  chapterNumber?: number | null;
   chapterTitle?: string | null | undefined;
   readerDisplayName?: string | null | undefined;
   dateLabel?: string | null;
@@ -98,13 +163,17 @@ export function excerptMetadata(input: {
   const title = input.sourceTitle.trim();
   const source =
     (input.includeSource ?? true)
-      ? [title && `《${title}》`, input.sourceAuthor?.trim()].filter(Boolean).join(" · ")
+      ? [title && `《${title}》`, normalizeExcerptAuthor(input.sourceAuthor)]
+          .filter(Boolean)
+          .join(" · ")
       : "";
-  const chapter = input.includeChapter ? input.chapterTitle?.trim() || "" : "";
+  const chapter = input.includeChapter
+    ? formatExcerptChapter(input.chapterTitle, input.chapterNumber)
+    : "";
   const name = input.includeReader ? excerptDisplayName(input.readerDisplayName) : "";
   const date =
     (input.includeDate ?? input.includeMeta ?? true)
-      ? (input.dateLabel?.trim() || excerptDate()).replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$1.$2.$3")
+      ? formatExcerptDate(input.dateLabel) || excerptDate()
       : "";
   const signature = [name && "@" + name, date].filter(Boolean).join(" · ");
   return { source, chapter, signature };

@@ -15,6 +15,7 @@ import { EmptyPlate, Icon, SearchField, OfflineBanner } from "@/components/primi
 import { isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
 import type { BookRemoveConfirmPlan } from "./BookRemoveDialog";
+import type { FinisBookplateModalProps } from "@/reader/ExcerptAndLightbox";
 import type {
   BookJourneySummary,
   CoReadingDownloadProgress,
@@ -96,6 +97,9 @@ export interface BookshelfViewProps {
   readonly onOpenGlobalSearch: () => void;
   readonly onGoCoReading: () => void;
   readonly onGoByosRestore: () => void;
+  readonly onSavePng?: FinisBookplateModalProps["onSavePng"];
+  readonly onSharePng?: FinisBookplateModalProps["onSharePng"];
+  readonly onCopyPng?: FinisBookplateModalProps["onCopyPng"];
 }
 
 export function BookshelfView({
@@ -141,6 +145,9 @@ export function BookshelfView({
   onGoCoReading,
   onOpenGlobalSearch,
   onGoByosRestore,
+  onSavePng,
+  onSharePng,
+  onCopyPng,
 }: BookshelfViewProps) {
   const [preferences, setPreferences] = useState(loadShelfPreferences);
   const { filter, sortBy, viewMode } = preferences;
@@ -166,7 +173,7 @@ export function BookshelfView({
   const batchId = useRef(0);
   const batchLock = useRef<Promise<void> | null>(null);
   const [bookSheet, setBookSheet] = useState<{
-    kind: "actions" | "detail";
+    kind: "actions" | "detail" | "bookplate";
     book: ShelfBook;
   } | null>(null);
   const [removeDialogBooks, setRemoveDialogBooks] = useState<readonly ShelfBook[] | null>(null);
@@ -959,12 +966,18 @@ export function BookshelfView({
             {...(downloadStates ? { downloadStates } : {})}
             activeMenuBook={bookSheet?.kind === "actions" ? liveBook : null}
             detailBook={bookSheet?.kind === "detail" ? liveBook : null}
+            bookplateBook={bookSheet?.kind === "bookplate" ? liveBook : null}
             editBook={editBook && liveBook}
             groupDialogOpen={groupDialogOpen}
             groupTargetIds={groupTargetIds}
             groups={groups}
             onCloseActions={closeBookSheet}
             onCloseDetail={closeBookSheet}
+            onCloseBookplate={() =>
+              setBookSheet((current) =>
+                current?.kind === "bookplate" ? { kind: "detail", book: current.book } : null,
+              )
+            }
             onCloseEdit={() => setEditSession(null)}
             onCloseGroups={() => closeGroups(true)}
             onOpenBook={(book) => {
@@ -976,6 +989,10 @@ export function BookshelfView({
             onOpenDetail={() => {
               if (liveBook) setBookSheet({ kind: "detail", book: liveBook });
             }}
+            onOpenBookplate={(book) => setBookSheet({ kind: "bookplate", book })}
+            {...(onSavePng ? { onSavePng } : {})}
+            {...(onSharePng ? { onSharePng } : {})}
+            {...(onCopyPng ? { onCopyPng } : {})}
             onEditMetadata={() => openEditMetadata(liveBook)}
             onManageGroups={() => {
               if (liveBook) openGroupManager([liveBook.id]);

@@ -1,9 +1,12 @@
 import {
+  SHARE_CARD_PALETTES,
   clampExcerptQuote,
-  excerptCanvasScale,
+  drawExcerptCardE1,
   excerptMetadata,
   excerptDisplayName,
   safeExcerptText,
+  wrapKinsokuLines as wrapCardLines,
+  type ShareCardPalette,
 } from "@powlshaw/reader-core";
 import type { ReadingFont } from "@powlshaw/contracts";
 import {
@@ -12,10 +15,13 @@ import {
   resolveReadingFontStack,
 } from "./reading-fonts";
 
+export type { WrappedExcerptLine } from "@powlshaw/reader-core";
+
 export type ExcerptCardStyle = "washi" | "vermilion" | "inkstone" | "celadon";
 
 export interface ExcerptCardInput {
   readonly quoteText: string;
+  readonly noteEntries?: readonly { text: string; attribution?: string }[];
   readonly noteLabel?: string;
   readonly noteText?: string | null;
   readonly noteAuthor?: string | null;
@@ -51,8 +57,6 @@ export function getExcerptMaxChars(sourceKind: "reading_book" | "work"): number 
   return sourceKind === "reading_book" ? READING_BOOK_EXCERPT_MAX_CHARS : WORK_EXCERPT_MAX_CHARS;
 }
 
-const MAX_SAFE_CANVAS_HEIGHT = 12_000;
-
 export interface ExcerptCardRenderSummary {
   readonly logicalWidth: number;
   readonly logicalHeight: number;
@@ -69,83 +73,32 @@ const FONT_UI =
   'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "HarmonyOS Sans SC", "Microsoft YaHei UI", sans-serif';
 const FONT_MONO = '"JetBrains Mono", ui-monospace, monospace';
 
-export interface ExcerptCardPalette {
-  readonly outerBg: string;
-  readonly cardBg: string;
-  readonly noteBg: string;
-  readonly inkPrimary: string;
-  readonly inkSecondary: string;
-  readonly inkMuted: string;
-  readonly noteAuthorInk: string;
-  readonly accent: string;
-  readonly accentInk: string;
-  readonly borderHair: string;
-  readonly borderStrong: string;
+export type ExcerptCardPalette = Readonly<
+  ShareCardPalette & {
+    noteAuthorInk: string;
+    borderStrong: string;
+  }
+>;
+
+function webPalette(key: ExcerptCardStyle): ExcerptCardPalette {
+  const palette = SHARE_CARD_PALETTES[key];
+  return { ...palette, noteAuthorInk: palette.inkMuted, borderStrong: palette.accent };
 }
 
 export const EXCERPT_CARD_PALETTES: Readonly<Record<ExcerptCardStyle, ExcerptCardPalette>> = {
-  washi: {
-    outerBg: "#F4F2EC",
-    cardBg: "#FFFEFA",
-    noteBg: "#F8F7F3",
-    inkPrimary: "#1B1A18",
-    inkSecondary: "#53504A",
-    inkMuted: "#6B675F",
-    noteAuthorInk: "#53504A",
-    accent: "#B2342C",
-    accentInk: "#9E2A22",
-    borderHair: "#E2DFD8",
-    borderStrong: "#807B73",
-  },
-  vermilion: {
-    outerBg: "#F6F1EC",
-    cardBg: "#FBF3E5",
-    noteBg: "#F4E9D7",
-    inkPrimary: "#1E1917",
-    inkSecondary: "#544C47",
-    inkMuted: "#6F655F",
-    noteAuthorInk: "#544C47",
-    accent: "#B2342C",
-    accentInk: "#9E2A22",
-    borderHair: "#E6CBC8",
-    borderStrong: "#B2342C",
-  },
-  inkstone: {
-    outerBg: "#121110",
-    cardBg: "#1C1A18",
-    noteBg: "#23201D",
-    inkPrimary: "#EBE6DD",
-    inkSecondary: "#BFB8AC",
-    inkMuted: "#9C9488",
-    noteAuthorInk: "#BFB8AC",
-    accent: "#CC6258",
-    accentInk: "#F09F95",
-    borderHair: "#34302B",
-    borderStrong: "#7E786E",
-  },
-  celadon: {
-    outerBg: "#EDF3F1",
-    cardBg: "#EDF6F2",
-    noteBg: "#E1EFE9",
-    inkPrimary: "#18201E",
-    inkSecondary: "#4B5955",
-    inkMuted: "#5B6B67",
-    noteAuthorInk: "#4B5955",
-    accent: "#2B665B",
-    accentInk: "#24574E",
-    borderHair: "#D5E1DD",
-    borderStrong: "#35786C",
-  },
+  washi: webPalette("washi"),
+  vermilion: webPalette("vermilion"),
+  inkstone: webPalette("inkstone"),
+  celadon: webPalette("celadon"),
 };
 
-const NO_LINE_START = new Set([..."，。、；：？！…—―·》」』）】”’.,;:!?)]}%"]);
-const NO_LINE_END = new Set([..."《「『（【“‘(["]);
-
-export interface WrappedExcerptLine {
-  readonly text: string;
-  readonly isSpacer: boolean;
-  readonly indentPx: number;
-}
+// Retain the old option type for callers that explicitly disable punctuation overhang.
+export const wrapKinsokuLines: (
+  measure: (text: string) => number,
+  text: string,
+  width: number,
+  options?: { firstLineIndentPx?: number; hangTolerancePx?: number },
+) => ReturnType<typeof wrapCardLines> = wrapCardLines;
 
 export function clampExcerptText(
   raw: string,
@@ -163,562 +116,20 @@ function clampByCodePoints(raw: string, maxChars: number): string {
     .trimEnd()}…`;
 }
 
-function tokenizeLineForWrap(line: string): string[] {
-  const rawTokens: string[] = [];
-  const pattern = /[A-Za-z0-9]+(?:[._:/-][A-Za-z0-9]+)*|\s+|./gu;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(line)) !== null) {
-    rawTokens.push(match[0]);
+function excerptEntries(input: ExcerptCardInput) {
+  if (!input.includeNote) return [];
+  const limit = input.sourceKind === "reading_book" ? 280 : 600;
+  if (input.noteEntries) {
+    return input.noteEntries
+      .map(({ text, attribution }) => ({
+        text: clampByCodePoints(safeExcerptText(text), limit),
+        attribution: safeExcerptText(attribution),
+      }))
+      .filter((entry) => entry.text);
   }
-  // Group consecutive closing punctuation (e.g. `。”`, `》，`) and consecutive opening brackets (`《“`)
-  // as atomic tokens so kinsoku rules never split a paired punctuation cluster across lines.
-  const grouped: string[] = [];
-  for (const tok of rawTokens) {
-    const prev = grouped[grouped.length - 1];
-    if (prev && isClosingPunctToken(prev) && isClosingPunctToken(tok)) {
-      grouped[grouped.length - 1] = prev + tok;
-    } else if (prev && isOpeningPunctToken(prev) && isOpeningPunctToken(tok)) {
-      grouped[grouped.length - 1] = prev + tok;
-    } else {
-      grouped.push(tok);
-    }
-  }
-  return grouped;
-}
-
-function isClosingPunctToken(token: string): boolean {
-  if (!token) return false;
-  for (const ch of Array.from(token)) {
-    if (!NO_LINE_START.has(ch)) return false;
-  }
-  return true;
-}
-
-function isOpeningPunctToken(token: string): boolean {
-  if (!token) return false;
-  for (const ch of Array.from(token)) {
-    if (!NO_LINE_END.has(ch)) return false;
-  }
-  return true;
-}
-
-/**
- * Token-preserving Kinsoku + Oidashi CJK/Latin line wrapper:
- * - Never splits intact Latin words or digits during Oidashi pullback (`2026。`, `ABCD。`)
- * - Keeps consecutive closing punctuation (`。”`) and opening brackets (`《“`) intact
- * - Guarantees NO line overflows `maxWidth + hangTolerance` even for extra-long unbroken tokens/URLs
- * - Supports optional 2-em first-line indentation per paragraph
- */
-export function wrapKinsokuLines(
-  measureWidth: (text: string) => number,
-  text: string,
-  maxWidth: number,
-  options?: { readonly firstLineIndentPx?: number; readonly hangTolerancePx?: number },
-): WrappedExcerptLine[] {
-  const firstIndent = Math.max(0, options?.firstLineIndentPx ?? 0);
-  const hangTolerance = options?.hangTolerancePx ?? 16;
-  const result: WrappedExcerptLine[] = [];
-  const rawLines = text.split("\n");
-
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const trimmed = rawLines[i]?.trim() ?? "";
-    if (!trimmed) {
-      if (result.length > 0 && !result[result.length - 1]!.isSpacer) {
-        result.push({ text: "", isSpacer: true, indentPx: 0 });
-      }
-      continue;
-    }
-
-    const paragraphStart = result.length;
-    const tokens = tokenizeLineForWrap(trimmed);
-    let curTokens: string[] = [];
-    let isFirstLineOfParagraph = true;
-    const currentIndent = () => (isFirstLineOfParagraph ? firstIndent : 0);
-    const currentLimit = () => Math.max(40, maxWidth - currentIndent());
-
-    const pushLine = (lineText: string) => {
-      const cleaned = lineText.trimEnd();
-      if (!cleaned) return;
-      result.push({
-        text: cleaned,
-        isSpacer: false,
-        indentPx: currentIndent(),
-      });
-      isFirstLineOfParagraph = false;
-    };
-
-    const appendOverwideText = (oversized: string) => {
-      let chunk = "";
-      for (const ch of Array.from(oversized)) {
-        const limit = currentLimit();
-        if (chunk.length > 0 && measureWidth(chunk + ch) > limit) {
-          pushLine(chunk);
-          chunk = ch;
-        } else {
-          chunk += ch;
-        }
-      }
-      if (chunk.length > 0) {
-        curTokens = [chunk];
-      }
-    };
-
-    const placeTokenOnFreshLine = (token: string) => {
-      if (/^\s+$/.test(token)) {
-        curTokens = [];
-        return;
-      }
-      const limit = currentLimit();
-      if (measureWidth(token) > limit && Array.from(token).length > 1) {
-        curTokens = [];
-        appendOverwideText(token);
-      } else {
-        curTokens = [token];
-      }
-    };
-
-    for (let t = 0; t < tokens.length; t += 1) {
-      const token = tokens[t]!;
-      if (curTokens.length === 0 && /^\s+$/.test(token)) continue;
-
-      const limit = currentLimit();
-      const currentText = curTokens.join("");
-      const candidate = currentText + token;
-
-      if (curTokens.length === 0) {
-        placeTokenOnFreshLine(token);
-        continue;
-      }
-
-      if (measureWidth(candidate) <= limit) {
-        curTokens.push(token);
-        continue;
-      }
-
-      // Overflow branch
-      if (isClosingPunctToken(token)) {
-        if (measureWidth(candidate) <= limit + hangTolerance) {
-          pushLine(candidate);
-          curTokens = [];
-          continue;
-        }
-        // Oidashi (推落): pull back whole trailing token(s) so Latin/digit tokens stay intact
-        // and the remaining line never ends with an opening bracket (`《`, `“`).
-        const carried: string[] = [token];
-        while (curTokens.length > 1) {
-          const popped = curTokens.pop()!;
-          carried.unshift(popped);
-          if (curTokens.length > 0 && !isOpeningPunctToken(curTokens[curTokens.length - 1]!)) {
-            break;
-          }
-        }
-        // Also pull any remaining trailing opening brackets off the previous line.
-        while (curTokens.length > 1 && isOpeningPunctToken(curTokens[curTokens.length - 1]!)) {
-          carried.unshift(curTokens.pop()!);
-        }
-        const leftText = curTokens.join("").trimEnd();
-        const carriedText = carried.join("");
-        if (leftText.length > 0 && measureWidth(carriedText) <= currentLimit() + hangTolerance) {
-          pushLine(leftText);
-          placeTokenOnFreshLine(carriedText);
-          continue;
-        }
-        // If pulling back cannot fit cleanly, flush current line and wrap the carried run safely.
-        if (leftText.length > 0) {
-          pushLine(leftText);
-          placeTokenOnFreshLine(carriedText);
-          continue;
-        }
-        curTokens = [];
-        appendOverwideText(candidate);
-        continue;
-      }
-
-      // Regular token overflow: pull back any trailing opening brackets (`《`, `「`, `“`) so they
-      // stay attached to the following token on the new line.
-      const carriedOpeners: string[] = [];
-      while (curTokens.length > 0 && isOpeningPunctToken(curTokens[curTokens.length - 1]!)) {
-        carriedOpeners.unshift(curTokens.pop()!);
-      }
-      if (curTokens.length > 0) {
-        pushLine(curTokens.join(""));
-        const combined = carriedOpeners.join("") + (/^\s+$/.test(token) ? "" : token);
-        placeTokenOnFreshLine(combined);
-      } else {
-        // The entire line consisted only of opening brackets (e.g. `《` + 80-char English title):
-        // keep openers attached to the token and wrap cleanly across lines.
-        const combined = carriedOpeners.join("") + (/^\s+$/.test(token) ? "" : token);
-        appendOverwideText(combined);
-      }
-    }
-
-    if (curTokens.length > 0) {
-      pushLine(curTokens.join(""));
-    }
-
-    // A closing book title mark still leaves just one visible Han character.
-    const last = result.at(-1);
-    const previous = result.at(-2);
-    if (result.length - paragraphStart < 2 || !previous || !last) continue;
-    if (!/^\p{Script=Han}》?$/u.test(last.text)) continue;
-    const chars = Array.from(
-      new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(previous.text),
-      (part) => part.segment,
-    );
-    if (chars.length < 4) continue;
-    const pulled = chars.pop()!;
-    const remaining = chars.join("");
-    // Preserve atomic Latin tokens, paired punctuation and the previous line's kinsoku.
-    if (
-      isClosingPunctToken(pulled) ||
-      isOpeningPunctToken(chars.at(-1)!) ||
-      tokenizeLineForWrap(previous.text).at(-1) !== pulled ||
-      remaining.endsWith(" ") ||
-      measureWidth(pulled + last.text) > currentLimit()
-    )
-      continue;
-    result[result.length - 2] = { ...previous, text: remaining };
-    result[result.length - 1] = { ...last, text: pulled + last.text };
-  }
-
-  while (result.length > 0 && result[result.length - 1]!.isSpacer) {
-    result.pop();
-  }
-  return result;
-}
-
-function wrapBoundedLines(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  maxLines: number,
-): string[] {
-  const wrapped = wrapKinsokuLines((s) => ctx.measureText(s).width, text, maxWidth, {
-    hangTolerancePx: 0,
-  }).filter((line) => !line.isSpacer);
-  if (wrapped.length <= maxLines) {
-    return wrapped.map((l) => l.text);
-  }
-  const kept = wrapped.slice(0, maxLines).map((l) => l.text);
-  let last = kept[maxLines - 1] ?? "";
-  while (Array.from(last).length > 1 && ctx.measureText(`${last}…`).width > maxWidth) {
-    last = Array.from(last).slice(0, -1).join("");
-  }
-  kept[maxLines - 1] = `${last.trimEnd()}…`;
-  return kept;
-}
-
-/**
- * Draws a bilingual label like `POWLSHAW · 共读` aligned to the right edge by splitting
- * Latin/ASCII runs (`FONT_MONO`) from CJK runs (`FONT_UI`, strictly `>= 12px` Layer 0 compliant).
- */
-function drawRightAlignedBilingualText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  rightX: number,
-  baselineY: number,
-  color: string,
-  latinFontSize = 11,
-): void {
-  const segments = text.match(/[A-Za-z0-9.\-_/ ]+|[^A-Za-z0-9.\-_/ ]+/gu) ?? [text];
-  const cjkFontSize = Math.max(12, latinFontSize + 1);
-  const measured = segments.map((seg) => {
-    const isAsciiOnly = /^[\x20-\x7e]+$/.test(seg);
-    const font = isAsciiOnly
-      ? `400 ${latinFontSize}px ${FONT_MONO}`
-      : `500 ${cjkFontSize}px ${FONT_UI}`;
-    ctx.font = font;
-    return { seg, font, width: ctx.measureText(seg).width };
-  });
-  const totalWidth = measured.reduce((sum, item) => sum + item.width, 0);
-  let x = rightX - totalWidth;
-  ctx.fillStyle = color;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "alphabetic";
-  for (const item of measured) {
-    ctx.font = item.font;
-    ctx.fillText(item.seg, x, baselineY);
-    x += item.width;
-  }
-}
-
-function drawHorizontalCard(
-  canvas: HTMLCanvasElement,
-  input: ExcerptCardInput,
-  quote: string,
-  initialTruncated: boolean,
-): ExcerptCardRenderSummary {
-  const palette = EXCERPT_CARD_PALETTES[input.style];
-  const logicalWidth = 560;
-  const outerPad = 16;
-  const cardX = outerPad;
-  const cardW = logicalWidth - outerPad * 2;
-  const innerPadX = 36;
-  const innerPadTop = 34;
-  const innerPadBottom = 28;
-  const contentW = cardW - innerPadX * 2;
-  const quoteMaxW = contentW;
-
-  const activeFont =
-    input.followReadingFont && input.readingFont && excerptFontReady(input)
-      ? resolveReadingFontStack(input.readingFont, "canvas")
-      : { family: FONT_BODY, loadTarget: null, loadFamilies: [], opticalScale: 1 };
-
-  canvas.width = logicalWidth * 2;
-  canvas.height = 420 * 2;
-  const measureCtx = canvas.getContext("2d");
-  if (!measureCtx) throw new Error("Canvas 2D context unavailable");
-
-  const quoteCharCount = Array.from(quote).length;
-  const baseQuoteSize =
-    quoteCharCount > 900
-      ? 15
-      : quoteCharCount > 500
-        ? 16
-        : quoteCharCount > 240
-          ? 17
-          : quoteCharCount > 120
-            ? 19
-            : 21;
-  const quoteFontSize = Math.round(baseQuoteSize * activeFont.opticalScale * 10) / 10;
-  const quoteLineHeight = Math.round(quoteFontSize * 1.84);
-  const firstLineIndentPx = input.firstLineIndent ? Math.round(quoteFontSize * 2) : 0;
-
-  measureCtx.font = `400 ${quoteFontSize}px ${activeFont.family}`;
-  const quoteLines = wrapKinsokuLines((s) => measureCtx.measureText(s).width, quote, quoteMaxW, {
-    firstLineIndentPx,
-  });
-
-  const rawNote = input.includeNote ? safeExcerptText(input.noteText) : "";
-  const trimmedNote =
-    input.sourceKind === "reading_book"
-      ? clampByCodePoints(rawNote, 280)
-      : clampByCodePoints(rawNote, 600);
-  const noteFontSize = 14.5;
-  const noteLineHeight = 26;
-  let noteLines: WrappedExcerptLine[] = [];
-  if (trimmedNote.length > 0) {
-    measureCtx.font = `400 ${noteFontSize}px ${FONT_MARGINALIA}`;
-    noteLines = wrapKinsokuLines(
-      (s) => measureCtx.measureText(s).width,
-      trimmedNote,
-      contentW - 32,
-    );
-  }
-
-  // Measure non-squashed wrapped footer metadata
-  const { source: sourceLine, chapter: chapterText, signature } = excerptMetadata(input);
-  measureCtx.font = `500 15px ${FONT_DISPLAY}`;
-  const sourceLines = sourceLine ? wrapBoundedLines(measureCtx, sourceLine, contentW, 2) : [];
-  measureCtx.font = `500 12.5px ${FONT_UI}`;
-  const chapterLines = chapterText ? wrapBoundedLines(measureCtx, chapterText, contentW, 2) : [];
-
-  const urlText =
-    input.includePublicUrl && input.sourceKind === "work" && input.publicUrlLabel?.trim()
-      ? input.publicUrlLabel.trim()
-      : "";
-  measureCtx.font = `400 11px ${FONT_MONO}`;
-  const urlLines = urlText ? wrapBoundedLines(measureCtx, urlText, contentW, 1) : [];
-
-  const headerZoneH = 48;
-  const detailH = sourceLines.length * 23 + chapterLines.length * 20 + urlLines.length * 18;
-  const showImprint = signature || input.brandLabel?.trim();
-  const footerZoneH = (detailH ? detailH + 18 : 0) + (showImprint ? 32 : 0);
-  const noteAuthor =
-    input.noteLabel ??
-    (input.noteAuthor?.trim() === input.readerDisplayName?.trim()
-      ? ""
-      : excerptDisplayName(input.noteAuthor));
-
-  // Enforce strict safe canvas height so dense multi-line excerpts never blow mobile WebView pixel budgets.
-  const maxBodyBudgetH =
-    MAX_SAFE_CANVAS_HEIGHT -
-    outerPad * 2 -
-    innerPadTop -
-    headerZoneH -
-    30 -
-    footerZoneH -
-    innerPadBottom;
-  let truncated = initialTruncated;
-
-  const measureNoteHeight = (lines: readonly WrappedExcerptLine[]) => {
-    if (lines.length === 0) return 0;
-    const textH = lines.reduce((sum, l) => sum + (l.isSpacer ? 12 : noteLineHeight), 0);
-    return 16 + textH + (noteAuthor ? 24 : 0) + 14;
-  };
-  const measureQuoteHeight = (lines: readonly WrappedExcerptLine[]) =>
-    lines.reduce(
-      (sum, l) => sum + (l.isSpacer ? Math.round(quoteLineHeight * 0.6) : quoteLineHeight),
-      0,
-    );
-
-  // Cap note lines first if overly tall (at most 28% of body budget when quote is also long)
-  if (noteLines.length > 0 && measureNoteHeight(noteLines) > Math.round(maxBodyBudgetH * 0.35)) {
-    const capped: WrappedExcerptLine[] = [];
-    let used = 0;
-    const noteCap = Math.round(maxBodyBudgetH * 0.3);
-    for (const l of noteLines) {
-      const h = l.isSpacer ? 12 : noteLineHeight;
-      if (used + h > noteCap && capped.length > 0) {
-        truncated = true;
-        break;
-      }
-      capped.push(l);
-      used += h;
-    }
-    if (capped.length > 0 && !capped[capped.length - 1]!.isSpacer) {
-      const last = capped[capped.length - 1]!;
-      capped[capped.length - 1] = { ...last, text: `${last.text.replace(/…$/, "")}…` };
-    }
-    noteLines = capped;
-  }
-
-  // Preserve all selected lines. The bitmap scale, rather than the last
-  // dialogue line, absorbs the physical canvas height limit.
-  const quoteBlockHeight = measureQuoteHeight(quoteLines);
-  const noteBlockHeight = measureNoteHeight(noteLines);
-  const bodyNeededH = quoteBlockHeight + (noteBlockHeight > 0 ? 22 + noteBlockHeight : 0);
-  const cardH =
-    innerPadTop + headerZoneH + bodyNeededH + (footerZoneH ? 30 : 8) + footerZoneH + innerPadBottom;
-  const logicalHeight = cardH + outerPad * 2;
-  const safeDpr = excerptCanvasScale(logicalWidth, logicalHeight);
-
-  canvas.width = Math.round(logicalWidth * safeDpr);
-  canvas.height = Math.round(logicalHeight * safeDpr);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas 2D context unavailable");
-
-  ctx.save();
-  ctx.scale(safeDpr, safeDpr);
-
-  // Outer paper/inkstone margin
-  ctx.fillStyle = palette.outerBg;
-  ctx.fillRect(0, 0, logicalWidth, logicalHeight);
-
-  // Card sheet
-  const cardY = outerPad;
-  const effectiveCardH = logicalHeight - outerPad * 2;
-  ctx.fillStyle = palette.cardBg;
-  ctx.fillRect(cardX, cardY, cardW, effectiveCardH);
-
-  // Hairline border
-  ctx.strokeStyle = palette.borderHair;
-  ctx.lineWidth = 1;
-  ctx.strokeRect(cardX + 0.5, cardY + 0.5, cardW - 1, effectiveCardH - 1);
-  ctx.strokeRect(cardX + 4.5, cardY + 4.5, cardW - 9, effectiveCardH - 9);
-  ctx.fillStyle = palette.accent;
-  ctx.fillRect(cardX + innerPadX, cardY + 4, 22, 3);
-
-  const contentX = cardX + innerPadX;
-  const footerTopY = cardY + effectiveCardH - innerPadBottom - footerZoneH;
-  let cursorY = cardY + innerPadTop + headerZoneH;
-  ctx.fillStyle = palette.accent;
-  ctx.globalAlpha = 0.38;
-  ctx.font = "400 80px Georgia, serif";
-  ctx.fillText("“", contentX - 2, cursorY);
-  ctx.globalAlpha = 1;
-
-  // Quote prose body
-  ctx.font = `400 ${quoteFontSize}px ${activeFont.family}`;
-  ctx.fillStyle = palette.inkPrimary;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "top";
-  for (const line of quoteLines) {
-    if (line.isSpacer) {
-      cursorY += Math.round(quoteLineHeight * 0.6);
-      continue;
-    }
-    ctx.fillText(line.text, contentX + line.indentPx, cursorY);
-    cursorY += quoteLineHeight;
-  }
-
-  // Optional reader margin note / thought block
-  if (noteLines.length > 0) {
-    cursorY += 22;
-    const boxY = cursorY;
-    const boxH = noteBlockHeight;
-    ctx.fillStyle = palette.noteBg;
-    ctx.fillRect(contentX, boxY, contentW, boxH);
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(contentX, boxY, contentW, 1);
-    if (input.style === "vermilion") {
-      ctx.strokeStyle = palette.borderHair;
-      ctx.lineWidth = 0.75;
-      ctx.strokeRect(contentX + 0.5, boxY + 0.5, contentW - 1, boxH - 1);
-    }
-
-    let ny = boxY + 14;
-    ctx.font = `400 ${noteFontSize}px ${FONT_MARGINALIA}`;
-    ctx.fillStyle = palette.inkSecondary;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    for (const line of noteLines) {
-      if (line.isSpacer) {
-        ny += 12;
-        continue;
-      }
-      ctx.fillText(line.text, contentX + 16, ny);
-      ny += noteLineHeight;
-    }
-    if (noteAuthor) {
-      ctx.font = `500 12px ${FONT_UI}`;
-      ctx.fillStyle = palette.noteAuthorInk;
-      ctx.textAlign = "right";
-      ctx.fillText(noteAuthor, contentX + contentW - 14, ny + 4, contentW - 32);
-    }
-  }
-
-  let fy = footerTopY;
-  if (detailH) {
-    ctx.fillStyle = palette.borderHair;
-    ctx.fillRect(contentX, fy, contentW, 1);
-    fy += 18;
-  }
-  ctx.textAlign = "left";
-  ctx.textBaseline = "top";
-
-  // Book / work title & author (wrapped cleanly, zero horizontal squashing)
-  ctx.font = `500 15px ${FONT_DISPLAY}`;
-  ctx.fillStyle = palette.inkPrimary;
-  for (const line of sourceLines) {
-    ctx.fillText(line, contentX, fy);
-    fy += 23;
-  }
-
-  if (chapterLines.length > 0) {
-    ctx.font = `500 12.5px ${FONT_UI}`;
-    ctx.fillStyle = palette.inkSecondary;
-    for (const line of chapterLines) {
-      ctx.fillText(line, contentX, fy);
-      fy += 20;
-    }
-  }
-
-  if (urlLines.length > 0) {
-    ctx.font = `400 11px ${FONT_MONO}`;
-    ctx.fillStyle = palette.inkMuted;
-    ctx.fillText(urlLines[0]!, contentX, fy);
-  }
-
-  if (showImprint) {
-    const bottomY = cardY + effectiveCardH - innerPadBottom;
-    ctx.font = `500 13px ${FONT_UI}`;
-    ctx.fillStyle = palette.inkMuted;
-    ctx.textBaseline = "alphabetic";
-    ctx.textAlign = "left";
-    if (signature) ctx.fillText(signature, contentX, bottomY, contentW - 136);
-    drawRightAlignedBilingualText(
-      ctx,
-      input.brandLabel?.trim() || "PowlShaw",
-      contentX + contentW,
-      bottomY,
-      palette.inkMuted,
-      12,
-    );
-  }
-
-  ctx.restore();
-  return { logicalWidth, logicalHeight, truncated };
+  const trimmedNote = clampByCodePoints(safeExcerptText(input.noteText), limit);
+  const noteAuthor = input.noteLabel ?? excerptDisplayName(input.noteAuthor);
+  return trimmedNote ? [{ text: trimmedNote, attribution: noteAuthor }] : [];
 }
 
 const FONT_READY_TIMEOUT_MS = 1800;
@@ -814,7 +225,33 @@ export function drawExcerptCardSync(
 ): ExcerptCardRenderSummary {
   if (!safeExcerptText(input.quoteText)) throw new Error("Invalid excerpt");
   const { text, truncated } = clampExcerptText(input.quoteText, input.sourceKind);
-  return drawHorizontalCard(canvas, input, text, truncated);
+  const activeFont =
+    input.followReadingFont && input.readingFont && excerptFontReady(input)
+      ? resolveReadingFontStack(input.readingFont, "canvas")
+      : null;
+  const { logicalWidth, logicalHeight } = drawExcerptCardE1(
+    canvas,
+    {
+      ...input,
+      quoteText: text,
+      entries: excerptEntries(input),
+      paper: input.style,
+      kind: input.sourceKind === "reading_book" ? "coreading" : "library_work",
+      explicitBrandLabel: input.brandLabel ?? null,
+      includeDate: input.includeDate ?? input.includeMeta ?? true,
+      includePublicUrl: input.sourceKind === "work" && input.includePublicUrl,
+      showCover: false,
+    },
+    {
+      display: FONT_DISPLAY,
+      readingFont: activeFont?.family ?? FONT_BODY,
+      readingFontOpticalScale: activeFont?.opticalScale ?? 1,
+      note: FONT_MARGINALIA,
+      ui: FONT_UI,
+      mono: FONT_MONO,
+    },
+  );
+  return { logicalWidth, logicalHeight, truncated };
 }
 
 /**
@@ -829,13 +266,22 @@ export async function ensureExcerptFontsReady(
   if (typeof document === "undefined" || !document.fonts) return false;
   const { text } = clampExcerptText(input.quoteText, input.sourceKind);
   const titleAndAuthor = excerptMetadata(input).source;
-  const noteChars = input.includeNote && input.noteText ? input.noteText : "";
+  const noteChars = excerptEntries(input)
+    .map((entry) => entry.text)
+    .join("");
 
   const displayFamilies = ["PS-CJK-Punct-Display", "Newsreader", "Source Han Serif SC"];
   const bodyFamilies = ["PS-CJK-Punct-Body", "Newsreader", "Source Han Serif SC"];
-  const fangsongFamilies = ["PS-CJK-Punct-Fangsong", "Zhuque Fangsong"];
+  const fangsongFamilies = ["PS-CJK-Punct-Fangsong", "Newsreader Italic", "Zhuque Fangsong"];
 
   const tasks: Promise<boolean>[] = [];
+  const monoFamilies = ["JetBrains Mono"];
+  const monoSample =
+    "POWLSHAW 0123456789-" +
+    (input.brandLabel ?? "") +
+    (input.sourceKind === "work" && input.includePublicUrl ? (input.publicUrlLabel ?? "") : "");
+  const missingMono = getMissingCharsForFamilies(monoFamilies, monoSample);
+  if (missingMono) tasks.push(loadFamiliesStrict(monoFamilies, missingMono));
   const missingDisplay = getMissingCharsForFamilies(displayFamilies, titleAndAuthor);
   if (missingDisplay.length > 0) {
     tasks.push(loadFamiliesStrict(displayFamilies, missingDisplay));

@@ -1925,7 +1925,7 @@ impl CoverVariant {
         })
     }
 
-    fn save(&self, tx: &rusqlite::Transaction<'_>, book: &str) -> Result<()> {
+    fn save(&self, tx: &rusqlite::Transaction<'_>, book: &str, dedicated: bool) -> Result<()> {
         let path = format!(
             "covers/{}",
             self.path
@@ -1940,8 +1940,8 @@ impl CoverVariant {
         )?;
         if self.width == 480 {
             let asset = id();
-            tx.execute("INSERT INTO assets(id,book_id,kind,relative_path,size,digest,mime,state,width,height) VALUES(?,?,'cover',?,?,?,'image/png','ready',?,?)",
-                params![asset,book,path,self.len,self.digest,self.width,self.height])?;
+            tx.execute("INSERT INTO assets(id,book_id,kind,relative_path,size,digest,mime,state,width,height,origin) VALUES(?,?,'cover',?,?,?,'image/png','ready',?,?,?)",
+                params![asset,book,path,self.len,self.digest,self.width,self.height,dedicated.then_some("coverMediaRef")])?;
             tx.execute(
                 "UPDATE local_books SET cover_asset_id=? WHERE id=?",
                 params![asset, book],
@@ -2434,7 +2434,11 @@ fn install_media(
     let cover = artifacts
         .iter()
         .find(|artifact| artifact.job.cover)
-        .or_else(|| artifacts.first());
+        .or_else(|| {
+            artifacts
+                .iter()
+                .min_by_key(|a| (a.job.chapter, a.job.image_index))
+        });
     if let Some(cover) = cover {
         let bytes = std::fs::read(&cover.path)?;
         variants = local_thumbnail_variants(&covers, &stage.prefix, &bytes)?;
@@ -2483,7 +2487,12 @@ fn install_media(
         [&reference],
     )?;
     for variant in &variants {
-        variant.save(&tx, &reference)?;
+        // An illustration referenced by a chapter has no public export grant.
+        variant.save(
+            &tx,
+            &reference,
+            cover.is_some_and(|a| a.job.cover && a.job.chapter.is_none()),
+        )?;
     }
     {
         let gate = owner
@@ -2677,7 +2686,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                 [&reference],
             )?;
             tx.execute(
-                "UPDATE local_books SET description=? WHERE id=?",
+                "UPDATE local_books SET description=?,cover_asset_id=NULL WHERE id=?",
                 params![info["description"].as_str(), reference],
             )?;
             for (ordinal, chapter) in chapters.iter().enumerate() {
@@ -2702,7 +2711,10 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
         }
         c.watch_download(app, grant, ids.clone());
         let mut jobs = Vec::new();
-        let cover_ref = info["coverMediaRef"].as_str().map(str::to_owned);
+        let cover_ref = info["coverMediaRef"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
         let mut cover_found = false;
         for (ordinal, chapter) in chapters.iter().enumerate() {
             for (image_index, media) in chapter["mediaRefs"]
@@ -2730,11 +2742,8 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                 cover: true,
             });
         }
-        if jobs.iter().all(|job| !job.cover)
-            && let Some(first) = jobs.first_mut()
-        {
-            first.cover = true;
-        }
+        // install_media still uses the first illustration for the shelf only.
+        // Keep job.cover reserved for an explicit server coverMediaRef.
         let total_media = jobs.len() as u64;
         let text_ready = text_ready || jobs.is_empty();
         if jobs.is_empty() {
@@ -6066,7 +6075,7 @@ mod mapping_tests {
             bytes.extend((width / 2).to_be_bytes());
             bytes.resize(33, 0);
             let variant = CoverVariant::from_png(&p.dir.join("covers"), "test-", width, &bytes)?;
-            variant.save(&tx, "b")?;
+            variant.save(&tx, "b", false)?;
             variants.push(variant.path.keep()?);
         }
         tx.commit()?;

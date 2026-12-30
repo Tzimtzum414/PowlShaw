@@ -6,10 +6,12 @@ use ps_reader_host::ReaderHost;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value as V, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 #[path = "book_tools.rs"]
 mod book_tools;
+#[path = "export_cover.rs"]
+mod export_cover;
 use book_tools::typography_v2;
 
 // Only window, cover and chapter tokens belong to a client. The font
@@ -88,6 +90,7 @@ pub fn prepare(p: &Partition) -> Result<()> {
     p.db.execute_batch("CREATE TABLE IF NOT EXISTS client_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT")?;
     Ok(())
 }
+
 fn optional_origin(args: &V) -> Result<Option<&str>> {
     match &args["origin"] {
         V::Null => Ok(None),
@@ -370,7 +373,17 @@ impl Client {
                     result => result,
                 }
             }
-            "media_save_png" => native::save_png(app, text(a, "filename")?, text(a, "base64Png")?),
+            "media_save_png" => {
+                let filename = text(a, "filename")?;
+                let base64_png = text(a, "base64Png")?;
+                let generation = app.state::<crate::State>().share_fence().current();
+                let check = || {
+                    app.state::<crate::State>()
+                        .recheck_png(a, filename, generation)
+                };
+                check()?;
+                native::save_png_scoped(app, filename, base64_png, check)
+            }
             "fonts_import_picker" => {
                 crate::media::picker_report(native::fonts_import_picker(app, self)?)
             }
@@ -419,6 +432,9 @@ impl Client {
                 self.book_typography(book, Some(a.get("patch").context("patch")?))
             }
             "library_get_book_journey" => self.book_journey(book, &a["cursor"]),
+            "library_get_export_cover" => {
+                Ok(self.export_cover(book, &a["purpose"]).unwrap_or(V::Null))
+            }
             "wishlist_list" => self.wishlist(None),
             "wishlist_set" => self.wishlist(Some(&a["input"])),
             "auth_get_cached_session" => self.cached_session(),
@@ -502,11 +518,7 @@ impl Client {
                 for b in ids()? {
                     let p = self.part(b)?;
                     let done = a["finished"].as_bool().context("finished")?;
-                    let keys=p.db.prepare("SELECT coalesce(stable_chapter_key,href) FROM spine_items WHERE book_id=?")?.query_map([b],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                    for k in keys {
-                        p.complete(b, &k, done)?;
-                    }
-                    set(p, &format!("finished:{b}"), &json!(done))?;
+                    p.mark_finished(b, done)?;
                 }
                 Ok(null)
             }

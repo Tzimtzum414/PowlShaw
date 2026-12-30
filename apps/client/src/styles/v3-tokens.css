@@ -38,6 +38,19 @@
   --ps-desktop-titlebar-h: 44px;
   --ps-touch-target: 44px;
 
+  /* Choice / capsule control spacing contract: guaranteed visible clearance inside inset frame */
+  --ps-choice-inset: 3px;
+  --ps-choice-stroke: 1px;
+  --ps-choice-clearance: 8px;
+  --ps-choice-clearance-compact: 6px;
+  --ps-choice-gap: 6px;
+  --ps-choice-pad-x: calc(
+    var(--ps-choice-inset) + var(--ps-choice-stroke) + var(--ps-choice-clearance)
+  );
+  --ps-choice-pad-x-compact: calc(
+    var(--ps-choice-inset) + var(--ps-choice-stroke) + var(--ps-choice-clearance-compact)
+  );
+
   /* Unified editorial paper canvas. Elevated surfaces stay close to the page. */
   --bg-page: #f5f4f0;
   --bg-sheet: #fcfbf8;

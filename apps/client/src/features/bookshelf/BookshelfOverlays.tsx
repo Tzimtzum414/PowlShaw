@@ -3,6 +3,7 @@ import type { BookJourneyActions } from "./BookJourney";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
 import type { BookRemoveDialogProps } from "./BookRemoveDialog";
 import type { FolderImportDialogProps } from "./FolderImportDialog";
+import type { FinisBookplateModalProps } from "@/reader/ExcerptAndLightbox";
 import type { CoReadingDownloadProgress, ShelfBook, ShelfGroup } from "@/ports/types";
 
 const BookActionSheet = lazy(() =>
@@ -10,6 +11,9 @@ const BookActionSheet = lazy(() =>
 );
 const BookDetailSheet = lazy(() =>
   import("./BookDetailSheet").then((module) => ({ default: module.BookDetailSheet })),
+);
+const FinisBookplateModal = lazy(() =>
+  import("@/reader/ExcerptAndLightbox").then((module) => ({ default: module.FinisBookplateModal })),
 );
 const BookMetadataDialog = lazy(() =>
   import("./BookMetadataDialog").then((module) => ({ default: module.BookMetadataDialog })),
@@ -27,18 +31,24 @@ const GroupManagerDialog = lazy(() =>
 export function BookshelfOverlays({
   activeMenuBook,
   detailBook,
+  bookplateBook,
   editBook,
   groupDialogOpen,
   groupTargetIds,
   groups,
   onCloseActions,
   onCloseDetail,
+  onCloseBookplate,
   onCloseEdit,
   onCloseGroups,
   onOpenBook,
   onOpenBookAtLocation,
   onLoadBookJourney,
   onOpenDetail,
+  onOpenBookplate,
+  onSavePng,
+  onSharePng,
+  onCopyPng,
   onEditMetadata,
   onManageGroups,
   onSubmitToCoReading,
@@ -66,16 +76,22 @@ export function BookshelfOverlays({
     downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
     activeMenuBook: ShelfBook | null;
     detailBook: ShelfBook | null;
+    bookplateBook: ShelfBook | null;
     editBook: ShelfBook | null;
     groupDialogOpen: boolean;
     groupTargetIds: readonly string[] | null;
     groups: readonly ShelfGroup[];
     onCloseActions: () => void;
     onCloseDetail: () => void;
+    onCloseBookplate: () => void;
     onCloseEdit: () => void;
     onCloseGroups: () => void;
     onOpenBook: (book: ShelfBook) => void;
     onOpenDetail: () => void;
+    onOpenBookplate: (book: ShelfBook) => void;
+    onSavePng?: FinisBookplateModalProps["onSavePng"];
+    onSharePng?: FinisBookplateModalProps["onSharePng"];
+    onCopyPng?: FinisBookplateModalProps["onCopyPng"];
     onEditMetadata: () => void;
     onManageGroups: () => void;
     onSubmitToCoReading?: (book: ShelfBook) => void;
@@ -144,6 +160,31 @@ export function BookshelfOverlays({
       />
     );
   }
+  if (bookplateBook) {
+    return (
+      <FinisBookplateModal
+        open
+        onClose={onCloseBookplate}
+        bookId={bookplateBook.id}
+        bookTitle={bookplateBook.title}
+        author={bookplateBook.author}
+        stableIdentity={bookplateBook.stableIdentity}
+        format={bookplateBook.format}
+        origin={bookplateBook.origin}
+        finished={bookplateBook.isFinished}
+        {...(bookplateBook.coReadingBookId
+          ? { coReadingBookId: bookplateBook.coReadingBookId }
+          : {})}
+        {...(bookplateBook.coReadingSlug ? { coReadingSlug: bookplateBook.coReadingSlug } : {})}
+        {...(bookplateBook.coReadingScope ? { coReadingScope: bookplateBook.coReadingScope } : {})}
+        {...(bookplateBook.completedAt ? { completedAt: bookplateBook.completedAt } : {})}
+        {...(bookplateBook.bookMemo ? { bookMemo: bookplateBook.bookMemo } : {})}
+        {...(onSavePng ? { onSavePng } : {})}
+        {...(onSharePng ? { onSharePng } : {})}
+        {...(onCopyPng ? { onCopyPng } : {})}
+      />
+    );
+  }
   if (detailBook) {
     return (
       <BookDetailSheet
@@ -152,6 +193,7 @@ export function BookshelfOverlays({
         onOpenBook={onOpenBook}
         onOpenBookAtLocation={onOpenBookAtLocation}
         onLoadBookJourney={onLoadBookJourney}
+        onOpenBookplate={onOpenBookplate}
       />
     );
   }

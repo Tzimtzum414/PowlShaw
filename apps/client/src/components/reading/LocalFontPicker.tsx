@@ -267,7 +267,7 @@ export function LocalFontPicker({
                         type="button"
                         aria-pressed={trialWeight === w}
                         className="ps-choice min-h-[44px] min-w-[44px] text-[12px] whitespace-nowrap"
-                        style={{ flex: "1 0 max-content", paddingInline: 6 }}
+                        style={{ flex: "1 0 max-content" }}
                         onClick={() => setTrialWeight(w)}
                       >
                         {weightName(w)} {w}

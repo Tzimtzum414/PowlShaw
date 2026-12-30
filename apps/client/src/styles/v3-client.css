@@ -851,6 +851,95 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   }
 }
 
+/* Full-height mobile sharing studio & fixed-footer WarmDialog support */
+dialog.ps-dialog.ps-dialog--studio {
+  max-width: calc(100vw - 24px);
+}
+
+.ps-dialog-footer {
+  flex: none;
+  border-top: 1px solid var(--border-hair);
+  background: var(--bg-sheet);
+  padding: 10px 16px max(12px, var(--ps-safe-bottom));
+}
+
+@media (max-width: 1023px) {
+  dialog.ps-dialog.ps-dialog--studio {
+    width: 100%;
+    max-width: 100%;
+    height: var(--ps-overlay-available);
+    max-height: var(--ps-overlay-available);
+    margin: 0;
+  }
+
+  dialog.ps-dialog.ps-dialog--studio > .ps-dialog-panel {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+}
+
+@media (min-width: 1024px) {
+  dialog.ps-dialog.ps-dialog--studio > .ps-dialog-panel {
+    max-height: calc(var(--ps-overlay-available) - 24px);
+  }
+
+  .ps-dialog-footer {
+    padding: 12px 24px;
+  }
+}
+
+.ps-share-studio-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ps-share-studio-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border-hair);
+  border-radius: var(--ps-radius-card);
+  background: var(--bg-whisper);
+}
+
+.ps-share-studio-stage img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: min(40dvh, 360px);
+  border-radius: 3px;
+  box-shadow: var(--ps-shadow-card);
+}
+
+@media (min-width: 1024px) {
+  .ps-share-studio-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1.38fr) minmax(320px, 1fr);
+    align-items: start;
+    gap: 24px;
+  }
+
+  .ps-share-studio-stage {
+    position: sticky;
+    top: 0;
+    padding: 20px;
+  }
+
+  .ps-share-studio-stage img {
+    max-height: min(62dvh, 560px);
+  }
+}
+
 /* Single vertical scroll container inside drawers */
 .ps-drawer-scroll {
   flex: 1 1 auto;
@@ -1157,6 +1246,13 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   padding: 7px 14px;
   font-size: 13px;
   letter-spacing: 0.015em;
+}
+
+.ps-cta--export {
+  min-width: 0;
+  min-height: 44px;
+  padding: 7px 8px;
+  white-space: nowrap;
 }
 
 .ps-cta--hero {
@@ -1574,10 +1670,13 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   gap: revert-layer;
 }
 
-/* Stack the excerpt swatch and its label even in a 44px column. */
+/* Stack the excerpt swatch and its label cleanly with generous vertical breathing room. */
 .ps-segment.grid-cols-4 > .ps-choice:has(> [aria-hidden="true"]) {
   flex-direction: column;
-  gap: 2px;
+  min-height: 54px;
+  padding-block: 8px;
+  padding-inline: 8px;
+  gap: 4px;
 }
 
 .ps-segment > .ps-segment-thumb {
@@ -1600,10 +1699,15 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
-    padding-inline: 4px;
+    gap: var(--ps-choice-gap, 6px);
+    padding-inline: var(--ps-choice-pad-x, 12px);
+    padding-block: 7px;
     font: 500 13px/1.4 var(--font-ui);
     cursor: pointer;
+  }
+
+  .ps-choice--compact {
+    padding-inline: var(--ps-choice-pad-x-compact, 10px);
   }
 
   .ps-choice:disabled {
@@ -1625,6 +1729,12 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   color: var(--ink-secondary);
   font-weight: 500;
   transition: none;
+}
+
+.ps-choice > svg,
+.reader-choice > svg,
+.reader-scope > svg {
+  flex-shrink: 0;
 }
 
 .ps-segment > .ps-choice:disabled,
@@ -1656,7 +1766,7 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 /* Only the sheet moves. A stationary rim never crosses other labels. */
-.ps-choice:is([aria-checked="true"], [aria-pressed="true"]),
+.ps-choice:is([aria-checked="true"], [aria-pressed="true"], [aria-selected="true"]),
 :is(.reader-choice, .reader-scope)[aria-pressed="true"] {
   color: var(--ink-primary);
 
@@ -1698,14 +1808,16 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   }
 }
 
-/* Three 44px targets leave 40px for the longest masthead label. */
+/* Preserve visible clearance inside masthead tabs while keeping compact width. */
 .ps-segment--masthead {
-  --ps-choice-inset: 1px;
+  --ps-choice-inset: 2px;
+  --ps-choice-clearance: 6px;
   overflow: visible;
 }
 
 .ps-segment--masthead > .ps-choice {
-  padding-inline: 0;
+  padding-inline: var(--ps-choice-pad-x);
+  white-space: nowrap;
 }
 
 .ps-segment--masthead > .ps-choice:focus-visible {

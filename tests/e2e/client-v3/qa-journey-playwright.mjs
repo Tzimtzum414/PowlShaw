@@ -1293,21 +1293,42 @@ async function journeys(browser, width, height, dark) {
           )
         ).every(Boolean),
     );
+    check(
+      "excerpt dialog uses one scroll container with no nested scroll trap",
+      await dialog.evaluate((el) => {
+        const body = el.querySelector(".ps-drawer-scroll");
+        if (!body) return false;
+        const nested = [...body.querySelectorAll("*")].filter((node) => {
+          const style = getComputedStyle(node);
+          return (
+            (style.overflowY === "auto" || style.overflowY === "scroll") &&
+            node.scrollHeight > node.clientHeight + 2 &&
+            node.tagName !== "TEXTAREA"
+          );
+        });
+        return nested.length === 0;
+      }),
+    );
     await capture(page, prefix + "excerpt");
     await dismiss(page);
     await toggle(true);
     await root.getByRole("button", { name: "更多阅读选项", exact: true }).click();
     await root.getByRole("button", { name: "生成藏书票", exact: true }).click();
     const finisDialog = await inspectModal(page);
-    const bookplate = finisDialog.locator("svg.reader-bookplate");
-    const bookplateMetrics = await bookplate.evaluate((svg) => ({
-      paths: svg.querySelectorAll("path").length,
-      width: svg.getBoundingClientRect().width,
-      height: svg.getBoundingClientRect().height,
+    const bookplate = finisDialog.locator("img.reader-bookplate");
+    await bookplate.waitFor();
+    const bookplateMetrics = await bookplate.evaluate((img) => ({
+      naturalWidth: img.naturalWidth,
+      naturalHeight: img.naturalHeight,
+      width: img.getBoundingClientRect().width,
+      height: img.getBoundingClientRect().height,
     }));
     check(
-      "finish bookplate renders the Sun-Bird SVG emblem",
-      bookplateMetrics.paths >= 4 && bookplateMetrics.width > 0 && bookplateMetrics.height > 0,
+      "finish bookplate renders a 3:4 PNG preview",
+      bookplateMetrics.naturalWidth === 1080 &&
+        bookplateMetrics.naturalHeight === 1440 &&
+        bookplateMetrics.width > 0 &&
+        bookplateMetrics.height > 0,
       bookplateMetrics,
     );
     check(
@@ -1326,6 +1347,18 @@ async function journeys(browser, width, height, dark) {
     await root.getByRole("button", { name: "排版", exact: true }).click();
     const typoDialog = page.locator("dialog.ps-drawer[open]").last();
     await typoDialog.waitFor();
+    const scopeBtn = typoDialog.locator(".reader-scope").first();
+    if (await scopeBtn.count()) {
+      const scopePad = await scopeBtn.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return Math.min(parseFloat(s.paddingLeft), parseFloat(s.paddingRight));
+      });
+      check(
+        "reader-scope keeps >= 10px inline padding for capsule breathing room",
+        scopePad >= 10,
+        scopePad,
+      );
+    }
     const typoPanel = typoDialog.locator(".ps-sheet-panel.reader-drawer").first();
     await typoPanel.waitFor();
     const typoRadius = await typoPanel.evaluate((element) =>

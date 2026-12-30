@@ -32,6 +32,7 @@ import type {
   AppUpdatePrefs,
   AppearancePrefs,
   BookJourneySummary,
+  ExportCoverAsset,
   BookRemoveDiskResult,
   BookRemoveMode,
   BookRemoveOptions,
@@ -296,7 +297,12 @@ export interface ClientPort {
     enabled: boolean,
     report?: (status: SelectionMenuStatus) => void,
   ): Promise<void>;
-  savePng(filename: string, base64Png: string): Promise<PngSaveResult>;
+  savePng(
+    filename: string,
+    base64Png: string,
+    bookKey?: string,
+    scopeKey?: string,
+  ): Promise<PngSaveResult>;
   sharePng(
     filename: string,
     base64Png: string,
@@ -350,6 +356,10 @@ export interface ClientPort {
     patch: BookTypographyPatch | null,
   ): Promise<BookTypographyOverride | null>;
   getBookJourney(bookId: string, cursor?: number): Promise<BookJourneySummary>;
+  getExportCover(
+    bookId: string,
+    purpose: "excerpt" | "bookplate",
+  ): Promise<ExportCoverAsset | null>;
   listWishes(): Promise<readonly WishItem[]>;
   setWish(input: { action: "add" | "remove"; item: WishItem }): Promise<readonly WishItem[]>;
 
@@ -638,7 +648,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.6.0";
+const CURRENT_APP_VERSION = "3.7.0";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -1293,6 +1303,37 @@ function recordPreviewTime(book: ShelfBook, elapsed: number, endedAt: string) {
   });
 }
 
+function previewCover(bookId: string): ExportCoverAsset | null {
+  const book = lsGet<ShelfBook[]>("books", []).find((item) => item.id === bookId);
+  if (
+    book?.origin !== "local" ||
+    book.coReadingTakenDown ||
+    book.coReadingScope ||
+    book.coReadingBookId
+  )
+    return null;
+  const url = book.coverUrl;
+  const max = 8 << 20;
+  if (!url || url.length > Math.ceil(max / 3) * 4 + 24) return null;
+  const header = /^data:(image\/(?:png|jpeg|webp));base64,/.exec(url);
+  if (!header) return null;
+  const base64 = url.slice(header[0].length);
+  try {
+    const bytes = atob(base64);
+    if (bytes.length > max) return null;
+    const mime = bytes.startsWith("\x89PNG\r\n\x1a\n")
+      ? "image/png"
+      : bytes.startsWith("\xff\xd8\xff")
+        ? "image/jpeg"
+        : bytes.startsWith("RIFF") && bytes.slice(8, 12) === "WEBP"
+          ? "image/webp"
+          : null;
+    return mime && mime === header[1] ? { mime, base64 } : null;
+  } catch {
+    return null;
+  }
+}
+
 function previewJourney(bookId: string, cursor?: number): BookJourneySummary {
   const book = lsGet<ShelfBook[]>("books", []).find((b) => b.id === bookId);
   const key = book ? previewBookKey(book) : null;
@@ -1302,6 +1343,7 @@ function previewJourney(bookId: string, cursor?: number): BookJourneySummary {
   const completed = new Set(book?.completedChapterKeys);
   const summary: BookJourneySummary = {
     bookId,
+    completedAt: book?.isFinished ? (book.completedAt ?? null) : null,
     ...(key ? previewTime(key) : { totalCreditedSeconds: 0, recentSessions: [] }),
     markCount: marks.length,
     noteCount: marks.filter((m) => m.note?.trim()).length,
@@ -1898,6 +1940,9 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     async patchBookTypography(bookId, patch) {
       return previewTypography(bookId, patch);
     },
+    async getExportCover(bookId, purpose) {
+      return purpose === "excerpt" || purpose === "bookplate" ? previewCover(bookId) : null;
+    },
     async getBookJourney(bookId, cursor) {
       return previewJourney(bookId, cursor);
     },
@@ -1909,7 +1954,10 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     },
 
     async listShelfBooks() {
-      return lsGet<readonly ShelfBook[]>("books", []);
+      return lsGet<readonly ShelfBook[]>("books", []).map((book) => ({
+        ...book,
+        completedAt: book.isFinished ? (book.completedAt ?? null) : null,
+      }));
     },
     async listShelfGroups() {
       const books = lsGet<readonly ShelfBook[]>("books", []);
@@ -1955,6 +2003,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
         if (b.id !== bookId) return b;
         updated = {
           ...b,
+          completedAt: b.isFinished ? (b.completedAt ?? null) : null,
           title: patch.title !== undefined ? patch.title : b.title,
           author: patch.author !== undefined ? patch.author : b.author,
           ...(patch.description !== undefined ? { description: patch.description } : {}),
@@ -1983,6 +2032,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
         return {
           ...book,
           isFinished: finished,
+          completedAt: finished ? (book.completedAt ?? new Date().toISOString()) : null,
           completedChapterKeys,
           progressPercent: finished ? 100 : 0,
         };
@@ -1999,6 +2049,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
               completedChapterKeys: [],
               progressPercent: 0,
               isFinished: false,
+              completedAt: null,
             }
           : b,
       );
@@ -2123,6 +2174,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
           completedChapterKeys: [],
           progressPercent: 0,
           isFinished: false,
+          completedAt: null,
           lastOpenedAt: null,
           importedAt: now,
           fileSizeBytes: file.size,
@@ -2221,6 +2273,8 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
             ? b.completedChapterKeys
             : [...b.completedChapterKeys, params.completedChapterKey]
           : b.completedChapterKeys;
+        const finished =
+          b.isFinished || (b.totalChapters > 0 && completed.length >= b.totalChapters);
         return {
           ...b,
           currentChapterIndex: params.chapterIndex,
@@ -2233,7 +2287,8 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
           currentChapterTitle: params.chapterTitle,
           completedChapterKeys: completed,
           progressPercent: params.progressPercent,
-          isFinished: b.isFinished || (b.totalChapters > 0 && completed.length >= b.totalChapters),
+          isFinished: finished,
+          completedAt: b.isFinished ? (b.completedAt ?? null) : finished ? now : null,
           lastOpenedAt: now,
         };
       });
@@ -3584,7 +3639,13 @@ function createTauriClientAdapter(): ClientPort {
       });
       if (status) report?.(status);
     },
-    savePng: (filename, base64Png) => tauriInvoke("media_save_png", { filename, base64Png }),
+    savePng: (filename, base64Png, bookKey, scopeKey) =>
+      tauriInvoke("media_save_png", {
+        filename,
+        base64Png,
+        ...(bookKey ? { bookKey } : {}),
+        ...(scopeKey ? { scopeKey } : {}),
+      }),
     sharePng: (filename, base64Png, bookKey, scopeKey) =>
       tauriInvoke("media_share_png", {
         filename,
@@ -3684,6 +3745,8 @@ function createTauriClientAdapter(): ClientPort {
       }),
     patchBookTypography: mutation(patchBookTypography),
     getBookJourney: (bookId, cursor) => tauriInvoke("library_get_book_journey", { bookId, cursor }),
+    getExportCover: (bookId, purpose) =>
+      tauriInvoke("library_get_export_cover", { bookId, purpose }),
     listWishes: () => tauriInvoke("wishlist_list"),
     setWish: (input) => tauriInvoke("wishlist_set", { input }),
     listShelfBooks: () =>

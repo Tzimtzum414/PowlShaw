@@ -371,6 +371,9 @@ impl Client {
                     value["isFinished"] = json!(true);
                     value["progressPercent"] = json!(100);
                 }
+                if value["isFinished"] != true {
+                    value["completedAt"] = V::Null;
+                }
                 value["coverUrl"] = detail["cover"].take();
                 if value["coverUrl"].is_null()
                     && let Some(path) = detail["file"].as_str()

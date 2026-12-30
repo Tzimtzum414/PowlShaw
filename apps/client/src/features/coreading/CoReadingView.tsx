@@ -237,7 +237,7 @@ export function CoReadingView(props: CoReadingViewProps) {
           <h1 className="ps-display-title m-0 text-[25px] leading-none tracking-[0.02em] whitespace-nowrap lg:text-[28px]">
             共读
           </h1>
-          <div className="w-[clamp(120px,100cqi_-_176px,140px)] @min-[560px]:w-[176px] [&_button]:px-[2px]">
+          <div className="min-w-[152px] @min-[560px]:w-[188px]">
             <SlidingSegmentedControl
               variant="flat"
               options={sections}

@@ -13,6 +13,8 @@ mod progress;
 pub use progress::*;
 mod shelf;
 pub use shelf::*;
+mod share;
+pub use share::*;
 
 pub fn safe_key(s: &str) -> bool {
     (1..=128).contains(&s.len())
@@ -465,7 +467,7 @@ fn detach_metadata_without_deleting_row(db: &Connection, id: &str) -> Result<()>
         }
         db.execute(
             "DELETE FROM client_settings WHERE key IN
-             ('cover:'||?1,'hide:'||?1,'finished:'||?1,'memo:'||?1)",
+             ('cover:'||?1,'hide:'||?1,'finished:'||?1,'completed_at:'||?1,'memo:'||?1)",
             [id],
         )?;
     }

@@ -267,7 +267,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
               type="button"
               aria-pressed={active}
               onClick={() => handleSelectBuiltin(opt.key)}
-              className={`flex ${compact ? "min-h-[44px]" : "min-h-[36px] [@media(pointer:coarse)]:min-h-[44px]"} cursor-pointer items-center justify-between gap-1.5 border px-2 text-left transition-colors duration-[140ms] ${
+              className={`flex ${compact ? "min-h-[44px]" : "min-h-[36px] [@media(pointer:coarse)]:min-h-[44px]"} cursor-pointer items-center justify-between gap-2 border px-3 text-left transition-colors duration-[140ms] ${
                 active
                   ? "border-[var(--accent-vermilion)] bg-[var(--surface-mark-reading)] text-[var(--accent-vermilion-ink)]"
                   : "border-[var(--border-control)] bg-[var(--bg-sheet)] text-[var(--ink-primary)] hover:border-[var(--ink-primary)] hover:bg-[var(--bg-whisper)]"
@@ -316,7 +316,7 @@ export function ReadingFontPicker({ compact = false }: Readonly<ReadingFontPicke
                     type="button"
                     aria-pressed={active}
                     onClick={() => handleSelectCustom(meta)}
-                    className={`flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-2 text-left ${
+                    className={`flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-3 text-left ${
                       compact
                         ? "min-h-[44px]"
                         : "min-h-[34px] [@media(pointer:coarse)]:min-h-[44px]"

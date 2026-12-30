@@ -286,7 +286,7 @@ export function LibraryReaderDrawers({
       )}
       {panel === "related" && (
         <>
-          <div className="border-b border-[var(--border-hair)] [&_button]:rounded-[var(--ps-radius-control)]">
+          <div className="ps-no-scrollbar overflow-x-auto border-b border-[var(--border-hair)] [&_button]:rounded-[var(--ps-radius-control)]">
             <SlidingSegmentedControl
               ariaLabel="查看边注、关联或评注"
               options={tabs.map(({ value, label, count }) => ({

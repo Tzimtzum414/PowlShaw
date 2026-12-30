@@ -43,9 +43,18 @@ impl Partition {
         })
     }
     pub fn next_round(&self, id: &str) -> Result<()> {
+        let tx = self
+            .db
+            .is_autocommit()
+            .then(|| self.db.unchecked_transaction())
+            .transpose()?;
         self.db.execute("INSERT INTO reading_progress(book_id,reading_round,updated_at) VALUES(?,2,unixepoch()*1000)
  ON CONFLICT(book_id) DO UPDATE SET current_locator=NULL,furthest_locator=NULL,completed_json='[]',
  furthest_index=-1,furthest_offset=-1,reading_round=reading_round+1,updated_at=excluded.updated_at",[id])?;
+        self.clear_completion(id)?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn clear_progress(&self, id: &str) -> Result<()> {
@@ -62,10 +71,17 @@ impl Partition {
                 [id]
             )? == 1
         );
-        if tx.table_exists(None, "client_settings")? {
-            tx.execute("DELETE FROM client_settings WHERE key='finished:'||?", [id])?;
-        }
+        self.clear_completion(id)?;
         tx.commit()?;
+        Ok(())
+    }
+    fn clear_completion(&self, id: &str) -> Result<()> {
+        if self.db.table_exists(None, "client_settings")? {
+            self.db.execute(
+                "DELETE FROM client_settings WHERE key IN ('finished:'||?1,'completed_at:'||?1)",
+                [id],
+            )?;
+        }
         Ok(())
     }
     pub fn correct_session(&self, session: &str, seconds: u32) -> Result<()> {

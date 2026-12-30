@@ -1892,11 +1892,17 @@ pub(crate) fn revoke_png(app: &AppHandle, book: Option<&str>, scope: Option<&str
     let _ = (generation, book, scope);
 }
 
-pub fn save_png(app: &AppHandle, filename: &str, base64_png: &str) -> Result<V> {
+pub fn save_png_scoped(
+    app: &AppHandle,
+    filename: &str,
+    base64_png: &str,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<V> {
     let (name, bytes) = crate::media::png(filename, base64_png)?;
     #[cfg(target_os = "android")]
     {
         drop(bytes);
+        recheck()?;
         call(
             app,
             "savePng",
@@ -1914,6 +1920,7 @@ pub fn save_png(app: &AppHandle, filename: &str, base64_png: &str) -> Result<V> 
         else {
             return Ok(json!({"saved":false}));
         };
+        recheck()?;
         #[cfg(desktop)]
         let (mut out, path) = {
             let mut path = file.into_path()?;

@@ -1058,6 +1058,7 @@ function LibraryReaderSession(props: Props) {
             activeFont={font}
             open
             onClose={() => setExcerpt(null)}
+            brandKind="library_work"
             quote={excerpt.quote}
             source={{
               // The library endpoint returns published works to the public audience.

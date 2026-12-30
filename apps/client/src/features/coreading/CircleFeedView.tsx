@@ -230,7 +230,7 @@ export function CircleFeedView({
             <button
               type="button"
               key={key}
-              className="ps-choice shrink-0 px-2 sm:px-3"
+              className="ps-choice shrink-0 whitespace-nowrap"
               aria-pressed={filter === key}
               onClick={() => onFilter(key)}
             >
@@ -504,6 +504,7 @@ function FeedCard({
           <ExcerptCardModal
             open
             onClose={close}
+            brandKind={bubble ? "coreading" : "local"}
             quote={entry.quoteText}
             source={{
               visibility: bubble ? "circle" : "public",

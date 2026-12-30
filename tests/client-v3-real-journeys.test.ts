@@ -1152,6 +1152,10 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
 
   it("keeps Ex-Libris on four papers with accessible coarse-pointer controls", () => {
     const excerpt = clientSource("reader/ExcerptAndLightbox.tsx");
+    const bookplate = readFileSync(
+      new URL("../packages/reader-core/src/bookplate.ts", import.meta.url),
+      "utf8",
+    );
     const tokens = clientSource("styles/v3-tokens.css");
     const clientStyles = clientSource("styles/v3-client.css");
     const themes = /const EXCERPT_THEMES\b[^=]*=\s*\[([\s\S]*?)\];/u.exec(excerpt)?.[1] ?? "";
@@ -1172,7 +1176,7 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
     expect(excerpt).toContain("min-h-[44px] min-w-[44px]");
     expect(excerpt).toContain("rounded-[5px]");
     expect(excerpt).not.toContain("rounded-[5px]!");
-    expect(excerpt).toContain("POWLSHAW · EX LIBRIS");
+    expect(bookplate).toContain("EX LIBRIS");
     expect(excerpt).not.toContain("素纸刊页");
     expect(tokens).toContain("--ps-touch-target: 44px");
     expect(tokens).toContain("--ps-radius-control: 5px");

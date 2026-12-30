@@ -443,7 +443,7 @@ export function SegmentTrack({
   count: number;
   index: number;
   children: ReactNode;
-  role: "group" | "radiogroup";
+  role: "group" | "radiogroup" | "tablist";
   "aria-label": string;
   "aria-orientation"?: "horizontal";
   className?: string;
@@ -496,7 +496,7 @@ export function SegmentedTabs<T extends string>({
           ref={(button) => {
             buttons.current[i] = button;
           }}
-          className="ps-choice min-h-[44px] min-w-[44px] cursor-pointer border-0 bg-transparent px-1 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-tight"
+          className="ps-choice min-h-[44px] min-w-[44px] cursor-pointer border-0 bg-transparent font-[family-name:var(--font-ui)] text-[13px] font-medium leading-tight whitespace-nowrap"
           onClick={() => {
             if (i !== index) onChange(option.value);
           }}
@@ -1026,6 +1026,10 @@ export function WarmDialog({
   onClose,
   title,
   subtitle,
+  headerLeft,
+  footer,
+  fullHeightMobile = false,
+  bodyClassName = "",
   widthClass = "w-[min(460px,calc(100vw-24px))]",
   children,
 }: Readonly<{
@@ -1033,6 +1037,10 @@ export function WarmDialog({
   onClose: () => void;
   title: string;
   subtitle?: string;
+  headerLeft?: ReactNode;
+  footer?: ReactNode;
+  fullHeightMobile?: boolean;
+  bodyClassName?: string;
   hideHeader?: boolean;
   widthClass?: string;
   children: ReactNode;
@@ -1103,7 +1111,7 @@ export function WarmDialog({
       ref={dialogRef}
       {...({ closedby: "any" } as Record<string, string>)}
       aria-label={title}
-      className="ps-dialog overscroll-contain"
+      className={`ps-dialog overscroll-contain ${fullHeightMobile ? "ps-dialog--studio" : ""}`.trim()}
       style={{ top: "var(--ps-overlay-top)", bottom: "var(--ps-overlay-bottom)" }}
       onKeyDown={(event) => handleModalEscape(event, onClose)}
       onCancel={(e) => {
@@ -1130,19 +1138,24 @@ export function WarmDialog({
     >
       <div
         className={`ps-dialog-panel flex flex-col overflow-hidden rounded-[var(--ps-radius-modal)] border border-[var(--ps-border-card-strong)] ps-surface-mist shadow-[var(--ps-shadow-float)] ${widthClass}`}
-        style={{ maxHeight: "calc(var(--ps-overlay-available) - 24px)" }}
+        style={
+          fullHeightMobile ? undefined : { maxHeight: "calc(var(--ps-overlay-available) - 24px)" }
+        }
       >
         {!hideHeader && (
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hair)] px-5 py-3">
-            <div className="min-w-0">
-              <h2 className="ps-display-title m-0 truncate text-[20px] leading-snug text-[var(--ink-primary)]">
-                {title}
-              </h2>
-              {subtitle ? (
-                <p className="mt-1 mb-0 line-clamp-2 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-relaxed text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
-                  {subtitle}
-                </p>
-              ) : null}
+            <div className="flex min-w-0 items-center gap-2">
+              {headerLeft}
+              <div className="min-w-0">
+                <h2 className="ps-display-title m-0 truncate text-[20px] leading-snug text-[var(--ink-primary)]">
+                  {title}
+                </h2>
+                {subtitle ? (
+                  <p className="mt-1 mb-0 line-clamp-2 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-relaxed text-[var(--ink-secondary)] [overflow-wrap:anywhere]">
+                    {subtitle}
+                  </p>
+                ) : null}
+              </div>
             </div>
             <button
               type="button"
@@ -1154,7 +1167,8 @@ export function WarmDialog({
             </button>
           </div>
         )}
-        <div className="ps-drawer-scroll px-5 py-4">{children}</div>
+        <div className={`ps-drawer-scroll px-5 py-4 ${bodyClassName}`.trim()}>{children}</div>
+        {footer ? <div className="ps-dialog-footer">{footer}</div> : null}
       </div>
     </dialog>
   );

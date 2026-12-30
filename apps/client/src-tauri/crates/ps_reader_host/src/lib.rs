@@ -220,6 +220,38 @@ pub fn image_mime(bytes: &[u8]) -> Result<&'static str> {
     Ok(validate_image(bytes)?.mime)
 }
 
+pub const MAX_EXPORT_COVER_BYTES: usize = 8 << 20;
+
+pub fn validate_export_cover(bytes: &[u8], declared: Option<&str>) -> Result<ImageInfo> {
+    ensure!(bytes.len() <= MAX_EXPORT_COVER_BYTES);
+    let image = validate_image(bytes)?;
+    ensure!(matches!(
+        image.mime,
+        "image/png" | "image/jpeg" | "image/webp"
+    ));
+    ensure!(declared.is_none_or(|mime| mime == image.mime));
+    Ok(image)
+}
+
+#[test]
+fn export_cover_requires_bounded_matching_raster_data() -> Result<()> {
+    let webp = b"RIFF\x12\0\0\0WEBPVP8L\x06\0\0\0\x2f\0\0\0\0\0";
+    assert_eq!(validate_export_cover(webp, None)?.mime, "image/webp");
+    assert!(validate_export_cover(webp, Some("image/jpeg")).is_err());
+    assert!(validate_export_cover(b"<svg/>", None).is_err());
+    assert!(validate_export_cover(b"\x89PNG\r\n\x1a\n", None).is_err());
+    let gif =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;";
+    assert_eq!(validate_image(gif)?.mime, "image/gif");
+    assert!(validate_export_cover(gif, None).is_err());
+    let mut jpeg = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0\xff\xda\0\x08\x01\x01\0\0\x3f\0\0\xff\xd9".to_vec();
+    jpeg.resize(MAX_EXPORT_COVER_BYTES, 0);
+    assert_eq!(validate_export_cover(&jpeg, Some("image/jpeg"))?.width, 1);
+    jpeg.push(0);
+    assert!(validate_export_cover(&jpeg, None).is_err());
+    Ok(())
+}
+
 pub const CSP: &str = "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; img-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; sandbox allow-same-origin";
 fn parse_url(url: &str) -> Option<(&str, &str)> {
     [

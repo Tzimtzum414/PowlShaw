@@ -1,4 +1,14 @@
 export * from "./excerpt.ts";
+export {
+  SHARE_CARD_PALETTES,
+  SHARE_CARD_FONTS,
+  type ShareCardPaperKey,
+  type ShareCardPalette,
+  type ShareCardFonts,
+} from "./share-card-theme.ts";
+export * from "./share-card-cover.ts";
+export * from "./excerpt-card.ts";
+export * from "./bookplate.ts";
 export * from "./text-anchor.ts";
 export * from "./highlight-sweepline.ts";
 export * from "./bubble-clustering.ts";

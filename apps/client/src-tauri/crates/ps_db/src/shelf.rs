@@ -59,6 +59,7 @@ pub struct ShelfBook {
     pub completed_chapter_keys: Vec<String>,
     pub progress_percent: f64,
     pub is_finished: bool,
+    pub completed_at: Option<String>,
     pub last_opened_at: Option<String>,
     pub imported_at: String,
     pub file_size_bytes: u64,
@@ -94,6 +95,12 @@ impl Partition {
             return Ok(Vec::new());
         }
         let personal = self.scope == "device";
+        // Legacy partitions can be inspected before the client has mounted them.
+        let completion = if self.db.table_exists(None, "client_settings")? {
+            "(SELECT json_extract(value,'$') FROM client_settings WHERE key='completed_at:'||b.id)"
+        } else {
+            "NULL"
+        };
         let filter = if only.is_some() {
             "b.id IN (SELECT value FROM json_each(?2)) AND"
         } else {
@@ -108,7 +115,7 @@ impl Partition {
  (SELECT json_group_array(chapter_key) FROM (SELECT chapter_key FROM chapter_completions WHERE book_id=b.id AND reading_round=coalesce(p.reading_round,1) ORDER BY chapter_key)),
  (SELECT json_group_array(gid) FROM (SELECT s.id AS gid FROM shelves s JOIN shelf_books m ON s.id=m.shelf_id WHERE m.book_id=b.id AND s.deleted_at IS NULL AND m.deleted_at IS NULL ORDER BY s.sort_order,s.id)),
  (SELECT json_extract(value_json,'$') FROM preferences WHERE scope_key=b.scope_key AND target_kind='book' AND target_id=b.id AND key='reading_presentation'),
- b.local_file_released
+ b.local_file_released,{completion}
  FROM local_books b LEFT JOIN book_metadata_overrides o ON o.book_id=b.id LEFT JOIN file_bindings f ON f.book_id=b.id LEFT JOIN reading_progress p ON p.book_id=b.id
  LEFT JOIN spine_items cur ON cur.book_id=b.id AND cur.ordinal=(CASE WHEN json_valid(p.current_locator) THEN coalesce(json_extract(p.current_locator,'$.chapterIndex'),0) ELSE 0 END)
  WHERE {filter} b.availability!='quarantine' AND b.status!='taken_down' AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
@@ -174,6 +181,7 @@ impl Partition {
                 current_locator: parse_text_locator(raw.as_deref()),
                 furthest_locator: parse_text_locator(r.get::<_, Option<String>>(23)?.as_deref()),
                 is_finished: total > 0 && completed.len() == total,
+                completed_at: r.get(29)?,
                 completed_chapter_keys: completed,
                 last_opened_at: r.get(14)?,
                 imported_at: r.get(15)?,

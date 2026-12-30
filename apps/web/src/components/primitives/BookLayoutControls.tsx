@@ -83,7 +83,7 @@ export function BookLayoutControls({ author }: { author: boolean }) {
             <button
               key={key}
               type="button"
-              className="min-h-[44px] border border-[var(--border-control)] aria-pressed:bg-[var(--surface-mark-reading)] aria-pressed:text-[var(--accent-vermilion-ink)]"
+              className="min-h-[44px] border border-[var(--border-control)] px-3 aria-pressed:bg-[var(--surface-mark-reading)] aria-pressed:text-[var(--accent-vermilion-ink)]"
               aria-pressed={prefs[key]}
               onClick={() => setBookLayout({ [key]: !prefs[key] })}
             >

@@ -25,6 +25,13 @@ export type CoReadingPresentation = "prose" | "comic" | "fixed";
 export type BookFormat = CoReadingSourceFormat | "COREADING";
 
 export type ShelfBookOrigin = "local" | "coreading";
+
+export interface ExportCoverAsset {
+  readonly mime: "image/png" | "image/jpeg" | "image/webp";
+  readonly base64: string;
+  readonly width?: number;
+  readonly height?: number;
+}
 export type TxtEncoding = "auto" | "utf-8" | "gb18030" | "big5" | "shift_jis";
 export type StorageMode = "copy" | "link";
 export type FileBindingStatus = "ready" | "missing" | "permission_lost" | "changed" | "offline";
@@ -156,6 +163,8 @@ export interface ShelfBook {
   readonly completedChapterKeys: readonly string[];
   readonly progressPercent: number;
   readonly isFinished: boolean;
+  /** Missing only on legacy preview records. Never derived from lastOpenedAt. */
+  readonly completedAt?: string | null;
   readonly lastOpenedAt?: string | null;
   readonly importedAt: string;
   readonly fileSizeBytes: number;
@@ -323,6 +332,7 @@ export type BookTypographyPatch = BookTypographyOverride & {
 };
 
 export interface BookJourneySummary {
+  readonly completedAt: string | null;
   readonly bookId: string;
   readonly totalCreditedSeconds: number;
   readonly recentSessions: readonly {

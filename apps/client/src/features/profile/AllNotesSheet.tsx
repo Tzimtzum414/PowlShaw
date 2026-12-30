@@ -483,7 +483,7 @@ function NoteDetailPane({
                         type="button"
                         aria-pressed={active}
                         onClick={() => setColor(item.color)}
-                        className="ps-ui-label inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[var(--ps-radius-control)] border px-2.5 text-[12px]"
+                        className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                         style={{
                           borderColor: active ? "var(--accent-vermilion)" : "var(--border-hair)",
                           backgroundColor: active ? "var(--bg-whisper)" : "transparent",
@@ -504,7 +504,7 @@ function NoteDetailPane({
                       type="button"
                       aria-pressed={color === "custom"}
                       onClick={() => setColor("custom")}
-                      className="ps-ui-label inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[var(--ps-radius-control)] border px-2.5 text-[12px]"
+                      className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                       style={{
                         borderColor:
                           color === "custom" ? "var(--accent-vermilion)" : "var(--border-hair)",
@@ -529,7 +529,7 @@ function NoteDetailPane({
                         type="button"
                         aria-pressed={active}
                         onClick={() => setStyle(item.style)}
-                        className="ps-ui-label min-h-[38px] cursor-pointer rounded-[var(--ps-radius-control)] border px-2.5 text-[12px]"
+                        className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                         style={{
                           borderColor: active ? "var(--accent-vermilion)" : "var(--border-hair)",
                           backgroundColor: active ? "var(--bg-whisper)" : "transparent",
@@ -1160,7 +1160,7 @@ export function AllNotesSheet({
                       type="button"
                       aria-pressed={exportFormat === fmt}
                       onClick={() => setExportFormat(fmt)}
-                      className="ps-ui-label min-h-[38px] cursor-pointer rounded-[var(--ps-radius-control)] border px-2.5 text-[12px]"
+                      className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                       style={{
                         borderColor:
                           exportFormat === fmt ? "var(--accent-vermilion)" : "var(--border-hair)",
@@ -1195,7 +1195,7 @@ export function AllNotesSheet({
                     type="button"
                     disabled={updating || !exportMarks.length || saving}
                     onClick={download}
-                    className="ps-cta ps-cta--compact min-h-[40px] px-4"
+                    className="ps-cta ps-cta--compact"
                   >
                     {saving
                       ? "导出中…"
@@ -1243,7 +1243,7 @@ export function AllNotesSheet({
                           setChapter("");
                           setTagFilter("");
                         }}
-                        className="ps-ui-label flex min-h-[40px] w-full cursor-pointer items-center justify-between rounded-[var(--ps-radius-control)] border-0 border-l-2 bg-transparent px-3 text-left text-[13px]"
+                        className="ps-ui-label flex min-h-[44px] w-full cursor-pointer items-center justify-between rounded-[var(--ps-radius-control)] border-0 border-l-2 bg-transparent px-3 text-left text-[13px]"
                         style={{
                           borderLeftColor: active ? "var(--accent-vermilion)" : "transparent",
                           backgroundColor: active ? "var(--bg-sheet)" : "transparent",
@@ -1278,7 +1278,7 @@ export function AllNotesSheet({
                               setBook(active ? "" : key);
                               setChapter("");
                             }}
-                            className="ps-ui-label flex min-h-[38px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--ps-radius-control)] border-0 border-l-2 bg-transparent px-3 text-left text-[13px]"
+                            className="ps-ui-label flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--ps-radius-control)] border-0 border-l-2 bg-transparent px-3 text-left text-[13px]"
                             style={{
                               borderLeftColor: active ? "var(--accent-vermilion)" : "transparent",
                               backgroundColor: active ? "var(--bg-sheet)" : "transparent",
@@ -1313,7 +1313,7 @@ export function AllNotesSheet({
                               setCollection("all");
                               setTagFilter(active ? "" : t);
                             }}
-                            className="ps-ui-label min-h-[32px] cursor-pointer rounded-[var(--ps-radius-control)] border px-2 text-[12px]"
+                            className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                             style={{
                               borderColor: active
                                 ? "var(--accent-vermilion)"
@@ -1350,7 +1350,7 @@ export function AllNotesSheet({
                           setChapter("");
                           setTagFilter("");
                         }}
-                        className="ps-ui-label min-h-[38px] shrink-0 cursor-pointer rounded-[var(--ps-radius-control)] border px-2.5 text-[12px]"
+                        className="ps-ui-label min-h-[44px] min-w-[44px] shrink-0 cursor-pointer rounded-[var(--ps-radius-control)] border px-3 text-[12px] whitespace-nowrap"
                         style={{
                           borderColor: active ? "var(--accent-vermilion)" : "var(--border-hair)",
                           backgroundColor: active ? "var(--bg-whisper)" : "transparent",
@@ -1372,13 +1372,13 @@ export function AllNotesSheet({
                       placeholder="搜索书名、原文、笔记或标签…"
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
-                      className="ps-ui-label min-h-[42px] min-w-0 flex-1 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-page)] px-3 text-[13.5px] text-[var(--ink-primary)]"
+                      className="ps-ui-label min-h-[44px] min-w-0 flex-1 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-page)] px-3 text-[13.5px] text-[var(--ink-primary)]"
                     />
                     <button
                       type="button"
                       aria-expanded={showFilters}
                       onClick={() => setShowFilters((v) => !v)}
-                      className="ps-ui-label inline-flex min-h-[42px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-transparent px-2.5 text-[12.5px] text-[var(--ink-secondary)]"
+                      className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-transparent px-3 text-[12.5px] text-[var(--ink-secondary)]"
                     >
                       <Icon name="sliders" size={15} />
                       {activeFilterCount > 0 ? activeFilterCount : "筛选"}
@@ -1396,7 +1396,7 @@ export function AllNotesSheet({
                               setBook(e.target.value);
                               setChapter("");
                             }}
-                            className="mt-1 min-h-[40px] w-full rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-2.5 text-[13px] text-[var(--ink-primary)]"
+                            className="mt-1 min-h-[44px] w-full rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[13px] text-[var(--ink-primary)]"
                           >
                             <option value="">全部书目</option>
                             {Array.from(books, ([k, t]) => (
@@ -1413,7 +1413,7 @@ export function AllNotesSheet({
                           <select
                             value={chapter}
                             onChange={(e) => setChapter(e.target.value)}
-                            className="mt-1 min-h-[40px] w-full rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-2.5 text-[13px] text-[var(--ink-primary)]"
+                            className="mt-1 min-h-[44px] w-full rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-3 text-[13px] text-[var(--ink-primary)]"
                           >
                             <option value="">全部章节</option>
                             {chaptersForBook.map((ch) => (
@@ -1431,7 +1431,7 @@ export function AllNotesSheet({
                             type="button"
                             aria-pressed={kind === k}
                             onClick={() => setKind(k)}
-                            className="ps-ui-label min-h-[34px] cursor-pointer rounded-[var(--ps-radius-control)] border px-2.5 text-[12px]"
+                            className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                             style={{
                               borderColor:
                                 kind === k ? "var(--accent-vermilion)" : "var(--border-hair)",
@@ -1453,7 +1453,7 @@ export function AllNotesSheet({
                               type="button"
                               aria-pressed={color === c}
                               onClick={() => setColor(c)}
-                              className="ps-ui-label inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-[var(--ps-radius-control)] border px-2.5 text-[12px]"
+                              className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                               style={{
                                 borderColor:
                                   color === c ? "var(--accent-vermilion)" : "var(--border-hair)",
@@ -1482,7 +1482,7 @@ export function AllNotesSheet({
                               type="button"
                               aria-pressed={styleFilter === s}
                               onClick={() => setStyleFilter(s)}
-                              className="ps-ui-label min-h-[34px] cursor-pointer rounded-[var(--ps-radius-control)] border px-2 text-[12px]"
+                              className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border px-3 text-[12px]"
                               style={{
                                 borderColor:
                                   styleFilter === s
@@ -1499,7 +1499,7 @@ export function AllNotesSheet({
                         <button
                           type="button"
                           onClick={() => setSort(sort === "recent" ? "book_order" : "recent")}
-                          className="ps-ui-label min-h-[34px] cursor-pointer border-0 bg-transparent px-1 text-[12px] text-[var(--accent-vermilion-ink)]"
+                          className="ps-ui-label min-h-[44px] cursor-pointer border-0 bg-transparent px-2 text-[12px] text-[var(--accent-vermilion-ink)]"
                         >
                           {sort === "recent" ? "排序：最近编辑" : "排序：书内顺序"}
                         </button>
@@ -1611,6 +1611,13 @@ export function AllNotesSheet({
         <ExcerptCardModal
           open
           onClose={() => setExcerptKey(null)}
+          brandKind={
+            sourceBook?.origin === "coreading"
+              ? "coreading"
+              : personalNote
+                ? "local"
+                : "library_work"
+          }
           quote={excerpt.exact}
           source={{
             visibility: personalNote

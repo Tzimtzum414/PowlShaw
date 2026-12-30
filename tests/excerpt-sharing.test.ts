@@ -11,6 +11,7 @@ import {
 } from "@powlshaw/reader-core";
 import {
   drawExcerptCardSync,
+  ensureExcerptFontsReady,
   type ExcerptCardInput,
 } from "../apps/web/src/lib/ui/excerpt-card-export";
 import { resolveReadingFontStack } from "../apps/web/src/lib/ui/reading-fonts";
@@ -219,7 +220,7 @@ describe("client and web excerpt options", () => {
         includeReader: !!(mask & 4),
         includeDate: !!(mask & 8),
       };
-      const signature = [mask & 4 ? "@山雀" : "", mask & 8 ? "2026.12.28" : ""]
+      const signature = [mask & 4 ? "@山雀" : "", mask & 8 ? "2026-12-28" : ""]
         .filter(Boolean)
         .join(" · ");
       const source = mask & 1 ? "《书名》 · 作者" : "";
@@ -233,23 +234,18 @@ describe("client and web excerpt options", () => {
         includeDate: false,
       });
       const expected = [
-        "“",
         input.quoteText,
         source,
         chapter,
-        signature,
-        signature && "PowlShaw",
+        data.includeDate && "2026-12-28",
+        data.includeReader && "山雀",
+        ...(data.includeSource ? ["POWLSHAW · ", "文库"] : ["POWLSHAW"]),
       ].filter(Boolean);
       for (const style of ["washi", "vermilion", "celadon", "inkstone"] as const) {
         const result = paint({ ...data, style });
         expect(result.labels).toEqual(expected);
         expect(result.height).toBe(
-          base.height +
-            (mask ? 22 : 0) +
-            (source || chapter ? 18 : 0) +
-            (source ? 23 : 0) +
-            (chapter ? 20 : 0) +
-            (signature ? 32 : 0),
+          base.height + (source || chapter ? 24 : 0) + (source ? 50 : 0) + (chapter ? 42 : 0),
         );
       }
     },
@@ -262,10 +258,45 @@ describe("client and web excerpt options", () => {
       publicUrlLabel: "private",
       sourceKind: "reading_book" as const,
     };
-    expect(paint(legacy).labels).toEqual(["“", "纸上的风", "《书名》 · 作者", "第一章"]);
+    expect(paint(legacy).labels).toEqual([
+      "纸上的风",
+      "《书名》 · 作者",
+      "第一章",
+      "POWLSHAW · ",
+      "共读",
+    ]);
     expect(paint({ ...legacy, includeDate: true, includeSource: false }).labels).toContain(
-      "2026.12.28",
+      "2026-12-28",
     );
+  });
+  it.each(["展厅", "随笔", "时光机"])(
+    "keeps the explicit %s imprint unless source is hidden",
+    (tag) => {
+      const data = { ...input, brandLabel: "POWLSHAW · " + tag };
+      expect(paint(data).labels.slice(-2).join("")).toBe(data.brandLabel);
+      expect(paint({ ...data, includeSource: false }).labels.at(-1)).toBe("POWLSHAW");
+    },
+  );
+  it("keeps a peer note separate from the reader's thought and ignores stale legacy fields", () => {
+    const data = {
+      ...input,
+      includeReader: true,
+      includeNote: true,
+      noteText: "旧批注",
+      noteAuthor: "旧署名",
+      noteEntries: [
+        { text: "同读批注", attribution: "白鹭" },
+        { text: "我的想法", attribution: "山雀" },
+      ],
+    };
+    const { labels } = paint(data);
+    expect(labels.slice(1, 5)).toEqual(["同读批注", "—— 白鹭", "我的想法", "—— 山雀"]);
+    expect(labels).not.toContain("山雀");
+    expect(labels.join("")).not.toMatch(/旧批注|旧署名/);
+    expect(paint({ ...data, includeNote: false }).labels).toEqual(
+      paint({ ...input, includeReader: true }).labels,
+    );
+    expect(paint({ ...data, noteEntries: [] }).labels).not.toContain("旧批注");
   });
   it("keeps the publisher imprint independent from optional reader and date labels", () => {
     const { labels } = paint({
@@ -292,7 +323,7 @@ describe("client and web excerpt options", () => {
     expect(allowed).toEqual({ privateNote: true, noteAuthor: "", noteText: "只给自己" });
     expect(paint({ ...input, ...allowed, includeNote: false }).labels).not.toContain(own.noteText);
     const attached = paint({ ...input, ...allowed, includeNote: true, noteLabel: "批注" });
-    expect(attached.labels).toContain("批注");
+    expect(attached.labels).toContain("—— 批注");
     expect(attached.rows.find((row) => row.text === "只给自己")?.font).toContain("Zhuque Fangsong");
     for (const displayName of ["user_1001", "a@b.c", "123456789", "reviewer:123"]) {
       expect(
@@ -381,10 +412,10 @@ describe("client and web excerpt options", () => {
   });
   it("draws the Web system stack, indents two em and falls back on unavailable imports", () => {
     const fontData = { ...input, readingFont: "system_sans" as const };
-    const body = (data: ExcerptCardInput) => paint(data).rows[1]!;
+    const body = (data: ExcerptCardInput) => paint(data).rows[0]!;
     const original = body(fontData);
     expect(original.font).toContain("Source Han Serif SC");
-    expect(body({ ...fontData, firstLineIndent: true }).x - original.x).toBe(42);
+    expect(body({ ...fontData, firstLineIndent: true }).x - original.x).toBe(100);
     expect(body({ ...fontData, followReadingFont: true }).font).toContain("system-ui");
     const imported = { ...input, readingFont: "custom:abcd" as const, followReadingFont: true };
     expect(body(imported).font).toBe(original.font);
@@ -393,6 +424,26 @@ describe("client and web excerpt options", () => {
       fonts: Object.assign([{ family, status: "loaded" }], { check: () => true }),
     });
     expect(body(imported).font).toContain(family);
+  });
+  it("warms the Web quote, both note bodies and the date before PNG export", async () => {
+    const load = vi.fn().mockResolvedValue([{ status: "loaded" }]);
+    vi.stubGlobal("document", { fonts: { load } });
+    vi.stubGlobal("window", { setTimeout: () => 0 });
+    await expect(
+      ensureExcerptFontsReady({
+        ...input,
+        includeNote: true,
+        noteEntries: [{ text: "甲" }, { text: "乙" }],
+      }),
+    ).resolves.toBe(true);
+    for (const family of ["Source Han Serif SC", "Newsreader"]) {
+      expect(load).toHaveBeenCalledWith(`400 18px "${family}"`, input.quoteText);
+    }
+    expect(load).toHaveBeenCalledWith('400 18px "Zhuque Fangsong"', "甲乙");
+    expect(load).toHaveBeenCalledWith(
+      '400 18px "JetBrains Mono"',
+      expect.stringContaining("0123456789-"),
+    );
   });
   it("loads the client face with the actual glyphs and strips unresolved CSS variables", async () => {
     const load = vi.fn().mockResolvedValue([{ status: "loaded" }]);
@@ -407,7 +458,7 @@ describe("client and web excerpt options", () => {
     };
     expect(await loadExcerptFont(undefined, "正文")).toBeNull();
     expect(await loadExcerptFont(font, "正文")).toBe('"Local"');
-    expect(load).toHaveBeenCalledWith('400 42px "Local"', "正文");
+    expect(load).toHaveBeenCalledWith('400 48px "Local"', "正文");
     load.mockRejectedValueOnce(new Error("unavailable"));
     expect(await loadExcerptFont(font, "正文")).toBeNull();
     expect(

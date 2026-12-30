@@ -3451,9 +3451,9 @@ export function App() {
     queueTypographySave(next);
   };
 
-  async function savePng(filename: string, base64Png: string) {
+  async function savePng(filename: string, base64Png: string, bookKey?: string, scopeKey?: string) {
     if (!sameView() || changingSession.current) throw new Error("暂时无法保存");
-    const result = await port.savePng(filename, base64Png);
+    const result = await port.savePng(filename, base64Png, bookKey, scopeKey);
     if (result.saved && sameView()) notify("图片已保存", "success");
     return result;
   }
@@ -5025,6 +5025,9 @@ export function App() {
                     onCloseFolderScanPreview: () => setFolderScanPreview(null),
                     onConfirmFolderScan: confirmFolderScan,
                     nativeDragging,
+                    onSavePng: savePng,
+                    onSharePng: sharePng,
+                    onCopyPng: copyPng,
                   }}
                   books={books}
                   shelfLoadState={shelfLoadState}

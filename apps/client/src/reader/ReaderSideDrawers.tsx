@@ -1069,7 +1069,7 @@ function PersonalNotes({
               type="button"
               aria-pressed={kind === k}
               onClick={() => setKind(k)}
-              className="ps-choice min-h-[44px] min-w-[44px] px-2.5 text-[12px]"
+              className="ps-choice min-h-[44px] min-w-[44px] text-[12px] whitespace-nowrap"
             >
               {label}
             </button>
@@ -1097,7 +1097,7 @@ function PersonalNotes({
                 type="button"
                 aria-pressed={color === c}
                 onClick={() => setColor(c)}
-                className="ps-choice min-h-[44px] min-w-[44px] px-2 text-[12px]"
+                className="ps-choice ps-choice--compact min-h-[44px] min-w-[44px] text-[12px] whitespace-nowrap"
               >
                 {label}
               </button>

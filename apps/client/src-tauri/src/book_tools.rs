@@ -244,7 +244,15 @@ impl Client {
 
     pub(super) fn book_journey(&self, book: &str, cursor: &V) -> Result<V> {
         let p = self.part(book)?;
-        let summary = journey(p, book, cursor)?;
+        let mut summary = journey(p, book, cursor)?;
+        summary["completedAt"] = if (summary["chaptersTotal"] != 0
+            && summary["chaptersTotal"] == summary["chaptersCompleted"])
+            || super::get(p, &format!("finished:{book}"), V::Null)? == true
+        {
+            super::get(p, &format!("completed_at:{book}"), V::Null)?
+        } else {
+            V::Null
+        };
         self.ensure_readable(p, book)?;
         Ok(summary)
     }

@@ -517,14 +517,14 @@ export function AdminBulletinsClient({
                     <button
                       type="button"
                       onClick={() => insertFormatSnippet("**", "**", "重点说明")}
-                      className="min-h-[28px] cursor-pointer border border-[var(--border-hair)] bg-[var(--bg-page)] px-2 text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
+                      className="min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-hair)] bg-[var(--bg-page)] px-3 text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
                     >
                       加粗
                     </button>
                     <button
                       type="button"
                       onClick={() => insertFormatSnippet("- ", "", "要点内容")}
-                      className="min-h-[28px] cursor-pointer border border-[var(--border-hair)] bg-[var(--bg-page)] px-2 text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
+                      className="min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-hair)] bg-[var(--bg-page)] px-3 text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
                     >
                       列表
                     </button>
@@ -533,7 +533,7 @@ export function AdminBulletinsClient({
                       onClick={() =>
                         insertFormatSnippet("[", "](https://powlshaw.com)", "链接文字")
                       }
-                      className="min-h-[28px] cursor-pointer border border-[var(--border-hair)] bg-[var(--bg-page)] px-2 text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
+                      className="min-h-[44px] min-w-[44px] cursor-pointer border border-[var(--border-hair)] bg-[var(--bg-page)] px-3 text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
                     >
                       链接
                     </button>
@@ -541,7 +541,7 @@ export function AdminBulletinsClient({
                       type="button"
                       aria-pressed={previewDetail}
                       onClick={() => setPreviewDetail((prev) => !prev)}
-                      className={`min-h-[28px] cursor-pointer border px-2 transition-colors ${
+                      className={`min-h-[44px] min-w-[44px] cursor-pointer border px-3 transition-colors ${
                         previewDetail
                           ? "border-[var(--accent-vermilion)] bg-[var(--surface-bulletin-latest)] text-[var(--accent-vermilion-ink)]"
                           : "border-[var(--border-hair)] bg-[var(--bg-page)] text-[var(--ink-secondary)] hover:border-[var(--border-control)] hover:text-[var(--ink-primary)]"
