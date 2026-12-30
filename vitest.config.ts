@@ -25,6 +25,12 @@ export default defineConfig({
         replacement: fileURLToPath(new URL("./packages/contracts/src/index.ts", import.meta.url)),
       },
       {
+        find: "@powlshaw/reader-core/share-card",
+        replacement: fileURLToPath(
+          new URL("./packages/reader-core/src/share-card.ts", import.meta.url),
+        ),
+      },
+      {
         find: "@powlshaw/reader-core",
         replacement: fileURLToPath(new URL("./packages/reader-core/src/index.ts", import.meta.url)),
       },

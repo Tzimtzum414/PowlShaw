@@ -3,8 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./share-card": "./src/share-card.ts"
   },
   "dependencies": {
     "@powlshaw/contracts": "workspace:*"

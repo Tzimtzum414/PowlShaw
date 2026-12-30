@@ -1,10 +1,5 @@
 import {
-  BOOKPLATE_REFLECTION_MAX_CHARS,
-  SHARE_CARD_PALETTES,
-  clampBookplateReflection,
   clampExcerptQuote,
-  drawBookplateB1,
-  drawExcerptCardE1,
   excerptDate,
   excerptDisplayName,
   excerptMetadata,
@@ -13,13 +8,20 @@ import {
   normalizeExcerptAuthor,
   readExcerptPreferences,
   safeExcerptText,
-  wrapKinsokuLines as wrapKinsokuCore,
   type ExcerptPreferences,
   type ExcerptSourceBrandKind,
+} from "@powlshaw/reader-core";
+import {
+  BOOKPLATE_REFLECTION_MAX_CHARS,
+  SHARE_CARD_PALETTES,
+  clampBookplateReflection,
+  drawBookplateB1,
+  drawExcerptCardE1,
+  wrapKinsokuLines as wrapKinsokuCore,
   type ShareCardFonts,
   type ShareCardPaperKey,
   type ShareCoverImage,
-} from "@powlshaw/reader-core";
+} from "@powlshaw/reader-core/share-card";
 import { ReaderDisplayName } from "./ReaderDisplayName";
 import { getFontCustomScale } from "../lib/local-fonts";
 import { ensureOptionalReadingFontsLoaded, type ReadingFontPreset } from "../lib/v3-tokens";

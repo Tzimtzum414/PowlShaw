@@ -74,6 +74,13 @@ export default defineConfig({
     alias: {
       "@": resolve(clientRoot, "src"),
       "@powlshaw/contracts": resolve(repoRoot, "packages", "contracts", "src", "index.ts"),
+      "@powlshaw/reader-core/share-card": resolve(
+        repoRoot,
+        "packages",
+        "reader-core",
+        "src",
+        "share-card.ts",
+      ),
       "@powlshaw/reader-core": resolve(repoRoot, "packages", "reader-core", "src", "index.ts"),
       "@powlshaw/reader-foliate": resolve(
         repoRoot,
