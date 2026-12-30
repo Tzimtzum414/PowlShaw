@@ -249,7 +249,7 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
                !pac.isEmpty {
                 pacUrl = pac
             }
-            if let list = settings[kCFNetworkProxiesExceptionsList as String] as? [String] {
+            if let list = settings["ExceptionsList"] as? [String] {
                 bypassList = list
             }
         }
