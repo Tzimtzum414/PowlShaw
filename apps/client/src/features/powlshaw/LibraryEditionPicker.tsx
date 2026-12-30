@@ -162,7 +162,12 @@ export function LibraryEditionPicker({
   return (
     <div className="ps-library-picker min-w-0">
       <div className="ps-library-tier-one">
-        <div role="group" aria-label="作品类别" className="ps-library-scope ps-no-scrollbar">
+        <div
+          role="group"
+          aria-label="作品类别"
+          data-local
+          className="ps-segment ps-library-scope ps-no-scrollbar"
+        >
           {categories.map(([key, name]) => (
             <button
               type="button"
@@ -174,13 +179,7 @@ export function LibraryEditionPicker({
                   ? !hasPersonal
                   : key !== "all" && !editions.some((ed) => ed.kind === key))
               }
-              className={
-                "ps-ui-label inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center " +
-                "justify-center gap-1 rounded-none border-0 border-b-2 border-transparent bg-transparent " +
-                "px-2 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] " +
-                "hover:bg-[var(--bg-whisper)] aria-pressed:border-b-[var(--accent-vermilion)] " +
-                "aria-pressed:text-[var(--accent-vermilion-ink)] disabled:cursor-default disabled:text-[var(--ink-muted)]"
-              }
+              className="ps-choice shrink-0 px-2 whitespace-nowrap disabled:text-[var(--ink-muted)]"
               onClick={() => {
                 if (key !== category) onChoose(key, "");
               }}

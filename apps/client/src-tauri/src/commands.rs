@@ -12,13 +12,31 @@ use tauri::AppHandle;
 mod book_tools;
 use book_tools::typography_v2;
 
+// Only window, cover and chapter tokens belong to a client. The font
+// coordinator is shared by personal workers and survives account changes.
+#[derive(Default)]
+pub struct Sessions {
+    pub fonts: Arc<crate::media::DeviceFonts>,
+    pub resources: HashMap<String, String>,
+}
+impl std::ops::Deref for Sessions {
+    type Target = HashMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.resources
+    }
+}
+impl std::ops::DerefMut for Sessions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.resources
+    }
+}
 pub struct Client {
     pub personal: Partition,
     pub account: Option<Partition>,
     pub vault: native::Vault,
     pub root: PathBuf,
     pub host: Arc<ReaderHost>,
-    pub sessions: HashMap<String, String>,
+    pub sessions: Sessions,
     pub reconciler: remote::SharedAccess,
     pub epoch: Arc<std::sync::atomic::AtomicU64>,
     pub verified: bool,
@@ -125,7 +143,7 @@ impl Client {
             vault,
             root,
             host,
-            sessions: HashMap::new(),
+            sessions: Default::default(),
             reconciler: Default::default(),
             epoch: Arc::default(),
             verified: false,
@@ -143,7 +161,7 @@ impl Client {
             vault,
             root,
             host,
-            sessions: HashMap::new(),
+            sessions: Default::default(),
             reconciler: Default::default(),
             epoch: Arc::default(),
             verified: false,
@@ -227,6 +245,7 @@ impl Client {
                 Ok(view)
             },
         )?;
+        reader::reset_repair(&self.personal, book);
         if let Some(old) = self.sessions.remove(&format!("chapters:{book}")) {
             self.host.close(&old);
         }
@@ -352,14 +371,15 @@ impl Client {
                 }
             }
             "media_save_png" => native::save_png(app, text(a, "filename")?, text(a, "base64Png")?),
-            "fonts_import_picker" => native::fonts_import_picker(app, self),
-            "fonts_list_custom" | "fonts_import_custom" | "fonts_remove_custom" => {
-                crate::media::fonts(self, name, a)
+            "fonts_import_picker" => {
+                crate::media::picker_report(native::fonts_import_picker(app, self)?)
             }
-            "fonts_import_from_path" => {
-                crate::media::fonts_import_from_path(self, text(a, "path")?)
-            }
-            "fonts_import_chunk" => crate::media::fonts_import_chunk(self, a),
+            "fonts_list_custom"
+            | "fonts_import_custom"
+            | "fonts_remove_custom"
+            | "fonts_remove_custom_batch"
+            | "fonts_import_from_path"
+            | "fonts_import_chunk" => crate::media::fonts(self, name, a),
             "library_import_bytes" => {
                 let batch = crate::media::import_files(&mut self.personal, &a["files"])?;
                 if !batch.ids.is_empty() {
@@ -531,6 +551,9 @@ impl Client {
                 }
                 if name == "library_add_watch_root" {
                     return Ok(null);
+                }
+                if relink && !ids.is_empty() {
+                    reader::reset_repair(&self.personal, book);
                 }
                 let books = self.imported_books(&ids, failures)?;
                 if relink {

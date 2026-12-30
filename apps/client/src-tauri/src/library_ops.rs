@@ -293,11 +293,7 @@ fn retry_busy<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 fn attach(dir: &std::path::Path, scope: &str) -> Result<Partition> {
-    let p = retry_busy(|| Partition::attach(dir, scope))?;
-    // Partition::attach normally waits up to eight seconds. Yield between
-    // attempts instead so foreground writers can take priority.
-    p.db.busy_timeout(Duration::ZERO)?;
-    Ok(p)
+    retry_busy(|| Partition::attach_worker(dir, scope))
 }
 
 fn account_checkpoint_pending(p: &Partition) -> bool {
@@ -380,50 +376,75 @@ pub fn wake_purge_worker(
     });
 }
 
-fn index_books(p: &mut Partition, mut report: impl FnMut(usize, bool)) -> Result<()> {
-    let mut count = retry_busy(|| p.pending_fts_count())?;
-    if count == 0 {
-        return Ok(());
-    }
-    report(count, true);
-    let mut last = Instant::now();
+fn index_books(
+    dir: &std::path::Path,
+    mut report: impl FnMut(usize, bool),
+    mut retry_delay: impl FnMut(Duration),
+) -> Result<()> {
+    let mut retried = false;
+    let mut pending = 0;
     loop {
-        let more = match retry_busy(|| p.drain_pending_fts_chunk(180)) {
-            Ok((_, more)) => more,
-            Err(e) => {
-                report(p.pending_fts_count().unwrap_or(count), false);
-                return Err(e);
+        let pass = (|| -> Result<()> {
+            let mut p = attach(dir, "device")?;
+            let count = retry_busy(|| p.pending_fts_count())?;
+            if count == 0 {
+                return Ok(());
             }
-        };
-        if !more {
-            report(0, false);
-            break;
+            pending = count;
+            report(pending, true);
+            let mut last = Instant::now();
+            loop {
+                let (_, more) = retry_busy(|| p.drain_pending_fts_chunk(ps_db::MAX_PARAGRAPHS))?;
+                retried = false;
+                if !more {
+                    return Ok(());
+                }
+                if last.elapsed() >= PROGRESS_INTERVAL {
+                    pending = p.pending_fts_count().unwrap_or(pending);
+                    report(pending, true);
+                    last = Instant::now();
+                }
+                let importing = lock(active())
+                    .latest
+                    .as_ref()
+                    .is_some_and(|op| op.kind == "import");
+                thread::sleep(Duration::from_millis(if importing { 120 } else { 20 }));
+            }
+        })();
+        // The connection is gone. Keep the running slot (and any concurrent
+        // wake) while waiting for one delayed pass per busy streak.
+        match pass {
+            Err(e) if db_busy(&e) && !retried => {
+                retried = true;
+                retry_delay(Duration::from_millis(250));
+            }
+            result => {
+                if pending != 0 {
+                    report(if result.is_ok() { 0 } else { pending }, false);
+                }
+                return result;
+            }
         }
-        if last.elapsed() >= PROGRESS_INTERVAL {
-            count = p.pending_fts_count().unwrap_or(count);
-            report(count, true);
-            last = Instant::now();
-        }
-        let importing = lock(active())
-            .latest
-            .as_ref()
-            .is_some_and(|op| op.kind == "import");
-        thread::sleep(Duration::from_millis(if importing { 120 } else { 20 }));
     }
-    Ok(())
 }
 
 pub fn wake_fts_worker(app: &AppHandle, personal_dir: PathBuf) {
     let app = app.clone();
     start_worker("library-fts", &FTS_RUNNING, &FTS_WAKE, move || {
-        if let Ok(mut p) = attach(&personal_dir, "device") {
-            let _ = index_books(&mut p, |pending, indexing| {
-                let _ = app.emit_to(
-                    "main",
-                    "ps-fts-index-progress",
-                    json!({"pendingBooks": pending, "indexing": indexing}),
-                );
-            });
+        let report = |pending, indexing| {
+            let _ = app.emit_to(
+                "main",
+                "ps-fts-index-progress",
+                json!({"pendingBooks": pending, "indexing": indexing}),
+            );
+        };
+        if let Err(error) = index_books(&personal_dir, report, thread::sleep) {
+            let reason = if db_busy(&error) {
+                "busy"
+            } else {
+                "database error"
+            };
+            eprintln!("Library indexing paused ({reason})");
         }
     });
 }
@@ -1687,6 +1708,37 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_fts_attempts_retry_once_without_a_new_wake() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = Partition::open(dir.path(), "device")?;
+        p.db.execute_batch(
+            r#"INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+               VALUES('b','local','b','Book','TXT',0);
+               INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+               VALUES('a','b',0,'chapter','a',1,'["needle"]')"#,
+        )?;
+        p.queue_deferred_fts("b")?;
+        let mut blocker = Some(rusqlite::Transaction::new_unchecked(
+            &p.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?);
+        let mut reports = Vec::new();
+        index_books(
+            dir.path(),
+            |n, active| reports.push((n, active)),
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(250));
+                blocker.take().unwrap().commit().unwrap();
+            },
+        )?;
+        assert!(blocker.is_none());
+        assert_eq!(reports, [(1, true), (1, true), (0, false)]);
+        assert_eq!(p.pending_fts_count()?, 0);
+        assert_eq!(p.search(None, "needle")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn queued_search_survives_reopen_and_reports_final_count() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut p = Partition::open(dir.path(), "device")?;
@@ -1703,12 +1755,15 @@ mod tests {
         )?;
         assert_eq!(fts_status(&p)?["pendingBooks"], 1);
         drop(p);
-        let mut connection = attach(dir.path(), "device")?;
         let mut reports = Vec::new();
-        index_books(&mut connection, |n, active| reports.push((n, active)))?;
+        index_books(
+            dir.path(),
+            |n, active| reports.push((n, active)),
+            thread::sleep,
+        )?;
         assert_eq!(reports.first(), Some(&(1, true)));
         assert_eq!(reports.last(), Some(&(0, false)));
-        assert_eq!(connection.pending_fts_count()?, 0);
+        assert_eq!(attach(dir.path(), "device")?.pending_fts_count()?, 0);
         Ok(())
     }
 }

@@ -34,44 +34,53 @@ import { BUBBLE_BODY_MAX_LENGTH, NoteQuickEditor, noteCapabilities } from "./Not
 // may restore ActionMode, even if a previous reader unmounts after a handoff.
 let selectionMenuOwner: HTMLElement | null = null;
 type MenuReporter = NonNullable<UnifiedReaderViewProps["onSelectionMenuSuppressed"]>;
-let desiredMenu: { suppressed: boolean; notify: MenuReporter; sequence: number } | null = null;
-let menuSequence = 0;
+type MenuRequest = { suppressed: boolean; notify: MenuReporter; generation: number };
+let menuGeneration = 0;
 let confirmedSuppression: boolean | undefined;
-let syncingMenu = false;
+let inFlightMenu: MenuRequest | null = null;
+let desiredMenu: MenuRequest | null = null;
 
 function requestSuppression(suppressed: boolean, notify: MenuReporter, force = false) {
-  if (force) confirmedSuppression = undefined;
-  if (!force && desiredMenu?.suppressed === suppressed) return;
-  desiredMenu = { suppressed, notify, sequence: ++menuSequence };
-  void syncSelectionMenu();
+  if (force) {
+    menuGeneration++;
+    confirmedSuppression = undefined;
+  }
+  const matches = (request: MenuRequest | null) =>
+    request?.generation === menuGeneration && request.suppressed === suppressed;
+  if (matches(desiredMenu)) return;
+  // A → B → A while A is in flight cancels B. The last confirmed value
+  // alone cannot prove that an in-flight enable won't require a release.
+  if (matches(inFlightMenu) || (!inFlightMenu && confirmedSuppression === suppressed)) {
+    desiredMenu = null;
+    return;
+  }
+  desiredMenu = { suppressed, notify, generation: menuGeneration };
+  if (!inFlightMenu) void syncSelectionMenu();
 }
 
 async function syncSelectionMenu() {
-  if (syncingMenu) return;
-  syncingMenu = true;
-  try {
-    while (desiredMenu) {
-      const request = desiredMenu;
-      desiredMenu = null;
-      if (confirmedSuppression === request.suppressed) continue;
-      try {
-        let installed = true;
-        const diagnose = (status: SelectionMenuStatus) => {
-          installed =
-            status.installed &&
-            !status.pending &&
-            !status.error &&
-            status.enabled === request.suppressed;
-        };
-        await request.notify(request.suppressed, diagnose);
-        confirmedSuppression =
-          installed && request.sequence === menuSequence ? request.suppressed : undefined;
-      } catch {
-        confirmedSuppression = undefined;
-      }
+  while (desiredMenu) {
+    const request: MenuRequest = desiredMenu;
+    desiredMenu = null;
+    inFlightMenu = request;
+    confirmedSuppression = undefined;
+    try {
+      let installed = false;
+      const diagnose = (status: SelectionMenuStatus) => {
+        installed =
+          status.installed &&
+          !status.pending &&
+          !status.error &&
+          status.enabled === request.suppressed;
+      };
+      await request.notify(request.suppressed, diagnose);
+      if (installed && request.generation === menuGeneration)
+        confirmedSuppression = request.suppressed;
+    } catch {
+      // Unknown until the next event. Do not retry a failed bridge in a loop.
+    } finally {
+      inFlightMenu = null;
     }
-  } finally {
-    syncingMenu = false;
   }
 }
 
@@ -109,7 +118,6 @@ export function useReaderSelectionMenu(
     };
     const release = (force = false) => {
       if (selectionMenuOwner && selectionMenuOwner !== reader) return;
-      if (!selectionMenuOwner && !force && confirmedSuppression !== undefined) return;
       selectionMenuOwner = null;
       requestSuppression(false, notify, force);
     };
@@ -181,9 +189,9 @@ export function useReaderSelectionMenu(
       foreground = false;
       release();
     };
-    const resume = () => {
+    const resume = (event: Event) => {
       foreground = !document.hidden && document.hasFocus();
-      sync(true);
+      sync(event.type === "ps-reader-rebind");
     };
     const afterFocusOut = () => queueMicrotask(onFocusChange);
     sync();
@@ -513,16 +521,103 @@ function selectedSources(root: HTMLElement, range: Range) {
   if (first === last) return [first];
   const sources = [first];
   const block = first.closest(".reader-paragraph") ?? first;
+  const end = last.closest(".reader-paragraph") ?? last;
+  if (block === end || block.parentElement !== end.parentElement) return null;
   for (let next = block.nextElementSibling; next; next = next.nextElementSibling) {
     if (next.matches(".publisher-flow")) return null;
     const source = next.matches("[data-para-index]")
       ? next
       : next.querySelector("[data-para-index]");
-    if (!(source instanceof HTMLElement)) continue;
-    sources.push(source);
-    if (source === last) return sources;
+    if (source instanceof HTMLElement) sources.push(source);
+    if (next === end) return source === last ? sources : null;
   }
   return null;
+}
+
+// A Range is already ordered, including backward selections. Element offsets
+// are gaps between children, so the first excluded child is our stop sentinel.
+function excerptSources(root: HTMLElement, range: Range) {
+  const touched = new Set<HTMLElement>();
+  let title = false;
+  const inspect = (element: Element) => {
+    if (!element.matches("[data-para-index], .reader-chapter-title")) return;
+    if (!range.intersectsNode(element)) return;
+    if (element.matches(".reader-chapter-title")) title = true;
+    if (element instanceof HTMLElement && element.hasAttribute("data-para-index"))
+      touched.add(element);
+  };
+  // Non-DOM range adapters expose a pre-scoped fragment with selectors only.
+  if (!range.commonAncestorContainer && !root.childNodes) {
+    const fragment: ParentNode = root;
+    for (const source of fragment.querySelectorAll<HTMLElement>("[data-para-index]"))
+      if (range.intersectsNode(source)) touched.add(source);
+    title =
+      !touched.size &&
+      Array.from(fragment.querySelectorAll(".reader-chapter-title")).some((node) =>
+        range.intersectsNode(node),
+      );
+  } else {
+    const after = (node: Node): Node | null => {
+      for (
+        let current: Node | null = node;
+        current && current !== root;
+        current = current.parentNode
+      ) {
+        if (current.nextSibling) return current.nextSibling;
+      }
+      return null;
+    };
+    const { startContainer: start, startOffset, endContainer: end, endOffset } = range;
+    const enclosing: Element[] = [];
+    for (
+      let parent = start instanceof Element ? start : start.parentElement;
+      parent && parent !== root;
+      parent = parent.parentElement
+    ) {
+      enclosing.push(parent);
+    }
+    enclosing.reverse().forEach(inspect);
+    const stop = end.childNodes[endOffset] ?? after(end);
+    let node: Node | null = start.childNodes[startOffset] ?? after(start);
+    while (node && node !== stop) {
+      if (node instanceof Element) inspect(node);
+      node = node.firstChild ?? after(node);
+    }
+    if (node !== stop) return null;
+  }
+  return title || touched.size ? [...touched] : null;
+}
+
+type IndexedMark = { mark: PaintedMark; order: number };
+const markBuckets = new WeakMap<readonly PaintedMark[], Map<number, IndexedMark[]>>();
+
+function overlappingSelection(marks: readonly PaintedMark[], spans: readonly MarkSpan[]) {
+  let byParagraph = markBuckets.get(marks);
+  if (!byParagraph) {
+    byParagraph = new Map();
+    for (const [order, mark] of marks.entries()) {
+      const bucket = byParagraph.get(mark.paragraphIndex) ?? [];
+      bucket.push({ mark, order });
+      byParagraph.set(mark.paragraphIndex, bucket);
+    }
+    markBuckets.set(marks, byParagraph);
+  }
+  const hits: IndexedMark[] = [];
+  for (const span of spans) {
+    for (const entry of byParagraph.get(span.paragraphIndex) ?? []) {
+      if (entry.mark.startUtf16 < span.endUtf16 && entry.mark.endUtf16 > span.startUtf16)
+        hits.push(entry);
+    }
+  }
+  if (spans.length > 1) hits.sort((a, b) => a.order - b.order);
+  return [...new Set(hits.map(({ mark }) => originalMark(mark)))];
+}
+
+function visibleSourceIndex(source: HTMLElement) {
+  const raw = source.dataset.paraIndex;
+  const index = Number(raw);
+  if (!raw?.trim() || !Number.isSafeInteger(index) || index < 0) return null;
+  return source.closest?.('[data-revealed="false"]') ? null : index;
 }
 
 function collapsedBoundary(container: Node, offset: number) {
@@ -575,22 +670,25 @@ function sourceTextOffset(source: HTMLElement, container: Node, offset: number) 
 // as separate paragraphs. Keep native whitespace and leave ordinary copies alone.
 export function nativeClipboardText(root: HTMLElement, chapter: ReaderChapter) {
   const selection = window.getSelection();
-  if (!selection?.rangeCount || selection.isCollapsed) return null;
+  if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
+  if (!root.contains(range.commonAncestorContainer)) return null;
   const sources = selectedSources(root, range);
   if (!sources) return null;
   const parts: string[] = [];
   let changed = false;
   let joinNext = false;
   for (const source of sources) {
-    if (source.closest('[data-revealed="false"]')) return null;
+    const paragraphIndex = visibleSourceIndex(source);
+    if (paragraphIndex === null || !readerSpansRevealed(root, chapter, { paragraphIndex }))
+      return null;
     const part = clampRangeToSource(range, source);
     if (!part) return null;
     const startUtf16 = sourceTextOffset(source, part.startContainer, part.startOffset);
     if (startUtf16 === null) return null;
     const exact = part.toString();
     const clean = selectionClipboardText(chapter, {
-      paragraphIndex: Number(source.dataset.paraIndex),
+      paragraphIndex,
       startUtf16,
       endUtf16: startUtf16 + exact.length,
       exact,
@@ -636,21 +734,14 @@ export function readSelection(
   // or a footnote. Keep all touched paragraph IDs for live spoiler checks.
   const fallback = (): PendingSelectionState | null => {
     if (!nativeText) return null;
-    const touched = Array.from(root.querySelectorAll<HTMLElement>("[data-para-index]")).filter(
-      (node) => range.intersectsNode(node),
-    );
-    if (
-      !touched.length &&
-      !Array.from(root.querySelectorAll(".reader-chapter-title")).some((node) =>
-        range.intersectsNode(node),
-      )
-    )
-      return null;
-    const spans = touched.map((node) => ({
-      paragraphIndex: Number(node.dataset.paraIndex),
-      startUtf16: 0,
-      endUtf16: 0,
-    }));
+    const touched = excerptSources(root, range);
+    if (!touched) return null;
+    const spans: MarkSpan[] = [];
+    for (const node of touched) {
+      const paragraphIndex = visibleSourceIndex(node);
+      if (paragraphIndex === null) return null;
+      spans.push({ paragraphIndex, startUtf16: 0, endUtf16: 0 });
+    }
     const first = spans[0] ?? { paragraphIndex: -1, startUtf16: 0, endUtf16: 0 };
     if (!readerSpansRevealed(root, chapter, { ...first, spans })) return null;
     return {
@@ -669,26 +760,26 @@ export function readSelection(
   const paragraphs = paragraphIndexFor(chapter);
   const ranges: MarkSpan[] = [];
   for (const source of sources) {
-    if (source.closest('[data-revealed="false"]')) return null;
+    const paragraphIndex = visibleSourceIndex(source);
+    if (paragraphIndex === null) return null;
     const part = clampRangeToSource(range, source);
     if (!part) return fallback();
-    const paragraphIndex = Number(source.dataset.paraIndex);
     const startUtf16 = offsetInParagraph(source, part.startContainer, part.startOffset);
     const endUtf16 = offsetInParagraph(source, part.endContainer, part.endOffset);
     if (startUtf16 === null || endUtf16 === null) return fallback();
     ranges.push({ paragraphIndex, startUtf16, endUtf16 });
   }
+  if (
+    !readerSpansRevealed(root, chapter, {
+      paragraphIndex: ranges[0]!.paragraphIndex,
+      spans: ranges,
+    })
+  )
+    return null;
   const selected = selectionText(paragraphs, ranges);
   if (!selected) return fallback();
   const spans = selected.spans ?? [selected];
-  const selectionByIndex = new Map(spans.map((span) => [span.paragraphIndex, span]));
-  const overlapping = new Set<ReaderHighlightMark>();
-  for (const projected of marks) {
-    const hit = selectionByIndex.get(projected.paragraphIndex);
-    if (hit && projected.startUtf16 < hit.endUtf16 && projected.endUtf16 > hit.startUtf16)
-      overlapping.add(originalMark(projected));
-  }
-  const overlappingMarks = [...overlapping];
+  const overlappingMarks = overlappingSelection(marks, spans);
   const activeMark =
     overlappingMarks.find(
       (m) =>
@@ -801,7 +892,8 @@ function SelectionSession({
   const close = () => {
     if (!mounted.current) return;
     setSelection((current) => (current?.sessionId === selection.sessionId ? null : current));
-    window.getSelection()?.removeAllRanges();
+    if (nativeSelectionMatchesAnchor(selection.dockAnchor))
+      window.getSelection()?.removeAllRanges();
   };
   useLayoutEffect(() => {
     mounted.current = true;
@@ -810,33 +902,35 @@ function SelectionSession({
     };
   }, []);
   useLayoutEffect(() => {
-    if (nativeRangeIsValid(selection.dockAnchor)) return;
+    if (
+      nativeSelectionMatchesAnchor(selection.dockAnchor) &&
+      nativeRangeIsValid(selection.dockAnchor)
+    )
+      return;
     setSelection((current) => (current === selection ? null : current));
-    window.getSelection()?.removeAllRanges();
   }, [selection, setSelection]);
 
   useEffect(() => {
-    let staleCheckTimer: number | null = null;
+    if (!("range" in selection.dockAnchor)) return;
+    let frame: number | null = null;
     const onSelectionChange = () => {
-      if (!mounted.current) return;
-      if (staleCheckTimer !== null) window.clearTimeout(staleCheckTimer);
-      staleCheckTimer = window.setTimeout(() => {
-        staleCheckTimer = null;
+      if (!mounted.current || frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
         if (!mounted.current) return;
         if (
-          nativeRangeIsValid(selection.dockAnchor) &&
-          nativeSelectionMatchesAnchor(selection.dockAnchor)
+          nativeSelectionMatchesAnchor(selection.dockAnchor) &&
+          nativeRangeIsValid(selection.dockAnchor)
         )
           return;
-        // Keep a newly selected range intact so the browser's native copy event
-        // can still copy a cross-paragraph selection. Only the dock is stale.
+        // A replacement range belongs to the next dock, and to native copy.
         setSelection((current) => (current === selection ? null : current));
-      }, 0);
+      });
     };
     document.addEventListener("selectionchange", onSelectionChange);
     return () => {
       document.removeEventListener("selectionchange", onSelectionChange);
-      if (staleCheckTimer !== null) window.clearTimeout(staleCheckTimer);
+      if (frame !== null) cancelAnimationFrame(frame);
     };
   }, [selection, setSelection]);
 

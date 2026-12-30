@@ -18,6 +18,7 @@
     "allow-fonts-import-from-path",
     "allow-fonts-import-chunk",
     "allow-fonts-remove-custom",
+    "allow-fonts-remove-custom-batch",
     "allow-volume-turn-set",
     "allow-selection-menu-set",
     "allow-library-import-bytes",

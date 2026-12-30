@@ -49,7 +49,7 @@ export function ContinueReadingBanner({
               {percent}%
             </span>
           </div>
-          <div className="mt-2.5 h-[1.5px] overflow-hidden bg-[var(--border-hair)]">
+          <div className="mt-2.5 h-[1.5px] overflow-hidden bg-[var(--bg-whisper)]">
             <div className="h-full bg-[var(--accent-vermilion)]" style={{ width: `${percent}%` }} />
           </div>
         </div>

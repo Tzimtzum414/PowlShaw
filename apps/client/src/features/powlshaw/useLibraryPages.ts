@@ -18,7 +18,7 @@ import {
 } from "@/reader/book-pages";
 import { resolveFractionToBookTarget } from "@powlshaw/reader-core";
 import { savePlace } from "./libraryHistory";
-import { createPageMotion, offset, type PageMotion } from "@/reader/pageMotion";
+import { createPageMotion, offset, turnSettled, type PageMotion } from "@/reader/pageMotion";
 
 function clamp(value: number) {
   return Math.min(1, Math.max(0, value));
@@ -61,7 +61,7 @@ export function useLibraryPages(
   const retain = useCallback(() => {
     const el = frame.current;
     if (el && work && !anchor.current) {
-      motion.current?.reset();
+      if (motion.current?.isActive()) motion.current.reset();
       anchor.current = captureReadingAnchor(el, { chapterKey: work.slug, chapterIndex: 0 });
     }
   }, [work]);
@@ -106,20 +106,37 @@ export function useLibraryPages(
         }))
       : undefined;
     motion.current = turns;
-    function measure() {
-      turns?.reset();
+    let geometry = "";
+    let pending: "resize" | "content" | undefined;
+    let measureFrame = 0;
+    function measure(reason: "resize" | "content") {
       if (disposed) return;
       if (!viewport || !content || !viewport.clientWidth || !viewport.clientHeight) return;
-      viewport.style.setProperty("--leaf-height", viewport.clientHeight + "px");
+      if (turns?.isActive()) {
+        if (!pending || reason === "content") pending = reason;
+        return;
+      }
       // The single-column max-width must not cap the width used to choose columns.
       const style = getComputedStyle(viewport);
       const available =
         viewport.parentElement!.clientWidth - parseFloat(style.left) - parseFloat(style.right);
+      const fingerprint = () =>
+        [
+          available,
+          viewport.clientWidth,
+          viewport.clientHeight,
+          content.clientWidth,
+          content.scrollWidth,
+          content.scrollHeight,
+        ].join("/");
+      if (reason === "resize" && geometry === fingerprint()) return;
+      viewport.style.setProperty("--leaf-height", viewport.clientHeight + "px");
       const spread = measureReaderSpread(viewport, content, columns, paged, gap, available);
       const count = paged
         ? Math.max(1, Math.ceil((content.scrollWidth + gap - 2) / (content.clientWidth + gap)))
         : 1;
       if (spread && count === 1) viewport.dataset.balanced = "true";
+      geometry = fingerprint();
       total = count;
       content.dispatchEvent(new Event("ps-reader-layout"));
       setPages(count);
@@ -169,8 +186,31 @@ export function useLibraryPages(
         positioned();
       }
     }
-    measure();
-    const observer = new ResizeObserver(measure);
+    const resize = () => measure("resize");
+    const changed = () => measure("content");
+    const fontChanged = (event: FontFaceSetLoadEvent) => {
+      const families = getComputedStyle(content).fontFamily.toLowerCase();
+      if (
+        event.fontfaces?.some((face) =>
+          families.includes(face.family.replace(/["']/g, "").toLowerCase()),
+        )
+      )
+        changed();
+      else resize();
+    };
+    const afterTurn = () => {
+      if (!pending || measureFrame) return;
+      // Let the queue drain first. A second accepted turn may already own
+      // the track by the next frame, in which case measure defers again.
+      measureFrame = requestAnimationFrame(() => {
+        measureFrame = 0;
+        const reason = pending;
+        pending = undefined;
+        if (reason) measure(reason);
+      });
+    };
+    changed();
+    const observer = new ResizeObserver(resize);
     observer.observe(viewport);
     if (viewport.parentElement) observer.observe(viewport.parentElement);
     observer.observe(content);
@@ -187,22 +227,25 @@ export function useLibraryPages(
           )
         : null;
     if (end) endObserver?.observe(end);
-    content.addEventListener("load", measure, true);
-    content.addEventListener("toggle", measure, true);
-    document.fonts?.addEventListener("loadingdone", measure);
-    window.addEventListener("resize", measure);
+    content.addEventListener(turnSettled, afterTurn);
+    content.addEventListener("load", changed, true);
+    content.addEventListener("toggle", changed, true);
+    document.fonts?.addEventListener("loadingdone", fontChanged);
+    window.addEventListener("resize", resize);
     return () => {
       disposed = true;
+      content.removeEventListener(turnSettled, afterTurn);
+      cancelAnimationFrame(measureFrame);
       turns?.dispose();
       motion.current = undefined;
       content.style.removeProperty("transform");
       observer.disconnect();
       endObserver?.disconnect();
       if (end) end.inert = false;
-      content.removeEventListener("load", measure, true);
-      content.removeEventListener("toggle", measure, true);
-      document.fonts?.removeEventListener("loadingdone", measure);
-      window.removeEventListener("resize", measure);
+      content.removeEventListener("load", changed, true);
+      content.removeEventListener("toggle", changed, true);
+      document.fonts?.removeEventListener("loadingdone", fontChanged);
+      window.removeEventListener("resize", resize);
     };
   }, [
     work,

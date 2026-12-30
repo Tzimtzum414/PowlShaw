@@ -1,8 +1,15 @@
 import { LocalFontPicker } from "../../components/reading/LocalFontPicker";
 import { ReaderFontFaces, readingFonts } from "../../components/reading/ReaderFontFaces";
-import { sampleSentence, ensureFace } from "../../lib/local-fonts";
+import {
+  ensureFace,
+  findReadingFont,
+  recordFontRemovalFallbacks,
+  resolveFontAlias,
+  sampleSentence,
+} from "../../lib/local-fonts";
+import { ConfirmDialog, useConfirmIntent } from "../../components/ConfirmDialog";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EmptyPlate, Icon, MoonWindowAvatar, Stamp, WarmDrawer } from "@/components/primitives";
 import {
   fontImportNotice,
@@ -1278,6 +1285,29 @@ function Account({
   );
 }
 
+type FontRemovalIntent = {
+  familyKey: string;
+  family: string;
+  fileId: string;
+  fileName: string;
+  variant: string;
+  currentIsCollectionOrVariable: boolean;
+  familyHasCollectionOrVariable: boolean;
+  ids: readonly string[];
+};
+
+function isCollectionOrVariable(file: CustomReadingFont) {
+  return (
+    /\.ttc$/i.test(file.fileName) ||
+    (file.faceCount ?? 1) > 1 ||
+    (file.faces?.length ?? 0) > 1 ||
+    !!file.isVariable ||
+    !!file.faces?.some((face) => face.isVariable)
+  );
+}
+
+const noFonts: readonly CustomReadingFont[] = [];
+
 function FontManager({
   fontPrefs,
   onChooseFont,
@@ -1287,12 +1317,14 @@ function FontManager({
   onImportCustomFontFile,
   onCustomFontsChange,
   onRemoveCustomFont,
+  onRemoveCustomFonts,
 }: Pick<
   Dashboard,
   | "customFonts"
   | "fontPrefs"
   | "onChooseFont"
   | "onRemoveCustomFont"
+  | "onRemoveCustomFonts"
   | "onImportCustomFont"
   | "onImportCustomFontFiles"
   | "onImportCustomFontFile"
@@ -1300,13 +1332,55 @@ function FontManager({
 >) {
   const [local, setLocal] = useState<readonly CustomReadingFont[] | null>(null);
   const [failed, setFailed] = useState(false);
-  const [remove, setRemove] = useState<string | null>(null);
+  const { pending, request, take, dismiss, invalidate } = useConfirmIntent<FontRemovalIntent>();
+  const [selected, setSelected] = useState<Record<string, string>>({});
+  const [changed, setChanged] = useState(false);
   const file = useRef<HTMLInputElement>(null);
   const { run, busy, status } = useProfileAction();
-  const fonts = local ?? customFonts ?? [];
+  const fonts = local ?? customFonts ?? noFonts;
   const loading = !local && !customFonts && !failed;
-  const active =
-    readingFonts(fonts, fontPrefs?.fontKey).find((f) => f.key === fontPrefs?.fontKey) ?? null;
+  const fontKey = fontPrefs?.typographyV2?.font?.family ?? fontPrefs?.fontKey;
+  const catalog = useMemo(() => readingFonts(fonts, fontKey), [fonts, fontKey]);
+  const active = useMemo(
+    () => (fontKey ? (findReadingFont(catalog, resolveFontAlias(catalog, fontKey)) ?? null) : null),
+    [catalog, fontKey],
+  );
+  // Management selection never writes reading preferences. In particular, equal
+  // numeric weights can represent distinct files within a single family.
+  const families = useMemo(() => {
+    const files = new Map(fonts.map((font) => [font.id, font]));
+    return catalog
+      .filter((font) => font.source === "custom")
+      .flatMap((font) => {
+        const variants = font.variants ?? [];
+        const selectedVariant =
+          variants.find((v) => v.key === selected[font.key]) ??
+          variants.find((v) => v.fontKey === active?.key) ??
+          variants.find((v) => v.fontKey === font.key) ??
+          variants[0];
+        const members = font.fileIds?.length
+          ? font.fileIds
+          : variants.map((v) => v.fileId ?? v.fontKey);
+        const ids = [...new Set(members.length ? members : [font.key])];
+        const fileId =
+          ids.length === 1 ? ids[0] : (selectedVariant?.fileId ?? selectedVariant?.fontKey);
+        if (!fileId || !ids.includes(fileId) || !ids.every((id) => files.has(id))) return [];
+        const current = files.get(fileId)!;
+        const intent: FontRemovalIntent = {
+          familyKey: font.key,
+          family: font.label,
+          fileId,
+          fileName: current.fileName,
+          variant: selectedVariant?.label ?? current.variantLabel ?? current.name,
+          currentIsCollectionOrVariable: isCollectionOrVariable(current),
+          familyHasCollectionOrVariable: ids.some((id) => isCollectionOrVariable(files.get(id)!)),
+          ids,
+        };
+        return [{ font, variants, selectedVariant, current, intent }];
+      });
+  }, [fonts, catalog, selected, active]);
+  // ProfileSession is keyed by account. Activity can also hide a mounted drawer.
+  useLayoutEffect(() => invalidate, [invalidate]);
   const [previewError, setPreviewError] = useState(false);
   useEffect(() => {
     let alive = true;
@@ -1318,7 +1392,7 @@ function FontManager({
     return () => {
       alive = false;
     };
-  }, [active?.key, active?.cssFamily]);
+  }, [active]);
 
   useEffect(() => {
     if (customFonts) {
@@ -1358,7 +1432,7 @@ function FontManager({
     void run(
       "正在导入字体…",
       (result) => ({
-        state: result?.failures.length ? "error" : "success",
+        state: result?.failures.length ? "error" : result?.fonts.length ? "success" : "neutral",
         message: result ? fontImportNotice(result) : "",
       }),
       "字体导入失败，请检查文件是否完整后重试。",
@@ -1373,19 +1447,73 @@ function FontManager({
           ? await importFontFiles(files, onImportCustomFontFile)
           : await (port.importCustomFontFiles?.(files) ??
               importFontFiles(files, (file) => port.importCustomFontFile(file)));
-        if (result?.fonts.length) await refreshFonts();
+        if (!onImportCustomFontFile && result.fonts.length) await refreshFonts();
         return result;
       },
     );
   }
 
-  async function removeFont(id: string) {
-    if (onRemoveCustomFont) await onRemoveCustomFont(id);
-    else await getClientPort().removeCustomFont(id);
-    setRemove(null);
-    await refreshFonts();
+  const canBatch =
+    !!onRemoveCustomFonts ||
+    (!onRemoveCustomFont && typeof getClientPort().removeCustomFonts === "function");
+  function removeFont(id: number, scope: "file" | "family") {
+    const target = take(id);
+    if (!target || busy) return;
+    const live = families.find(({ font }) => font.key === target.familyKey)?.intent;
+    if (
+      !live ||
+      live.fileId !== target.fileId ||
+      live.fileName !== target.fileName ||
+      live.variant !== target.variant ||
+      live.currentIsCollectionOrVariable !== target.currentIsCollectionOrVariable ||
+      live.familyHasCollectionOrVariable !== target.familyHasCollectionOrVariable ||
+      live.family !== target.family ||
+      live.ids.length !== target.ids.length ||
+      !live.ids.every((member) => target.ids.includes(member)) ||
+      (scope === "family" && !canBatch)
+    ) {
+      setChanged(true);
+      return;
+    }
+    const ids = scope === "family" ? target.ids : [target.fileId];
+    void run(
+      "正在移除字体…",
+      (message) => ({ state: "success", message }),
+      "字体移除失败，请重试。",
+      async () => {
+        const removed = new Set(ids);
+        if (onRemoveCustomFonts || onRemoveCustomFont) {
+          if (onRemoveCustomFonts) await onRemoveCustomFonts(ids);
+          else await onRemoveCustomFont!(target.fileId);
+          if (!customFonts) setLocal(fonts.filter((font) => !removed.has(font.id)));
+        } else {
+          const port = getClientPort();
+          let pendingCleanup = 0;
+          if (canBatch) {
+            const receipt = await port.removeCustomFonts(ids);
+            if (
+              receipt.removedIds.length !== ids.length ||
+              !ids.every((member) => receipt.removedIds.includes(member))
+            ) {
+              await refreshFonts();
+              throw new Error("字体列表已更新");
+            }
+            pendingCleanup = receipt.pendingCleanup;
+          } else await port.removeCustomFont(target.fileId);
+          const saved = recordFontRemovalFallbacks(fonts, ids);
+          const next = fonts.filter((font) => !removed.has(font.id));
+          setLocal(next);
+          await onCustomFontsChange?.(next);
+          if (!saved) return "字体已移除，替代字体未能保存";
+          if (pendingCleanup) return "字体已移除，剩余文件稍后清理";
+        }
+        return "字体已移除";
+      },
+    );
   }
 
+  const target = pending?.value;
+  const grouped = target && target.ids.length > 1;
   return (
     <div className="profile-stack">
       <p className="profile-hint">
@@ -1400,15 +1528,15 @@ function FontManager({
         />
       )}
       <input
-        hidden
         type="file"
+        accept=".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream"
         multiple
+        hidden
         ref={file}
         aria-label="选择字体文件"
-        accept=".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream"
-        onChange={(e) => {
-          const files = Array.from(e.target.files ?? []);
-          e.target.value = "";
+        onChange={(event) => {
+          const files = Array.from(event.currentTarget.files ?? []);
+          event.currentTarget.value = "";
           if (files.length) importFiles(files);
         }}
       />
@@ -1426,49 +1554,96 @@ function FontManager({
       {failed && <p role="alert">字体列表加载失败，请重新打开字体设置。</p>}
       {!loading && !failed && !fonts.length && <p className="profile-hint">尚未导入字体</p>}
       <div className="border-y border-[var(--border-hair)]">
-        {fonts.map((font) => (
-          <div className="border-t border-[var(--border-hair)] py-3 first:border-t-0" key={font.id}>
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <p
-                  className="ps-display-title text-[16px]"
-                  style={{
-                    fontFamily: `${JSON.stringify(font.cssFamily || font.family)}, var(--font-body-serif)`,
-                    fontWeight: font.weight ?? 400,
-                    fontSynthesisWeight: "none",
+        {families.map(({ font, current, variants, selectedVariant, intent }) => (
+          <div
+            className="flex items-center justify-between gap-2 border-t border-[var(--border-hair)] py-3 first:border-t-0"
+            key={font.key}
+          >
+            <div className="min-w-0">
+              <p
+                className="ps-display-title text-[16px]"
+                style={{
+                  fontFamily: selectedVariant?.cssFamily ?? font.cssFamily,
+                  fontWeight: selectedVariant?.weight ?? current.weight ?? 400,
+                  fontSynthesisWeight: "none",
+                }}
+              >
+                {font.label}
+              </p>
+              {variants.length > 1 && (
+                <select
+                  aria-label={`选择「${font.label}」要管理的字重`}
+                  className="ps-ui-label min-h-[44px] min-w-[44px] max-w-full bg-transparent text-[13px]"
+                  value={selectedVariant?.key}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const key = event.currentTarget.value;
+                    setSelected((previous) => ({ ...previous, [font.key]: key }));
                   }}
                 >
-                  {font.familyGroup || font.name}
-                </p>
-                <p className="profile-hint">
-                  {[font.variantLabel, formatBytes(font.bytes)].filter(Boolean).join(" · ")}
-                </p>
-              </div>
-
-              <button
-                className="profile-link"
-                disabled={busy}
-                onClick={() => setRemove(remove === font.id ? null : font.id)}
-              >
-                {remove === font.id ? "取消" : "移除"}
-              </button>
+                  {variants.map((variant) => (
+                    <option key={variant.key} value={variant.key}>
+                      {variant.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <p className="profile-hint">
+                {current.fileName} · {formatBytes(current.bytes)}
+              </p>
             </div>
-            {remove === font.id && (
-              <button
-                className="profile-button mt-2"
-                disabled={busy}
-                onClick={() =>
-                  void run("正在移除…", "字体已移除", "字体移除失败，请重试。", () =>
-                    removeFont(font.id),
-                  )
-                }
-              >
-                确认移除字体
-              </button>
-            )}
+            <button
+              type="button"
+              className="profile-link min-h-[44px] min-w-[44px] shrink-0"
+              disabled={busy}
+              onClick={() => {
+                setChanged(false);
+                request(intent);
+              }}
+            >
+              移除
+            </button>
           </div>
         ))}
       </div>
+      {changed && <p role="status">字体列表已更新，请重新选择。</p>}
+      {pending && target && (
+        <ConfirmDialog<"file" | "family">
+          key={pending.id}
+          cancelLabel="取消"
+          title={`移除字体「${target.family}」？`}
+          message={
+            <>
+              当前文件为「{target.fileName}」。移除只影响应用内的副本，原文件会保留。
+              {target.familyHasCollectionOrVariable &&
+                "移除 TTC 字体集或可变字体会移除整个文件，包括其中的所有字体和字重。"}
+              {grouped && !canBatch && "请更新客户端后再移除整个字族。"}
+            </>
+          }
+          actions={[
+            {
+              value: "file",
+              label: !grouped
+                ? "移除"
+                : target.currentIsCollectionOrVariable
+                  ? "移除当前文件"
+                  : `仅移除当前字重（${target.variant}）`,
+              tone: "danger",
+            },
+            ...(grouped && canBatch
+              ? [
+                  {
+                    value: "family" as const,
+                    label: `移除整个字族（共 ${target.ids.length} 个文件）`,
+                    tone: "danger" as const,
+                  },
+                ]
+              : []),
+          ]}
+          onChoose={(scope) => removeFont(pending.id, scope)}
+          onDismiss={() => dismiss(pending.id)}
+        />
+      )}
     </div>
   );
 }

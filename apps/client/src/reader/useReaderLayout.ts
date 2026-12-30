@@ -12,7 +12,7 @@ import { READING_FONT_PRESETS } from "../lib/v3-tokens";
 import { layoutFingerprint, measureBookPages, scrollLeaves, type BookPages } from "./book-pages";
 import { clusterAnnotationDots } from "@powlshaw/reader-core";
 import type { CoReadingBubbleItem, ReaderChapter, ReaderTypographyPrefs } from "@/ports/types";
-import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
+import type { ReaderPosition, ReaderSettlement, ReaderViewport } from "./ReaderNavigation";
 import { createPageMotion, turnSettled, type PageMotion } from "./pageMotion";
 import {
   bindReaderFrame,
@@ -31,29 +31,65 @@ function jumpParagraph(position: ReaderPosition) {
 type LayoutOptions = {
   prefs: ReaderTypographyPrefs;
   position: ReaderPosition;
+  command: number;
   chapter: ReaderChapter;
   bookId: string;
   chapters: readonly ReaderChapter[];
   ordinal: number;
   viewport: Ref<ReaderViewport>;
   typography: string;
+  preparing: boolean;
+  obstructed: boolean;
   onPositionChange: () => void;
   onPrefetch: (delta: -1 | 1) => boolean | Promise<boolean>;
+  onPlaced: () => void;
+  onSettled: (snapshot: ReaderSettlement) => void;
+  sampleCue: () => string | null;
+  dismissCue: () => void;
+};
+
+type Measurement = "resize" | "metrics" | "command" | "content";
+type Placement = {
+  measure: (reason: Measurement) => void;
+  commit: () => void;
+  release: () => void;
+  check: () => void;
 };
 
 export function useReaderLayout({
   prefs,
   position,
+  command,
   chapter,
   bookId,
   chapters,
   ordinal,
   viewport,
   typography,
+  preparing,
+  obstructed,
   onPositionChange,
   onPrefetch,
+  onPlaced,
+  onSettled,
+  sampleCue,
+  dismissCue,
 }: LayoutOptions) {
   const prefetch = useEffectEvent(onPrefetch);
+  const notify = useEffectEvent(onPositionChange);
+  const notifyPlaced = useEffectEvent(onPlaced);
+  const publish = useEffectEvent(onSettled);
+  const sample = useEffectEvent(sampleCue);
+  const dismiss = useEffectEvent(dismissCue);
+  const inputs = useEffectEvent(() => ({
+    chapter,
+    position,
+    command,
+    preparing,
+    obstructed,
+    columns,
+    columnGap,
+  }));
   const measurePages = useEffectEvent((el: HTMLElement, spread: boolean, leaves: number) => {
     const presetScale =
       READING_FONT_PRESETS.find((item) => item.key === prefs.fontKey)?.opticalScale ?? 1;
@@ -68,7 +104,6 @@ export function useReaderLayout({
   });
   const frame = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLElement>(null);
-  const typeSignature = JSON.stringify(prefs.typographyV2);
   const columns = readerColumns(prefs);
   const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
   const vertical = prefs.writingDirection === "vertical-rl";
@@ -111,58 +146,111 @@ export function useReaderLayout({
     lastEnd.current = next;
     setAtChapterEnd(next);
   });
-  useLayoutEffect(() => {
-    renderedLayout.current = layout;
-    syncChapterEnd();
-    track.current?.dispatchEvent(new Event("ps-reader-layout"));
-  }, [layout]);
+  const [placed, setPlaced] = useState(false);
+  const ready = useRef(false);
+  const revision = useRef(0);
+  const settled = useRef<ReaderSettlement | null>(null);
+  const owner = useRef<Placement | null>(null);
   const anchor = useRef<ReaderPosition | null>(position);
   const direction = useRef<-1 | 1>(1);
-  const pendingPrefetch = useRef(new Set<-1 | 1>());
-  const residentPrefetch = useRef(new Set<-1 | 1>());
-  const prefetchChapter = useRef<string | number>(chapter.index);
   const lastCaptured = useRef<ReaderPosition | null>(null);
-  const releaseAnchor = useRef<(() => void) | null>(null);
   const [jumpFocus, setJumpFocus] = useState<number>();
   useLayoutEffect(() => {
     if (jumpFocus === undefined) return;
     const timeout = window.setTimeout(() => setJumpFocus(undefined), 1200);
     return () => window.clearTimeout(timeout);
-  }, [jumpFocus, position]);
+  }, [jumpFocus, command]);
 
-  useLayoutEffect(() => {
-    const chapterIdentity = position.chapterKey ?? position.chapterIndex;
-    if (prefetchChapter.current !== chapterIdentity) {
-      pendingPrefetch.current.clear();
-      residentPrefetch.current.clear();
-      prefetchChapter.current = chapterIdentity;
-    }
-    anchor.current = position;
-    direction.current = position.landing === "chapter-end" || position.atEnd ? -1 : 1;
-    setJumpFocus(jumpParagraph(position));
-  }, [position]);
+  const metrics = JSON.stringify([
+    typography,
+    columns,
+    columnGap,
+    prefs.lineHeight,
+    prefs.marginPreset,
+    prefs.usePublisherStyles,
+    prefs.typographyV2?.paragraph,
+    prefs.typographyV2?.layout,
+    prefs.typographyV2?.font,
+  ]);
+  const mode = prefs.pageTurnMode;
+  const speed = prefs.typographyV2?.navigation?.motionSpeed;
+  const { key, windowGeneration, windowInvalidated, paragraphs, html, publisher } = chapter;
 
+  // Keep one observer and motion owner for this body. Replacement directory
+  // snapshots, HUD updates and jumps must not tear down an in-flight turn.
   useLayoutEffect(() => {
     const el = frame.current;
-    const article = track.current;
-    if (!el || !article) return;
-    const turns = paged
-      ? createPageMotion(article, prefs.pageTurnMode, () => latestLayout.current)
-      : undefined;
+    const node = track.current;
+    if (!el || !node) return;
+    const article = node;
+    const turns = paged ? createPageMotion(article, mode, () => latestLayout.current) : undefined;
     motion.current = turns;
-    let pending = 0;
+    let disposed = false;
+    let captureFrame = 0;
     let endFrame = 0;
     let scrollTimer: number | undefined;
+    let scrolling = false;
     let scrollLeft = el.scrollLeft,
       scrollTop = el.scrollTop;
-    let landingTimer: number | undefined;
+    let distance = 0;
+    let measureFrame = 0;
+    let dirty: Measurement | undefined;
+    let quietFrame = 0;
+    let preparationTimer: number | undefined;
+    let useFallback = false;
+    let geometry = "";
+    let candidate: { command: number; offset: number; exact: boolean; revision: number } | null =
+      null;
+    const pendingPrefetch = new Set<-1 | 1>();
+    const residentPrefetch = new Set<-1 | 1>();
+    const alive = () => !disposed && !windowInvalidated?.aborted && article.isConnected;
+    const busy = () => scrolling || turns?.isActive() || !!dirty || !!measureFrame;
+    const offset = () =>
+      paged
+        ? -latestLayout.current.page * latestLayout.current.stride
+        : vertical
+          ? el.scrollLeft
+          : el.scrollTop;
+    const matches = () => {
+      if (
+        !candidate ||
+        !alive() ||
+        !el.clientWidth ||
+        !el.clientHeight ||
+        latestLayout.current !== renderedLayout.current ||
+        turns?.isActive()
+      )
+        return false;
+      // Computed matrix strings lose precision on long tracks. Compare the
+      // actual translated border box to the stationary measure instead.
+      const actual = paged
+        ? article.getBoundingClientRect().left - article.parentElement!.getBoundingClientRect().left
+        : offset();
+      return Number.isFinite(actual) && Math.abs(actual - candidate.offset) <= 1;
+    };
+    const fingerprint = () => {
+      const box = el.getBoundingClientRect();
+      const width = article.getBoundingClientRect().width;
+      return [
+        box.left,
+        box.top,
+        el.clientWidth,
+        el.clientHeight,
+        width,
+        article.scrollWidth,
+        article.scrollHeight,
+        paged ? 0 : el.scrollWidth,
+        paged ? 0 : el.scrollHeight,
+      ]
+        .map((n) => Math.round(n * (window.devicePixelRatio || 1)))
+        .join("/");
+    };
     // Use the measured page, never the initial one-page placeholder. Scroll
     // readers reach this check at rest, off the fling's hot path.
     const warmNeighbor = () => {
       const delta = direction.current;
       const { page, total, stride } = latestLayout.current;
-      if (!stride || pendingPrefetch.current.has(delta) || residentPrefetch.current.has(delta))
-        return;
+      if (!stride || pendingPrefetch.has(delta) || residentPrefetch.has(delta)) return;
       if (paged) {
         const remaining = delta === 1 ? total - page - 1 : page;
         if (remaining > 2 && (total - remaining) / total < 0.85) return;
@@ -175,13 +263,14 @@ export function useReaderLayout({
       }
       const result = prefetch(delta);
       if (!result) return;
-      pendingPrefetch.current.add(delta);
+      pendingPrefetch.add(delta);
       void Promise.resolve(result)
         .then((ready) => {
-          pendingPrefetch.current.delete(delta);
-          if (ready) residentPrefetch.current.add(delta);
+          if (disposed) return;
+          pendingPrefetch.delete(delta);
+          if (ready) residentPrefetch.add(delta);
         })
-        .catch(() => pendingPrefetch.current.delete(delta));
+        .catch(() => pendingPrefetch.delete(delta));
     };
     const remember = () => {
       // Keep the same character through resize bursts and late font loads. Never
@@ -192,13 +281,10 @@ export function useReaderLayout({
         (anchor.current?.paragraphIndex !== undefined && anchor.current.paragraphIndex >= 0)
       )
         return;
-      if (paged && latestLayout.current !== renderedLayout.current) {
-        queueCapture();
-        return;
-      }
+      if (!ready.current || busy() || latestLayout.current !== renderedLayout.current) return;
       const captured = captureReadingAnchor(
         el,
-        chapter,
+        inputs().chapter,
         paged
           ? { track: article, page: latestLayout.current.page, stride: latestLayout.current.stride }
           : undefined,
@@ -209,104 +295,190 @@ export function useReaderLayout({
         lastCaptured.current = captured;
       }
     };
-    const queueCapture = () => {
-      if (!pending)
-        pending = requestAnimationFrame(() => {
-          pending = 0;
-          remember();
-          warmNeighbor();
-        });
-    };
+    function queueCapture() {
+      if (!ready.current || !alive() || busy() || captureFrame) return;
+      captureFrame = requestAnimationFrame(() => {
+        captureFrame = 0;
+        if (!alive() || !ready.current || busy() || latestLayout.current !== renderedLayout.current)
+          return;
+        remember();
+        warmNeighbor();
+      });
+    }
     const visibility = visibleParagraphs(el, queueCapture);
-    const release = () => {
-      window.clearTimeout(landingTimer);
-      landingTimer = undefined;
+    function cancelQuiet() {
+      cancelAnimationFrame(quietFrame);
+      quietFrame = 0;
+    }
+    // A timeout makes the page usable, but only final metrics may consume
+    // the resume cue or replace an explicit chapter-end landing with an anchor.
+    const pendingMetrics = () => inputs().preparing || article.dataset.publisherFonts === "pending";
+    const canSettle = () => !document.hidden && !inputs().obstructed && !pendingMetrics();
+    function startQuiet() {
+      cancelQuiet();
+      const current = candidate;
+      if (!current || settled.current || busy() || !ready.current || !canSettle()) return;
+      let first: { time: number; geometry: string; line: string | null } | undefined;
+      const check = (time: number) => {
+        quietFrame = 0;
+        if (!alive() || current !== candidate || busy() || !canSettle()) return;
+        if (first && time - first.time < 120) {
+          quietFrame = requestAnimationFrame(check);
+          return;
+        }
+        if (!matches()) return;
+        const stamp = fingerprint();
+        const line = sample();
+        if (!first || first.geometry !== stamp || first.line !== line) {
+          first = { time, geometry: stamp, line };
+          quietFrame = requestAnimationFrame(check);
+          return;
+        }
+        const { page, total } = latestLayout.current;
+        const snapshot: ReaderSettlement = {
+          chapterKey: key,
+          generation: windowGeneration,
+          command: current.command,
+          revision: current.revision,
+          mode: paged ? "paged" : vertical ? "vertical" : "scroll",
+          page,
+          total,
+          position: anchor.current,
+          exact: current.exact,
+          targetVisible: !!line,
+        };
+        settled.current = snapshot;
+        if (anchor.current?.landing || anchor.current?.atEnd) {
+          anchor.current = null;
+          remember();
+        }
+        article.dispatchEvent(new CustomEvent("ps-reader-settled", { detail: snapshot }));
+        publish(snapshot);
+      };
+      quietFrame = requestAnimationFrame(check);
+    }
+    function tryPlaced() {
+      if (!candidate || busy() || !matches()) return;
+      const firstPlacement = !ready.current;
+      ready.current = true;
+      setPlaced(true);
+      if (firstPlacement) notifyPlaced();
+      syncChapterEnd();
+      article.dispatchEvent(new Event("ps-reader-layout"));
+      queueCapture();
+      startQuiet();
+    }
+    function release() {
+      cancelQuiet();
+      candidate = null;
+      settled.current = null;
       setJumpFocus(undefined);
       anchor.current = null;
-      onPositionChange();
+      notify();
       queueCapture();
+    }
+    const rest = () => {
+      if (!scrolling) return;
+      scrolling = false;
+      window.clearTimeout(scrollTimer);
+      if (dirty) queueMeasure(dirty);
+      else {
+        queueCapture();
+        startQuiet();
+      }
     };
-    releaseAnchor.current = release;
     const scrolled = () => {
-      // Translated pages never navigate by scrolling. A tap, selection or
-      // wheel at the boundary is not a change of reading position either.
-      if (paged || (el.scrollLeft === scrollLeft && el.scrollTop === scrollTop)) return;
-      direction.current =
-        (vertical ? scrollLeft - el.scrollLeft : el.scrollTop - scrollTop) > 0 ? 1 : -1;
+      if (!ready.current || paged || (el.scrollLeft === scrollLeft && el.scrollTop === scrollTop))
+        return;
+      const delta = vertical ? scrollLeft - el.scrollLeft : el.scrollTop - scrollTop;
+      direction.current = delta > 0 ? 1 : -1;
+      distance += Math.abs(delta);
       scrollLeft = el.scrollLeft;
       scrollTop = el.scrollTop;
-      if (!endFrame) {
+      scrolling = true;
+      cancelQuiet();
+      cancelAnimationFrame(captureFrame);
+      captureFrame = 0;
+      if (distance >= 2) dismiss();
+      if (candidate) candidate.offset = offset();
+      if (!endFrame)
         endFrame = requestAnimationFrame(() => {
           endFrame = 0;
           syncChapterEnd();
         });
-      }
-      // Range measurement belongs at scroll rest, not on every frame of a fling.
       setJumpFocus(undefined);
       anchor.current = null;
-      onPositionChange();
-      cancelAnimationFrame(pending);
-      pending = 0;
+      notify();
       window.clearTimeout(scrollTimer);
-      scrollTimer = window.setTimeout(queueCapture, 90);
+      scrollTimer = window.setTimeout(rest, 90);
     };
-    const measure = () => {
-      turns?.reset();
+    const measure = (reason: Measurement) => {
+      if (!alive()) return;
+      const { columns, columnGap, command } = inputs();
+      const force = reason !== "resize";
       if (!el.clientWidth || !el.clientHeight) {
-        syncChapterEnd();
+        geometry = "";
+        ready.current = false;
+        cancelQuiet();
         return;
       }
+      if (!force && geometry === fingerprint()) {
+        if (!ready.current) tryPlaced();
+        return;
+      }
+      if ((turns?.isActive() || scrolling) && reason !== "command") {
+        dirty = force ? reason : (dirty ?? reason);
+        return;
+      }
+      if (!pendingMetrics()) useFallback = false;
+      else if (!useFallback) {
+        cancelQuiet();
+        if (reason === "command") ready.current = false;
+        preparationTimer ??= window.setTimeout(() => {
+          useFallback = true;
+          measure("metrics");
+        }, 1500);
+        return;
+      }
+      window.clearTimeout(preparationTimer);
+      preparationTimer = undefined;
+      cancelQuiet();
+      if (reason === "command") {
+        scrolling = false;
+        window.clearTimeout(scrollTimer);
+        if (turns?.isActive()) turns.invalidate();
+      }
+      dirty = undefined;
+      cancelAnimationFrame(measureFrame);
+      measureFrame = 0;
+      if (settled.current && reason !== "content") dismiss();
+      settled.current = null;
       const spread = measureReaderSpread(el, article, columns, paged, columnGap);
       const { width } = article.getBoundingClientRect();
       const stride = (Number.isFinite(width) && width > 0 ? width : el.clientWidth) + columnGap;
+      if (!Number.isFinite(stride) || stride <= 0) return;
       const total = paged
         ? Math.max(1, Math.ceil((article.scrollWidth + columnGap - 2) / stride))
         : 1;
       if (spread && paged && total === 1) el.dataset.balanced = "true";
-      // Count individual leaves so a final unpaired column has no phantom folio number.
       const leaves =
         spread && paged
-          ? Math.ceil((article.scrollWidth + columnGap - 2) / (stride / 2))
+          ? Math.max(1, Math.ceil((article.scrollWidth + columnGap - 2) / (stride / 2)))
           : paged
             ? total
             : scrollLeaves(el, vertical);
       const target = anchor.current;
       let requested: number | undefined;
-      if (target?.landing === "chapter-end" || target?.atEnd) {
-        // Keep the end request alive through late images and font metrics. Once
-        // the geometry has been quiet for a short interval, replace it with a
-        // character anchor so later reflows still preserve the landing.
-        requested = total - 1;
-        if (!paged) {
-          if (vertical) el.scrollLeft = -Math.max(0, el.scrollWidth - el.clientWidth);
-          else el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-        }
-        window.clearTimeout(landingTimer);
-        landingTimer = window.setTimeout(() => {
-          landingTimer = undefined;
-          const current = anchor.current;
-          if (!current?.landing && !current?.atEnd) return;
-          const captured = captureReadingAnchor(
-            el,
-            chapter,
-            paged && track.current
-              ? {
-                  track: article,
-                  page: latestLayout.current.page,
-                  stride: latestLayout.current.stride,
-                }
-              : undefined,
-            lastCaptured.current ?? undefined,
-          );
-          anchor.current = captured;
-          if (captured) lastCaptured.current = captured;
-          queueCapture();
-        }, 180);
-      } else if (target?.chapterFraction !== undefined) {
-        const fraction = target.chapterFraction;
+      if (
+        target?.landing === "chapter-end" ||
+        target?.atEnd ||
+        target?.chapterFraction !== undefined
+      ) {
+        const fraction =
+          target.landing || target.atEnd ? 1 : Math.max(0, Math.min(1, target.chapterFraction!));
         if (paged) requested = Math.min(total - 1, Math.floor(fraction * total));
-        else if (vertical) el.scrollLeft = -fraction * (el.scrollWidth - el.clientWidth);
-        else el.scrollTop = fraction * (el.scrollHeight - el.clientHeight);
+        else if (vertical) el.scrollLeft = -fraction * Math.max(0, el.scrollWidth - el.clientWidth);
+        else el.scrollTop = fraction * Math.max(0, el.scrollHeight - el.clientHeight);
       } else if (target) {
         requested = placeReaderPosition(el, target, paged ? { track: article, stride } : undefined);
       }
@@ -315,11 +487,22 @@ export function useReaderLayout({
       const old = latestLayout.current;
       const targetPage = requested ?? old.page;
       const page = Number.isFinite(targetPage) ? Math.max(0, Math.min(total - 1, targetPage)) : 0;
+      turns?.place(page, stride);
+      candidate = {
+        command,
+        revision: ++revision.current,
+        offset: paged ? -page * stride : offset(),
+        exact: !paged || targetPage === page,
+      };
+      geometry = fingerprint();
       const bookPages = measurePages(el, spread, leaves);
       if (
         old.bookPages?.before !== bookPages.before ||
         old.bookPages.bookTotal !== bookPages.bookTotal ||
+        old.bookPages.chapterTotal !== bookPages.chapterTotal ||
         old.bookPages.estimated !== bookPages.estimated ||
+        old.bookPages.chapterPages.length !== bookPages.chapterPages.length ||
+        old.bookPages.chapterPages.some((count, i) => count !== bookPages.chapterPages[i]) ||
         old.spread !== spread ||
         old.total !== total ||
         old.leaves !== leaves ||
@@ -327,102 +510,199 @@ export function useReaderLayout({
         old.stride !== stride
       ) {
         applyLayout({ spread, total, page, stride, leaves, bookPages });
-      } else {
-        // Scroll extents can change without changing the pagination metrics.
-        syncChapterEnd();
-      }
+      } else tryPlaced();
+    };
+    function queueMeasure(reason: Measurement) {
+      if (!alive()) return;
+      if (reason !== "resize" || !dirty) dirty = reason;
+      if (measureFrame || turns?.isActive() || scrolling) return;
+      measureFrame = requestAnimationFrame(() => {
+        measureFrame = 0;
+        const why = dirty;
+        dirty = undefined;
+        if (why) measure(why);
+        if (!quietFrame) startQuiet();
+      });
+    }
+    const resize = () => {
+      if (!alive()) return;
+      if (geometry && !turns?.isActive() && !scrolling && geometry === fingerprint()) return;
+      queueMeasure("resize");
+    };
+    const changed = () => queueMeasure("metrics");
+    const fontChanged = (event: FontFaceSetLoadEvent) => {
+      if (article.dataset.publisherFonts === "pending") return;
+      const families = getComputedStyle(article).fontFamily.toLowerCase();
+      if (
+        !event.fontfaces?.length ||
+        event.fontfaces.some((face) =>
+          families.includes(face.family.replace(/["']/g, "").toLowerCase()),
+        )
+      )
+        changed();
+    };
+    const visible = () => {
+      if (document.hidden) cancelQuiet();
+      else queueMeasure("resize");
+    };
+    const onTurnSettled = () => {
+      const reason = dirty;
+      dirty = undefined;
+      if (reason) measure(reason);
+      syncChapterEnd();
       queueCapture();
+      if (!quietFrame) startQuiet();
     };
     const unbind = bindReaderFrame(
       el,
       (target) => {
         if (
           target.chapterKey
-            ? target.chapterKey !== chapter.key
-            : target.chapterIndex !== chapter.index
+            ? target.chapterKey !== key
+            : target.chapterIndex !== inputs().chapter.index
         )
           return false;
+        dismiss();
         anchor.current = target;
         setJumpFocus(jumpParagraph(target));
-        measure();
+        measure("command");
         return true;
       },
       remember,
     );
-    let measureFrame = 0;
-    const queueMeasure = () => {
-      if (measureFrame) return;
-      measureFrame = requestAnimationFrame(() => {
-        measureFrame = 0;
-        measure();
-      });
+    owner.current = {
+      measure,
+      commit() {
+        if (candidate) tryPlaced();
+        else if (ready.current && renderedLayout.current === latestLayout.current) {
+          syncChapterEnd();
+          article.dispatchEvent(new Event("ps-reader-layout"));
+          queueCapture();
+        }
+      },
+      release,
+      check: startQuiet,
     };
-    const onSettled = () => {
-      syncChapterEnd();
-      queueCapture();
-    };
-    measure();
-    const observer = new ResizeObserver(queueMeasure);
+    const observer = new ResizeObserver(resize);
     observer.observe(el);
     if (!paged && el.firstElementChild) observer.observe(el.firstElementChild);
-    const publisherReady = () => {
-      remember();
-      queueMeasure();
-    };
-    article.addEventListener("ps-publisher-ready", publisherReady);
-    article.addEventListener("load", queueMeasure, true);
-    article.addEventListener(turnSettled, onSettled);
-    document.fonts?.addEventListener("loadingdone", queueMeasure);
-    window.addEventListener("resize", queueMeasure);
-    el.addEventListener("scroll", scrolled);
-    el.addEventListener("scrollend", queueCapture);
+    article.addEventListener("ps-publisher-ready", changed);
+    article.addEventListener("load", changed, true);
+    article.addEventListener(turnSettled, onTurnSettled);
+    document.fonts?.addEventListener("loadingdone", fontChanged);
+    document.fonts?.addEventListener("loadingerror", fontChanged);
+    document.addEventListener("visibilitychange", visible);
+    window.addEventListener("resize", resize);
+    el.addEventListener("scroll", scrolled, { passive: true });
+    el.addEventListener("scrollend", rest);
     return () => {
+      disposed = true;
+      ready.current = false;
+      settled.current = null;
+      owner.current = null;
       unbind();
       visibility.disconnect();
-      releaseAnchor.current = null;
       window.clearTimeout(scrollTimer);
-      window.clearTimeout(landingTimer);
-      cancelAnimationFrame(pending);
+      window.clearTimeout(preparationTimer);
+      cancelQuiet();
+      cancelAnimationFrame(captureFrame);
       cancelAnimationFrame(endFrame);
       cancelAnimationFrame(measureFrame);
       observer.disconnect();
-      article.removeEventListener("ps-publisher-ready", publisherReady);
-      article.removeEventListener("load", queueMeasure, true);
-      article.removeEventListener(turnSettled, onSettled);
+      article.removeEventListener("ps-publisher-ready", changed);
+      article.removeEventListener("load", changed, true);
+      article.removeEventListener(turnSettled, onTurnSettled);
       turns?.dispose();
       motion.current = undefined;
-      document.fonts?.removeEventListener("loadingdone", queueMeasure);
-      window.removeEventListener("resize", queueMeasure);
+      document.fonts?.removeEventListener("loadingdone", fontChanged);
+      document.fonts?.removeEventListener("loadingerror", fontChanged);
+      document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("resize", resize);
       el.removeEventListener("scroll", scrolled);
-      el.removeEventListener("scrollend", queueCapture);
+      el.removeEventListener("scrollend", rest);
     };
   }, [
     applyLayout,
-    chapter,
-    position,
+    key,
+    windowGeneration,
+    windowInvalidated,
+    paragraphs,
+    html,
+    publisher,
     paged,
     vertical,
-    columns,
-    columnGap,
-    prefs.usePublisherStyles,
-    prefs.fontKey,
-    prefs.pageTurnMode,
-    prefs.lineHeight,
-    prefs.marginPreset,
-    typeSignature,
-    typography,
-    onPositionChange,
+    mode,
+    speed,
   ]);
+
+  // The command is independent of a request still loading behind this surface.
+  const applied = useRef<{
+    owner: Placement;
+    command: number;
+    metrics: string;
+    preparing: boolean;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const current = owner.current;
+    if (!current) return;
+    const prior = applied.current;
+    const jump = prior?.command !== command;
+    if (jump) {
+      const target = inputs().position;
+      anchor.current = target;
+      lastCaptured.current = null;
+      direction.current = target.landing || target.atEnd ? -1 : 1;
+      setJumpFocus(jumpParagraph(target));
+    }
+    applied.current = { owner: current, command, metrics, preparing };
+    if (jump || prior?.owner !== current) current.measure(jump ? "command" : "content");
+    else if (prior.metrics !== metrics || prior.preparing !== preparing) current.measure("metrics");
+  }, [
+    command,
+    metrics,
+    preparing,
+    key,
+    windowGeneration,
+    windowInvalidated,
+    paragraphs,
+    html,
+    publisher,
+    paged,
+    vertical,
+    mode,
+    speed,
+  ]);
+
+  useLayoutEffect(() => {
+    renderedLayout.current = layout;
+    owner.current?.commit();
+  }, [layout]);
+  useLayoutEffect(() => owner.current?.check(), [obstructed]);
 
   useImperativeHandle(
     viewport,
     () => ({
+      chapterKey: key,
+      get placed() {
+        const el = frame.current;
+        return !!(
+          ready.current &&
+          !windowInvalidated?.aborted &&
+          el?.isConnected &&
+          el.clientWidth &&
+          el.clientHeight
+        );
+      },
+      get settled() {
+        return settled.current;
+      },
+      dismissCue,
       get motion() {
         return motion.current;
       },
       snapshot() {
         const el = frame.current;
-        if (!el) return {};
+        if (!el || !ready.current) return {};
         const current = latestLayout.current;
         const point =
           !anchor.current?.landing &&
@@ -464,13 +744,13 @@ export function useReaderLayout({
           const current = latestLayout.current;
           const next = current.page + delta;
           if (next < 0 || next >= current.total) {
-            if (hasNeighbor) motion.current?.reset();
+            if (hasNeighbor) motion.current?.invalidate();
             else motion.current?.turn(delta);
             return false;
           }
           const animation = motion.current?.turn(delta);
           direction.current = delta;
-          releaseAnchor.current?.();
+          owner.current?.release();
           applyLayout({ ...current, page: next });
           return animation ?? true;
         }
@@ -482,15 +762,15 @@ export function useReaderLayout({
         const limit = (vertical ? el.scrollWidth : el.scrollHeight) - size;
         if (delta === 1 ? current >= limit - 1 : current <= 1) return false;
         direction.current = delta;
-        releaseAnchor.current?.();
+        owner.current?.release();
         if (vertical) el.scrollLeft -= delta * size * 0.9;
         else el.scrollTop += delta * size * 0.9;
         return true;
       },
     }),
-    [applyLayout, chapter, paged, vertical],
+    [applyLayout, chapter, paged, vertical, key, windowInvalidated, dismissCue],
   );
-  return { frame, track, vertical, paged, layout, jumpFocus, atChapterEnd };
+  return { frame, track, vertical, paged, layout, jumpFocus, atChapterEnd, placed };
 }
 
 type FrameRef = ReturnType<typeof useReaderLayout>["frame"];

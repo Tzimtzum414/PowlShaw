@@ -1,12 +1,5 @@
 import type { TypographyOverride } from "@powlshaw/contracts";
-import type { PublisherStatus } from "@/ports/types";
-export const publisherMessages: Record<PublisherStatus, string> = {
-  restored: "已恢复原书排版",
-  no_styles: "原书无特殊排版",
-  partial_unavailable: "部分原书排版不可用",
-  reselect_required: "请重新选择原书文件",
-  parse_failed: "原书排版解析失败",
-};
+export { publisherMessages } from "./publisherMessages";
 import {
   publisherChapterSchema,
   type PublisherStyle,
@@ -41,6 +34,22 @@ export interface EmbeddedFace {
   family: string;
   url: string;
 }
+export function embeddedFaceKey({ family, url }: EmbeddedFace) {
+  return JSON.stringify([family, url]);
+}
+
+// Reuse only the validated descriptors for this chapter. Session URLs are
+// part of the identity, and installed FontFaces belong to the mounted reader.
+const chapterFaces = new WeakMap<ReaderChapter, EmbeddedFace[]>();
+function stableFaces(chapter: ReaderChapter, faces: Map<string, EmbeddedFace>) {
+  const previous = chapterFaces.get(chapter);
+  if (previous?.length === faces.size && previous.every((face) => faces.has(embeddedFaceKey(face))))
+    return previous;
+  const next = Array.from(faces.values());
+  chapterFaces.set(chapter, next);
+  return next;
+}
+
 const fallbacks = {
   serif: "var(--font-body-serif)",
   "sans-serif": "var(--font-ui)",
@@ -192,7 +201,8 @@ export function publisherPresentation(
       const found = url && resource.exec(url);
       if (ref && url && found && found[2] === ref) {
         const family = "PSPub_" + found[1] + "_" + ref;
-        faces.set(ref, { family, url });
+        const face = { family, url };
+        faces.set(embeddedFaceKey(face), face);
         result.fontFamily = '"' + family + '", ' + (fallback ?? fallbacks.serif);
       } else if (fallback) result.fontFamily = fallback;
     }
@@ -316,5 +326,5 @@ export function publisherPresentation(
   }
   const cursive =
     !isSmart && Object.values(manifest.styles).some((s) => s.fallbackFamily === "cursive");
-  return { paragraphs, containers, fonts: Array.from(faces.values()), canvas, cursive };
+  return { paragraphs, containers, fonts: stableFaces(chapter, faces), canvas, cursive };
 }

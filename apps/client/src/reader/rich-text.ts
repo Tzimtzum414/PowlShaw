@@ -111,6 +111,7 @@ export function alignMarkup(
   // 每个非空白码元落在哪一段的哪个位置
   const owner: number[] = [];
   const offset: number[] = [];
+  const paragraphEnds: number[] = [];
   let chars = "";
   paragraphs.forEach((p, i) => {
     for (let at = 0; at < p.text.length; at++) {
@@ -120,6 +121,7 @@ export function alignMarkup(
       owner.push(i);
       offset.push(at);
     }
+    paragraphEnds.push(owner.length);
   });
   if (chars !== flow.chars) return null;
 
@@ -133,8 +135,7 @@ export function alignMarkup(
   const split = (from: number, to: number, use: (paragraph: number, range: TextRange) => void) => {
     for (let a = from; a < to;) {
       const paragraph = owner[a]!;
-      let b = a;
-      while (b < to && owner[b] === paragraph) b++;
+      const b = Math.min(to, paragraphEnds[paragraph]!);
       use(paragraph, { start: offset[a]!, end: offset[b - 1]! + 1 });
       a = b;
     }
@@ -159,23 +160,27 @@ export function alignMarkup(
 
 /** 有些转换器把正文错标成 h5；一个层级里三成以上像句子时，整级按正文处理。 */
 function demoteFakeHeadings(rich: { level: number }[], paragraphs: readonly ReaderParagraph[]) {
-  for (let level = 1; level <= 6; level++) {
-    const own = rich.flatMap((r, i) => (r.level === level ? [i] : []));
-    const prose = own.filter((i) => {
-      const { text } = paragraphs[i]!;
-      return text.length > 80 || /[，。；]/u.test(text);
-    });
-    if (prose.length > own.length * 0.3) for (const i of own) rich[i]!.level = 0;
+  const levels = Array.from({ length: 7 }, () => ({ total: 0, prose: 0 }));
+  rich.forEach(({ level }, i) => {
+    if (!level) return;
+    const counts = levels[level]!;
+    const { text } = paragraphs[i]!;
+    counts.total++;
+    if (text.length > 80 || /[，。；]/u.test(text)) counts.prose++;
+  });
+  for (const paragraph of rich) {
+    const { total, prose } = levels[paragraph.level]!;
+    if (prose > total * 0.3) paragraph.level = 0;
   }
 }
 
-const cache = new WeakMap<readonly ReaderParagraph[], RichChapter | null>();
+const cache = new WeakMap<readonly ReaderParagraph[], { html: string; rich: RichChapter | null }>();
 /** 在惰性文档里解析：不执行脚本，也不会发起图片请求。 */
 export function richChapter(
   chapter: Pick<ReaderChapter, "html" | "paragraphs">,
 ): RichChapter | null {
   const known = cache.get(chapter.paragraphs);
-  if (known !== undefined) return known;
+  if (known && known.html === chapter.html) return known.rich;
   const rich =
     /<(?:ruby|em|i|cite|dfn|strong|b|small|su[bp]|code|kbd|s|del|h[1-6]|blockquote)\b/iu.test(
       chapter.html,
@@ -185,7 +190,7 @@ export function richChapter(
           chapter.paragraphs,
         )
       : null;
-  cache.set(chapter.paragraphs, rich);
+  cache.set(chapter.paragraphs, { html: chapter.html, rich });
   return rich;
 }
 
@@ -199,6 +204,36 @@ export interface InlineGroup {
   readonly pieces: readonly InlinePiece[];
   /** 同一注音下的各片段共用一个 ruby。 */
   readonly ruby?: string;
+}
+
+// Index only cuts that change the active styles. Append in source order so
+// crossing, duplicated and nested tags all keep readFlow's original ordering.
+function styleIntervals(points: readonly number[], styles: RichParagraph["styles"]) {
+  const start = points[0]!;
+  const end = points[points.length - 1]!;
+  const boundaries = new Map<number, number>();
+  for (const range of styles) {
+    const from = Math.max(start, range.start);
+    const to = Math.min(end, range.end);
+    if (from < to) {
+      boundaries.set(from, 0);
+      boundaries.set(to, 0);
+    }
+  }
+  const lists: InlineStyle[][] = [];
+  for (const point of points) {
+    if (!boundaries.has(point)) continue;
+    boundaries.set(point, lists.length);
+    lists.push([]);
+  }
+  // Each iteration emits one required association. Cue-only cuts reuse the list.
+  for (const range of styles) {
+    const from = boundaries.get(Math.max(start, range.start));
+    const to = boundaries.get(Math.min(end, range.end));
+    if (from === undefined || to === undefined) continue;
+    for (let i = from; i < to; i++) lists[i]!.push(range.style);
+  }
+  return { boundaries, lists };
 }
 
 /** 划线、样式和提示只切分组内正文，注音范围决定分组。 */
@@ -227,12 +262,16 @@ export function inlineGroups(
     for (const offset of publisher.breaks) if (offset > start && offset < end) cuts.add(offset);
   let runIndex = 0;
   const points = [...cuts].sort((a, b) => a - b);
+  const intervals = rich?.styles.length ? styleIntervals(points, rich.styles) : undefined;
+  let styles: readonly InlineStyle[] = [];
   const rubies = rich?.rubies.filter((r) => r.start < end && r.end > start) ?? [];
   const groups: { pieces: InlinePiece[]; ruby?: string; until: number }[] = [];
   let ruby = 0;
   for (let i = 0; i + 1 < points.length; i++) {
     const from = points[i]!;
     const to = points[i + 1]!;
+    const boundary = intervals?.boundaries.get(from);
+    if (intervals && boundary !== undefined) styles = intervals.lists[boundary]!;
     const runs = publisher?.runs;
     while (runs?.[runIndex] && runs[runIndex]!.end <= from) runIndex++;
     const run = runs?.[runIndex];
@@ -241,7 +280,7 @@ export function inlineGroups(
       ...(publisher?.breaks.has(from) ? { breakBefore: true } : {}),
       start: from,
       end: to,
-      styles: rich?.styles.filter((s) => s.start <= from && s.end >= to).map((s) => s.style) ?? [],
+      styles,
       cue: !!cue && cue.start <= from && cue.end >= to,
     };
     const last = groups.at(-1);

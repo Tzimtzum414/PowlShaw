@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ConfirmDialog, useConfirmIntent } from "../../components/ConfirmDialog";
 import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
 import { circlePolicyBits, isProgressPercent, useBackHandler } from "@/ports/client-port";
 import type { CoReadingViewProps } from "./CoReadingView";
@@ -44,40 +45,57 @@ function ComposerForm({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const { pending: decision, request, take, dismiss: cancel } = useConfirmIntent<"discard">();
   function dismiss() {
-    if (pending) return;
-    if (dirty && !window.confirm("内容尚未发布，确定要放弃编辑吗？")) return;
-    onClose();
+    if (pending || decision) return;
+    if (dirty) request("discard");
+    else onClose();
   }
-  useBackHandler(true, dismiss);
+  useBackHandler(!decision, dismiss);
   return (
-    <WarmDrawer
-      open
-      title={title}
-      onClose={dismiss}
-      autoHeightDesktop
-      maxHeightClass="max-h-[92dvh] [--ps-radius-drawer:18px]"
-    >
-      <form
-        aria-busy={pending}
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (valid && !pending) onSubmit();
-        }}
+    <>
+      <WarmDrawer
+        open
+        title={title}
+        onClose={dismiss}
+        autoHeightDesktop
+        maxHeightClass="max-h-[92dvh] [--ps-radius-drawer:18px]"
       >
-        <fieldset disabled={pending} className={stack}>
-          {children}
-          <div className="flex justify-end gap-3 border-t border-[var(--border-hair)] pt-3">
-            <button type="button" className={composerControl} onClick={dismiss}>
-              取消
-            </button>
-            <button type="submit" className="ps-action-btn" disabled={!valid || pending}>
-              {pending ? "发布中…" : submitLabel}
-            </button>
-          </div>
-        </fieldset>
-      </form>
-    </WarmDrawer>
+        <form
+          aria-busy={pending}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (valid && !pending && !decision) onSubmit();
+          }}
+        >
+          <fieldset disabled={pending} className={stack}>
+            {children}
+            <div className="flex justify-end gap-3 border-t border-[var(--border-hair)] pt-3">
+              <button type="button" className={composerControl} onClick={dismiss}>
+                取消
+              </button>
+              <button type="submit" className="ps-action-btn" disabled={!valid || pending}>
+                {pending ? "发布中…" : submitLabel}
+              </button>
+            </div>
+          </fieldset>
+        </form>
+      </WarmDrawer>
+      {decision && (
+        <ConfirmDialog
+          key={decision.id}
+          title="放弃编辑？"
+          message="内容尚未发布，放弃后将丢失已填写的内容。"
+          cancelLabel="继续编辑"
+          actions={[{ value: "discard", label: "放弃编辑", tone: "danger" }]}
+          busy={pending}
+          onDismiss={() => cancel(decision.id)}
+          onChoose={() => {
+            if (!pending && take(decision.id) === "discard") onClose();
+          }}
+        />
+      )}
+    </>
   );
 }
 
@@ -120,8 +138,7 @@ function handoffBook(
 
 function ExcerptComposer({ view, onClose }: ComposerProps) {
   const { initialComposerQuote: initial, onPublishExcerpt, shelfBooks } = view;
-  const initialBook = handoffBook(initial, shelfBooks);
-  const initialBookRef = useRef(initialBook);
+  const [initialBook] = useState(() => handoffBook(initial, shelfBooks));
   const [bookId, setBookId] = useState(initialBook?.id ?? "");
   const [handoffActive, setHandoffActive] = useState(!!initial?.quote);
   const [title, setTitle] = useState(initial?.bookTitle ?? "");
@@ -141,23 +158,23 @@ function ExcerptComposer({ view, onClose }: ComposerProps) {
     !shareTitle ||
     !shareAuthor ||
     shareProgress;
-  const withdrawn = view.lobbyBooks.filter((book) => book.status === "taken_down");
-  const books = shelfBooks.filter(
-    (book) =>
-      book.origin === "local" &&
-      !book.coReadingTakenDown &&
-      !withdrawn.some(
-        (row) => row.id === (book.coReadingBookId ?? book.id) || row.slug === book.coReadingSlug,
-      ),
-  );
+  const books = useMemo(() => {
+    const withdrawn = view.lobbyBooks.filter((book) => book.status === "taken_down");
+    const ids = new Set(withdrawn.map((book) => book.id));
+    const slugs = new Set(withdrawn.map((book) => book.slug));
+    return shelfBooks.filter(
+      (book) =>
+        book.origin === "local" &&
+        !book.coReadingTakenDown &&
+        !ids.has(book.coReadingBookId ?? book.id) &&
+        (book.coReadingSlug === undefined || !slugs.has(book.coReadingSlug)),
+    );
+  }, [shelfBooks, view.lobbyBooks]);
   const selectedShelfBook = shelfBooks.find((book) => book.id === bookId);
   const chosen = books.find((b) => b.id === bookId);
-  const fallbackBook =
-    !selectedShelfBook && initialBookRef.current?.id === bookId
-      ? initialBookRef.current
-      : undefined;
+  const fallbackBook = !selectedShelfBook && initialBook?.id === bookId ? initialBook : undefined;
   const selectedSource = sourceState(fallbackBook ?? selectedShelfBook, view.lobbyBooks);
-  const handoffSource = sourceState(initialBookRef.current, view.lobbyBooks);
+  const handoffSource = sourceState(initialBook, view.lobbyBooks);
   const source = bookId ? selectedSource : handoffActive ? handoffSource : "manual";
   const progress = chosen?.progressPercent;
   const includeProgress = shareProgress && isProgressPercent(progress);

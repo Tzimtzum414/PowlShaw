@@ -1,4 +1,12 @@
-import { Activity, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  Activity,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   BoxAction,
   BoxDelivery,
@@ -12,10 +20,12 @@ import {
   EmptyPlate,
   Icon,
   MoonWindowAvatar,
+  SegmentTrack,
   TopProgressThread,
   WarmDrawer,
   WarmSwitch,
 } from "@/components/primitives";
+import { ConfirmDialog, useConfirmIntent } from "../../components/ConfirmDialog";
 import { useBackHandler } from "@/ports/client-port";
 import { control, Feedback } from "../coreading/CommunityControls";
 import { RichEditorialHtml, type EditorialMedia, EditorialMediaOverlay } from "./RichEditorialHtml";
@@ -171,7 +181,7 @@ function actionErrorMessage(error: unknown): string {
 export function AskboxView({ visible = true, ...props }: AskboxViewProps) {
   return (
     <Activity mode={visible ? "visible" : "hidden"}>
-      <AskboxContent {...props} />
+      <AskboxContent key={JSON.stringify([props.isLoggedIn, props.accountKey])} {...props} />
     </Activity>
   );
 }
@@ -194,102 +204,128 @@ function AskboxContent({
   const [tab, setTab] = useState<AskTab>("public");
   const [filter, setFilter] = useState<InboxFilter>("pending");
   const [pageNum, setPageNum] = useState(1);
-  const [focusItemId, setFocusItemId] = useState<string | undefined>(undefined);
+  const [focus, setFocus] = useState<AskboxFocusTarget | null>(null);
+  const focusItemId = tab !== "public" ? focus?.itemId : undefined;
+  const focusRef = tab === "public" ? focus?.ref : undefined;
+  const [revision, setRevision] = useState(0);
+  const refresh = () => setRevision((value) => value + 1);
   const [loaded, setLoaded] = useState<{ key: string; page: BoxPage } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [activeGroup, setActiveGroup] = useState<BoxGroup | null>(null);
+  const [activeRef, setActiveRef] = useState<string | null>(null);
   const [composeSession, setComposeSession] = useState<number | null>(null);
   const composeSessionRef = useRef(0);
   const [media, setMedia] = useState<EditorialMedia | null>(null);
   const requestSeq = useRef(0);
 
-  const queryKey = JSON.stringify([accountKey, tab, tab === "received" ? filter : "", pageNum]);
-  const data = loaded?.key === queryKey ? loaded.page : null;
-
-  useEffect(() => {
-    requestSeq.current++;
-    setLoaded(null);
-    setActiveGroup(null);
-    setComposeSession(null);
-    setError("");
-  }, [accountKey, isLoggedIn]);
-
-  const fetchPage = useEffectEvent(onLoadPage);
-  const load = useCallback(
-    async (nextTab: AskTab, nextFilter: InboxFilter, nextPage: number, itemId?: string) => {
-      if ((nextTab === "received" || nextTab === "sent") && !isLoggedIn) {
-        requestSeq.current++;
-        setLoaded(null);
-        setLoading(false);
-        setError("");
-        return;
-      }
-      const seq = ++requestSeq.current;
-      const targetKey = JSON.stringify([
-        accountKey,
-        nextTab,
-        nextTab === "received" ? nextFilter : "",
-        nextPage,
-      ]);
-      setLoading(true);
-      setError("");
-      try {
-        const query: BoxQuery = {
-          tab: nextTab,
-          page: nextPage,
-          ...(nextTab === "received" ? { filter: itemId ? "all" : nextFilter } : {}),
-          ...(itemId ? { item: itemId } : {}),
-        };
-        const result = await fetchPage(query);
-        if (seq !== requestSeq.current) return;
-        setLoaded({ key: targetKey, page: result });
-        if (itemId && result.groups.length > 0) {
-          setActiveGroup(result.groups[0] ?? null);
-          setFocusItemId(undefined);
-        }
-      } catch (err) {
-        if (seq !== requestSeq.current) return;
-        setError(isOffline ? "当前离线，无法加载提问箱。" : actionErrorMessage(err));
-      } finally {
-        if (seq === requestSeq.current) setLoading(false);
-      }
-    },
-    [accountKey, isLoggedIn, isOffline],
+  const query = useMemo<BoxQuery>(
+    () => ({
+      tab,
+      page: pageNum,
+      ...(tab === "received" ? { filter: focusItemId ? "all" : filter } : {}),
+      ...(focusItemId ? { item: focusItemId } : {}),
+      ...(focusRef ? { ref: focusRef } : {}),
+    }),
+    [tab, filter, pageNum, focusItemId, focusRef],
   );
-
+  const queryKey = JSON.stringify([accountKey, query]);
+  const data = loaded?.key === queryKey ? loaded.page : null;
+  const activeGroup = data?.groups.find((group) => group.ref === activeRef);
+  const fetchPage = useEffectEvent(onLoadPage);
+  const clearInitialFocus = useEffectEvent(() => onClearInitialFocus?.());
+  const focusKey = initialFocus
+    ? JSON.stringify([initialFocus.tab, initialFocus.filter, initialFocus.itemId, initialFocus.ref])
+    : null;
+  const [appliedFocus, setAppliedFocus] = useState<string | null>(null);
+  const notifiedFocus = useRef<string | null>(null);
+  // Activity reconnects effects on every visit. Retain the last successful or
+  // in-flight request, including pages with zero groups, for this account only.
+  const requested = useRef<string | null>(null);
   useEffect(() => {
-    if (!initialFocus) return;
-    const nextTab = initialFocus.tab ?? "received";
-    const nextFilter: InboxFilter =
-      initialFocus.filter === "answered"
-        ? "answered"
-        : initialFocus.filter === "all" || initialFocus.itemId
-          ? "all"
-          : "pending";
-    setTab(nextTab);
-    setFilter(nextFilter);
-    setPageNum(1);
-    setFocusItemId(initialFocus.itemId);
-    onClearInitialFocus?.();
-  }, [initialFocus, onClearInitialFocus]);
+    if (initialFocus && focusKey !== appliedFocus) {
+      setAppliedFocus(focusKey);
+      setTab(
+        initialFocus.tab ?? (initialFocus.ref && !initialFocus.itemId ? "public" : "received"),
+      );
+      setFilter(
+        initialFocus.filter === "answered"
+          ? "answered"
+          : initialFocus.filter === "all" || initialFocus.itemId
+            ? "all"
+            : "pending",
+      );
+      setPageNum(1);
+      setFocus(initialFocus);
+      setActiveRef(null);
+      if (notifiedFocus.current !== focusKey) {
+        notifiedFocus.current = focusKey;
+        clearInitialFocus();
+      }
+      return;
+    }
+    if (!initialFocus && appliedFocus !== null) {
+      notifiedFocus.current = null;
+      setAppliedFocus(null);
+    }
+
+    const key = JSON.stringify([queryKey, refreshNonce, revision, isOffline]);
+    if (requested.current === key) return;
+    const seq = ++requestSeq.current;
+    setError("");
+    if (tab !== "public" && !isLoggedIn) {
+      requested.current = null;
+      setLoaded(null);
+      setLoading(false);
+      return;
+    }
+    requested.current = key;
+    setLoading(true);
+    void fetchPage(query)
+      .then((page) => {
+        if (seq !== requestSeq.current) return;
+        setLoaded({ key: queryKey, page });
+        if (focusItemId || focusRef) setActiveRef(page.groups[0]?.ref ?? null);
+        else setActiveRef((ref) => (page.groups.some((group) => group.ref === ref) ? ref : null));
+      })
+      .catch((err) => {
+        if (seq !== requestSeq.current) return;
+        requested.current = null;
+        setError(isOffline ? "当前离线，无法加载提问箱。" : actionErrorMessage(err));
+      })
+      .finally(() => {
+        if (seq === requestSeq.current) setLoading(false);
+      });
+  }, [
+    initialFocus,
+    appliedFocus,
+    focusKey,
+    focusItemId,
+    focusRef,
+    query,
+    queryKey,
+    tab,
+    isLoggedIn,
+    isOffline,
+    refreshNonce,
+    revision,
+  ]);
 
   useEffect(() => {
     onLoadingChange?.(loading);
   }, [loading, onLoadingChange]);
 
-  useEffect(() => {
-    void load(tab, filter, pageNum, focusItemId);
-  }, [load, tab, filter, pageNum, focusItemId, refreshNonce]);
-
-  const refresh = () => void load(tab, filter, pageNum, focusItemId);
   const pendingCount = data?.viewer?.pending ?? 0;
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <TopProgressThread active={loading} />
       <div className="ps-ask-toolbar">
-        <div className="ps-ask-sections" role="group" aria-label="提问箱分类">
+        <div
+          className="ps-segment ps-ask-sections flex-wrap"
+          data-local
+          role="group"
+          aria-label="提问箱分类"
+        >
           {(
             [
               ["public", "公开问答"],
@@ -300,9 +336,10 @@ function AskboxContent({
             <button
               key={key}
               type="button"
+              className="ps-choice"
               aria-pressed={tab === key}
               onClick={() => {
-                setFocusItemId(undefined);
+                setFocus(null);
                 setTab(key);
                 setPageNum(1);
               }}
@@ -328,33 +365,35 @@ function AskboxContent({
       </div>
 
       {tab === "received" && isLoggedIn && (
-        <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border-hair)] pb-1">
-          {(
-            [
-              ["pending", "待回答"],
-              ["answered", "已回答"],
-              ["all", "全部"],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={filter === key && !focusItemId}
-              className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border-0 border-b-2 border-transparent bg-transparent px-2.5 text-[13px] text-[var(--ink-secondary)] aria-pressed:border-b-[var(--accent-vermilion)] aria-pressed:text-[var(--accent-vermilion-ink)]"
-              onClick={() => {
-                setFocusItemId(undefined);
-                setFilter(key);
-                setPageNum(1);
-              }}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-1">
+          <div className="ps-segment flex-wrap" data-local role="group" aria-label="筛选收到的提问">
+            {(
+              [
+                ["pending", "待回答"],
+                ["answered", "已回答"],
+                ["all", "全部"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={filter === key && !focusItemId}
+                className="ps-choice px-2.5"
+                onClick={() => {
+                  setFocus(null);
+                  setFilter(key);
+                  setPageNum(1);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {focusItemId && (
             <button
               type="button"
               className="ps-ui-label ml-auto min-h-[44px] min-w-[44px] cursor-pointer border-0 bg-transparent px-2 text-[12px] text-[var(--accent-vermilion-ink)] underline underline-offset-4"
-              onClick={() => setFocusItemId(undefined)}
+              onClick={() => setFocus(null)}
             >
               查看全部提问
             </button>
@@ -438,7 +477,7 @@ function AskboxContent({
                     </span>
                     <span className="ps-ask-role">问</span>
                     <h2 className="ps-display-title">
-                      <button type="button" onClick={() => setActiveGroup(group)}>
+                      <button type="button" onClick={() => setActiveRef(group.ref)}>
                         <span className="line-clamp-2">{group.question}</span>
                       </button>
                     </h2>
@@ -510,25 +549,26 @@ function AskboxContent({
         </>
       )}
 
-      {activeGroup && (
-        <AskboxDetailSheet
-          group={activeGroup}
-          tab={tab}
-          onClose={() => {
-            setActiveGroup(null);
-            setFocusItemId(undefined);
-          }}
-          onRunAction={async (action) => {
-            await onRunAction(action);
-            onNotify?.(action.op === "reply" ? "回答已提交" : "操作已完成", "success");
-            setActiveGroup(null);
-            setFocusItemId(undefined);
-            void load(tab, filter, pageNum, undefined);
-          }}
-          onMedia={setMedia}
-          onReadWork={onReadWork}
-        />
-      )}
+      <AskboxDetailHost
+        owner={isLoggedIn ? accountKey : null}
+        refreshing={loading || !!error}
+        retryRefresh={error && !loading ? refresh : undefined}
+        group={activeGroup}
+        tab={tab}
+        onClose={() => {
+          setActiveRef(null);
+          setFocus(null);
+        }}
+        onRunAction={async (action) => {
+          await onRunAction(action);
+          onNotify?.(action.op === "reply" ? "回答已提交" : "操作已完成", "success");
+          setActiveRef((ref) => (ref === activeGroup?.ref ? null : ref));
+          setFocus(null);
+          refresh();
+        }}
+        onMedia={setMedia}
+        onReadWork={onReadWork}
+      />
 
       {composeSession !== null && (
         <AskboxComposeSheet
@@ -542,10 +582,10 @@ function AskboxContent({
             writeComposeDraft(accountKey, null);
             onNotify?.("提问已发送", "success");
             setComposeSession((current) => (current === openedSession ? null : current));
-            setFocusItemId(undefined);
+            setFocus(null);
             setTab("sent");
             setPageNum(1);
-            void load("sent", filter, 1, undefined);
+            refresh();
           }}
           onClose={() => setComposeSession(null)}
         />
@@ -556,40 +596,110 @@ function AskboxContent({
   );
 }
 
-function AskboxDetailSheet({
-  group,
-  tab,
-  onClose,
-  onRunAction,
-  onMedia,
-  onReadWork,
-}: {
-  group: BoxGroup;
+interface AskboxDetailProps {
+  owner: string | null;
+  refreshing: boolean;
+  retryRefresh: (() => void) | undefined;
   tab: AskTab;
   onClose: () => void;
   onRunAction: (action: BoxAction) => Promise<void>;
   onMedia: (item: EditorialMedia) => void;
   onReadWork: (work: WorkTarget) => void;
+}
+
+interface ReplyDraft {
+  version: number;
+  text: string;
+  publish: boolean;
+  pen: string;
+}
+
+// AskboxContent remounts on account changes. Keep this host mounted across page
+// changes, without retaining a stale group or rerendering the list on each edit.
+function AskboxDetailHost({
+  group,
+  ...props
+}: AskboxDetailProps & { group: BoxGroup | undefined }) {
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, ReplyDraft>>(() => new Map());
+  if (!group) return null;
+  const draftKey = (ref: string) => JSON.stringify([props.owner, group.ref, ref]);
+  const editableRefs = group.deliveries
+    .filter((delivery) => delivery.capabilities.includes("reply"))
+    .map((delivery) => delivery.ref);
+  function discard(refs: string[]) {
+    setDrafts((previous) => {
+      const next = new Map(previous);
+      for (const ref of refs) {
+        // A newer edit may have been made while a submission was in flight.
+        const key = draftKey(ref);
+        if (next.get(key) === drafts.get(key)) next.delete(key);
+      }
+      return next;
+    });
+  }
+  return (
+    <AskboxDetailSheet
+      {...props}
+      key={group.ref}
+      group={group}
+      getDraft={(ref) => drafts.get(draftKey(ref))}
+      onDraftChange={(ref, draft) => {
+        if (draft) setDrafts((previous) => new Map(previous).set(draftKey(ref), draft));
+        else discard([ref]);
+      }}
+      onClose={() => {
+        discard(editableRefs);
+        props.onClose();
+      }}
+      onRunAction={async (action) => {
+        await props.onRunAction(action);
+        if (action.op === "reply") discard([action.ref]);
+        if (action.op === "mute") discard(editableRefs);
+      }}
+    />
+  );
+}
+
+function AskboxDetailSheet({
+  owner,
+  refreshing,
+  retryRefresh,
+  group,
+  tab,
+  getDraft,
+  onDraftChange,
+  onClose,
+  onRunAction,
+  onMedia,
+  onReadWork,
+}: AskboxDetailProps & {
+  group: BoxGroup;
+  getDraft: (ref: string) => ReplyDraft | undefined;
+  onDraftChange: (ref: string, draft: ReplyDraft | null) => void;
 }) {
-  const [replyText, setReplyText] = useState<Record<string, string>>({});
-  const [publishMap, setPublishMap] = useState<Record<string, boolean>>({});
-  const [penMap, setPenMap] = useState<Record<string, string>>({});
   const [busyRef, setBusyRef] = useState<string | null>(null);
+  const submitting = useRef(false);
+  const mute = useConfirmIntent<{
+    owner: string;
+    groupRef: string;
+    ref: string;
+    version: number;
+  }>();
+  const { pending, invalidate } = mute;
+  useLayoutEffect(() => invalidate, [owner, group.ref, invalidate]);
   const [error, setError] = useState("");
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [pendingWorkLink, setPendingWorkLink] = useState<{ slug: string; title: string } | null>(
     null,
   );
 
-  const hasUnsavedReply = group.deliveries.some((delivery) => {
-    const edited = replyText[delivery.ref];
-    if (edited === undefined) return false;
-    return edited.trim() !== (delivery.answer?.markdown ?? "").trim();
-  });
+  const hasUnsavedReply = group.deliveries.some(
+    (delivery) => delivery.capabilities.includes("reply") && getDraft(delivery.ref),
+  );
 
   function requestClose() {
-    if (busyRef) return;
-    if (hasUnsavedReply && !confirmDiscard) {
+    if (submitting.current || pending) return;
+    if (hasUnsavedReply) {
       setPendingWorkLink(null);
       setConfirmDiscard(true);
       return;
@@ -598,8 +708,8 @@ function AskboxDetailSheet({
   }
 
   function requestOpenWork(work: { slug: string; title: string }) {
-    if (busyRef) return;
-    if (hasUnsavedReply && !confirmDiscard) {
+    if (submitting.current || pending) return;
+    if (hasUnsavedReply) {
       setPendingWorkLink(work);
       setConfirmDiscard(true);
       return;
@@ -611,6 +721,8 @@ function AskboxDetailSheet({
   useBackHandler(true, requestClose);
 
   async function submitAction(ref: string, action: BoxAction) {
+    if (submitting.current) return;
+    submitting.current = true;
     setBusyRef(ref);
     setError("");
     try {
@@ -618,6 +730,7 @@ function AskboxDetailSheet({
     } catch (err) {
       setError(actionErrorMessage(err));
     } finally {
+      submitting.current = false;
       setBusyRef(null);
     }
   }
@@ -652,7 +765,7 @@ function AskboxDetailSheet({
               </button>
               <button
                 type="button"
-                className={`${control} text-[var(--accent-vermilion-ink)]!`}
+                className={`${control} ps-ask-discard`}
                 onClick={() => {
                   const target = pendingWorkLink;
                   setPendingWorkLink(null);
@@ -698,17 +811,55 @@ function AskboxDetailSheet({
         </div>
 
         {error && <Feedback error={error} />}
+        {retryRefresh && (
+          <div className="ps-ui-label flex flex-wrap items-center gap-2">
+            <span role="status">
+              {hasUnsavedReply ? "刷新失败，回答草稿已保留。" : "刷新失败。"}请刷新后再提交。
+            </span>
+            <button type="button" className={control} onClick={retryRefresh}>
+              重试刷新
+            </button>
+          </div>
+        )}
 
         <div>
           {group.deliveries.map((delivery) => {
-            const draft = replyText[delivery.ref] ?? delivery.answer?.markdown ?? "";
-            const canReply = delivery.capabilities.includes("reply");
+            const canReply = !!owner && delivery.capabilities.includes("reply");
+            const saved = canReply ? getDraft(delivery.ref) : undefined;
+            const stale = saved && saved.version !== delivery.version;
+            const current = stale ? undefined : saved;
             // D86 privacy invariant: first answer defaults to private (publish: false)
             // and requires explicit user opt-in; edits preserve current visibility.
-            const publish = publishMap[delivery.ref] ?? delivery.status === "public";
+            const defaults: ReplyDraft = {
+              version: delivery.version,
+              text: delivery.answer?.markdown ?? "",
+              publish: delivery.status === "public",
+              pen: delivery.answer ? "" : (delivery.answerPens[0]?.slug ?? ""),
+            };
+            const draft = current?.text ?? defaults.text;
+            const publish =
+              delivery.status === "pending"
+                ? delivery.canPublish && !!current?.publish
+                : defaults.publish;
             const chosenPen =
-              penMap[delivery.ref] ?? (delivery.answer ? "" : (delivery.answerPens[0]?.slug ?? ""));
-            const busy = busyRef === delivery.ref;
+              current && delivery.answerPens.some((pen) => pen.slug === current.pen)
+                ? current.pen
+                : defaults.pen;
+            function edit(change: Partial<Omit<ReplyDraft, "version">>) {
+              const next = {
+                version: delivery.version,
+                text: draft,
+                publish,
+                pen: chosenPen,
+                ...change,
+              };
+              const unchanged =
+                next.text === defaults.text &&
+                next.publish === defaults.publish &&
+                next.pen === defaults.pen;
+              onDraftChange(delivery.ref, unchanged ? null : next);
+            }
+            const busy = busyRef !== null;
 
             return (
               <section key={delivery.ref} className="ps-ask-answer">
@@ -755,16 +906,35 @@ function AskboxDetailSheet({
                   <p className="ps-ui-label my-2 text-[var(--ink-muted)]">暂未回答</p>
                 )}
 
-                {canReply && (
+                {stale && (
+                  <div className="ps-ui-label flex flex-wrap items-center gap-2">
+                    <span role="status">回答状态已更新，请核对后再使用草稿。</span>
+                    <button
+                      type="button"
+                      className={control}
+                      disabled={busy}
+                      onClick={() => edit({ text: saved.text })}
+                    >
+                      恢复草稿
+                    </button>
+                    <button
+                      type="button"
+                      className={control}
+                      disabled={busy}
+                      onClick={() => onDraftChange(delivery.ref, null)}
+                    >
+                      放弃草稿
+                    </button>
+                  </div>
+                )}
+                {canReply && !stale && (
                   <div className="mt-3 flex flex-col gap-2.5 border-t border-[var(--border-hair)] pt-3">
                     <textarea
                       rows={4}
                       value={draft}
                       disabled={busy}
                       placeholder="写下你的回答…"
-                      onChange={(e) =>
-                        setReplyText((prev) => ({ ...prev, [delivery.ref]: e.target.value }))
-                      }
+                      onChange={(e) => edit({ text: e.target.value })}
                       aria-label="回答内容"
                     />
                     {delivery.answerPens.length > 1 && (
@@ -773,9 +943,7 @@ function AskboxDetailSheet({
                         <select
                           value={chosenPen}
                           disabled={busy}
-                          onChange={(e) =>
-                            setPenMap((prev) => ({ ...prev, [delivery.ref]: e.target.value }))
-                          }
+                          onChange={(e) => edit({ pen: e.target.value })}
                           className="min-h-[44px] rounded-[var(--ps-radius-control)] border border-[var(--border-control)] bg-[var(--bg-sheet)] px-2.5 text-[13px] text-[var(--ink-primary)]"
                         >
                           {delivery.answer && (
@@ -794,31 +962,30 @@ function AskboxDetailSheet({
                         label="公开展示这条回答"
                         checked={publish}
                         disabled={busy}
-                        onCheckedChange={(checked) =>
-                          setPublishMap((prev) => ({ ...prev, [delivery.ref]: checked }))
-                        }
+                        onCheckedChange={(checked) => edit({ publish: checked })}
                       />
                     )}
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         className="ps-cta ps-cta--compact"
-                        disabled={busy || !draft.trim()}
+                        disabled={busy || refreshing || !draft.trim()}
                         onClick={() =>
                           void submitAction(delivery.ref, {
                             op: "reply",
                             ref: delivery.ref,
                             version: delivery.version,
                             markdown: draft.trim(),
-                            publish:
-                              delivery.status === "pending"
-                                ? delivery.canPublish && publish
-                                : delivery.status === "public",
+                            publish,
                             pen: chosenPen || null,
                           })
                         }
                       >
-                        {busy ? "正在提交…" : delivery.answer ? "更新回答" : "提交回答"}
+                        {busyRef === delivery.ref
+                          ? "正在提交…"
+                          : delivery.answer
+                            ? "更新回答"
+                            : "提交回答"}
                       </button>
                     </div>
                   </div>
@@ -941,12 +1108,12 @@ function AskboxDetailSheet({
                       <button
                         type="button"
                         className={control}
-                        disabled={busy}
+                        disabled={busy || !owner || refreshing}
                         onClick={() => {
-                          if (!window.confirm("确认屏蔽该提问者？后续其提问将不再出现在收件箱。"))
-                            return;
-                          void submitAction(delivery.ref, {
-                            op: "mute",
+                          if (!owner || submitting.current || refreshing) return;
+                          mute.request({
+                            owner,
+                            groupRef: group.ref,
                             ref: delivery.ref,
                             version: delivery.version,
                           });
@@ -962,6 +1129,37 @@ function AskboxDetailSheet({
           })}
         </div>
       </div>
+      {pending && (
+        <ConfirmDialog
+          key={pending.id}
+          cancelLabel="取消"
+          title="屏蔽该提问者？"
+          message={
+            hasUnsavedReply
+              ? "以后将不再收到对方的提问。当前未提交的回答也会丢失。"
+              : "以后将不再收到对方的提问。"
+          }
+          actions={[{ value: "mute", label: "屏蔽", tone: "danger" }]}
+          onDismiss={() => mute.dismiss(pending.id)}
+          onChoose={() => {
+            const intent = mute.take(pending.id);
+            if (!intent || submitting.current || busyRef || refreshing) return;
+            const delivery = group.deliveries.find((item) => item.ref === intent.ref);
+            if (
+              owner !== intent.owner ||
+              group.ref !== intent.groupRef ||
+              delivery?.version !== intent.version ||
+              !delivery.capabilities.includes("mute")
+            )
+              return;
+            void submitAction(delivery.ref, {
+              op: "mute",
+              ref: delivery.ref,
+              version: delivery.version,
+            });
+          }}
+        />
+      )}
     </WarmDrawer>
   );
 }
@@ -1165,7 +1363,10 @@ function AskboxComposeSheet({
     };
   }, [mode, selectedWorkSlug, selectedEventSlug, workDetailNonce]);
 
-  const people = (directory?.peopleDirectory ?? []).filter((p) => p.enabled && !p.self);
+  const people = useMemo(
+    () => (directory?.peopleDirectory ?? []).filter((p) => p.enabled && !p.self),
+    [directory],
+  );
   const activePerson = people.find((p) => p.slug === selectedPersonSlug);
   const personTargetUnavailable =
     mode === "person" && !loading && Boolean(selectedPersonSlug) && !activePerson;
@@ -1175,7 +1376,10 @@ function AskboxComposeSheet({
     !loading &&
     Boolean(selectedWorkSlug) &&
     (!activeWorkEntry || Boolean(activeWorkEntry.unavailable));
-  const workEligibleRecipients = (workDetail?.recipients ?? []).filter((r) => r.enabled && !r.self);
+  const workEligibleRecipients = useMemo(
+    () => (workDetail?.recipients ?? []).filter((r) => r.enabled && !r.self),
+    [workDetail],
+  );
   // Server supports either all eligible coauthors (`all: true`) or one explicit recipient (`all: false`).
   const explicitRecipientSlug = !sendAllWorkAuthors ? (selectedWorkRecipients[0] ?? "") : "";
   const explicitRecipientMatch = explicitRecipientSlug
@@ -1308,7 +1512,7 @@ function AskboxComposeSheet({
               </button>
               <button
                 type="button"
-                className={`${control} text-[var(--accent-vermilion-ink)]!`}
+                className={`${control} ps-ask-discard`}
                 onClick={() => {
                   writeComposeDraft(accountKey, null);
                   onClose();
@@ -1319,7 +1523,13 @@ function AskboxComposeSheet({
             </div>
           </div>
         )}
-        <div className="ps-ask-sections" role="group" aria-label="提问方式">
+        <SegmentTrack
+          count={2}
+          index={mode === "person" ? 0 : 1}
+          className="ps-ask-sections"
+          role="group"
+          aria-label="提问方式"
+        >
           {(
             [
               ["person", "按作者提问"],
@@ -1329,13 +1539,14 @@ function AskboxComposeSheet({
             <button
               key={key}
               type="button"
+              className="ps-choice"
               aria-pressed={mode === key}
               onClick={() => setMode(key)}
             >
               {label}
             </button>
           ))}
-        </div>
+        </SegmentTrack>
 
         {loading ? (
           <Feedback>正在加载可提问名单…</Feedback>

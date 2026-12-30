@@ -258,7 +258,8 @@
   --border-hair: color-mix(in oklab, var(--ink-primary) 14%, transparent);
   --ps-border-card: var(--border-hair);
   --ps-border-card-strong: color-mix(in oklab, var(--ink-primary) 25%, transparent);
-  --ps-shadow-float: 0 8px 30px color-mix(in oklab, var(--ink-primary) 10%, transparent);
+  /* These floats already have a border. Keep the cast dark on every paper. */
+  --ps-shadow-float: 0 8px 30px color-mix(in oklab, black 14%, transparent);
 }
 .ps-library-dialog {
   position: fixed;
@@ -664,11 +665,20 @@
   min-height: 56px;
   border-bottom: 1px solid var(--border-hair);
 }
+.ps-space-masthead > .ps-segment {
+  --ps-choice-inset: 1px;
+}
+.ps-space-masthead .ps-choice:focus-visible {
+  outline-offset: 0;
+}
 .ps-space-masthead [role="radio"] {
   padding-inline: 0;
-  font: 500 clamp(13px, 3.9cqi, 16px)/1.4 var(--font-display-serif);
+  font: 500 clamp(13px, 3.9cqi, 16px)/1.4 var(--font-ui);
 }
-.ps-space-masthead [aria-checked="true"] {
+.ps-space .ps-space-control {
+  border-radius: 5px;
+}
+.ps-ask-discard[type="button"] {
   color: var(--accent-vermilion-ink);
 }
 .ps-space-actions {
@@ -685,6 +695,15 @@
   }
   .ps-space-masthead h1 {
     font-size: 21px;
+  }
+}
+@container ps-space (width < max(272px, 17em)) {
+  .ps-space-masthead {
+    grid-template-columns: 1fr auto;
+  }
+  .ps-space-masthead > .ps-segment {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
 }
 .ps-space-search {
@@ -805,22 +824,6 @@
 .ps-library-scope::-webkit-scrollbar {
   display: none;
 }
-.ps-library-scope button {
-  min-width: 44px;
-  min-height: 44px;
-  flex-shrink: 0;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: var(--ps-radius-control);
-  background: transparent;
-  padding-inline: 8px;
-  color: var(--ink-secondary);
-  cursor: pointer;
-}
-.ps-library-scope button[aria-pressed="true"] {
-  border-bottom-color: var(--accent-vermilion);
-  color: var(--accent-vermilion-ink);
-}
 .ps-library-edition-trigger {
   display: inline-flex;
   min-width: min(180px, 45%);
@@ -848,7 +851,6 @@
   }
   .ps-library-scope {
     justify-content: space-between;
-    border-block-end: 1px solid var(--border-hair);
   }
   .ps-library-edition-trigger {
     width: 100%;
@@ -900,6 +902,10 @@
 }
 .ps-library-entry:focus-visible {
   outline-offset: -3px;
+}
+.ps-library-entries > .ps-library-entry:nth-child(n + 17) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 80px;
 }
 .ps-library-entry-main {
   min-width: 0;
@@ -972,23 +978,9 @@
 }
 
 /* Salon */
-.ps-salon-sections {
-  display: flex;
-  gap: clamp(4px, 2vw, 18px);
-}
-.ps-salon-sections button {
-  min-width: 44px;
-  min-height: 44px;
-  border: 0;
-  padding: 0 4px;
-  background: transparent;
-  color: var(--ink-secondary);
+.ps-salon-sections .ps-choice {
+  padding-inline: 8px;
   font: 500 16px/1.4 var(--font-display-serif);
-  cursor: pointer;
-}
-.ps-salon-sections button[aria-pressed="true"] {
-  box-shadow: inset 0 -2px var(--zone-salon-accent);
-  color: var(--zone-salon-ink);
 }
 .ps-salon-toolbar {
   display: flex;
@@ -1091,6 +1083,10 @@
 .ps-salon-entry[data-preview]:is(:hover, :focus-within) {
   border-block-color: var(--ps-border-card-strong);
   border-inline-end-color: var(--ps-border-card-strong);
+}
+.ps-salon-entry[data-preview]:nth-child(n + 7) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 240px;
 }
 .ps-salon-entry[data-kind="folio"][data-preview] {
   padding-inline-start: 17px;
@@ -1575,14 +1571,11 @@
   }
 }
 /* Questions and answers share a reading measure and a distinct attribution rail. */
-.ps-ask-toolbar,
-.ps-ask-sections {
+.ps-ask-toolbar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
-}
-.ps-ask-toolbar {
   justify-content: space-between;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border-hair);
@@ -1590,25 +1583,13 @@
 .ps-ask-toolbar > .ps-cta {
   margin-inline-start: auto;
 }
-.ps-ask-sections button {
-  min-height: 44px;
-  min-width: 44px;
-  padding: 0 6px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
+.ps-ask-sections .ps-choice {
+  padding-inline: 6px;
   font: 500 14px/1.5 var(--font-display-serif);
-  color: var(--ink-secondary);
-  cursor: pointer;
-}
-.ps-ask-sections button[aria-pressed="true"] {
-  border-color: var(--accent-vermilion);
-  color: var(--accent-vermilion-ink);
 }
 @container ps-space (max-width: 390px) {
-  .ps-ask-toolbar .ps-ask-sections button {
-    padding-inline: 3px;
-    font-size: 13px;
+  .ps-ask-toolbar .ps-ask-sections .ps-choice {
+    font: 500 13px/1.5 var(--font-ui);
   }
   .ps-ask-toolbar > .ps-cta {
     padding-inline: 9px;
@@ -1621,6 +1602,10 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+}
+.ps-ask-list > .ps-ask-entry:nth-child(n + 9) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 160px;
 }
 .ps-ask-entry {
   container: letter / inline-size;
@@ -1757,9 +1742,6 @@
   flex-direction: column;
   gap: 18px;
 }
-.ps-ask-compose .ps-ask-sections {
-  border-bottom: 1px solid var(--border-hair);
-}
 .ps-ask-writing {
   display: grid;
   gap: 8px;
@@ -1786,14 +1768,12 @@
   .ps-ask-entry:hover {
     border-color: var(--ps-border-card-strong);
   }
-  .ps-ask-entry:hover h2,
-  .ps-ask-sections button:hover {
+  .ps-ask-entry:hover h2 {
     color: var(--accent-vermilion-ink);
   }
   .ps-library-entry:hover .ps-display-title {
     color: var(--accent-vermilion-ink);
   }
-  .ps-salon-sections button:hover,
   .ps-salon-entry > footer button:hover {
     background: var(--surface-salon-cite);
     color: var(--zone-salon-ink);

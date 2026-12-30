@@ -1,4 +1,4 @@
-import { lazy, useState, type ReactNode } from "react";
+import { lazy, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 import { BrandMark, Icon, WarmDrawer, type ClientIconName } from "@/components/primitives";
 import type { CoReadingViewProps } from "@/features/coreading/CoReadingView";
 import type { PowlshawSpaceViewProps } from "@/features/powlshaw/PowlshawSpaceView";
@@ -158,6 +158,11 @@ const PRIMARY_TABS: readonly {
 export interface AppShellProps {
   readonly readerOpen?: boolean;
   readonly backgroundJobs?: ReactNode;
+  readonly toastSlotRef?: Ref<HTMLDivElement>;
+  readonly shelfSlotRef?: Ref<HTMLDivElement>;
+  readonly tuckedCloudHint?: string;
+  readonly onSelectProfile?: () => void;
+  readonly focusProfileRef?: Ref<() => void>;
   readonly activeTab: PrimaryTab;
   readonly onSelectTab: (tab: PrimaryTab) => void;
   readonly isDark: boolean;
@@ -182,6 +187,11 @@ export interface AppShellProps {
 export function AppShell({
   readerOpen = false,
   backgroundJobs,
+  toastSlotRef,
+  shelfSlotRef,
+  tuckedCloudHint,
+  onSelectProfile,
+  focusProfileRef,
   activeTab,
   onSelectTab,
   isDark,
@@ -196,6 +206,41 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const railProfile = useRef<HTMLButtonElement>(null);
+  const mobileProfile = useRef<HTMLButtonElement>(null);
+  useImperativeHandle(
+    focusProfileRef,
+    () => () => {
+      for (const button of [mobileProfile.current, railProfile.current]) {
+        if (!button?.isConnected || button.closest('[inert], [hidden], [aria-hidden="true"]'))
+          continue;
+        if (!button.getClientRects().length || getComputedStyle(button).visibility !== "visible")
+          continue;
+        button.focus({ preventScroll: true });
+        return;
+      }
+    },
+    [],
+  );
+  const profileLabel = [
+    "我的",
+    unreadInboxCount > 0 && `${unreadInboxCount} 条未读消息`,
+    tuckedCloudHint,
+  ]
+    .filter(Boolean)
+    .join("，");
+
+  function tabProps(tab: PrimaryTab, profileRef: Ref<HTMLButtonElement>) {
+    const profile = tab === "profile";
+    return {
+      ref: profile ? profileRef : undefined,
+      "aria-label": profile ? profileLabel : undefined,
+      onClick: profile && onSelectProfile ? onSelectProfile : () => onSelectTab(tab),
+    };
+  }
+  const syncRing = tuckedCloudHint && (
+    <span aria-hidden="true" className="ps-sync-ring pointer-events-none" />
+  );
   const themeAction = isDark ? "切换到日间模式" : "切换到夜间模式";
   const isMacDesktop = isDesktopTauri && desktopOs() === "macos";
 
@@ -253,7 +298,7 @@ export function AppShell({
                   key={tab.key}
                   type="button"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => onSelectTab(tab.key)}
+                  {...tabProps(tab.key, railProfile)}
                   className={`ps-pressable group relative flex min-h-[50px] min-w-[44px] items-center rounded-[var(--ps-radius-control)] border-0 cursor-pointer motion-safe:transition-colors ${
                     sidebarExpanded
                       ? "flex-col justify-center gap-1 px-1.5 lg:min-h-[44px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3"
@@ -278,10 +323,11 @@ export function AppShell({
                       size={18}
                       className={active ? "text-[var(--ink-primary)]" : ""}
                     />
+                    {tab.key === "profile" && syncRing}
                     {showDot ? (
                       <span
-                        aria-label={`${unreadInboxCount} 条未读消息`}
-                        className="absolute -top-0.5 -right-1 h-2 w-2 rounded-full bg-[var(--accent-vermilion)]"
+                        aria-hidden="true"
+                        className="pointer-events-none absolute -top-0.5 -right-1 h-2 w-2 rounded-full bg-[var(--accent-vermilion)]"
                       />
                     ) : null}
                   </span>
@@ -365,7 +411,7 @@ export function AppShell({
               aria-keyshortcuts="Control+k Meta+k"
               className="ps-focus-inset ps-touch-btn group flex items-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-muted)] cursor-pointer hover:text-[var(--ink-primary)]"
             >
-              <span className="ps-ui-label flex h-8 items-center gap-2.5 rounded-[var(--ps-radius-control)] border border-[var(--ps-border-card)] bg-[var(--bg-sheet)] px-3.5 text-[12.5px] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] group-hover:border-[var(--border-control)]">
+              <span className="ps-ui-label flex h-8 items-center gap-2.5 rounded-[var(--ps-radius-control)] border border-[var(--ps-border-card)] bg-[var(--bg-sheet)] px-3.5 text-[12.5px] group-hover:border-[var(--border-control)]">
                 <Icon name="search" size={20} />
                 搜索
               </span>
@@ -445,7 +491,7 @@ export function AppShell({
               key={tab.key}
               type="button"
               aria-current={active ? "page" : undefined}
-              onClick={() => onSelectTab(tab.key)}
+              {...tabProps(tab.key, mobileProfile)}
               className={`ps-focus-inset relative flex min-h-[48px] min-w-[44px] cursor-pointer flex-col items-center justify-center gap-1 border-0 bg-transparent p-0 motion-safe:transition-colors motion-safe:duration-150 ${
                 active ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]"
               }`}
@@ -458,10 +504,11 @@ export function AppShell({
               ) : null}
               <span className="relative flex size-5 items-center justify-center">
                 <Icon name={tab.icon} size={20} />
+                {tab.key === "profile" && syncRing}
                 {showDot ? (
                   <span
-                    aria-label={`${unreadInboxCount} 条未读消息`}
-                    className="absolute -top-0.5 -right-1.5 size-2 rounded-full bg-[var(--accent-vermilion)] ring-2 ring-[var(--ps-surface-nav)]"
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-0.5 -right-1.5 size-2 rounded-full bg-[var(--accent-vermilion)] ring-2 ring-[var(--ps-surface-nav)]"
                   />
                 ) : null}
               </span>
@@ -472,7 +519,11 @@ export function AppShell({
           );
         })}
       </nav>
-      {!readerOpen && backgroundJobs}
+      <div className="ps-shell-bottom-stack fixed z-40">
+        <div ref={toastSlotRef} data-toast-slot="" />
+        {!readerOpen && backgroundJobs}
+        <div ref={shelfSlotRef} data-shelf-slot="" />
+      </div>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { verifiedSpans } from "./mark-ranges";
+import { paragraphMap, verifiedSpans } from "./mark-ranges";
 import type { ReaderColumns } from "@powlshaw/contracts";
 import type { ReaderTypographyPrefs, ReaderChapter } from "@/ports/types";
 import type { MarkSpan } from "@/ports/types";
@@ -64,6 +64,7 @@ type Mark = Required<
   Pick<ReaderPosition, "chapterKey" | "chapterIndex" | "paragraphIndex" | "startUtf16">
 > & {
   anchorState: "attached" | "needs_relocation" | "detached";
+  spans?: readonly MarkSpan[];
   exact?: string;
   endUtf16?: number;
 };
@@ -102,26 +103,36 @@ export function measureReaderSpread(
   mode: ReaderColumns,
   paged: boolean,
   gap: number,
-  width = frame.clientWidth,
+  width?: number,
 ) {
-  const fontSize = parseFloat(getComputedStyle(content).fontSize);
-  const bubble = content.querySelector<HTMLElement>(".reader-inline-bubble");
-  const reserved = bubble
-    ? bubble.offsetWidth + (parseFloat(getComputedStyle(bubble).marginInlineStart) || 0)
-    : 0;
-  const eligible = paged && !frame.hasAttribute("data-full-image");
-  frame.toggleAttribute("data-manual-spread", mode === "double");
-  let fits = canUseReaderSpread(width, mode, fontSize, gap, reserved);
-  if (eligible && fits) {
-    frame.dataset.spread = "true";
-    // Both the library frame and the main reader's measure can cap the spread.
-    const measured = Math.min(width, frame.clientWidth, content.clientWidth ?? width);
-    if (measured < width) fits = canUseReaderSpread(measured, mode, fontSize, gap, reserved);
+  const manual = mode === "double";
+  const eligible = paged && mode !== "single" && !frame.hasAttribute("data-full-image");
+  const changeManual = frame.hasAttribute("data-manual-spread") !== manual;
+  const wasNarrow = frame.hasAttribute("data-columns-narrow");
+  let probing = false;
+  let spread = false;
+  if (eligible) {
+    const available = width ?? frame.clientWidth;
+    const fontSize = parseFloat(getComputedStyle(content).fontSize);
+    const bubble = content.querySelector<HTMLElement>(".reader-inline-bubble");
+    const reserved = bubble
+      ? bubble.offsetWidth + (parseFloat(getComputedStyle(bubble).marginInlineStart) || 0)
+      : 0;
+    probing = canUseReaderSpread(available, mode, fontSize, gap, reserved);
+    if (probing) {
+      // The single-column cap is different. Only a transition needs a write
+      // before this read of the actual spread cap in the reader or library.
+      if (changeManual) frame.toggleAttribute("data-manual-spread", manual);
+      if (frame.dataset.spread !== "true") frame.dataset.spread = "true";
+      const measured = Math.min(available, frame.clientWidth, content.clientWidth ?? available);
+      spread = canUseReaderSpread(measured, mode, fontSize, gap, reserved);
+    }
   }
-  const spread = eligible && fits;
-  if (!spread) delete frame.dataset.spread;
-  frame.toggleAttribute("data-columns-narrow", eligible && mode === "double" && !fits);
-  delete frame.dataset.balanced;
+  if (changeManual && !probing) frame.toggleAttribute("data-manual-spread", manual);
+  if (!spread && frame.dataset.spread !== undefined) delete frame.dataset.spread;
+  const narrow = eligible && manual && !spread;
+  if (wasNarrow !== narrow) frame.toggleAttribute("data-columns-narrow", narrow);
+  if (frame.dataset.balanced !== undefined) delete frame.dataset.balanced;
   return spread;
 }
 
@@ -134,9 +145,10 @@ function matchesParagraph(mark: Mark, chapter: NoteChapter) {
   const { paragraphIndex, startUtf16, endUtf16, exact } = mark;
   if (!Number.isSafeInteger(paragraphIndex) || paragraphIndex < 0) return false;
   if (!Number.isSafeInteger(startUtf16) || startUtf16 < 0) return false;
+  if (mark.spans) return !!verifiedSpans(mark, paragraphMap(chapter.paragraphs));
   // Legacy position-only callers have neither a quote nor chapter text.
   if (!chapter.paragraphs) return exact === undefined && endUtf16 === undefined;
-  const text = chapter.paragraphs.find((p) => p.index === paragraphIndex)?.text;
+  const text = paragraphMap(chapter.paragraphs).get(paragraphIndex)?.text;
   if (text === undefined || startUtf16 >= text.length) return false;
   if (
     endUtf16 !== undefined &&
@@ -156,17 +168,16 @@ export function validateReaderNoteLocation(
   location: ReaderNoteLocation,
   chapter: NoteChapter,
 ): ReaderNoteLocation | null {
-  const lines = new Map(chapter.paragraphs?.map((paragraph) => [paragraph.index, paragraph]));
+  const lines = paragraphMap(chapter.paragraphs);
   if (location.spans) {
     const parts = verifiedSpans(location, lines);
     if (!parts) return null;
     const first = parts[0]!;
-    const last = parts.at(-1)!;
     return buildReaderNoteLocation({
       ...location,
       paragraphIndex: first.paragraphIndex,
       startUtf16: first.startUtf16,
-      endUtf16: last.endUtf16,
+      endUtf16: first.endUtf16,
       exact: parts.map((part) => part.text).join("\n"),
       spans: location.spans,
     });
@@ -230,16 +241,81 @@ function firstVisible(rects: DOMRectList, box: Clip) {
   return null;
 }
 
+type TextRun = { node: Text; startUtf16: number; endUtf16: number };
+type ParagraphTextIndex = { runs: TextRun[] };
+type FrameIndex = {
+  ordered: HTMLElement[];
+  byIndex: Map<number, number>;
+  text: WeakMap<HTMLElement, ParagraphTextIndex>;
+  inFlow: boolean;
+  observer?: MutationObserver;
+};
+const frameIndexes = new WeakMap<HTMLElement, FrameIndex>();
+
+function dropFrameIndex(container: HTMLElement) {
+  frameIndexes.get(container)?.observer?.disconnect();
+  frameIndexes.delete(container);
+}
+
+function frameIndex(container: HTMLElement) {
+  const known = frameIndexes.get(container);
+  // React can replace marks and restore a position in the same layout pass,
+  // before the mutation observer's callback has run.
+  if (known && !known.observer?.takeRecords().length) return known;
+  if (known) dropFrameIndex(container);
+  const index: FrameIndex = {
+    ordered: [],
+    byIndex: new Map(),
+    text: new WeakMap<HTMLElement, ParagraphTextIndex>(),
+    inFlow: !container.querySelector?.(
+      ".publisher-canvas, .publisher-flow, [data-publisher-vertical]",
+    ),
+  };
+  for (const source of container.querySelectorAll<HTMLElement>("[data-para-index]")) {
+    const id = Number(source.dataset.paraIndex);
+    if (!source.dataset.paraIndex || !Number.isInteger(id) || id < 0) continue;
+    if (!index.byIndex.has(id)) index.byIndex.set(id, index.ordered.length);
+    index.ordered.push(source);
+    if (source.style?.position === "absolute" || source.style?.position === "fixed")
+      index.inFlow = false;
+  }
+  if (typeof MutationObserver !== "undefined") {
+    index.observer = new MutationObserver(() => dropFrameIndex(container));
+    index.observer.observe(container, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["data-para-index", "data-ps-skip", "data-publisher-vertical"],
+    });
+  }
+  frameIndexes.set(container, index);
+  return index;
+}
+
+function textRuns(index: FrameIndex, source: HTMLElement) {
+  const known = index.text.get(source);
+  if (known) return known.runs;
+  const walker = source.ownerDocument.createTreeWalker(source, NodeFilter.SHOW_TEXT);
+  const runs: TextRun[] = [];
+  let startUtf16 = 0;
+  for (let next = walker.nextNode(); next; next = walker.nextNode()) {
+    const node = next as Text;
+    if (!node.length || node.parentElement?.closest("[data-ps-skip]")) continue;
+    const endUtf16 = startUtf16 + node.length;
+    runs.push({ node, startUtf16, endUtf16 });
+    startUtf16 = endUtf16;
+  }
+  index.text.set(source, { runs });
+  return runs;
+}
+
 // A paragraph may wrap across pages and contain several marked text nodes.
 // Searching prefixes keeps the predicate monotone even across column breaks.
-function firstCharacter(source: HTMLElement, box: Clip) {
-  const doc = source.ownerDocument;
-  const walker = doc.createTreeWalker(source, NodeFilter.SHOW_TEXT);
-  const range = doc.createRange();
-  let base = 0;
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node.parentElement?.closest("[data-ps-skip]")) continue;
-    const text = (node as Text).data;
+function firstCharacter(index: FrameIndex, source: HTMLElement, box: Clip) {
+  const range = source.ownerDocument.createRange();
+  for (const { node, startUtf16 } of textRuns(index, source)) {
+    const text = node.data;
     range.selectNodeContents(node);
     if (text.length && firstVisible(range.getClientRects(), box)) {
       let lo = 0,
@@ -257,49 +333,121 @@ function firstCharacter(source: HTMLElement, box: Clip) {
         range.setStart(node, lo);
         range.setEnd(node, lo + 1);
         const rect = firstVisible(range.getClientRects(), box);
-        if (rect) return { rect, startUtf16: base + lo };
+        if (rect) {
+          // A mark boundary can also split the pair between two text nodes.
+          const split = lo === 0 && startUtf16 > 0 && /[\udc00-\udfff]/u.test(text[0]!);
+          return { rect, startUtf16: startUtf16 + lo - Number(split) };
+        }
       }
     }
-    base += text.length;
   }
   return null;
 }
 
-// CSS columns are ordered along X. Search for the first intersecting block
-// without walking a long chapter or trusting a previous IntersectionObserver tick.
-export function pageBlocks(container: Element, left: number, right: number) {
-  const nodes = container.children;
+type Axis = "paged" | "scroll" | "vertical";
+
+// Normalize all three flows to increasing coordinates. Probe bounds live and
+// reuse them only during this search, never across a scroll or a reflow.
+function* intersectingFlow<T extends Element>(
+  nodes: ArrayLike<T>,
+  axis: Axis,
+  start: number,
+  end: number,
+  hint?: number,
+) {
+  const bounds = new Map<number, { leading: number; trailing: number } | null>();
+  function read(i: number) {
+    const cached = bounds.get(i);
+    if (cached !== undefined) return cached;
+    const node = nodes[i]!;
+    const rect = node.getBoundingClientRect?.() ?? node.getClientRects()[0];
+    if (!rect || rect.width === 0 || rect.height === 0) {
+      bounds.set(i, null);
+      return null;
+    }
+    const leading = axis === "scroll" ? rect.top : axis === "vertical" ? -rect.right : rect.left;
+    const trailing =
+      axis === "scroll" ? rect.bottom : axis === "vertical" ? -rect.left : rect.right;
+    const interval = trailing > leading ? { leading, trailing } : null;
+    bounds.set(i, interval);
+    return interval;
+  }
+
   let lo = 0;
   let hi = nodes.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (nodes[mid]!.getBoundingClientRect().right <= left + 0.5) lo = mid + 1;
-    else hi = mid;
+  let lower = -Infinity;
+  let upper = Infinity;
+  // Very short groups can be checked directly even when their coordinates
+  // are out of order (for example, a title and a positioned illustration).
+  let ordered = nodes.length > 8;
+  while (ordered && lo < hi) {
+    // The last capture is only a first probe. Search earlier sources too
+    // whenever that probe has not already scrolled out of view.
+    const mid = hint ?? (lo + hi) >>> 1;
+    hint = undefined;
+    const probe = read(mid);
+    if (!probe || probe.trailing < lower || probe.trailing > upper) {
+      // Hidden boxes or reversed edges invalidate the ordered-flow assumption.
+      ordered = false;
+      lo = 0;
+      break;
+    }
+    if (probe.trailing <= start) {
+      lower = probe.trailing;
+      lo = mid + 1;
+    } else {
+      upper = probe.trailing;
+      hi = mid;
+    }
   }
-  const result: Element[] = [];
+  // A binary miss can skip a later out-of-order block. Verify in DOM order
+  // before reporting an empty page, reusing all bounds already probed.
+  if (ordered && (lo === nodes.length || (read(lo)?.leading ?? Infinity) >= end)) {
+    ordered = false;
+    lo = 0;
+  }
   for (let i = lo; i < nodes.length; i++) {
-    const node = nodes[i]!;
-    if (node.getBoundingClientRect().left >= right - 0.5) break;
-    if (result.length >= 128) return null;
-    result.push(node);
+    const interval = read(i);
+    if (!interval) {
+      ordered = false;
+      continue;
+    }
+    if (interval.leading >= end) {
+      // An isolated positioned child can lie beyond the page while the
+      // following in-flow child still belongs to it.
+      if (ordered && i + 1 < nodes.length) {
+        const next = read(i + 1);
+        if (next && next.leading >= interval.leading) break;
+        ordered = false;
+      }
+      continue;
+    }
+    if (interval.trailing > start) yield nodes[i]!;
   }
-  return result;
 }
 
-function orderedCandidates(container: HTMLElement, previous?: ReaderPosition) {
-  const visible = Array.from(
-    container.querySelectorAll<HTMLElement>("[data-para-index][data-ps-visible='true']"),
-  ).sort((a, b) => Number(a.dataset.paraIndex) - Number(b.dataset.paraIndex));
-  if (visible.length) return visible;
-  const all = Array.from(container.querySelectorAll<HTMLElement>("[data-para-index]")).filter(
-    (source) => Number.isInteger(Number(source.dataset.paraIndex)),
-  );
-  if (all.length <= 8 || previous?.paragraphIndex === undefined) return all;
-  const nearest = all.findIndex(
-    (source) => Number(source.dataset.paraIndex) >= previous.paragraphIndex!,
-  );
-  const center = nearest < 0 ? all.length - 1 : nearest;
-  return all.slice(Math.max(0, center - 4), Math.min(all.length, center + 5));
+export function pageBlocks(container: Element, left: number, right: number): Element[] | null {
+  return Array.from(intersectingFlow(container.children, "paged", left + 0.5, right - 0.5));
+}
+
+function* anchorCandidates(index: FrameIndex, box: Clip, axis: Axis, previous?: ReaderPosition) {
+  if (!index.inFlow) {
+    yield* index.ordered;
+    return;
+  }
+  // Search the flattened sources, including direct blocks and paragraphs
+  // inside a single wrapper. A stale observer or prior anchor cannot win.
+  const start = axis === "scroll" ? box.top : axis === "vertical" ? -box.right : box.left + 0.5;
+  const end = axis === "scroll" ? box.bottom : axis === "vertical" ? -box.left : box.right - 0.5;
+  const checked = new Set<HTMLElement>();
+  const hint =
+    previous?.paragraphIndex === undefined ? undefined : index.byIndex.get(previous.paragraphIndex);
+  for (const source of intersectingFlow(index.ordered, axis, start, end, hint)) {
+    checked.add(source);
+    yield source;
+  }
+  // A miss is not proof that a fragmented or out-of-flow chapter is empty.
+  for (const source of index.ordered) if (!checked.has(source)) yield source;
 }
 
 export function captureReadingAnchor(
@@ -322,16 +470,13 @@ export function captureReadingAnchor(
   if (!box.width || !box.height) return null;
   // The observer can still describe the old spread during a drag, a key
   // burst or an immediate bookmark. Read the destination columns directly.
-  const blocks = pagination?.track.children && pageBlocks(pagination.track, box.left, box.right);
-  const candidates = blocks?.flatMap((block) =>
-    Array.from(block.querySelectorAll<HTMLElement>("[data-para-index]")),
-  );
-  for (const source of candidates?.length ? candidates : orderedCandidates(container, previous)) {
+  const index = frameIndex(container);
+  const axis =
+    pagination || container.dataset.mode === "paged" ? "paged" : vertical ? "vertical" : "scroll";
+  for (const source of anchorCandidates(index, box, axis, previous)) {
     const paragraphIndex = Number(source.dataset.paraIndex);
-    if (!Number.isInteger(paragraphIndex) || paragraphIndex < 0 || !source.dataset.paraIndex)
-      continue;
     if (!firstVisible(source.getClientRects(), box)) continue;
-    const hit = firstCharacter(source, box);
+    const hit = firstCharacter(index, source, box);
     if (!hit) continue;
     const ratio = vertical
       ? (box.right - hit.rect.right) / box.width
@@ -350,24 +495,27 @@ export function captureReadingAnchor(
 function positionRect(container: HTMLElement, { paragraphIndex, startUtf16 }: ReaderPosition) {
   if (paragraphIndex === undefined || paragraphIndex < 0 || !Number.isInteger(paragraphIndex))
     return null;
-  const source = container.querySelector<HTMLElement>(`[data-para-index="${paragraphIndex}"]`);
-  if (!source) return null;
+  const index = frameIndex(container);
+  const ordinal = index.byIndex.get(paragraphIndex);
+  if (ordinal === undefined) return null;
+  const source = index.ordered[ordinal]!;
   if (startUtf16 !== undefined && Number.isInteger(startUtf16) && startUtf16 >= 0) {
-    const doc = container.ownerDocument;
-    const walker = doc.createTreeWalker(source, NodeFilter.SHOW_TEXT);
-    let offset = startUtf16;
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (node.parentElement?.closest("[data-ps-skip]")) continue;
-      const length = (node as Text).length;
-      if (offset < length) {
-        const range = doc.createRange();
-        range.setStart(node, offset);
-        range.setEnd(node, offset + 1);
-        const rect = range.getClientRects()[0];
-        if (rect?.height && rect.width) return rect;
-        break;
-      }
-      offset -= length;
+    const runs = textRuns(index, source);
+    let lo = 0;
+    let hi = runs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (runs[mid]!.endUtf16 <= startUtf16) lo = mid + 1;
+      else hi = mid;
+    }
+    const run = runs[lo];
+    if (run) {
+      const range = container.ownerDocument.createRange();
+      const offset = startUtf16 - run.startUtf16;
+      range.setStart(run.node, offset);
+      range.setEnd(run.node, offset + 1);
+      const rect = range.getClientRects()[0];
+      if (rect?.height && rect.width) return rect;
     }
   }
   return source.getClientRects()[0] ?? null;
@@ -425,7 +573,10 @@ export function bindReaderFrame(
   retain?: () => void,
 ) {
   frames.set(container, { apply, ...(retain && { retain }) });
-  return () => frames.delete(container);
+  return () => {
+    dropFrameIndex(container);
+    return frames.delete(container);
+  };
 }
 
 // A reflow is not a jump. Let the layout owner keep its original character
@@ -476,7 +627,7 @@ export function resolveLocation(
     if (!chapter) return { kind: "detached", position: null };
     const parts = verifiedSpans(
       { ...location, exact: location.exact ?? "" },
-      new Map(chapter.paragraphs?.map((p) => [p.index, p])),
+      paragraphMap(chapter.paragraphs),
     );
     if (!parts) {
       return {
@@ -508,9 +659,8 @@ export function resolveLocation(
     chapters,
   );
   if (!matchTerm || anchor.kind !== "sentence") return anchor;
-  const text = chapters
-    .find((c) => c.index === anchor.position.chapterIndex)
-    ?.paragraphs?.find((p) => p.index === targetParagraphIndex)?.text;
+  const chapter = chapters.find((c) => c.index === anchor.position.chapterIndex);
+  const text = paragraphMap(chapter?.paragraphs).get(targetParagraphIndex)?.text;
   const pattern = new RegExp(matchTerm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
   const offset = text === undefined ? undefined : pattern.exec(text)?.index;
   return offset === undefined

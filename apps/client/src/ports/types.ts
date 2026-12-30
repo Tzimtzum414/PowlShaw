@@ -1280,10 +1280,22 @@ export interface FontImportFailure {
 export interface FontBatchImportResult {
   readonly fonts: readonly CustomReadingFont[];
   readonly failures: readonly FontImportFailure[];
+  readonly skippedDuplicates?: number;
+}
+
+export interface FontRemovalBatchResult {
+  readonly removedIds: readonly string[];
+  readonly pendingCleanup: number;
 }
 
 export interface CustomReadingFont {
   readonly id: string;
+  readonly aliasIds?: readonly string[];
+  /** Set only on an import receipt that reused an existing file. */
+  readonly duplicate?: boolean;
+  readonly faceIndex?: number;
+  readonly faceCount?: number;
+  readonly rawWeight?: number;
   readonly name: string;
   readonly family: string;
   readonly fileName: string;

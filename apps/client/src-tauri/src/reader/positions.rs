@@ -1,5 +1,7 @@
 use super::*;
 use ps_db::TextLocator;
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use std::time::Duration;
 
 fn locator(input: &V) -> Result<TextLocator> {
     Ok(TextLocator {
@@ -10,20 +12,58 @@ fn locator(input: &V) -> Result<TextLocator> {
     })
 }
 
+struct RestoreTimeout<'a>(&'a Connection, Duration);
+
+impl Drop for RestoreTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.busy_timeout(self.1);
+    }
+}
+
+fn begin_save(db: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    // Only BEGIN may retry. Restore the connection policy before running any
+    // save statements, including when acquisition fails or unwinds.
+    let prior = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    let _restore = RestoreTimeout(db, Duration::from_millis(prior));
+    db.busy_timeout(Duration::ZERO)?;
+    let begin = || Transaction::new_unchecked(db, TransactionBehavior::Immediate);
+    for ms in [15, 20, 25, 30, 35] {
+        match begin() {
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    begin()
+}
+
 pub(super) fn save(p: &Partition, book: &str, input: &V) -> Result<()> {
-    // A rejected completion or time interval must not leave half a save behind.
-    let tx = p.db.unchecked_transaction()?;
     let point = locator(input)?;
-    p.save_locator(book, &point, input["progressPercent"].as_f64())?;
+    let percent = input["progressPercent"].as_f64();
+    ensure!(percent.is_none_or(|v| (0.0..=100.0).contains(&v)));
+    let mut left = input["elapsedSeconds"].as_u64().unwrap_or(0).min(86400);
+    let end = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let mut intervals = Vec::with_capacity(left.div_ceil(300) as usize);
+    while left > 0 {
+        let seconds = left.min(300);
+        intervals.push((id(), end - left as i64 * 1000, seconds as u32));
+        left -= seconds;
+    }
+
+    // Reserve the writer before save_locator takes its first snapshot.
+    let tx = begin_save(&p.db)?;
+    p.save_locator(book, &point, percent)?;
     if let Some(k) = input["completedChapterKey"].as_str() {
         p.complete(book, k, true)?;
     }
-    let mut left = input["elapsedSeconds"].as_u64().unwrap_or(0).min(86400);
-    let end = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-    while left > 0 {
-        let seconds = left.min(300);
-        p.record_session(&id(), book, end - left as i64 * 1000, seconds as u32)?;
-        left -= seconds;
+    for (session, start, seconds) in intervals {
+        p.record_session(&session, book, start, seconds)?;
     }
     tx.commit()?;
     Ok(())
@@ -221,5 +261,116 @@ fn bookmark_positions_accept_local_and_synced_ids() {
     assert_eq!(bookmark_position("rb:12:4:g:ref"), Some((12, 4)));
     for legacy in ["old-id", "rb:2:5", "rb:2:bad:id", "rb:-1:0:id"] {
         assert_eq!(bookmark_position(legacy), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book(dir: &Path) -> Result<Partition> {
+        let p = Partition::open(dir, "device")?;
+        p.db.execute_batch(
+            "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+             VALUES('b','local','b','Book','TXT',0);
+             INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid)
+             VALUES('a','b',0,'chapter','a',1);",
+        )?;
+        p.db.busy_timeout(Duration::from_millis(73))?;
+        Ok(p)
+    }
+
+    fn timeout(p: &Partition) -> rusqlite::Result<u64> {
+        p.db.pragma_query_value(None, "busy_timeout", |r| r.get(0))
+    }
+
+    #[test]
+    fn save_reserves_writer_before_reads_and_credits_once_after_fts_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = book(dir.path())?;
+        let worker = Partition::attach_worker(dir.path(), "device")?;
+        let save_tx = begin_save(&p.db)?;
+        assert_eq!(timeout(&p)?, 73);
+        // A nested BEGIN fails immediately with a non-busy error.
+        assert!(begin_save(&p.db).is_err());
+        assert_eq!(timeout(&p)?, 73);
+        assert_eq!(
+            worker
+                .db
+                .execute_batch("BEGIN IMMEDIATE")
+                .unwrap_err()
+                .sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy)
+        );
+        save_tx.rollback()?;
+
+        let (ready, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || -> Result<()> {
+            let tx = Transaction::new_unchecked(&worker.db, TransactionBehavior::Immediate)?;
+            ps_db::index_chapter(&tx, "b", 0, &["needle".into()])?;
+            ready.send(())?;
+            std::thread::sleep(Duration::from_millis(25));
+            tx.commit()?;
+            Ok(())
+        });
+        wait.recv_timeout(Duration::from_secs(5))?;
+        save(
+            &p,
+            "b",
+            &json!({"chapterIndex":0, "paragraphIndex":5, "elapsedSeconds":601, "completedChapterKey":"a"}),
+        )?;
+        writer.join().unwrap()?;
+        save(&p, "b", &json!({"chapterIndex":0, "paragraphIndex":2}))?;
+        assert_eq!(timeout(&p)?, 73);
+        assert_eq!(p.search(None, "needle")?.len(), 1);
+        assert!(p.db.query_row(
+            "SELECT count(*)=3 AND sum(credited_seconds)=601 AND max(ended_at)-min(started_at)=601000
+             AND max(credited_seconds)=300 AND (SELECT count(*) FROM chapter_completions)=1
+             AND (SELECT json_extract(furthest_locator,'$.paragraphIndex') FROM reading_progress)=5
+             FROM reading_sessions",
+            [], |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_begin_and_failed_last_interval_leave_no_partial_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = book(dir.path())?;
+        let other = Partition::attach_worker(dir.path(), "device")?;
+        let blocker = Transaction::new_unchecked(&other.db, TransactionBehavior::Immediate)?;
+        let input = json!({"chapterIndex":0, "elapsedSeconds":301, "completedChapterKey":"a"});
+        let error = save(&p, "b", &input).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(timeout(&p)?, 73);
+        blocker.rollback()?;
+        p.db.execute_batch(
+            "CREATE TEMP TRIGGER reject_last BEFORE INSERT ON reading_sessions
+             WHEN NEW.credited_seconds=1 BEGIN SELECT RAISE(ABORT,'reject interval'); END;",
+        )?;
+        assert!(save(&p, "b", &input).is_err());
+        assert_eq!(timeout(&p)?, 73);
+        assert!(p.db.is_autocommit());
+        assert!(p.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM reading_progress)
+             AND NOT EXISTS(SELECT 1 FROM chapter_completions)
+             AND NOT EXISTS(SELECT 1 FROM reading_sessions)
+             AND last_opened_at IS NULL FROM local_books",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        save(&p, "b", &json!({"chapterIndex":0, "elapsedSeconds":100000}))?;
+        assert!(p.db.query_row(
+            "SELECT count(*)=288 AND sum(credited_seconds)=86400 FROM reading_sessions",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
     }
 }

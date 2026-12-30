@@ -1,5 +1,11 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { BrandMark, Icon, WarmDialog } from "@/components/primitives";
+import {
+  BrandMark,
+  Icon,
+  registerPrivacyBlocker,
+  SegmentTrack,
+  WarmDialog,
+} from "../../components/primitives";
 import type { ApiConnectionProbeResult } from "@/ports/types";
 import { CommandPalette, type CommandPaletteProps } from "./CommandPalette";
 
@@ -255,6 +261,12 @@ export function NativeAuthModal({
     }
   }
 
+  const methods: [AuthMode, string][] = [
+    ["login", "登录"],
+    ["register", "注册"],
+  ];
+  if (onResetPassword) methods.push(["reset", "重置密码"]);
+
   return (
     <WarmDialog
       open={open}
@@ -263,34 +275,26 @@ export function NativeAuthModal({
       subtitle="同步共读、书友圈和展厅"
       widthClass="w-[min(460px,calc(100vw-24px))] rounded-[6px]! bg-[var(--bg-sheet)]!"
     >
-      <div
-        className={`mb-4 grid gap-1 ${onResetPassword ? "grid-cols-3" : "grid-cols-2"}`}
+      <SegmentTrack
+        count={methods.length}
+        index={methods.findIndex(([key]) => key === mode)}
+        className="mb-4"
         role="group"
         aria-label="账号验证方式"
       >
-        {(
-          [
-            ["login", "登录"],
-            ["register", "注册"],
-            ...(onResetPassword ? [["reset", "重置密码"]] : []),
-          ] as const
-        ).map(([key, label]) => (
+        {methods.map(([key, label]) => (
           <button
             key={key}
             type="button"
             disabled={busy}
             aria-pressed={mode === key}
-            onClick={() => setAuthMode(key as AuthMode)}
-            className={`ps-touch-btn ps-ui-label cursor-pointer rounded-[5px] border-0 border-b-2 bg-transparent px-1 py-1.5 text-[13px] ${
-              mode === key
-                ? "border-[var(--accent-vermilion)] text-[var(--ink-primary)]"
-                : "border-transparent text-[var(--ink-secondary)]"
-            }`}
+            onClick={() => setAuthMode(key)}
+            className="ps-choice"
           >
             {label}
           </button>
         ))}
-      </div>
+      </SegmentTrack>
 
       {coolingDown || error ? (
         <div className="ps-ui-label mb-3 rounded-[2px] border border-[color-mix(in_oklab,var(--accent-vermilion)_38%,transparent)] bg-[var(--surface-diff-del)] px-3 py-2 text-[12.5px] text-[var(--accent-vermilion-ink)]">
@@ -554,11 +558,18 @@ export function PrivacyLockCurtain({
   useLayoutEffect(() => {
     if (!visible) return;
     const dialog = curtain.current!;
-    dialog.showModal();
+    const release = registerPrivacyBlocker();
+    try {
+      dialog.showModal();
+    } catch (error) {
+      release();
+      throw error;
+    }
     return () => {
       ++attempt.current;
       submitting.current = false;
       dialog.close();
+      release();
     };
   }, [visible]);
   if (!visible) return null;

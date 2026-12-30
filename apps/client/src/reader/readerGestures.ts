@@ -5,8 +5,13 @@ export type ReaderGesture =
   | "ImageZoom"
   | "InteractiveControl"
   | "NativeScroll";
-export function gestureStart(selection: boolean, control: boolean, zoom: boolean): ReaderGesture {
-  if (zoom) return "ImageZoom";
+export function gestureStart(
+  selection: boolean,
+  control: boolean,
+  zoom: boolean,
+  pointerCount = 1,
+): ReaderGesture {
+  if (zoom || pointerCount >= 2) return "ImageZoom";
   if (control) return "InteractiveControl";
   return selection ? "TextSelection" : "TapCandidate";
 }
@@ -15,8 +20,12 @@ export function moveGesture(
   dx: number,
   dy: number,
   selection: boolean,
+  pointerCount = 1,
+  zoom = false,
 ): ReaderGesture {
   if (state !== "TapCandidate" && state !== "PageDrag") return state;
+  // Latch ownership until a new gesture starts, even after one contact lifts.
+  if (zoom || pointerCount >= 2) return "ImageZoom";
   if (selection) return "TextSelection";
   if (state === "PageDrag") return state;
   if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) return "NativeScroll";

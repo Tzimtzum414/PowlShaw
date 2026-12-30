@@ -38,6 +38,27 @@ export function guideFragment(
   previous: HTMLElement | null,
   line: number,
 ) {
+  return bestFragment(fragments, box, vertical, column, previous, line);
+}
+
+function* visibleFragments(visible: ReadonlySet<HTMLElement>, library: boolean) {
+  for (const node of visible) {
+    const hasText = library
+      ? node.textContent?.trim()
+      : node.querySelector("[data-para-index]")?.hasChildNodes();
+    if (!hasText) continue;
+    for (const rect of node.getClientRects()) yield { node, rect };
+  }
+}
+
+function bestFragment(
+  fragments: Iterable<Fragment>,
+  box: DOMRect,
+  vertical: boolean,
+  column: number | null,
+  previous: HTMLElement | null,
+  line: number,
+) {
   const target = vertical ? box.right - box.width / 3 : box.top + box.height / 3;
   let best: Fragment | undefined;
   let score = Infinity;
@@ -75,39 +96,45 @@ export function useReadingFocus(
   const paused = useEffectEvent(() => frozen || window.getSelection()?.isCollapsed === false);
   const resume = useRef<() => void>(() => {});
   useLayoutEffect(() => {
+    if (mode === "off") return;
     const viewport = frame.current;
     const canvas = viewport?.closest<HTMLElement>(".reader-canvas, .ps-work-canvas");
     const track = viewport?.querySelector<HTMLElement>(".reader-track, .ps-work-leaf");
     const library = track?.classList.contains("ps-work-leaf");
     const selector = library ? ".ps-editorial-html p" : ".reader-paragraph";
     const measure = library ? viewport : viewport?.querySelector<HTMLElement>(".reader-measure");
-    if (!viewport || !canvas || !track || !measure || mode === "off") return;
+    if (!viewport || !canvas || !track || !measure) return;
     let current: HTMLElement | null = null;
     let column = 0;
     let picked: HTMLElement | null = null;
-    let timer = 0;
+    let clientX: number | null = null;
+    let timer: number | null = null;
+    let disposed = false;
+    const axis = vertical ? "vertical" : "horizontal";
+    let lastX: number | undefined;
+    let lastY: number | undefined;
+    let lastLength: number | undefined;
+    const hideGuide = () => {
+      if (canvas.dataset.guideAxis !== undefined) delete canvas.dataset.guideAxis;
+    };
     function clear() {
       current?.removeAttribute("data-focused");
       current = null;
-      canvas?.removeAttribute("data-guide-axis");
+      hideGuide();
     }
     const locate = () => {
-      if (paused() || track.dataset.turning) return;
+      timer = null;
+      if (disposed || paused() || track.dataset.turning) return;
       const box = (paged ? measure : viewport).getBoundingClientRect();
       const spread = viewport.hasAttribute("data-spread");
-      const fragments = Array.from(paragraphs.visible).flatMap((node) =>
-        (
-          library
-            ? node.textContent?.trim()
-            : node.querySelector("[data-para-index]")?.hasChildNodes()
-        )
-          ? Array.from(node.getClientRects(), (rect) => ({ node, rect }))
-          : [],
-      );
+      if (clientX !== null) {
+        column = Number(clientX > box.left + box.width / 2);
+        clientX = null;
+      }
       const line =
         parseFloat(getComputedStyle(current?.querySelector(".ps-prose") ?? track).lineHeight) || 24;
-      const hit = guideFragment(
-        fragments,
+      const hit = bestFragment(
+        visibleFragments(paragraphs.visible, !!library),
         box,
         vertical,
         spread ? column : null,
@@ -115,10 +142,8 @@ export function useReadingFocus(
         picked ? box.height : line,
       );
       picked = null;
-      clear();
-      if (!hit) return;
+      if (!hit) return clear();
       const { node, rect } = hit;
-      current = node;
       const origin = canvas.getBoundingClientRect();
       const height =
         parseFloat(getComputedStyle(node.querySelector(".ps-prose") ?? node).lineHeight) || line;
@@ -129,20 +154,28 @@ export function useReadingFocus(
           ? start - Math.max(box.left, rect.left)
           : Math.min(box.bottom, rect.bottom) - start,
       );
-      const x = vertical ? start - length : rect.left - 6;
-      const y = vertical ? rect.top - 6 : start;
-      canvas.style.setProperty("--guide-x", Math.max(0, x - origin.left) + "px");
-      canvas.style.setProperty("--guide-y", Math.max(0, y - origin.top) + "px");
-      canvas.style.setProperty("--guide-length", length + "px");
-      canvas.dataset.guideAxis = vertical ? "vertical" : "horizontal";
-      node.dataset.focused = "true";
+      const x = Math.max(0, (vertical ? start - length : rect.left - 6) - origin.left);
+      const y = Math.max(0, (vertical ? rect.top - 6 : start) - origin.top);
+      const changeAxis = canvas.dataset.guideAxis !== axis;
+      if (lastX !== x) canvas.style.setProperty("--guide-x", x + "px");
+      if (lastY !== y) canvas.style.setProperty("--guide-y", y + "px");
+      if (lastLength !== length) canvas.style.setProperty("--guide-length", length + "px");
+      lastX = x;
+      lastY = y;
+      lastLength = length;
+      if (changeAxis) canvas.dataset.guideAxis = axis;
+      if (current !== node) {
+        current?.removeAttribute("data-focused");
+        current = node;
+        node.dataset.focused = "true";
+      }
     };
     const queue = () => {
-      cancelAnimationFrame(timer);
+      if (disposed || timer !== null) return;
       timer = requestAnimationFrame(locate);
     };
     const move = () => {
-      if (track.dataset.turning && !paused()) canvas.removeAttribute("data-guide-axis");
+      if (track.dataset.turning && !paused()) hideGuide();
       picked = null;
       queue();
     };
@@ -153,8 +186,7 @@ export function useReadingFocus(
         e.target.closest("[data-reader-interactive],button")
       )
         return;
-      const box = measure.getBoundingClientRect();
-      column = Number(e.clientX > box.left + box.width / 2);
+      clientX = e.clientX;
       picked = e.target.closest<HTMLElement>(selector);
       queue();
     };
@@ -171,7 +203,8 @@ export function useReadingFocus(
     document.addEventListener("selectionchange", queue);
     queue();
     return () => {
-      cancelAnimationFrame(timer);
+      disposed = true;
+      if (timer !== null) cancelAnimationFrame(timer);
       track.removeEventListener("ps-reader-layout", queue);
       resume.current = () => {};
       paragraphs.disconnect();

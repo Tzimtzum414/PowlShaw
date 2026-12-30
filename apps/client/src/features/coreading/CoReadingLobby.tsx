@@ -1,17 +1,11 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { EditorialSectionHeader, EmptyPlate, Icon } from "@/components/primitives";
 import { WishAction } from "@/features/wishlist/WishProvider";
 import { buildCoreadingWishKey, type WishRecord } from "@/features/wishlist/wishSources";
 import type { CoReadingBookSummary, ShelfBook } from "@/ports/types";
 import type { CoReadingViewProps } from "./CoReadingView";
 import { CoReadingDetailDrawer } from "./CoReadingDetailDrawer";
-import {
-  BookActions,
-  BookMetadata,
-  CoReadingCover,
-  readingPercent,
-  shelfBookFor,
-} from "./CoReadingBook";
+import { BookActions, BookMetadata, CoReadingCover, readingPercent } from "./CoReadingBook";
 import {
   control,
   LoadingPlate,
@@ -32,6 +26,33 @@ export function wishOnSelection(item: Omit<WishRecord, "createdAt">): WishRecord
   };
 }
 
+// Match the first shelf row across all eligible keys, even when an earlier slug
+// and a later ID point to different copies. Excerpts never use the local ID.
+export function useShelfLookup(shelfBooks: readonly ShelfBook[]) {
+  return useMemo(() => {
+    const positions = new Map<string, number>();
+    function remember(key: string, index: number) {
+      if (!positions.has(key)) positions.set(key, index);
+    }
+    shelfBooks.forEach((item, index) => {
+      if (item.origin !== "coreading") return;
+      remember(`local:${item.id}`, index);
+      if (item.coReadingBookId !== undefined) remember(`remote:${item.coReadingBookId}`, index);
+      if (item.coReadingSlug !== undefined) remember(`slug:${item.coReadingSlug}`, index);
+    });
+    return (book: CoReadingBookSummary, mode: "link" | "excerpt" = "link") => {
+      const first = Math.min(
+        positions.get(`remote:${book.id}`) ?? Infinity,
+        mode === "link" ? (positions.get(`local:${book.id}`) ?? Infinity) : Infinity,
+        book.slug || mode === "excerpt"
+          ? (positions.get(`slug:${book.slug}`) ?? Infinity)
+          : Infinity,
+      );
+      return shelfBooks[first];
+    };
+  }, [shelfBooks]);
+}
+
 export function CoReadingLobby({
   view,
   refresh,
@@ -44,20 +65,24 @@ export function CoReadingLobby({
   failed: boolean;
 }) {
   const [bookId, setBookId] = useState<string | null>(null);
-  const books = view.lobbyBooks
-    .map((book) => ({ book, shelf: shelfBookFor(book, view.shelfBooks) }))
-    .filter(({ book, shelf }) => book.status !== "taken_down" && !shelf?.coReadingTakenDown);
+  const shelfFor = useShelfLookup(view.shelfBooks);
+  const { books, sections } = useMemo(() => {
+    const books = view.lobbyBooks
+      .map((book) => ({ book, shelf: shelfFor(book) }))
+      .filter(({ book, shelf }) => book.status !== "taken_down" && !shelf?.coReadingTakenDown);
+    const sections = [
+      {
+        status: "active",
+        group: books.filter(
+          ({ book }) => book.status === "active" || (book.status as string) === "recruiting",
+        ),
+      },
+      { status: "concluded", group: books.filter(({ book }) => book.status === "concluded") },
+    ].filter(({ group }) => group.length > 0);
+    return { books, sections };
+  }, [view.lobbyBooks, shelfFor]);
   const current = books.find(({ book }) => book.id === bookId)?.book;
   if (bookId !== null && !current) setBookId(null);
-  const sections = [
-    {
-      status: "active",
-      group: books.filter(
-        ({ book }) => book.status === "active" || (book.status as string) === "recruiting",
-      ),
-    },
-    { status: "concluded", group: books.filter(({ book }) => book.status === "concluded") },
-  ].filter(({ group }) => group.length > 0);
 
   if (!sections.length && loading) return <LoadingPlate>正在加载共读书目…</LoadingPlate>;
   if (!sections.length && failed) return null;
@@ -66,10 +91,9 @@ export function CoReadingLobby({
     <button
       type="button"
       aria-haspopup="dialog"
-      className={sections.length ? "ps-bracket-btn ps-bracket-btn--compact" : "ps-bracket-btn"}
+      className={`ps-bracket-btn ps-bracket-btn--lobby${sections.length ? " ps-bracket-btn--compact" : ""}`}
       onClick={() => (view.isLoggedIn ? view.onOpenSubmitBook?.() : view.onRequireLogin())}
     >
-      <Icon name="book-marked" size={16} />
       发起共读
     </button>
   ) : null;
@@ -129,7 +153,7 @@ export function CoReadingLobby({
                 ))}
               </div>
             ) : (
-              <div className="ps-double-rule overflow-hidden rounded-[var(--ps-radius-card)] border border-[var(--border-hair)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-card)]">
+              <div className="ps-double-rule overflow-hidden rounded-[var(--ps-radius-card)] border border-[var(--border-hair)] bg-[var(--bg-sheet)]">
                 <div className="divide-y divide-[var(--border-hair)]">
                   {group.map(({ book, shelf }) => (
                     <PastBookRow
@@ -204,7 +228,7 @@ function ActiveBookCard({
         ? `${book.enrolledCount} 位书友参与`
         : "书友进度";
   return (
-    <article className="ps-card flex min-w-0 flex-col overflow-hidden rounded-[var(--ps-radius-card)] border-[var(--border-hair)] border-t-2 border-t-[var(--accent-vermilion)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-card)]">
+    <article className="border flex min-w-0 flex-col overflow-hidden rounded-[var(--ps-radius-card)] border-[var(--border-hair)] border-t-2 border-t-[var(--accent-vermilion)] bg-[var(--bg-sheet)] shadow-[var(--ps-shadow-card)]">
       <div className="flex flex-1 flex-col p-4 sm:p-5">
         <div className="flex flex-1 items-start gap-4 sm:gap-5">
           <CoReadingCover book={book} {...(shelf ? { shelf } : {})} eager={eager} />

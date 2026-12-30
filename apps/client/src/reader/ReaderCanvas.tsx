@@ -12,6 +12,8 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useCallback,
+  useRef,
   useState,
   type CSSProperties,
   type ReactNode,
@@ -21,7 +23,12 @@ import type { ReadingFontPreset } from "@/lib/v3-tokens";
 import { Icon } from "@/components/primitives";
 import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
-import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
+import {
+  useRunningNotice,
+  type ReaderPosition,
+  type ReaderSettlement,
+  type ReaderViewport,
+} from "./ReaderNavigation";
 import {
   selectMark,
   readSelection,
@@ -66,6 +73,8 @@ type CanvasProps = {
   chapter: ReaderChapter;
   ordinal: number;
   position: ReaderPosition;
+  command: number;
+  onPlaced: () => void;
   activeFont: ReadingFontPreset;
   hudVisible: boolean;
   obstructed: boolean;
@@ -266,15 +275,16 @@ const Paragraph = memo(function Paragraph({
   const sourceContent = hidden
     ? para.text
     : segments.map(({ start, end, notes }) => {
+        const note = notes[0];
+        const textCue = note && isNoteMarker(note) ? undefined : cue;
         const parts =
-          !rich && !cue && !publisher && slices.length === 1
+          !rich && !textCue && !publisher && slices.length === 1
             ? renderSliceText(start, end, para.text.slice(start, end))
             : renderInlineText(
                 para.text,
-                inlineGroups(start, end, rich, cue, slices, publisher),
+                inlineGroups(start, end, rich, textCue, slices, publisher),
                 renderSliceText,
               );
-        const note = notes[0];
         if (!note) return parts;
         anchored.add(note);
         return (
@@ -458,17 +468,26 @@ function RunningHeader({
   chapter,
   reader,
   hudVisible,
+  placed,
+  obstructed,
   atChapterEnd,
   showFinis,
   onProgress,
   onProgressSnapshot,
 }: Pick<
   CanvasProps,
-  "display" | "reader" | "ordinal" | "chapter" | "hudVisible" | "onProgress" | "onProgressSnapshot"
+  | "display"
+  | "reader"
+  | "ordinal"
+  | "chapter"
+  | "hudVisible"
+  | "obstructed"
+  | "onProgress"
+  | "onProgressSnapshot"
 > &
   Pick<
     ReturnType<typeof useReaderLayout>,
-    "frame" | "paged" | "vertical" | "layout" | "atChapterEnd"
+    "frame" | "paged" | "vertical" | "layout" | "atChapterEnd" | "placed"
   > & { showFinis: boolean }) {
   const [scrolled, setScrolled] = useState(0);
   // The frame is a later sibling, so attach after its ref and initial scroll
@@ -534,19 +553,30 @@ function RunningHeader({
       fraction,
       reader.book.isFinished && atChapterEnd && ordinal === reader.chapters.length - 1,
     );
+  const last = useRef<{ snapshot: typeof snapshot; overallPercent: number } | null>(null);
   useLayoutEffect(() => {
-    onProgressSnapshot?.(snapshot);
-    if (hudVisible) onProgress?.(overallPercent);
-  }, [onProgress, onProgressSnapshot, hudVisible, overallPercent, snapshot]);
+    if (!hudVisible || !placed) {
+      last.current = null;
+      return;
+    }
+    if (last.current?.snapshot !== snapshot) onProgressSnapshot?.(snapshot);
+    if (last.current?.overallPercent !== overallPercent) onProgress?.(overallPercent);
+    last.current = { snapshot, overallPercent };
+  }, [onProgress, onProgressSnapshot, hudVisible, placed, overallPercent, snapshot]);
+  const { title, warning } = useRunningNotice(
+    reader.readerSyncNotice,
+    frame,
+    display.showHeader && placed && !hudVisible && !obstructed,
+  );
   return (
     <>
-      {display.line.enabled && !hudVisible && (
+      {placed && display.line.enabled && !hudVisible && (
         <ReaderFilament overallPercent={overallPercent} quiet />
       )}
       {pages && display.folioMode !== "off" && !showFinis && (
         <div
           className="reader-running reader-folio ps-ui-label ps-tabular"
-          aria-hidden={hudVisible}
+          aria-hidden={hudVisible || !placed}
         >
           {formatFolio(
             display.folioMode,
@@ -556,8 +586,14 @@ function RunningHeader({
         </div>
       )}
       {display.showHeader && (
-        <div className="reader-running ps-ui-label" aria-hidden={hudVisible}>
-          <span className="truncate">{chapter.title}</span>
+        <div ref={title} className="reader-running ps-ui-label" aria-hidden={hudVisible || !placed}>
+          {warning ? (
+            <span className="reader-sync-warning" data-kind={warning.kind}>
+              {warning.text}
+            </span>
+          ) : (
+            <span className="truncate">{chapter.title}</span>
+          )}
         </div>
       )}
     </>
@@ -590,7 +626,13 @@ export function ReaderCanvas(props: CanvasProps) {
       style={{ fontSize }}
     >
       <div className="reader-chapter-status" role={chapterState === "failed" ? "alert" : "status"}>
-        <p>{message}</p>
+        <p
+          className={
+            chapterState === "loading" || chapterState === "deferred" ? "sr-only" : undefined
+          }
+        >
+          {message}
+        </p>
         {chapterState === "failed" && onRetryChapter && (
           <button type="button" onClick={onRetryChapter}>
             重试
@@ -606,12 +648,169 @@ export function ReaderCanvas(props: CanvasProps) {
   );
 }
 
+// Measure only the frozen resume fragments. Ruby annotations and verified
+// footnote markers never supply the first visible base-text rectangle.
+function firstCueLine(canvas: HTMLElement, paragraph: number) {
+  const frame = canvas.querySelector<HTMLElement>(".reader-frame");
+  const measure = frame?.firstElementChild;
+  if (
+    !frame ||
+    !measure ||
+    document.hidden ||
+    document.querySelector('dialog[open], [aria-modal="true"]')
+  )
+    return;
+  const box = frame.getBoundingClientRect();
+  const leaf = measure.getBoundingClientRect();
+  const left = Math.max(box.left, leaf.left),
+    right = Math.min(box.right, leaf.right);
+  const top = Math.max(box.top, leaf.top),
+    bottom = Math.min(box.bottom, leaf.bottom);
+  const range = document.createRange();
+  const pieces = measure.querySelectorAll<HTMLElement>(
+    `.reader-track [data-para-index="${paragraph}"] .reader-cue`,
+  );
+  for (const piece of pieces) {
+    if (piece.closest("[data-note-marker],rt,.ps-heimu")) continue;
+    const walker = document.createTreeWalker(piece, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent ?? "";
+      const start = text.search(/\S/u);
+      if (start < 0) continue;
+      range.setStart(node, start);
+      range.setEnd(node, text.trimEnd().length);
+      for (const rect of range.getClientRects()) {
+        const x = Math.max(left, rect.left),
+          y = Math.max(top, rect.top);
+        const width = Math.min(rect.right, right) - x,
+          height = Math.min(rect.bottom, bottom) - y;
+        if (width <= 0 || height <= 0) continue;
+        const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+        if (hit && !frame.contains(hit)) continue;
+        return { x, y, width, height, left, right, top, spread: frame.dataset.spread === "true" };
+      }
+    }
+  }
+}
+
+function useResumeCue(
+  paragraph: number | undefined,
+  enabled: boolean,
+  command: number,
+  vertical: boolean,
+  gap: number,
+) {
+  const canvas = useRef<HTMLDivElement>(null);
+  const consumed = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
+  const line = useRef<ReturnType<typeof firstCueLine>>(undefined);
+  const clear = useCallback(() => {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+    const root = canvas.current;
+    if (!root) return;
+    delete root.dataset.cueReady;
+    delete root.dataset.cueTick;
+    const article = root.querySelector<HTMLElement>(".reader-track");
+    if (article) delete article.dataset.cueReady;
+  }, []);
+  const dismissCue = useCallback(() => {
+    if (paragraph === undefined || (consumed.current && timer.current === undefined)) return;
+    consumed.current = true;
+    clear();
+  }, [clear, paragraph]);
+  useLayoutEffect(() => {
+    const root = canvas.current;
+    if (!root || paragraph === undefined) return;
+    if (!enabled || command !== 0) {
+      dismissCue();
+      return;
+    }
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    const forced = matchMedia("(forced-colors: active)");
+    root.addEventListener("pointerdown", dismissCue, true);
+    root.addEventListener("click", dismissCue, true);
+    reduced.addEventListener("change", dismissCue);
+    forced.addEventListener("change", dismissCue);
+    window.addEventListener("pagehide", dismissCue);
+    return () => {
+      clear();
+      root.removeEventListener("pointerdown", dismissCue, true);
+      root.removeEventListener("click", dismissCue, true);
+      reduced.removeEventListener("change", dismissCue);
+      forced.removeEventListener("change", dismissCue);
+      window.removeEventListener("pagehide", dismissCue);
+    };
+  }, [clear, dismissCue, paragraph, enabled, command]);
+
+  function sampleCue() {
+    if (consumed.current || !canvas.current || paragraph === undefined || !enabled || command !== 0)
+      return null;
+    line.current = firstCueLine(canvas.current, paragraph);
+    return line.current ? JSON.stringify(line.current) : null;
+  }
+  function reveal(snapshot: ReaderSettlement) {
+    const root = canvas.current;
+    const rect = line.current;
+    if (
+      !root ||
+      consumed.current ||
+      !snapshot.targetVisible ||
+      !snapshot.exact ||
+      snapshot.command !== 0 ||
+      !rect ||
+      !enabled ||
+      document.hidden
+    )
+      return;
+    const article = root.querySelector<HTMLElement>(".reader-track");
+    const tick = root.querySelector(".reader-resume-tick");
+    if (!article || article.dataset.turning || !tick) return;
+    consumed.current = true;
+    const origin = root.getBoundingClientRect();
+    // Before reveal the hidden tick sits at the resolved safe-area corner.
+    // Measure it directly so max(native inset, env(...)) is evaluated by CSS.
+    const inset = tick.getBoundingClientRect();
+    const center = (rect.left + rect.right) / 2;
+    const rightLeaf = rect.spread && rect.x >= center;
+    const edge = rightLeaf ? center + gap / 2 : rect.left;
+    const header = root.querySelector(".reader-running:not(.reader-folio)");
+    const topLimit = Math.max(inset.top, header?.getBoundingClientRect().bottom ?? origin.top);
+    const freeGap = rect.top - topLimit;
+    const length = Math.min(22, vertical ? rect.width : rect.height);
+    const x = vertical ? rect.x + (rect.width - length) / 2 : edge - 9;
+    const y = vertical
+      ? topLimit + (freeGap - inset.height) / 2
+      : rect.y + (rect.height - length) / 2;
+    const safe = vertical
+      ? freeGap > 3 && x >= inset.left
+      : rightLeaf
+        ? gap >= 14
+        : x >= inset.left + 3;
+    if (safe && length >= 4) {
+      root.style.setProperty("--cue-x", x - origin.left + "px");
+      root.style.setProperty("--cue-y", y - origin.top + "px");
+      root.style.setProperty("--cue-length", length + "px");
+      root.dataset.cueTick = "true";
+    }
+    article.dataset.cueReady = "line";
+    root.dataset.cueReady = "line";
+    const fixed =
+      matchMedia("(prefers-reduced-motion: reduce)").matches ||
+      matchMedia("(forced-colors: active)").matches;
+    timer.current = window.setTimeout(clear, fixed ? 2000 : 2900);
+  }
+  return { canvas, sampleCue, dismissCue, reveal };
+}
+
 function ReadyReaderCanvas({
   display,
   reader,
   chapter: sourceChapter,
   ordinal,
   position,
+  command,
+  onPlaced,
   viewport,
   onPositionChange,
   onPrefetch,
@@ -655,20 +854,111 @@ function ReadyReaderCanvas({
     : activeFont.cssFamily;
   const fontFamily =
     prefs.writingDirection === "vertical-rl" ? `"PS Vertical Punct", ${bodyFont}` : bodyFont;
-  const { frame, track, paged, vertical, layout, jumpFocus, atChapterEnd } = useReaderLayout({
-    prefs,
-    position,
-    chapter,
-    chapters,
-    bookId: book.id,
-    ordinal,
-    viewport,
-    onPositionChange,
-    onPrefetch,
-    typography: `${mode}:${book.hideAnnotations}:${reader.coReadingBubbles.length}:${fontFamily}:${fontSize}`,
+  const standalone = isStandaloneImage(chapter);
+  const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
+  const bubbleCountsByParagraph = useMemo(() => {
+    const counts = new Map<number, number>();
+    if (book.origin === "coreading" && !book.hideAnnotations) {
+      for (const b of reader.coReadingBubbles) {
+        if (
+          b.chapterIndex !== chapter.index ||
+          b.paragraphIndex < 0 ||
+          (b.visibility !== "public" && b.isMine !== true)
+        )
+          continue;
+        counts.set(b.paragraphIndex, (counts.get(b.paragraphIndex) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [reader.coReadingBubbles, book.hideAnnotations, book.origin, chapter.index]);
+  const bubbleLayoutKey = useMemo(
+    () =>
+      [...bubbleCountsByParagraph]
+        .sort(([a], [b]) => a - b)
+        .map(([index, count]) => index + ":" + Math.min(100, count))
+        .join(","),
+    [bubbleCountsByParagraph],
+  );
+  // Partition text once. Dismissing or expiring the cue only changes paint,
+  // preserving both the selected text nodes and their UTF-16 offsets.
+  const [cue] = useState(() => {
+    const { resumed, paragraphIndex, startUtf16 = 0 } = position;
+    if (
+      command !== 0 ||
+      !resumeCue ||
+      !resumed ||
+      paragraphIndex === undefined ||
+      paragraphIndex < 0 ||
+      (paragraphIndex === 0 && startUtf16 === 0) ||
+      standalone ||
+      canvas ||
+      (position.chapterKey && position.chapterKey !== chapter.key) ||
+      chapter.index !== position.chapterIndex ||
+      chapter.windowInvalidated?.aborted
+    )
+      return;
+    const para = chapter.paragraphs.find((p) => p.index === paragraphIndex);
+    if (!para || para.hasHeimu || !para.text.trim()) return;
+    const range = sentenceFrom(para.text, startUtf16);
+    if (!range) return;
+    if (para.footnotes?.length) {
+      const { segments } = segmentInlineFootnotes(
+        para.text,
+        verifiedFootnotes(para.text, para.footnotes),
+      );
+      if (
+        !segments.some(
+          ({ start, end, notes }) =>
+            (!notes[0] || !isNoteMarker(notes[0])) &&
+            para.text.slice(Math.max(start, range.start), Math.min(end, range.end)).trim(),
+        )
+      )
+        return;
+    }
+    return { index: para.index, range, body: chapter.paragraphs };
   });
+  const cueLive = !!cue && cue.body === chapter.paragraphs && !canvas && resumeCue;
+  const resume = useResumeCue(
+    cue?.index,
+    cueLive,
+    command,
+    prefs.writingDirection === "vertical-rl",
+    columnGap,
+  );
+  const { frame, track, paged, vertical, layout, jumpFocus, atChapterEnd, placed } =
+    useReaderLayout({
+      prefs,
+      position,
+      command,
+      chapter,
+      chapters,
+      bookId: book.id,
+      ordinal,
+      viewport,
+      onPositionChange,
+      onPrefetch,
+      preparing:
+        display.chrome.pending ||
+        (activeFont.key !== prefs.fontKey && bodyFont === activeFont.cssFamily),
+      obstructed: obstructed || hudVisible,
+      sampleCue: resume.sampleCue,
+      dismissCue: resume.dismissCue,
+      onPlaced,
+      onSettled: resume.reveal,
+      typography: JSON.stringify([
+        mode,
+        standalone && !bubbleCountsByParagraph.size,
+        bubbleLayoutKey,
+        fontFamily,
+        fontSize,
+        reader.publisherEdits,
+        display.chrome.effective,
+        display.showHeader,
+        display.folioMode !== "off",
+      ]),
+    });
   useReadingFocus(frame, readingFocus, focusFrozen, paged, vertical, chapter);
-  const showFinis = readable && atChapterEnd && !hudVisible && !obstructed;
+  const showFinis = placed && readable && atChapterEnd && !hudVisible && !obstructed;
   useMarkShift(
     track,
     fontFamily + ":" + prefs.typographyV2?.font?.weight + ":" + chapter.key + ":" + mode,
@@ -695,33 +985,6 @@ function ReadyReaderCanvas({
       ? first
       : undefined;
   const rich = useMemo(() => richChapter(chapter), [chapter]);
-  const cue = useMemo(() => {
-    const { resumed, paragraphIndex, startUtf16 = 0 } = position;
-    if (!resumeCue || !resumed || (!paragraphIndex && !startUtf16)) return undefined;
-    const para = chapter.paragraphs.find((p) => p.index === paragraphIndex);
-    const range = para && !para.hasHeimu ? sentenceFrom(para.text, startUtf16) : null;
-    return range && para ? { index: para.index, range } : undefined;
-  }, [chapter, position, resumeCue]);
-  const bubbles = useMemo(
-    () =>
-      book.origin === "coreading" && !book.hideAnnotations
-        ? reader.coReadingBubbles.filter(
-            (b) =>
-              b.chapterIndex === chapter.index &&
-              (b.visibility === "public" || b.isMine === true) &&
-              b.paragraphIndex >= 0,
-          )
-        : [],
-    [reader.coReadingBubbles, book.hideAnnotations, book.origin, chapter.index],
-  );
-  const bubbleCountsByParagraph = useMemo(() => {
-    const counts = new Map<number, number>();
-    for (const bubble of bubbles) {
-      counts.set(bubble.paragraphIndex, (counts.get(bubble.paragraphIndex) ?? 0) + 1);
-    }
-    return counts;
-  }, [bubbles]);
-
   // A progress update should not rebuild every paragraph in a long chapter.
   const paragraphs = useMemo(
     () =>
@@ -732,7 +995,7 @@ function ReadyReaderCanvas({
           publisher={blocks?.get(para.index)}
           heading={para === heading}
           rich={rich?.get(para.index)}
-          cue={cue?.index === para.index ? cue.range : undefined}
+          cue={cue?.body === chapter.paragraphs && cue.index === para.index ? cue.range : undefined}
           marks={grouped.get(para.index) ?? noMarks}
           jumpFocused={jumpFocus === para.index}
           onSelect={onSelect}
@@ -802,10 +1065,8 @@ function ReadyReaderCanvas({
   }, [chapter.key, onSelectionInvalidated, track]);
 
   // Decide per chapter, including FIXED_EPUB. Mixed pages retain text and anchors.
-  const fullImage = paged && isStandaloneImage(chapter) && !bubbles.length;
-  const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
+  const fullImage = paged && standalone && !bubbleCountsByParagraph.size;
   const margin = { compact: 18, standard: 26, wide: 40 }[prefs.marginPreset];
-  const tx = Number.isFinite(layout.page * layout.stride) ? -layout.page * layout.stride : 0;
   const style = {
     ...typographyVars(prefs),
     "--reader-margin": `${margin}px`,
@@ -817,7 +1078,11 @@ function ReadyReaderCanvas({
   return (
     <div
       className="reader-canvas"
+      ref={resume.canvas}
       data-reader-ready="true"
+      data-placed={placed ? "true" : "false"}
+      inert={!placed}
+      data-cue-axis={vertical ? "vertical" : "horizontal"}
       data-folio-visible={display.folioMode !== "off" ? "true" : "false"}
       data-chrome-hidden={display.chrome.effective === true ? "true" : "false"}
       data-meta-visible={display.showHeader ? "true" : "false"}
@@ -839,14 +1104,19 @@ function ReadyReaderCanvas({
         event.clipboardData.setData("text/plain", sanitized ?? text ?? "");
       }}
     >
-      {presentation && (
-        <PublisherFontFaces
-          fonts={presentation.fonts}
-          cursive={presentation.cursive}
-          track={track}
+      {cue && (
+        <span
+          aria-hidden="true"
+          className="reader-resume-tick"
+          style={{
+            left: "var(--cue-x, var(--ps-safe-left, 0px))",
+            top: "var(--cue-y, var(--ps-safe-top, 0px))",
+          }}
         />
       )}
       <RunningHeader
+        placed={placed}
+        obstructed={obstructed}
         display={display}
         frame={frame}
         paged={paged}
@@ -876,11 +1146,6 @@ function ReadyReaderCanvas({
             style={{
               fontFamily,
               lineHeight: prefs.lineHeight,
-              ...(paged
-                ? {
-                    transform: `translate3d(${tx}px, 0, 0)`,
-                  }
-                : {}),
             }}
           >
             {!heading && !fullImage && !canvas && (
@@ -913,7 +1178,14 @@ function ReadyReaderCanvas({
           </article>
         </div>
       </div>
-      {paged && onTurn && !hudVisible && !obstructed && (
+      {presentation && (
+        <PublisherFontFaces
+          fonts={presentation.fonts}
+          cursive={presentation.cursive}
+          track={track}
+        />
+      )}
+      {placed && paged && onTurn && !hudVisible && !obstructed && (
         <>
           <button
             type="button"

@@ -19,7 +19,24 @@ import type { PageMotion } from "./pageMotion";
 
 export type { ReaderPosition } from "./readerAnchor";
 
+export type ReaderSettlement = {
+  chapterKey: string;
+  generation: string | undefined;
+  command: number;
+  revision: number;
+  mode: "paged" | "scroll" | "vertical";
+  page: number;
+  total: number;
+  position: ReaderPosition | null;
+  exact: boolean;
+  targetVisible: boolean;
+};
+
 export interface ReaderViewport {
+  readonly placed?: boolean;
+  readonly chapterKey?: string;
+  readonly settled?: ReaderSettlement | null;
+  dismissCue?: () => void;
   snapshot: () => Omit<ReaderPosition, "chapterIndex">;
   fraction: () => number;
   turn: (delta: -1 | 1, hasNeighbor: boolean) => boolean | Animation;
@@ -30,6 +47,7 @@ export function useTurnQueue(
   perform: (delta: TurnDirection) => TurnResult,
   chapter: unknown,
   blocked: boolean,
+  mode: "auto" | "explicit" = "auto",
 ) {
   const latest = useRef(perform);
   const [queue] = useState(() => createTurnQueue((delta) => latest.current(delta)));
@@ -38,11 +56,12 @@ export function useTurnQueue(
   });
   useLayoutEffect(() => {
     if (blocked) return queue.reset();
+    if (mode === "explicit") return;
     // Let a newly mounted chapter finish its layout-effect measurement before
     // draining a burst, especially when landing at the previous chapter's end.
     const frame = requestAnimationFrame(queue.mounted);
     return () => cancelAnimationFrame(frame);
-  }, [queue, chapter, blocked]);
+  }, [queue, chapter, blocked, mode]);
   useLayoutEffect(() => {
     const reset = () => queue.reset();
     window.addEventListener("pagehide", reset);
@@ -52,6 +71,59 @@ export function useTurnQueue(
     };
   }, [queue]);
   return queue;
+}
+
+export type ReaderSyncNotice = { kind: "error" | "conflict"; text: string };
+
+// Both readers reserve the same 24px header. A warning may borrow its title
+// only while the full line fits above the live frame and no other layer owns it.
+export function useRunningNotice(
+  notice: ReaderSyncNotice | null | undefined,
+  frame: { current: HTMLElement | null },
+  free: boolean,
+  ownerDialog?: { current: HTMLDialogElement | null },
+) {
+  const title = useRef<HTMLDivElement>(null);
+  const [clear, setClear] = useState(false);
+  useLayoutEffect(() => {
+    const line = title.current;
+    const body = frame.current;
+    if (!notice || !free || !line || !body) {
+      setClear(false);
+      return;
+    }
+    const check = () => {
+      const covered = Array.from(document.querySelectorAll(modal)).some(
+        (el) => el !== ownerDialog?.current,
+      );
+      const bounds = line.getBoundingClientRect();
+      setClear(
+        !document.hidden &&
+          !covered &&
+          window.getSelection()?.isCollapsed !== false &&
+          bounds.height >= 22 &&
+          bounds.width >= notice.text.length * 12 &&
+          bounds.top >= 0 &&
+          bounds.top + 22 <= body.getBoundingClientRect().top,
+      );
+    };
+    check();
+    const observer = new ResizeObserver(check);
+    observer.observe(body);
+    observer.observe(line);
+    document.addEventListener("selectionchange", check);
+    document.addEventListener("visibilitychange", check);
+    document.addEventListener("toggle", check, true);
+    document.addEventListener("close", check, true);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("selectionchange", check);
+      document.removeEventListener("visibilitychange", check);
+      document.removeEventListener("toggle", check, true);
+      document.removeEventListener("close", check, true);
+    };
+  }, [notice, free, frame, ownerDialog]);
+  return { title, warning: free && clear ? notice : null };
 }
 
 interface ReaderScope {
@@ -75,16 +147,47 @@ export function useReadingProgress(
     window.clearTimeout(pending.current);
     pending.current = undefined;
   }, []);
+  const last = useRef<{
+    chapter: ReaderChapter;
+    ordinal: number;
+    position: Partial<ReaderPosition>;
+    fraction: number;
+  } | null>(null);
   const commit = (
     next: number,
     completed?: ReaderChapter,
     target?: ReaderPosition,
     ready?: ReaderChapter,
+    final = false,
   ) => {
     if (!active || (ownerDialog && !ownerDialog.current?.open)) return;
-    cancel();
-    const chapter = ready ?? reader.chapters[next];
+    let chapter = ready ?? reader.chapters[next];
     if (!chapter) return;
+    const live = next === ordinal && !target ? viewport?.current : null;
+    let position: Partial<ReaderPosition> | undefined = target;
+    let fraction = 1;
+    if (target) {
+      const value = target.chapterFraction;
+      fraction =
+        target.landing === "chapter-end" || target.atEnd
+          ? 1
+          : value !== undefined && Number.isFinite(value) && value >= 0 && value <= 1
+            ? value
+            : 0;
+    } else if (viewport) {
+      if (!live || live.placed === false || (live.chapterKey && live.chapterKey !== chapter.key)) {
+        // A missing handle during hydration is not the end of the chapter.
+        const point = last.current;
+        if (!final || !point || point.chapter.windowInvalidated?.aborted) return;
+        ({ chapter, ordinal: next, position, fraction } = point);
+      } else {
+        position = live.snapshot();
+        fraction = live.fraction();
+        if (!Number.isFinite(fraction)) return;
+      }
+    }
+    if (position) last.current = { chapter, ordinal: next, position, fraction };
+    cancel();
     const now = performance.now();
     if (start.current !== null) {
       accrued.current += Math.max(0, now - start.current);
@@ -92,11 +195,6 @@ export function useReadingProgress(
     }
     const seconds = Math.floor(accrued.current / 1000);
     if (seconds >= 10) accrued.current -= seconds * 1000;
-    const live = next === ordinal && !target ? viewport?.current : null;
-    const position = target ?? live?.snapshot();
-    const fraction =
-      live?.fraction() ??
-      (target?.landing === "chapter-end" || target?.atEnd || !viewport?.current ? 1 : 0);
     const finished =
       !!completed &&
       completed.index === chapter.index &&
@@ -153,10 +251,16 @@ export function useReadingProgress(
       unsubscribe();
     };
   }, [active, ownerDialog]);
-  return { commit, checkpoint };
+  return {
+    commit,
+    checkpoint,
+    flush: () => commit(ordinal, undefined, undefined, undefined, true),
+  };
 }
 
 interface InputOptions extends ReaderScope {
+  ownerKey?: string | number;
+  canTurn?: () => boolean;
   rtl: boolean;
   blocked: boolean;
   swipe: boolean;
@@ -298,13 +402,14 @@ export function useReaderInputs(options: InputOptions) {
     volume,
     oneHand,
     turn,
-    back,
-    toggle,
-    search,
-    bookmark,
     dismissSelection,
   } = options;
+  const latest = useRef(options);
+  useLayoutEffect(() => {
+    latest.current = options;
+  });
   const pointer = useRef<{
+    width: number;
     x: number;
     y: number;
     id: number;
@@ -335,7 +440,7 @@ export function useReaderInputs(options: InputOptions) {
       window.removeEventListener("blur", clear);
       clear();
     };
-  }, [active, blocked, swipe, rtl, cancelTap]);
+  }, [active, blocked, swipe, rtl, cancelTap, options.ownerKey]);
   function zoom(image: HTMLElement, gesture?: ImagePinch) {
     const img = image instanceof HTMLImageElement ? image : image.querySelector("img");
     if (img && img.isConnected) options.zoomImage(img.currentSrc || img.src, img.alt, gesture);
@@ -351,15 +456,23 @@ export function useReaderInputs(options: InputOptions) {
     const delta = tapTurn(x, stage.getBoundingClientRect(), rtl, oneHand, options.zone);
     const timer = window.setTimeout(() => {
       pendingTap.current = null;
-      if (!image.isConnected || window.getSelection()?.isCollapsed === false) return;
-      if (delta) turn(delta);
-      else toggle();
+      const current = latest.current;
+      if (
+        !image.isConnected ||
+        window.getSelection()?.isCollapsed === false ||
+        current.blocked ||
+        current.canTurn?.() === false
+      )
+        return;
+      if (delta) current.turn(delta);
+      else current.toggle();
     }, 280);
     pendingTap.current = { timer, image, x, y };
   }
   useEffect(() => {
     if (!active) return;
     const keyDown = (e: KeyboardEvent) => {
+      const { back, blocked, bookmark, search, turn, toggle, rtl } = latest.current;
       cancelTap();
       if (readerKeyBlocked(e, ownerDialog)) return;
       if (e.key === "Escape") {
@@ -408,6 +521,7 @@ export function useReaderInputs(options: InputOptions) {
       }
     };
     const volumeKey = (event: Event) => {
+      const { blocked, turn } = latest.current;
       cancelTap();
       if (blocked || turnBlocked(document.activeElement)) return;
       const detail = (event as CustomEvent).detail;
@@ -421,7 +535,7 @@ export function useReaderInputs(options: InputOptions) {
       window.removeEventListener("keydown", keyDown);
       if (volume) window.removeEventListener("ps-native-volume-key", volumeKey);
     };
-  }, [active, back, blocked, bookmark, ownerDialog, rtl, search, turn, toggle, volume, cancelTap]);
+  }, [active, ownerDialog, volume, cancelTap]);
   function end(e: ReactPointerEvent<HTMLDivElement>, cancel: boolean) {
     const drag = pointer.current;
     if (!drag || e.pointerId !== drag.id) return;
@@ -456,7 +570,7 @@ export function useReaderInputs(options: InputOptions) {
       !e.altKey &&
       window.getSelection()?.isCollapsed !== false &&
       direction === drag.direction &&
-      commitDrag(Math.abs(dx), e.currentTarget.clientWidth, !!drag.image)
+      commitDrag(Math.abs(dx), drag.width, !!drag.image)
     )
       turn(drag.direction);
     else drag.preview?.rollback();
@@ -470,7 +584,7 @@ export function useReaderInputs(options: InputOptions) {
         e.stopPropagation();
     },
     onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
-      if (!active || blocked || e.button !== 0 || e.altKey) return;
+      if (!active || blocked || e.button !== 0 || e.altKey || options.canTurn?.() === false) return;
       const target = e.target as Element;
       const image = imageTarget(target);
       if (pendingTap.current?.image !== image) cancelTap();
@@ -499,6 +613,7 @@ export function useReaderInputs(options: InputOptions) {
       );
       if (state === "InteractiveControl") return;
       pointer.current = {
+        width: e.currentTarget.clientWidth,
         x: e.clientX,
         y: e.clientY,
         id: e.pointerId,
@@ -531,8 +646,12 @@ export function useReaderInputs(options: InputOptions) {
         return;
       }
       if (previous !== "PageDrag") {
+        if (options.canTurn?.() === false || !options.queue.interrupt()) {
+          drag.state = "NativeScroll";
+          return;
+        }
         e.currentTarget.setPointerCapture(e.pointerId);
-        if (options.queue.interrupt()) drag.preview = options.motion();
+        drag.preview = options.motion();
       }
       const rightward = dx > 0;
       drag.direction = rightward === rtl ? 1 : -1;
@@ -586,7 +705,7 @@ export function useReaderInputs(options: InputOptions) {
         options.zone,
       );
       if (delta) turn(delta);
-      else toggle();
+      else options.toggle();
     },
   };
 }

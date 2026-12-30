@@ -261,8 +261,7 @@
 .profile-stack h3 {
   font-weight: 500;
 }
-.profile-stack button:disabled,
-.profile-choices button:disabled {
+.profile-stack button:not(.ps-choice):disabled {
   opacity: 0.55;
   cursor: default;
 }
@@ -289,12 +288,9 @@
   font: 400 14px/1.65 var(--font-ui);
   overflow-wrap: anywhere;
 }
-.profile-note-row {
-  border: 0;
-  background: transparent;
-  padding-inline: 0;
+.profile-note-row:nth-child(n + 9) {
   content-visibility: auto;
-  contain-intrinsic-block-size: auto 14rem;
+  contain-intrinsic-block-size: auto 160px;
 }
 .profile-inset .profile-note-match {
   background: transparent;
@@ -322,14 +318,22 @@
 .profile-field input::placeholder {
   color: var(--ink-muted);
 }
-.profile-choices,
+.profile-choices.ps-segment {
+  display: grid;
+  max-inline-size: 100%;
+}
+.profile-choices > .ps-choice {
+  font: 500 12px/1.4 var(--font-ui);
+  padding-inline: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .profile-colors {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
 }
-.profile-choices button,
 .profile-colors button {
   flex: 1;
   position: relative;
@@ -342,10 +346,6 @@
   overflow-wrap: anywhere;
   isolation: isolate;
 }
-.profile-heading .profile-choices button {
-  flex: 0 0 auto;
-}
-.profile-choices button::before,
 .profile-colors button::before {
   content: "";
   position: absolute;
@@ -354,16 +354,13 @@
   border-radius: var(--ps-radius-control);
 }
 @media (hover: hover) and (pointer: fine) {
-  .profile-choices button:hover::before,
   .profile-colors button:hover::before {
     background: var(--bg-whisper);
   }
 }
-.profile-choices button[aria-pressed="true"],
 .profile-colors button[aria-pressed="true"] {
   color: var(--ink-primary);
 }
-.profile-choices button[aria-pressed="true"]::before,
 .profile-colors button[aria-pressed="true"]::before {
   background-color: var(--bg-whisper);
   border: 1px solid var(--border-control);
@@ -419,19 +416,6 @@
 .profile-current {
   font-variant-numeric: tabular-nums;
   font-size: 12.5px;
-}
-:is(.profile-heading, .profile-period) .profile-choices button::before {
-  inset: auto 7px 5px;
-  background: transparent;
-  border: 0;
-}
-:is(.profile-heading, .profile-period) .profile-choices button[aria-pressed="true"]::before {
-  border-bottom: 2px solid var(--accent-vermilion-ink);
-}
-@media (hover: hover) and (pointer: fine) {
-  :is(.profile-heading, .profile-period) .profile-choices button:hover::before {
-    border-bottom: 2px solid var(--accent-vermilion-ink);
-  }
 }
 .profile-metrics {
   display: grid;

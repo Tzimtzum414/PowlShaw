@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 mod progress;
 pub use progress::*;
@@ -48,7 +49,7 @@ impl DenialWriter {
     pub fn record_taken_down(&self, reference: &str) -> Result<()> {
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.execute_batch(BUSY_TIMEOUT)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         write_denial(&db, &self.scope, reference, None, "taken_down")
     }
 }
@@ -112,7 +113,7 @@ pub struct StagedBookRemoval {
     pub mode: RemoveMode,
 }
 
-const BUSY_TIMEOUT: &str = "PRAGMA busy_timeout = 8000";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(8);
 const SQLITE_BUSY_SNAPSHOT: i32 = 517;
 
 /// Cleanup committed, but the WAL still needs a truncating checkpoint.
@@ -152,7 +153,7 @@ pub fn normalize_legacy_reading_refs(db: &Connection) -> Result<()> {
 pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
     let personal = scope == "device";
     ensure!(personal || scope.strip_prefix("acct:").is_some_and(safe_key));
-    db.execute_batch(BUSY_TIMEOUT)?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
     ensure!(rusqlite::version_number() >= 3045000);
     ensure!(
         db.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| r
@@ -217,7 +218,17 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
         )?;
     }
     normalize_legacy_reading_refs(&tx)?;
+    // Replay the idempotent indexes on every V3 open, including existing libraries.
     tx.execute_batch(include_str!("v3.sql"))?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_fts_index') WHERE name='next_paragraph')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "ALTER TABLE pending_fts_index ADD COLUMN next_paragraph INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     for column in [
         "kind TEXT",
         "target_chapter INTEGER",
@@ -301,6 +312,63 @@ pub fn index_chapter(db: &Connection, id: &str, ordinal: usize, text: &[String])
     clear_chapter_index(db, id, ordinal)?;
     index_chapter_fresh(db, id, ordinal, text)
 }
+
+pub const MAX_PARAGRAPHS: usize = 180;
+const MAX_CHAPTERS: usize = 4;
+const MAX_WRITE_TIME: Duration = Duration::from_millis(6);
+
+#[derive(PartialEq)]
+struct FtsJob {
+    book: String,
+    ordinal: usize,
+    paragraph: usize,
+    eligible: bool,
+}
+
+struct FtsChapter {
+    ordinal: usize,
+    kind: String,
+    raw: Vec<u8>,
+    lines: Vec<String>,
+}
+
+const FTS_CHAPTERS: &str = "SELECT ordinal,kind,CAST(paragraphs_json AS BLOB) FROM spine_items
+     WHERE book_id=?1 AND ordinal>=?2 AND paragraphs_json IS NOT NULL ORDER BY ordinal LIMIT ?3";
+
+impl FtsJob {
+    fn head(db: &Connection) -> Result<Option<Self>> {
+        Ok(db.prepare_cached(
+            "SELECT q.book_id,q.next_ordinal,q.next_paragraph,
+             EXISTS(SELECT 1 FROM local_books b WHERE b.id=q.book_id AND b.status!='taken_down'
+               AND NOT EXISTS(SELECT 1 FROM pending_book_purges WHERE book_id=b.id)
+               AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id AND d.reason='taken_down'))
+             FROM pending_fts_index q ORDER BY q.queued_at LIMIT 1",
+        )?.query_row([], |r| Ok(Self {
+            book: r.get(0)?,
+            ordinal: r.get(1)?,
+            paragraph: r.get(2)?,
+            eligible: r.get(3)?,
+        })).optional()?)
+    }
+
+    fn chapters(&self, db: &Connection) -> Result<Vec<FtsChapter>> {
+        if !self.eligible {
+            return Ok(Vec::new());
+        }
+        let mut stmt = db.prepare_cached(FTS_CHAPTERS)?;
+        let rows = stmt.query_map(params![self.book, self.ordinal, MAX_CHAPTERS], |r| {
+            let raw: Vec<u8> = r.get(2)?;
+            Ok(FtsChapter {
+                ordinal: r.get(0)?,
+                kind: r.get(1)?,
+                lines: serde_json::from_slice(&raw).unwrap_or_default(),
+                raw,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
@@ -617,6 +685,15 @@ impl Partition {
     /// A worker may attach to an initialized partition without running
     /// migration or pending file cleanup on every network request.
     pub fn attach(dir: &Path, scope: &str) -> Result<Self> {
+        Self::attach_with_timeout(dir, scope, BUSY_TIMEOUT)
+    }
+
+    /// Queue workers yield to foreground writers even during connection setup.
+    pub fn attach_worker(dir: &Path, scope: &str) -> Result<Self> {
+        Self::attach_with_timeout(dir, scope, Duration::ZERO)
+    }
+
+    fn attach_with_timeout(dir: &Path, scope: &str, timeout: Duration) -> Result<Self> {
         use rusqlite::OpenFlags;
         let file = if scope == "device" {
             "library.sqlite"
@@ -627,7 +704,7 @@ impl Partition {
             dir.join(file),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        db.execute_batch(BUSY_TIMEOUT)?;
+        db.busy_timeout(timeout)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         configure_durability(&db, scope)?;
         ensure!(
@@ -657,7 +734,7 @@ impl Partition {
         } else {
             "account.sqlite"
         }))?;
-        db.execute_batch(BUSY_TIMEOUT)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         ensure!(
             version == 3
@@ -723,71 +800,123 @@ impl Partition {
     }
 
     pub fn drain_pending_fts_chunk(&mut self, max_paragraphs: usize) -> Result<(usize, bool)> {
+        let Some(job) = FtsJob::head(&self.db)? else {
+            return Ok((0, false));
+        };
+        // Finish the read and JSON decoding before reserving the WAL writer.
+        let chapters = job.chapters(&self.db)?;
+        self.write_fts_chunk(&job, &chapters, max_paragraphs, |start| start.elapsed())
+    }
+
+    fn write_fts_chunk(
+        &mut self,
+        job: &FtsJob,
+        chapters: &[FtsChapter],
+        max_paragraphs: usize,
+        mut elapsed: impl FnMut(Instant) -> Duration,
+    ) -> Result<(usize, bool)> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some((id, start)) = tx
-            .query_row(
-                "SELECT book_id,next_ordinal FROM pending_fts_index ORDER BY queued_at LIMIT 1",
-                [],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)),
-            )
-            .optional()?
-        else {
-            return Ok((0, false));
-        };
-        let eligible: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM local_books b WHERE b.id=?1 AND b.status!='taken_down'
-             AND NOT EXISTS(SELECT 1 FROM pending_book_purges WHERE book_id=b.id)
-             AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id AND d.reason='taken_down'))",
-            [&id],
-            |r| r.get(0),
-        )?;
+        let start = Instant::now();
+        // Recheck the priority winner, both offsets and any intervening purge or denial.
+        let current = FtsJob::head(&tx)?;
+        if current.as_ref() != Some(job) {
+            return Ok((0, current.is_some()));
+        }
+        let id = &job.book;
         let mut indexed = 0;
         let mut next = None;
-        if eligible {
-            let mut chapters = tx.prepare(
-                "SELECT ordinal,kind,paragraphs_json FROM spine_items
-                 WHERE book_id=?1 AND ordinal>=?2 AND paragraphs_json IS NOT NULL ORDER BY ordinal",
+        if job.eligible {
+            let limit = if max_paragraphs == 0 {
+                MAX_PARAGRAPHS
+            } else {
+                max_paragraphs.min(MAX_PARAGRAPHS)
+            };
+            let mut remaining = limit;
+            let mut source = tx.prepare_cached(FTS_CHAPTERS)?;
+            let mut rows = source.query(params![id, job.ordinal, MAX_CHAPTERS])?;
+            let mut clear = tx.prepare_cached(
+                "DELETE FROM chapter_fts WHERE rowid IN
+                 (SELECT id FROM chapter_fts_content WHERE c0=?1 AND c1=?2 LIMIT ?3)",
             )?;
-            let mut rows = chapters.query(params![id, start])?;
-            while let Some(row) = rows.next()? {
-                let ordinal: usize = row.get(0)?;
-                // Look ahead one row so an exact-size last chapter completes
-                // immediately and gaps in the spine do not skip any chapters.
-                if indexed >= max_paragraphs.max(64) {
-                    next = Some(ordinal);
+            let mut insert = tx.prepare_cached("INSERT INTO chapter_fts VALUES(?,?,?,?)")?;
+            let mut seek = job.ordinal;
+            'chapters: for (visited, chapter) in chapters.iter().enumerate() {
+                if visited > 0 && (remaining == 0 || elapsed(start) >= MAX_WRITE_TIME) {
                     break;
                 }
-                let lines = cached_paragraphs(row.get_ref(2)?, None);
-                if row.get_ref(1)?.as_str()? == "comic_page" {
-                    clear_chapter_index(&tx, &id, ordinal)?;
-                    // Enumerate first: captions must keep their spine locators.
-                    indexed += insert_paragraphs(
-                        &tx,
-                        &id,
-                        ordinal,
-                        lines
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, line)| !line.trim().is_empty()),
-                    )?;
-                } else {
-                    index_chapter(&tx, &id, ordinal, &lines)?;
-                    indexed += lines.len();
+                // A reimport may reuse the same queued_at and offsets. Compare the
+                // actual source, including invalid UTF-8, before using decoded data.
+                let ordinal = chapter.ordinal;
+                let Some(row) = rows.next()? else {
+                    return Ok((0, true));
+                };
+                if row.get::<_, usize>(0)? != ordinal
+                    || row.get_ref(1)?.as_str()? != chapter.kind
+                    || row.get_ref(2)? != rusqlite::types::ValueRef::Blob(&chapter.raw)
+                {
+                    return Ok((0, true));
                 }
+                let mut offset = if ordinal == job.ordinal {
+                    job.paragraph
+                } else {
+                    0
+                };
+                if offset == 0 {
+                    // Offset zero doubles as the clearing phase. Never clear again
+                    // after committing even one source slot in this chapter.
+                    loop {
+                        let batch = remaining.min(16);
+                        let deleted = clear.execute(params![id, ordinal, batch])?;
+                        remaining -= deleted;
+                        if remaining == 0 || (deleted > 0 && elapsed(start) >= MAX_WRITE_TIME) {
+                            next = Some((ordinal, 0));
+                            break 'chapters;
+                        }
+                        if deleted < batch {
+                            break;
+                        }
+                    }
+                }
+                let comic = chapter.kind == "comic_page";
+                while let Some(line) = chapter.lines.get(offset) {
+                    // Always make one unit of progress even on a slow first step.
+                    if remaining == 0 || (remaining < limit && elapsed(start) >= MAX_WRITE_TIME) {
+                        next = Some((ordinal, offset));
+                        break 'chapters;
+                    }
+                    if !comic || !line.trim().is_empty() {
+                        insert.execute(params![id, ordinal, offset, line])?;
+                        indexed += 1;
+                    }
+                    offset += 1;
+                    remaining -= 1;
+                }
+                seek = ordinal + 1;
+            }
+            if next.is_none() {
+                // Key-only lookahead retires an exact-boundary EOF without loading
+                // a fifth chapter and skips gaps or uncached spine items.
+                next = tx
+                    .prepare_cached(
+                        "SELECT ordinal FROM spine_items WHERE book_id=?1 AND ordinal>=?2
+                     AND paragraphs_json IS NOT NULL ORDER BY ordinal LIMIT 1",
+                    )?
+                    .query_row(params![id, seek], |r| Ok((r.get::<_, usize>(0)?, 0)))
+                    .optional()?;
             }
         }
-        if let Some(ordinal) = next {
+        if let Some((ordinal, paragraph)) = next {
             tx.execute(
-                "UPDATE pending_fts_index SET next_ordinal=?2 WHERE book_id=?1",
-                params![id, ordinal],
+                "UPDATE pending_fts_index SET next_ordinal=?2,next_paragraph=?3 WHERE book_id=?1",
+                params![id, ordinal, paragraph],
             )?;
         } else {
-            tx.execute("DELETE FROM pending_fts_index WHERE book_id=?", [&id])?;
+            tx.execute("DELETE FROM pending_fts_index WHERE book_id=?", [id])?;
         }
         tx.commit()?;
-        Ok((indexed, self.pending_fts_count()? > 0))
+        Ok((indexed, next.is_some() || self.pending_fts_count()? > 0))
     }
 
     pub fn search(&self, book: Option<&str>, term: &str) -> Result<Vec<SearchHit>> {
@@ -1566,6 +1695,172 @@ fn extract_snippet(body: &str, match_byte_idx: usize) -> String {
         .nth(34)
         .map_or(0, |(idx, _)| idx);
     body[start_byte..].chars().take(120).collect()
+}
+
+#[cfg(test)]
+mod fts_tests {
+    use super::*;
+
+    fn queued(dir: &Path) -> Result<Partition> {
+        let p = Partition::open(dir, "device")?;
+        p.db.execute_batch(
+            "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+             VALUES('b','local','b','Book','TXT',0)",
+        )?;
+        p.queue_deferred_fts("b")?;
+        Ok(p)
+    }
+
+    fn cursor(p: &Partition) -> Result<(usize, usize)> {
+        let job = FtsJob::head(&p.db)?.unwrap();
+        Ok((job.ordinal, job.paragraph))
+    }
+
+    fn step(p: &mut Partition, elapsed: Duration) -> Result<(usize, bool)> {
+        let job = FtsJob::head(&p.db)?.unwrap();
+        let chapters = job.chapters(&p.db)?;
+        p.write_fts_chunk(&job, &chapters, MAX_PARAGRAPHS, |_| elapsed)
+    }
+
+    #[test]
+    fn empty_and_malformed_chapters_charge_visits_and_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = queued(dir.path())?;
+        p.db.execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<349)
+             INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+             SELECT 'c'||n,'b',n*2,'chapter','c'||n,n,CASE n%2 WHEN 0 THEN '[]' ELSE '{' END FROM seq",
+        )?;
+        assert_eq!(step(&mut p, Duration::from_millis(5))?, (0, true));
+        assert_eq!(cursor(&p)?, (8, 0));
+        assert_eq!(step(&mut p, Duration::from_millis(6))?, (0, true));
+        assert_eq!(cursor(&p)?, (10, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_spine_resumes_after_clear_and_partial_comic_without_duplicates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = queued(dir.path())?;
+        let mut captions = vec!["caption"; 1200];
+        captions[0] = " ";
+        p.db.execute(
+            "INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+             VALUES('a','b',0,'chapter','a',1,?1),('c','b',9,'comic_page','c',2,?2)",
+            params![
+                serde_json::to_string(&vec!["first"; 179])?,
+                serde_json::to_string(&captions)?
+            ],
+        )?;
+        index_chapter(&p.db, "b", 0, &vec!["stale".into(); 32])?;
+        assert_eq!(step(&mut p, MAX_WRITE_TIME)?, (0, true));
+        assert_eq!(cursor(&p)?, (0, 0));
+        assert_eq!(p.search(None, "stale")?.len(), 16);
+        p.queue_deferred_fts("b")?;
+        assert_eq!(step(&mut p, Duration::ZERO)?, (164, true));
+        assert!(p.search(None, "stale")?.is_empty());
+        assert_eq!(step(&mut p, MAX_WRITE_TIME)?, (1, true));
+        assert_eq!(cursor(&p)?, (0, 165));
+        assert_eq!(step(&mut p, Duration::ZERO)?, (179, true));
+        assert_eq!(cursor(&p)?, (9, 166));
+        assert!(p.prioritize_fts_book("b")?);
+        drop(p);
+        let mut p = Partition::open(dir.path(), "device")?;
+        assert_eq!(cursor(&p)?, (9, 166));
+        assert_eq!(p.drain_pending_fts_chunk(1)?, (1, true));
+        assert_eq!(cursor(&p)?, (9, 167));
+        while step(&mut p, Duration::ZERO)?.1 {}
+        let hits: (usize, usize, usize, usize) = p.db.query_row(
+            "SELECT count(*),count(DISTINCT paragraph),min(paragraph),max(paragraph)
+             FROM chapter_fts WHERE ordinal=9",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(hits, (1199, 1199, 1, 1199));
+        p.queue_deferred_fts("b")?;
+        assert_eq!(cursor(&p)?, (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn same_cursor_reimport_and_intervening_purge_discard_prepared_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = queued(dir.path())?;
+        p.db.execute_batch(
+            r#"INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+               VALUES('a','b',0,'chapter','a',1,'["old"]')"#,
+        )?;
+        let job = FtsJob::head(&p.db)?.unwrap();
+        let chapters = job.chapters(&p.db)?;
+        let other = Partition::attach(dir.path(), "device")?;
+        other
+            .db
+            .execute_batch(r#"UPDATE spine_items SET paragraphs_json='["new"]'"#)?;
+        other.queue_deferred_fts("b")?;
+        assert_eq!(
+            p.write_fts_chunk(&job, &chapters, 180, |_| Duration::ZERO)?,
+            (0, true)
+        );
+        let chapters = job.chapters(&p.db)?;
+        other
+            .db
+            .execute_batch("INSERT INTO pending_book_purges VALUES('b','remove_entry',1)")?;
+        assert_eq!(
+            p.write_fts_chunk(&job, &chapters, 180, |_| Duration::ZERO)?,
+            (0, true)
+        );
+        assert_eq!(p.drain_pending_fts_chunk(180)?, (0, false));
+        assert_eq!(
+            p.db.query_row("SELECT count(*) FROM chapter_fts", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_v3_upgrades_indexes_and_cursor_once_on_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = queued(dir.path())?;
+        p.db.execute_batch(
+            "DROP INDEX spine_completion_lookup;
+             DROP INDEX bookmarks_in_order;
+             ALTER TABLE pending_fts_index DROP COLUMN next_paragraph;
+             UPDATE pending_fts_index SET next_ordinal=7",
+        )?;
+        drop(p);
+        let p = Partition::open(dir.path(), "device")?;
+        assert_eq!(cursor(&p)?, (7, 0));
+        p.db.execute_batch("UPDATE pending_fts_index SET next_paragraph=77")?;
+        let version: i64 =
+            p.db.pragma_query_value(None, "schema_version", |r| r.get(0))?;
+        drop(p);
+        let p = Partition::open(dir.path(), "device")?;
+        assert_eq!(cursor(&p)?, (7, 77));
+        for (pragma, value) in [("schema_version", version), ("user_version", 3)] {
+            assert_eq!(
+                p.db.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?,
+                value
+            );
+        }
+        for (name, query) in [
+            (
+                "spine_completion_lookup",
+                "SELECT 1 FROM spine_items WHERE book_id='b' AND coalesce(stable_chapter_key,href)='key'",
+            ),
+            (
+                "bookmarks_in_order",
+                "SELECT id FROM bookmarks WHERE book_id='b' ORDER BY chapter_index,created_at,id",
+            ),
+        ] {
+            let plan: String =
+                p.db.query_row(&format!("EXPLAIN QUERY PLAN {query}"), [], |r| r.get(3))?;
+            assert!(plan.contains(name), "{plan}");
+        }
+        p.queue_deferred_fts("b")?;
+        assert_eq!(cursor(&p)?, (0, 0));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

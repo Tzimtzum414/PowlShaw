@@ -16,8 +16,8 @@ import { isProgressPercent, useBackHandler } from "@/ports/client-port";
 import type { CircleFeedEntry, CoReadingBookSummary as CircleBook } from "@/ports/types";
 import type { ExcerptSourceAccess } from "@/reader/ExcerptAndLightbox";
 import type { CoReadingViewProps } from "./CoReadingView";
-import { shelfBookFor, useReadingAction } from "./CoReadingBook";
-import { wishOnSelection } from "./CoReadingLobby";
+import { useReadingAction } from "./CoReadingBook";
+import { useShelfLookup, wishOnSelection } from "./CoReadingLobby";
 import { CoReadingDetailDrawer, circleChapterIndex } from "./CoReadingDetailDrawer";
 import { bookAuthor } from "./CircleComposers";
 import {
@@ -121,12 +121,14 @@ function circleCatalog(
 
 type BookLinks = {
   match: ReturnType<typeof circleCatalog>["match"];
+  shelfFor: ReturnType<typeof useShelfLookup>;
   open: (book: CircleBook) => void;
 };
 
 type BookLinkProps = {
   view: CoReadingViewProps;
   chapterIndex?: number | undefined;
+  shelfFor: BookLinks["shelfFor"];
   open: BookLinks["open"];
   children: ReactNode;
 };
@@ -136,8 +138,8 @@ function BookReferenceLink({ book, ...props }: BookLinkProps & { book: CircleBoo
   return <BookLink key={book.id} book={book} {...props} />;
 }
 
-function BookLink({ book, view, open, children }: BookLinkProps & { book: CircleBook }) {
-  const shelf = shelfBookFor(book, view.shelfBooks);
+function BookLink({ book, view, open, children, shelfFor }: BookLinkProps & { book: CircleBook }) {
+  const shelf = shelfFor(book);
   const action = useReadingAction(book, view, shelf);
   const prompt = action.ready ? null : action.labelFor();
   return (
@@ -183,6 +185,7 @@ export function CircleFeedView({
   failed: boolean;
 }) {
   const { lobbyBooks, shelfBooks } = view;
+  const shelfFor = useShelfLookup(shelfBooks);
   const strip = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const node = strip.current;
@@ -202,11 +205,17 @@ export function CircleFeedView({
     if (!current) setBookId(null);
   }, [current]);
   const open: BookLinks["open"] = (book) => setBookId(book.id);
-  const circleFeed = view.circleFeed.filter(
-    (entry) => !entry.coReadingSlug || !withdrawn.has(entry.coReadingSlug),
+  const circleFeed = useMemo(
+    () =>
+      view.circleFeed.filter(
+        (entry) => !entry.coReadingSlug || !withdrawn.has(entry.coReadingSlug),
+      ),
+    [view.circleFeed, withdrawn],
   );
-  const entries =
-    filter === "all" ? circleFeed : circleFeed.filter((entry) => entry.kind === filter);
+  const entries = useMemo(
+    () => (filter === "all" ? circleFeed : circleFeed.filter((entry) => entry.kind === filter)),
+    [filter, circleFeed],
+  );
   return (
     <div className="mx-auto flex w-full min-w-0 max-w-[740px] flex-col">
       <div className="mb-3 flex min-w-0 items-center gap-2 border-b border-[var(--border-hair)] pb-1">
@@ -214,18 +223,14 @@ export function CircleFeedView({
           ref={strip}
           role="group"
           aria-label="筛选动态"
-          className="ps-no-scrollbar flex min-w-0 flex-1 gap-1 overflow-x-auto whitespace-nowrap sm:gap-2"
+          data-local
+          className="ps-segment ps-no-scrollbar me-auto min-w-0 overflow-x-auto whitespace-nowrap"
         >
           {filters.map(([key, label]) => (
             <button
               type="button"
               key={key}
-              className={
-                "ps-ui-label inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-[5px]! border-0 px-2 text-[13px] whitespace-nowrap sm:px-3 " +
-                (filter === key
-                  ? "bg-[var(--bg-whisper)] text-[var(--ink-primary)] underline decoration-[var(--accent-vermilion)] decoration-2 underline-offset-4"
-                  : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]")
-              }
+              className="ps-choice shrink-0 px-2 sm:px-3"
               aria-pressed={filter === key}
               onClick={() => onFilter(key)}
             >
@@ -237,14 +242,14 @@ export function CircleFeedView({
           type="button"
           aria-haspopup="dialog"
           aria-label="发布"
-          className={control + " rounded-[5px]!"}
+          className={control.replace("rounded-[2px]", "rounded-[5px]")}
           onClick={() => onCompose("choose")}
         >
           <Icon name="plus" size={16} />
           发布
         </button>
       </div>
-      <div key={filter} className="ps-tab-fade flex min-w-0 flex-col gap-3">
+      <div className="ps-tab-fade flex min-w-0 flex-col gap-3">
         {!circleFeed.length && loading && <LoadingPlate>正在加载书友圈…</LoadingPlate>}
         {!entries.length &&
           ((!loading && !failed) || circleFeed.length > 0) &&
@@ -278,7 +283,15 @@ export function CircleFeedView({
             />
           ))}
         {entries.map((entry) => (
-          <FeedCard key={entry.id} entry={entry} match={match} open={open} view={view} />
+          <FeedCard
+            key={entry.id}
+            entry={entry}
+            filter={filter}
+            match={match}
+            shelfFor={shelfFor}
+            open={open}
+            view={view}
+          />
         ))}
         <OlderEntries hasMore={view.circleHasMore} onLoad={view.onLoadOlderCircle} />
       </div>
@@ -296,15 +309,22 @@ export function CircleFeedView({
 
 function FeedCard({
   entry,
+  filter,
   match,
+  shelfFor,
   open,
   view,
 }: BookLinks & {
   entry: CircleFeedEntry & Partial<Omit<ExcerptSourceAccess, "visibility">>;
+  filter: CircleFilter;
   view: CoReadingViewProps;
 }) {
   const { isLoggedIn, onSavePng, onSharePng, onCopyPng } = view;
-  const [layer, setLayer] = useState<"reply" | "image" | null>(null);
+  const [activeLayer, setLayer] = useState<{
+    filter: CircleFilter;
+    kind: "reply" | "image";
+  } | null>(null);
+  const layer = activeLayer?.filter === filter ? activeLayer.kind : null;
   const close = () => setLayer(null);
   useBackHandler(layer !== null, close);
   const reaction = usePendingAction();
@@ -332,14 +352,7 @@ function FeedCard({
   // Only the live, account-scoped feed authorizes the quote. Catalog matches
   // are for navigation and revocation checks, never for filling hidden fields.
   const visibility = entry.visibility ?? (bubble ? "circle" : "unknown");
-  const shelfBook =
-    bubble && book
-      ? view.shelfBooks.find(
-          (item) =>
-            item.origin === "coreading" &&
-            (item.coReadingBookId === book.id || item.coReadingSlug === book.slug),
-        )
-      : undefined;
+  const shelfBook = bubble && book ? shelfFor(book, "excerpt") : undefined;
   const canExcerpt =
     isLoggedIn &&
     (visibility === "public" || visibility === "circle") &&
@@ -350,7 +363,7 @@ function FeedCard({
     (bubble ? !!entry.coReadingSlug && !!book : entry.kind === "local_excerpt") &&
     entry.available !== false &&
     !entry.revoked;
-  if (layer === "image" && !canExcerpt) setLayer(null);
+  if (activeLayer && (!layer || (layer === "image" && !canExcerpt))) setLayer(null);
   const chapterIndex = circleChapterIndex(entry);
   const metadata = [
     entry.bookTitle && `《${entry.bookTitle}》`,
@@ -370,7 +383,13 @@ function FeedCard({
       )}
       {metadata && (
         <div className="ps-ui-label mt-1.5 mb-3 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
-          <BookReferenceLink book={book} view={view} chapterIndex={chapterIndex} open={open}>
+          <BookReferenceLink
+            book={book}
+            view={view}
+            shelfFor={shelfFor}
+            chapterIndex={chapterIndex}
+            open={open}
+          >
             {metadata}
           </BookReferenceLink>
         </div>
@@ -401,7 +420,7 @@ function FeedCard({
                 {String(i + 1).padStart(2, "0")}
               </span>
               <div className="flex min-h-11 min-w-0 flex-1 items-center">
-                <BookReferenceLink book={match(item)} view={view} open={open}>
+                <BookReferenceLink book={match(item)} view={view} shelfFor={shelfFor} open={open}>
                   <span className="ps-display-title text-[16px]">{item.title}</span>
                   <span className="ps-marginalia ml-2 text-[13px] text-[var(--ink-secondary)]">
                     {item.author}
@@ -460,13 +479,17 @@ function FeedCard({
           type="button"
           className={control}
           aria-label={`回复，${entry.replyCount} 条`}
-          onClick={() => setLayer("reply")}
+          onClick={() => setLayer({ filter, kind: "reply" })}
         >
           <Icon name="message-circle" size={16} />
           {entry.replyCount}
         </button>
         {canExcerpt && (
-          <button type="button" className={control + " ml-auto"} onClick={() => setLayer("image")}>
+          <button
+            type="button"
+            className={control + " ml-auto"}
+            onClick={() => setLayer({ filter, kind: "image" })}
+          >
             <Icon name="image" size={16} />
             书摘图
           </button>

@@ -51,9 +51,22 @@ const SANITIZE_OPTIONS: sanitizeHtml.IOptions = {
   },
 };
 
-const SUMMARY_MD = "破晓站点与客户端近期更新日志（截至 v3.5.1）";
+const SUMMARY_MD = "破晓站点与客户端近期更新日志（截至 v3.6.0）";
 
-const DETAIL_HTML = `<h3>v3.5.1（2026-12-30）</h3>
+const DETAIL_HTML = `<h3>v3.6.0（2026-12-30）</h3>
+<ul>
+<li><strong>选中的设置更醒目</strong>。切换日夜模式、翻页方式或书摘样式时，选中的一项会轻轻浮起，底部的红线也去掉了。</li>
+<li><strong>重复的字体只留一份</strong>。再次导入同一份字体时，即使改过文件名，也会跳过并提示数量。以前重复导入的字体会自动整理，正在用的字体和单本书的设置都会保留。</li>
+<li><strong>移除字体时可以选范围</strong>。可以只移除当前用的粗细，也可以移除整组字体。只有一种时，确认一次就好。移除字体、书籍等操作都在应用里确认，修复了安卓手机上确认时容易卡住的问题。</li>
+<li><strong>同一种字体放在一起</strong>。华康宋体等字体的细体、中等和粗体现在排在同一组。粗细相同的不同版本也能分开选。</li>
+<li><strong>白天和夜间的底色更柔和</strong>。白天的页面少了些黄，阅读时的浅棕和冷白也更柔和。几种相近的纸色更容易分清，夜间仍可选纯黑。</li>
+<li><strong>云盘同步不打断阅读</strong>。点「收起至后台」后，同步会继续，进度窗口不会反复弹出。点「我的」旁的小点就能再看进度。读书时，同步完成不再弹窗，只有出错或需要你选择时才在页顶提醒。</li>
+<li><strong>「发起共读」更简洁</strong>。去掉了文字旁的书本图标，保留了红色角标，按钮仍然方便点按。</li>
+<li><strong>切换页面更顺畅</strong>。在「书架」「共读」「破晓」「我的」之间切换、滑动列表或打开侧栏时，减少了卡顿和页面晃动。</li>
+<li><strong>打开书和换章时画面更稳</strong>。减少了打开书时先闪到第一页、切换章节时文字跳动的问题，连续翻页也更顺畅。</li>
+<li><strong>一眼找到上次读到的那一行</strong>。页面停稳后，页边会出现一道短红线，上次读到的句子会轻轻亮起。已有底色的句子改用下划线提醒。点一下、滑动或翻页，提示就会消失。</li>
+</ul>
+<h3>v3.5.1（2026-12-30）</h3>
 <ul>
 <li><strong>中国大陆代理与 VPN 环境下云同步全面修复</strong>：开启 <code>reqwest</code> 系统代理与 HTTP/2 能力，五端（Windows WinINET 注册表解析、macOS <code>scutil</code>、Linux 环境变量 / GNOME、Android <code>ConnectivityManager</code> 实时回调、iOS <code>CFNetwork</code> / <code>NWPathMonitor</code>）原生读取系统代理、VPN 与计费状态；SOCKS5 自动升级为 <code>socks5h</code> 远程 DNS 解析防域名污染；破晓主站默认启用智能分流（直连优先，连接或 DNS 受阻时仅对发包前/幂等请求自动经代理回退）；恢复合理连接与传输超时，并修复应用更新器在代理下被 <code>PublicDns</code> 拒绝本机代理的问题。</li>
 <li><strong>Google Drive / OneDrive 全链路可用与三段式诊断</strong>：OneDrive 补齐现代个人版 <code>*.microsoftpersonalcontent.com</code> 与 <code>*.svc.ms</code> 签名下载域名白名单及目录列表缓存；云同步设置新增「自动检测本机代理」（一键探测 Clash / v2rayN / sing-box / Surge 等本机回环端口）与「三段式网络诊断」（本机代理/VPN、破晓主站中继、云盘文件接口）；Google Drive 与 OneDrive 授权回调页支持自动跳回、显式按钮与复制链接手动粘贴兜底，OneDrive 额外支持在服务端未配置默认应用时直接填写自定义 Microsoft 应用编号（PKCE 直连）。</li>

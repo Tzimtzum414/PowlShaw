@@ -110,7 +110,7 @@ try {
       assert.equal((await navStyle())[1], "blur(14px)");
       await toggle.click();
       await page.locator("html[data-mist=off]").waitFor();
-      assert.deepEqual(await navStyle(), ["rgb(23, 23, 26)", "none"]);
+      assert.deepEqual(await navStyle(), ["rgb(22, 22, 24)", "none"]);
       const off = await sample.screenshot({
         animations: "disabled",
         path: join(tmpdir(), "ps2e-mist-off.png"),
@@ -167,9 +167,9 @@ try {
     if (width !== 360) await button("浅米").click();
     if (width === 1280) {
       for (const [name, rgb] of [
-        ["暖白", "rgb(253, 249, 242)"],
-        ["浅米", "rgb(251, 243, 231)"],
-        ["浅棕", "rgb(244, 231, 219)"],
+        ["暖白", "rgb(250, 248, 244)"],
+        ["浅米", "rgb(242, 237, 228)"],
+        ["浅棕", "rgb(234, 224, 209)"],
       ]) {
         const paper = drawer.locator(".reader-paper").filter({ hasText: name });
         assert.equal(await paper.evaluate((el) => getComputedStyle(el).backgroundColor), rgb);

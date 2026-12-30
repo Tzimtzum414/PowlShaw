@@ -71,23 +71,59 @@
   text-indent: 0;
 }
 
-/* 打开书时轻轻标出上次读到的那句，随后退去 */
+/* Keep the text fragments inert while the reader measures and restores position. */
 .reader-cue {
-  border-radius: var(--ps-radius-control);
-  animation: reader-cue 2.6s ease-out both;
+  --cue-wash: color-mix(
+    in oklab,
+    var(--accent-vermilion) var(--reader-resume-strength, 6%),
+    var(--bg-sheet)
+  );
+  --cue-ink: var(--accent-vermilion-ink);
+  --cue-halo: color-mix(in oklab, var(--cue-ink) 22%, transparent);
+  --cue-shadow: none;
 }
-/* A filled mark already supplies the background. A second tint loses contrast in extra dim. */
+
+/* A filled mark keeps its original band. Draw along its reading edge instead. */
 .reader-mark[data-style="fill"] .reader-cue {
-  animation: none;
+  --cue-wash: transparent;
+  --cue-shadow: 0 1.5px 0 var(--cue-ink), 0 2px 3px -1px var(--cue-halo);
 }
+.reader-canvas[data-cue-axis="vertical"] .reader-mark[data-style="fill"] .reader-cue {
+  --cue-shadow: -1.5px 0 0 var(--cue-ink), -2px 0 3px -1px var(--cue-halo);
+}
+
+/* Only the live track has this direct path. Turn sheets must never replay the cue. */
+.reader-canvas:not([data-placed="false"])
+  > .reader-frame
+  > .reader-measure
+  > .reader-track[data-cue-ready="line"]:not([data-turning])
+  .reader-cue:not(.reader-turn-sheet *) {
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  border-radius: 4px;
+  background-color: var(--cue-wash);
+  box-shadow: var(--cue-shadow);
+
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    animation: reader-cue 2900ms ease-in-out both;
+  }
+  @media (forced-colors: active) {
+    background-color: transparent;
+    box-shadow: none;
+    text-decoration: underline solid currentColor;
+  }
+}
+
 @keyframes reader-cue {
   0%,
-  45% {
-    color: var(--ink-primary);
-    background-color: color-mix(in oklab, var(--accent-vermilion) 14%, transparent);
-  }
   100% {
     background-color: transparent;
+    box-shadow: none;
+  }
+  16%,
+  68% {
+    background-color: var(--cue-wash);
+    box-shadow: var(--cue-shadow);
   }
 }
 
@@ -247,10 +283,5 @@
 @media (prefers-reduced-motion: no-preference) {
   .reader-canvas[data-gesture-hint]::after {
     transition: opacity 160ms ease-out;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .reader-cue {
-    animation: none;
   }
 }

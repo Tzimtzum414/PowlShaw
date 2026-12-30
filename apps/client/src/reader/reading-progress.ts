@@ -7,9 +7,13 @@ import {
 } from "@powlshaw/reader-core";
 import type { ReaderChapter, ReadingProgress } from "@/ports/types";
 import type { ReaderPosition } from "./readerAnchor";
+import { paragraphMap } from "./mark-ranges";
 
 export function readingPoint(chapter: ReaderChapter, position?: Partial<ReaderPosition>) {
-  const para = chapter.paragraphs.find((p) => p.index === position?.paragraphIndex);
+  const index = position?.paragraphIndex;
+  if (index === undefined) return {};
+  const direct = chapter.paragraphs[index];
+  const para = direct?.index === index ? direct : paragraphMap(chapter.paragraphs).get(index);
   if (!para) return {};
   return {
     paragraphIndex: para.index,

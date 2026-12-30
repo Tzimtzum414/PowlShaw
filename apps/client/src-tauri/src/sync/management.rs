@@ -28,6 +28,8 @@ struct Job {
     committing: bool,
     partial: bool,
     requested: bool,
+    sealed: bool,
+    sink: Arc<ProgressSink>,
 }
 static JOBS: Mutex<std::collections::VecDeque<Job>> = Mutex::new(std::collections::VecDeque::new());
 static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -55,6 +57,13 @@ const HISTORY_KEY: &str = "byos_sync_history";
 const AUDIT_KEY: &str = "byos_last_audit";
 const HISTORY_LIMIT: usize = 30;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+
+// Serialize a job's outgoing packets, including phase edges and the final
+// packet. Never hold JOBS while calling the WebView.
+struct ProgressSink {
+    throttle: Mutex<ProgressThrottle>,
+    emit: Box<dyn Fn(&V) + Send + Sync>,
+}
 
 type TerminalEmitter = Box<dyn FnOnce(V) + Send>;
 pub struct ActiveSyncGuard {
@@ -100,18 +109,46 @@ impl ActiveSyncGuard {
             }
             task()
         });
+        let result = self.seal(result);
         self.finish(&result);
+        result
+    }
+    fn seal(&self, result: Result<V>) -> Result<V> {
+        let mut jobs = recover_lock(&JOBS);
+        let Some(job) = jobs.iter_mut().find(|j| j.id == self.id) else {
+            return result;
+        };
+        job.sealed = true;
+        // Completed delete receipts carry per-item outcomes which must not be
+        // discarded. The app lock always takes precedence over a stop.
+        if job.requested
+            && !job.committing
+            && !result.as_ref().is_ok_and(|v| v["results"].is_array())
+            && !result
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::privacy::Locked>())
+        {
+            return Err(SyncCancelled.into());
+        }
         result
     }
     fn finish(&mut self, result: &Result<V>) {
         let Some(emit) = self.terminal.take() else {
             return;
         };
+        let Some(sink) = sink_for(&self.control) else {
+            return;
+        };
+        let _order = recover_lock(&sink.throttle);
         let mut jobs = recover_lock(&JOBS);
         let Some(job) = jobs.iter_mut().find(|j| j.id == self.id) else {
             return;
         };
-        let cancelled = job.requested || result.as_ref().is_err_and(|e| e.is::<SyncCancelled>());
+        job.sealed = true;
+        let cancelled = result
+            .as_ref()
+            .is_err_and(|e| e.chain().any(|cause| cause.is::<SyncCancelled>()))
+            || (job.requested && result.is_ok());
         let (phase, message) = match result {
             _ if cancelled => (SyncPhase::Cancelled, "已取消同步".into()),
             Err(e) => (SyncPhase::Failed, sanitize_error_summary(e)),
@@ -160,7 +197,9 @@ impl ActiveSyncGuard {
 impl Drop for ActiveSyncGuard {
     fn drop(&mut self) {
         if self.terminal.is_some() {
-            self.finish(&Err(anyhow::anyhow!("任务意外中止")));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.finish(&Err(anyhow::anyhow!("任务意外中止")));
+            }));
         }
         recover_lock(&JOBS).retain(|j| j.id != self.id);
     }
@@ -194,35 +233,60 @@ pub fn active_control() -> Option<SyncControl> {
     ps_sync_byos::current_active_control()
         .or_else(|| recover_lock(&JOBS).front().map(|j| j.control.clone()))
 }
-pub fn started() -> Result<()> {
-    if let Some(control) = ps_sync_byos::current_active_control() {
-        if let Some(job) = recover_lock(&JOBS)
-            .iter_mut()
-            .find(|j| Arc::ptr_eq(&j.control.cancel, &control.cancel))
-        {
-            job.queued = false;
-            job.snapshot["queued"] = json!(false);
-            touch(&mut job.snapshot);
-        }
-        control.check_cancelled()?;
+fn sink_for(control: &SyncControl) -> Option<Arc<ProgressSink>> {
+    recover_lock(&JOBS)
+        .iter()
+        .find(|job| Arc::ptr_eq(&job.control.cancel, &control.cancel))
+        .map(|job| job.sink.clone())
+}
+
+fn progress_edge(partial: Option<bool>) -> Result<()> {
+    let Some(control) = ps_sync_byos::current_active_control() else {
+        return Ok(());
+    };
+    let Some(sink) = sink_for(&control) else {
+        return control.check_cancelled();
+    };
+    let mut throttle = recover_lock(&sink.throttle);
+    let mut jobs = recover_lock(&JOBS);
+    control.check_cancelled()?;
+    let Some(job) = jobs
+        .iter_mut()
+        .find(|job| Arc::ptr_eq(&job.control.cancel, &control.cancel))
+    else {
+        return Ok(());
+    };
+    if job.sealed || is_terminal(job.phase) {
+        return Ok(());
     }
+    if let Some(partial) = partial {
+        job.partial |= partial;
+        if job.committing {
+            return Ok(());
+        }
+        job.committing = true;
+        job.snapshot["cancellable"] = json!(false);
+    } else {
+        if !job.queued {
+            return Ok(());
+        }
+        job.queued = false;
+        job.snapshot["queued"] = json!(false);
+    }
+    touch(&mut job.snapshot);
+    throttle.last_phase = Some(job.phase);
+    throttle.last_emit = Some(Instant::now());
+    let event = job.snapshot.clone();
+    drop(jobs);
+    (sink.emit)(&event);
     Ok(())
 }
+
+pub fn started() -> Result<()> {
+    progress_edge(None)
+}
 pub fn committing(partial: bool) -> Result<()> {
-    if let Some(control) = ps_sync_byos::current_active_control() {
-        let mut jobs = recover_lock(&JOBS);
-        control.check_cancelled()?;
-        if let Some(job) = jobs
-            .iter_mut()
-            .find(|j| Arc::ptr_eq(&j.control.cancel, &control.cancel))
-        {
-            job.committing = true;
-            job.partial = partial;
-            job.snapshot["cancellable"] = json!(false);
-            touch(&mut job.snapshot);
-        }
-    }
-    Ok(())
+    progress_edge(Some(partial))
 }
 
 pub(super) fn sync_progress(phase: SyncPhase, message: &str) -> SyncProgressUpdate {
@@ -265,24 +329,28 @@ fn begin_sync_with_emitter(
 ) -> (ActiveSyncGuard, SyncControl) {
     let job_id = id();
     let key = job_id.clone();
-    let throttle = Mutex::new(ProgressThrottle::default());
+    let sink = Arc::new(ProgressSink {
+        throttle: Mutex::default(),
+        emit: Box::new(emit),
+    });
+    let sender = sink.clone();
     let control = SyncControl {
         cancel: Arc::new(AtomicBool::new(false)),
         progress: Some(Arc::new(move |update| {
-            let mut throttle = recover_lock(&throttle);
+            let mut throttle = recover_lock(&sender.throttle);
             let mut jobs = recover_lock(&JOBS);
             let Some(job) = jobs.iter_mut().find(|j| j.id == key) else {
                 return;
             };
-            if is_terminal(job.phase) {
+            if job.sealed || is_terminal(job.phase) || is_terminal(update.phase) {
                 return;
             }
             job.phase = update.phase;
             job.snapshot = snapshot(job, &update);
-            let event = job.snapshot.clone();
-            drop(jobs);
             if should_emit(&mut throttle, &update) {
-                emit(&event);
+                let event = job.snapshot.clone();
+                drop(jobs);
+                (sender.emit)(&event);
             }
         })),
     };
@@ -295,6 +363,8 @@ fn begin_sync_with_emitter(
         committing: false,
         partial: false,
         requested: false,
+        sealed: false,
+        sink,
     };
     job.snapshot = snapshot(&job, &sync_progress(SyncPhase::Preparing, "正在准备同步"));
     recover_lock(&JOBS).push_back(job);
@@ -311,7 +381,7 @@ pub fn cancel_job(id: Option<&str>) -> Result<V> {
     let mut jobs = recover_lock(&JOBS);
     let state = match jobs.iter_mut().find(|j| id.is_none_or(|id| j.id == id)) {
         None => "already_finished",
-        Some(j) if is_terminal(j.phase) => "already_finished",
+        Some(j) if j.sealed || is_terminal(j.phase) => "already_finished",
         Some(j) if j.committing => "committing",
         Some(j) => {
             j.requested = true;
@@ -829,7 +899,21 @@ pub fn clear_history(p: &ps_db::Partition, a: &V) -> Result<V> {
     tx.commit()?;
     list_history(p)
 }
-pub fn append_history(p: &ps_db::Partition, entry: SyncHistoryEntry) -> Result<()> {
+pub fn append_history(p: &ps_db::Partition, mut entry: SyncHistoryEntry) -> Result<()> {
+    // Failure history is written before the worker returns to ActiveSyncGuard.
+    // Decide the race against cancel here, before any SQLite wait.
+    if matches!(entry.outcome.as_str(), "error" | "cancelled")
+        && let Some(control) = ps_sync_byos::current_active_control()
+        && let Some(job) = recover_lock(&JOBS)
+            .iter_mut()
+            .find(|job| Arc::ptr_eq(&job.control.cancel, &control.cancel))
+    {
+        job.sealed = true;
+        if job.requested {
+            entry.outcome = "cancelled".into();
+            entry.error_summary = Some("已取消同步".into());
+        }
+    }
     let tx = p.db.unchecked_transaction()?;
     let existing = tx
         .query_row(
@@ -1340,6 +1424,80 @@ mod tests {
             assert_eq!(event["errorSummary"].is_string(), phase != "completed");
             assert_eq!(cancel_job(Some(&id))?["state"], "already_finished");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_stop_wins_in_flight_error_but_cannot_relabel_sealed_failure() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        for stopped in [true, false] {
+            let (_dir, p) = test_partition()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (mut job, _) = begin_sync_with_emitter(|_| {});
+            job.terminal = Some(Box::new(move |v| {
+                let _ = tx.send(v);
+            }));
+            let id = job.id.clone();
+            let error = job
+                .run(|| {
+                    started()?;
+                    if stopped {
+                        assert_eq!(cancel_job(Some(&id))?["state"], "accepted");
+                    }
+                    append_history(
+                        &p,
+                        SyncHistoryEntry {
+                            id: id.clone(),
+                            started_at: now(),
+                            finished_at: now(),
+                            trigger: "manual".into(),
+                            outcome: "error".into(),
+                            duration_ms: 0,
+                            uploaded_books: 0,
+                            downloaded_books: 0,
+                            bytes_transferred: 0,
+                            conflicts_count: 0,
+                            omitted_count: 0,
+                            error_summary: Some("timeout".into()),
+                        },
+                    )?;
+                    assert_eq!(cancel_job(Some(&id))?["state"], "already_finished");
+                    anyhow::bail!("timeout")
+                })
+                .unwrap_err();
+            assert_eq!(error.is::<SyncCancelled>(), stopped);
+            assert_eq!(
+                rx.try_recv()?["phase"],
+                if stopped { "cancelled" } else { "failed" }
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_edges_emit_once_even_within_the_same_interval() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_job, control) = begin_sync_with_emitter(move |v| tx.send(v.clone()).unwrap());
+        control.emit(sync_progress(SyncPhase::Preparing, "queued"));
+        ps_sync_byos::with_active_control(&control, || -> Result<()> {
+            started()?;
+            started()?;
+            committing(false)?;
+            committing(false)
+        })?;
+        let events = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["queued"], true);
+        assert_eq!(events[1]["queued"], false);
+        assert_eq!(events[1]["cancellable"], true);
+        assert_eq!(events[2]["cancellable"], false);
+        assert!(
+            events
+                .windows(2)
+                .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64())
+        );
         Ok(())
     }
 

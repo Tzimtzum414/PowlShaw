@@ -29,6 +29,7 @@ export interface CoReadingViewProps {
   readonly isLoading?: boolean;
   readonly isLoggedIn: boolean;
   readonly session?: UserSession | null;
+  readonly revocationGeneration?: number;
   readonly onCheckSession?: () => Promise<UserSession | null>;
   readonly isOffline: boolean;
   /** A scoped result supersedes the combined refresh error, including on initial load. */
@@ -97,6 +98,29 @@ const listReasons = {
   expired: "登录已过期",
 } as const;
 
+// Refresh can replace both arrays with equal records. Compare the immutable
+// data only on completion, including edits to nested replies and list items.
+function sameFeedData(previous: unknown, current: unknown): boolean {
+  if (previous === current) return true;
+  if (!previous || !current || typeof previous !== "object" || typeof current !== "object")
+    return false;
+  if (Array.isArray(previous)) {
+    return (
+      Array.isArray(current) &&
+      previous.length === current.length &&
+      previous.every((item, index) => sameFeedData(item, current[index]))
+    );
+  }
+  if (Array.isArray(current)) return false;
+  const before = previous as Record<string, unknown>;
+  const after = current as Record<string, unknown>;
+  const keys = Object.keys(before);
+  return (
+    keys.length === Object.keys(after).length &&
+    keys.every((key) => Object.hasOwn(after, key) && sameFeedData(before[key], after[key]))
+  );
+}
+
 function useLobbyRefresh({
   lobbyBooks,
   circleFeed,
@@ -105,13 +129,14 @@ function useLobbyRefresh({
 }: CoReadingViewProps) {
   const refresh = usePendingAction();
   const [message, setMessage] = useState("");
-  const before = useRef<string | null>(null);
+  const before = useRef<Pick<CoReadingViewProps, "lobbyBooks" | "circleFeed"> | null>(null);
   // Read committed lists, including updates batched with a slow request's resolution.
   useEffect(() => {
     if (refresh.pending || isLoading || before.current === null) return;
     if (!refresh.error) {
       setMessage(
-        JSON.stringify([lobbyBooks, circleFeed]) === before.current
+        sameFeedData(before.current.lobbyBooks, lobbyBooks) &&
+          sameFeedData(before.current.circleFeed, circleFeed)
           ? "当前已是最新"
           : "已同步最新内容",
       );
@@ -122,7 +147,7 @@ function useLobbyRefresh({
   function request() {
     if (refresh.pending || isLoading) return;
     setMessage("");
-    before.current = JSON.stringify([lobbyBooks, circleFeed]);
+    before.current = { lobbyBooks, circleFeed };
     void refresh.run(async () => {
       const [result] = await Promise.allSettled([
         Promise.resolve().then(onRefreshLobby),
@@ -306,6 +331,7 @@ export function CoReadingView(props: CoReadingViewProps) {
       </WarmDrawer>
       {(mode === "excerpt" || mode === "list" || (mode === "handoff" && initialComposerQuote)) && (
         <CircleComposers
+          key={props.session?.accountScope}
           mode={mode === "list" ? "list" : "excerpt"}
           view={props}
           onClose={closeComposer}

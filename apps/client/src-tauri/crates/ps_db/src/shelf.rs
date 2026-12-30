@@ -107,7 +107,7 @@ impl Partition {
  p.current_locator,p.furthest_locator,coalesce(cur.title,''),
  (SELECT json_group_array(chapter_key) FROM (SELECT chapter_key FROM chapter_completions WHERE book_id=b.id AND reading_round=coalesce(p.reading_round,1) ORDER BY chapter_key)),
  (SELECT json_group_array(gid) FROM (SELECT s.id AS gid FROM shelves s JOIN shelf_books m ON s.id=m.shelf_id WHERE m.book_id=b.id AND s.deleted_at IS NULL AND m.deleted_at IS NULL ORDER BY s.sort_order,s.id)),
- (SELECT json_extract(value_json,'$') FROM preferences WHERE target_kind='book' AND target_id=b.id AND key='reading_presentation'),
+ (SELECT json_extract(value_json,'$') FROM preferences WHERE scope_key=b.scope_key AND target_kind='book' AND target_id=b.id AND key='reading_presentation'),
  b.local_file_released
  FROM local_books b LEFT JOIN book_metadata_overrides o ON o.book_id=b.id LEFT JOIN file_bindings f ON f.book_id=b.id LEFT JOIN reading_progress p ON p.book_id=b.id
  LEFT JOIN spine_items cur ON cur.book_id=b.id AND cur.ordinal=(CASE WHEN json_valid(p.current_locator) THEN coalesce(json_extract(p.current_locator,'$.chapterIndex'),0) ELSE 0 END)
@@ -310,7 +310,7 @@ impl Partition {
         let owned = self
             .db
             .is_autocommit()
-            .then(|| self.db.unchecked_transaction())
+            .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate))
             .transpose()?;
         let tx = &self.db;
         let exists: bool = tx
@@ -409,7 +409,7 @@ impl Partition {
                 "DELETE FROM chapter_completions WHERE book_id=?1 AND reading_round={round} AND chapter_key=?2"
             )
         };
-        self.db.execute(&sql, [id, key])?;
+        self.db.prepare_cached(&sql)?.execute([id, key])?;
         Ok(())
     }
     pub fn record_session(&self, id: &str, book: &str, start_ms: i64, seconds: u32) -> Result<()> {
@@ -417,7 +417,12 @@ impl Partition {
         let end = start_ms
             .checked_add(i64::from(seconds) * 1000)
             .ok_or_else(|| anyhow::anyhow!("invalid time"))?;
-        self.db.execute("INSERT OR IGNORE INTO reading_sessions(id,book_id,started_at,ended_at,active_spans_json,credited_seconds,sync_state) VALUES(?,?,?,?,?,?,'pending')",params![id,book,start_ms,end,format!("[[{start_ms},{end}]]"),seconds])?;
+        self.db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO reading_sessions(id,book_id,started_at,ended_at,active_spans_json,credited_seconds,sync_state)
+                 VALUES(?,?,?,?,?,?,'pending')",
+            )?
+            .execute(params![id, book, start_ms, end, format!("[[{start_ms},{end}]]"), seconds])?;
         Ok(())
     }
 }

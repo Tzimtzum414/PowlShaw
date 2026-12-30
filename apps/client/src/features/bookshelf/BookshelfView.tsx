@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -67,6 +68,8 @@ export interface BookshelfViewProps {
   readonly nativeDragging?: boolean;
   readonly importNotice?: string | null;
   readonly onDismissImportNotice?: () => void;
+  readonly dropReportHost?: HTMLElement | null;
+  readonly onDropReportVisibleChange?: (visible: boolean) => void;
   readonly onOpenBook: (book: ShelfBook) => void;
   readonly onOpenBookAtLocation?: (bookId: string, chapterIndex: number) => void;
   readonly onLoadBookJourney?: (bookId: string, cursor?: number) => Promise<BookJourneySummary>;
@@ -116,6 +119,8 @@ export function BookshelfView({
   nativeDragging,
   importNotice,
   onDismissImportNotice,
+  dropReportHost: reportTarget,
+  onDropReportVisibleChange,
   onOpenBook,
   onOpenBookAtLocation,
   onLoadBookJourney,
@@ -143,7 +148,12 @@ export function BookshelfView({
   const [search, setSearch] = useState<typeof EMPTY_SEARCH | null>(null);
   const searchOpen = search !== null;
   const { query, author, format } = search ?? EMPTY_SEARCH;
-  const hasSearchConditions = Boolean(query.trim() || author || format);
+  const searchQuery = query.trim();
+  const deferredQuery = useDeferredValue(searchQuery);
+  const deferredSort = useDeferredValue(sortBy);
+  const resultQuery = searchQuery ? deferredQuery : "";
+  const resultsPending = resultQuery !== searchQuery || deferredSort !== sortBy;
+  const hasSearchConditions = Boolean(searchQuery || author || format);
   const shelfRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const cardsRef = useRef<HTMLDivElement>(null);
@@ -178,7 +188,17 @@ export function BookshelfView({
   const closeFolderScanPreview =
     onCloseFolderScanPreview ?? (() => setDismissedScanId(folderScanPreview?.scanId ?? null));
   const [localNotice, setDropNotice] = useState<string | null>(null);
-  const dropNotice = localNotice ?? importNotice ?? null;
+  // An omitted host keeps standalone rendering. The shell passes null while
+  // its shelf slot is unavailable, including reading and privacy screens.
+  const dropReportHost = reportTarget ?? null;
+  const reportsEnabled = reportTarget !== null;
+  const dropNotice = reportsEnabled ? (localNotice ?? importNotice ?? null) : null;
+  const reportVisible = reportsEnabled && Boolean(opProgress || importingNote || dropNotice);
+  useLayoutEffect(() => {
+    if (!reportVisible || !onDropReportVisibleChange) return;
+    onDropReportVisibleChange(true);
+    return () => onDropReportVisibleChange(false);
+  }, [reportVisible, onDropReportVisibleChange]);
   const dismissNotice = () => {
     if (localNotice) setDropNotice(null);
     else onDismissImportNotice?.();
@@ -247,15 +267,23 @@ export function BookshelfView({
   };
 
   const { matches, authors, formats } = useMemo(
-    () => buildShelfResults(books, filter, query, sortBy, search ?? undefined),
-    [books, filter, query, sortBy, search],
+    () =>
+      buildShelfResults(
+        books,
+        filter,
+        resultQuery,
+        deferredSort,
+        searchOpen ? { author, format } : undefined,
+      ),
+    [books, filter, resultQuery, deferredSort, searchOpen, author, format],
   );
   const visibleBooks = useMemo(() => matches.slice(0, limit), [matches, limit]);
   const recentBooks = useMemo(
     () =>
       books
         .filter((book) => Boolean(book.lastOpenedAt))
-        .sort((a, b) => (b.lastOpenedAt ?? "").localeCompare(a.lastOpenedAt ?? "")),
+        .sort((a, b) => (b.lastOpenedAt ?? "").localeCompare(a.lastOpenedAt ?? ""))
+        .slice(0, 3),
     [books],
   );
   const continueBook = filter === "all" && !hasSearchConditions ? recentBooks[0] : null;
@@ -295,7 +323,7 @@ export function BookshelfView({
     // Share the in-flight promise with repeated submissions, including the group dialog.
     if (batchLock.current) return batchLock.current;
     const ids = [...pruneSelection(selectedIds, visibleBooks)];
-    if (!selecting || !ids.length) return Promise.resolve();
+    if (resultsPending || !selecting || !ids.length) return Promise.resolve();
     const id = ++batchId.current;
     setBatchBusy(true);
     const operation = Promise.resolve()
@@ -328,11 +356,12 @@ export function BookshelfView({
   }, [limit]);
 
   useEffect(() => {
+    if (resultsPending) return;
     setSelectedIds((previous) => {
       const next = pruneSelection(previous, visibleBooks);
       return next.size === previous.size ? previous : next;
     });
-  }, [visibleBooks]);
+  }, [visibleBooks, resultsPending]);
 
   useEffect(() => {
     if (books.length) return;
@@ -426,14 +455,16 @@ export function BookshelfView({
       return;
     }
 
-    if (target === searchRef.current && event.key === "Enter" && query.trim()) {
+    if (target === searchRef.current && event.key === "Enter" && searchQuery) {
       event.preventDefault();
+      if (resultsPending) return;
       cardsRef.current?.querySelector<HTMLButtonElement>(BOOK_BUTTON)?.click();
       return;
     }
     if (!event.key.startsWith("Arrow") || !cardsRef.current) return;
     if (target === searchRef.current && event.key === "ArrowDown") {
       event.preventDefault();
+      if (resultsPending) return;
       cardsRef.current.querySelector<HTMLButtonElement>(BOOK_BUTTON)?.focus();
       return;
     }
@@ -454,15 +485,41 @@ export function BookshelfView({
     cards[next]?.focus();
   };
 
-  const toggleSelect = (bookId: string) => {
-    invalidateBatch();
-    setSelectedIds((previous) => {
-      const next = new Set(previous);
-      if (next.has(bookId)) next.delete(bookId);
-      else next.add(bookId);
-      return next;
-    });
-  };
+  const toggleSelect = useCallback(
+    (bookId: string) => {
+      invalidateBatch();
+      setSelectedIds((previous) => {
+        const next = new Set(previous);
+        if (next.has(bookId)) next.delete(bookId);
+        else next.add(bookId);
+        return next;
+      });
+    },
+    [invalidateBatch],
+  );
+
+  // App supplies a fresh callback on shell renders. Keep the last committed
+  // action without forcing every mounted book to render again.
+  const openBookRef = useRef(onOpenBook);
+  useLayoutEffect(() => {
+    openBookRef.current = onOpenBook;
+  }, [onOpenBook]);
+  const openCard = useCallback((book: ShelfBook) => openBookRef.current(book), []);
+  const selectByLongPress = useCallback((book: ShelfBook) => {
+    // A press timer may have started before the search changed.
+    if (!cardsRef.current || cardsRef.current.inert) return;
+    setSelecting(true);
+    setSelectedIds(new Set([book.id]));
+  }, []);
+  const openActions = useCallback((book: ShelfBook) => setBookSheet({ kind: "actions", book }), []);
+  const toggleViewMenu = useCallback(() => {
+    setViewMenuOpen((open) => !open);
+    setImportMenuOpen(false);
+  }, []);
+  const toggleImportMenu = useCallback(() => {
+    setImportMenuOpen((open) => !open);
+    setViewMenuOpen(false);
+  }, []);
 
   const openGroupManager = (bookIds: readonly string[] | null = null) => {
     setBookSheet(null);
@@ -567,13 +624,10 @@ export function BookshelfView({
     book,
     selecting,
     selected: visibleSelection.has(book.id),
-    onOpenBook,
+    onOpenBook: openCard,
     onToggleSelect: toggleSelect,
-    onLongPress: (pressedBook) => {
-      setSelecting(true);
-      setSelectedIds(new Set([pressedBook.id]));
-    },
-    onOpenActions: (book) => setBookSheet({ kind: "actions", book }),
+    onLongPress: selectByLongPress,
+    onOpenActions: openActions,
   });
 
   return (
@@ -616,8 +670,9 @@ export function BookshelfView({
       />
 
       <BookshelfDropOverlay
-        importingNote={importingNote}
-        opProgress={opProgress ?? null}
+        reportContainer={dropReportHost}
+        importingNote={reportsEnabled ? importingNote : null}
+        opProgress={reportsEnabled ? (opProgress ?? null) : null}
         {...(onCancelLibraryOp && { onCancelOp: onCancelLibraryOp })}
         isDraggingFiles={isDraggingFiles || Boolean(nativeDragging)}
         dropNotice={dropNotice}
@@ -634,7 +689,8 @@ export function BookshelfView({
         groups={groups}
         selecting={selecting}
         selectedCount={visibleSelection.size}
-        batchBusy={batchBusy || removeBusy}
+        batchBusy={batchBusy || removeBusy || resultsPending}
+        resultsPending={resultsPending}
         allVisibleSelected={allVisibleSelected}
         viewMode={viewMode}
         sortBy={sortBy}
@@ -644,19 +700,14 @@ export function BookshelfView({
         onOpenGroups={() => openGroupManager()}
         onExitSelection={exitMultiSelect}
         onSelectAllVisible={() => {
+          if (resultsPending) return;
           if (!batchLock.current) invalidateBatch();
           setSelectedIds(
             allVisibleSelected ? new Set() : new Set(visibleBooks.map((book) => book.id)),
           );
         }}
-        onToggleViewMenu={() => {
-          setViewMenuOpen((open) => !open);
-          setImportMenuOpen(false);
-        }}
-        onToggleImportMenu={() => {
-          setImportMenuOpen((open) => !open);
-          setViewMenuOpen(false);
-        }}
+        onToggleViewMenu={toggleViewMenu}
+        onToggleImportMenu={toggleImportMenu}
         onViewModeChange={(mode) => {
           changePreferences({ viewMode: mode });
           setViewMenuOpen(false);
@@ -688,7 +739,7 @@ export function BookshelfView({
           else setSearch(EMPTY_SEARCH);
         }}
         onAssignSelected={() => {
-          if (!batchLock.current && visibleSelection.size) openGroupManager();
+          if (!resultsPending && !batchLock.current && visibleSelection.size) openGroupManager();
         }}
         onMarkSelectedFinished={() =>
           void runBatch((ids) => onMarkFinished(ids, true)).catch(() =>
@@ -696,7 +747,7 @@ export function BookshelfView({
           )
         }
         onRemoveSelected={() => {
-          if (!selecting || batchLock.current || removeLock.current) return;
+          if (resultsPending || !selecting || batchLock.current || removeLock.current) return;
           const targets = visibleBooks.filter((book) => visibleSelection.has(book.id));
           if (targets.length) setRemoveDialogBooks(targets);
         }}
@@ -832,10 +883,9 @@ export function BookshelfView({
                   onOpenSubmitCoReading ? (
                     <button
                       type="button"
-                      className="ps-bracket-btn"
+                      className="ps-bracket-btn ps-bracket-btn--lobby"
                       onClick={onOpenSubmitCoReading}
                     >
-                      <Icon name="book-marked" size={16} />
                       发起共读
                     </button>
                   ) : null
@@ -872,6 +922,8 @@ export function BookshelfView({
           ) : (
             <div
               ref={cardsRef}
+              aria-busy={resultsPending}
+              inert={resultsPending}
               className={viewMode === "list" ? "flex flex-col" : "ps-shelf-grid"}
               data-density={viewMode === "large" ? "large" : "normal"}
               data-large-text={largeText ? "true" : "false"}
@@ -889,6 +941,7 @@ export function BookshelfView({
             <button
               type="button"
               className="ps-focus-inset ps-ui-label mt-4 min-h-[44px] w-full cursor-pointer border-0 border-t border-[var(--border-hair)] bg-transparent text-[13px] text-[var(--ink-primary)]"
+              disabled={resultsPending}
               onClick={() => {
                 firstNewBook.current = visibleBooks.length;
                 setLimit((current) => current + BATCH_SIZE);

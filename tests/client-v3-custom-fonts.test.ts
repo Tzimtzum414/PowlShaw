@@ -93,16 +93,106 @@ describe("custom reading fonts", () => {
 
   it("imports all five formats and publishes every browser font in selection order", async () => {
     const port = getClientPort();
-    const files = ["TTF", "otf", "woff", "woff2", "ttc"].map(
-      (ext) => new File(["font"], "书宋." + ext),
+    const headers = { TTF: "true", otf: "OTTO", woff: "wOFF", woff2: "wOF2", ttc: "ttcf" };
+    const files = Object.entries(headers).map(
+      ([ext, header]) => new File([header, new Uint8Array(8)], "书宋." + ext),
     );
     const result = await port.importCustomFontFiles!(files);
     expect(result.failures).toEqual([]);
+    expect(result).not.toHaveProperty("skippedDuplicates");
     expect(result.fonts.map((font) => font.fileName)).toEqual(files.map((file) => file.name));
     expect(await port.listCustomFonts()).toEqual(result.fonts);
     expect(fontImportNotice(result)).toBe("已导入 5 款字体");
     for (const font of result.fonts) await port.removeCustomFont(font.id);
     expect(fontImportNotice(await port.importCustomFontFiles!([]))).toBe("");
+  });
+
+  it("reuses the same browser font and URL for identical bytes even after a rename", async () => {
+    const port = getClientPort();
+    const bytes = "trueoriginal";
+    const file = new File([bytes], "原名.ttf");
+    const original = await port.importCustomFontFile(file);
+    try {
+      expect(original).not.toHaveProperty("duplicate");
+      const duplicate = { ...original, duplicate: true };
+      expect(await port.importCustomFontFile(file)).toStrictEqual(duplicate);
+      expect(await port.importCustomFont("改名.ttf", btoa(bytes))).toStrictEqual(duplicate);
+      const batch = await port.importCustomFontFiles!([file, new File([bytes], "副本.ttf")]);
+      expect(batch).toStrictEqual({ fonts: [], failures: [], skippedDuplicates: 2 });
+      expect(fontImportNotice(batch)).toBe("已跳过 2 个重复字体");
+      expect(await port.listCustomFonts()).toStrictEqual([original]);
+    } finally {
+      await port.removeCustomFont(original.id);
+    }
+  });
+
+  it("counts new, duplicate and invalid files once each even when names and sizes match", async () => {
+    const port = getClientPort();
+    const files = [
+      new File(["OTTOversion1"], "书宋.otf"),
+      new File(["OTTOversion1"], "副本.otf"),
+      new File(["OTTOversion2"], "书宋.otf"),
+      new File(["not a font"], "图片.png"),
+    ];
+    const batch = await port.importCustomFontFiles!(files);
+    try {
+      expect(new Set(batch.fonts.map((font) => font.id)).size).toBe(2);
+      expect(batch.skippedDuplicates).toBe(1);
+      expect(batch.failures.map(({ name }) => name)).toEqual(["图片.png"]);
+      expect(batch.fonts.length + (batch.skippedDuplicates ?? 0) + batch.failures.length).toBe(
+        files.length,
+      );
+      expect(await port.listCustomFonts()).toStrictEqual(batch.fonts);
+    } finally {
+      for (const font of batch.fonts) await port.removeCustomFont(font.id);
+    }
+  });
+
+  it("rejects a stale batch without partial deletion and removes only the selected IDs", async () => {
+    const port = getClientPort();
+    const { fonts } = await port.importCustomFontFiles!(
+      ["first", "keep", "last"].map((name) => new File(["wOF2", name], name + ".woff2")),
+    );
+    try {
+      expect(fonts).toHaveLength(3);
+      const ids = [fonts[2]!.id, fonts[0]!.id];
+      await expect(port.removeCustomFonts([...ids, "0".repeat(32)])).rejects.toThrow();
+      expect(await port.listCustomFonts()).toStrictEqual(fonts);
+      expect(await port.removeCustomFonts(ids)).toStrictEqual({
+        removedIds: ids,
+        pendingCleanup: 0,
+      });
+      expect(await port.listCustomFonts()).toStrictEqual([fonts[1]]);
+    } finally {
+      const remaining = (await port.listCustomFonts()).filter((item) =>
+        fonts.some((font) => font.id === item.id),
+      );
+      if (remaining.length) await port.removeCustomFonts(remaining.map((font) => font.id));
+    }
+  });
+
+  it("sends one native batch per removal and never falls back to individual deletes", async () => {
+    vi.resetModules();
+    const ids = ["b".repeat(32), "a".repeat(32)];
+    const receipt = { removedIds: ids, pendingCleanup: 1 };
+    const invoke = vi.fn().mockResolvedValueOnce(receipt).mockRejectedValueOnce("unknown_command");
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke } });
+    try {
+      const { getClientPort } = await import("../apps/client/src/ports/client-port");
+      const port = getClientPort();
+      await expect(port.removeCustomFonts([])).rejects.toThrow();
+      await expect(port.removeCustomFonts([...ids, "invalid"])).rejects.toThrow();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(await port.removeCustomFonts([...ids, ids[0]!])).toStrictEqual(receipt);
+      await expect(port.removeCustomFonts(ids)).rejects.toBe("unknown_command");
+      expect(invoke.mock.calls.map((call) => call.slice(0, 2))).toStrictEqual([
+        ["fonts_remove_custom_batch", { ids }],
+        ["fonts_remove_custom_batch", { ids }],
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 
   it("continues past unsupported, empty and oversized files and names each failure", async () => {

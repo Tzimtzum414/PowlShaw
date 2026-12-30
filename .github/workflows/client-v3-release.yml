@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 3.5.1)"
+        description: "Release version without leading v (e.g. 3.6.0)"
         required: false
-        default: "3.5.1"
+        default: "3.6.0"
       source_ref:
-        description: "Optional existing release tag to backfill (e.g. app-v3.5.1); defaults to current ref"
+        description: "Optional existing release tag to backfill (e.g. app-v3.6.0); defaults to current ref"
         required: false
         default: ""
       platform:
@@ -290,6 +290,16 @@ jobs:
               for abi in arm64-v8a armeabi-v7a x86 x86_64; do
                 test -s "$unpack/lib/$abi/libpowlshaw_client_lib.so"
               done
+            elif [[ "$variant" == debug ]]; then
+              for abi in arm64-v8a x86_64; do
+                test -s "$unpack/lib/$abi/libpowlshaw_client_lib.so" || {
+                  echo "::error::Missing debug library for $abi" >&2
+                  return 1
+                }
+              done
+            else
+              echo "::error::Unknown APK variant" >&2
+              return 1
             fi
             for so in "$unpack"/lib/arm64-v8a/*.so "$unpack"/lib/x86_64/*.so; do
               [ -f "$so" ] || continue

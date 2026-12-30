@@ -1,7 +1,17 @@
-import { SearchField } from "@/components/primitives";
+import { ConfirmDialog, useConfirmIntent } from "../components/ConfirmDialog";
+import {
+  createNoteEdits,
+  noteEditKey,
+  NoteEditsContext,
+  type NoteEditsStore,
+  type NoteEditsConfirmation,
+} from "./noteEdits";
 import {
   createContext,
+  useCallback,
   useContext,
+  useDeferredValue,
+  useSyncExternalStore,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -21,7 +31,14 @@ import {
   filterContents,
   initialChapterWindow,
 } from "./contentsIndex";
-import { Icon, MoonWindowAvatar, WarmDialog, WarmDrawer } from "@/components/primitives";
+import {
+  Icon,
+  MoonWindowAvatar,
+  SearchField,
+  SegmentTrack,
+  WarmDialog,
+  WarmDrawer,
+} from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { ReaderChapter, ReaderHighlightMark, SearchHit } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
@@ -37,7 +54,7 @@ type Props = {
   close: () => void;
   jump: (location: NonNullable<UnifiedReaderViewProps["initialLocation"]>) => void;
   paneMode?: ReaderPaneMode;
-  noteEdits?: NoteEdits;
+  noteEdits?: NoteEditsStore;
   openMemo: () => void;
   firstParagraph?: number | undefined;
   openBubble: (bubble: Bubble) => void;
@@ -46,24 +63,6 @@ type Props = {
 };
 type Subject = Pick<Props, "reader" | "chapter" | "jump">;
 type Bubble = UnifiedReaderViewProps["coReadingBubbles"][number];
-
-// Several notes may be open at once. Track unsaved edits without lifting
-// their text into the reader or losing it when a pane is pinned.
-export function createNoteEdits() {
-  const dirty = new Set<symbol>();
-  return {
-    register() {
-      const id = Symbol();
-      dirty.add(id);
-      return () => {
-        dirty.delete(id);
-      };
-    },
-    confirmClose: () => !dirty.size || window.confirm("笔记尚未保存，确定要放弃修改吗？"),
-  };
-}
-type NoteEdits = ReturnType<typeof createNoteEdits>;
-const NoteEditsContext = createContext<NoteEdits | undefined>(undefined);
 
 export type BubbleDraft = { readonly text: string; readonly privateOnly: boolean };
 type DraftMap = ReadonlyMap<string, BubbleDraft>;
@@ -216,7 +215,9 @@ function ChapterWindow({
   depths,
   reverse,
   filtering,
+  reset,
 }: Pick<Subject, "chapter" | "jump"> & {
+  reset: string;
   chapters: readonly ReaderChapter[];
   counts: ReadonlyMap<number, number>;
   markers: ReturnType<typeof buildContentsIndex>;
@@ -225,18 +226,22 @@ function ChapterWindow({
   filtering: boolean;
 }) {
   const target = useRef<HTMLButtonElement>(null);
-  const [{ start, end, focus }, setWindow] = useState(() =>
-    initialChapterWindow(chapters, chapter.key, reverse),
-  );
+  const initial = () => ({ reset, ...initialChapterWindow(chapters, chapter.key, reverse) });
+  const [page, setPage] = useState(initial);
+  const needsReset = page.reset !== reset;
+  const current = needsReset ? initial() : page;
+  if (needsReset) setPage(current);
+  const { start, end, focus } = current;
+  const setWindow = (next: ReturnType<typeof initialChapterWindow>) => setPage({ reset, ...next });
   const rows = chapters.slice(start, end);
   if (reverse) rows.reverse();
 
   useLayoutEffect(() => {
+    if (!end || document.activeElement?.matches("[data-toc-filters] input")) return;
     if (focus !== null) target.current?.focus();
-    else if (!filtering && !document.activeElement?.matches("[data-toc-filters] input")) {
-      target.current?.scrollIntoView({ block: "center" });
-    }
-  }, [start, end, focus, filtering]);
+    else if (!filtering) target.current?.scrollIntoView({ block: "center" });
+  }, [start, end, focus, filtering, reset]);
+  if (!rows.length) return <p>{filtering ? "没有符合条件的章节" : "暂无章节"}</p>;
 
   // Keep ranges in book order. Focus the adjacent chapter when the old control disappears.
   const earlier = start > 0 && (
@@ -339,9 +344,11 @@ function Contents({
     () => buildContentsIndex(reader.book, reader.chapters, reader.bookmarks),
     [reader.book, reader.chapters, reader.bookmarks],
   );
+  const deferredQuery = useDeferredValue(query);
+  const appliedQuery = searching ? deferredQuery : "";
   const chapters = useMemo(
-    () => filterContents(reader.chapters, markers.bookmarkCounts, query, bookmarkedOnly),
-    [reader.chapters, markers, query, bookmarkedOnly],
+    () => filterContents(reader.chapters, markers.bookmarkCounts, appliedQuery, bookmarkedOnly),
+    [reader.chapters, markers.bookmarkCounts, appliedQuery, bookmarkedOnly],
   );
   function clearConditions() {
     setQuery("");
@@ -470,7 +477,7 @@ function Contents({
                 <span role="status">找到 {chapters.length} 章</span>
                 <button
                   type="button"
-                  className="ps-action-btn min-h-11 min-w-11 border-0! bg-transparent! px-2! text-[var(--ink-secondary)]"
+                  className="reader-action min-h-11 min-w-11 px-2 text-[var(--ink-secondary)]"
                   onClick={clearConditions}
                 >
                   清除条件
@@ -478,20 +485,18 @@ function Contents({
               </div>
             </div>
           )}
-          {chapters.length > 0 && (
-            <ChapterWindow
-              key={JSON.stringify([
-                chapter.key,
-                chapters.length,
-                reverse,
-                query,
-                bookmarkedOnly,
-                locate,
-              ])}
-              {...{ chapters, chapter, jump, counts, markers, depths, reverse }}
-              filtering={!!query.trim() || bookmarkedOnly}
-            />
-          )}
+          <ChapterWindow
+            {...{ chapters, chapter, jump, counts, markers, depths, reverse }}
+            reset={JSON.stringify([
+              chapter.key,
+              reverse,
+              appliedQuery,
+              bookmarkedOnly,
+              locate,
+              chapters.length,
+            ])}
+            filtering={!!appliedQuery.trim() || bookmarkedOnly}
+          />
         </>
       )}
     </>
@@ -737,6 +742,7 @@ function Memo({ reader, close }: Pick<Props, "reader" | "close">) {
   const [draft, setDraft] = useState(initial);
   const [saving, setSaving] = useState(false);
   const submitted = useRef<string | null>(null);
+  const { pending, request, take, dismiss: cancel } = useConfirmIntent<string>();
   useLayoutEffect(() => {
     return () => {
       submitted.current = null;
@@ -744,14 +750,14 @@ function Memo({ reader, close }: Pick<Props, "reader" | "close">) {
   }, []);
 
   function dismiss() {
-    if (submitted.current !== null) return;
-    if (draft !== initial && !window.confirm("全书备忘尚未保存，确定要放弃修改吗？")) return;
-    close();
+    if (submitted.current !== null || pending) return;
+    if (draft !== initial) request(draft);
+    else close();
   }
   useBackHandler(true, dismiss);
 
   async function save() {
-    if (submitted.current !== null) return;
+    if (submitted.current !== null || pending) return;
     submitted.current = draft;
     setSaving(true);
     try {
@@ -768,7 +774,7 @@ function Memo({ reader, close }: Pick<Props, "reader" | "close">) {
     close();
   }
 
-  return (
+  const editor = (
     <WarmDialog open title="全书备忘" subtitle={`《${reader.book.title}》`} onClose={dismiss}>
       <textarea
         className="reader-field"
@@ -796,28 +802,54 @@ function Memo({ reader, close }: Pick<Props, "reader" | "close">) {
       </div>
     </WarmDialog>
   );
+  return (
+    <>
+      {editor}
+      {pending && (
+        <ConfirmDialog
+          key={pending.id}
+          title="放弃全书备忘的修改？"
+          message="全书备忘尚未保存，放弃后无法恢复。"
+          cancelLabel="继续编辑"
+          actions={[{ value: "discard", label: "放弃修改", tone: "danger" }]}
+          onDismiss={() => cancel(pending.id)}
+          onChoose={() => {
+            if (take(pending.id) === draft && submitted.current === null) close();
+          }}
+        />
+      )}
+    </>
+  );
 }
 
 function PersonalMark({
   reader,
   mark,
+  origin,
   jump,
   openExcerpt,
 }: Pick<Props, "reader" | "jump" | "openExcerpt"> & {
   mark: ReaderHighlightMark;
+  origin: ReaderChapter | undefined;
 }) {
-  const edits = useContext(NoteEditsContext);
-  const [draft, setDraft] = useState<{ text: string; initial: string } | null>(null);
-  const dirty = draft !== null && draft.text !== draft.initial;
+  const edits = useContext(NoteEditsContext)!;
+  const key = noteEditKey(reader.book.id, mark.partition, mark.id);
+  const draft = useSyncExternalStore(
+    useCallback((listener) => edits.subscribe(key, listener), [edits, key]),
+    () => edits.getSnapshot(key),
+    () => null,
+  );
+  const editButton = useRef<HTMLButtonElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const focusEditor = useRef(false);
   useLayoutEffect(() => {
-    if (dirty) return edits?.register();
-  }, [dirty, edits]);
+    if (!focusEditor.current) return;
+    focusEditor.current = false;
+    (draft ? field : editButton).current?.focus();
+  }, [draft]);
   const coReading = reader.book.origin === "coreading";
   const published = coReading && hasPublishedReceipt(mark);
   const { limit, visibility } = noteCapabilities(coReading, !!mark.spans, mark.visibility);
-  const origin = reader.chapters.find((c) =>
-    mark.chapterKey ? c.key === mark.chapterKey : c.index === mark.chapterIndex,
-  );
   const visible =
     mark.bookId === reader.book.id &&
     !reader.book.coReadingTakenDown &&
@@ -825,10 +857,10 @@ function PersonalMark({
     !!origin &&
     quoteIsVisible(reader.book.id, origin, mark);
   const tooLong = (draft?.text.length ?? 0) > limit;
-  const cancel = () => {
-    if (dirty && !window.confirm("笔记尚未保存，确定要放弃修改吗？")) return;
-    setDraft(null);
-  };
+  const cancel = () =>
+    edits.requestDiscardOne(key, () => {
+      focusEditor.current = true;
+    });
   return (
     <article className="reader-row">
       <button
@@ -851,12 +883,12 @@ function PersonalMark({
         <>
           {published && <p className="ps-ui-label">这里只修改本机笔记，已发布的批注保持原样。</p>}
           <textarea
-            autoFocus
+            ref={field}
             className="reader-field"
             aria-label="编辑笔记内容"
             aria-invalid={tooLong}
             value={draft.text}
-            onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+            onChange={(e) => edits.update(key, e.target.value)}
           />
           {tooLong && <p role="alert">内容超过 {limit} 个字符，请缩短后再保存。</p>}
           <div className="flex justify-end gap-2">
@@ -871,11 +903,10 @@ function PersonalMark({
                 if (tooLong) return;
                 // Preserve the original anchor, even while a different chapter is on screen.
                 const source = editableMark(mark);
-                await reader.onUpsertMark({ ...source, visibility, note: draft.text.trim() });
-                setDraft((current) =>
-                  !current || current === draft ? null : { ...current, initial: draft.text.trim() },
+                const saved = await edits.save(key, draft, (note) =>
+                  reader.onUpsertMark({ ...source, visibility, note }),
                 );
-                if (coReading)
+                if (saved && coReading)
                   reader.onNotify(
                     published ? "已保存本机笔记，已发布的批注未修改。" : "已保存本机笔记",
                   );
@@ -899,7 +930,11 @@ function PersonalMark({
               <button
                 type="button"
                 className="ps-action-btn"
-                onClick={() => setDraft({ text: mark.note, initial: mark.note })}
+                ref={editButton}
+                onClick={() => {
+                  focusEditor.current = true;
+                  edits.begin(key, mark.note);
+                }}
               >
                 编辑笔记
               </button>
@@ -925,7 +960,32 @@ function PersonalNotes({
   const [collapsedChapters, setCollapsedChapters] = useState<Set<number>>(() => new Set());
   const needle = query.trim().toLowerCase();
 
+  const origins = useMemo(() => {
+    const byKey = new Map<string, ReaderChapter>();
+    const byIndex = new Map<number, ReaderChapter>();
+    for (const entry of reader.chapters) {
+      if (!byKey.has(entry.key)) byKey.set(entry.key, entry);
+      if (!byIndex.has(entry.index)) byIndex.set(entry.index, entry);
+    }
+    return { byKey, byIndex };
+  }, [reader.chapters]);
+  const renderMark = (mark: ReaderHighlightMark) => (
+    <PersonalMark
+      key={noteEditKey(reader.book.id, mark.partition, mark.id)}
+      reader={reader}
+      jump={jump}
+      openExcerpt={openExcerpt}
+      mark={mark}
+      origin={
+        mark.chapterKey
+          ? origins.byKey.get(mark.chapterKey)
+          : origins.byIndex.get(mark.chapterIndex)
+      }
+    />
+  );
+
   const { attachedGroups, unanchored } = useMemo(() => {
+    if (kind === "bookmarks") return { attachedGroups: [], unanchored: [] };
     const byChapter = new Map<number, ReaderHighlightMark[]>();
     const loose: ReaderHighlightMark[] = [];
     for (const mark of reader.marks) {
@@ -987,7 +1047,12 @@ function PersonalNotes({
           placeholder="搜索本书划线、笔记或书签…"
           aria-label="搜索本书笔记"
         />
-        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="笔记类型筛选">
+        <div
+          data-local=""
+          className="ps-segment flex flex-wrap items-center gap-1"
+          role="group"
+          aria-label="笔记类型筛选"
+        >
           {(
             [
               ["all", "全部"],
@@ -1004,14 +1069,19 @@ function PersonalNotes({
               type="button"
               aria-pressed={kind === k}
               onClick={() => setKind(k)}
-              className="reader-action reader-choice min-h-[34px] px-2.5 text-[12px]"
+              className="ps-choice min-h-[44px] min-w-[44px] px-2.5 text-[12px]"
             >
               {label}
             </button>
           ))}
         </div>
         {kind !== "bookmarks" && (
-          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="划线颜色筛选">
+          <div
+            data-local=""
+            className="ps-segment flex flex-wrap items-center gap-1"
+            role="group"
+            aria-label="划线颜色筛选"
+          >
             {(
               [
                 ["all", "全色"],
@@ -1027,7 +1097,7 @@ function PersonalNotes({
                 type="button"
                 aria-pressed={color === c}
                 onClick={() => setColor(c)}
-                className="reader-action reader-choice min-h-[32px] px-2 text-[12px]"
+                className="ps-choice min-h-[44px] min-w-[44px] px-2 text-[12px]"
               >
                 {label}
               </button>
@@ -1098,16 +1168,7 @@ function PersonalNotes({
                     </span>
                   </button>
                 </h3>
-                {!collapsed &&
-                  items.map((mark) => (
-                    <PersonalMark
-                      key={(mark.partition ?? "legacy") + ":" + mark.id}
-                      reader={reader}
-                      jump={jump}
-                      openExcerpt={openExcerpt}
-                      mark={mark}
-                    />
-                  ))}
+                {!collapsed && items.map(renderMark)}
               </section>
             );
           })}
@@ -1117,15 +1178,7 @@ function PersonalNotes({
                 未定位笔记
                 <span className="ps-ui-label ps-tabular">{unanchored.length} 条</span>
               </h3>
-              {unanchored.map((mark) => (
-                <PersonalMark
-                  key={(mark.partition ?? "legacy") + ":" + mark.id}
-                  reader={reader}
-                  jump={jump}
-                  openExcerpt={openExcerpt}
-                  mark={mark}
-                />
-              ))}
+              {unanchored.map(renderMark)}
             </section>
           )}
         </>
@@ -1536,6 +1589,14 @@ function Discussion({
     whole,
     mine,
   );
+  const results = useRef<HTMLDivElement>(null);
+  const filterFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (!hasMine && filterFocused.current) {
+      filterFocused.current = false;
+      results.current?.focus({ preventScroll: true });
+    }
+  }, [hasMine]);
   const target = whole
     ? -1
     : (focus ??
@@ -1553,7 +1614,39 @@ function Discussion({
           }}
         />
       )}
-      <div className="reader-thread-list" key={String(whole) + focus + mine}>
+      {hasMine && (
+        <SegmentTrack
+          role="group"
+          aria-label="筛选批注"
+          className="shrink-0"
+          count={2}
+          index={Number(mine)}
+        >
+          {["全部", "只看我的"].map((label, i) => (
+            <button
+              type="button"
+              key={label}
+              className="ps-choice min-h-[44px] min-w-[44px]"
+              aria-pressed={mine === Boolean(i)}
+              onFocus={() => {
+                filterFocused.current = true;
+              }}
+              onBlur={() => {
+                filterFocused.current = false;
+              }}
+              onClick={() => setMine(Boolean(i))}
+            >
+              {label}
+            </button>
+          ))}
+        </SegmentTrack>
+      )}
+      <div
+        ref={results}
+        tabIndex={-1}
+        className="reader-thread-list"
+        key={String(whole) + focus + mine}
+      >
         {!whole && focus !== null && (
           <div className="ps-ui-label">
             第 {focus + 1} 段 ·{" "}
@@ -1567,21 +1660,6 @@ function Discussion({
             >
               查看本章全部
             </button>
-          </div>
-        )}
-        {hasMine && (
-          <div role="group" aria-label="筛选批注">
-            {["全部", "只看我的"].map((label, i) => (
-              <button
-                type="button"
-                key={label}
-                className="reader-reaction"
-                aria-pressed={mine === Boolean(i)}
-                onClick={() => setMine(Boolean(i))}
-              >
-                {label}
-              </button>
-            ))}
           </div>
         )}
         {!visible.length && <p className="py-4 text-center">暂无批注</p>}
@@ -1628,7 +1706,9 @@ function Notes({
           labels={["我的笔记", "共读批注"]}
           second={shared}
           select={(next) => {
-            if (next !== shared && edits?.confirmClose() !== false) setShared(next);
+            if (next === shared) return;
+            if (edits) edits.requestClose(() => setShared(next));
+            else setShared(next);
           }}
         />
       )}
@@ -1722,6 +1802,29 @@ function EncodingDrawer({ reader, close }: Pick<Props, "reader" | "close">) {
 
 export function ReaderSideDrawers(props: Props) {
   const { reader, panel, close, jump } = props;
+  const session = useContext(NoteEditsContext);
+  const edits = useMemo(
+    () => props.noteEdits ?? session ?? createNoteEdits(),
+    [props.noteEdits, session, reader.book.id, reader.isLoggedIn],
+  );
+  const editingNotes = panel === "notes";
+  const { pending, request, take, dismiss, invalidate } = useConfirmIntent<NoteEditsConfirmation>();
+  useLayoutEffect(() => {
+    invalidate();
+    if (reader.book.coReadingTakenDown) {
+      edits.clear();
+      return;
+    }
+    if (editingNotes) return edits.bindConfirmation(request);
+  }, [
+    edits,
+    editingNotes,
+    request,
+    invalidate,
+    reader.book.coReadingTakenDown,
+    reader.book.id,
+    reader.isLoggedIn,
+  ]);
   if (panel === "encoding") return <EncodingDrawer reader={reader} close={close} />;
   if (panel === "memo") return <Memo key={reader.book.id} reader={reader} close={close} />;
   const title =
@@ -1745,7 +1848,7 @@ export function ReaderSideDrawers(props: Props) {
       {panel === "toc" ? (
         <Contents key={reader.book.id} {...props} />
       ) : panel === "notes" ? (
-        <NoteEditsContext value={props.noteEdits}>
+        <NoteEditsContext value={edits}>
           <Notes {...props} />
         </NoteEditsContext>
       ) : panel === "search" ? (
@@ -1767,15 +1870,17 @@ export function ReaderSideDrawers(props: Props) {
       )}
     </div>
   );
-  return props.paneMode ? (
-    <PinnedReaderPane title={title} close={close} mode={props.paneMode}>
+  // Session-owned exits validate the live navigation ticket before discarding.
+  const closeDrawer = editingNotes && !session ? () => edits.requestClose(close) : close;
+  const drawer = props.paneMode ? (
+    <PinnedReaderPane title={title} close={closeDrawer} mode={props.paneMode}>
       {body}
     </PinnedReaderPane>
   ) : (
     <WarmDrawer
       open
       title={title}
-      onClose={close}
+      onClose={closeDrawer}
       mobileHeight="browse"
       maxHeightClass={
         panel === "search"
@@ -1785,5 +1890,24 @@ export function ReaderSideDrawers(props: Props) {
     >
       {body}
     </WarmDrawer>
+  );
+  return (
+    <>
+      {drawer}
+      {pending && (
+        <ConfirmDialog
+          key={pending.id}
+          title="放弃笔记修改？"
+          message="笔记尚未保存，放弃后无法恢复。"
+          cancelLabel="继续编辑"
+          actions={[{ value: "discard", label: "放弃修改", tone: "danger" }]}
+          onDismiss={() => {
+            pending.value.cancel();
+            dismiss(pending.id);
+          }}
+          onChoose={() => take(pending.id)?.accept()}
+        />
+      )}
+    </>
   );
 }

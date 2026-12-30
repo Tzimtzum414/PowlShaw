@@ -214,6 +214,7 @@ export interface ProfileDashboardViewProps {
   readonly onImportCustomFontFile?: (file: File) => Promise<CustomReadingFont | void>;
   readonly onCustomFontsChange?: (fonts?: readonly CustomReadingFont[]) => void | Promise<void>;
   readonly onRemoveCustomFont?: (id: string) => Promise<void>;
+  readonly onRemoveCustomFonts?: (ids: readonly string[]) => Promise<void>;
   readonly getApiOrigin?: () => Promise<ApiOriginInfo>;
   readonly setApiOrigin?: (origin: string | null) => Promise<ApiOriginInfo>;
   readonly probeApiOrigin?: (origin?: string | null) => Promise<ApiConnectionProbeResult>;

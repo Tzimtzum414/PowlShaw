@@ -48,7 +48,8 @@ CREATE INDEX IF NOT EXISTS pending_purges_by_time ON pending_book_purges(request
 CREATE TABLE IF NOT EXISTS pending_fts_index(
  book_id TEXT PRIMARY KEY,
  queued_at INTEGER NOT NULL,
- next_ordinal INTEGER NOT NULL DEFAULT 0
+ next_ordinal INTEGER NOT NULL DEFAULT 0,
+ next_paragraph INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX IF NOT EXISTS pending_fts_by_time ON pending_fts_index(queued_at);
 
@@ -164,6 +165,8 @@ CREATE INDEX IF NOT EXISTS visible_shelf ON local_books(source_kind,last_opened_
  WHERE availability!='quarantine' AND status!='taken_down';
 CREATE INDEX IF NOT EXISTS sessions_by_start ON reading_sessions(started_at,book_id,credited_seconds);
 CREATE INDEX IF NOT EXISTS bookmarks_by_chapter ON bookmarks(book_id,chapter_index);
+CREATE INDEX IF NOT EXISTS spine_completion_lookup ON spine_items(book_id, coalesce(stable_chapter_key, href));
+CREATE INDEX IF NOT EXISTS bookmarks_in_order ON bookmarks(book_id, chapter_index, created_at, id);
 CREATE TRIGGER IF NOT EXISTS forget_bookmark_locator AFTER DELETE ON bookmarks
 BEGIN
  DELETE FROM preferences WHERE target_kind='book' AND target_id=OLD.book_id

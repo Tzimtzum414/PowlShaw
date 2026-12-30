@@ -8,10 +8,11 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 #[cfg(target_os = "android")]
 use tauri::AppHandle;
@@ -245,6 +246,89 @@ fn text_lines(stored: &str, sanitized_html: &str) -> Vec<String> {
     lines
 }
 
+struct PendingSessions {
+    host: Arc<ps_reader_host::ReaderHost>,
+    tokens: HashMap<String, String>,
+}
+impl Drop for PendingSessions {
+    fn drop(&mut self) {
+        if !self.tokens.is_empty() {
+            self.host
+                .close_many(self.tokens.values().map(String::as_str));
+        }
+    }
+}
+
+// A repair scans the entire source, including for a single chapter request.
+// Negative results are valid only for this particular device binding.
+#[derive(PartialEq)]
+struct RepairKey {
+    dir: PathBuf,
+    book: String,
+    uri: String,
+    copy: bool,
+    fingerprint: String,
+    modified: Option<i64>,
+    permission: Option<String>,
+}
+static REPAIRS: Mutex<VecDeque<RepairKey>> = Mutex::new(VecDeque::new());
+
+pub(super) fn reset_repair(p: &Partition, book: &str) {
+    REPAIRS
+        .lock()
+        .unwrap()
+        .retain(|key| key.dir != p.dir || key.book != book);
+}
+
+fn repair_candidate(
+    p: &Partition,
+    book: &str,
+    chapter: Option<u64>,
+) -> Result<Option<(String, bool)>> {
+    let binding =
+        p.db.prepare_cached(
+            "SELECT f.uri,b.storage_mode='copy',f.fingerprint,f.modified_ns,f.permission_ref
+         FROM file_bindings f JOIN local_books b ON b.id=f.book_id
+         WHERE f.book_id=? AND f.status='ready'",
+        )?
+        .query_row([book], |row| {
+            Ok(RepairKey {
+                dir: p.dir.clone(),
+                book: book.to_owned(),
+                uri: row.get(0)?,
+                copy: row.get(1)?,
+                fingerprint: row.get(2)?,
+                modified: row.get(3)?,
+                permission: row.get(4)?,
+            })
+        })
+        .optional()?;
+    let Some(key) = binding else { return Ok(None) };
+    if REPAIRS.lock().unwrap().contains(&key) {
+        return Ok(None);
+    }
+    let needed: bool =
+        p.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM spine_items WHERE book_id=?1
+         AND ordinal BETWEEN coalesce(?2,0) AND coalesce(?2,9223372036854775807)
+         AND instr(html,'<img')>0 AND instr(html,'psimg:')=0)",
+        )?
+        .query_row(params![book, chapter], |row| row.get(0))?;
+    if !needed {
+        return Ok(None);
+    }
+    let mut attempts = REPAIRS.lock().unwrap();
+    if attempts.contains(&key) {
+        return Ok(None);
+    }
+    if attempts.len() >= 256 {
+        attempts.pop_front();
+    }
+    let source = (key.uri.clone(), key.copy);
+    attempts.push_back(key);
+    Ok(Some(source))
+}
+
 impl Client {
     pub fn close_book(&mut self, book: &str) {
         self.release_book_windows(book);
@@ -260,7 +344,10 @@ impl Client {
     }
     pub fn shelf(&mut self, only: Option<&[String]>) -> Result<V> {
         let mut out = Vec::new();
-        let mut cache = Vec::new();
+        let mut pending = PendingSessions {
+            host: self.host.clone(),
+            tokens: HashMap::new(),
+        };
         for p in self.parts() {
             let books = p.books_filtered(only)?;
             if books.is_empty() {
@@ -292,6 +379,7 @@ impl Client {
                     if let Some(t) = self
                         .sessions
                         .get(&slot)
+                        .or_else(|| pending.tokens.get(&slot))
                         .filter(|t| self.host.has_session(t))
                     {
                         value["coverUrl"] = json!(url(t, "cover"))
@@ -311,14 +399,14 @@ impl Client {
                             b.co_reading_book_id.as_deref().unwrap_or(key),
                             HashMap::from([("cover".into(), load)]),
                         )?;
-                        value["coverUrl"] = json!(url(&token, "cover"));
-                        cache.push((slot, token));
+                        let token = pending.tokens.entry(slot).or_insert(token);
+                        value["coverUrl"] = json!(url(token, "cover"));
                     }
                 }
                 out.push(value)
             }
         }
-        self.sessions.extend(cache);
+        self.sessions.extend(pending.tokens.drain());
         Ok(V::Array(out))
     }
     fn load_spine(
@@ -340,19 +428,7 @@ impl Client {
         let mut out = Vec::new();
         if p.scope == "device"
             && matches!(format.as_str(), "EPUB" | "FIXED_EPUB")
-            && let Some((uri, copy)) =
-                p.db.prepare_cached(
-                    "SELECT f.uri,b.storage_mode='copy' FROM local_books b
-                     JOIN file_bindings f ON f.book_id=b.id
-                     WHERE b.id=?1 AND f.status='ready' AND EXISTS(
-                       SELECT 1 FROM spine_items WHERE book_id=b.id
-                       AND ordinal BETWEEN coalesce(?2,0) AND coalesce(?2,9223372036854775807)
-                       AND instr(html,'<img')>0 AND instr(html,'psimg:')=0)",
-                )?
-                .query_row(params![book, chapter_index], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-                })
-                .optional()?
+            && let Some((uri, copy)) = repair_candidate(p, book, chapter_index)?
             && let Ok(mut archive) = open_archive(
                 #[cfg(target_os = "android")]
                 app,
@@ -941,6 +1017,28 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_archive_is_attempted_once_per_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = Partition::open(root.path(), "device")?;
+        p.db.execute_batch(
+            "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+            VALUES('book','local','book','book','EPUB',0);
+            INSERT INTO file_bindings(book_id,uri,fingerprint) VALUES('book','missing.epub','a');
+            INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,html)
+            VALUES('a','book',0,'chapter','a',0,'text'),('b','book',1,'chapter','b',1,'<img>')",
+        )?;
+        assert!(repair_candidate(&p, "book", Some(0))?.is_none());
+        assert!(repair_candidate(&p, "book", Some(1))?.is_some());
+        assert!(repair_candidate(&p, "book", None)?.is_none());
+        p.db.execute("UPDATE file_bindings SET fingerprint='b'", [])?;
+        assert!(repair_candidate(&p, "book", None)?.is_some());
+        assert!(repair_candidate(&p, "book", Some(1))?.is_none());
+        reset_repair(&p, "book");
+        assert!(repair_candidate(&p, "book", Some(1))?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn device_bookmarks_keep_siblings_on_retries_and_stale_deletes() -> Result<()> {

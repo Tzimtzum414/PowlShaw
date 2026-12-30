@@ -26,7 +26,23 @@ export function offsetInParagraph(source: HTMLElement, target: Node, offset: num
   return visit(source) ? count : null;
 }
 
-type Paragraphs = ReadonlyMap<number, Pick<ReaderParagraph, "index" | "text">>;
+type Line = Pick<ReaderParagraph, "index" | "text" | "hasHeimu">;
+type Paragraphs = ReadonlyMap<number, Line>;
+const paragraphMaps = new WeakMap<readonly Line[], Paragraphs>();
+const emptyLines: Paragraphs = new Map();
+
+// Hydration replaces the immutable array. Only canonical data belongs here,
+// never the current reveal state of a manual spoiler.
+export function paragraphMap(paragraphs: readonly Line[] | undefined): Paragraphs {
+  if (!paragraphs?.length) return emptyLines;
+  const known = paragraphMaps.get(paragraphs);
+  if (known) return known;
+  const lines = new Map<number, Line>();
+  for (const paragraph of paragraphs) lines.set(paragraph.index, paragraph);
+  paragraphMaps.set(paragraphs, lines);
+  return lines;
+}
+
 type TextPart = MarkSpan & { text: string };
 function partOf(span: MarkSpan, paragraphs: Paragraphs): TextPart | null {
   const { paragraphIndex, startUtf16, endUtf16 } = span;
@@ -139,18 +155,19 @@ export function readerSpansRevealed(
   chapter: Pick<ReaderChapter, "paragraphs">,
   location: Pick<MarkSpan, "paragraphIndex"> & { spans?: readonly MarkSpan[] | undefined },
 ) {
-  const indexes = location.spans?.length
-    ? location.spans.map((span) => span.paragraphIndex)
-    : [location.paragraphIndex];
-  const lines = new Map(chapter.paragraphs.map((paragraph) => [paragraph.index, paragraph]));
-  return indexes.every((index) => {
-    if (index === -1) return true; // Standalone chapter heading.
+  if (location.paragraphIndex === -1 && !location.spans?.length) return true;
+  const spans = location.spans?.length ? location.spans : [location];
+  let lines: Paragraphs | undefined;
+  for (const { paragraphIndex: index } of spans) {
+    if (index === -1) continue;
+    lines ??= paragraphMap(chapter.paragraphs);
     const paragraph = lines.get(index);
     if (!paragraph) return false;
-    if (!paragraph.hasHeimu) return true;
+    if (!paragraph.hasHeimu) continue;
     const source = root.querySelector<HTMLElement>(`[data-para-index="${index}"]`);
-    return source?.closest<HTMLElement>(".ps-heimu")?.dataset.revealed === "true";
-  });
+    if (source?.closest<HTMLElement>(".ps-heimu")?.dataset.revealed !== "true") return false;
+  }
+  return true;
 }
 
 export type PaintedMark = ReaderHighlightMark & { readonly original?: ReaderHighlightMark };
@@ -158,7 +175,8 @@ export function projectMarks(
   chapter: ReaderChapter,
   marks: readonly ReaderHighlightMark[],
 ): PaintedMark[] {
-  const lines = new Map(chapter.paragraphs.map((para) => [para.index, para]));
+  if (!marks.length) return [];
+  let lines: Paragraphs | undefined;
   const out: PaintedMark[] = [];
   for (const mark of marks) {
     if (
@@ -166,6 +184,7 @@ export function projectMarks(
       (mark.chapterKey ? mark.chapterKey !== chapter.key : mark.chapterIndex !== chapter.index)
     )
       continue;
+    lines ??= paragraphMap(chapter.paragraphs);
     if (!mark.spans) {
       const p = lines.get(mark.paragraphIndex);
       if (p && validMarkRange(mark, p.text)) out.push(mark);

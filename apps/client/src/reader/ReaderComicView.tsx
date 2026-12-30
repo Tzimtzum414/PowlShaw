@@ -22,7 +22,7 @@ import {
 } from "./comicPosition";
 import type { ReaderPosition, ReaderViewport } from "./ReaderNavigation";
 import { turnDistance, turnEase } from "./pageTurn";
-import { offset } from "./pageMotion";
+import { createDragFrame, offset } from "./pageMotion";
 
 export type ComicDirection = "rtl" | "ltr" | "strip";
 type ComicMode = "auto" | "single" | "spread";
@@ -376,7 +376,9 @@ function trackComicPosition(
   let scrollFrame = 0;
   let resizeFrame = 0;
   let settleTimer = 0;
-  let dragging = false;
+  const pointers = new Set<number>();
+  let scrolling = false;
+  let disposed = false;
   const observer = new ResizeObserver(scheduleCorrection);
 
   function capture(startPage?: number) {
@@ -408,9 +410,10 @@ function trackComicPosition(
   }
 
   function scheduleCorrection() {
-    if (dragging || scrollFrame || resizeFrame) return;
+    if (disposed || pointers.size || scrolling || scrollFrame || resizeFrame) return;
     resizeFrame = requestAnimationFrame(() => {
       resizeFrame = 0;
+      if (disposed || pointers.size || scrolling || scrollFrame) return;
       // A compositor scroll can reach the viewport before its DOM event.
       if (movedBeforeScrollEvent()) {
         onScroll();
@@ -431,13 +434,18 @@ function trackComicPosition(
   }
 
   function settle() {
-    const next = pendingPage;
-    if (dragging || next === null) return;
+    if (disposed || pointers.size || !scrolling) return;
+    window.clearTimeout(settleTimer);
     settleTimer = window.setTimeout(() => {
+      if (disposed || pointers.size || scrollFrame) return;
       if (movedBeforeScrollEvent()) {
         onScroll();
         return;
       }
+      scrolling = false;
+      scheduleCorrection();
+      const next = pendingPage;
+      if (next === null) return;
       pendingPage = null;
       reported = next;
       report(next);
@@ -445,43 +453,54 @@ function trackComicPosition(
   }
 
   function onScroll() {
-    if (el.scrollTop === stripTarget && !scrollFrame) return;
+    if (disposed || (el.scrollTop === stripTarget && !scrollFrame)) return;
     // A shrinking scroll range may clamp scrollTop before ResizeObserver runs.
-    if (!dragging && !scrollFrame && rangeClamped()) {
+    if (!pointers.size && !scrollFrame && rangeClamped()) {
       stripTarget = el.scrollTop;
       scheduleCorrection();
       return;
     }
+    scrolling = true;
     cancelAnimationFrame(resizeFrame);
     resizeFrame = 0;
     window.clearTimeout(settleTimer);
     if (scrollFrame) return;
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = 0;
+      if (disposed) return;
       capture();
       pendingPage = strip && page !== reported ? page : null;
       settle();
     });
   }
 
-  function startDrag() {
-    dragging = true;
+  function startDrag(event: PointerEvent) {
+    pointers.add(event.pointerId);
     cancelAnimationFrame(resizeFrame);
     resizeFrame = 0;
     window.clearTimeout(settleTimer);
   }
 
-  function endDrag() {
-    if (!dragging) return;
-    dragging = false;
+  function release() {
+    pointers.clear();
     scheduleCorrection();
     if (!scrollFrame) settle();
+  }
+
+  function endDrag(event: PointerEvent) {
+    // Capture can transfer from the image to the stage while still pressed.
+    if (event.type === "lostpointercapture" && event.buttons) return;
+    if (!pointers.delete(event.pointerId)) return;
+    // Native pan/pinch can cancel pointers before its first scroll event.
+    if (event.type === "pointercancel") scrolling = true;
+    if (!pointers.size) release();
   }
 
   function cancelPending() {
     cancelAnimationFrame(scrollFrame);
     cancelAnimationFrame(resizeFrame);
     scrollFrame = resizeFrame = 0;
+    scrolling = false;
     pendingPage = null;
     window.clearTimeout(settleTimer);
   }
@@ -490,8 +509,11 @@ function trackComicPosition(
   capture();
   el.addEventListener("scroll", onScroll, { passive: true });
   el.addEventListener("pointerdown", startDrag, { passive: true });
-  window.addEventListener("pointerup", endDrag);
-  window.addEventListener("pointercancel", endDrag);
+  window.addEventListener("pointerup", endDrag, true);
+  window.addEventListener("pointercancel", endDrag, true);
+  window.addEventListener("lostpointercapture", endDrag, true);
+  window.addEventListener("blur", release);
+  window.addEventListener("pagehide", release);
   return {
     jump(index: number, offset: number) {
       cancelPending();
@@ -514,12 +536,17 @@ function trackComicPosition(
       if (index <= page) scheduleCorrection();
     },
     dispose() {
+      disposed = true;
+      pointers.clear();
       cancelPending();
       observer.disconnect();
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("pointerdown", startDrag);
-      window.removeEventListener("pointerup", endDrag);
-      window.removeEventListener("pointercancel", endDrag);
+      window.removeEventListener("pointerup", endDrag, true);
+      window.removeEventListener("pointercancel", endDrag, true);
+      window.removeEventListener("lostpointercapture", endDrag, true);
+      window.removeEventListener("blur", release);
+      window.removeEventListener("pagehide", release);
     },
   };
 }
@@ -591,34 +618,59 @@ export function ReaderComicView({
     const el = scroller.current;
     if (!el || strip || !motionEnabled) return;
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    let width = el.clientWidth;
+    let edge = false;
+    let disposed = false;
     let animation: Animation | undefined;
-    function reset() {
+    const frame = createDragFrame((dx) => {
+      el.style.transform = offset(turnDistance(dx, width, edge));
+    });
+    function cancelRollback() {
       animation?.cancel();
-      el?.style.removeProperty("transform");
+      animation = undefined;
     }
+    const reset = () => {
+      frame.cancel();
+      el.style.removeProperty("transform");
+      cancelRollback();
+    };
+    const observer = new ResizeObserver(() => {
+      if (disposed) return;
+      const next = el.clientWidth;
+      if (width === next) return;
+      width = next;
+      reset();
+    });
+    observer.observe(el);
     motion.current = {
       reset,
       drag(delta, dx) {
-        if (reduced.matches) return;
-        animation?.cancel();
-        const edge = (delta > 0 ? layout.next : layout.prev) === undefined;
-        el.style.transform = offset(turnDistance(dx, el.clientWidth, edge));
+        if (disposed || reduced.matches || !width) return;
+        if (animation) cancelRollback();
+        edge = (delta > 0 ? layout.next : layout.prev) === undefined;
+        frame.schedule(dx);
       },
       rollback() {
+        if (disposed || animation) return;
         const from = el.style.transform;
         reset();
-        if (from && !reduced.matches)
-          animation = el.animate([{ transform: from }, { transform: offset(0) }], {
-            duration: 100,
-            easing: turnEase,
-          });
+        if (!from || reduced.matches || !el.animate) return;
+        const running = el.animate([{ transform: from }, { transform: offset(0) }], {
+          duration: 100,
+          easing: turnEase,
+        });
+        animation = running;
+        const clear = () => {
+          if (animation === running) animation = undefined;
+        };
+        running.finished.then(clear, clear);
       },
     };
     reduced.addEventListener("change", reset);
-    window.addEventListener("resize", reset);
     return () => {
+      disposed = true;
       reduced.removeEventListener("change", reset);
-      window.removeEventListener("resize", reset);
+      observer.disconnect();
       reset();
       motion.current = undefined;
     };

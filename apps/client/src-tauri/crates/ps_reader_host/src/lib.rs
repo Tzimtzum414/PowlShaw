@@ -409,26 +409,33 @@ impl ReaderHost {
         );
         // The Tauri protocol adapter adds Access-Control-Allow-Origin: * once
         // for font/* responses. Duplicate CORS headers fail in WebViews.
-        // Font URLs have a fresh session UUID. Revocable book content never caches.
-        let cache = if is_font(&body.mime) && !key.starts_with("publisher_") {
-            "private, max-age=31536000, immutable"
-        } else {
-            "no-store"
-        };
         Ok(Response {
             body,
             headers: [
                 ("Content-Security-Policy", CSP),
-                ("Cache-Control", cache),
+                ("Cache-Control", "no-store"),
                 ("X-Content-Type-Options", "nosniff"),
             ],
         })
+    }
+    pub fn session_count(&self) -> usize {
+        self.0.read().unwrap().sessions.len()
     }
     pub fn has_session(&self, token: &str) -> bool {
         self.0.read().unwrap().sessions.contains_key(token)
     }
     pub fn close(&self, token: &str) {
-        self.0.write().unwrap().sessions.remove(token);
+        self.close_many([token]);
+    }
+    pub fn close_many<'a>(&self, tokens: impl IntoIterator<Item = &'a str>) {
+        let mut state = self.0.write().unwrap();
+        let retired: Vec<_> = tokens
+            .into_iter()
+            .filter_map(|token| state.sessions.remove(token))
+            .collect();
+        // Dropping the last loader can close an archive or file.
+        drop(state);
+        drop(retired);
     }
     pub fn revoke_book_immediately(&self, book: &str) {
         let mut state = self.0.write().unwrap();
@@ -462,15 +469,59 @@ fn font_cache_policy_covers_inline_and_lazy_resources() -> Result<()> {
             let url = format!("http://psreader.localhost/v3/{token}/font");
             let response = host.handle(&url)?;
             assert_eq!(response.body.mime, mime);
-            assert!(
+            assert_eq!(
                 response
                     .headers
-                    .contains(&("Cache-Control", "private, max-age=31536000, immutable"))
+                    .iter()
+                    .filter(|(name, _)| *name == "Cache-Control")
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [("Cache-Control", "no-store")]
             );
             host.close(&token);
             assert!(host.handle(&url).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn close_many_revokes_exact_tokens_including_an_in_flight_font() -> Result<()> {
+    let host = Arc::new(ReaderHost::default());
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let resume = std::sync::Mutex::new(resume);
+    let load: Loader = Box::new(move || {
+        entered.send(())?;
+        resume
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Resource {
+            mime: "font/ttf".into(),
+            bytes: vec![0; 12],
+        })
+    });
+    let a = host.open_pages("a", HashMap::from([("font".into(), load)]))?;
+    let resources = HashMap::from([(
+        "publisher_font".into(),
+        Resource {
+            mime: "font/ttf".into(),
+            bytes: vec![0; 12],
+        },
+    )]);
+    let b = host.open("b", resources.clone())?;
+    let c = host.open("c", resources)?;
+    let url = format!("psreader://localhost/v3/{a}/font");
+    let reader = host.clone();
+    let worker = std::thread::spawn(move || reader.handle(&url));
+    wait.recv_timeout(std::time::Duration::from_secs(5))?;
+    host.close_many([a.as_str(), b.as_str()]);
+    assert!(!host.has_session(&a) && !host.has_session(&b));
+    let live = host.handle(&format!("psreader://localhost/v3/{c}/publisher_font"))?;
+    assert!(live.headers.contains(&("Cache-Control", "no-store")));
+    release.send(())?;
+    assert!(worker.join().unwrap().is_err());
     Ok(())
 }
 

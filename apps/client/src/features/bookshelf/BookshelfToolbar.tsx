@@ -54,6 +54,7 @@ export function BookshelfToolbar({
   selecting,
   selectedCount,
   batchBusy = false,
+  resultsPending = false,
   allVisibleSelected,
   viewMode,
   sortBy,
@@ -86,6 +87,7 @@ export function BookshelfToolbar({
   selecting: boolean;
   selectedCount: number;
   batchBusy?: boolean;
+  resultsPending?: boolean;
   allVisibleSelected: boolean;
   viewMode: ViewMode;
   sortBy: SortKey;
@@ -162,6 +164,7 @@ export function BookshelfToolbar({
   const summary = (
     <span
       role="status"
+      aria-busy={resultsPending}
       aria-atomic="true"
       className="ps-ui-label flex min-w-0 max-w-full items-baseline gap-1.5 overflow-hidden whitespace-nowrap text-[12.5px] text-[var(--ink-muted)]"
     >
@@ -194,7 +197,7 @@ export function BookshelfToolbar({
           <button
             type="button"
             onClick={onSelectAllVisible}
-            disabled={visibleCount === 0}
+            disabled={resultsPending || visibleCount === 0}
             className="ps-focus-inset ps-pressable ps-ui-label min-h-[52px] min-w-[52px] shrink-0 border-0 bg-transparent px-2 text-[var(--ink-primary)] cursor-pointer"
           >
             {allVisibleSelected ? "取消全选" : `全选这 ${visibleCount} 本`}
@@ -407,31 +410,26 @@ export function BookshelfToolbar({
 
       {!empty ? (
         <div className="ps-no-scrollbar mb-4 flex snap-x snap-mandatory items-center gap-2 overflow-x-auto overscroll-contain border-b border-[var(--border-hair)] py-0">
-          {FILTERS.map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => onFilterChange(key)}
-              aria-pressed={filter === key}
-              className={`ps-focus-inset ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 snap-start items-center justify-center whitespace-nowrap border-0 border-b-2 bg-transparent px-1.5 text-center text-[13px] cursor-pointer ${filter === key ? "border-[var(--accent-vermilion)] font-medium text-[var(--ink-primary)]" : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"}`}
-            >
-              {label}
-            </button>
-          ))}
-          {groups.length > 0 ? (
-            <span aria-hidden="true" className="mx-1 h-3 w-px shrink-0 bg-[var(--border-hair)]" />
-          ) : null}
-          {groups.map((group) => (
-            <button
-              key={group.id}
-              type="button"
-              onClick={() => onFilterChange(group.id)}
-              aria-pressed={filter === group.id}
-              className={`ps-focus-inset ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 snap-start items-center justify-center whitespace-nowrap border-0 border-b-2 bg-transparent px-1.5 text-center text-[13px] cursor-pointer ${filter === group.id ? "border-[var(--accent-vermilion)] font-medium text-[var(--ink-primary)]" : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"}`}
-            >
-              {group.name}
-            </button>
-          ))}
+          <div
+            className="ps-segment flex shrink-0 items-center"
+            data-local
+            role="group"
+            aria-label="筛选书架"
+          >
+            {[...FILTERS, ...groups.map(({ id, name }) => [id, name] as const)].map(
+              ([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => onFilterChange(key)}
+                  aria-pressed={filter === key}
+                  className="ps-choice ps-ui-label inline-flex min-h-[44px] min-w-[44px] shrink-0 snap-start cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent px-3 text-center text-[13px] whitespace-nowrap"
+                >
+                  {label}
+                </button>
+              ),
+            )}
+          </div>
           <button
             type="button"
             onClick={onOpenGroups}

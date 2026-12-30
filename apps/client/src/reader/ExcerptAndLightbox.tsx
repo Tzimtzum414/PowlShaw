@@ -24,7 +24,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent,
 } from "react";
-import { Icon, WarmDialog } from "@/components/primitives";
+import { Icon, SegmentTrack, WarmDialog } from "@/components/primitives";
 import { getClientPort, isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
 import type { PngSaveResult, ReaderHighlightMark, RevocationEvent } from "@/ports/types";
 
@@ -202,8 +202,10 @@ function CardPaperSelector({
   onChange: (paper: CardPaper) => void;
   busy: boolean;
 }) {
+  const n = EXCERPT_THEMES.length;
+  const i = EXCERPT_THEMES.findIndex((paper) => paper.key === theme.key);
   return (
-    <div role="group" aria-label="纸色" className="grid grid-cols-4 gap-1.5">
+    <SegmentTrack role="group" aria-label="纸色" className="grid-cols-4" count={n} index={i}>
       {EXCERPT_THEMES.map((paper) => (
         <button
           key={paper.key}
@@ -211,13 +213,17 @@ function CardPaperSelector({
           aria-pressed={paper.key === theme.key}
           disabled={busy}
           onClick={() => onChange(paper)}
-          className="ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[5px] border border-[var(--border-control)] text-center text-[13px] aria-pressed:underline aria-pressed:decoration-2 aria-pressed:underline-offset-4 disabled:cursor-wait"
-          style={{ backgroundColor: paper.bg, color: paper.fg }}
+          className="ps-choice min-h-[44px] min-w-[44px] disabled:cursor-wait"
         >
+          <span
+            aria-hidden="true"
+            className="size-3 shrink-0 rounded-[5px] border border-[var(--border-control)]"
+            style={{ backgroundColor: paper.bg }}
+          />
           {paper.label}
         </button>
       ))}
-    </div>
+    </SegmentTrack>
   );
 }
 
@@ -990,8 +996,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
     .filter(Boolean)
     .slice(0, 3)
     .join(" · ");
-  const toggle =
-    "inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 text-[var(--ink-secondary)] underline-offset-[6px] hover:text-[var(--ink-primary)] aria-pressed:text-[var(--accent-vermilion-ink)] aria-pressed:underline disabled:cursor-wait";
+  const toggle = "ps-choice min-h-[44px] min-w-[44px] gap-1 px-2 disabled:cursor-wait";
   return (
     <WarmDialog open onClose={close} title="书摘图" widthClass="w-[min(864px,calc(100vw-24px))]">
       {truncated && (
@@ -1025,23 +1030,27 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
             </summary>
             <div className="max-h-[max(180px,calc(100dvh-480px))] overflow-y-auto overscroll-contain lg:max-h-none lg:overflow-visible">
               {activeFont && (
-                <div
-                  className="flex items-center gap-4 border-b border-[var(--border-hair)]"
-                  role="group"
-                  aria-label="字体"
-                >
-                  {[false, true].map((value) => (
-                    <button
-                      key={String(value)}
-                      type="button"
-                      className={toggle + " shrink-0"}
-                      disabled={busy}
-                      aria-pressed={options.followReadingFont === value}
-                      onClick={() => change("followReadingFont", value)}
-                    >
-                      {value ? "跟随阅读" : "默认宋体"}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hair)]">
+                  <SegmentTrack
+                    role="group"
+                    aria-label="字体"
+                    className="flex-1 basis-36"
+                    count={2}
+                    index={Number(options.followReadingFont)}
+                  >
+                    {[false, true].map((value) => (
+                      <button
+                        key={String(value)}
+                        type="button"
+                        className={toggle}
+                        disabled={busy}
+                        aria-pressed={options.followReadingFont === value}
+                        onClick={() => change("followReadingFont", value)}
+                      >
+                        {value ? "跟随阅读" : "默认宋体"}
+                      </button>
+                    ))}
+                  </SegmentTrack>
                   <span
                     className="truncate text-[12px] text-[var(--ink-muted)]"
                     title={activeFont.label}
@@ -1064,6 +1073,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                       key={key}
                       type="button"
                       className={toggle}
+                      data-local=""
                       disabled={busy}
                       aria-pressed={checked}
                       aria-describedby={isPrivate ? privacyId : undefined}
@@ -1104,7 +1114,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                 ) : (
                   <button
                     type="button"
-                    className={toggle}
+                    className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] disabled:cursor-wait"
                     disabled={busy}
                     onClick={() => setEditingThought(true)}
                   >

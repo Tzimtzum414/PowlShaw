@@ -6,10 +6,18 @@ export function useOverlayViewport() {
     const visual = window.visualViewport;
     const { style } = document.documentElement;
     let frame: number | null = null;
+    let previousOcclusion: number | undefined;
+    let previousTop: number | undefined;
 
     function publish(occlusion: number, top: number) {
-      style.setProperty("--ps-viewport-occlusion", `${occlusion}px`);
-      style.setProperty("--ps-viewport-top", `${top}px`);
+      if (occlusion !== previousOcclusion) {
+        style.setProperty("--ps-viewport-occlusion", `${occlusion}px`);
+        previousOcclusion = occlusion;
+      }
+      if (top !== previousTop) {
+        style.setProperty("--ps-viewport-top", `${top}px`);
+        previousTop = top;
+      }
     }
 
     function measure() {

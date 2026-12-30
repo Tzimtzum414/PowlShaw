@@ -43,7 +43,10 @@ impl Client {
             },
             vault: self.vault.clone(),
             host: self.host.clone(),
-            sessions: Default::default(),
+            sessions: crate::commands::Sessions {
+                fonts: self.sessions.fonts.clone(),
+                ..Default::default()
+            },
             reconciler: self.reconciler.clone(),
             epoch: self.epoch.clone(),
             verified: false,
@@ -54,6 +57,7 @@ impl Client {
 #[derive(Debug, PartialEq)]
 enum Lane {
     Fonts,
+    CustomFonts,
     Media,
     Library,
     Remove,
@@ -87,6 +91,9 @@ fn personal_only(name: &str) -> bool {
             | "app_install_update"
             | "app_set_foreground_state"
             | "fonts_list_system"
+            | "fonts_list_custom"
+            | "fonts_remove_custom"
+            | "fonts_remove_custom_batch"
             | "fonts_import_custom"
             | "fonts_import_picker"
             | "fonts_import_from_path"
@@ -100,6 +107,13 @@ fn personal_only(name: &str) -> bool {
 fn lane(name: &str) -> Lane {
     match name {
         "fonts_list_system" => Lane::Fonts,
+        "fonts_list_custom"
+        | "fonts_remove_custom"
+        | "fonts_remove_custom_batch"
+        | "fonts_import_custom"
+        | "fonts_import_picker"
+        | "fonts_import_from_path"
+        | "fonts_import_chunk" => Lane::CustomFonts,
         "media_share_png" | "media_copy_png" | "media_clear_share_cache" => Lane::Media,
         "library_remove_books" => Lane::Remove,
         "library_import_picker"
@@ -116,10 +130,6 @@ fn lane(name: &str) -> Lane {
         | "media_save_png"
         | "notes_export_markdown"
         | "library_import_bytes"
-        | "fonts_import_custom"
-        | "fonts_import_picker"
-        | "fonts_import_from_path"
-        | "fonts_import_chunk"
         | "app_open_external_url" => Lane::Library,
         "api_origin_get"
         | "api_origin_set"
@@ -189,52 +199,97 @@ impl State {
     }
 
     fn ensure_personal(&self, app: &AppHandle) -> Result<()> {
-        let mut guard = self.client.lock().map_err(|_| anyhow::anyhow!("locked"))?;
-        if guard.is_none() {
-            *guard = Some(Client::open_personal(app, self.host.clone())?);
-            *self
-                .personal_only
-                .lock()
-                .map_err(|_| anyhow::anyhow!("locked"))? = true;
+        if self.client.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        let _startup = self.startup.lock().unwrap();
+        if self.client.lock().unwrap().is_none() {
+            let mut client = Client::open_personal(app, self.host.clone())?;
+            client.sessions.fonts = self.fonts.clone();
+            let mut guard = self.client.lock().unwrap();
+            *guard = Some(client);
+            *self.personal_only.lock().unwrap() = true;
         }
         Ok(())
     }
 
-    fn init_privacy(&self, app: &AppHandle) -> Result<()> {
-        if !self
-            .privacy
+    fn install_privacy(&self, config: &Value) {
+        let mut access = self.privacy.lock().unwrap();
+        if !access.initialized() {
+            access.configure(config, true);
+        }
+    }
+
+    pub(super) fn receive_applock_state(
+        &self,
+        event: &str,
+        at: std::time::Instant,
+    ) -> std::result::Result<crate::privacy::Receipt, &'static str> {
+        self.privacy
             .lock()
-            .map_err(|_| anyhow::anyhow!("locked"))?
-            .initialized()
-        {
+            .map_err(|_| "app_locked")?
+            .receive(event, at)
+            .map_err(|_| "invalid_input")
+    }
+
+    pub(super) fn init_privacy(&self, app: &AppHandle) -> Result<()> {
+        if self.privacy.lock().unwrap().initialized() {
+            return Ok(());
+        }
+        let _init = self.privacy_init.lock().unwrap();
+        if !self.privacy.lock().unwrap().initialized() {
             self.ensure_personal(app)?;
-            let guard = self.client.lock().map_err(|_| anyhow::anyhow!("locked"))?;
-            let personal = &guard.as_ref().context("client unavailable")?.personal;
-            let config = crate::commands::get(personal, "lock", Value::Null)?;
-            self.privacy
-                .lock()
-                .map_err(|_| anyhow::anyhow!("locked"))?
-                .configure(&config, true);
+            let config = self.local(|c| crate::commands::get(&c.personal, "lock", Value::Null))?;
+            self.install_privacy(&config);
+        }
+        Ok(())
+    }
+
+    fn promote(&self, open: impl FnOnce() -> Result<Client>) -> Result<()> {
+        let _startup = self.startup.lock().unwrap();
+        if self.client.lock().unwrap().is_some() && !*self.personal_only.lock().unwrap() {
+            return Ok(());
+        }
+        // Opening the account is fallible. Keep the device client usable until
+        // a complete replacement exists, including throughout vault access.
+        let mut candidate = open()?;
+        candidate.sessions.fonts = self.fonts.clone();
+        let old = {
+            let mut guard = self.client.lock().unwrap();
+            *self.personal_only.lock().unwrap() = false;
+            guard.replace(candidate)
+        };
+        if let Some(old) = old {
+            old.host
+                .close_many(old.sessions.values().map(String::as_str));
         }
         Ok(())
     }
 
     fn init(&self, app: &AppHandle) -> Result<()> {
-        let mut guard = self.client.lock().map_err(|_| anyhow::anyhow!("locked"))?;
-        let mut personal_only = self
-            .personal_only
-            .lock()
-            .map_err(|_| anyhow::anyhow!("locked"))?;
-        if *personal_only {
-            *guard = None;
-            *personal_only = false;
-        }
-        if guard.is_none() {
-            *guard = Some(Client::open(app, self.host.clone())?);
-        }
-        drop(personal_only);
-        drop(guard);
+        self.promote(|| Client::open(app, self.host.clone()))?;
         self.init_privacy(app)
+    }
+
+    // Capture only owned inputs under client. Opening a WAL connection, the
+    // picker and all work on the catalog happen after the guard is released.
+    fn font_worker(&self) -> Result<Client> {
+        let (root, dir, vault) =
+            self.local(|c| Ok((c.root.clone(), c.personal.dir.clone(), c.vault.clone())))?;
+        Ok(Client {
+            root,
+            vault,
+            personal: Partition::attach(&dir, "device")?,
+            account: None,
+            host: self.host.clone(),
+            sessions: crate::commands::Sessions {
+                fonts: self.fonts.clone(),
+                ..Default::default()
+            },
+            reconciler: Default::default(),
+            epoch: Default::default(),
+            verified: false,
+        })
     }
 
     pub fn run_remote<T>(&self, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
@@ -272,16 +327,6 @@ impl State {
             self.init_privacy(app)?;
         } else {
             self.init(app)?;
-        }
-        if name == "applock_set_state" {
-            let mut access = self.privacy.lock().unwrap();
-            let now = std::time::Instant::now();
-            return Ok(Value::Bool(match args["state"].as_str() {
-                Some("hidden") => access.background(true, now),
-                Some("visible") => access.background(false, now),
-                Some("idle") => access.lock_now(),
-                _ => anyhow::bail!("invalid app state"),
-            }));
         }
         let epoch = self.privacy.lock().unwrap().begin(name)?;
         let mut result = self.run_command(name, args, app)?;
@@ -371,6 +416,7 @@ impl State {
         match lane_for(name, args) {
             // Enumeration requires the privacy epoch but no database or client lock.
             Lane::Fonts => crate::system_fonts::list(),
+            Lane::CustomFonts => self.font_worker()?.execute(name, args, app),
             Lane::Media => self.run_media(name, args, |method, payload| {
                 native::deliver_png(app, method, payload)
             }),
@@ -435,9 +481,12 @@ impl State {
                 } else {
                     worker.execute(name, args, app)
                 };
+                if worker.sessions.is_empty() {
+                    return result;
+                }
                 // Only the foreground client owns cover tokens after import.
                 self.local(|client| {
-                    for (key, token) in worker.sessions {
+                    for (key, token) in worker.sessions.resources {
                         if result.is_err() {
                             client.host.close(&token);
                         } else if let Some(old) = client.sessions.insert(key, token) {
@@ -495,16 +544,24 @@ fn foreground_due(last: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 pub fn foreground(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    let state = app.state::<State>();
+    if state.refreshing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !foreground_due(&mut state.last_foreground.lock().unwrap(), Instant::now()) {
+        state.refreshing.store(false, Ordering::Release);
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<State>();
         if state.init(&app).is_err() {
+            *state.last_foreground.lock().unwrap() = None;
+            state.refreshing.store(false, Ordering::Release);
             return;
         }
         library_ops::ensure_background_workers(&app);
-        if !foreground_due(&mut state.last_foreground.lock().unwrap(), Instant::now()) {
-            return;
-        }
         if let Ok(Some(session)) =
             state.local(|c| Ok(c.account.as_ref().map(|_| c.reconciler.clone())))
         {
@@ -512,12 +569,57 @@ pub fn foreground(app: &AppHandle) {
         }
         #[cfg(desktop)]
         let _ = state.rescan(&app);
+        state.refreshing.store(false, Ordering::Release);
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lock_uses_receipt_times_and_ignores_a_second_cold_install() -> Result<()> {
+        use crate::privacy::Receipt;
+        use serde_json::json;
+        for (seconds, expected) in [(299, false), (300, true), (301, true)] {
+            let state = State::default();
+            let config = json!({"enabled":true,"hasPin":true,"idleLockSeconds":300});
+            let now = Instant::now();
+            let Receipt::Cold(first) = state.privacy.lock().unwrap().receive("hidden", now)? else {
+                panic!()
+            };
+            let Receipt::Cold(second) = state.privacy.lock().unwrap().receive("visible", now)?
+            else {
+                panic!()
+            };
+            state.install_privacy(&config);
+            assert!(second.try_recv()? && first.try_recv()?);
+            let unlock = || -> Result<u64> {
+                let mut access = state.privacy.lock().unwrap();
+                let epoch = access.begin("applock_verify_pin")?;
+                access.finish("applock_verify_pin", epoch, &mut json!(true))?;
+                Ok(access.resource_epoch().unwrap())
+            };
+            let epoch = unlock()?;
+            state.install_privacy(&config);
+            let _held = state.client.lock().unwrap();
+            {
+                let mut access = state.privacy.lock().unwrap();
+                assert_eq!(access.resource_epoch(), Some(epoch));
+                for at in [0, 200] {
+                    assert!(matches!(
+                        access.receive("hidden", now + Duration::from_secs(at))?,
+                        Receipt::Ready(false)
+                    ));
+                }
+                assert!(
+                    matches!(access.receive("visible",now+Duration::from_secs(seconds))?,Receipt::Ready(locked) if locked==expected)
+                );
+            }
+            assert_eq!(unlock()?, epoch + u64::from(expected));
+        }
+        Ok(())
+    }
+
     #[test]
     fn focus_flicker_does_not_extend_the_cooldown() {
         let mut last = None;
@@ -616,10 +718,13 @@ mod tests {
     fn personal_commands_skip_account_restore_and_release_the_client_lock() {
         for (name, expected) in [
             ("fonts_list_system", Lane::Fonts),
-            ("fonts_import_custom", Lane::Library),
-            ("fonts_import_picker", Lane::Library),
-            ("fonts_import_from_path", Lane::Library),
-            ("fonts_import_chunk", Lane::Library),
+            ("fonts_list_custom", Lane::CustomFonts),
+            ("fonts_remove_custom", Lane::CustomFonts),
+            ("fonts_remove_custom_batch", Lane::CustomFonts),
+            ("fonts_import_custom", Lane::CustomFonts),
+            ("fonts_import_picker", Lane::CustomFonts),
+            ("fonts_import_from_path", Lane::CustomFonts),
+            ("fonts_import_chunk", Lane::CustomFonts),
             ("api_origin_get", Lane::Personal),
             ("api_origin_set", Lane::Personal),
             ("api_origin_probe", Lane::Personal),
@@ -689,6 +794,50 @@ mod concurrency_tests {
     use crate::{commands, reader};
     use serde_json::json;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn promotion_keeps_font_or_rolls_back() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = State::default();
+        let open = || -> Result<Client> {
+            let personal = Partition::open(&root.path().join("personal"), "device")?;
+            commands::prepare(&personal)?;
+            Ok(Client {
+                personal,
+                root: root.path().to_owned(),
+                account: None,
+                vault: ps_keystore::native::SystemStore,
+                host: state.host.clone(),
+                sessions: Default::default(),
+                reconciler: Default::default(),
+                epoch: Default::default(),
+                verified: false,
+            })
+        };
+        *state.client.lock().unwrap() = Some(open()?);
+        *state.personal_only.lock().unwrap() = true;
+        let mut worker = state.font_worker()?;
+        let font = crate::media::fonts(
+            &mut worker,
+            "fonts_import_custom",
+            &json!({"filename":"a.ttf","base64Font":"AAEAAAAAAAAAAAAA"}),
+        )?;
+        let url = font["url"].as_str().unwrap();
+        assert!(state.promote(|| anyhow::bail!("open failed")).is_err());
+        assert!(*state.personal_only.lock().unwrap());
+        assert!(state.host.handle(url).is_ok());
+        assert_eq!(state.local(|c| Ok(c.personal.scope.clone()))?, "device");
+        state.promote(open)?;
+        assert!(!*state.personal_only.lock().unwrap());
+        let mut full = state.font_worker()?;
+        assert_eq!(
+            crate::media::fonts(&mut full, "fonts_list_custom", &json!({}))?[0],
+            font
+        );
+        crate::media::fonts(&mut full, "fonts_remove_custom", &json!({"id":font["id"]}))?;
+        assert!(state.host.handle(url).is_err());
+        Ok(())
+    }
 
     #[test]
     fn waiting_response_does_not_lock_shelf_notes_or_account_switch() -> Result<()> {

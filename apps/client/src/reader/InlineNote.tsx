@@ -152,45 +152,71 @@ export function InlineNote({
   const [open, setOpen] = useState(false);
   const [layout, setLayout] = useState<PopoverLayout>();
 
-  const measure = useCallback(() => {
-    const trigger = anchor?.() ?? triggerRef.current;
-    if (trigger) setLayout(getPopoverLayout(trigger.getBoundingClientRect()));
-  }, [anchor]);
+  const latest = useRef({ anchor, onOpenChange });
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    latest.current = { anchor, onOpenChange };
+  });
 
   useLayoutEffect(() => {
-    if (!open) return;
-    measure();
+    if (!open) {
+      if (!restoreFocus.current) return;
+      restoreFocus.current = false;
+      const frame = requestAnimationFrame(() => triggerRef.current?.focus({ preventScroll: true }));
+      return () => cancelAnimationFrame(frame);
+    }
+    const trigger = triggerRef.current;
+    const node = dialog.current;
+    if (!node) return;
     const visual = window.visualViewport;
-    const update = () => measure();
+    let frame: number | null = null;
+    let previous: PopoverLayout | undefined;
+    const measure = () => {
+      frame = null;
+      const target = latest.current.anchor?.();
+      const source = target?.isConnected ? target : trigger;
+      if (!source?.isConnected) return;
+      const next = getPopoverLayout(source.getBoundingClientRect());
+      if (
+        previous?.sheet === next.sheet &&
+        previous.style.left === next.style.left &&
+        previous.style.width === next.style.width &&
+        previous.style.top === next.style.top &&
+        previous.style.bottom === next.style.bottom &&
+        previous.style.maxHeight === next.style.maxHeight
+      )
+        return;
+      previous = next;
+      setLayout(next);
+    };
+    const update = (event: Event) => {
+      if (frame !== null || (event.target instanceof Node && node.contains(event.target))) return;
+      frame = requestAnimationFrame(measure);
+    };
+    measure();
+    node.showModal();
+    trigger?.setAttribute("aria-expanded", "true");
+    latest.current.onOpenChange?.(true);
     window.addEventListener("resize", update);
     window.addEventListener("scroll", update, true);
     visual?.addEventListener("resize", update);
     visual?.addEventListener("scroll", update);
     return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update, true);
       visual?.removeEventListener("resize", update);
       visual?.removeEventListener("scroll", update);
-    };
-  }, [measure, open]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    const trigger = triggerRef.current;
-    const node = dialog.current;
-    node?.showModal();
-    return () => {
-      node?.close();
+      node.close();
       // The reader also observes this attribute to release its input lock.
       trigger?.setAttribute("aria-expanded", "false");
-      onOpenChange?.(false);
+      latest.current.onOpenChange?.(false);
     };
-  }, [open, onOpenChange]);
+  }, [open]);
 
   const close = useCallback(() => {
+    restoreFocus.current = true;
     setOpen(false);
-    setLayout(undefined);
-    requestAnimationFrame(() => triggerRef.current?.focus({ preventScroll: true }));
   }, []);
 
   useEffect(() => {
@@ -212,12 +238,10 @@ export function InlineNote({
       close();
       return;
     }
-    const rect = anchor?.()?.getBoundingClientRect() ?? triggerRef.current?.getBoundingClientRect();
-    if (rect) setLayout(getPopoverLayout(rect));
+    restoreFocus.current = false;
     setFeedback("");
     setOpen(true);
     onOpen?.(note);
-    onOpenChange?.(true);
   };
 
   return (
@@ -245,15 +269,14 @@ export function InlineNote({
         {!anchor && note.label}
       </button>
       {open &&
-        layout &&
         createPortal(
           <dialog
             ref={dialog}
             className="inline-note-popover reader-float"
-            data-sheet={layout.sheet || undefined}
+            data-sheet={layout?.sheet || undefined}
             aria-label={title}
             data-reader-interactive="true"
-            style={layout.style}
+            style={layout?.style}
             onCancel={close}
             onPointerDown={stop}
             onPointerUp={stop}
@@ -305,7 +328,8 @@ export function InlineNote({
                   type="button"
                   className="reader-action ml-auto"
                   onClick={() => {
-                    close();
+                    restoreFocus.current = false;
+                    setOpen(false);
                     onJump(note.targetChapterIndex!, note.targetParagraphIndex!);
                   }}
                 >

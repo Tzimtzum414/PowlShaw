@@ -1,6 +1,5 @@
-/* The reading frame owns scrolling. A reserved window scrollbar would offset the spine. */
+/* The frame owns scrolling. Keep the shell's symmetric window gutters. */
 html:has(.ps-reader-root) {
-  scrollbar-gutter: auto;
   overflow: hidden;
 }
 .ps-reader-root {
@@ -11,16 +10,13 @@ html:has(.ps-reader-root) {
   --reader-pane-width: 0px;
   --reader-rule: color-mix(in oklab, var(--ink-primary) 13%, transparent);
   --reader-wash: color-mix(in oklab, var(--accent-vermilion) 9%, var(--bg-sheet));
+  background-color: var(--bg-sheet);
 }
 @media (prefers-reduced-motion: no-preference) {
   .ps-reader-root {
     transition:
       background-color 240ms var(--ease-editorial),
-      color 200ms var(--ease-editorial),
-      opacity 200ms var(--ease-editorial);
-    @starting-style {
-      opacity: 0;
-    }
+      color 200ms var(--ease-editorial);
   }
 }
 .ps-reader-root[data-pane-pinned] {
@@ -68,7 +64,7 @@ html:has(.ps-reader-root) {
     max-height: min(54dvh, 440px, max(0px, calc(var(--ps-overlay-available, 100dvh) - 48px)));
   }
 }
-.reader-drawer .ps-drawer-scroll {
+.reader-drawer > .ps-drawer-scroll {
   padding-block: 0 12px;
   overscroll-behavior: contain;
 }
@@ -170,6 +166,10 @@ html:has(.ps-reader-root) {
   position: absolute;
   inset: 0;
   --reader-folio-edge: max(var(--reader-margin), var(--reader-edge));
+}
+.reader-canvas[data-placed="false"] {
+  visibility: hidden;
+  pointer-events: none;
 }
 :is(.reader-canvas, .ps-work-canvas) {
   --reader-default-top: var(--ps-reader-pad-top);
@@ -300,6 +300,57 @@ html:has(.ps-reader-root) {
   width: var(--guide-length);
   height: 1px;
 }
+
+/* The resume marker lives beside the clipped frame. The placement controller
+   supplies its coordinates and removes the static cue after two seconds. */
+.reader-canvas > .reader-resume-tick {
+  position: absolute;
+  z-index: 1;
+  left: var(--cue-x, 0px);
+  top: var(--cue-y, 0px);
+  width: 2.5px;
+  height: var(--cue-length, 0px);
+  border-radius: 2px;
+  background: var(--accent-vermilion-ink);
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+  opacity: 0;
+}
+.reader-canvas[data-cue-axis="vertical"] > .reader-resume-tick {
+  width: var(--cue-length, 0px);
+  height: 2.5px;
+}
+.reader-canvas[data-cue-ready="line"][data-cue-tick] > .reader-resume-tick {
+  opacity: 1;
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    animation: reader-resume-tick 2900ms ease-in-out both;
+  }
+}
+.reader-canvas[data-guide-axis][data-cue-ready="line"][data-cue-tick]::before {
+  opacity: 0;
+}
+@keyframes reader-resume-tick {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  16%,
+  68% {
+    opacity: 1;
+  }
+}
+@media (forced-colors: active) {
+  .reader-canvas > .reader-resume-tick {
+    background: transparent;
+    border-left: 2.5px solid CanvasText;
+  }
+  .reader-canvas[data-cue-axis="vertical"] > .reader-resume-tick {
+    border-left: 0;
+    border-top: 2.5px solid CanvasText;
+  }
+}
+
 .ps-work-leaf[data-reading-focus="soft"] p[data-focused],
 .reader-track[data-reading-focus="soft"] .reader-paragraph[data-focused] {
   --guide-wash: color-mix(in oklab, var(--ink-primary) 6%, var(--bg-sheet));
@@ -316,7 +367,7 @@ html:has(.ps-reader-root) {
 .reader-track .reader-paragraph[data-jump-focus] [data-para-index] {
   background-color: color-mix(
     in oklab,
-    var(--ps-fill-yellow) var(--reader-jump-strength),
+    var(--reader-jump-hue) var(--reader-jump-strength),
     var(--bg-sheet)
   );
   @media (forced-colors: active) {
@@ -414,6 +465,12 @@ html:has(.ps-reader-root) {
 .reader-paragraph mark {
   cursor: pointer;
   color: inherit;
+}
+.reader-paragraph .inline-note-anchor .reader-mark[data-style="fill"] {
+  color: var(--ink-primary);
+  @media (forced-colors: active) {
+    color: MarkText;
+  }
 }
 .reader-figure {
   break-inside: avoid-column;
@@ -665,7 +722,6 @@ html:has(.ps-reader-root) {
 }
 .reader-finis[data-visible="true"] {
   opacity: 1;
-  visibility: visible;
   pointer-events: auto;
 }
 .reader-finis button {
@@ -720,11 +776,24 @@ html:has(.ps-reader-root) {
   pointer-events: none;
   user-select: none;
   opacity: 1;
-  visibility: visible;
 }
 .reader-running[aria-hidden="true"] {
   opacity: 0;
   visibility: hidden;
+}
+.reader-sync-warning {
+  align-self: flex-start;
+  margin-top: 4px;
+  min-width: 0;
+  max-width: 100%;
+  height: 16px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font: 500 12px/16px var(--font-ui);
+  color: var(--accent-vermilion-ink);
+  pointer-events: none;
+  user-select: none;
 }
 .reader-folio {
   color: var(--ink-muted);
@@ -856,10 +925,10 @@ html:has(.ps-reader-root) {
   padding-bottom: var(--reader-bottom);
   border-top: 1px solid var(--reader-rule);
 }
-.reader-hud button,
+.reader-hud button:where(:not(.ps-choice)),
 .reader-entry,
-.reader-action,
-.reader-font {
+.reader-action:where(:not(.ps-choice, .reader-choice, .reader-scope)),
+.reader-font:where(:not(.ps-choice)) {
   min-width: 44px;
   min-height: 44px;
   padding: 0;
@@ -869,8 +938,8 @@ html:has(.ps-reader-root) {
   color: inherit;
   font: 500 13px/1.45 var(--font-ui);
 }
-.reader-hud button,
-.reader-action {
+.reader-hud button:where(:not(.ps-choice)),
+.reader-action:where(:not(.ps-choice, .reader-choice, .reader-scope)) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -885,15 +954,15 @@ html:has(.ps-reader-root) {
   height: 52px;
   font-size: 12px;
 }
-.reader-hud button:disabled,
-.reader-type button:disabled,
-.reader-action:disabled {
+.reader-hud button:disabled:where(:not(.ps-choice)),
+.reader-type button:disabled:where(:not(.ps-choice)),
+.reader-action:disabled:where(:not(.ps-choice)) {
   cursor: default;
   color: var(--ink-secondary);
   opacity: 1;
   background: var(--bg-whisper);
 }
-.reader-top button[aria-pressed="true"] {
+.reader-top button[aria-pressed="true"]:not(.ps-choice) {
   color: var(--accent-vermilion-ink);
 }
 .reader-float:where(:not(.inline-note-popover)),
@@ -1042,14 +1111,31 @@ html:has(.ps-reader-root) {
 .reader-hud .reader-back:has(+ .reader-scrubber .reader-preview) {
   visibility: hidden;
 }
-.reader-action {
+.reader-action:where(:not(.ps-choice, .reader-choice, .reader-scope)) {
   padding-inline: 10px;
   color: var(--ink-primary);
   flex-shrink: 0;
 }
-.reader-choice {
-  flex: 1 1 0;
-  padding-inline: 2px;
+/* Display, mark styles and font weights still render direct, pressed buttons. */
+[role="group"]:has(> .reader-choice) {
+  align-items: center;
+  border-radius: var(--ps-radius-control);
+  background: var(--bg-whisper);
+}
+.reader-display [role="group"]:has(> .reader-choice) {
+  gap: 4px;
+}
+.reader-display [role="group"]:has(> .reader-choice) > span {
+  padding-inline-start: 6px;
+}
+.reader-action.reader-choice {
+  flex: 1 0 max-content;
+  padding-inline: 6px;
+  white-space: nowrap;
+}
+.reader-action.reader-scope {
+  flex-shrink: 0;
+  padding-inline: 10px;
 }
 .reader-drill,
 .reader-font-import {
@@ -1090,10 +1176,17 @@ html:has(.ps-reader-root) {
 }
 .reader-papers-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 8px;
   min-height: 44px;
+}
+.reader-papers-header > .ps-segment {
+  flex: 0 0 max(112px, 7em);
+}
+.reader-papers-header > button {
+  margin-inline-start: auto;
 }
 .reader-papers {
   display: grid;
@@ -1133,15 +1226,6 @@ html:has(.ps-reader-root) {
   justify-content: space-between;
   border-bottom: 1px solid var(--reader-rule);
   padding-block: 4px;
-}
-.reader-font[aria-pressed="true"],
-.reader-action[aria-pressed="true"],
-.reader-excerpt-themes button[aria-pressed="true"] {
-  color: var(--accent-vermilion-ink);
-  box-shadow: inset 0 -2px var(--accent-vermilion);
-  @media (forced-colors: active) {
-    border-bottom: 2px solid Highlight;
-  }
 }
 
 .reader-menu h3,
@@ -1188,20 +1272,14 @@ html:has(.ps-reader-root) {
   font-size: 14px;
   border: 0;
 }
-.reader-display [role="group"],
 .reader-quick-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
-.reader-display [role="group"] .reader-choice,
-.reader-quick-row .reader-choice {
-  justify-content: center;
-}
-.reader-display .reader-choice[aria-pressed="true"],
-.reader-quick-sheet .reader-choice[aria-pressed="true"] {
-  background: var(--bg-whisper);
-  box-shadow: inset 0 -2px currentColor;
+.reader-quick-row > .ps-segment {
+  flex: 1 1 max(192px, 12em + 36px);
 }
 .reader-row[aria-current="true"] {
   background: var(--bg-whisper);
@@ -1210,7 +1288,7 @@ html:has(.ps-reader-root) {
 .reader-quick-sheet .ps-drawer-heading {
   padding-block: 2px;
 }
-.reader-quick-sheet .ps-drawer-scroll {
+.reader-quick-sheet > .ps-drawer-scroll {
   padding: 0 16px;
   scrollbar-gutter: auto;
 }
@@ -1273,16 +1351,13 @@ html:has(.ps-reader-root) {
 .reader-size-label {
   display: none;
 }
-.reader-scope[aria-checked="true"] {
-  box-shadow: inset 0 -2px currentColor;
-}
 @media (max-width: 639px) {
   .ps-sheet-panel.reader-quick-sheet[data-mobile-height] {
     height: auto;
     min-height: 0;
     max-height: min(48dvh, var(--ps-overlay-available));
   }
-  .reader-quick-sheet .touch-pan-x > [aria-hidden="true"] {
+  .reader-quick-sheet .touch-pan-x > [aria-hidden="true"]:not(.ps-segment-thumb) {
     display: none;
   }
   .reader-quick-sheet .ps-drawer-heading {
@@ -1299,9 +1374,6 @@ html:has(.ps-reader-root) {
   }
   .reader-quick-sheet .reader-papers-header {
     gap: 4px;
-  }
-  .reader-quick-sheet .reader-papers-header > div {
-    margin-right: auto;
   }
   .reader-quick-sheet .reader-spacing {
     display: flex;
@@ -1321,7 +1393,7 @@ html:has(.ps-reader-root) {
   .reader-quick-sheet .ps-drawer-heading {
     padding-block: 6px;
   }
-  .reader-quick-sheet .ps-drawer-scroll {
+  .reader-quick-sheet > .ps-drawer-scroll {
     padding: 0 20px 12px;
   }
   .reader-quick-sheet .reader-desktop-only,
@@ -1432,6 +1504,13 @@ html:has(.ps-reader-root) {
   content-visibility: auto;
   contain-intrinsic-size: auto 56px;
 }
+.reader-font-row > .reader-font-row-action {
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 6px;
+  border: 0;
+  background: transparent;
+}
 .reader-font-row[data-active="true"] {
   box-shadow: inset 2.5px 0 var(--accent-vermilion);
   background: color-mix(in oklab, var(--bg-whisper) 70%, transparent);
@@ -1512,7 +1591,12 @@ html:has(.ps-reader-root) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
 }
-.reader-type :is(button, input, select, textarea, [role="switch"]):focus-visible {
+.reader-type
+  :is(button, input, select, textarea, [role="switch"]):not(
+    .ps-choice,
+    .reader-choice,
+    .reader-scope
+  ):focus-visible {
   outline: 2px solid var(--accent-vermilion);
   outline-offset: 2px;
 }
@@ -1631,17 +1715,17 @@ html:has(.ps-reader-root) {
   background: var(--reader-wash);
   text-decoration: underline;
 }
-.reader-action:enabled:active,
-.reader-font:enabled:active,
-.ps-dock-capsule button:enabled:active {
+.reader-action:enabled:active:not(.ps-choice, .reader-choice, .reader-scope),
+.reader-font:enabled:active:not(.ps-choice),
+.ps-dock-capsule button:enabled:active:not(.ps-choice, .reader-choice) {
   background: var(--bg-whisper);
 }
 @media (hover: hover) {
-  .reader-action:enabled:hover,
-  .reader-hud button:enabled:hover,
+  .reader-action:enabled:hover:not(.ps-choice, .reader-choice, .reader-scope),
+  .reader-hud button:enabled:hover:where(:not(.ps-choice)),
   .reader-entry:hover,
-  .reader-font:enabled:hover,
-  .ps-dock-capsule button:enabled:hover {
+  .reader-font:enabled:hover:not(.ps-choice),
+  .ps-dock-capsule button:enabled:hover:not(.ps-choice, .reader-choice) {
     background: var(--bg-whisper);
   }
 }
@@ -1864,11 +1948,11 @@ html:has(.ps-reader-root) {
   border-radius: var(--ps-radius-control);
   background: transparent;
 }
-.ps-dock-capsule button:focus-visible {
+.ps-dock-capsule button:not(.ps-choice, .reader-choice):focus-visible {
   outline: 2px solid var(--ink-primary);
   outline-offset: -3px;
 }
-.ps-dock-capsule button:not(.ps-ink-button)[aria-pressed="true"] {
+.ps-dock-capsule button:not(.ps-ink-button, .ps-choice, .reader-choice)[aria-pressed="true"] {
   color: var(--accent-vermilion-ink);
   text-decoration: underline;
   text-underline-offset: 5px;
@@ -1988,17 +2072,6 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
   padding-block: 12px var(--ps-safe-bottom, 0px);
   border-top: 1px solid var(--border-hair);
   background: var(--bg-sheet);
-}
-.reader-excerpt-themes {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(44px, 1fr));
-  gap: 4px;
-}
-.reader-excerpt-themes button {
-  min-width: 44px;
-  min-height: 44px;
-  gap: 4px;
-  padding: 4px 2px;
 }
 .reader-bookplate {
   overflow-wrap: anywhere;

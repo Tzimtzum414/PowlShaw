@@ -7,13 +7,40 @@ fn prefix(book: &str) -> String {
 }
 
 fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
-    let mut query = p.db.prepare_cached(
-        "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),kind,
-            CASE WHEN kind='comic_page' THEN 0
+    // TEMP is scoped to this connection. Local writes invalidate just the
+    // affected chapters. Another WAL writer changes main.data_version, so
+    // never reuse counts across an unobserved commit or partition change.
+    let tx = p.db.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS reader_counts(
+            id TEXT PRIMARY KEY, book TEXT NOT NULL, version INTEGER NOT NULL, chars INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TEMP TRIGGER IF NOT EXISTS reader_counts_update
+         AFTER UPDATE OF id,kind,html,paragraphs_json ON main.spine_items
+         BEGIN DELETE FROM reader_counts WHERE id=old.id; END;
+         CREATE TEMP TRIGGER IF NOT EXISTS reader_counts_insert AFTER INSERT ON main.spine_items
+         BEGIN DELETE FROM reader_counts WHERE id=new.id; END;
+         CREATE TEMP TRIGGER IF NOT EXISTS reader_counts_delete AFTER DELETE ON main.spine_items
+         BEGIN DELETE FROM reader_counts WHERE id=old.id; END;")?;
+    let version: i64 = tx.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
+    tx.execute(
+        "DELETE FROM temp.reader_counts WHERE book<>? OR version<>?",
+        params![book, version],
+    )?;
+    tx.prepare_cached(
+        "INSERT INTO temp.reader_counts(id,book,version,chars)
+         SELECT id,book_id,?2,CASE WHEN kind='comic_page' THEN 0
                  WHEN json_valid(paragraphs_json) THEN
                     (SELECT coalesce(sum(length(value)),0) FROM json_each(paragraphs_json))
                  ELSE length(coalesce(html,'')) END
-         FROM spine_items WHERE book_id=? ORDER BY ordinal",
+         FROM spine_items s WHERE book_id=?1
+         AND NOT EXISTS(SELECT 1 FROM temp.reader_counts WHERE id=s.id)",
+    )?
+    .execute(params![book, version])?;
+    let mut query = tx.prepare_cached(
+        "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),kind,c.chars
+         FROM spine_items s JOIN temp.reader_counts c ON c.id=s.id
+         WHERE book_id=? ORDER BY ordinal",
     )?;
     let mut rows = query.query([book])?;
     let mut toc = Vec::new();
@@ -22,6 +49,9 @@ fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
         comic &= row.get_ref(3)?.as_str()? == "comic_page";
         toc.push(json!({"index":row.get::<_,u64>(0)?, "key":row.get_ref(1)?.as_str()?, "title":row.get_ref(2)?.as_str()?, "wordCount":row.get::<_,u64>(4)?}));
     }
+    drop(rows);
+    drop(query);
+    tx.commit()?;
     Ok((toc, comic))
 }
 

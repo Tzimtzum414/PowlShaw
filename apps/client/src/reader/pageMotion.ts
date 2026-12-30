@@ -1,190 +1,191 @@
 import type { ReaderTypographyPrefs } from "@/ports/types";
-import { pageBlocks } from "./readerAnchor";
-import { turnDistance, turnDuration, turnEase, turnMode, type TurnDirection } from "./pageTurn";
+import {
+  turnControls,
+  turnDistance,
+  turnDuration,
+  turnEase,
+  turnMode,
+  type MotionOutcome,
+  type TurnDirection,
+} from "./pageTurn";
 
 type Mode = ReaderTypographyPrefs["pageTurnMode"];
 type Geometry = { page: number; total: number; stride: number };
+type MotionPhase = "idle" | "dragging" | "settling" | "disposed";
+type Preview = Geometry & {
+  target: number;
+  delta: TurnDirection;
+  boundary: boolean;
+  dx: number;
+};
 
 export const turnSettled = "ps-turn-settled";
 export const offset = (x: number) => `translate3d(${x}px, 0, 0)`;
 
-const decoded = new WeakMap<HTMLImageElement, string>();
-function imageReady(image: HTMLImageElement) {
-  const src = image.currentSrc || image.src;
-  if (!src || !image.complete || !image.naturalWidth) return false;
-  if (!image.decode || decoded.get(image) === src) return true;
-  void image.decode().then(
-    () => {
-      if ((image.currentSrc || image.src) === src) decoded.set(image, src);
+// Keep only the latest sample. A callback already selected for this frame
+// may still run after cancellation, so check its identity before painting.
+export function createDragFrame(paint: (dx: number) => void) {
+  let frame: number | undefined;
+  let latest = 0;
+  return {
+    schedule(dx: number) {
+      latest = dx;
+      if (frame !== undefined) return;
+      const id = requestAnimationFrame(() => {
+        if (frame !== id) return;
+        frame = undefined;
+        paint(latest);
+      });
+      frame = id;
     },
-    () => {},
-  );
-  return false;
-}
-function ready(blocks: Element[]) {
-  return blocks.every((block) => {
-    if (block.getClientRects().length > 1) return false;
-    const images = block instanceof HTMLImageElement ? [block] : block.getElementsByTagName("img");
-    for (const image of images) if (!imageReady(image)) return false;
-    return true;
-  });
-}
-
-// Reproduce only this spread, starting at the first visible block's original
-// column and line. A paragraph may have begun in the preceding column.
-function coverSheet(track: HTMLElement, shift: number) {
-  if (
-    track.querySelector(".publisher-canvas") ||
-    (track.classList.contains("ps-work-leaf") && globalThis.CSS?.highlights?.size)
-  )
-    return;
-  const host = track.parentElement!;
-  const box = host.getBoundingClientRect();
-  const prose = track.classList.contains("ps-work-leaf")
-    ? track.querySelector(":scope > .ps-editorial-html")
-    : null;
-  function spread(left: number) {
-    const right = left + box.width;
-    const blocks = pageBlocks(track, left, right);
-    if (!prose || !blocks?.includes(prose)) return blocks;
-    const body = pageBlocks(prose, left, right);
-    if (!body) return null;
-    blocks.splice(blocks.indexOf(prose), 1, ...body);
-    return blocks;
-  }
-  const visible = spread(box.left);
-  const adjacent = spread(box.left + shift);
-  if (!visible?.length || !adjacent?.length || !ready(visible) || !ready(adjacent)) return;
-  // A single long block can span the entire chapter. Never duplicate
-  // the full text tree just because every block touches this spread.
-  const source = prose ?? track;
-  if (visible.filter((block) => block.parentElement === source).length === source.childElementCount)
-    return;
-  const first = visible[0]!.getClientRects()[0];
-  if (!first || first.left < box.left - box.width * 2) return;
-  let budget = 1024;
-  let characters = 16384;
-  for (const block of visible) {
-    budget -= block.getElementsByTagName("*").length + 1;
-    characters -= block.textContent?.length ?? 0;
-    if (budget < 0 || characters < 0) return;
-  }
-  const sheet = document.createElement("div");
-  sheet.className = "reader-turn-sheet";
-  sheet.setAttribute("aria-hidden", "true");
-  sheet.inert = true;
-  const copy = track.cloneNode(false) as HTMLElement;
-  copy.removeAttribute("data-turn-mode");
-  copy.style.transform = offset(first.left - box.left);
-  const body = prose?.cloneNode(false) as HTMLElement | undefined;
-  const spacer = document.createElement("div");
-  spacer.style.height = Math.max(0, first.top - box.top) + "px";
-  copy.append(spacer);
-  for (const node of visible) {
-    if (body && node.parentElement === prose) {
-      if (!body.parentNode) copy.append(body);
-      body.append(node.cloneNode(true));
-    } else copy.append(node.cloneNode(true));
-  }
-  sheet.append(copy);
-  for (const node of sheet.querySelectorAll("[id],[data-ps-visible],[data-reader-image]")) {
-    node.removeAttribute("id");
-    node.removeAttribute("data-ps-visible");
-    node.removeAttribute("data-reader-image");
-  }
-  host.append(sheet);
-  return sheet;
+    cancel() {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = undefined;
+    },
+  };
 }
 
 export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () => Geometry) {
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const mobile = window.matchMedia("(max-width: 639px), (pointer: coarse)");
+  const preference = Number(getComputedStyle(track).getPropertyValue("--type-speed"));
+  const speed = Number.isFinite(preference) && preference > 0 ? preference : 1;
+  // Neither viewport supplies a prepared, paint-equivalent outgoing spread.
+  // Choose the fallback once. Even a reversal must not build or swap a sheet.
+  const effect = turnMode(mode, false);
+  const animated = effect !== "none" && effect !== "scroll" && typeof track.animate === "function";
   let disposed = false;
+  let generation = 0;
   let animation: Animation | undefined;
-  let preview: ReturnType<typeof prepare> | undefined;
-  const reset = () => {
+  let preview: Preview | undefined;
+  const frame = createDragFrame((dx) => {
+    if (!preview || animation) return;
+    preview.dx = turnDistance(dx, preview.stride, preview.boundary);
+    track.style.transform = offset(-preview.page * preview.stride + preview.dx);
+  });
+
+  function settle(outcome: MotionOutcome, position?: number) {
     if (!preview) return;
-    const { sheet, base } = preview;
-    preview = undefined;
+    frame.cancel();
+    const final = position ?? -preview.target * preview.stride;
     const running = animation;
+    preview = undefined;
     animation = undefined;
-    running?.cancel();
-    sheet?.remove();
-    track.style.transform = offset(base);
+    track.style.transform = offset(final);
+    if (running) {
+      const control = turnControls.get(running);
+      if (control) control.outcome = outcome;
+      running.cancel();
+    }
     delete track.dataset.turning;
-    track.dispatchEvent(new Event(turnSettled, { bubbles: true }));
-  };
-  function prepare(delta: TurnDirection) {
-    const { page, stride, total } = geometry();
-    const boundary = page + delta < 0 || page + delta >= total;
-    const base = -page * stride;
-    const shift = stride * delta;
-    const sheet = !boundary && mode === "cover" ? coverSheet(track, shift) : undefined;
-    const effect = turnMode(mode, !!sheet);
-    const speed = Number(getComputedStyle(track).getPropertyValue("--type-speed")) || 1;
-    const duration = turnDuration(
-      effect,
-      matchMedia("(max-width: 639px), (pointer: coarse)").matches,
-      speed,
-      reduced.matches,
+    track.dispatchEvent(
+      new CustomEvent(turnSettled, { bubbles: true, detail: { outcome, generation } }),
     );
-    if (sheet) track.style.transform = offset(base - shift);
-    track.dataset.turning = boundary ? "edge" : effect;
-    return { delta, base, shift, sheet, duration, boundary, dx: 0 };
   }
+
+  function place(page: number, stride: number) {
+    if (disposed || !Number.isFinite(page * stride) || stride <= 0 || page < 0) return;
+    // Measurement can repeat during both drag and accepted-page settlement.
+    if (preview?.target === page && preview.stride === stride) return;
+    if (preview) settle("interrupted", -page * stride);
+    else track.style.transform = offset(-page * stride);
+  }
+
   function start(delta: TurnDirection) {
-    if (preview?.delta === delta && !animation) return preview;
-    reset();
-    if (disposed || reduced.matches || mode === "none" || mode === "scroll" || !track.animate)
-      return;
-    return (preview = prepare(delta));
+    if (animation) settle("interrupted");
+    if (disposed) return;
+    if (!preview) {
+      const { page, stride, total } = geometry();
+      if (
+        !Number.isFinite(total * stride) ||
+        stride <= 0 ||
+        !Number.isInteger(page) ||
+        page < 0 ||
+        page >= total
+      )
+        return;
+      generation++;
+      preview = { page, stride, total, target: page, delta, boundary: false, dx: 0 };
+    } else if (preview.delta === delta) return preview;
+    preview.delta = delta;
+    preview.boundary = preview.page + delta < 0 || preview.page + delta >= preview.total;
+    track.dataset.turning = preview.boundary ? "edge" : effect;
+    return preview;
   }
+
   function play(commit: boolean) {
     if (!preview) return;
-    const { sheet, base, dx, shift, duration } = preview;
-    const from = (sheet ? 0 : base) + dx;
-    const to = (sheet ? 0 : base) - (commit ? shift : 0);
-    if (commit) preview.base -= shift;
-    if (Math.abs(to - from) < 0.5 || !duration) return reset();
-    const time = duration * Math.max(0.35, Math.min(1, Math.abs(to - from) / Math.abs(shift)));
-    const running = (sheet ?? track).animate(
-      [{ transform: offset(from) }, { transform: offset(to) }],
-      { duration: time, easing: turnEase, fill: "both" },
-    );
+    frame.cancel();
+    const { page, stride, delta, dx } = preview;
+    const outcome = commit ? "committed" : "rolled-back";
+    preview.target = commit ? page + delta : page;
+    const from = -page * stride + dx;
+    const to = -preview.target * stride;
+    const duration = turnDuration(effect, mobile.matches, speed, reduced.matches);
+    const distance = Math.abs(to - from);
+    if (!animated || distance < 0.5 || !duration) {
+      settle(outcome);
+      return;
+    }
+    const time = duration * Math.max(0.35, Math.min(1, distance / stride));
+    const running = track.animate([{ transform: offset(from) }, { transform: offset(to) }], {
+      duration: time,
+      easing: turnEase,
+      fill: "both",
+    });
     animation = running;
-    const done = () => {
-      if (animation === running) reset();
+    const ticket = generation;
+    const finish = (result: MotionOutcome) => {
+      if (ticket === generation && animation === running) settle(result);
     };
-    running.finished.then(done, done);
+    turnControls.set(running, {
+      interrupt: () => finish("interrupted"),
+      invalidate: () => finish("invalidated"),
+    });
+    running.finished.then(
+      () => finish(outcome),
+      () => finish("interrupted"),
+    );
     return running;
   }
-  function drag(delta: TurnDirection, dx: number) {
-    const state = start(delta);
-    if (!state) return;
-    state.dx = turnDistance(dx, Math.abs(state.shift), state.boundary);
-    (state.sheet ?? track).style.transform = offset((state.sheet ? 0 : state.base) + state.dx);
+
+  function reset() {
+    settle("invalidated");
   }
-  reduced.addEventListener("change", reset);
+  function reduce() {
+    if (reduced.matches && preview)
+      settle(preview.target === preview.page ? "rolled-back" : "committed");
+  }
+  reduced.addEventListener("change", reduce);
   window.addEventListener("pagehide", reset);
   return {
-    drag,
+    get phase(): MotionPhase {
+      if (disposed) return "disposed";
+      if (animation) return "settling";
+      return preview ? "dragging" : "idle";
+    },
+    isActive: () => !!preview,
+    place,
+    drag(delta: TurnDirection, dx: number) {
+      if (!animated || reduced.matches) return;
+      if (start(delta)) frame.schedule(dx);
+    },
     turn(delta: TurnDirection) {
-      const { page, stride, total } = geometry();
-      const valid = page + delta >= 0 && page + delta < total;
+      const wasDragging = preview && !animation;
       const state = start(delta);
-      if (!state) {
-        if (valid) track.style.transform = offset(-(page + delta) * stride);
-        return;
-      }
-      if (!valid && !state.dx) drag(delta, -delta * 64);
-      return play(valid);
+      if (!state) return;
+      if (state.boundary && !wasDragging) state.dx = turnDistance(-delta * 64, state.stride, true);
+      return play(!state.boundary);
     },
     rollback() {
       if (!animation) play(false);
     },
+    interrupt: () => settle("interrupted"),
+    invalidate: reset,
     reset,
     dispose() {
       disposed = true;
-      reduced.removeEventListener("change", reset);
+      reduced.removeEventListener("change", reduce);
       window.removeEventListener("pagehide", reset);
       reset();
       if (!track.closest('[data-mode="paged"]')) track.style.removeProperty("transform");

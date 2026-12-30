@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -125,7 +126,7 @@ function handleContextShortcut(
   }
 }
 
-export function BookGridTile({
+export const BookGridTile = memo(function BookGridTile({
   book,
   selecting,
   selected,
@@ -193,9 +194,9 @@ export function BookGridTile({
       </div>
     </article>
   );
-}
+});
 
-export function BookListRow({
+export const BookListRow = memo(function BookListRow({
   book,
   selecting,
   selected,
@@ -208,7 +209,7 @@ export function BookListRow({
 
   return (
     <article
-      className="flex min-h-[84px] items-center gap-2 border-b border-[var(--border-hair)] bg-[var(--bg-sheet)] px-3.5 py-2.5 transition-colors first:border-t first:border-t-[var(--border-hair)] hover:bg-[color-mix(in_oklab,var(--bg-whisper)_50%,var(--bg-sheet))] last:border-b sm:px-4"
+      className="flex min-h-[84px] [&:nth-child(n+21)]:[content-visibility:auto] [&:nth-child(n+21)]:[contain-intrinsic-block-size:auto_72px] items-center gap-2 border-b border-[var(--border-hair)] bg-[var(--bg-sheet)] px-3.5 py-2.5 transition-colors first:border-t first:border-t-[var(--border-hair)] hover:bg-[color-mix(in_oklab,var(--bg-whisper)_50%,var(--bg-sheet))] last:border-b sm:px-4"
       onContextMenu={(event) => {
         event.preventDefault();
         if (!selecting) onOpenActions(book);
@@ -247,7 +248,7 @@ export function BookListRow({
           </div>
           {book.localFileReleased && <ReleasedCopyNotice />}
           <div className="mt-2 flex items-center gap-2.5">
-            <div className="h-[1.5px] flex-1 overflow-hidden bg-[var(--border-hair)]">
+            <div className="h-[1.5px] flex-1 overflow-hidden bg-[var(--bg-whisper)]">
               <div
                 className="h-full bg-[var(--accent-vermilion)]"
                 style={{
@@ -272,4 +273,4 @@ export function BookListRow({
       ) : null}
     </article>
   );
-}
+});

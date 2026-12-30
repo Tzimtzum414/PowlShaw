@@ -73,6 +73,9 @@ function entryTime(post: SalonPostItem, sort: SalonSort) {
   return last > post.createdAt ? last : post.createdAt;
 }
 
+// RichEditorialHtml requires both handlers, even for inert text previews.
+const previewActions = { onMedia: () => {}, onRead: () => {} };
+
 export function SalonEntry({
   post,
   view,
@@ -83,8 +86,9 @@ export function SalonEntry({
   like,
   onLike,
   onRead: onOpenWork,
-  onMedia,
-}: SalonActions & {
+  onMedia = previewActions.onMedia,
+}: Omit<SalonActions, "onMedia"> & {
+  onMedia?: SalonActions["onMedia"];
   post: ReferencedPost;
   view: Pick<PowlshawSpaceViewProps, "isLoggedIn" | "onRequireLogin" | "isDeniedWork">;
   listed?: SalonPostItem | undefined;
@@ -93,6 +97,7 @@ export function SalonEntry({
   sort?: SalonSort;
 }) {
   const preview = Boolean(onOpen);
+  const htmlActions = preview ? previewActions : { onMedia, onRead: onOpenWork };
   const folio = post.kind === "folio" ? folioType(post) : undefined;
   const collection = folio === "personal_collection";
   const official = folio === "official_work";
@@ -221,12 +226,7 @@ export function SalonEntry({
         <>
           <blockquote className="ps-salon-quote ps-marginalia">
             {preview || post.quoteText.includes("[黑幕]") ? (
-              <RichEditorialHtml
-                preview={preview}
-                fallback={post.quoteText}
-                onMedia={onMedia}
-                onRead={onOpenWork}
-              />
+              <RichEditorialHtml preview={preview} fallback={post.quoteText} {...htmlActions} />
             ) : (
               <span>{post.quoteText}</span>
             )}
@@ -240,8 +240,7 @@ export function SalonEntry({
             preview={preview}
             html={post.sanitizedHtml}
             fallback={body}
-            onMedia={onMedia}
-            onRead={onOpenWork}
+            {...htmlActions}
           />
         </div>
       )}

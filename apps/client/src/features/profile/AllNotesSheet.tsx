@@ -1,4 +1,6 @@
 import {
+  useCallback,
+  useDeferredValue,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -8,6 +10,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { ConfirmDialog, useConfirmIntent } from "../../components/ConfirmDialog";
 import { Icon } from "@/components/primitives";
 import {
   HIGHLIGHT_STYLES,
@@ -212,7 +215,21 @@ function NotesEmptyState({
   );
 }
 
-type DeskEditorHandle = { hasUnsaved: () => boolean };
+type DeskEditorHandle = {
+  dirty: boolean;
+  busy: boolean;
+  revision: symbol;
+  discard: () => void;
+};
+
+type NoteExit = { kind: "back" | "close" | "location" } | { kind: "switch"; target: string };
+
+const discardLabels = {
+  back: "放弃修改并返回列表",
+  close: "放弃修改并关闭",
+  location: "放弃修改并查看原文",
+  switch: "放弃修改并切换笔记",
+};
 
 function NoteDetailPane({
   ref,
@@ -227,6 +244,8 @@ function NoteDetailPane({
   onOpenExcerpt,
   onNotify,
   onBackMobile,
+  onDeleted,
+  onEditingChange,
 }: {
   ref?: Ref<DeskEditorHandle>;
   mark: ReaderHighlightMark;
@@ -239,7 +258,9 @@ function NoteDetailPane({
   onOpenLocation?: () => void;
   onOpenExcerpt?: () => void;
   onNotify: Props["onNotify"];
-  onBackMobile?: () => void;
+  onBackMobile: () => void;
+  onDeleted: () => void;
+  onEditingChange: (key: string | null) => void;
 }) {
   const readonlyLibrary = isLibraryMark(mark);
   const [note, setNote] = useState(mark.note);
@@ -256,14 +277,27 @@ function NoteDetailPane({
       color !== (mark.customColor ? "custom" : mark.color) ||
       style !== (mark.style ?? "fill"));
 
-  useEffect(() => {
+  const key = markKey(mark);
+  const discard = useCallback(() => {
     setNote(mark.note);
     setColor(mark.customColor ? "custom" : mark.color);
     setStyle(mark.style ?? "fill");
     setConfirmDelete(false);
-  }, [mark.id, mark.note, mark.color, mark.customColor, mark.style]);
+    setTagInput("");
+  }, [mark.note, mark.color, mark.customColor, mark.style]);
 
-  useImperativeHandle(ref, () => ({ hasUnsaved: () => dirty }), [dirty]);
+  useEffect(discard, [discard]);
+  useLayoutEffect(() => {
+    onEditingChange(dirty ? key : null);
+  }, [dirty, key, onEditingChange]);
+  useImperativeHandle(ref, () => ({ dirty, busy, revision: Symbol(), discard }), [
+    dirty,
+    busy,
+    discard,
+    note,
+    color,
+    style,
+  ]);
 
   const swatch = HIGHLIGHT_SWATCHES.find(
     (item) => item.color === (color === "custom" ? mark.color : color),
@@ -297,8 +331,9 @@ function NoteDetailPane({
       onDeleteMark(mark.id, mark.partition),
     );
     if (done) {
+      discard();
       onNotify("笔记已删除", "success");
-      onBackMobile?.();
+      onDeleted();
     }
   }
 
@@ -314,16 +349,14 @@ function NoteDetailPane({
       {/* Detail header */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hair)] px-5 py-3 lg:px-8">
         <div className="flex min-w-0 items-center gap-2">
-          {onBackMobile && (
-            <button
-              type="button"
-              onClick={onBackMobile}
-              className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-1 border-0 bg-transparent px-1 text-[13px] text-[var(--ink-secondary)] lg:hidden"
-            >
-              <Icon name="chevron-left" size={18} />
-              返回列表
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onBackMobile}
+            className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-1 border-0 bg-transparent px-1 text-[13px] text-[var(--ink-secondary)] lg:hidden"
+          >
+            <Icon name="chevron-left" size={18} />
+            返回列表
+          </button>
           <span className="ps-ui-label truncate text-[12px] text-[var(--ink-muted)]">
             {readonlyLibrary
               ? "破晓文库划线"
@@ -617,8 +650,39 @@ function NoteDetailPane({
   );
 }
 
+const emptyMarks: readonly ReaderHighlightMark[] = [];
+
+function useLibraryMarks(scope: string | null | undefined) {
+  const [snapshot, setSnapshot] = useState<{
+    scope: typeof scope;
+    marks: readonly ReaderHighlightMark[];
+  } | null>(null);
+  useEffect(() => {
+    // Give the native dialog a paint before enumerating storage.
+    let frame: number;
+    function schedule() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          setSnapshot({ scope, marks: loadLibraryLocalMarks(scope) });
+        });
+      });
+    }
+    function storageChanged(event: StorageEvent) {
+      if (event.key === null || event.key.startsWith("ps_local_marks_v2:")) schedule();
+    }
+    schedule();
+    window.addEventListener("storage", storageChanged);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("storage", storageChanged);
+    };
+  }, [scope]);
+  return snapshot && snapshot.scope === scope ? snapshot.marks : null;
+}
+
 export function AllNotesSheet({
-  marks: source = [],
+  marks: source = emptyMarks,
   books: shelf,
   session,
   savePng,
@@ -650,6 +714,15 @@ export function AllNotesSheet({
   const [metaMap, setMetaMap] = useState<Record<string, NoteMetaRecord>>(() => getAllNoteMeta());
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const owner = JSON.stringify([session?.authenticated, session?.accountScope, session?.userId]);
+  const { pending, request, take, dismiss, invalidate } = useConfirmIntent<{
+    owner: string;
+    source: string;
+    revision: symbol;
+    exit: NoteExit;
+  }>();
+  useLayoutEffect(() => invalidate, [owner, invalidate]);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [excerptKey, setExcerptKey] = useState<string | null>(null);
 
@@ -668,10 +741,11 @@ export function AllNotesSheet({
     };
   }, []);
 
-  const combinedSource = useMemo(() => {
-    const libraryMarks = loadLibraryLocalMarks(session?.accountScope);
-    return [...source, ...libraryMarks];
-  }, [source, session?.accountScope]);
+  const libraryMarks = useLibraryMarks(session?.accountScope);
+  const combinedSource = useMemo(
+    () => (libraryMarks?.length ? [...source, ...libraryMarks] : source),
+    [source, libraryMarks],
+  );
 
   const { marks, books, bookCounts } = useMemo(() => {
     const revoked = new Set(
@@ -737,7 +811,9 @@ export function AllNotesSheet({
     return { all: marks.length, starred, recent, unanchored, library };
   }, [marks, metaMap]);
 
-  const search = useMemo(() => noteSearch(query), [query]);
+  const deferredQuery = useDeferredValue(query);
+  const updating = query !== deferredQuery || libraryMarks === null;
+  const search = useMemo(() => noteSearch(deferredQuery), [deferredQuery]);
   const results = useMemo(
     () =>
       filterNotes(marks, {
@@ -756,12 +832,19 @@ export function AllNotesSheet({
   );
 
   const activeMark = useMemo(() => {
+    // A filter or the delayed library scan must not replace an unsaved editor.
+    // Only retain the key, so takedown and account changes still apply immediately.
+    if (editingKey) {
+      const edited = marks.find((m) => markKey(m) === editingKey);
+      if (edited) return edited;
+    }
     if (selectedKey) {
       const found = results.find((m) => markKey(m) === selectedKey);
       if (found) return found;
     }
     return results[0];
-  }, [results, selectedKey]);
+  }, [results, selectedKey, editingKey, marks]);
+  const activeKey = activeMark && markKey(activeMark);
 
   const excerpt = useMemo(() => {
     if (!excerptKey) return undefined;
@@ -771,6 +854,7 @@ export function AllNotesSheet({
 
   const { run: runExport, busy: saving, status: exportStatus } = useProfileAction();
   const exportMarks = useMemo(() => {
+    if (!showExportPanel || updating) return [];
     return results.flatMap((mark) => {
       const removed = mark.anchorState === "detached" || !mark.bookId;
       if (includeQuotes && !removed) return [mark];
@@ -783,7 +867,7 @@ export function AllNotesSheet({
         },
       ];
     });
-  }, [includeQuotes, results]);
+  }, [showExportPanel, updating, includeQuotes, results]);
 
   const activeFilterCount =
     (kind !== "all" ? 1 : 0) +
@@ -800,34 +884,150 @@ export function AllNotesSheet({
     (personalNote || (!!excerpt?.bookId?.trim() && (!shelf || !!sourceBook)));
   const canShareNote = available && !!excerpt?.note?.trim();
 
+  const guard = useCallback(
+    (exit: NoteExit) => {
+      const editor = deskRef.current;
+      if (editor?.busy) return false;
+      if (!editor?.dirty || !activeKey) return true;
+      request({ owner, source: activeKey, revision: editor.revision, exit });
+      return false;
+    },
+    [activeKey, owner, request],
+  );
+
+  const selectNote = useCallback(
+    (target: string) => {
+      if (target !== activeKey && !guard({ kind: "switch", target })) return;
+      setSelectedKey(target);
+      setMobileDetailOpen(true);
+    },
+    [activeKey, guard],
+  );
+
+  function returnToList() {
+    if (guard({ kind: "back" })) setMobileDetailOpen(false);
+  }
+
+  function closeWorkspace() {
+    if (guard({ kind: "close" })) onClose();
+  }
+
   function guardedClose() {
-    if (excerptKey) {
-      setExcerptKey(null);
-      return;
-    }
-    if (mobileDetailOpen) {
-      if (deskRef.current?.hasUnsaved() && !window.confirm("当前笔记有未保存修改，确定返回列表？"))
-        return;
-      setMobileDetailOpen(false);
-      return;
-    }
-    if (deskRef.current?.hasUnsaved() && !window.confirm("当前笔记有未保存修改，确定关闭？"))
-      return;
-    onClose();
+    if (excerptKey) setExcerptKey(null);
+    else if (mobileDetailOpen && !window.matchMedia?.("(min-width: 1024px)").matches)
+      returnToList();
+    else closeWorkspace();
   }
   useBackHandler(true, guardedClose);
 
-  function highlight(value: string) {
-    return search.split(value).map(({ text, matched }, index) =>
-      matched ? (
-        <mark key={index} className="profile-note-match">
-          {text}
-        </mark>
-      ) : (
-        text
-      ),
-    );
+  function approveExit(id: number) {
+    const intent = take(id);
+    const editor = deskRef.current;
+    if (
+      !intent ||
+      intent.owner !== owner ||
+      intent.source !== activeKey ||
+      !editor?.dirty ||
+      editor.busy ||
+      editor.revision !== intent.revision ||
+      !activeMark
+    )
+      return;
+
+    const { exit } = intent;
+    switch (exit.kind) {
+      case "back":
+        editor.discard();
+        setMobileDetailOpen(false);
+        break;
+      case "close":
+        onClose();
+        break;
+      case "location":
+        if (!isLibraryMark(activeMark) && canOpenNoteLocation(activeMark))
+          openNoteLocation(activeMark);
+        break;
+      case "switch":
+        if (!results.some((mark) => markKey(mark) === exit.target)) return;
+        setEditingKey(null);
+        setSelectedKey(exit.target);
+        setMobileDetailOpen(true);
+        break;
+    }
   }
+
+  const { isDark } = actions;
+  const noteRows = useMemo(() => {
+    function highlight(value: string) {
+      return search.split(value).map(({ text, matched }, index) =>
+        matched ? (
+          <mark key={index} className="profile-note-match">
+            {text}
+          </mark>
+        ) : (
+          text
+        ),
+      );
+    }
+
+    return results.map((m) => {
+      const key = markKey(m);
+      const isActive = activeKey === key;
+      const swatch = HIGHLIGHT_SWATCHES.find((item) => item.color === m.color);
+      const info = metaMap[noteMetaKey(m)];
+      const borderHex = m.customColor ?? (isDark ? swatch?.nightHex : swatch?.dayHex);
+      return (
+        <button
+          key={key}
+          type="button"
+          aria-current={isActive ? "true" : undefined}
+          onClick={() => selectNote(key)}
+          className="profile-note-row block w-full cursor-pointer border-0 border-l-2 bg-transparent px-4 py-3.5 text-left transition-colors hover:bg-[var(--bg-whisper)]/45"
+          style={{
+            borderLeftColor: isActive ? "var(--accent-vermilion)" : "transparent",
+            backgroundColor: isActive ? "var(--bg-whisper)" : "transparent",
+          }}
+        >
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="ps-display-title min-w-0 truncate text-[14.5px] text-[var(--ink-primary)]">
+              {m.bookTitle ? highlight(`《${m.bookTitle}》`) : "原书已移除"}
+            </span>
+            <span className="ps-ui-label ps-tabular shrink-0 text-[11.5px] text-[var(--ink-muted)]">
+              {info?.starred ? "★ " : ""}
+              {formatShortDate(m.updatedAt || m.createdAt)}
+            </span>
+          </div>
+          {m.chapterTitle && (
+            <p className="ps-ui-label m-0 mt-0.5 truncate text-[12px] text-[var(--ink-muted)]">
+              {highlight(m.chapterTitle)}
+            </p>
+          )}
+          {m.exact?.trim() && (
+            <p
+              className="ps-marginalia m-0 mt-2 line-clamp-2 border-l-2 pl-2.5 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]"
+              style={{ borderColor: borderHex }}
+            >
+              {highlight(m.exact)}
+            </p>
+          )}
+          {m.note?.trim() && (
+            <p className="ps-prose m-0 mt-1.5 line-clamp-2 text-[13.5px] leading-relaxed text-[var(--ink-primary)]">
+              {highlight(m.note)}
+            </p>
+          )}
+          {(info?.tags?.length ?? 0) > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {info!.tags!.slice(0, 3).map((t) => (
+                <span key={t} className="ps-ui-label text-[11.5px] text-[var(--ink-muted)]">
+                  #{t}
+                </span>
+              ))}
+            </div>
+          )}
+        </button>
+      );
+    });
+  }, [results, activeKey, isDark, metaMap, search, selectNote]);
 
   function resetAll() {
     setCollection("all");
@@ -843,7 +1043,7 @@ export function AllNotesSheet({
 
   function download() {
     const count = exportMarks.length;
-    if (saving || !count) return;
+    if (saving || updating || !count) return;
     const opts: NotesExportOptions = { includeQuotes, includeMeta, includeTagsAndStyle };
     void runExport(
       `正在导出 ${count} 条笔记…`,
@@ -888,6 +1088,7 @@ export function AllNotesSheet({
         aria-label="全部笔记与划线"
         className="fixed inset-0 z-50 m-0 flex h-dvh max-h-none w-full max-w-none items-stretch justify-center border-0 bg-transparent p-0 lg:items-center lg:p-6"
         onCancel={(event) => {
+          if (event.target !== event.currentTarget) return;
           event.preventDefault();
           guardedClose();
         }}
@@ -929,7 +1130,7 @@ export function AllNotesSheet({
               <button
                 type="button"
                 aria-label="关闭笔记工作区"
-                onClick={guardedClose}
+                onClick={closeWorkspace}
                 className="flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
               >
                 <Icon name="x" size={19} />
@@ -992,11 +1193,15 @@ export function AllNotesSheet({
                   />
                   <button
                     type="button"
-                    disabled={!exportMarks.length || saving}
+                    disabled={updating || !exportMarks.length || saving}
                     onClick={download}
                     className="ps-cta ps-cta--compact min-h-[40px] px-4"
                   >
-                    {saving ? "导出中…" : `导出当前 ${exportMarks.length} 条`}
+                    {saving
+                      ? "导出中…"
+                      : updating
+                        ? "正在更新…"
+                        : `导出当前 ${exportMarks.length} 条`}
                   </button>
                 </div>
               </div>
@@ -1005,7 +1210,11 @@ export function AllNotesSheet({
           )}
 
           {/* Workspace Body */}
-          {!marks.length ? (
+          {!marks.length && !libraryMarks ? (
+            <p role="status" className="profile-hint p-4">
+              正在读取文库划线…
+            </p>
+          ) : !marks.length ? (
             <div className="flex flex-1 items-center justify-center">
               <NotesEmptyState
                 title="案头尚未记下笔记"
@@ -1309,7 +1518,10 @@ export function AllNotesSheet({
                 </div>
 
                 {/* Note List Stream */}
-                <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-[var(--border-hair)]">
+                <div
+                  aria-busy={updating}
+                  className="min-h-0 flex-1 overflow-y-auto divide-y divide-[var(--border-hair)]"
+                >
                   {!results.length ? (
                     <NotesEmptyState
                       title="没有匹配的笔记"
@@ -1326,75 +1538,7 @@ export function AllNotesSheet({
                       }
                     />
                   ) : (
-                    results.map((m) => {
-                      const key = markKey(m);
-                      const isActive = activeMark && markKey(activeMark) === key;
-                      const swatch = HIGHLIGHT_SWATCHES.find((item) => item.color === m.color);
-                      const info = metaMap[noteMetaKey(m)];
-                      const borderHex =
-                        m.customColor ?? (actions.isDark ? swatch?.nightHex : swatch?.dayHex);
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          aria-current={isActive ? "true" : undefined}
-                          onClick={() => {
-                            if (
-                              deskRef.current?.hasUnsaved() &&
-                              !window.confirm("当前笔记有未保存修改，确定切换条目？")
-                            )
-                              return;
-                            setSelectedKey(key);
-                            setMobileDetailOpen(true);
-                          }}
-                          className="block w-full cursor-pointer border-0 border-l-2 bg-transparent px-4 py-3.5 text-left transition-colors hover:bg-[var(--bg-whisper)]/45"
-                          style={{
-                            borderLeftColor: isActive ? "var(--accent-vermilion)" : "transparent",
-                            backgroundColor: isActive ? "var(--bg-whisper)" : "transparent",
-                          }}
-                        >
-                          <div className="flex items-baseline justify-between gap-2">
-                            <span className="ps-display-title min-w-0 truncate text-[14.5px] text-[var(--ink-primary)]">
-                              {m.bookTitle ? highlight(`《${m.bookTitle}》`) : "原书已移除"}
-                            </span>
-                            <span className="ps-ui-label ps-tabular shrink-0 text-[11.5px] text-[var(--ink-muted)]">
-                              {info?.starred ? "★ " : ""}
-                              {formatShortDate(m.updatedAt || m.createdAt)}
-                            </span>
-                          </div>
-                          {m.chapterTitle && (
-                            <p className="ps-ui-label m-0 mt-0.5 truncate text-[12px] text-[var(--ink-muted)]">
-                              {highlight(m.chapterTitle)}
-                            </p>
-                          )}
-                          {m.exact?.trim() && (
-                            <p
-                              className="ps-marginalia m-0 mt-2 line-clamp-2 border-l-2 pl-2.5 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]"
-                              style={{ borderColor: borderHex }}
-                            >
-                              {highlight(m.exact)}
-                            </p>
-                          )}
-                          {m.note?.trim() && (
-                            <p className="ps-prose m-0 mt-1.5 line-clamp-2 text-[13.5px] leading-relaxed text-[var(--ink-primary)]">
-                              {highlight(m.note)}
-                            </p>
-                          )}
-                          {(info?.tags?.length ?? 0) > 0 && (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {info!.tags!.slice(0, 3).map((t) => (
-                                <span
-                                  key={t}
-                                  className="ps-ui-label text-[11.5px] text-[var(--ink-muted)]"
-                                >
-                                  #{t}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </button>
-                      );
-                    })
+                    noteRows
                   )}
                 </div>
               </div>
@@ -1405,6 +1549,7 @@ export function AllNotesSheet({
               >
                 {activeMark ? (
                   <NoteDetailPane
+                    key={activeKey}
                     ref={deskRef}
                     mark={activeMark}
                     meta={metaMap[noteMetaKey(activeMark)]}
@@ -1414,12 +1559,22 @@ export function AllNotesSheet({
                     onUpdateMark={actions.onUpdateMark}
                     onDeleteMark={actions.onDeleteMark}
                     onNotify={actions.onNotify}
-                    onBackMobile={() => setMobileDetailOpen(false)}
+                    onBackMobile={returnToList}
+                    onEditingChange={setEditingKey}
+                    onDeleted={() => {
+                      setEditingKey(null);
+                      setSelectedKey(null);
+                      setMobileDetailOpen(false);
+                    }}
                     {...(activeMark.bookId &&
                     !isLibraryMark(activeMark) &&
                     canOpenNoteLocation(activeMark) &&
                     onOpenBookAtLocation
-                      ? { onOpenLocation: () => openNoteLocation(activeMark) }
+                      ? {
+                          onOpenLocation: () => {
+                            if (guard({ kind: "location" })) openNoteLocation(activeMark);
+                          },
+                        }
                       : {})}
                     {...(activeMark.exact?.trim()
                       ? { onOpenExcerpt: () => setExcerptKey(markKey(activeMark)) }
@@ -1439,6 +1594,19 @@ export function AllNotesSheet({
         </section>
       </dialog>
 
+      {pending && (
+        <ConfirmDialog
+          key={pending.id}
+          title="放弃未保存的修改？"
+          message="当前笔记的修改尚未保存，放弃后无法恢复。"
+          cancelLabel="继续编辑"
+          actions={[
+            { value: "discard", label: discardLabels[pending.value.exit.kind], tone: "danger" },
+          ]}
+          onDismiss={() => dismiss(pending.id)}
+          onChoose={() => approveExit(pending.id)}
+        />
+      )}
       {excerpt && (
         <ExcerptCardModal
           open

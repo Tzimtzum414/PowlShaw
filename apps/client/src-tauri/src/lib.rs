@@ -45,6 +45,9 @@ fn request_error_code(name: &str, error: &anyhow::Error) -> String {
     if error.is::<privacy::Locked>() {
         return "app_locked".into();
     }
+    if error.chain().any(|e| e.is::<ps_sync_byos::SyncCancelled>()) {
+        return "byos_sync_cancelled".into();
+    }
     if let Some(api) = error.downcast_ref::<remote::ApiError>() {
         let code = safe_api_code(&api.0).unwrap_or_else(|| format!("{name}_failed"));
         if name.starts_with("byos_onedrive_")
@@ -113,6 +116,10 @@ struct State {
     share_fence: native::ShareFence,
     backups: Mutex<sync::BackupSession>,
     privacy: Mutex<privacy::Access>,
+    privacy_init: Mutex<()>,
+    startup: Mutex<()>,
+    fonts: Arc<media::DeviceFonts>,
+    refreshing: std::sync::atomic::AtomicBool,
     imports: Mutex<()>,
     sync: Mutex<()>,
     drive_auth: sync::DriveAuth,
@@ -145,6 +152,33 @@ async fn dispatch(
         return Err("invalid_input".into());
     }
     let app = webview.app_handle().clone();
+    if name == "applock_set_state" {
+        let event = args["state"].as_str().ok_or("invalid_input")?;
+        let receipt = app
+            .state::<State>()
+            .receive_applock_state(event, std::time::Instant::now())?;
+        return match receipt {
+            privacy::Receipt::Ready(locked) => Ok(Value::Bool(locked)),
+            privacy::Receipt::Cold(reply) => tauri::async_runtime::spawn_blocking(move || {
+                app.state::<State>()
+                    .init_privacy(&app)
+                    .map_err(|e| request_error_code(name, &e))?;
+                reply
+                    .try_recv()
+                    .map(Value::Bool)
+                    .map_err(|_| "app_locked".to_owned())
+            })
+            .await
+            .map_err(|_| "task_failed")?,
+        };
+    }
+    if name == "byos_cancel_sync" {
+        match args.get("jobId") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(id)) if uuid::Uuid::parse_str(id).is_ok() => {}
+            _ => return Err("invalid_input".into()),
+        }
+    }
     let args = args.clone();
     let job = sync::management::ActiveSyncGuard::enqueue(name, &args, &app);
     tauri::async_runtime::spawn_blocking(move || {
@@ -243,6 +277,12 @@ pub fn run() {
     register(builder)
         .register_asynchronous_uri_scheme_protocol("psreader", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
+            let admitted = app
+                .state::<State>()
+                .privacy
+                .lock()
+                .ok()
+                .and_then(|mut access| access.resource_epoch());
 
             tauri::async_runtime::spawn_blocking(move || {
                 let state = app.state::<State>();
@@ -250,7 +290,7 @@ pub fn run() {
                 let result = {
                     let mut response = tauri::http::Response::builder();
                     if request.method() == "GET"
-                        && let Some(epoch) = resource()
+                        && let Some(epoch) = admitted
                         && request.uri().path().starts_with("/v3/avatar/")
                         && let Ok((mime, bytes)) = remote::avatar(&state, request.uri())
                         && resource() == Some(epoch)
@@ -262,7 +302,7 @@ pub fn run() {
                             .body(bytes)
                             .unwrap()
                     } else if request.method() == "GET"
-                        && let Some(epoch) = resource()
+                        && let Some(epoch) = admitted
                         && let Ok(r) = state.host.handle(&request.uri().to_string())
                         && resource() == Some(epoch)
                     {

@@ -5,7 +5,7 @@
  * Hard Invariants:
  * - Breakpoints stay locked to 640 / 1024 / 1280 from tokens.css
  * - Display weights stay below the heavy display tier, with no forced declarations or grain textures
- * - `color-mix()` strictly `in oklab`
+ * - `color-mix` strictly `in oklab`
  * - Subtle four-edge rim in dark mode + OLED pure black (`gallery` night)
  * - Toggleable paper mist (`[data-mist="off"]` degrades cleanly to 100% solid pure paper)
  * - Dual-track safe area insets (`max(--ps-safe-*, env(safe-area-inset-*))`)
@@ -39,17 +39,17 @@
   --ps-touch-target: 44px;
 
   /* Unified editorial paper canvas. Elevated surfaces stay close to the page. */
-  --bg-page: #faf7f1;
-  --bg-sheet: #fdf9f2;
-  --bg-whisper: #f3efe8;
+  --bg-page: #f5f4f0;
+  --bg-sheet: #fcfbf8;
+  --bg-whisper: #eae9e3;
   --ps-surface-elevated: var(--bg-sheet);
-  --ink-primary: #1e1c19;
-  --ink-secondary: #514e4b;
-  --ink-muted: #676461;
-  --border-control: #807e7a;
+  --ink-primary: #1c1c1a;
+  --ink-secondary: #4b4b48;
+  --ink-muted: #605f5b;
+  --border-control: #767570;
 
   /* The rail follows the chosen paper so dark OLED surfaces read as one carved plane. */
-  --ps-surface-rail: #f4f0e9;
+  --ps-surface-rail: #efeee9;
   --ps-rail-divider: color-mix(in oklab, var(--ink-primary) 12%, transparent);
 
   /* Flat paper edges with a curved fore-edge and a shallow mobile sheet lip. */
@@ -119,59 +119,77 @@
 
 /* Match the shared paper selectors so each client palette wins the cascade. */
 :root[data-paper="washi"] {
-  --bg-page: #faf7f1;
-  --bg-sheet: #fdf9f2;
-  --bg-whisper: #f3efe8;
-  --ps-surface-rail: #f4f0e9;
-  --ink-primary: #1e1c19;
-  --ink-secondary: #514e4b;
-  --ink-muted: #676461;
-  --border-control: #807e7a;
+  --bg-page: #f5f4f0;
+  --bg-sheet: #fcfbf8;
+  --bg-whisper: #eae9e3;
+  --ps-surface-rail: #efeee9;
+  --ink-primary: #1c1c1a;
+  --ink-secondary: #4b4b48;
+  --ink-muted: #605f5b;
+  --border-control: #767570;
 }
 
 :root[data-paper="porcelain"] {
-  --bg-page: #f8f0e5;
-  --bg-sheet: #fbf3e7;
-  --bg-whisper: #f2e9dc;
-  --ps-surface-rail: #f3ebdf;
-  --ink-primary: #201d19;
-  --ink-secondary: #524e49;
-  --ink-muted: #67625c;
-  --border-control: #817c76;
+  --bg-page: #efebe3;
+  --bg-sheet: #f8f5ef;
+  --bg-whisper: #e5dfd4;
+  --ps-surface-rail: #e8e3d9;
+  --ink-primary: #1f1d1a;
+  --ink-secondary: #4d4944;
+  --ink-muted: #5d5851;
+  --border-control: #716c65;
 }
 
 :root[data-paper="dawn"] {
-  --bg-page: #eff4f9;
-  --bg-sheet: #f4f8fc;
-  --bg-whisper: #ecf1f5;
-  --ps-surface-rail: #f0f4f8;
-  --ink-primary: #1a1e22;
-  --ink-secondary: #4d5257;
-  --ink-muted: #63696e;
-  --border-control: #7d8388;
+  --bg-page: #eef2f6;
+  --bg-sheet: #f8fafc;
+  --bg-whisper: #e3e9f0;
+  --ps-surface-rail: #e7ecf2;
+  --ink-primary: #191e23;
+  --ink-secondary: #464c52;
+  --ink-muted: #5b6167;
+  --border-control: #70777d;
 }
 
 :root[data-paper="gallery"] {
-  --bg-page: #fcfcfc;
+  --bg-page: #f4f4f5;
   --bg-sheet: #ffffff;
-  --bg-whisper: #f4f4f4;
-  --ps-surface-rail: #f2f2f2;
-  --ink-primary: #1a1a1a;
-  --ink-secondary: #4f4f4f;
-  --ink-muted: #656565;
-  --border-control: #7f7f7f;
+  --bg-whisper: #e9e9ec;
+  --ps-surface-rail: #ececee;
+  --ink-primary: #18181b;
+  --ink-secondary: #49494e;
+  --ink-muted: #606065;
+  --border-control: #76767b;
 }
 
 :root[data-theme="dark"],
 :root:has(> head > meta[name="color-scheme"][content="dark"]) {
-  --bg-page: #1c1915;
-  --bg-sheet: #26221e;
-  --bg-whisper: #2c2924;
+  --bg-page: #181716;
+  --bg-sheet: #222120;
+  --bg-whisper: #2b2a28;
   --ps-surface-elevated: var(--bg-sheet);
-  --ink-primary: #efece7;
-  --ink-secondary: #bcb9b5;
-  --ink-muted: #9a9893;
-  --border-control: #7f7d79;
+  --ink-primary: #e7e5e1;
+  --ink-secondary: #b9b7b3;
+  --ink-muted: #a4a29e;
+  --border-control: #898783;
+  --ps-surface-rail: #131211;
+  --ps-rail-divider: rgba(240, 238, 232, 0.08);
+
+  /* A dark meta override can be active while the OS is light. */
+  --accent-vermilion: #cc6258;
+  --accent-vermilion-ink: #f09f95;
+  --zone-salon-accent: #65a89b;
+  --zone-salon-ink: #82c2b5;
+  --accent-indigo: #86a3ba;
+  --accent-indigo-ink: #afc6d8;
+  --palette-shiqing: #7db0c8;
+  --palette-tuorong: #c9a47f;
+  --surface-salon-canvas: color-mix(in oklab, var(--zone-salon-accent) 4%, var(--bg-page));
+  --surface-salon-cite: color-mix(in oklab, var(--zone-salon-accent) 11%, var(--bg-sheet));
+  --surface-salon-reply: color-mix(in oklab, var(--zone-salon-accent) 5%, var(--bg-whisper));
+  --surface-diff-del: color-mix(in oklab, var(--accent-vermilion) 14%, var(--bg-sheet));
+  --border-hair: color-mix(in oklab, var(--ink-primary) 16%, transparent);
+  --heimu-bg: #52504c;
 
   /* A fine rim keeps all four edges visible on dark paper. */
   --ps-border-card: rgba(240, 238, 232, 0.08);
@@ -197,9 +215,6 @@
   --ps-reader-scrim: rgba(0, 0, 0, 0.05);
   --ps-drawer-reading-shadow:
     inset 0 0 0 1px rgba(240, 238, 232, 0.1), 0 22px 58px -14px rgba(0, 0, 0, 0.68);
-
-  --ps-surface-rail: #151310;
-  --ps-rail-divider: rgba(240, 238, 232, 0.08);
 }
 
 /* Older WebViews do not inherit custom properties on ::backdrop. */
@@ -218,66 +233,83 @@ dialog.ps-dialog::backdrop {
 
 :root[data-theme="dark"][data-paper="washi"],
 :root:has(> head > meta[name="color-scheme"][content="dark"])[data-paper="washi"] {
-  --bg-page: #1c1915;
-  --bg-sheet: #26221e;
-  --bg-whisper: #2c2924;
+  --bg-page: #181716;
+  --bg-sheet: #222120;
+  --bg-whisper: #2b2a28;
   --ps-surface-elevated: var(--bg-sheet);
-  --ink-primary: #efece7;
-  --ink-secondary: #bcb9b5;
-  --ink-muted: #9a9893;
-  --border-control: #7f7d79;
-  --ps-surface-rail: #151310;
+  --ink-primary: #e7e5e1;
+  --ink-secondary: #b9b7b3;
+  --ink-muted: #a4a29e;
+  --border-control: #898783;
+  --ps-surface-rail: #131211;
 }
 
 :root[data-theme="dark"][data-paper="porcelain"],
 :root:has(> head > meta[name="color-scheme"][content="dark"])[data-paper="porcelain"] {
-  --bg-page: #171616;
-  --bg-sheet: #212020;
-  --bg-whisper: #282727;
-  --ink-primary: #edebea;
-  --ink-secondary: #bab8b7;
-  --ink-muted: #989695;
-  --border-control: #7d7b7a;
-  --ps-surface-rail: #121111;
+  --bg-page: #141416;
+  --bg-sheet: #1e1e21;
+  --bg-whisper: #27272b;
+  --ink-primary: #e5e5e7;
+  --ink-secondary: #b7b7bc;
+  --ink-muted: #a0a0a6;
+  --border-control: #85858b;
+  --ps-surface-rail: #101012;
 }
 
 :root[data-theme="dark"][data-paper="dawn"],
 :root:has(> head > meta[name="color-scheme"][content="dark"])[data-paper="dawn"] {
-  --bg-page: #15191c;
-  --bg-sheet: #1e2327;
-  --bg-whisper: #252b30;
-  --ink-primary: #eaf0f3;
-  --ink-secondary: #b6bdc1;
-  --ink-muted: #959ca0;
-  --border-control: #7a8185;
-  --ps-surface-rail: #0f1316;
+  --bg-page: #13171c;
+  --bg-sheet: #1c2128;
+  --bg-whisper: #252b33;
+  --ink-primary: #e1e7ee;
+  --ink-secondary: #b4bcc4;
+  --ink-muted: #9aa3ac;
+  --border-control: #838c95;
+  --ps-surface-rail: #0f1217;
 }
 
 :root[data-theme="dark"][data-paper="gallery"],
 :root:has(> head > meta[name="color-scheme"][content="dark"])[data-paper="gallery"] {
   --bg-page: #0b0b0c;
-  --bg-sheet: #17171a;
-  --bg-whisper: #232328;
-  --ink-primary: #eeeff0;
-  --ink-secondary: #b2b3b4;
-  --ink-muted: #919293;
-  --border-control: #767778;
-  --ps-surface-rail: #080809;
+  --bg-sheet: #161618;
+  --bg-whisper: #202024;
+  --ink-primary: #e6e7e9;
+  --ink-secondary: #b4b5b9;
+  --ink-muted: #96979c;
+  --border-control: #7b7c81;
+  --ps-surface-rail: #070708;
   --ps-rail-divider: rgba(235, 230, 222, 0.08);
+  --border-hair: color-mix(in oklab, var(--ink-primary) 22%, transparent);
+  --heimu-bg: #56565e;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg-page: #1c1915;
-    --bg-sheet: #26221e;
-    --bg-whisper: #2c2924;
+    --bg-page: #181716;
+    --bg-sheet: #222120;
+    --bg-whisper: #2b2a28;
     --ps-surface-elevated: var(--bg-sheet);
-    --ink-primary: #efece7;
-    --ink-secondary: #bcb9b5;
-    --ink-muted: #9a9893;
-    --border-control: #7f7d79;
-    --ps-surface-rail: #151310;
+    --ink-primary: #e7e5e1;
+    --ink-secondary: #b9b7b3;
+    --ink-muted: #a4a29e;
+    --border-control: #898783;
+    --ps-surface-rail: #131211;
     --ps-rail-divider: rgba(240, 238, 232, 0.08);
+
+    --accent-vermilion: #cc6258;
+    --accent-vermilion-ink: #f09f95;
+    --zone-salon-accent: #65a89b;
+    --zone-salon-ink: #82c2b5;
+    --accent-indigo: #86a3ba;
+    --accent-indigo-ink: #afc6d8;
+    --palette-shiqing: #7db0c8;
+    --palette-tuorong: #c9a47f;
+    --surface-salon-canvas: color-mix(in oklab, var(--zone-salon-accent) 4%, var(--bg-page));
+    --surface-salon-cite: color-mix(in oklab, var(--zone-salon-accent) 11%, var(--bg-sheet));
+    --surface-salon-reply: color-mix(in oklab, var(--zone-salon-accent) 5%, var(--bg-whisper));
+    --surface-diff-del: color-mix(in oklab, var(--accent-vermilion) 14%, var(--bg-sheet));
+    --border-hair: color-mix(in oklab, var(--ink-primary) 16%, transparent);
+    --heimu-bg: #52504c;
   }
 
   :root:not([data-theme="light"]),
@@ -286,46 +318,48 @@ dialog.ps-dialog::backdrop {
   }
 
   :root:not([data-theme="light"])[data-paper="washi"] {
-    --bg-page: #1c1915;
-    --bg-sheet: #26221e;
-    --bg-whisper: #2c2924;
+    --bg-page: #181716;
+    --bg-sheet: #222120;
+    --bg-whisper: #2b2a28;
     --ps-surface-elevated: var(--bg-sheet);
-    --ink-primary: #efece7;
-    --ink-secondary: #bcb9b5;
-    --ink-muted: #9a9893;
-    --border-control: #7f7d79;
-    --ps-surface-rail: #151310;
+    --ink-primary: #e7e5e1;
+    --ink-secondary: #b9b7b3;
+    --ink-muted: #a4a29e;
+    --border-control: #898783;
+    --ps-surface-rail: #131211;
   }
   :root:not([data-theme="light"])[data-paper="porcelain"] {
-    --bg-page: #171616;
-    --bg-sheet: #212020;
-    --bg-whisper: #282727;
-    --ink-primary: #edebea;
-    --ink-secondary: #bab8b7;
-    --ink-muted: #989695;
-    --border-control: #7d7b7a;
-    --ps-surface-rail: #121111;
+    --bg-page: #141416;
+    --bg-sheet: #1e1e21;
+    --bg-whisper: #27272b;
+    --ink-primary: #e5e5e7;
+    --ink-secondary: #b7b7bc;
+    --ink-muted: #a0a0a6;
+    --border-control: #85858b;
+    --ps-surface-rail: #101012;
   }
   :root:not([data-theme="light"])[data-paper="dawn"] {
-    --bg-page: #15191c;
-    --bg-sheet: #1e2327;
-    --bg-whisper: #252b30;
-    --ink-primary: #eaf0f3;
-    --ink-secondary: #b6bdc1;
-    --ink-muted: #959ca0;
-    --border-control: #7a8185;
-    --ps-surface-rail: #0f1316;
+    --bg-page: #13171c;
+    --bg-sheet: #1c2128;
+    --bg-whisper: #252b33;
+    --ink-primary: #e1e7ee;
+    --ink-secondary: #b4bcc4;
+    --ink-muted: #9aa3ac;
+    --border-control: #838c95;
+    --ps-surface-rail: #0f1217;
   }
   :root:not([data-theme="light"])[data-paper="gallery"] {
     --bg-page: #0b0b0c;
-    --bg-sheet: #17171a;
-    --bg-whisper: #232328;
-    --ink-primary: #eeeff0;
-    --ink-secondary: #b2b3b4;
-    --ink-muted: #919293;
-    --border-control: #767778;
-    --ps-surface-rail: #080809;
+    --bg-sheet: #161618;
+    --bg-whisper: #202024;
+    --ink-primary: #e6e7e9;
+    --ink-secondary: #b4b5b9;
+    --ink-muted: #96979c;
+    --border-control: #7b7c81;
+    --ps-surface-rail: #070708;
     --ps-rail-divider: rgba(235, 230, 222, 0.08);
+    --border-hair: color-mix(in oklab, var(--ink-primary) 22%, transparent);
+    --heimu-bg: #56565e;
   }
 }
 
@@ -373,8 +407,14 @@ dialog.ps-dialog::backdrop {
       :root[data-mist="on"],
       :root[data-mist="on"] :is(.ps-reader-root, .ps-library-surface) {
         --ps-surface-nav: color-mix(in oklab, var(--bg-sheet) 90%, transparent);
-        --ps-surface-hud: color-mix(in oklab, var(--bg-sheet) 92%, transparent);
-        --ps-surface-mist: color-mix(in oklab, var(--bg-sheet) 94%, transparent);
+        --ps-surface-hud: var(
+          --ps-dim-panel,
+          color-mix(in oklab, var(--bg-sheet) 92%, transparent)
+        );
+        --ps-surface-mist: var(
+          --ps-dim-panel,
+          color-mix(in oklab, var(--bg-sheet) 94%, transparent)
+        );
         --ps-surface-type: color-mix(in oklab, var(--bg-sheet) 96%, transparent);
         --ps-nav-filter: blur(14px);
         --ps-hud-filter: blur(12px);

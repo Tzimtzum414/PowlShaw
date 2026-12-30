@@ -13,6 +13,7 @@ import {
   listFavoriteFontKeys,
   recordRecentFont,
   removeSavedLocalFamily,
+  resolveFontAlias,
   resetFontCustomScale,
   sampleSentence,
   setFontCustomScale,
@@ -32,7 +33,8 @@ import { activeBookTypography } from "../lib/bookTypography";
 import { publisherMessages } from "./publisherStyles";
 import { mergeTypographyOverrides, type TypographyOverride } from "@powlshaw/contracts";
 import { publisherMode, type PublisherMode } from "./publisherStyles";
-import { Icon, WarmDrawer, WarmSwitch } from "@/components/primitives";
+import { Icon, SegmentTrack, WarmDrawer, WarmSwitch } from "@/components/primitives";
+import { ConfirmDialog, useConfirmIntent } from "../components/ConfirmDialog";
 import { fontImportNotice, importFontFiles, isTauriRuntime } from "@/ports/client-port";
 import {
   DAY_READING_PAPERS,
@@ -143,7 +145,10 @@ function updateTypography(
 }
 
 type Pin = { active: boolean; toggle: () => void; blocked: boolean };
-type Props = {
+type FontRemovalProps = {
+  onRemoveCustomFonts?: (ids: readonly string[]) => Promise<void>;
+};
+type Props = FontRemovalProps & {
   pin?: Pin | undefined;
   display: ReaderDisplay;
   reader: UnifiedReaderViewProps;
@@ -170,7 +175,56 @@ const modes = [
 ] as const;
 
 const flatRowClass = "flex min-h-11 items-center gap-1 border-b border-[var(--border-hair)]";
-const flatChoiceButton = "reader-action reader-choice";
+const directions = [
+  ["rtl", "从右向左"],
+  ["ltr", "从左向右"],
+  ["strip", "条漫长卷"],
+] as const;
+const comicModes = [
+  ["auto", "自动"],
+  ["single", "单页"],
+  ["spread", "双页"],
+] as const;
+const comicFits = [
+  ["fit-page", "整页"],
+  ["fit-width", "适合宽度"],
+] as const;
+const dimLevels = [0, 15, 30, 45] as const;
+
+function TypographyChoices<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: readonly (readonly [T, string])[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <SegmentTrack
+      role="group"
+      aria-label={label}
+      className="min-w-0 flex-1 basis-48"
+      count={options.length}
+      index={options.findIndex(([key]) => key === value)}
+    >
+      {options.map(([key, title]) => (
+        <button
+          type="button"
+          key={key}
+          className="ps-choice min-h-[44px] min-w-[44px]"
+          aria-pressed={key === value}
+          onClick={() => onChange(key)}
+        >
+          {title}
+        </button>
+      ))}
+    </SegmentTrack>
+  );
+}
+
 function LayoutOptions({
   reader,
   direction,
@@ -180,81 +234,44 @@ function LayoutOptions({
   const { prefs, onUpdatePrefs: update } = reader;
   return (
     <>
-      <div
-        className="reader-quick-row"
-        role="group"
-        aria-label={direction ? "漫画方向" : "翻页方式"}
-      >
-        {!direction && <span>翻页</span>}
-        {direction
-          ? (
-              [
-                ["rtl", "从右向左"],
-                ["ltr", "从左向右"],
-                ["strip", "条漫长卷"],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                type="button"
-                key={key}
-                className={flatChoiceButton}
-                aria-pressed={direction === key}
-                onClick={() => setDirection(key)}
-              >
-                {label}
-              </button>
-            ))
-          : modes.map(([key, label]) => (
-              <button
-                type="button"
-                key={key}
-                className={flatChoiceButton}
-                aria-pressed={prefs.pageTurnMode === key}
-                onClick={() => update({ pageTurnMode: key })}
-              >
-                {label}
-              </button>
-            ))}
+      <div className="reader-quick-row flex-wrap">
+        {direction ? (
+          <TypographyChoices
+            label="漫画方向"
+            options={directions}
+            value={direction}
+            onChange={setDirection}
+          />
+        ) : (
+          <>
+            <span>翻页</span>
+            <TypographyChoices
+              label="翻页方式"
+              options={modes}
+              value={prefs.pageTurnMode}
+              onChange={(pageTurnMode) => update({ pageTurnMode })}
+            />
+          </>
+        )}
       </div>
       {direction && direction !== "strip" && comicDisplay && (
         <>
-          <div className={flatRowClass} role="group" aria-label="每屏页数">
-            {(
-              [
-                ["auto", "自动"],
-                ["single", "单页"],
-                ["spread", "双页"],
-              ] as const
-            ).map(([mode, label]) => (
-              <button
-                type="button"
-                key={mode}
-                className={flatChoiceButton}
-                aria-pressed={comicDisplay.mode === mode}
-                onClick={() => comicDisplay.setMode(mode)}
-              >
-                {label}
-              </button>
-            ))}
+          <div className={flatRowClass}>
+            <TypographyChoices
+              label="每屏页数"
+              options={comicModes}
+              value={comicDisplay.mode}
+              onChange={comicDisplay.setMode}
+            />
           </div>
           {comicDisplay.single && (
-            <div className={flatRowClass} role="group" aria-label="单页显示">
-              {(
-                [
-                  ["fit-page", "整页"],
-                  ["fit-width", "适合宽度"],
-                ] as const
-              ).map(([fit, label]) => (
-                <button
-                  type="button"
-                  key={fit}
-                  className={flatChoiceButton}
-                  aria-pressed={comicDisplay.fit === fit}
-                  onClick={() => comicDisplay.setFit(fit)}
-                >
-                  {label}
-                </button>
-              ))}
+            <div className={flatRowClass}>
+              <TypographyChoices
+                label="单页显示"
+                options={comicFits}
+                value={comicDisplay.fit}
+                onChange={comicDisplay.setFit}
+              />
             </div>
           )}
         </>
@@ -395,12 +412,24 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
   );
 }
 
+type FontRemovalIntent = {
+  familyKey: string;
+  family: string;
+  fileId: string;
+  fileName: string | undefined;
+  variant: string;
+  ids: readonly string[];
+  revision: number;
+};
+
 function FontList({
   reader,
   fonts,
   activeFont,
+  pin,
+  onRemoveCustomFonts = reader.onRemoveCustomFonts,
   sample = sampleSentence(),
-}: Pick<Props, "reader" | "fonts" | "activeFont" | "sample">) {
+}: Pick<Props, "reader" | "fonts" | "activeFont" | "sample" | "pin" | "onRemoveCustomFonts">) {
   const {
     onImportCustomFont,
     onImportCustomFontFiles,
@@ -411,11 +440,37 @@ function FontList({
     onNotify,
   } = reader;
   const input = useRef<HTMLInputElement>(null);
+  const picker = useRef<HTMLDivElement>(null);
+  const restoreFamily = useRef<string | null>(null);
   const [importStatus, setImportStatus] = useState("");
   const [pending, setPending] = useState<"import" | "remove" | null>(null);
+  const writing = useRef(false);
+  const {
+    pending: removal,
+    request,
+    take,
+    dismiss,
+    invalidate,
+  } = useConfirmIntent<FontRemovalIntent>();
   const [scaleOpen, setScaleOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const busy = pending !== null;
+  useLayoutEffect(() => {
+    if (busy || removal || !restoreFamily.current) return;
+    const familyKey = restoreFamily.current;
+    restoreFamily.current = null;
+    const root = picker.current;
+    if (!root) return;
+    const active = root.ownerDocument.activeElement;
+    if (active && active !== root.ownerDocument.body && active !== root.closest("dialog")) return;
+    const row = Array.from(root.querySelectorAll<HTMLElement>(".reader-font-row")).find(
+      (item) => item.dataset.familyKey === familyKey,
+    );
+    const target =
+      row?.querySelector<HTMLButtonElement>(".reader-font-row-main") ??
+      root.querySelector<HTMLButtonElement>(".reader-font-toolbar button, .reader-font-row-main");
+    target?.focus({ preventScroll: true });
+  }, [busy, removal]);
   const [initialKeys] = useState(() => new Set(fonts.map((font) => font.key)));
   const newFonts = fonts.filter((font) => !initialKeys.has(font.key));
   const listed = [...newFonts, ...fonts.filter((font) => initialKeys.has(font.key))];
@@ -425,7 +480,8 @@ function FontList({
   const activeWeight = typographyValue(prefs).font.weight;
 
   async function importFont(run: () => Promise<Parameters<typeof fontImportNotice>[0] | void>) {
-    if (busy) return;
+    if (busy || writing.current || removal) return;
+    writing.current = true;
     setPending("import");
     try {
       const result = await run();
@@ -434,17 +490,18 @@ function FontList({
       setImportStatus("字体导入失败，请重试");
       onNotify("字体导入失败，请重试", "error");
     } finally {
+      writing.current = false;
       setPending(null);
     }
   }
 
   const revision = useRef(0);
-  useEffect(
-    () => () => {
+  useLayoutEffect(() => {
+    invalidate();
+    return () => {
       revision.current++;
-    },
-    [],
-  );
+    };
+  }, [reader.book.id, reader.isLoggedIn, reader.book.coReadingTakenDown, pin?.blocked, invalidate]);
   const [warning, setWarning] = useState<{
     font: ReadingFontPreset;
     weight?: number | undefined;
@@ -457,6 +514,7 @@ function FontList({
     allow = false,
     explicitFontKey?: string,
   ) {
+    if (writing.current || removal) return;
     const id = ++revision.current;
     setImportStatus("");
     const targetKey = explicitFontKey ?? font.key;
@@ -561,23 +619,95 @@ function FontList({
     }
   }, [listed]);
 
-  const renderFontRow = (font: ReadingFontPreset) => {
-    const isFav = favSet.has(font.key);
+  function rowSelection(font: ReadingFontPreset) {
     const variants = fontVariantsOf(font);
     const isActive =
       current !== null &&
       (current.key === font.key || Boolean(variants?.some((v) => v.fontKey === current.key)));
-    const selectedVariant = variants
-      ? isActive
-        ? (variants.find(
-            (v) =>
-              v.fontKey === current?.key && (font.source === "custom" || v.weight === activeWeight),
-          ) ??
-          variants.reduce((best, v) =>
-            Math.abs(v.weight - activeWeight) < Math.abs(best.weight - activeWeight) ? v : best,
-          ))
-        : (variants.find((v) => v.weight === 400) ?? variants[0]!)
-      : null;
+    if (!variants) return { isActive, variants, selectedVariant: null };
+    if (font.source === "custom") {
+      // Equal weights can identify different files. Match the displayed file, including aliases.
+      const key = isActive ? current.key : font.key;
+      const selectedVariant = variants.find((v) => v.fontKey === key) ?? variants[0]!;
+      return { isActive, variants, selectedVariant };
+    }
+    const selectedVariant = isActive
+      ? (variants.find((v) => v.fontKey === current.key && v.weight === activeWeight) ??
+        variants.reduce((best, v) =>
+          Math.abs(v.weight - activeWeight) < Math.abs(best.weight - activeWeight) ? v : best,
+        ))
+      : (variants.find((v) => v.weight === 400) ?? variants[0]!);
+    return { isActive, variants, selectedVariant };
+  }
+
+  function removalIntent(font: ReadingFontPreset): FontRemovalIntent | null {
+    const { selectedVariant } = rowSelection(font);
+    const files = font.fileIds?.length
+      ? font.fileIds
+      : font.variants?.map((v) => v.fileId ?? v.fontKey);
+    const ids = [...new Set(files?.length ? files : [font.key])];
+    const fileId =
+      ids.length === 1 ? ids[0] : (selectedVariant?.fileId ?? selectedVariant?.fontKey);
+    if (!fileId || !ids.includes(fileId)) return null;
+    const catalog =
+      reader.customFonts && new Map(reader.customFonts.map((file) => [file.id, file]));
+    if (catalog && !ids.every((id) => catalog.has(id))) return null;
+    return {
+      familyKey: font.key,
+      family: font.label,
+      fileId,
+      fileName: catalog?.get(fileId)?.fileName,
+      variant: selectedVariant?.label ?? font.label,
+      ids,
+      revision: revision.current,
+    };
+  }
+
+  async function removeFont(id: number, scope: "file" | "family") {
+    const intent = take(id);
+    if (!intent || writing.current || busy || pin?.blocked || reader.book.coReadingTakenDown)
+      return;
+    const font = fonts.find((item) => item.source === "custom" && item.key === intent.familyKey);
+    const live = font && removalIntent(font);
+    const members = new Set(intent.ids);
+    if (
+      !live ||
+      live.revision !== intent.revision ||
+      live.fileId !== intent.fileId ||
+      live.fileName !== intent.fileName ||
+      live.family !== intent.family ||
+      live.variant !== intent.variant ||
+      live.ids.length !== intent.ids.length ||
+      !live.ids.every((file) => members.has(file))
+    ) {
+      setImportStatus("字体列表已更新，请重新选择。");
+      return;
+    }
+    const ids = scope === "file" ? [intent.fileId] : intent.ids;
+    if (!onRemoveCustomFonts && (scope === "family" || !onRemoveCustomFont)) {
+      setImportStatus("请更新客户端后再移除字体。");
+      return;
+    }
+    writing.current = true;
+    restoreFamily.current = intent.familyKey;
+    revision.current++;
+    setWarning(undefined);
+    setImportStatus("");
+    setPending("remove");
+    try {
+      if (onRemoveCustomFonts) await onRemoveCustomFonts(ids);
+      else if (onRemoveCustomFont) await onRemoveCustomFont(intent.fileId);
+    } catch {
+      onNotify("字体移除失败，请重试", "error");
+    } finally {
+      writing.current = false;
+      setPending(null);
+    }
+  }
+
+  const renderFontRow = (font: ReadingFontPreset) => {
+    const isFav = favSet.has(font.key);
+    const { isActive, variants, selectedVariant } = rowSelection(font);
     const faceCssFamily = selectedVariant?.cssFamily ?? font.cssFamily;
     const faceWeight = selectedVariant?.weight ?? font.weights?.[0] ?? 400;
     const nameSizePx = Math.max(
@@ -586,7 +716,12 @@ function FontList({
     );
 
     return (
-      <div key={font.key} className="reader-font-row" data-active={isActive ? "true" : undefined}>
+      <div
+        key={font.key}
+        className="reader-font-row"
+        data-family-key={font.key}
+        data-active={isActive ? "true" : undefined}
+      >
         <button
           type="button"
           className="reader-font-row-main"
@@ -630,7 +765,7 @@ function FontList({
         ) : null}
         <button
           type="button"
-          className="ps-action-btn min-h-[44px] min-w-[40px] border-0! bg-transparent! px-1.5! text-[var(--ink-secondary)]"
+          className="ps-action-btn reader-font-row-action text-[var(--ink-secondary)]"
           aria-label={isFav ? `取消收藏「${font.label}」` : `收藏字体「${font.label}」`}
           aria-pressed={isFav}
           onClick={() => setFavoriteKeys(toggleFavoriteFont(font.key))}
@@ -644,7 +779,7 @@ function FontList({
         {font.source === "system" && /^[a-f0-9]{32}$/.test(font.key) && (
           <button
             type="button"
-            className="ps-action-btn min-h-[44px] min-w-[40px] border-0! bg-transparent! px-1.5! text-[12px] text-[var(--ink-secondary)]"
+            className="ps-action-btn reader-font-row-action text-[12px] text-[var(--ink-secondary)]"
             aria-label={`从本机库移除「${font.label}」`}
             disabled={busy}
             onClick={() => {
@@ -655,25 +790,17 @@ function FontList({
             移除
           </button>
         )}
-        {font.source === "custom" && onRemoveCustomFont && (
+        {font.source === "custom" && (onRemoveCustomFont || onRemoveCustomFonts) && (
           <button
             type="button"
-            className="ps-action-btn min-h-[44px] min-w-[40px] border-0! bg-transparent! px-1.5! text-[12px] text-[var(--ink-secondary)]"
+            className="ps-action-btn reader-font-row-action text-[12px] text-[var(--ink-secondary)]"
             aria-label={`移除字体「${font.label}」`}
             disabled={busy}
-            onClick={async () => {
-              if (!window.confirm(`移除字体「${font.label}」？`)) return;
-              setPending("remove");
-              try {
-                const ids = font.fileIds?.length ? font.fileIds : [font.key];
-                for (const fileId of ids) {
-                  await onRemoveCustomFont(fileId);
-                }
-              } catch {
-                onNotify("字体移除失败，请重试", "error");
-              } finally {
-                setPending(null);
-              }
+            onClick={() => {
+              if (writing.current || pin?.blocked || reader.book.coReadingTakenDown) return;
+              const intent = removalIntent(font);
+              if (intent) request(intent);
+              else setImportStatus("字体列表已更新，请重新选择。");
             }}
           >
             移除
@@ -683,8 +810,9 @@ function FontList({
     );
   };
 
+  const family = removal && removal.value.ids.length > 1;
   return (
-    <div className="reader-font-picker">
+    <div className="reader-font-picker" ref={picker}>
       {/* ONE unified live specimen banner at top only */}
       <section className="reader-font-specimen" aria-label="当前字体实时预览">
         <div className="reader-font-specimen-meta">
@@ -756,9 +884,12 @@ function FontList({
         )}
       </div>
 
-      {importStatus && (
-        <p className="ps-ui-label m-0 py-1 text-[12px] text-[var(--ink-secondary)]" role="status">
-          {importStatus}
+      {(importStatus || pending === "remove") && (
+        <p
+          className="ps-ui-label m-0 whitespace-pre-wrap py-1 text-[12px] text-[var(--ink-secondary)]"
+          role="status"
+        >
+          {pending === "remove" ? "正在移除字体…" : importStatus}
         </p>
       )}
       {warning && (
@@ -875,6 +1006,38 @@ function FontList({
           {bundledFonts.map(renderFontRow)}
         </div>
       )}
+      {removal && (
+        <ConfirmDialog<"file" | "family">
+          key={removal.id}
+          title={`移除字体「${removal.value.family}」？`}
+          message={
+            <>
+              {removal.value.fileName && <p>当前文件：{removal.value.fileName}</p>}
+              <p>移除后会改用同字族的其他字重或默认字体，原始文件不受影响。</p>
+              <p>移除 TTC 或可变字体时，会一并移除该文件内的所有字体和字重。</p>
+              {family && !onRemoveCustomFonts && <p>请更新客户端后再移除整个字族。</p>}
+            </>
+          }
+          actions={[
+            {
+              value: "file",
+              label: family ? `仅移除当前字重（${removal.value.variant}）` : "移除",
+              tone: "danger",
+            },
+            ...(family && onRemoveCustomFonts
+              ? [
+                  {
+                    value: "family" as const,
+                    label: `移除整个字族（共 ${removal.value.ids.length} 个文件）`,
+                    tone: "danger" as const,
+                  },
+                ]
+              : []),
+          ]}
+          onDismiss={() => dismiss(removal.id)}
+          onChoose={(scope) => void removeFont(removal.id, scope)}
+        />
+      )}
     </div>
   );
 }
@@ -956,7 +1119,9 @@ export function ReaderTypographyDrawer(props: Props) {
             : { ...source.globalPrefs, writingDirection: source.prefs.writingDirection },
       }
     : source;
-  const activeFont = findReadingFont(props.fonts, reader.prefs.fontKey) ?? props.activeFont;
+  const activeFont =
+    findReadingFont(props.fonts, resolveFontAlias(props.fonts, reader.prefs.fontKey)) ??
+    props.activeFont;
   const panel = useRef<HTMLDivElement>(null);
   useLayoutEffect(
     () => () => {
@@ -1073,19 +1238,27 @@ export function ReaderTypographyDrawer(props: Props) {
             {direction && <LayoutOptions {...props} reader={controls} />}
             <DisplayOptions display={display} />
             {props.onReadingFocusChange && (
-              <div className={flatRowClass} role="group" aria-label="当前段引导">
+              <div className={flatRowClass + " flex-wrap"}>
                 <span className="ps-ui-label reader-type-label">当前段引导</span>
-                {focusModes.map((mode) => (
-                  <button
-                    type="button"
-                    key={mode}
-                    className={flatChoiceButton}
-                    aria-pressed={mode === props.readingFocus}
-                    onClick={() => props.onReadingFocusChange?.(mode)}
-                  >
-                    {{ off: "关闭", hint: "轻提示", soft: "柔和高亮" }[mode]}
-                  </button>
-                ))}
+                <SegmentTrack
+                  role="group"
+                  aria-label="当前段引导"
+                  className="min-w-0 flex-1 basis-48"
+                  count={focusModes.length}
+                  index={focusModes.findIndex((mode) => mode === props.readingFocus)}
+                >
+                  {focusModes.map((mode) => (
+                    <button
+                      type="button"
+                      key={mode}
+                      className="ps-choice min-h-[44px] min-w-[44px]"
+                      aria-pressed={mode === props.readingFocus}
+                      onClick={() => props.onReadingFocusChange?.(mode)}
+                    >
+                      {{ off: "关闭", hint: "轻提示", soft: "柔和高亮" }[mode]}
+                    </button>
+                  ))}
+                </SegmentTrack>
               </div>
             )}
             {props.onResumeCueChange && !direction && (
@@ -1143,20 +1316,28 @@ export function ReaderTypographyDrawer(props: Props) {
               </label>
             )}
             {isDark && (
-              <div className={flatRowClass}>
+              <div className={flatRowClass + " flex-wrap"}>
                 <span className="ps-ui-label reader-type-label">极暗夜读</span>
-                {([0, 15, 30, 45] as const).map((level) => (
-                  <button
-                    type="button"
-                    key={level}
-                    aria-label={level === 0 ? "关闭极暗夜读" : `极暗夜读 ${level}%`}
-                    className={flatChoiceButton}
-                    aria-pressed={prefs.extraDim === level}
-                    onClick={() => update({ extraDim: level })}
-                  >
-                    {level === 0 ? "关" : `${level}%`}
-                  </button>
-                ))}
+                <SegmentTrack
+                  role="group"
+                  aria-label="极暗夜读"
+                  className="min-w-0 flex-1 basis-44"
+                  count={dimLevels.length}
+                  index={dimLevels.indexOf(prefs.extraDim)}
+                >
+                  {dimLevels.map((level) => (
+                    <button
+                      type="button"
+                      key={level}
+                      aria-label={level === 0 ? "关闭极暗夜读" : `极暗夜读 ${level}%`}
+                      className="ps-choice min-h-[44px] min-w-[44px]"
+                      aria-pressed={prefs.extraDim === level}
+                      onClick={() => update({ extraDim: level })}
+                    >
+                      {level === 0 ? "关" : `${level}%`}
+                    </button>
+                  ))}
+                </SegmentTrack>
               </div>
             )}
           </>
@@ -1242,14 +1423,23 @@ export function ReaderTypographyDrawer(props: Props) {
                 const papers = isDark ? NIGHT_READING_PAPERS : DAY_READING_PAPERS;
                 return (
                   <>
-                    <div className="reader-papers-header">
+                    <div
+                      className="reader-papers-header flex-wrap"
+                      style={{ justifyContent: "flex-start" }}
+                    >
                       <span className="ps-ui-label text-[var(--ink-secondary)]">纸色</span>
-                      <div className="flex" role="group" aria-label="日夜模式">
+                      <SegmentTrack
+                        role="group"
+                        aria-label="日夜模式"
+                        className="basis-28"
+                        count={2}
+                        index={Number(isDark)}
+                      >
                         {[false, true].map((dark) => (
                           <button
                             type="button"
                             key={String(dark)}
-                            className="reader-action reader-choice"
+                            className="ps-choice min-h-[44px] min-w-[44px]"
                             aria-pressed={dark === isDark}
                             onClick={() => {
                               if (isDark === dark) return;
@@ -1260,11 +1450,12 @@ export function ReaderTypographyDrawer(props: Props) {
                             {dark ? "夜间" : "日间"}
                           </button>
                         ))}
-                      </div>
+                      </SegmentTrack>
                       {!followingApp && (
                         <button
                           type="button"
-                          className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end border-0 bg-transparent px-1 text-[12px] text-[var(--accent-vermilion-ink)] underline underline-offset-4"
+                          style={{ marginInlineStart: "auto" }}
+                          className="ps-ui-label inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end border-0 bg-transparent px-1 text-[12px] text-[var(--ink-secondary)]"
                           onClick={() =>
                             update(isDark ? { nightPaper: "app" } : { dayPaper: "app" })
                           }

@@ -1,4 +1,5 @@
 import { useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { isTauriRuntime } from "@/ports/client-port";
 import type { LibraryOpProgress } from "@/ports/types";
 
@@ -106,6 +107,7 @@ export function BookshelfDropOverlay({
   opProgress,
   onCancelOp,
   onDismiss,
+  reportContainer,
 }: Readonly<{
   isDraggingFiles: boolean;
   importingNote: string | null;
@@ -113,10 +115,58 @@ export function BookshelfDropOverlay({
   opProgress?: LibraryOpProgress | null;
   onCancelOp?: () => void;
   onDismiss: () => void;
+  reportContainer?: HTMLElement | null;
 }>) {
   const label = opProgress ? operationLabel(opProgress) : importingNote;
   const active = opProgress?.phase !== "done" && opProgress?.phase !== "cancelled";
   const determinate = opProgress && opProgress.phase !== "scanning" && opProgress.total > 0;
+  const report =
+    label || dropNotice ? (
+      <div
+        className={`max-w-[460px] rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] px-4 py-1 shadow-[var(--ps-shadow-float)] ${
+          reportContainer
+            ? "pointer-events-auto w-full min-w-0 shrink-0 mx-auto sm:mr-0"
+            : "fixed inset-x-4 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+10px)] z-50 mx-auto max-h-[min(65dvh,var(--ps-overlay-available))] overflow-y-auto overscroll-contain sm:bottom-[calc(var(--ps-safe-bottom)+1.25rem)]"
+        }`}
+      >
+        {label && (
+          <div className="ps-ui-label flex min-h-[44px] items-center gap-3 py-2 text-[13px] text-[var(--ink-primary)]">
+            <div className="grid min-w-0 flex-1 grid-cols-1 gap-1.5">
+              <span
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                className="ps-tabular [overflow-wrap:anywhere]"
+              >
+                {label}
+              </span>
+              {active && opProgress?.currentTitle && (
+                <span
+                  className="min-w-0 truncate text-[var(--ink-secondary)]"
+                  title={opProgress.currentTitle}
+                >
+                  {opProgress.currentTitle}
+                </span>
+              )}
+              {active && (
+                <div className="ps-op-track">
+                  <progress
+                    aria-label={label}
+                    className="ps-op-progress"
+                    {...(determinate && { value: opProgress.completed, max: opProgress.total })}
+                  />
+                </div>
+              )}
+            </div>
+            {active && opProgress?.cancellable && onCancelOp && (
+              <CancelOperation key={opProgress.opId ?? opProgress.kind} onCancel={onCancelOp} />
+            )}
+          </div>
+        )}
+        {dropNotice && <DropReport key={dropNotice} notice={dropNotice} onDismiss={onDismiss} />}
+      </div>
+    ) : null;
+
   return (
     <>
       {isDraggingFiles ? (
@@ -131,46 +181,7 @@ export function BookshelfDropOverlay({
           </p>
         </div>
       ) : null}
-
-      {label || dropNotice ? (
-        <div className="fixed inset-x-4 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+10px)] z-50 mx-auto max-h-[min(65dvh,var(--ps-overlay-available))] max-w-[460px] overflow-y-auto overscroll-contain rounded-[5px] border border-[var(--border-hair)] bg-[var(--bg-sheet)] px-4 py-1 shadow-[var(--ps-shadow-float)] sm:bottom-[calc(var(--ps-safe-bottom)+1.25rem)]">
-          {label && (
-            <div className="ps-ui-label flex min-h-[44px] items-center gap-3 py-2 text-[13px] text-[var(--ink-primary)]">
-              <div className="grid min-w-0 flex-1 grid-cols-1 gap-1.5">
-                <span
-                  role="status"
-                  aria-live="polite"
-                  aria-atomic="true"
-                  className="ps-tabular [overflow-wrap:anywhere]"
-                >
-                  {label}
-                </span>
-                {active && opProgress?.currentTitle && (
-                  <span
-                    className="min-w-0 truncate text-[var(--ink-secondary)]"
-                    title={opProgress.currentTitle}
-                  >
-                    {opProgress.currentTitle}
-                  </span>
-                )}
-                {active && (
-                  <div className="ps-op-track">
-                    <progress
-                      aria-label={label}
-                      className="ps-op-progress"
-                      {...(determinate && { value: opProgress.completed, max: opProgress.total })}
-                    />
-                  </div>
-                )}
-              </div>
-              {active && opProgress?.cancellable && onCancelOp && (
-                <CancelOperation key={opProgress.opId ?? opProgress.kind} onCancel={onCancelOp} />
-              )}
-            </div>
-          )}
-          {dropNotice && <DropReport key={dropNotice} notice={dropNotice} onDismiss={onDismiss} />}
-        </div>
-      ) : null}
+      {report && reportContainer ? createPortal(report, reportContainer) : report}
     </>
   );
 }

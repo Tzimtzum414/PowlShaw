@@ -180,6 +180,9 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
 #[test]
 fn font_origin_and_byos_ipc_allowlists_match_the_port() {
     let commands: &[(&str, &[&str])] = &[
+        ("fonts_list_custom", &["preferredIds"]),
+        ("fonts_remove_custom_batch", &["ids"]),
+        ("fonts_remove_custom", &["id"]),
         ("fonts_import_from_path", &["path"]),
         ("fonts_import_picker", &[]),
         (
@@ -288,6 +291,15 @@ fn ipc_errors_keep_only_public_codes_and_safe_status() {
         "reader_load_window_failed"
     );
 
+    let stop = anyhow::Error::new(ps_sync_byos::SyncCancelled).context("transfer");
+    assert_eq!(
+        request_error_code("byos_sync_book", &stop),
+        "byos_sync_cancelled"
+    );
+    assert_eq!(
+        request_error_code("byos_sync_book", &anyhow::anyhow!("SyncCancelled")),
+        "byos_sync_book_failed"
+    );
     let api = anyhow::Error::new(remote::ApiError("rate_limited:30:secret".into()));
     assert_eq!(
         request_error_code("byos_trigger_sync", &api),
@@ -582,6 +594,82 @@ fn fonts_list_custom_reopens_all_five_imported_formats_after_restart() -> Result
         assert_eq!(resource.mime, mime);
         assert_eq!(resource.bytes, bytes, "{mime}");
     }
+    Ok(())
+}
+
+#[test]
+fn shelf_rolls_back_only_new_covers() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut c = offline_client(temp.path())?;
+    let path = c.personal.dir.join("covers/test.png");
+    std::fs::write(path, include_bytes!("../icons/32x32.png"))?;
+    for id in ["old", "new"] {
+        c.personal.db.execute("INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at,cover_asset_id)
+            VALUES(?1,'local',?1,?1,'TXT',0,'asset')",[id])?;
+        c.personal.db.execute(
+            "INSERT INTO cover_variants VALUES(?,240,240,'covers/test.png')",
+            [id],
+        )?;
+    }
+    let old = c.shelf(Some(&["old".into()]))?[0]["coverUrl"].clone();
+    let other = ps_db::Partition::open(&temp.path().join("other"), "acct:other")?;
+    prepare(&other)?;
+    other.db.execute_batch("DROP TABLE local_books;")?;
+    c.account = Some(other);
+    assert!(c.shelf(None).is_err());
+    assert_eq!(c.sessions.len(), 1);
+    assert_eq!(c.host.session_count(), 1);
+    assert!(c.host.handle(old.as_str().unwrap()).is_ok());
+    c.account = None;
+    let retry = c.shelf(None)?;
+    assert_eq!(c.shelf(None)?, retry);
+    assert_eq!(c.host.session_count(), 2);
+    c.close_book("new");
+    assert_eq!(c.host.session_count(), 1);
+    assert!(c.host.handle(old.as_str().unwrap()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn toc_counts_are_exact_and_invalidate_for_local_and_external_edits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut c = offline_client(temp.path())?;
+    c.personal.db.execute_batch(
+        r#"INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+        VALUES('book','local','book','book','TXT',0);
+        INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,html,paragraphs_json)
+        VALUES ('a','book',0,'chapter','a',0,'x','["甲𠀀","ab"]'),
+               ('b','book',1,'chapter','b',1,'测试','[]'),
+               ('c','book',2,'chapter','c',2,'字𠀀','bad'),
+               ('d','book',3,'chapter','d',3,'字',NULL),
+               ('e','book',4,'comic_page','e',4,'字','["abc"]')"#,
+    )?;
+    let mut counts = || -> Result<Vec<u64>> {
+        Ok(c.load_window("book", &json!({"mode":"contents"}))?["toc"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["wordCount"].as_u64().unwrap())
+            .collect())
+    };
+    assert_eq!(counts()?, [4, 0, 2, 1, 0]);
+    assert_eq!(counts()?, [4, 0, 2, 1, 0]);
+    c.personal.db.execute(
+        "UPDATE spine_items SET paragraphs_json='[]' WHERE id='a'",
+        [],
+    )?;
+    assert_eq!(
+        c.load_window("book", &json!({"mode":"contents"}))?["toc"][0]["wordCount"],
+        0
+    );
+    let worker = ps_db::Partition::attach(&c.personal.dir, "device")?;
+    worker
+        .db
+        .execute("UPDATE spine_items SET html='abc' WHERE id='d'", [])?;
+    assert_eq!(
+        c.load_window("book", &json!({"mode":"contents"}))?["toc"][3]["wordCount"],
+        3
+    );
     Ok(())
 }
 

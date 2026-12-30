@@ -38,41 +38,41 @@ const fixtures = [
   { title: "林间来信", ext: "md", mimeType: "text/markdown", quote: "晨光落在山间的小路上" },
 ];
 
-// Independent expectations from the locked v3.1.0 whisper-light OKLCH paper palette. Do not import client tokens.
+// Independent expectations from the locked Proposal B paper palettes. Do not import client tokens.
 const papers = {
   light: [
-    ["washi", "暖白", "#faf7f1", "#fdf9f2"],
-    ["porcelain", "浅米", "#f8f0e5", "#fbf3e7"],
-    ["dawn", "冷白", "#eff4f9", "#f4f8fc"],
-    ["gallery", "纯白", "#fcfcfc", "#ffffff"],
+    ["washi", "暖白", "#f5f4f0", "#fcfbf8"],
+    ["porcelain", "浅米", "#efebe3", "#f8f5ef"],
+    ["dawn", "冷白", "#eef2f6", "#f8fafc"],
+    ["gallery", "纯白", "#f4f4f5", "#ffffff"],
   ],
   dark: [
-    ["washi", "暖灰", "#1c1915", "#26221e"],
-    ["porcelain", "深灰", "#171616", "#212020"],
-    ["dawn", "冷灰", "#15191c", "#1e2327"],
-    ["gallery", "纯黑", "#0b0b0c", "#17171a"],
+    ["washi", "暖灰", "#181716", "#222120"],
+    ["porcelain", "深灰", "#141416", "#1e1e21"],
+    ["dawn", "冷灰", "#13171c", "#1c2128"],
+    ["gallery", "纯黑", "#0b0b0c", "#161618"],
   ],
 };
 const readingPapers = {
   light: {
-    暖白: "#fdf9f2",
-    浅米: "#fbf3e7",
-    冷白: "#f0f6fc",
+    暖白: "#faf8f4",
+    浅米: "#f2ede4",
+    冷白: "#f1f4f8",
     素白: "#ffffff",
-    米黄: "#faf0d7",
-    浅棕: "#f4e7db",
-    浅绿: "#ebf5ee",
-    浅灰: "#ebedf2",
+    米黄: "#f4ebd5",
+    浅棕: "#eae0d1",
+    浅绿: "#e9f2ec",
+    浅灰: "#e9ecef",
   },
   dark: {
-    暖灰: "#1c1915",
-    深灰: "#171616",
-    冷灰: "#15191c",
+    暖灰: "#1a1816",
+    深灰: "#141415",
+    冷灰: "#14181d",
     纯黑: "#0b0b0c",
-    炭灰: "#222225",
-    暖褐: "#25201b",
-    墨绿: "#1c2321",
-    深蓝: "#1c2128",
+    炭灰: "#202124",
+    暖褐: "#221e1a",
+    墨绿: "#19201d",
+    深蓝: "#171c24",
   },
 };
 const rgb = (hex) =>
@@ -1927,7 +1927,7 @@ async function journeys(browser, width, height, dark) {
           arictia: !!button.closest(".ps-arictia-btn"),
         };
       });
-      const ink = dark ? "#eeeff0" : "#1a1a1a";
+      const ink = dark ? "#e6e7e9" : "#18181b";
       check(
         "empty import uses editorial paper-framed hero CTA",
         primary.solid &&
@@ -2111,7 +2111,7 @@ async function journeys(browser, width, height, dark) {
         background: getComputedStyle(el).backgroundColor,
         border: getComputedStyle(el).borderTopColor,
       }));
-      const ink = dark ? "#eeeff0" : "#1a1a1a";
+      const ink = dark ? "#e6e7e9" : "#18181b";
       check(
         "guest sign-in uses editorial paper-framed CTA",
         signInColors.text === rgb(ink) &&

@@ -3,7 +3,10 @@
 //! unlocked screen must never populate a freshly locked view.
 use anyhow::Result;
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 #[derive(Debug)]
 pub struct Locked;
@@ -14,8 +17,29 @@ impl std::fmt::Display for Locked {
 }
 impl std::error::Error for Locked {}
 
+pub enum Receipt {
+    Ready(bool),
+    Cold(mpsc::Receiver<bool>),
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Hidden,
+    Visible,
+    Idle,
+}
+
+struct Pending {
+    seq: u64,
+    at: Instant,
+    change: Change,
+    reply: mpsc::Sender<bool>,
+}
+
 #[derive(Default)]
 pub struct Access {
+    sequence: u64,
+    pending: Vec<Pending>,
     initialized: bool,
     enabled: bool,
     locked: bool,
@@ -28,8 +52,47 @@ impl Access {
         self.initialized = true;
         self.enabled = config["enabled"] == true && config["hasPin"] == true;
         self.idle = Duration::from_secs(config["idleLockSeconds"].as_u64().unwrap_or(300));
-        if !self.enabled || cold {
-            self.locked = self.enabled;
+        if !self.enabled {
+            self.locked = false;
+        } else if cold {
+            self.lock_now();
+        }
+        // Drain in receipt order under the same lock as admission. A later
+        // worker may initialize first but cannot overtake any earlier edge.
+        for event in std::mem::take(&mut self.pending) {
+            let locked = self.apply(event.change, event.at);
+            let _ = event.reply.send(locked);
+        }
+    }
+
+    pub fn receive(&mut self, state: &str, at: Instant) -> Result<Receipt> {
+        let change = match state {
+            "hidden" => Change::Hidden,
+            "visible" => Change::Visible,
+            "idle" => Change::Idle,
+            _ => anyhow::bail!("invalid app state"),
+        };
+        self.sequence += 1;
+        if self.initialized {
+            return Ok(Receipt::Ready(self.apply(change, at)));
+        }
+        let (reply, rx) = mpsc::channel();
+        let seq = self.sequence;
+        debug_assert!(self.pending.last().is_none_or(|last| last.seq < seq));
+        self.pending.push(Pending {
+            seq,
+            at,
+            change,
+            reply,
+        });
+        Ok(Receipt::Cold(rx))
+    }
+
+    fn apply(&mut self, change: Change, at: Instant) -> bool {
+        match change {
+            Change::Hidden => self.background(true, at),
+            Change::Visible => self.background(false, at),
+            Change::Idle => self.lock_now(),
         }
     }
 

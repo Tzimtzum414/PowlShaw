@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { Icon, WarmSwitch, type ClientIconName } from "@/components/primitives";
+import { Icon, SegmentTrack, WarmSwitch, type ClientIconName } from "../../components/primitives";
 
 export function SectionHeading({ title, action }: { title: string; action?: ReactNode }) {
   return (
@@ -98,11 +98,18 @@ export function Choices<T extends string>({
   disabled?: boolean;
 }) {
   return (
-    <div className="profile-choices" role="group" aria-label={label}>
+    <SegmentTrack
+      className="profile-choices"
+      role="group"
+      aria-label={label}
+      count={options.length}
+      index={options.findIndex(([key]) => key === value)}
+    >
       {options.map(([key, text]) => (
         <button
           type="button"
           key={key}
+          className="ps-choice min-h-[44px] min-w-[44px]"
           aria-pressed={key === value}
           disabled={disabled}
           onClick={() => onChange(key)}
@@ -110,7 +117,7 @@ export function Choices<T extends string>({
           {text}
         </button>
       ))}
-    </div>
+    </SegmentTrack>
   );
 }
 

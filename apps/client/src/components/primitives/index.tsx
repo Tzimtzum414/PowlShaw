@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ButtonHTMLAttributes,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -432,6 +433,36 @@ export function ActionButton({
   return <button {...rest} type={type} className={`${base} ${className}`} />;
 }
 
+export function SegmentTrack({
+  count,
+  index,
+  children,
+  className = "",
+  ...group
+}: Readonly<{
+  count: number;
+  index: number;
+  children: ReactNode;
+  role: "group" | "radiogroup";
+  "aria-label": string;
+  "aria-orientation"?: "horizontal";
+  className?: string;
+}>) {
+  if (!Number.isInteger(count) || count <= 0) return null;
+  return (
+    <div
+      {...group}
+      className={`ps-segment ${className}`.trim()}
+      style={{ "--ps-segment-count": count, "--ps-segment-index": index } as CSSProperties}
+    >
+      {Number.isInteger(index) && index >= 0 && index < count && (
+        <span aria-hidden="true" className="ps-segment-thumb" />
+      )}
+      {children}
+    </div>
+  );
+}
+
 export function SegmentedTabs<T extends string>({
   options,
   value,
@@ -442,28 +473,19 @@ export function SegmentedTabs<T extends string>({
   value: T;
   onChange: (value: T) => void;
   ariaLabel: string;
-  /** @deprecated Both variants now use the same underline. */
+  /** @deprecated Both variants share the same track. */
   variant?: "default" | "flat";
 }>) {
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const index = options.findIndex((option) => option.value === value);
-  if (!options.length) return null;
   return (
-    <div
+    <SegmentTrack
+      count={options.length}
+      index={index}
       role="radiogroup"
       aria-label={ariaLabel}
       aria-orientation="horizontal"
-      className="relative grid min-h-[44px] min-w-0 auto-cols-fr grid-flow-col"
     >
-      {index >= 0 && (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute bottom-0 left-0 flex justify-center motion-safe:transition-transform motion-safe:duration-[180ms] motion-safe:ease-[var(--ease-editorial)]"
-          style={{ width: `${100 / options.length}%`, transform: `translateX(${index * 100}%)` }}
-        >
-          <span className="h-[2px] w-3/5 max-w-12 bg-[var(--accent-vermilion)]" />
-        </span>
-      )}
       {options.map((option, i) => (
         <button
           key={option.value}
@@ -474,7 +496,7 @@ export function SegmentedTabs<T extends string>({
           ref={(button) => {
             buttons.current[i] = button;
           }}
-          className="ps-focus-inset min-h-[44px] min-w-[44px] cursor-pointer truncate border-0 bg-transparent px-1 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-tight text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] aria-checked:text-[var(--ink-primary)]"
+          className="ps-choice min-h-[44px] min-w-[44px] cursor-pointer border-0 bg-transparent px-1 font-[family-name:var(--font-ui)] text-[13px] font-medium leading-tight"
           onClick={() => {
             if (i !== index) onChange(option.value);
           }}
@@ -483,10 +505,15 @@ export function SegmentedTabs<T extends string>({
             let next: number;
             switch (event.key) {
               case "ArrowLeft":
+              case "ArrowRight": {
+                const rtl = getComputedStyle(event.currentTarget).direction === "rtl";
+                const step = (event.key === "ArrowRight") !== rtl ? 1 : -1;
+                next = (i + count + step) % count;
+                break;
+              }
               case "ArrowUp":
                 next = (i + count - 1) % count;
                 break;
-              case "ArrowRight":
               case "ArrowDown":
                 next = (i + 1) % count;
                 break;
@@ -507,7 +534,7 @@ export function SegmentedTabs<T extends string>({
           {option.label}
         </button>
       ))}
-    </div>
+    </SegmentTrack>
   );
 }
 
@@ -809,6 +836,66 @@ function supportsTopLayerExit(): boolean {
 const modalSelector = 'dialog[open], [aria-modal="true"]';
 const DIALOG_EXIT_MS = 220;
 
+// Insertion order follows showModal(), including sibling dialogs. Each opening
+// owns a distinct cleanup token so a late teardown cannot retire a newer one.
+const modalHosts = new Map<HTMLElement, () => void>();
+const privacyBlockers = new Set<symbol>();
+const libraryReaders = new Set<symbol>();
+const hostListeners = new Set<() => void>();
+
+function notifyHostChange() {
+  for (const listener of hostListeners) listener();
+}
+
+function onModalHostClose(event: Event) {
+  const host = event.currentTarget;
+  if (host instanceof HTMLDialogElement && event.target === host && !host.open) {
+    modalHosts.get(host)?.();
+  }
+}
+
+export function registerModalHost(host: HTMLElement) {
+  const release = () => unregisterModalHost(host, release);
+  modalHosts.delete(host);
+  modalHosts.set(host, release);
+  host.addEventListener("close", onModalHostClose);
+  notifyHostChange();
+  return release;
+}
+
+export function unregisterModalHost(host: HTMLElement, token: () => void) {
+  if (modalHosts.get(host) !== token) return;
+  host.removeEventListener("close", onModalHostClose);
+  modalHosts.delete(host);
+  notifyHostChange();
+}
+
+export function registerPrivacyBlocker() {
+  const token = Symbol();
+  privacyBlockers.add(token);
+  notifyHostChange();
+  return () => {
+    if (privacyBlockers.delete(token)) notifyHostChange();
+  };
+}
+
+export function isLibraryReaderActive() {
+  return libraryReaders.size > 0;
+}
+
+export function registerLibraryReaderActive(host?: HTMLElement) {
+  const token = Symbol();
+  libraryReaders.add(token);
+  const release = host && registerModalHost(host);
+  if (!host) notifyHostChange();
+  return () => {
+    if (!libraryReaders.delete(token)) return;
+    // Native close may already have retired the host before React unmounts.
+    if (host && release && modalHosts.get(host) === release) release();
+    else notifyHostChange();
+  };
+}
+
 // The reader listens on window in capture phase. Register before it mounts so
 // key repeats after a drawer unmounts cannot dismiss the reader underneath.
 if (typeof window !== "undefined") {
@@ -837,14 +924,19 @@ function openModal(dialog: HTMLDialogElement, openerRef: RefObject<Element | nul
     dialog.parentElement?.closest<HTMLElement>(modalSelector);
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", "");
+  const release = registerModalHost(dialog);
   // A portal's React ancestors can live outside the dialog. Tab follows the DOM.
   dialog.addEventListener("keydown", trapModalTab);
 
   return () => {
     dialog.removeEventListener("keydown", trapModalTab);
-    if (!dialog.open) return;
+    if (!dialog.open) {
+      release();
+      return;
+    }
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
+    release();
 
     // Reader controls can still be inert during unmount. Retry after the
     // commit only if native focus return left no control focused.
@@ -958,6 +1050,7 @@ export function WarmDialog({
     if (open) {
       el.removeAttribute("data-closing");
       if (!el.open) closeRef.current = openModal(el, openerRef);
+      else notifyHostChange();
       return;
     }
     const close = () => {
@@ -974,6 +1067,7 @@ export function WarmDialog({
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     if (!reduced.matches && !supportsTopLayerExit()) {
       el.setAttribute("data-closing", "");
+      notifyHostChange();
       const complete = () => {
         cleanup();
         close();
@@ -1110,6 +1204,7 @@ export function WarmDrawer({
     pointerId: number;
     startY: number;
     startTime: number;
+    height: number;
     lastDy: number;
   } | null>(null);
 
@@ -1172,6 +1267,8 @@ export function WarmDrawer({
       panel.style.transform = "";
     }
     if (scrim) {
+      scrim.removeAttribute("data-dragging");
+      scrim.style.transition = "";
       scrim.style.opacity = "";
     }
     return drag;
@@ -1192,6 +1289,10 @@ export function WarmDrawer({
         if (event.target !== event.currentTarget) return;
         event.preventDefault();
         onClose();
+      }}
+      onClose={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget && !event.currentTarget.open) onClose();
       }}
     >
       {/* Translucent scrim keeping reader paper live & visible */}
@@ -1238,9 +1339,15 @@ export function WarmDrawer({
               pointerId: e.pointerId,
               startY: e.clientY,
               startTime: performance.now(),
+              height: panelRef.current?.offsetHeight ?? 320,
               lastDy: 0,
             };
             panelRef.current?.setAttribute("data-dragging", "true");
+            const scrim = scrimRef.current;
+            if (scrim) {
+              scrim.setAttribute("data-dragging", "true");
+              scrim.style.transition = "none";
+            }
           }}
           onPointerMove={(e) => {
             const drag = dragRef.current;
@@ -1254,7 +1361,7 @@ export function WarmDrawer({
               panel.style.transform = `translate3d(0, ${Math.round(dy)}px, 0)`;
             }
             if (scrim && panel) {
-              const h = Math.max(180, panel.offsetHeight);
+              const h = Math.max(180, drag.height);
               const progress = Math.max(0, Math.min(1, 1 - Math.max(0, dy) / h));
               scrim.style.opacity = String(progress);
             }
@@ -1266,8 +1373,7 @@ export function WarmDrawer({
             const dy = drag.lastDy;
             const dt = Math.max(16, performance.now() - drag.startTime);
             const velocity = dy / dt;
-            const panelH = panelRef.current?.offsetHeight ?? 320;
-            if (dy > Math.min(120, panelH * 0.34) || (dy > 28 && velocity > 0.45)) {
+            if (dy > Math.min(120, drag.height * 0.34) || (dy > 28 && velocity > 0.45)) {
               onClose();
             }
           }}
@@ -1413,110 +1519,206 @@ export interface ToastItem {
 const privacyCurtain =
   'dialog:not(.ps-dialog, [data-ps-library-reader]):is([aria-label="应用锁"], [aria-label="隐私保护"])';
 
-function useToastHost() {
-  const [host, setHost] = useState<HTMLElement | null>(null);
+// Until all raw dialogs register, also check the native curtain and focused
+// layer on activation and dialog events. Never search newly inserted subtrees.
+function toastBlocked() {
+  return (
+    document.hidden ||
+    privacyBlockers.size > 0 ||
+    !!document.querySelector(`${privacyCurtain}[open]`)
+  );
+}
+
+function resolveToastHost(reading: boolean, shellTarget?: HTMLElement | null) {
+  if (toastBlocked()) return null;
+  const focused = document.activeElement?.closest<HTMLElement>(modalSelector);
+  const latest = Array.from(modalHosts.keys()).at(-1);
+  const modal =
+    focused && !modalHosts.has(focused)
+      ? focused
+      : (latest ?? focused ?? document.querySelector<HTMLElement>(modalSelector));
+  const fullscreen = document.fullscreenElement;
+  const host =
+    modal ??
+    (fullscreen instanceof HTMLElement ? fullscreen : null) ??
+    (!reading ? shellTarget : null) ??
+    document.body;
+  if (
+    !host.isConnected ||
+    host.closest('[hidden], [inert], [aria-hidden="true"], [data-closing]') ||
+    host.matches(privacyCurtain) ||
+    // ConfirmDialog marks its safe decision with native autofocus before opening.
+    (host.matches(".ps-dialog") && host.querySelector("button[autofocus][aria-describedby]"))
+  )
+    return null;
+  return host;
+}
+
+function useToastHost(reading: boolean, privateScreen: boolean, shellTarget?: HTMLElement | null) {
+  const [target, setTarget] = useState<HTMLElement | null>(null);
+  const [libraryActive, setLibraryActive] = useState(false);
   useLayoutEffect(() => {
-    // Modal order follows showModal(), which can differ from DOM order. Include
-    // the library reader, note editor and lightbox opened outside these primitives.
-    let layers: HTMLElement[] = [];
+    if (privateScreen) {
+      setTarget(null);
+      return;
+    }
+    let layer: Element | null = null;
     const sync = () => {
-      const open = Array.from(document.querySelectorAll<HTMLElement>(modalSelector));
-      layers = layers.filter((layer) => open.includes(layer));
-      for (const layer of open) {
-        if (!layers.includes(layer)) layers.push(layer);
-      }
-      const focused = document.activeElement?.closest<HTMLElement>(modalSelector);
-      const top =
-        (focused && open.includes(focused) ? focused : layers.at(-1)) ??
-        (document.fullscreenElement instanceof HTMLElement
-          ? document.fullscreenElement
-          : document.body);
-      const blocked =
-        document.hidden ||
-        layers.some((layer) => layer.matches(privacyCurtain)) ||
-        top.closest('[hidden], [inert], [aria-hidden="true"], [data-closing]');
-      setHost(blocked ? null : top);
+      layer = document.activeElement?.closest(modalSelector) ?? null;
+      const active = isLibraryReaderActive();
+      setLibraryActive(active);
+      setTarget(resolveToastHost(reading || active, shellTarget));
     };
-    const observer = new MutationObserver((records) => {
-      if (
-        layers.some((layer) => !layer.isConnected) ||
-        records.some(({ type, target, attributeName, addedNodes }) => {
-          if (type === "childList") {
-            return Array.from(addedNodes).some(
-              (node) =>
-                node instanceof Element &&
-                (node.matches(modalSelector) ||
-                  (node.childElementCount > 0 && node.querySelector(modalSelector))),
-            );
-          }
-          if (attributeName === "open") return target.nodeName === "DIALOG";
-          if (attributeName === "aria-modal") return true;
-          // Ignore visibility changes to unrelated controls in the reader.
-          return target === document.body || layers.some((layer) => target.contains(layer));
-        })
-      ) {
-        sync();
-      }
-    });
-    observer.observe(document.body, {
-      subtree: true,
-      childList: true,
-      attributeFilter: ["open", "aria-modal", "data-closing", "hidden", "inert", "aria-hidden"],
-    });
+    const onFocus = (event: FocusEvent) => {
+      if (event.target instanceof Element && event.target.closest(modalSelector) !== layer) sync();
+    };
+    const onDialog = (event: Event) => {
+      if (event.target instanceof HTMLDialogElement) sync();
+    };
+    hostListeners.add(sync);
     document.addEventListener("fullscreenchange", sync);
-    document.addEventListener("focusin", sync);
     document.addEventListener("visibilitychange", sync);
+    document.addEventListener("focusin", onFocus);
+    document.addEventListener("toggle", onDialog, true);
+    document.addEventListener("close", onDialog, true);
     sync();
     return () => {
-      observer.disconnect();
+      hostListeners.delete(sync);
       document.removeEventListener("fullscreenchange", sync);
-      document.removeEventListener("focusin", sync);
       document.removeEventListener("visibilitychange", sync);
+      document.removeEventListener("focusin", onFocus);
+      document.removeEventListener("toggle", onDialog, true);
+      document.removeEventListener("close", onDialog, true);
     };
-  }, []);
-  return host;
+  }, [reading, privateScreen, shellTarget]);
+  const host = privateScreen ? null : target;
+  const insideReader = reading || libraryActive || !!host?.closest("[data-ps-library-reader]");
+  return { host, insideReader };
 }
 
 function useToastTimers(
   toasts: readonly ToastItem[],
-  paused: boolean,
+  host: HTMLElement | null,
+  focusedCard: HTMLElement | null,
   onDismiss: (id: string) => void,
 ) {
-  const dismiss = useEffectEvent(onDismiss);
+  const dismiss = useEffectEvent((toast: ToastItem) => {
+    if (toasts.includes(toast)) onDismiss(toast.id);
+  });
   const remaining = useRef(new Map<ToastItem, number>());
   useLayoutEffect(() => {
-    // Retry messages can replace a previous attempt with the same id. Object
-    // identity gives the new attempt a full interval and drops removed items.
+    // The same id can name a new retry. Carry time only for the same object.
     const times = new Map<ToastItem, number>();
     for (const toast of toasts) {
       times.set(toast, remaining.current.get(toast) ?? (toast.onAction ? 12000 : 3200));
     }
     remaining.current = times;
-    if (paused) return;
+    if (!host) return;
+    const focusedId = focusedCard?.contains(document.activeElement)
+      ? focusedCard.dataset.toastId
+      : undefined;
+    const running = new Map(times);
+    for (const toast of running.keys()) {
+      if (toast.id === focusedId) running.delete(toast);
+    }
     const start = performance.now();
-    const timers = toasts.map((toast) =>
-      window.setTimeout(() => dismiss(toast.id), times.get(toast)),
-    );
+    let timer: number | undefined;
+    let cancelled = false;
+
+    // One wakeup for the earliest deadline, regardless of the queue length.
+    function schedule() {
+      if (!running.size) return;
+      const next = Math.min(...running.values());
+      timer = window.setTimeout(
+        () => {
+          if (cancelled || toastBlocked()) return;
+          for (const [toast, time] of running) {
+            if (time === next) {
+              running.delete(toast);
+              times.delete(toast);
+              dismiss(toast);
+            }
+          }
+          if (!cancelled) schedule();
+        },
+        Math.max(0, next - (performance.now() - start)),
+      );
+    }
+    schedule();
     return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
       const elapsed = performance.now() - start;
-      for (const timer of timers) window.clearTimeout(timer);
-      for (const [toast, time] of times) times.set(toast, Math.max(0, time - elapsed));
+      for (const [toast, time] of running) times.set(toast, Math.max(0, time - elapsed));
     };
-  }, [toasts, paused]);
+  }, [toasts, host, focusedCard]);
 }
 
-export function ToastViewport({
-  reading = false,
-  toasts,
-  onDismiss,
-}: Readonly<{
+function useToastAnnouncements(toasts: readonly ToastItem[], host: HTMLElement | null) {
+  const status = useRef<HTMLSpanElement>(null);
+  const alert = useRef<HTMLSpanElement>(null);
+  const spoken = useRef(new Map<string, string>());
+  useLayoutEffect(() => {
+    const polite = status.current;
+    const urgent = alert.current;
+    if (!host || !polite || !urgent) return;
+    const messages = new Map(toasts.map((toast) => [toast.id, `${toast.tone}:${toast.message}`]));
+    const pending = toasts.filter(
+      (toast) => spoken.current.get(toast.id) !== messages.get(toast.id),
+    );
+    if (!pending.length) {
+      if (spoken.current.size !== messages.size) {
+        polite.textContent = "";
+        urgent.textContent = "";
+      }
+      spoken.current = messages;
+      return;
+    }
+    // Prime both live regions before publishing text. Controls stay outside.
+    polite.textContent = "";
+    urgent.textContent = "";
+    const frame = window.requestAnimationFrame(() => {
+      if (toastBlocked() || !host.isConnected) return;
+      polite.textContent = pending
+        .filter((t) => t.tone !== "error")
+        .map((t) => t.message)
+        .join("\n");
+      urgent.textContent = pending
+        .filter((t) => t.tone === "error")
+        .map((t) => t.message)
+        .join("\n");
+      spoken.current = messages;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [host, toasts]);
+  return { status, alert };
+}
+
+type ToastViewportProps = Readonly<{
   reading?: boolean;
+  shellTarget?: HTMLElement | null;
+  privateScreen?: boolean;
   toasts: readonly ToastItem[];
   onDismiss: (id: string) => void;
-}>) {
-  const host = useToastHost();
+}>;
+
+export function ToastViewport(props: ToastViewportProps) {
+  if (props.toasts.length === 0) return null;
+  return <ActiveToastViewport {...props} />;
+}
+
+function ActiveToastViewport({
+  reading = false,
+  shellTarget,
+  privateScreen = false,
+  toasts,
+  onDismiss,
+}: ToastViewportProps) {
+  const { host, insideReader } = useToastHost(reading, privateScreen, shellTarget);
+  const [focusedCard, setFocusedCard] = useState<HTMLElement | null>(null);
+  const { status, alert } = useToastAnnouncements(toasts, host);
+  useToastTimers(toasts, host, focusedCard, onDismiss);
   const viewport = useRef<HTMLDivElement>(null);
-  const insideReader = reading || !!host?.closest("[data-ps-library-reader]");
   useLayoutEffect(() => {
     const node = viewport.current;
     if (!node || !insideReader) return;
@@ -1543,25 +1745,36 @@ export function ToastViewport({
     return () => {
       observer.disconnect();
       window.removeEventListener("ps-selection-position", place);
+      node.style.removeProperty("left");
+      node.style.removeProperty("width");
+      node.style.removeProperty("top");
     };
   }, [insideReader, host, toasts]);
-  useToastTimers(toasts, !host, onDismiss);
   if (!host) return null;
+  const inStack = host === shellTarget && !insideReader;
   return createPortal(
     <div
       role="region"
       aria-label="通知提示"
       ref={viewport}
       data-reading-toast={insideReader ? "" : undefined}
-      key={String(insideReader)}
       data-toast-viewport=""
-      aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+14px)] z-[60] flex flex-col items-center gap-2 px-4 sm:right-6 sm:bottom-6 sm:left-auto sm:items-end sm:px-0"
+      className={`pointer-events-none flex flex-col items-center gap-2 sm:items-end ${
+        inStack
+          ? "w-full min-w-0 shrink-0"
+          : "fixed inset-x-0 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+14px)] z-[60] px-4 sm:right-6 sm:bottom-6 sm:left-auto sm:px-0"
+      }`}
     >
+      <span ref={status} className="sr-only" role="status" aria-live="polite" aria-atomic="true" />
+      <span ref={alert} className="sr-only" role="alert" aria-atomic="true" />
       {toasts.map((toast) => (
         <div
           key={toast.id}
-          role={toast.tone === "error" ? "alert" : "status"}
+          data-toast-id={toast.id}
+          onFocus={(event) => setFocusedCard(event.currentTarget)}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setFocusedCard(null);
+          }}
           className={`pointer-events-auto flex max-w-[min(100%,420px)] items-center gap-3 rounded-[2px] border border-[var(--border-control)] border-l-2 bg-[var(--bg-sheet)] py-1 pr-1 pl-4 text-[13px] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)] ${
             toast.tone === "error"
               ? "border-l-[var(--accent-vermilion)]"
@@ -1577,10 +1790,10 @@ export function ToastViewport({
             <button
               type="button"
               onClick={() => {
-                toast.onAction?.();
                 onDismiss(toast.id);
+                toast.onAction?.();
               }}
-              className="ps-touch-btn ps-ui-label rounded-[2px] border-0 bg-transparent p-0 text-[var(--accent-vermilion-ink)] underline underline-offset-2 cursor-pointer"
+              className="ps-touch-btn ps-ui-label shrink-0 rounded-[2px] border-0 bg-transparent p-0 text-[var(--accent-vermilion-ink)] underline underline-offset-2 cursor-pointer"
             >
               {toast.actionLabel}
             </button>

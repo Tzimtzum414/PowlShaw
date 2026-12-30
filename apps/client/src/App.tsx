@@ -12,6 +12,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   createReaderShare,
@@ -20,7 +21,7 @@ import {
   type ShareResult,
   type ShareTicket,
 } from "@/reader/readerShare";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { flushSync } from "react-dom";
 import {
   AppShell,
@@ -29,7 +30,7 @@ import {
   ShellWishDrawer,
   type PrimaryTab,
 } from "@/components/layout/AppShell";
-import { ToastViewport, type ToastItem } from "@/components/primitives";
+import { isLibraryReaderActive, ToastViewport, type ToastItem } from "@/components/primitives";
 import { useOverlayViewport } from "@/components/primitives/useOverlayViewport";
 import type { NativeAuthModalHandle } from "@/features/auth/AuthAndGlobalOverlays";
 
@@ -56,20 +57,29 @@ import { BookWindow } from "@/reader/book-window";
 import { useAppCommands, type OpenTarget } from "@/lib/useAppCommands";
 import {
   delayedSave,
+  bookFields,
+  resolveTypography,
   publisherEdits,
   storedTypography,
   loadDeviceTypographyOverride,
   saveDeviceTypographyOverride,
 } from "@/lib/typography";
-import { publisherMessages } from "./reader/publisherStyles";
+import { publisherMessages } from "./reader/publisherMessages";
 import { useBookTypography } from "@/lib/useBookTypography";
+import {
+  collectPreferredFontIds,
+  resolveCustomFontAlias as resolveFontAlias,
+} from "@/lib/font-aliases";
 import { useWishList } from "@/lib/useWishList";
 import { useAppUpdater } from "@/features/update/useAppUpdater";
 import type { UnifiedReaderViewProps } from "@/reader/UnifiedReaderView";
+import type { ReaderSyncNotice } from "@/reader/ReaderNavigation";
 
 import {
   deriveEffectiveTheme,
   ensureOptionalReadingFontsLoaded,
+  getReadingSurfaceCssVars,
+  resolveReadingPaperPalette,
   resolveShellSurfaceHex,
 } from "@/lib/v3-tokens";
 import {
@@ -172,18 +182,55 @@ const LazyProfileDashboardView = lazy(() =>
 const LazyAppUpdateModal = lazy(() =>
   import("@/features/update/AppUpdateModal").then((m) => ({ default: m.AppUpdateModal })),
 );
-const LazyUnifiedReaderView = lazy(() =>
-  import("@/reader/UnifiedReaderView").then(({ UnifiedReaderView }) => ({
+function loadUnifiedReader() {
+  return import("@/reader/UnifiedReaderView").then(({ UnifiedReaderView }) => ({
     default: UnifiedReaderView,
-  })),
-);
+  }));
+}
+const LazyUnifiedReaderView = lazy(loadUnifiedReader);
 
 function ClientSurfaceFallback() {
   return <div className="min-h-[calc(100dvh-var(--ps-bottom-nav-h))] w-full" aria-hidden="true" />;
 }
 
-function ReaderSurfaceFallback() {
-  return <div className="fixed inset-0 z-40 min-h-dvh bg-[var(--bg-page)]" aria-hidden="true" />;
+function ReaderSurfaceFallback({
+  prefs,
+  isDark,
+  interfacePaper,
+}: Pick<UnifiedReaderViewProps, "prefs" | "isDark" | "interfacePaper">) {
+  const palette = resolveReadingPaperPalette({
+    isDark,
+    dayPaper: prefs.dayPaper,
+    nightPaper: prefs.nightPaper,
+    extraDim: isDark ? prefs.extraDim : 0,
+    ...(interfacePaper ? { interfacePaper } : {}),
+  });
+  return (
+    <div
+      data-reading-surface="true"
+      className="ps-reader-root fixed inset-0 z-40 overflow-hidden bg-[var(--bg-sheet)]"
+      style={getReadingSurfaceCssVars(palette) as CSSProperties}
+    >
+      <span role="status" className="sr-only">
+        正在打开…
+      </span>
+    </div>
+  );
+}
+
+type LeaveAction = (next: () => void, current: () => boolean) => void;
+
+function TabScrollRestore({
+  tab,
+  ticket,
+  restore,
+}: {
+  tab: PrimaryTab;
+  ticket: number;
+  restore: (tab: PrimaryTab, ticket: number) => (() => void) | undefined;
+}) {
+  useLayoutEffect(() => restore(tab, ticket), [tab, ticket, restore]);
+  return null;
 }
 
 class ReaderSurfaceErrorBoundary extends Component<
@@ -302,20 +349,40 @@ function mergePage<T extends { readonly id: string }>(
 }
 
 // Share only identical reads. Replacing or clearing a slot detaches older completions.
-type PendingRead = { key: string; result: Promise<boolean> };
+type PendingRead = { key: string; result: Promise<boolean>; dirty?: boolean };
 function coalesce(
   reads: Map<string, PendingRead>,
   id: string,
   key: string,
   load: () => Promise<boolean>,
+  invalidate = false,
 ) {
   const pending = reads.get(id);
-  if (pending?.key === key) return pending.result;
-  const result = load().finally(() => {
-    if (reads.get(id)?.result === result) reads.delete(id);
-  });
-  reads.set(id, { key, result });
-  return result;
+  if (pending?.key === key) {
+    if (invalidate) pending.dirty = true;
+    return pending.result;
+  }
+  // A write during the read requires one fresh pass. All callers await that pass,
+  // even if the first read failed. Clearing the map detaches old account work.
+  const attempt = async () => load();
+  async function drain(): Promise<boolean> {
+    try {
+      for (;;) {
+        try {
+          const ok = await attempt();
+          if (!entry.dirty || reads.get(id) !== entry) return ok;
+        } catch (error) {
+          if (!entry.dirty || reads.get(id) !== entry) throw error;
+        }
+        entry.dirty = false;
+      }
+    } finally {
+      if (reads.get(id) === entry) reads.delete(id);
+    }
+  }
+  const entry: PendingRead = { key, result: drain() };
+  reads.set(id, entry);
+  return entry.result;
 }
 
 const SESSION_FOCUS_COOLDOWN_MS = 10 * 60 * 1000;
@@ -326,8 +393,8 @@ const FEED_FRESHNESS_MS = {
 };
 
 function importErrorCode(error: unknown) {
-  if (typeof error === "object" && error && "code" in error) return error.code;
-  return error instanceof Error ? error.message : error;
+  const detail = error as { code?: unknown; message?: unknown } | null;
+  return detail?.code ?? detail?.message ?? error;
 }
 
 function importErrorMessage(error: unknown, fallback: string) {
@@ -362,15 +429,32 @@ function readerLocation<T extends OpenTarget>(target: T | null) {
 }
 const readingKey = (id: string) => `coreading:${id}`;
 
-function indexDownloadProgress(
-  current: Record<string, CoReadingDownloadProgress>,
-  progress: CoReadingDownloadProgress,
-) {
-  return {
-    ...current,
-    [progress.bookId]: progress,
-    ...(progress.slug ? { [progress.slug]: progress } : {}),
-  };
+type DownloadMap = Record<string, CoReadingDownloadProgress>;
+
+function downloadComplete(progress?: CoReadingDownloadProgress) {
+  return progress?.phase === "ready" && progress.completedMedia >= progress.totalMedia;
+}
+
+function indexDownloadProgress(current: DownloadMap, progress: CoReadingDownloadProgress) {
+  const prior = current[progress.bookId] ?? (progress.slug ? current[progress.slug] : undefined);
+  if (
+    prior &&
+    prior.bookId === progress.bookId &&
+    prior.slug === progress.slug &&
+    prior.phase === progress.phase &&
+    prior.textReady === progress.textReady &&
+    prior.completedChapters === progress.completedChapters &&
+    prior.totalChapters === progress.totalChapters &&
+    prior.completedMedia === progress.completedMedia &&
+    prior.totalMedia === progress.totalMedia &&
+    prior.errorCode === progress.errorCode
+  )
+    return current;
+  const next = { ...current, [progress.bookId]: progress };
+  const slug = progress.slug || prior?.slug;
+  if (slug) next[slug] = progress;
+  if (prior) next[prior.bookId] = progress;
+  return next;
 }
 
 function downloadErrorCode(error: unknown) {
@@ -541,6 +625,83 @@ interface ByosActiveSyncState {
   readonly active?: boolean;
   readonly syncing?: boolean;
   readonly progress?: ByosSyncProgress | null;
+  readonly queue?: readonly ByosSyncProgress[];
+}
+
+type Cloud = {
+  id: string;
+  progress: ByosSyncProgress;
+  tucked: boolean;
+  stop: "idle" | "requesting" | "stopping";
+};
+type JobWatermark = { lastFiniteSeq: number; terminalSeen: boolean };
+const emptyReaderMarks: readonly ReaderHighlightMark[] = [];
+
+function createCloudLedger() {
+  const active = new Map<string, JobWatermark>();
+  const retired = new Map<string, JobWatermark>();
+  function retire(id: string) {
+    const mark = active.get(id);
+    if (!mark) return;
+    active.delete(id);
+    retired.set(id, mark);
+    if (retired.size > 32) retired.delete(retired.keys().next().value!);
+  }
+  return { active, retired, retire, newestHeadSeq: -1 };
+}
+
+// Keep at most one trailing sample. New counters never push the deadline out.
+function progressSampler<T>(publish: (sample: T) => void) {
+  let last = -Infinity;
+  let timer: number | undefined;
+  let latest: T;
+  function cancel() {
+    if (timer !== undefined) window.clearTimeout(timer);
+    timer = undefined;
+  }
+  function flush() {
+    cancel();
+    last = performance.now();
+    publish(latest);
+  }
+  return {
+    cancel,
+    push(value: T, immediate: boolean) {
+      latest = value;
+      const remaining = 100 - (performance.now() - last);
+      if (immediate || remaining <= 0) flush();
+      else timer ??= window.setTimeout(flush, remaining);
+    },
+  };
+}
+
+function withoutToasts(items: readonly ToastItem[], remove: (item: ToastItem) => boolean) {
+  return items.some(remove) ? items.filter((item) => !remove(item)) : items;
+}
+
+function libraryReaderOpen() {
+  return (
+    isLibraryReaderActive() || !!document.querySelector("dialog[data-ps-library-reader][open]")
+  );
+}
+function noticeSurface() {
+  if (document.hidden) return "hidden";
+  if (libraryReaderOpen()) return "library";
+  return document.querySelector('dialog[open], [aria-modal="true"]') ? "modal" : "shell";
+}
+function subscribeSurface(update: () => void) {
+  const changed = () => queueMicrotask(update);
+  const events = ["visibilitychange", "beforetoggle", "toggle", "close", "focusin", "focusout"];
+  for (const name of events) document.addEventListener(name, changed, true);
+  return () => {
+    for (const name of events) document.removeEventListener(name, changed, true);
+  };
+}
+
+function isSyncToast(item: ToastItem) {
+  return ["sync", "cloud", "cloudStatus", "sync-done", "sync-tucked", "sync-issue"].includes(
+    item.id,
+  );
 }
 
 interface BackgroundJobSnapshots {
@@ -648,37 +809,65 @@ export function App() {
   const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<PrimaryTab>>(
     () => new Set<PrimaryTab>(["shelf"]),
   );
+  // The requested tab can change several times before Suspense reveals a destination.
+  const scrollOwner = useRef<PrimaryTab | null>("shelf");
+  const scrollFrame = useRef<number | null>(null);
+  const scrollTicket = useRef(0);
+  const [visitTicket, setVisitTicket] = useState(0);
   const visitTab = useCallback((tab: PrimaryTab) => {
-    const previous = activeTabRef.current;
-    if (previous !== tab && typeof window !== "undefined") {
-      tabScrollY.current[previous] = window.scrollY;
-      activeTabRef.current = tab;
-      window.requestAnimationFrame(() => {
-        window.scrollTo({ top: tabScrollY.current[tab] ?? 0, behavior: "instant" });
-      });
-    }
+    if (activeTabRef.current === tab) return;
+    const owner = scrollOwner.current;
+    if (owner) tabScrollY.current[owner] = window.scrollY;
+    scrollOwner.current = null;
+    if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current);
+    scrollFrame.current = null;
+    activeTabRef.current = tab;
+    setVisitTicket(++scrollTicket.current);
     setActiveTab(tab);
-    setVisitedTabs((previous) => {
-      if (previous.has(tab)) return previous;
-      return new Set(previous).add(tab);
+    setVisitedTabs((previous) => (previous.has(tab) ? previous : new Set(previous).add(tab)));
+  }, []);
+  const restoreTabScroll = useCallback((tab: PrimaryTab, ticket: number) => {
+    const current = () => scrollTicket.current === ticket && activeTabRef.current === tab;
+    if (!current() || scrollOwner.current === tab) return;
+    const frame = requestAnimationFrame(() => {
+      if (!current() || frame !== scrollFrame.current) return;
+      window.scrollTo({ top: tabScrollY.current[tab] ?? 0, behavior: "instant" });
+      scrollOwner.current = tab;
+      scrollFrame.current = null;
     });
+    scrollFrame.current = frame;
+    return () => {
+      cancelAnimationFrame(frame);
+      if (scrollFrame.current === frame) scrollFrame.current = null;
+    };
+  }, []);
+  const downloadSnapshot = useRef<Set<string> | null>(null);
+  const publishDownloads = useCallback((next: DownloadMap) => {
+    if (coReadingDownloadsRef.current === next) return;
+    coReadingDownloadsRef.current = next;
+    setCoReadingDownloads(next);
   }, []);
   const clearCoReadingDownloadEntries = useCallback(
     (ids: readonly (string | null | undefined)[]) => {
       const matches = new Set(ids.filter((id): id is string => !!id));
       if (!matches.size) return;
-      const next = Object.fromEntries(
-        Object.entries(coReadingDownloadsRef.current).filter(([key, progress]) => {
-          return (
-            !matches.has(key) && !matches.has(progress.bookId) && !matches.has(progress.slug ?? "")
-          );
-        }),
-      );
-      coReadingDownloadsRef.current = next;
-      setCoReadingDownloads(next);
-      for (const id of matches) downloadReadyNotified.current.delete(id);
+      const previous = coReadingDownloadsRef.current;
+      let next = previous;
+      for (const [key, progress] of Object.entries(previous)) {
+        if (!matches.has(key) && !matches.has(progress.bookId) && !matches.has(progress.slug ?? ""))
+          continue;
+        if (next === previous) next = { ...previous };
+        delete next[key];
+        matches.add(progress.bookId);
+        if (progress.slug) matches.add(progress.slug);
+      }
+      for (const id of matches) {
+        downloadSnapshot.current?.add(id);
+        downloadReadyNotified.current.delete(id);
+      }
+      publishDownloads(next);
     },
-    [],
+    [publishDownloads],
   );
   const [circleFeed, setCircleFeed] = useState<readonly CircleFeedEntry[]>([]);
   const [bulletins, setBulletins] = useState<readonly PowlshawBulletinItem[]>([]);
@@ -755,10 +944,10 @@ export function App() {
   const { works: libraryWorks, ...editionState } = library;
   const [inbox, setInbox] = useState<readonly InboxMessage[]>([]);
   // Committing a feed must not retrigger the tab-switch effect.
-  const feedDataRef = useRef({ lobbyBooks, salonByKind, inbox });
+  const feedDataRef = useRef({ lobbyBooks, salonByKind, bulletins });
   useEffect(() => {
-    feedDataRef.current = { lobbyBooks, salonByKind, inbox };
-  }, [lobbyBooks, salonByKind, inbox]);
+    feedDataRef.current = { lobbyBooks, salonByKind, bulletins };
+  }, [lobbyBooks, salonByKind, bulletins]);
   const [stats, setStats] = useState<ReadingStatsSummary>(emptyStats);
   const statsRead = useRef({ dirty: true, version: 0 });
   const byosConnectionGeneration = useRef(0);
@@ -804,6 +993,13 @@ export function App() {
   });
   const [watchRoots, setWatchRoots] = useState<readonly WatchRootItem[]>([]);
   const [customFonts, setCustomFonts] = useState<readonly CustomReadingFont[]>([]);
+  const fontCatalog = useRef<readonly CustomReadingFont[] | null>(null);
+  const fontWrites = useRef(Promise.resolve());
+  const publishFonts = useCallback((fonts: readonly CustomReadingFont[]) => {
+    deviceRequests.current.delete("fonts");
+    fontCatalog.current = fonts;
+    setCustomFonts(fonts);
+  }, []);
 
   // Active reader state
   const [openBookId, setOpenBookId] = useState<string | null>(null);
@@ -826,7 +1022,12 @@ export function App() {
     ++openGeneration.current;
     pendingBook.current = null;
   }, []);
-  const reader = useRef<{ book: ShelfBook; chapterIndex: number; window: BookWindow } | null>(null);
+  const reader = useRef<{
+    key: number;
+    book: ShelfBook;
+    chapterIndex: number;
+    window: BookWindow;
+  } | null>(null);
   const [openChapters, setOpenChapters] = useState<readonly ReaderChapter[]>([]);
   const [openBookmarks, setOpenBookmarks] = useState<readonly ReaderBookmark[]>([]);
   const [openBubbles, setOpenBubbles] = useState<readonly CoReadingBubbleItem[]>([]);
@@ -839,6 +1040,7 @@ export function App() {
   const searchHitBooks = useRef(new Set<string>());
   const [searchVersion, setSearchVersion] = useState(0);
   const displayAction = useRef<(() => void) | null>(null);
+  const leaveAction = useRef<LeaveAction | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [submitCoReading, setSubmitCoReading] = useState<{
     readonly open: boolean;
@@ -848,13 +1050,40 @@ export function App() {
   const [folderScanPreview, setFolderScanPreview] = useState<FolderScanPreview | null>(null);
   const [nativeDragging, setNativeDragging] = useState(false);
   const [libraryOp, setLibraryOp] = useState<LibraryOpProgress | null>(null);
-  const [ftsStatus, setFtsStatus] = useState<LibraryFtsStatus | null>(null);
-
-  const [byosBgProgress, setByosBgProgress] = useState<ByosSyncProgress | null>(null);
-  const byosBgSyncing = !!byosBgProgress;
-  const hasBackgroundJobs = Boolean(
-    libraryOp || byosBgSyncing || byosBgProgress || (ftsStatus?.pendingBooks ?? 0) > 0,
+  const libraryHead = useRef<LibraryOpProgress | null>(null);
+  const librarySequence = useRef(0);
+  const completedOps = useRef(new Set<string>());
+  const [hiddenLibraryId, setHiddenLibraryId] = useState<string | null>(null);
+  const [ftsPendingBooks, setFtsPendingBooks] = useState(0);
+  const [suppressIndex, setSuppressIndex] = useState(false);
+  const indexRun = useRef(false);
+  const [cloud, setCloud] = useState<Cloud | null>(null);
+  const cloudHead = useRef<Cloud | null>(null);
+  const ledger = useRef(createCloudLedger());
+  const [connectionVersion, setConnectionVersion] = useState(0);
+  const [syncFailure, setSyncFailure] = useState<ReaderSyncNotice | null>(null);
+  const failureRevision = useRef(0);
+  const [syncConflict, setSyncConflict] = useState<ReaderSyncNotice | null>(null);
+  const checkConflictsOnReturn = useRef(false);
+  const cloudIssue = syncFailure ?? syncConflict;
+  const delivered = useRef(new WeakSet<ReaderSyncNotice>());
+  const reassured = useRef(false);
+  const focusProfileRef = useRef<(() => void) | null>(null);
+  const focusRequest = useRef<{ id: string; target: "nav" | "card"; from: Element | null } | null>(
+    null,
   );
+  const [toastSlot, toastSlotRef] = useState<HTMLDivElement | null>(null);
+  const [shelfSlot, shelfSlotRef] = useState<HTMLDivElement | null>(null);
+  const [shelfReport, setShelfReport] = useState(false);
+  const byosBgProgress = useMemo(
+    () =>
+      cloud && cloud.stop !== "idle"
+        ? { ...cloud.progress, cancellable: false, message: "正在停止同步" }
+        : (cloud?.progress ?? null),
+    [cloud],
+  );
+  const byosBgSyncing = !!byosBgProgress;
+  const hasBackgroundJobs = Boolean(libraryOp || cloud || ftsPendingBooks > 0);
   const importBusy = useRef(false);
   const activeFolderScan = useRef<FolderScanRun | null>(null);
   const lastFinishedScan = useRef<FolderScanRun | null>(null);
@@ -934,20 +1163,101 @@ export function App() {
   const showAuthModal = authModalOpen || shareLogin !== null;
   const [askboxFocus, setAskboxFocus] = useState<AskboxFocusTarget | null>(null);
 
-  const isDark =
-    deriveEffectiveTheme({
-      themePreference: appearance.themePreference,
-      systemTheme,
-      extraDim: typography.extraDim,
-    }) === "dark";
+  const effectiveTheme = deriveEffectiveTheme({
+    themePreference: appearance.themePreference,
+    systemTheme,
+    extraDim: typography.extraDim,
+  });
+  const isDark = effectiveTheme === "dark";
+  const presentationMode =
+    appearance.themePreference === "system" && typography.extraDim === 0
+      ? "system"
+      : effectiveTheme;
 
-  const notify = useCallback((message: string, tone: ToastItem["tone"] = "neutral") => {
-    const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3200);
+  const privateScreen = appLockLoaded !== "ready" || isAppLocked || backgroundMaskActive;
+  const privacy = useRef(privateScreen);
+  const surface = useSyncExternalStore(subscribeSurface, noticeSurface, () => "shell");
+  const reading = !!openBookId || surface === "library";
+  const committedReading = useRef(reading);
+  const readingNow = useCallback(
+    () => !!reader.current || committedReading.current || libraryReaderOpen(),
+    [],
+  );
+  const cloudSampler = useMemo(
+    () =>
+      progressSampler<Cloud | null>((sample) => {
+        if (sample === cloudHead.current) setCloud(sample);
+      }),
+    [],
+  );
+  const librarySampler = useMemo(
+    () =>
+      progressSampler<LibraryOpProgress | null>((sample) => {
+        if (sample === libraryHead.current) setLibraryOp(sample);
+      }),
+    [],
+  );
+  useLayoutEffect(() => {
+    privacy.current = privateScreen;
+    committedReading.current = reading;
+    if (privateScreen || reading || surface === "hidden") {
+      focusRequest.current = null;
+      setToasts((items) => withoutToasts(items, isSyncToast));
+    }
+    if (privateScreen) {
+      cloudSampler.cancel();
+      librarySampler.cancel();
+    }
+  }, [privateScreen, reading, surface, cloudSampler, librarySampler]);
+
+  const pushToast = useCallback((toast: ToastItem) => {
+    setToasts((items) => [...items.filter((item) => item.id !== toast.id).slice(-2), toast]);
   }, []);
+  const notify = useCallback(
+    (message: string, tone: ToastItem["tone"] = "neutral") => {
+      const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      pushToast({ id, message, tone });
+    },
+    [pushToast],
+  );
+  const reportSyncFailure = useCallback(() => {
+    ++failureRevision.current;
+    setToasts((items) => withoutToasts(items, (item) => item.id === "sync-done"));
+    setSyncFailure((previous) => previous ?? { kind: "error", text: "云盘同步失败" });
+  }, []);
+  const acceptCloudStatus = useCallback((next: ByosStatus) => {
+    checkConflictsOnReturn.current = false;
+    setByos(withSyncPreference(next));
+    setSyncConflict((previous) =>
+      next.connected && next.conflicts.length
+        ? (previous ?? { kind: "conflict", text: "同步有冲突待处理" })
+        : null,
+    );
+  }, []);
+  const readerSyncNotice = !reading || privateScreen || surface === "hidden" ? null : cloudIssue;
+  useEffect(() => {
+    // Both readers mount this line only after the reserved header passes their
+    // clearance checks. Passing a notice to a hidden header is not delivery.
+    if (!readerSyncNotice || delivered.current.has(readerSyncNotice)) return;
+    const check = () => {
+      if (document.hidden || privacy.current) return;
+      const line = document.querySelector(
+        `.reader-running .reader-sync-warning[data-kind="${readerSyncNotice.kind}"]`,
+      );
+      if (line?.getClientRects().length && !line.closest('[aria-hidden="true"], [inert]')) {
+        delivered.current.add(readerSyncNotice);
+        stop();
+      }
+    };
+    const frame = requestAnimationFrame(check);
+    const events = ["pointerdown", "keydown", "beforetoggle"];
+    function stop() {
+      cancelAnimationFrame(frame);
+      for (const name of events) document.removeEventListener(name, check, true);
+    }
+    for (const name of events) document.addEventListener(name, check, true);
+    return stop;
+  }, [readerSyncNotice]);
 
   const updater = useAppUpdater({
     port,
@@ -970,9 +1280,53 @@ export function App() {
     deniedLocalIds,
     notify,
   );
+  // Keep persisted overrides untouched. Project each scope before merging so a
+  // removed book-specific face falls back to its sibling, not the global face.
+  const fontHints = useRef<string[] | undefined>(undefined);
+  const rawBook = bookType.bookTypographyOverride;
+  const bookFontHint = useRef(rawBook);
+  useLayoutEffect(() => {
+    bookFontHint.current = rawBook;
+    if (fontHints.current)
+      fontHints.current = collectPreferredFontIds(
+        rawBook,
+        typography,
+        loadDeviceTypographyOverride(),
+      );
+  }, [rawBook, typography]);
+  const displayTypography = useMemo(() => {
+    const key = typography.typographyV2?.font?.family ?? typography.fontKey;
+    const family = resolveFontAlias(customFonts, key);
+    if (family === key) return typography;
+    const fields = typography.typographyV2 ?? { version: 2 as const };
+    return {
+      ...typography,
+      fontKey: family,
+      typographyV2: { ...fields, font: { ...fields.font, family } },
+    };
+  }, [customFonts, typography]);
+  const displayBook = useMemo(() => {
+    const key = rawBook?.typographyV2?.font?.family ?? rawBook?.fontFamily;
+    if (!rawBook || !key) return rawBook;
+    const family = resolveFontAlias(customFonts, key);
+    if (family === key) return rawBook;
+    const fields = bookFields(rawBook);
+    return {
+      ...rawBook,
+      fontFamily: family,
+      typographyV2: { ...fields, font: { ...fields.font, family } },
+    };
+  }, [customFonts, rawBook]);
+  const displayPrefs = useMemo(
+    () =>
+      displayBook === rawBook && displayTypography === typography
+        ? bookType.prefs
+        : resolveTypography(displayTypography, displayBook),
+    [bookType.prefs, displayBook, rawBook, displayTypography, typography],
+  );
   const effectivePublisherEdits = useMemo(
-    () => publisherEdits(typography, bookType.bookTypographyOverride),
-    [typography, bookType.bookTypographyOverride],
+    () => publisherEdits(displayTypography, displayBook),
+    [displayTypography, displayBook],
   );
   const posts = useMemo(() => Object.values(salonByKind).flat(), [salonByKind]);
   const wishes = useWishList(port, accountGeneration, changingSession, deniedBooks, notify, {
@@ -984,17 +1338,20 @@ export function App() {
   });
   const { resetAccount: resetWishAccount, resetOverlays: resetWishes } = wishes;
 
-  const offerRetry = useCallback((id: string, message: string, retry: () => void) => {
-    const toast: ToastItem = {
-      id,
-      message,
-      tone: "error",
-      actionLabel: "重试",
-      onAction: retry,
-    };
-    setToasts((prev) => [...prev.filter((item) => item.id !== id).slice(-2), toast]);
-    window.setTimeout(() => setToasts((prev) => prev.filter((item) => item !== toast)), 12000);
-  }, []);
+  const offerRetry = useCallback(
+    (id: string, message: string, retry: () => void) => {
+      const toast: ToastItem = {
+        id,
+        message,
+        tone: "error",
+        actionLabel: "重试",
+        onAction: retry,
+      };
+      if (isSyncToast(toast) && (readingNow() || privacy.current || document.hidden)) return;
+      pushToast(toast);
+    },
+    [pushToast, readingNow],
+  );
 
   // A failed read keeps the last good value. Its retry never replays a write.
   const read = useCallback(
@@ -1022,9 +1379,7 @@ export function App() {
         if (current()) {
           commit(value);
           options?.onState?.("ready");
-          setToasts((prev) =>
-            prev.some((item) => item.id === id) ? prev.filter((item) => item.id !== id) : prev,
-          );
+          setToasts((items) => withoutToasts(items, (item) => item.id === id));
         }
         return true;
       } catch (error) {
@@ -1054,7 +1409,7 @@ export function App() {
 
   // Bind Android 16 predictive-back bridge & root tab/modal unwind handlers
   useEffect(() => bindNativeBackBridge(), []);
-  useBackHandler(activeTab !== "shelf", () => {
+  useBackHandler(activeTab !== "shelf" && !openBookId, () => {
     if (pendingBook.current) cancelPendingOpen();
     visitTab("shelf");
   });
@@ -1063,20 +1418,16 @@ export function App() {
   useBackHandler(appLockLoaded !== "ready" || isAppLocked || backgroundMaskActive, () => {});
 
   // Reflect theme, paper & paper-mist onto DOM + <meta name="color-scheme"> per modern-web-guidance
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
-    root.setAttribute("data-paper", appearance.interfacePaper);
-    root.setAttribute("data-mist", appearance.paperMist ? "on" : "off");
+    root.dataset.paper = appearance.interfacePaper;
+    root.dataset.mist = appearance.paperMist ? "on" : "off";
     const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
-    if (appearance.themePreference === "system") {
-      root.removeAttribute("data-theme");
-      if (meta) meta.content = "light dark";
-    } else {
-      root.setAttribute("data-theme", appearance.themePreference);
-      if (meta) meta.content = appearance.themePreference;
-    }
+    if (presentationMode === "system") root.removeAttribute("data-theme");
+    else root.dataset.theme = presentationMode;
+    if (meta) meta.content = presentationMode === "system" ? "light dark" : presentationMode;
     chromeController.shell(resolveShellSurfaceHex(appearance.interfacePaper, isDark), !isDark);
-  }, [appearance, isDark, chromeController]);
+  }, [appearance.interfacePaper, appearance.paperMist, presentationMode, isDark, chromeController]);
 
   // Listen for OS theme and background privacy changes.
   useEffect(() => {
@@ -1092,6 +1443,10 @@ export function App() {
       } else if (appLock.privacyMaskOnBackground) {
         flushSync(() => setBackgroundMaskActive(hidden));
       }
+      if (!hidden) {
+        setSystemTheme(mq.matches ? "dark" : "light");
+        chromeController.retryShell?.();
+      }
     };
     document.addEventListener("visibilitychange", onVis);
 
@@ -1099,7 +1454,13 @@ export function App() {
       mq.removeEventListener("change", onMq);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [appLock.privacyMaskOnBackground, appLock.enabled, appLock.hasPin, changeLockState]);
+  }, [
+    appLock.privacyMaskOnBackground,
+    appLock.enabled,
+    appLock.hasPin,
+    changeLockState,
+    chromeController,
+  ]);
 
   useEffect(() => {
     const { enabled, hasPin, idleLockSeconds } = appLock;
@@ -1131,30 +1492,64 @@ export function App() {
     };
   }, [appLock.enabled, appLock.hasPin, appLock.idleLockSeconds, isAppLocked, changeLockState]);
 
-  const refreshShelf = useCallback(async () => {
-    return read(
-      "shelf",
-      "书架刷新失败",
-      () => port.listShelfBooks(),
-      (items) => {
-        const visible = items.filter(
-          (book) =>
-            book.origin === "local" ||
-            (currentSession.current?.authenticated && !isWithdrawn(book, deniedBooks.current)),
-        );
-        setBooks(visible);
-      },
-      { onState: setShelfLoadState },
-    );
-  }, [port, read]);
-
-  const refreshFonts = useCallback(
-    () =>
-      read("fonts", "本机字体读取失败", () => port.listCustomFonts(), setCustomFonts, {
-        device: true,
-      }),
+  const refreshGroups = useCallback(
+    (dirty = false) =>
+      coalesce(
+        pendingReads.current,
+        "groups",
+        String(accountGeneration.current),
+        () => read("groups", "书架分组刷新失败", () => port.listShelfGroups(), setGroups),
+        dirty,
+      ),
     [port, read],
   );
+  const refreshShelf = useCallback(
+    function reloadShelf(dirty = false): Promise<boolean> {
+      return coalesce(
+        pendingReads.current,
+        "shelf",
+        String(accountGeneration.current),
+        () =>
+          read(
+            "shelf",
+            "书架刷新失败",
+            async () => ({ session: reader.current, items: await port.listShelfBooks() }),
+            ({ session, items }) => {
+              if (pendingReads.current.get("shelf")?.dirty) return;
+              const visible = items.filter(
+                (book) =>
+                  book.origin === "local" ||
+                  (currentSession.current?.authenticated &&
+                    !isWithdrawn(book, deniedBooks.current)),
+              );
+              // A read started before this reader opened cannot retire its session.
+              const live = reader.current;
+              if (live && live !== session && !visible.some((book) => book.id === live.book.id)) {
+                void reloadShelf(true);
+                return;
+              }
+              setBooks(visible);
+            },
+            { onState: setShelfLoadState, retry: () => void reloadShelf() },
+          ),
+        dirty,
+      );
+    },
+    [port, read],
+  );
+
+  const refreshFonts = useCallback(() => {
+    const preferredIds = fontHints.current;
+    return read(
+      "fonts",
+      "本机字体读取失败",
+      () => port.listCustomFonts(preferredIds),
+      publishFonts,
+      {
+        device: true,
+      },
+    );
+  }, [port, read, publishFonts]);
 
   const refreshWatchRoots = useCallback(
     () =>
@@ -1171,7 +1566,8 @@ export function App() {
       .then((events) =>
         events.listen("ps-shelf-changed", () => {
           if (disposed) return;
-          void refreshShelf();
+          void refreshShelf(true);
+          void refreshGroups(true);
           void refreshWatchRoots();
         }),
       )
@@ -1180,13 +1576,13 @@ export function App() {
       disposed = true;
       void listen.then((unlisten) => unlisten?.());
     };
-  }, [appLockLoaded, isAppLocked, refreshShelf, refreshWatchRoots]);
+  }, [appLockLoaded, isAppLocked, refreshShelf, refreshGroups, refreshWatchRoots]);
 
-  const refreshGroups = useCallback(
-    () =>
-      read("groups", "书架分组刷新失败", () => port.listShelfGroups(), setGroups, { device: true }),
-    [port, read],
-  );
+  const clearLibrary = useCallback(() => {
+    libraryHead.current = null;
+    librarySampler.push(null, true);
+    setHiddenLibraryId(null);
+  }, [librarySampler]);
 
   const finishFolderScan = useCallback(
     (scan: FolderScanRun, cancelled = false) => {
@@ -1196,19 +1592,19 @@ export function App() {
       lastFinishedScan.current = scan;
       importBusy.current = false;
       setImportingNote(null);
-      setLibraryOp((op) => (op?.phase === "scanning" ? null : op));
+      if (libraryHead.current?.kind === "scan") clearLibrary();
       if (cancelled) notify("已取消文件夹扫描");
     },
-    [notify],
+    [clearLibrary, notify],
   );
 
   useEffect(() => {
-    if (appLockLoaded !== "ready" || isAppLocked) {
-      // A legacy host may finish while locked without a snapshot on unlock.
-      setLibraryOp(null);
-      setFtsStatus(null);
+    if (privateScreen) {
+      setFtsPendingBooks(0);
       return;
     }
+    const current = () => accountVersion === accountGeneration.current && !changingSession.current;
+    if (libraryHead.current) setLibraryOp(libraryHead.current);
     const finishedBeforeRead = lastFinishedScan.current;
     const stopLibrary = observeJob<LibraryOpProgress | null>(
       (listener) => port.onLibraryOpProgress?.(listener),
@@ -1219,105 +1615,214 @@ export function App() {
             op?.kind === "scan" && finishedBeforeRead !== lastFinishedScan.current ? null : op,
           ),
       (progress) => {
+        if (!current()) return;
+        if (!progress) return clearLibrary();
+        const prior = libraryHead.current;
         const scan = activeFolderScan.current;
-        if (progress?.kind === "scan" && progress.opId) {
-          // A cancelled scan can still send queued events after the next scan starts.
-          if (
-            progress.opId === lastFinishedScan.current?.opId &&
-            (scan || progress.phase === "scanning")
-          ) {
-            return;
-          }
-          if (scan && progress.phase === "scanning") scan.opId = progress.opId;
+        const terminal = progress.phase === "done" || progress.phase === "cancelled";
+        if (progress.kind === "scan" && progress.opId) {
+          if (progress.opId === lastFinishedScan.current?.opId && (scan || !terminal)) return;
+          if (scan?.opId && scan.opId !== progress.opId) return;
+          if (scan && !terminal) scan.opId = progress.opId;
         }
-        if (progress?.phase === "done" || progress?.phase === "cancelled") {
-          if (progress.phase === "cancelled" && progress.kind === "scan" && scan) {
+        const sameKind = prior?.kind === progress.kind;
+        const id = progress.opId || (sameKind ? prior?.opId : null);
+        const finished = completedOps.current;
+        if (id && finished.has(id)) return;
+        if (terminal) {
+          if (!id) return;
+          finished.add(id);
+          if (finished.size > 32) finished.delete(finished.values().next().value!);
+          if (progress.phase === "cancelled" && progress.kind === "scan" && scan)
             finishFolderScan(scan, true);
-          }
-          setLibraryOp(null);
-          void refreshShelf();
-          void refreshGroups();
-        } else {
-          setLibraryOp(progress);
+          if (prior?.opId === id) clearLibrary();
+          void refreshShelf(true);
+          void refreshGroups(true);
+          return;
         }
+        const opId = id || "local:" + ++librarySequence.current;
+        const next = progress.opId ? progress : { ...progress, opId };
+        if (prior?.opId !== opId) setHiddenLibraryId(null);
+        libraryHead.current = next;
+        librarySampler.push(
+          next,
+          !sameKind ||
+            prior?.opId !== opId ||
+            prior.phase !== next.phase ||
+            prior.cancellable !== next.cancellable,
+        );
       },
     );
     const stopIndex = observeJob<LibraryFtsStatus>(
       (listener) => port.onLibraryFtsProgress?.(listener),
       () => port.getLibraryFtsStatus?.(),
-      setFtsStatus,
+      ({ pendingBooks }) => {
+        if (!current()) return;
+        const count = Number.isFinite(pendingBooks) ? Math.max(0, Math.floor(pendingBooks)) : 0;
+        setFtsPendingBooks(count);
+        if (count > 0) indexRun.current = true;
+        else if (indexRun.current) {
+          indexRun.current = false;
+          setSuppressIndex(false);
+        }
+      },
     );
     return () => {
+      librarySampler.cancel();
       stopLibrary();
       stopIndex();
     };
-  }, [appLockLoaded, isAppLocked, port, refreshGroups, refreshShelf, finishFolderScan]);
+  }, [
+    accountVersion,
+    privateScreen,
+    port,
+    refreshGroups,
+    refreshShelf,
+    finishFolderScan,
+    clearLibrary,
+    librarySampler,
+  ]);
+
+  const refreshCloudStatus = useCallback(
+    () => read("cloudStatus", "云盘状态读取失败", () => port.getByosStatus(), acceptCloudStatus),
+    [acceptCloudStatus, port, read],
+  );
+
+  const showCloud = useCallback(
+    (next: Cloud | null) => {
+      const previous = cloudHead.current;
+      if (previous === next) return;
+      if (previous && previous.id !== next?.id) {
+        ledger.current.retire(previous.id);
+        focusRequest.current = null;
+        setToasts((items) => withoutToasts(items, (item) => item.id === "sync-tucked"));
+      }
+      cloudHead.current = next;
+      const immediate =
+        !next ||
+        !previous ||
+        previous.id !== next.id ||
+        previous.tucked !== next.tucked ||
+        previous.stop !== next.stop ||
+        previous.progress.phase !== next.progress.phase ||
+        previous.progress.queued !== next.progress.queued ||
+        previous.progress.cancellable !== next.progress.cancellable;
+      if (!privacy.current || !next) cloudSampler.push(next, immediate);
+    },
+    [cloudSampler],
+  );
+
+  const resetCloud = useCallback(() => {
+    showCloud(null);
+    ledger.current = createCloudLedger();
+    syncInFlight.current = null;
+    failureRevision.current = 0;
+    checkConflictsOnReturn.current = false;
+    focusRequest.current = null;
+    setOpenCloudSyncNonce(0);
+    setSyncFailure(null);
+    setSyncConflict(null);
+    setToasts((items) => withoutToasts(items, isSyncToast));
+  }, [showCloud]);
 
   useEffect(() => {
-    if (appLockLoaded !== "ready" || isAppLocked) {
-      setByosBgProgress(null);
-      return;
-    }
-    let disposed = false,
-      revision = 0,
-      reading = false,
-      again = false;
-    let head: ByosSyncProgress | null = null;
-    const sequences = new Map<string, number>();
-    let newestHeadSeq = -1;
+    if (appLockLoaded !== "ready") return;
+    let disposed = false;
+    let revision = 0;
+    let readingState = false;
+    let again = false;
+    const jobs = ledger.current;
+    const sequences = jobs.active;
     const current = () =>
-      !disposed && accountVersion === accountGeneration.current && !changingSession.current;
-    function show(progress: ByosSyncProgress | null) {
-      head = progress;
-      setByosBgProgress(progress);
+      !disposed &&
+      accountVersion === accountGeneration.current &&
+      connectionVersion === byosConnectionGeneration.current &&
+      !changingSession.current;
+    if (!privateScreen && current()) {
+      setCloud(cloudHead.current);
+      if (checkConflictsOnReturn.current) void refreshCloudStatus();
     }
-    function receive(progress: ByosSyncProgress, snapshot = false) {
+
+    function receive(progress: ByosSyncProgress, snapshot = false, queueEntry = false) {
       if (!current()) return;
       const { jobId, seq, phase } = progress;
-      if (!jobId || !Number.isSafeInteger(seq) || seq <= (sequences.get(jobId) ?? -1)) return;
-      const terminal = ["completed", "cancelled", "failed", "partial"].includes(phase);
-      if (!terminal && !snapshot && seq <= newestHeadSeq) return;
-      if (terminal) {
-        sequences.set(jobId, Infinity);
-        if (head?.jobId === jobId) {
-          revision++;
-          newestHeadSeq = Math.max(newestHeadSeq, seq);
-          show(null);
+      if (typeof jobId !== "string" || !jobId.trim() || !Number.isSafeInteger(seq) || seq < 0)
+        return;
+      const head = cloudHead.current;
+      const known = sequences.get(jobId) ?? jobs.retired.get(jobId);
+      // Idle closes progress only. A retired job can still report a newer
+      // outcome, even when the live head has advanced past its sequence.
+      if (["completed", "cancelled", "failed", "partial"].includes(phase)) {
+        if (!known) {
+          if (!snapshot) void reconcile();
+          return;
         }
-        if (!snapshot) void reconcile();
+        if (known.terminalSeen || seq <= known.lastFiniteSeq) return;
+        known.terminalSeen = true;
+        known.lastFiniteSeq = seq;
+        jobs.retire(jobId);
+        if (head?.id === jobId) {
+          revision++;
+          jobs.newestHeadSeq = Math.max(jobs.newestHeadSeq, seq);
+          showCloud(null);
+        }
+        if (phase === "failed") reportSyncFailure();
+        if (phase === "partial") {
+          if (privacy.current) checkConflictsOnReturn.current = true;
+          else void refreshCloudStatus();
+        }
+        // A late outcome is not evidence that a different live head changed.
+        if (!snapshot && (!head || head.id === jobId)) void reconcile();
         return;
       }
-      // A queued event never displaces the running job. Only the native
-      // snapshot can promote a different job while the previous one is active.
-      if (!snapshot && (progress.queued || (head && head.jobId !== jobId))) {
+      if (jobs.retired.has(jobId) || (known && seq < known.lastFiniteSeq)) return;
+      // A queue event may be the only evidence of this job before an idle snapshot.
+      if (progress.queued === true && head?.id !== jobId && (!known || seq > known.lastFiniteSeq)) {
+        sequences.set(jobId, { lastFiniteSeq: seq, terminalSeen: false });
+        if (!snapshot) revision++;
+      }
+      if (queueEntry) return;
+      if (!snapshot && (progress.queued || (head && head.id !== jobId))) {
         void reconcile();
         return;
       }
-      sequences.set(jobId, seq);
-      newestHeadSeq = Math.max(newestHeadSeq, seq);
+      if (!snapshot && seq <= jobs.newestHeadSeq) return;
+      if (head?.id === jobId && seq <= head.progress.seq) return;
+      sequences.set(jobId, { lastFiniteSeq: seq, terminalSeen: false });
+      jobs.newestHeadSeq = Math.max(jobs.newestHeadSeq, seq);
       revision++;
-      show(progress);
+      showCloud(
+        head?.id === jobId
+          ? { ...head, progress }
+          : { id: jobId, progress, tucked: false, stop: "idle" },
+      );
     }
+
     async function reconcile() {
-      if (!current() || !port.getByosSyncState) return;
-      if (reading) {
+      if (!current() || privacy.current || !port.getByosSyncState) return;
+      if (readingState) {
         again = true;
         return;
       }
-      reading = true;
+      readingState = true;
       const before = revision;
       try {
         const state = await port.getByosSyncState();
         if (!current() || before !== revision) return;
         if (state?.progress) receive(state.progress, true);
-        else {
-          if (head) sequences.set(head.jobId, Infinity);
-          show(null);
+        else showCloud(null);
+        const queued = new Set<string>();
+        for (const progress of state?.queue ?? []) {
+          queued.add(progress.jobId);
+          receive(progress, true, true);
+        }
+        for (const id of sequences.keys()) {
+          if (id !== cloudHead.current?.id && !queued.has(id)) jobs.retire(id);
         }
       } catch {
-        /* A failed read must not hide an active job. */
+        // A failed snapshot is not evidence that the job ended.
       } finally {
-        reading = false;
+        readingState = false;
         if (again) {
           again = false;
           void reconcile();
@@ -1328,7 +1833,7 @@ export function App() {
     reconcileSync.current = reconcile;
     void reconcile();
     const poll = window.setInterval(() => {
-      if (head && !document.hidden) void reconcile();
+      if (cloudHead.current && !document.hidden) void reconcile();
     }, 2500);
     const visible = () => {
       if (!document.hidden) void reconcile();
@@ -1338,12 +1843,23 @@ export function App() {
     return () => {
       disposed = true;
       stop?.();
+      cloudSampler.cancel();
       window.clearInterval(poll);
       reconcileSync.current = () => {};
       window.removeEventListener("focus", visible);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [accountVersion, appLockLoaded, isAppLocked, port]);
+  }, [
+    accountVersion,
+    connectionVersion,
+    appLockLoaded,
+    privateScreen,
+    port,
+    showCloud,
+    cloudSampler,
+    refreshCloudStatus,
+    reportSyncFailure,
+  ]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1372,21 +1888,46 @@ export function App() {
   }, [finishFolderScan, notify, port]);
 
   const cancelByosBackground = useCallback(async () => {
-    const id = byosBgProgress?.jobId;
+    const head = cloudHead.current;
+    const current = () =>
+      accountVersion === accountGeneration.current &&
+      connectionVersion === byosConnectionGeneration.current &&
+      !changingSession.current &&
+      cloudHead.current?.id === head?.id;
+    if (
+      !head ||
+      !current() ||
+      privacy.current ||
+      head.id !== cloud?.id ||
+      head.stop !== "idle" ||
+      !head.progress.cancellable
+    )
+      return;
+    showCloud({ ...head, stop: "requesting" });
     try {
-      const { cancelled, state } = await port.cancelByosSync(id);
-      if (accountVersion !== accountGeneration.current) return;
-      if (state === "already_finished") {
-        setByosBgProgress((previous) => (previous?.jobId === id ? null : previous));
-      } else if (state === "committing") notify("正在完成最后提交…", "neutral");
-      else if (cancelled)
-        notify(state === "queued_cancelled" ? "已取消排队任务" : "正在停止同步…", "neutral");
+      const result = await port.cancelByosSync(head.id);
+      const latest = cloudHead.current;
+      if (!current() || !latest || latest.stop !== "requesting") return;
+      if (result.state === "already_finished") showCloud(null);
+      else {
+        showCloud({ ...latest, stop: result.cancelled ? "stopping" : "idle" });
+        if (result.state === "committing") notify("正在完成最后提交…");
+      }
       reconcileSync.current();
-      return { cancelled, state };
-    } catch {
-      notify("取消同步失败，请重试", "error");
+      return result;
+    } catch (error) {
+      const latest = cloudHead.current;
+      if (!current() || !latest || latest.stop !== "requesting") return;
+      if (importErrorCode(error) === "byos_sync_cancelled") {
+        showCloud(null);
+        reconcileSync.current();
+        return;
+      }
+      showCloud({ ...latest, stop: "idle" });
+      // The initiating surface owns the error and may have already settled its sync.
+      throw error;
     }
-  }, [accountVersion, byosBgProgress?.jobId, notify, port]);
+  }, [accountVersion, connectionVersion, cloud?.id, showCloud, notify, port]);
 
   // A reconnect can change the cloud destination without changing the app account.
   const captureByosOwner = useCallback(() => {
@@ -1418,27 +1959,16 @@ export function App() {
 
   const invalidateByosConnection = useCallback(() => {
     cancelSmartByosSync();
-    ++byosConnectionGeneration.current;
+    setConnectionVersion(++byosConnectionGeneration.current);
     requests.current.delete("cloudStatus");
     const pending = driveAttempt.current;
     driveAttempt.current = null;
-    setToasts((prev) => prev.filter((item) => !["sync", "cloud", "cloudStatus"].includes(item.id)));
+    resetCloud();
     if (pending && !pending.finishing)
       void (pending.provider === "onedrive" ? port.cancelOneDriveAuth : port.byosGdriveCancelAuth)(
         pending.nonce,
       ).catch(() => {});
-  }, [cancelSmartByosSync, port]);
-
-  const refreshCloudStatus = useCallback(
-    () =>
-      read(
-        "cloudStatus",
-        "云盘状态读取失败",
-        () => port.getByosStatus(),
-        (value) => setByos(withSyncPreference(value)),
-      ),
-    [port, read],
-  );
+  }, [cancelSmartByosSync, port, resetCloud]);
 
   const refreshMarks = useCallback(() => {
     if (changingSession.current || currentSession.current === undefined)
@@ -1476,7 +2006,7 @@ export function App() {
             if (version !== state.version) continue;
             state.dirty = false;
             setStats(value);
-            setToasts((items) => items.filter((item) => item.id !== "stats"));
+            setToasts((items) => withoutToasts(items, (item) => item.id === "stats"));
             return true;
           } catch {
             if (state !== statsRead.current || changingSession.current) return true;
@@ -1504,21 +2034,24 @@ export function App() {
     if (profileVisible.current) void refreshStats();
   }, [activeTab, openBookId, refreshStats, accountVersion]);
 
-  const refreshPartition = useCallback(async () => {
-    if (changingSession.current) return;
-    // Native aggregates include the active account as well as personal books.
-    if (currentSession.current === undefined) {
-      await refreshShelf();
-      return;
-    }
-    invalidateStats();
-    await Promise.all([
-      refreshShelf(),
-      refreshMarks(),
-      refreshStats(),
-      read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage),
-    ]);
-  }, [port, read, refreshMarks, refreshShelf, refreshStats, invalidateStats]);
+  const refreshPartition = useCallback(
+    async (dirty = false) => {
+      if (changingSession.current) return;
+      // Native aggregates include the active account as well as personal books.
+      if (currentSession.current === undefined) {
+        await refreshShelf(dirty);
+        return;
+      }
+      invalidateStats();
+      await Promise.all([
+        refreshShelf(dirty),
+        refreshMarks(),
+        refreshStats(),
+        read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage),
+      ]);
+    },
+    [port, read, refreshMarks, refreshShelf, refreshStats, invalidateStats],
+  );
 
   const refreshStorage = useCallback(() => {
     void read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage);
@@ -1533,14 +2066,20 @@ export function App() {
           typographySaveRef.current,
           () => port.getTypographyPrefs(),
           (value) => {
+            const device = loadDeviceTypographyOverride();
             savedTypography.current = restoreDeviceReading(value);
+            fontHints.current = collectPreferredFontIds(
+              bookFontHint.current,
+              value,
+              device.font?.family,
+            );
             setTypography(savedTypography.current);
           },
-        ),
+        ).then(refreshFonts),
         Promise.all([
           refreshWatchRoots(),
-          launch ? undefined : refreshPartition(),
-          refreshGroups(),
+          launch ? undefined : refreshPartition(true),
+          launch ? undefined : refreshGroups(true),
         ]),
         launch
           ? undefined
@@ -1549,7 +2088,6 @@ export function App() {
                 setAppLockLoaded("error");
               },
             ),
-        refreshFonts(),
         launch ? undefined : refreshCloudStatus(),
       ]);
       if (results.some((result) => result.status === "rejected")) {
@@ -1652,7 +2190,7 @@ export function App() {
       const generation = ++libraryRequest.current.generation;
       const current = () => generation === libraryRequest.current.generation;
       setLibrary((prev) => ({ ...prev, editionLoading: true, editionError: null }));
-      setToasts((prev) => prev.filter((item) => item.id !== "works"));
+      setToasts((items) => withoutToasts(items, (item) => item.id === "works"));
       try {
         const works = await port.listLibraryWorks(edition || undefined);
         if (!current()) return true;
@@ -1837,26 +2375,31 @@ export function App() {
       const tab = activeTabRef.current;
       if (changingSession.current || tab === "shelf") return false;
       const fetchedAt = feedFetchedAtRef.current;
-      const { lobbyBooks, salonByKind, inbox } = feedDataRef.current;
-      const loaded =
-        tab === "coreading"
-          ? lobbyBooks.length > 0
-          : tab === "powlshaw"
-            ? salonByKind[salonQuery.current.query.kind].length > 0
-            : inbox.length > 0;
-      // Cache reads never block a refresh or overwrite a newer network result.
-      let refreshed = false;
-      const current = () => !changingSession.current && fetchedAt === feedFetchedAtRef.current;
-      const canCommit = () => current() && !refreshed;
-      if (tab === "coreading") void warmLobbyCache(canCommit);
-      if (tab === "powlshaw") {
-        void warmSalonCache(canCommit);
-        void warmBulletinsCache(canCommit);
-      }
+      const { lobbyBooks, salonByKind, bulletins } = feedDataRef.current;
+      const selected = salonQuery.current.query;
+      const sameQuery =
+        !query ||
+        (query.kind === selected.kind &&
+          query.month === selected.month &&
+          query.sort === selected.sort);
       const lastFetch = fetchedAt[tab];
+      const loaded =
+        tab === "profile" ||
+        (tab === "coreading"
+          ? lobbyBooks.length > 0
+          : sameQuery && salonByKind[selected.kind].length > 0);
       if (!force && loaded && lastFetch !== undefined) {
         const age = Date.now() - lastFetch;
         if (age >= 0 && age < FEED_FRESHNESS_MS[tab]) return true;
+      }
+      // Start warmers only for missing slices, and fence them against newer reads.
+      let refreshed = false;
+      const current = () => !changingSession.current && fetchedAt === feedFetchedAtRef.current;
+      const canCommit = () => current() && !refreshed && fetchedAt[tab] === lastFetch;
+      if (tab === "coreading" && !lobbyBooks.length) void warmLobbyCache(canCommit);
+      if (tab === "powlshaw") {
+        if (sameQuery && !salonByKind[selected.kind].length) void warmSalonCache(canCommit);
+        if (!bulletins.length) void warmBulletinsCache(canCommit);
       }
 
       if (tab === "coreading") refreshed = await refreshLobby();
@@ -1866,10 +2409,19 @@ export function App() {
         refreshed = await pending;
         if (selection !== salonQuery.current) return refreshed;
       } else if (currentSession.current?.authenticated)
-        refreshed = await read("inbox", "消息刷新失败", () => port.listInbox(), setInbox);
+        refreshed = await read(
+          "inbox",
+          "消息刷新失败",
+          () => port.listInbox(),
+          (items) => {
+            if (!current() || !currentSession.current?.authenticated) return;
+            setInbox(items);
+            fetchedAt.profile = Date.now();
+          },
+        );
       else return false;
       if (!current()) return false;
-      if (refreshed) fetchedAt[tab] = Date.now();
+      if (refreshed && tab !== "profile") fetchedAt[tab] = Date.now();
       return refreshed;
     },
     [loadSalon, port, read, refreshLobby, warmBulletinsCache, warmLobbyCache, warmSalonCache],
@@ -1879,36 +2431,39 @@ export function App() {
     void refreshOnlineFeeds();
   }, [activeTab, refreshOnlineFeeds]);
 
-  const applyCoReadingDownloadProgress = useEffectEvent((progress: CoReadingDownloadProgress) => {
-    if (changingSession.current) return;
+  function applyCoReadingDownloadProgress(progress: CoReadingDownloadProgress) {
+    if (
+      changingSession.current ||
+      deniedBooks.current.has(readingKey(progress.bookId)) ||
+      (progress.slug && deniedBooks.current.has(readingKey(progress.slug)))
+    )
+      return;
     const previous = coReadingDownloadsRef.current;
     const prior =
       previous[progress.bookId] ?? (progress.slug ? previous[progress.slug] : undefined);
+    const keys = [progress.bookId, progress.slug, prior?.bookId, prior?.slug];
+    for (const id of keys) if (id) downloadSnapshot.current?.add(id);
     const next = indexDownloadProgress(previous, progress);
-    coReadingDownloadsRef.current = next;
-    setCoReadingDownloads(next);
-
-    const textReadyFlipped = progress.textReady && !prior?.textReady;
-    const readyComplete =
-      progress.phase === "ready" && progress.completedMedia >= progress.totalMedia;
-    if (textReadyFlipped || progress.phase === "ready") {
-      void refreshPartition();
-      void refreshLobby();
+    if (next === previous) return;
+    publishDownloads(next);
+    if (progress.phase === "checking" && prior?.phase !== "checking") {
+      for (const id of keys) if (id) downloadReadyNotified.current.delete(id);
     }
-    const notificationKey = progress.bookId;
-    if (
-      !downloadReadyNotified.current.has(notificationKey) &&
-      (textReadyFlipped || readyComplete)
-    ) {
-      downloadReadyNotified.current.add(notificationKey);
+    const textReadyFlipped = progress.textReady && !prior?.textReady;
+    const mediaReadyFlipped = downloadComplete(progress) && !downloadComplete(prior);
+    if (!textReadyFlipped && !mediaReadyFlipped) return;
+    void refreshPartition(true);
+    void refreshLobby();
+    if (!keys.some((key) => key && downloadReadyNotified.current.has(key))) {
+      for (const key of keys) if (key) downloadReadyNotified.current.add(key);
       const lobbyBook = lobbyBooks.find(
-        (book) => book.id === progress.bookId || book.slug === progress.slug,
+        (book) => book.id === progress.bookId || (!!progress.slug && book.slug === progress.slug),
       );
       const shelfBook = books.find(
         (book) =>
           book.id === progress.bookId ||
           book.coReadingBookId === progress.bookId ||
-          book.coReadingSlug === progress.slug,
+          (!!progress.slug && book.coReadingSlug === progress.slug),
       );
       const title = lobbyBook?.title ?? shelfBook?.title;
       notify(
@@ -1916,34 +2471,45 @@ export function App() {
         "success",
       );
     }
-  });
+  }
+  const receiveDownload = useEffectEvent(applyCoReadingDownloadProgress);
 
   useEffect(() => {
     let disposed = false;
     const generation = accountGeneration.current;
+    const touched = new Set<string>();
+    downloadSnapshot.current = touched;
+    const current = () =>
+      !disposed && generation === accountGeneration.current && !changingSession.current;
     const onProgress = port.onCoReadingDownloadProgress?.((progress) => {
-      if (!disposed && generation === accountGeneration.current)
-        applyCoReadingDownloadProgress(progress);
+      if (current()) receiveDownload(progress);
     });
-    const statesPromise = port.getCoReadingDownloadStates?.();
-    void statesPromise
-      ?.then((states) => {
-        if (disposed || generation !== accountGeneration.current || changingSession.current) return;
-        const indexed = Object.values(states ?? {}).reduce(
-          (current, progress) => indexDownloadProgress(current, progress),
-          {} as Record<string, CoReadingDownloadProgress>,
-        );
-        coReadingDownloadsRef.current = indexed;
-        setCoReadingDownloads((prev) =>
-          Object.keys(prev).length === 0 && Object.keys(indexed).length === 0 ? prev : indexed,
-        );
+    const finish = () => {
+      if (downloadSnapshot.current === touched) downloadSnapshot.current = null;
+    };
+    void Promise.resolve(port.getCoReadingDownloadStates?.())
+      .then((states) => {
+        if (!current()) return;
+        let indexed = coReadingDownloadsRef.current;
+        for (const [key, progress] of Object.entries(states ?? {})) {
+          if (
+            [key, progress.bookId, progress.slug].some(
+              (id) => id && (touched.has(id) || deniedBooks.current.has(readingKey(id))),
+            )
+          )
+            continue;
+          indexed = indexDownloadProgress(indexed, progress);
+        }
+        publishDownloads(indexed);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(finish);
     return () => {
       disposed = true;
+      finish();
       onProgress?.();
     };
-  }, [accountVersion, port]);
+  }, [accountVersion, port, publishDownloads]);
 
   const refreshDevices = useCallback(() => {
     if (!currentSession.current?.authenticated || changingSession.current)
@@ -1959,25 +2525,42 @@ export function App() {
       const connection = byosConnectionGeneration.current;
       const pending = syncInFlight.current;
       if (pending?.account === account && pending.connection === connection) return pending.result;
-      const result = port
-        .triggerByosSync(trigger)
+      const startedAtRevision = failureRevision.current;
+      const result = Promise.resolve()
+        .then(() => (current() ? port.triggerByosSync(trigger) : undefined))
         .then((next) => {
-          if (!current()) return;
+          if (!current() || !next) return;
           requests.current.delete("cloudStatus");
-          setByos(withSyncPreference(next));
+          acceptCloudStatus(next);
           void refreshAllLocal();
-          if (trigger === "auto_debounced") return next;
-          if (next.conflicts.length) {
-            notify("云盘同步完成，有冲突待处理", "neutral");
-          } else if (next.omittedBookFiles && next.omittedBookFiles > 0) {
-            notify(`同步完成，有 ${next.omittedBookFiles} 份原书未同步`, "neutral");
-          } else {
-            notify("云盘同步完成", "success");
-          }
+          // A concurrent transfer may have failed since this request started.
+          if (failureRevision.current !== startedAtRevision) return next;
+          setSyncFailure(null);
+          if (
+            trigger === "auto_debounced" ||
+            next.conflicts.length ||
+            readingNow() ||
+            privacy.current ||
+            document.hidden
+          )
+            return next;
+          const omitted = next.omittedBookFiles ?? 0;
+          pushToast({
+            id: "sync-done",
+            message: omitted ? `同步完成，有 ${omitted} 份原书未同步` : "云盘同步完成",
+            tone: omitted ? "neutral" : "success",
+          });
           return next;
         })
         .catch((error: unknown) => {
-          if (current()) throw error;
+          if (!current()) return;
+          if (importErrorCode(error) === "byos_sync_cancelled") {
+            // The sync may settle before the cancel reply or the terminal progress event.
+            reconcileSync.current();
+            return;
+          }
+          reportSyncFailure();
+          throw error;
         })
         .finally(() => {
           if (syncInFlight.current?.result === result) syncInFlight.current = null;
@@ -1985,7 +2568,15 @@ export function App() {
       syncInFlight.current = { account, connection, result };
       return result;
     },
-    [captureByosOwner, notify, port, refreshAllLocal],
+    [
+      captureByosOwner,
+      acceptCloudStatus,
+      port,
+      refreshAllLocal,
+      pushToast,
+      readingNow,
+      reportSyncFailure,
+    ],
   );
 
   const scheduleSmartByosSync = useCallback(() => {
@@ -2010,7 +2601,9 @@ export function App() {
       ++txtReloadSequence.current;
       requests.current.delete("bubbles");
       requests.current.delete("bookmarks");
-      setToasts((prev) => prev.filter((item) => item.id !== "bubbles" && item.id !== "bookmarks"));
+      setToasts((items) =>
+        withoutToasts(items, (item) => item.id === "bubbles" || item.id === "bookmarks"),
+      );
       if (reader.current?.book.origin === "local") scheduleSmartByosSync();
       reader.current?.window.close();
       reader.current = null;
@@ -2053,13 +2646,20 @@ export function App() {
       setAccountVersion(++accountGeneration.current);
       if (activeFolderScan.current) finishFolderScan(activeFolderScan.current);
       setFolderScanPreview(null);
-      setByosBgProgress(null);
+      reassured.current = false;
+      clearLibrary();
+      completedOps.current.clear();
+      setFtsPendingBooks(0);
+      setSuppressIndex(false);
+      indexRun.current = false;
+      downloadSnapshot.current = null;
       setNativeDragging(false);
       coReadingDownloadsRef.current = {};
       downloadReadyNotified.current.clear();
       setCoReadingDownloads({});
       setAutoSyncDraft(null);
       if (previous !== undefined || driveAttempt.current) invalidateByosConnection();
+      else resetCloud();
       requests.current.clear();
       pendingReads.current.clear();
       statsRead.current = { dirty: true, version: 0 };
@@ -2102,11 +2702,10 @@ export function App() {
       setSalonHasMore({});
       setSalonLoadingByKind({ folio: false, note: false, thread: false });
       setSalonErrorByKind({ folio: null, note: null, thread: null });
-      setToasts((prev) =>
-        prev.filter((item) =>
-          ["cloud", "sync", "local", "revocation", "groups", "fonts", "watchRoots"].includes(
-            item.id,
-          ),
+      setToasts((items) =>
+        withoutToasts(
+          items,
+          (item) => !["local", "revocation", "fonts", "watchRoots"].includes(item.id),
         ),
       );
       return true;
@@ -2115,6 +2714,8 @@ export function App() {
       cancelSmartByosSync,
       closeReader,
       finishFolderScan,
+      clearLibrary,
+      resetCloud,
       invalidateByosConnection,
       resetOverlays,
       resetWishAccount,
@@ -2123,8 +2724,9 @@ export function App() {
 
   const refreshAccount = useCallback(() => {
     void refreshPartition();
+    void refreshGroups();
     void refreshOnlineFeeds(true);
-  }, [refreshOnlineFeeds, refreshPartition]);
+  }, [refreshOnlineFeeds, refreshPartition, refreshGroups]);
 
   const verifySession = useCallback(
     async (reload: boolean, localReady = false): Promise<UserSession | null> => {
@@ -2275,7 +2877,7 @@ export function App() {
       try {
         const cloud = withSyncPreference(await port.getByosStatus());
         if (!current()) return;
-        setByos(cloud);
+        acceptCloudStatus(cloud);
         if (cloud.pendingAuth || !cloud.connected || !cloud.autoSyncOnLaunch) return;
         if (!navigator.onLine) {
           offerRetry("sync", "当前离线，云盘尚未同步", retry);
@@ -2285,13 +2887,13 @@ export function App() {
           await syncCloud("auto_launch");
           if (current()) lastAutoSyncAtRef.current = Date.now();
         } catch {
-          if (current()) offerRetry("sync", "云盘自动同步失败", retry);
+          // syncCloud owns the failure notice, including joined attempts.
         }
       } catch {
         if (current()) offerRetry("cloud", "云盘状态读取失败", retry);
       }
     },
-    [captureByosOwner, offerRetry, port, syncCloud],
+    [captureByosOwner, acceptCloudStatus, offerRetry, port, syncCloud],
   );
 
   const lockRequested = useRef(false);
@@ -2317,6 +2919,7 @@ export function App() {
         if (changingSession.current || sessionRequest.current !== expected) return;
         applySession(cached);
         void refreshPartition();
+        void refreshGroups();
         void Promise.all([verifySession(false, true), migrated]).then(() => {
           if (connection === byosConnectionGeneration.current) void startCloud();
         });
@@ -2329,6 +2932,7 @@ export function App() {
     verifySession,
     applySession,
     port,
+    refreshGroups,
     refreshPartition,
   ]);
 
@@ -2402,6 +3006,9 @@ export function App() {
         notify("该共读书目已下架");
         return;
       }
+      void loadUnifiedReader().catch(() => {
+        // The real lazy mount can retry and report a persistent failure.
+      });
       const key = ++openGeneration.current;
       const owner = accountGeneration.current;
       const current = () =>
@@ -2443,11 +3050,15 @@ export function App() {
           chapters.find((ch) => ch.key === target?.chapterKey)?.index ??
           chapters.find((ch) => ch.index === chapterIndex)?.index ??
           chapters[0]!.index;
-        reader.current = { book, chapterIndex: index, window: view };
+        reader.current = { key, book, chapterIndex: index, window: view };
         requests.current.delete("bubbles");
         setPublisherStatus(view.publisherStatus);
-        setToasts((prev) =>
-          prev.filter((t) => t.id !== "import:" + book.id && t.id !== "undo-typography"),
+        setToasts((items) =>
+          withoutToasts(
+            items,
+            (item) =>
+              item.id === "import:" + book.id || item.id === "undo-typography" || isSyncToast(item),
+          ),
         );
         setOpenChapters(chapters);
         setOpenBookmarks([]);
@@ -2477,7 +3088,27 @@ export function App() {
     ],
   );
 
-  const activeBook = books.find((b) => b.id === openBookId) ?? null;
+  const activeBook = useMemo(
+    () => (openBookId === null ? null : (books.find((book) => book.id === openBookId) ?? null)),
+    [books, openBookId],
+  );
+  useLayoutEffect(() => {
+    if (shelfLoadState !== "ready" || !openBookId || activeBook) return;
+    const session = reader.current;
+    if (session?.book.id !== openBookId || session.key !== openTarget?.key) return;
+    // The removed book no longer mounts a leave handler. Keep any newer open in flight.
+    closeReader(!!pendingBook.current);
+  }, [shelfLoadState, openBookId, activeBook, openTarget?.key, closeReader]);
+
+  const readerMarks = useMemo(() => {
+    if (openBookId === null) return emptyReaderMarks;
+    const selected = marks.filter((mark) => mark.bookId === openBookId);
+    return selected.length ? selected : emptyReaderMarks;
+  }, [marks, openBookId]);
+  const unreadCount = useMemo(
+    () => inbox.reduce((count, item) => count + Number(!item.read), 0),
+    [inbox],
+  );
 
   useLayoutEffect(() => {
     const ticket = readerShares.peek();
@@ -2603,7 +3234,7 @@ export function App() {
       wishes.restore(denied);
       for (const id of ["lobby", "circle", "salon"]) pendingReads.current.delete(id);
       if (started.current && !changingSession.current) {
-        void refreshPartition();
+        void refreshPartition(true);
         void refreshLobby();
         void loadSalon();
       }
@@ -2694,7 +3325,7 @@ export function App() {
       window.setTimeout(retry, 500);
     }
     if (started.current && !changingSession.current) {
-      void refreshShelf();
+      void refreshShelf(true);
       void refreshMarks();
       void refreshLobby();
       void loadSalon();
@@ -2798,6 +3429,23 @@ export function App() {
   );
 
   const updateReaderPrefs = (patch: Partial<ReaderTypographyPrefs>) => {
+    // Drawers send a merged override for unrelated edits. Do not sync the local fallback.
+    if (
+      displayTypography !== typography &&
+      patch.fontKey === undefined &&
+      patch.typographyV2?.font?.family === displayTypography.fontKey
+    ) {
+      patch = {
+        ...patch,
+        typographyV2: {
+          ...patch.typographyV2,
+          font: {
+            ...patch.typographyV2.font,
+            family: typography.typographyV2?.font?.family ?? typography.fontKey,
+          },
+        },
+      };
+    }
     const next = storedTypography({ ...typography, ...patch });
     setTypography(next);
     queueTypographySave(next);
@@ -2830,14 +3478,14 @@ export function App() {
       if (!next.connected) throw new Error("云盘连接未完成");
       invalidateByosConnection();
       setAutoSyncDraft(null);
-      setByos({ ...next, autoSyncOnLaunch });
+      acceptCloudStatus({ ...next, autoSyncOnLaunch });
       try {
         localStorage.setItem(autoSyncKey, String(autoSyncOnLaunch));
       } catch {
         notify("云盘已连接，启动同步偏好未能保存", "error");
       }
     },
-    [invalidateByosConnection, notify],
+    [acceptCloudStatus, invalidateByosConnection, notify],
   );
   const onStartGoogleDriveAuth = useCallback(
     async (provider: DriveProvider = "gdrive", options?: { customClientId?: string }) => {
@@ -2882,7 +3530,6 @@ export function App() {
       input: Parameters<typeof port.finishGoogleDriveAuth>[0],
       provider: DriveProvider = "gdrive",
     ) => {
-      const name = provider === "onedrive" ? "OneDrive" : "Google Drive";
       const attempt = driveAttempt.current;
       const current = captureByosOwner();
       if (
@@ -2911,37 +3558,15 @@ export function App() {
           throw new Error("gdrive_invalid_state");
         driveAttempt.current = null;
         commitByosConnection(next, input.autoSyncOnLaunch);
-        if (next.conflicts.length) {
-          notify(name + " 已连接，请先处理同步冲突");
-          return;
-        }
+        if (next.conflicts.length) return;
       } finally {
         if (driveAttempt.current === attempt) driveAttempt.current = null;
       }
 
-      // The launch preference only affects future launches. A failed first sync
-      // can be retried without repeating a successful authorization.
-      const connected = captureByosOwner();
-      const initialSync = async () => {
-        if (!connected()) return;
-        try {
-          await syncCloud();
-        } catch {
-          if (connected())
-            offerRetry("sync", name + " 已连接，首次同步失败", () => void initialSync());
-        }
-      };
-      await initialSync();
+      // Retry sync independently of authorization. Never replay the connection.
+      await syncCloud().catch(() => {});
     },
-    [
-      captureByosOwner,
-      commitByosConnection,
-      notify,
-      offerRetry,
-      onCancelGoogleDriveAuth,
-      port,
-      syncCloud,
-    ],
+    [captureByosOwner, commitByosConnection, onCancelGoogleDriveAuth, port, syncCloud],
   );
   const onTakePendingOAuthUrl = useCallback(
     async (provider: DriveProvider = "gdrive") => {
@@ -3037,30 +3662,43 @@ export function App() {
       await refreshFonts();
       return;
     }
-    deviceRequests.current.delete("fonts");
-    setCustomFonts(fonts);
+    publishFonts(fonts);
   }
 
-  function applyFontImport(result: FontBatchImportResult) {
-    if (result.fonts.length) {
-      deviceRequests.current.delete("fonts");
-      setCustomFonts((prev) => {
-        const merged = new Map(prev.map((font) => [font.id, font]));
-        for (const font of result.fonts) merged.set(font.id, font);
-        return [...merged.values()];
-      });
-    }
-    const notice = fontImportNotice(result);
-    // The open drawer keeps the full list of failures available after the toast expires.
-    if (notice) notify(notice.split("\n")[0]!, result.failures.length ? "error" : "success");
+  function writeFonts<T>(write: () => Promise<T>) {
+    const result = fontWrites.current.then(write);
+    fontWrites.current = result.then(
+      () => {},
+      () => {},
+    );
     return result;
   }
 
-  async function importCustomFontFiles(files: readonly File[]) {
-    const result = port.importCustomFontFiles
-      ? await port.importCustomFontFiles(files)
-      : await importFontFiles(files, (file) => port.importCustomFontFile(file));
-    return applyFontImport(result);
+  async function applyFontImport(result: FontBatchImportResult) {
+    if (!fontCatalog.current && (result.fonts.length || result.skippedDuplicates)) {
+      await refreshFonts();
+    } else if (result.fonts.length && fontCatalog.current) {
+      const merged = new Map(fontCatalog.current.map((font) => [font.id, font]));
+      for (const font of result.fonts) merged.set(font.id, font);
+      publishFonts([...merged.values()]);
+    }
+    const notice = fontImportNotice(result);
+    if (notice)
+      notify(
+        notice.split("\n")[0]!,
+        result.failures.length ? "error" : result.fonts.length ? "success" : "neutral",
+      );
+    return result;
+  }
+
+  function importCustomFontFiles(files: readonly File[]) {
+    return writeFonts(async () =>
+      applyFontImport(
+        port.importCustomFontFiles
+          ? await port.importCustomFontFiles(files)
+          : await importFontFiles(files, (file) => port.importCustomFontFile(file)),
+      ),
+    );
   }
 
   async function importCustomFontFile(file: File) {
@@ -3088,7 +3726,8 @@ export function App() {
 
   async function importCustomFont() {
     if (isTauriRuntime() && port.importCustomFontsFromPicker) {
-      return applyFontImport(await port.importCustomFontsFromPicker());
+      const pick = port.importCustomFontsFromPicker;
+      return writeFonts(async () => applyFontImport(await pick()));
     }
     const files = await pickBrowserFiles(
       ".ttf,.otf,.woff,.woff2,.ttc,font/*,application/octet-stream",
@@ -3096,12 +3735,31 @@ export function App() {
     return importCustomFontFiles(files);
   }
 
-  async function removeCustomFont(id: string) {
-    await port.removeCustomFont(id);
-    deviceRequests.current.delete("fonts");
-    setCustomFonts((prev) => prev.filter((font) => font.id !== id));
-    // Keep the selected ID so restoring a missing face can recover the preference.
-    notify("字体已移除", "success");
+  async function onRemoveCustomFonts(ids: readonly string[]) {
+    const targets = [...new Set(ids)];
+    if (!targets.length) return;
+    await writeFonts(async () => {
+      const before = fontCatalog.current ?? [];
+      if (targets.some((id) => !before.some((file) => file.id === id)))
+        throw new Error("字体列表已更新，请重新选择");
+      const { removedIds, pendingCleanup } = await port
+        .removeCustomFonts(targets)
+        .catch(async (error: unknown) => {
+          if (error instanceof Error && error.message === "无法确认字体移除结果，请刷新字体列表")
+            await refreshFonts();
+          throw error;
+        });
+      const removed = new Set(removedIds);
+      if (removed.size !== targets.length || targets.some((id) => !removed.has(id))) {
+        await refreshFonts();
+        throw new Error("移除结果待确认，请检查字体列表");
+      }
+      const { recordFontRemovalFallbacks } = await import("@/lib/local-fonts");
+      const saved = recordFontRemovalFallbacks(before, removedIds);
+      publishFonts(before.filter((font) => !removed.has(font.id)));
+      const message = pendingCleanup > 0 ? "字体已移除，剩余文件稍后清理" : "字体已移除";
+      notify(saved ? message : message + "，替代字体未能保存", saved ? "success" : "neutral");
+    });
   }
 
   async function importBooks(message: string, action: () => Promise<readonly ShelfBook[]>) {
@@ -3129,14 +3787,14 @@ export function App() {
           message: `已导入《${imported[0]!.title}》`,
           tone: "success",
         };
-        setToasts((prev) => [...prev.filter((item) => item.id !== toast.id).slice(-2), toast]);
+        pushToast(toast);
       }
-      void Promise.all([refreshPartition(), refreshGroups()]).catch(() =>
+      void Promise.all([refreshPartition(true), refreshGroups(true)]).catch(() =>
         notify("书籍已导入，请刷新书架查看", "error"),
       );
     } catch (error) {
       // A dropped batch may have completed earlier files before the first error.
-      void refreshShelf().catch(() => {});
+      void refreshShelf(true).catch(() => {});
       if (importErrorCode(error) === "import_cancelled") notify("已取消导入");
       else if (!reported) setImportNotice(importErrorMessage(error, "导入失败，请检查文件后重试"));
     } finally {
@@ -3191,7 +3849,8 @@ export function App() {
     onImportCustomFontFile: importCustomFontFile,
     onImportCustomFontFiles: importCustomFontFiles,
     onImportCustomFont: importCustomFont,
-    onRemoveCustomFont: removeCustomFont,
+    onRemoveCustomFont: (id: string) => onRemoveCustomFonts([id]),
+    onRemoveCustomFonts,
     onSavePng: savePng,
     onSharePng: sharePng,
     onCopyPng: copyPng,
@@ -3239,12 +3898,11 @@ export function App() {
       textReady: false,
       errorCode: null,
     };
-    const optimisticState = indexDownloadProgress(coReadingDownloadsRef.current, optimistic);
-    coReadingDownloadsRef.current = optimisticState;
-    setCoReadingDownloads(optimisticState);
+    applyCoReadingDownloadProgress(optimistic);
     try {
       await port.downloadCoReadingOffline(bookId);
     } catch (error) {
+      if (!currentAccount(generation)) return;
       const code = downloadErrorCode(error);
       if (
         ["taken_down", "forbidden", "unauthorized"].some(
@@ -3254,9 +3912,7 @@ export function App() {
         clearCoReadingDownloadEntries([bookId, slug]);
       } else if (current()) {
         const failed = { ...optimistic, phase: "error" as const, errorCode: code };
-        const failedState = indexDownloadProgress(coReadingDownloadsRef.current, failed);
-        coReadingDownloadsRef.current = failedState;
-        setCoReadingDownloads(failedState);
+        applyCoReadingDownloadProgress(failed);
       }
       // The initiating sheet owns the retry action.
       if (current()) throw error;
@@ -3266,7 +3922,7 @@ export function App() {
     const latest =
       coReadingDownloadsRef.current[bookId] ??
       (slug ? coReadingDownloadsRef.current[slug] : undefined);
-    if (latest?.phase !== "ready") {
+    if (!downloadComplete(latest) || !latest?.textReady) {
       applyCoReadingDownloadProgress({
         ...(latest ?? optimistic),
         phase: "ready",
@@ -3287,6 +3943,7 @@ export function App() {
     if (plan?.withdrawCoReadingBookId) {
       const withdrawn = await port.withdrawCoReadingBook(plan.withdrawCoReadingBookId);
       if (!currentAccount(generation)) return;
+      clearCoReadingDownloadEntries([withdrawn.bookId, withdrawn.slug, ...bookIds]);
       setLobbyBooks((prev) =>
         prev.filter((book) => book.id !== withdrawn.bookId && book.slug !== withdrawn.slug),
       );
@@ -3303,12 +3960,12 @@ export function App() {
           if (!currentAccount(generation)) return;
           setImportNotice("离线副本未清除，请在书架中重试");
         }
-        void refreshGroups();
+        void refreshGroups(true);
         invalidateStats();
       }
       pendingReads.current.delete("lobby");
       void refreshLobby();
-      void refreshShelf();
+      void refreshShelf(true);
       notify("已撤下共读书目（已报名书友仍可继续阅读）", "success");
       return;
     }
@@ -3327,8 +3984,8 @@ export function App() {
       if (!currentAccount(generation)) return;
       if (bookIds.length > 1) {
         // An older host may have removed some rows before rejecting the batch.
-        void refreshShelf();
-        void refreshGroups();
+        void refreshShelf(true);
+        void refreshGroups(true);
         invalidateStats();
       } else notify("移除书籍失败，请重试", "error");
       throw error;
@@ -3365,6 +4022,7 @@ export function App() {
       else notify("云端原书已删除", "success");
     }
     if (linkedIds.size || linkedSlugs.size) {
+      clearCoReadingDownloadEntries([...linkedIds, ...linkedSlugs]);
       setLobbyBooks((prev) =>
         prev.map((book) =>
           linkedIds.has(book.id) || linkedSlugs.has(book.slug)
@@ -3375,8 +4033,8 @@ export function App() {
       pendingReads.current.delete("lobby");
       void refreshLobby();
     }
-    void refreshShelf();
-    void refreshGroups();
+    void refreshShelf(true);
+    void refreshGroups(true);
     invalidateStats();
     const outcome = formatRemoveOutcomeNotice(result, options.mode);
     if (outcome.detail) setImportNotice(outcome.detail);
@@ -3401,8 +4059,6 @@ export function App() {
     setAppearance(next);
     queueAppearanceSave(next);
   }, [appearance, isDark, queueAppearanceSave, systemTheme, clearExtraDim]);
-
-  const privateScreen = appLockLoaded !== "ready" || isAppLocked || backgroundMaskActive;
 
   const importDroppedPaths = useEffectEvent((paths: readonly string[]) => {
     if (privateScreen || !paths.length || changingSession.current) return;
@@ -3463,42 +4119,155 @@ export function App() {
         !!currentSession.current?.authenticated &&
         !isWithdrawn(book, deniedBooks.current)));
 
-  function leaveReader() {
-    readerShares.close();
+  function leaveReader(next: () => void) {
+    const allowed = () => sameView() && !changingSession.current && !privacy.current;
+    if (!allowed()) return;
     const leaving = reader.current;
-    if (!leaving) return;
-    // Release the top overlay's back handler before asking the reader to commit its
-    // elapsed time and position. The HUD and pinned pane each consume one back.
-    if (globalSearchOpen || notesOpen)
-      flushSync(() => {
-        setGlobalSearchOpen(false);
-        setNotesOpen(false);
-      });
-    if (mountedReaderId.current === leaving.book.id) {
-      for (let step = 0; step < 3 && reader.current === leaving; step++) {
-        flushSync(() => window.dispatchEvent(new Event("ps-native-back")));
-      }
-    }
-    if (reader.current === leaving) closeReader();
+    if (!leaving) return next();
+    const ask = leaveAction.current;
+    if (!ask) return;
+    let consumed = false;
+    ask(
+      () => {
+        if (consumed || reader.current !== null || !allowed()) return;
+        consumed = true;
+        next();
+      },
+      () => !consumed && reader.current === leaving && allowed(),
+    );
   }
+
   function openCloudSync(section: CloudSyncFocusTarget = "overview") {
-    setCloudSyncSection(byosBgProgress?.phase === "deleting" ? "books" : section);
-    setOpenCloudSyncNonce((n) => n + 1);
-    selectTab("profile");
+    selectTab("profile", () => {
+      const phase = cloudHead.current?.progress.phase;
+      setCloudSyncSection(
+        phase === "originalsUpload" || phase === "originalsDownload" || phase === "deleting"
+          ? "books"
+          : phase === "auditing" || phase === "pruning"
+            ? "storage"
+            : section,
+      );
+      setOpenCloudSyncNonce((n) => n + 1);
+    });
   }
-  function selectTab(tab: PrimaryTab) {
-    if (!sameView() || privateScreen) return;
+
+  function selectTab(tab: PrimaryTab, after?: () => void) {
+    if (!sameView() || privateScreen || changingSession.current) return;
     if (pendingBook.current) cancelPendingOpen();
-    leaveReader();
-    resetWishes();
-    visitTab(tab);
+    leaveReader(() => {
+      resetWishes();
+      visitTab(tab);
+      after?.();
+    });
   }
   function showWishes() {
-    if (!sameView() || changingSession.current) return;
-    selectTab("coreading");
-    if (currentSession.current?.authenticated) wishes.show();
-    else setAuthModalOpen(true);
+    selectTab("coreading", () => {
+      if (currentSession.current?.authenticated) wishes.show();
+      else setAuthModalOpen(true);
+    });
   }
+  const ownsCloud = () =>
+    sameView() &&
+    connectionVersion === byosConnectionGeneration.current &&
+    !changingSession.current &&
+    !privacy.current &&
+    !readingNow();
+  function tuckCloud() {
+    const head = cloudHead.current;
+    if (!head || head.tucked || head.id !== cloud?.id || !ownsCloud()) return;
+    focusRequest.current = { id: head.id, target: "nav", from: document.activeElement };
+    showCloud({ ...head, tucked: true });
+    if (!reassured.current && !head.progress.queued && head.stop === "idle") {
+      reassured.current = true;
+      pushToast({ id: "sync-tucked", message: "已在后台继续同步", tone: "neutral" });
+    }
+  }
+  function selectProfile() {
+    selectTab("profile", () => {
+      const head = cloudHead.current;
+      if (!head?.tucked || head.id !== cloud?.id || !ownsCloud()) return;
+      focusRequest.current = { id: head.id, target: "card", from: document.activeElement };
+      setToasts((items) => withoutToasts(items, (item) => item.id === "sync-tucked"));
+      showCloud({ ...head, tucked: false });
+    });
+  }
+  const tuckedCloudHint =
+    !cloud?.tucked || privateScreen || reading
+      ? ""
+      : cloud.stop !== "idle"
+        ? "正在停止云盘同步，点击查看"
+        : cloud.progress.queued
+          ? "云盘同步正在排队，点击查看"
+          : "正在后台同步云盘，点击查看";
+
+  const takeFocus = useCallback(
+    (target: "nav" | "card") => {
+      const request = focusRequest.current;
+      if (!request || request.target !== target) return false;
+      focusRequest.current = null;
+      return (
+        cloudHead.current?.id === request.id &&
+        !privacy.current &&
+        !readingNow() &&
+        noticeSurface() === "shell" &&
+        (document.activeElement === request.from || document.activeElement === document.body)
+      );
+    },
+    [readingNow],
+  );
+  useLayoutEffect(() => {
+    if (cloud?.tucked && takeFocus("nav")) focusProfileRef.current?.();
+  }, [cloud?.tucked, takeFocus]);
+  const focusCloudCard = useCallback(
+    (button: HTMLButtonElement | null) => {
+      if (
+        !button ||
+        !takeFocus("card") ||
+        !button.isConnected ||
+        button.closest('[inert], [hidden], [aria-hidden="true"]') ||
+        !button.getClientRects().length
+      )
+        return;
+      button.focus({ preventScroll: true });
+      const stack = button.closest(".ps-shell-bottom-stack");
+      if (!stack) return;
+      const bounds = stack.getBoundingClientRect();
+      const box = button.getBoundingClientRect();
+      if (box.bottom > bounds.bottom) stack.scrollTop += box.bottom - bounds.bottom;
+      else if (box.top < bounds.top) stack.scrollTop -= bounds.top - box.top;
+    },
+    [takeFocus],
+  );
+
+  const viewIssue = useEffectEvent(() => {
+    if (
+      !cloudIssue ||
+      delivered.current.has(cloudIssue) ||
+      privacy.current ||
+      readingNow() ||
+      noticeSurface() !== "shell" ||
+      !ownsCloud()
+    )
+      return;
+    delivered.current.add(cloudIssue);
+    pushToast({
+      id: "sync-issue",
+      message: cloudIssue.text,
+      tone: cloudIssue.kind === "error" ? "error" : "neutral",
+      actionLabel: "查看",
+      onAction: () => {
+        if (ownsCloud()) openCloudSync();
+      },
+    });
+  });
+  useEffect(() => {
+    if (!cloudIssue) {
+      setToasts((items) => withoutToasts(items, (item) => item.id === "sync-issue"));
+      return;
+    }
+    if (!reading && !privateScreen && surface === "shell") viewIssue();
+  }, [cloudIssue, reading, privateScreen, surface]);
+
   function showReaderDisplay() {
     if (!activeBook || !sameView() || privateScreen || reader.current?.book.id !== activeBook.id)
       return;
@@ -3525,12 +4294,11 @@ export function App() {
     showComicDisplay: showReaderDisplay,
     showWishes,
     showNotes: () => {
-      if (!activeBook) selectTab("profile");
-      setNotesOpen(true);
+      if (activeBook) setNotesOpen(true);
+      else selectTab("profile", () => setNotesOpen(true));
     },
     showSettings: () => {
-      selectTab("profile");
-      setOpenSettingsNonce((n) => n + 1);
+      selectTab("profile", () => setOpenSettingsNonce((n) => n + 1));
     },
   });
   useEffect(() => {
@@ -3624,7 +4392,7 @@ export function App() {
       await port.enrollCoReadingBook(bookId);
       if (!sameOverlay() || deniedBooks.current.has(readingKey(bookId))) return;
       notify("报名成功", "success");
-      void refreshPartition();
+      void refreshPartition(true);
       pendingReads.current.delete("lobby");
       void refreshLobby();
     },
@@ -3632,13 +4400,15 @@ export function App() {
       const found = books.find(
         (b) => b.origin === "coreading" && (b.coReadingBookId === coId || b.id === coId),
       );
-      resetWishes();
-      if (found)
+      if (!found) return notify("请先下载离线内容后打开");
+      leaveReader(() => {
+        if (!canOpenBook(found)) return;
+        resetWishes();
         void openBook(
           found,
           initialChapterIndex === undefined ? undefined : { chapterIndex: initialChapterIndex },
         );
-      else notify("请先下载离线内容后打开");
+      });
     },
     onDownloadOffline: onDownloadBook,
     onLoadMatrix: (bookId) => readCommunity(() => port.listCoReadingMatrix(bookId)),
@@ -3670,7 +4440,7 @@ export function App() {
     };
     return requireRefresh(refreshSpace ? refreshOnlineFeeds(true, query) : loadSalon(query));
   };
-  const space: PowlshawSpaceViewProps = {
+  const space: PowlshawSpaceViewProps & Pick<UnifiedReaderViewProps, "readerSyncNotice"> = {
     listCache: spaceListCache,
     revocationGeneration,
     onRetryEdition: () => requireRefresh(refreshLibrary()),
@@ -3680,7 +4450,7 @@ export function App() {
     isOffline,
     isDark,
     interfacePaper: appearance.interfacePaper,
-    readerPrefs: typography,
+    readerPrefs: displayTypography,
     bulletins,
     salonByKind,
     salonLoadingByKind,
@@ -3771,6 +4541,7 @@ export function App() {
       ? { onOpenSystemLookup: (term: string) => port.openSystemDictionary(term) }
       : {}),
     ...readingTools,
+    readerSyncNotice,
     onRefresh: (kind, month, sort) => selectSalon(kind, month, sort, true),
     onEnsureLibrary: async () => {
       await ensureLibrary();
@@ -3789,7 +4560,7 @@ export function App() {
     ? {
         initialLocation: readerLocation(openTarget),
         jumpRequest: readerLocation(jumpRequest),
-        globalPrefs: typography,
+        globalPrefs: displayTypography,
         publisherStatus,
         publisherEdits: effectivePublisherEdits,
         onResetBookTypography: () => {
@@ -3805,12 +4576,12 @@ export function App() {
                   void bookType.patchBookTypography(snapshot);
               },
             };
-            setToasts((items) => [...items.filter((t) => t.id !== toast.id).slice(-2), toast]);
+            pushToast(toast);
           });
         },
-        bookTypographyOverride: bookType.bookTypographyOverride,
+        bookTypographyOverride: displayBook,
         onUpdateBookTypography: (patch: Parameters<typeof bookType.patchBookTypography>[0]) => {
-          setToasts((items) => items.filter((t) => t.id !== "undo-typography"));
+          setToasts((items) => withoutToasts(items, (item) => item.id === "undo-typography"));
           return bookType.patchBookTypography(patch);
         },
         bookTypographyError: bookType.bookTypographyError,
@@ -3883,9 +4654,10 @@ export function App() {
           ? { onReloadWithEncoding: reloadTxtEncoding }
           : {}),
         ...readingTools,
+        readerSyncNotice,
         book: activeBook,
         chapters: openChapters,
-        marks: marks.filter((m) => m.bookId === activeBook.id),
+        marks: readerMarks,
         bookmarks: openBookmarks,
         coReadingBubbles: openBubbles,
         isDark,
@@ -3895,8 +4667,8 @@ export function App() {
           activeBook.format === "CBZ" ||
           activeBook.format === "ZIP" ||
           activeBook.presentation === "comic"
-            ? typography
-            : bookType.prefs,
+            ? displayTypography
+            : displayPrefs,
         onToggleDark: toggleDarkQuick,
         onUpdatePrefs: updateReaderPrefs,
         onToggleHideAnnotations: async (hide) => {
@@ -3927,20 +4699,20 @@ export function App() {
               const saved = await port.saveReadingProgress({ bookId: id, ...progress });
               if (!current()) return;
               invalidateStats();
-              setToasts((items) =>
-                items.some((item) => item.id === messageId)
-                  ? items.filter((item) => item.id !== messageId)
-                  : items,
-              );
+              setToasts((items) => withoutToasts(items, (item) => item.id === messageId));
               if (!saved) {
-                void refreshShelf();
+                void refreshShelf(true);
                 return;
               }
-              setBooks((items) =>
-                items.map((item) =>
-                  item.id === id && item.origin === saved.origin ? saved : item,
-                ),
-              );
+              setBooks((items) => {
+                const index = items.findIndex(
+                  (item) => item.id === id && item.origin === saved.origin,
+                );
+                if (index < 0 || items[index] === saved) return items;
+                const next = items.slice();
+                next[index] = saved;
+                return next;
+              });
             },
             failed: (retry) => offerRetry(messageId, "阅读进度保存失败", retry),
           });
@@ -3970,7 +4742,7 @@ export function App() {
           : {}),
         onUpdateBookMemo: async (memo) => {
           await port.updateBookMetadata(activeBook.id, { bookMemo: memo });
-          await refreshShelf();
+          await refreshShelf(true);
         },
         onCreateCoReadingBubble: async (input) => {
           const current = reader.current;
@@ -4000,20 +4772,20 @@ export function App() {
             notify("共读原文不能作为普通摘句分享，请使用共读批注");
             return;
           }
-          setCircleDraftQuote({
-            quote,
-            bookTitle: activeBook.title,
-            bookAuthor: activeBook.author,
-          });
-          closeReader();
-          visitTab("coreading");
+          selectTab("coreading", () =>
+            setCircleDraftQuote({
+              quote,
+              bookTitle: activeBook.title,
+              bookAuthor: activeBook.author,
+            }),
+          );
         },
         onSendExcerptToSalon: (quote) => {
           if (!sameView() || reader.current?.book.id !== activeBook.id) return;
           if (activeBook.origin === "coreading") return;
-          setSalonDraftText(`> ${quote}\n\n—— 摘自《${activeBook.title}》\n\n`);
-          closeReader();
-          visitTab("powlshaw");
+          selectTab("powlshaw", () =>
+            setSalonDraftText(`> ${quote}\n\n—— 摘自《${activeBook.title}》\n\n`),
+          );
         },
         share: readerShare,
         onRequestShare: (request: ShareRequest) => {
@@ -4165,22 +4937,42 @@ export function App() {
       >
         <AppShell
           readerOpen={!!readerProps}
+          toastSlotRef={toastSlotRef}
+          shelfSlotRef={shelfSlotRef}
+          focusProfileRef={focusProfileRef}
+          onSelectProfile={selectProfile}
+          tuckedCloudHint={tuckedCloudHint}
           backgroundJobs={
             !privateScreen &&
+            surface !== "hidden" &&
+            !reading &&
             hasBackgroundJobs && (
               <Suspense fallback={null}>
                 <LazyBackgroundJobsPill
                   activeTab={activeTab}
                   readerOpen={!!readerProps}
                   libraryOp={libraryOp}
-                  ftsPendingBooks={ftsStatus?.pendingBooks ?? 0}
+                  ftsPendingBooks={ftsPendingBooks}
+                  ftsSuppressed={!!libraryOp || !!cloud || suppressIndex || shelfReport}
+                  inStack
+                  viewButtonRef={focusCloudCard}
+                  cloudTucked={!!cloud?.tucked}
+                  onTuckCloud={tuckCloud}
+                  libraryTucked={!!libraryOp && hiddenLibraryId === libraryOp.opId}
+                  onTuckLibrary={() => {
+                    if (!libraryOp?.opId || libraryOp.opId !== libraryHead.current?.opId) return;
+                    setHiddenLibraryId(libraryOp.opId);
+                    if (libraryOp.kind === "import") setSuppressIndex(true);
+                  }}
                   byosSyncing={byosBgSyncing}
                   byosProgress={byosBgProgress}
                   onGoShelf={() => selectTab("shelf")}
                   onOpenCloudSync={openCloudSync}
                   onCancelLibraryOp={cancelLibraryOp}
                   onCancelByosSync={async () => {
-                    await cancelByosBackground();
+                    await cancelByosBackground().catch(() =>
+                      notify("取消同步失败，请重试", "error"),
+                    );
                   }}
                 />
               </Suspense>
@@ -4190,15 +4982,12 @@ export function App() {
           onSelectTab={selectTab}
           isDark={isDark}
           onToggleDark={toggleDarkQuick}
-          onQuickImport={() => {
-            selectTab("shelf");
-            void importPicker("copy");
-          }}
+          onQuickImport={() => selectTab("shelf", () => void importPicker("copy"))}
           onWindowMinimize={() => void windowAction("minimize")}
           onWindowMaximize={() => void windowAction("toggleMaximize")}
           onWindowClose={() => void windowAction("close")}
           onGlobalSearch={openSearch}
-          unreadInboxCount={inbox.filter((m) => !m.read).length}
+          unreadInboxCount={unreadCount}
           isDesktopTauri={desktopChrome}
         >
           {sessionIssue && (
@@ -4221,9 +5010,13 @@ export function App() {
           <Suspense fallback={<ClientSurfaceFallback />}>
             {visitedTabs.has("shelf") ? (
               <Activity mode={activeTab === "shelf" ? "visible" : "hidden"}>
+                <TabScrollRestore tab="shelf" ticket={visitTicket} restore={restoreTabScroll} />
                 <BookshelfView
                   {...{
                     downloadStates: coReadingDownloads,
+                    dropReportHost:
+                      activeTab === "shelf" && !reading && !privateScreen ? shelfSlot : null,
+                    onDropReportVisibleChange: setShelfReport,
                     opProgress: libraryOp,
                     onCancelLibraryOp: cancelLibraryOp,
                     byosConnected: byos.connected,
@@ -4242,7 +5035,11 @@ export function App() {
                   importingNote={importingNote}
                   importNotice={importNotice}
                   onDismissImportNotice={() => setImportNotice(null)}
-                  onOpenBook={(b) => void openBook(b)}
+                  onOpenBook={(book) =>
+                    leaveReader(() => {
+                      if (canOpenBook(book)) void openBook(book);
+                    })
+                  }
                   onOpenBookAtLocation={openAtLocation}
                   onLoadBookJourney={async (bookId, cursor) => {
                     const book = books.find((item) => item.id === bookId);
@@ -4262,15 +5059,15 @@ export function App() {
                   onImportNativeFolder={onImportNativeFolder}
                   onCreateGroup={async (name) => {
                     await port.createShelfGroup(name);
-                    await refreshGroups();
+                    await refreshGroups(true);
                   }}
                   onDeleteGroup={async (id) => {
                     await port.deleteShelfGroup(id);
-                    await Promise.all([refreshShelf(), refreshGroups()]);
+                    await Promise.all([refreshShelf(true), refreshGroups(true)]);
                   }}
                   onAssignGroup={async (bookIds, groupId) => {
                     await port.assignBooksToGroup(bookIds, groupId);
-                    await Promise.all([refreshShelf(), refreshGroups()]);
+                    await Promise.all([refreshShelf(true), refreshGroups(true)]);
                     notify("已更新分组");
                   }}
                   onUpdateMetadata={async (bookId, patch) => {
@@ -4288,18 +5085,18 @@ export function App() {
                   }}
                   onMarkFinished={async (bookIds, finished) => {
                     await port.markBooksFinished(bookIds, finished);
-                    await refreshPartition();
+                    await refreshPartition(true);
                   }}
                   onResetProgress={async (bookId) => {
                     await port.resetBookProgress(bookId);
-                    await refreshPartition();
+                    await refreshPartition(true);
                     notify("已重置阅读进度");
                   }}
                   onRemoveBooks={removeBooks}
                   onRelinkFile={async (bookId) => {
                     try {
                       if (await port.relinkBookFile(bookId)) {
-                        await refreshPartition();
+                        await refreshPartition(true);
                         notify("书籍文件已重新关联", "success");
                       }
                     } catch (error) {
@@ -4329,6 +5126,7 @@ export function App() {
             ) : null}
             {visitedTabs.has("coreading") ? (
               <Activity mode={activeTab === "coreading" ? "visible" : "hidden"}>
+                <TabScrollRestore tab="coreading" ticket={visitTicket} restore={restoreTabScroll} />
                 <>
                   <LazyCoReadingView {...community} downloadStates={coReadingDownloads} />
                   {(wishes.source?.kind === "coreading" || wishes.source?.kind === "booklist") && (
@@ -4343,6 +5141,7 @@ export function App() {
             ) : null}
             {visitedTabs.has("powlshaw") ? (
               <Activity mode={activeTab === "powlshaw" ? "visible" : "hidden"}>
+                <TabScrollRestore tab="powlshaw" ticket={visitTicket} restore={restoreTabScroll} />
                 <>
                   <LazyPowlshawSpaceView {...space} />
                   {(wishes.source?.kind === "salon_collection" ||
@@ -4354,15 +5153,17 @@ export function App() {
             ) : null}
             {visitedTabs.has("profile") ? (
               <Activity mode={activeTab === "profile" ? "visible" : "hidden"}>
+                <TabScrollRestore tab="profile" ticket={visitTicket} restore={restoreTabScroll} />
                 <LazyProfileDashboardView
                   {...apiOriginActions}
                   externalByosSyncing={byosBgSyncing}
                   externalByosProgress={byosBgProgress}
                   onCancelByosSync={cancelByosBackground}
-                  fontPrefs={typography}
+                  fontPrefs={displayTypography}
                   onChooseFont={(fontKey, weight) => {
                     const current = typography.typographyV2 ?? { version: 2 as const };
                     updateReaderPrefs({
+                      fontKey,
                       usePublisherStyles: false,
                       typographyV2: {
                         ...current,
@@ -4381,7 +5182,12 @@ export function App() {
                   cloudSyncSection={cloudSyncSection}
                   onCloudSyncOpened={() => setOpenCloudSyncNonce(0)}
                   onByosStatusSync={(next) => {
-                    if (sameView()) setByos(withSyncPreference(next));
+                    if (
+                      sameView() &&
+                      connectionVersion === byosConnectionGeneration.current &&
+                      !changingSession.current
+                    )
+                      acceptCloudStatus(next);
                   }}
                   session={session}
                   isDark={isDark}
@@ -4430,7 +5236,11 @@ export function App() {
                     await port.markAllInboxRead();
                     if (generation !== accountGeneration.current) return;
                     requests.current.delete("inbox");
-                    setInbox((prev) => prev.map((m) => ({ ...m, read: true })));
+                    setInbox((prev) =>
+                      prev.some((item) => !item.read)
+                        ? prev.map((item) => (item.read ? item : { ...item, read: true }))
+                        : prev,
+                    );
                   }}
                   onOpenAskbox={(targetUrl) => {
                     let focus: AskboxFocusTarget = { tab: "received", filter: "all" };
@@ -4460,8 +5270,7 @@ export function App() {
                         // Fall back to received inbox view.
                       }
                     }
-                    setAskboxFocus(focus);
-                    selectTab("powlshaw");
+                    selectTab("powlshaw", () => setAskboxFocus(focus));
                   }}
                   {...noteActions}
                   onOpenBookAtLocation={openAtLocation}
@@ -4495,7 +5304,7 @@ export function App() {
                     const next = await port.updateByosPolicy(policy);
                     if (!current()) return;
                     requests.current.delete("cloudStatus");
-                    setByos(withSyncPreference(next));
+                    acceptCloudStatus(next);
                     return next;
                   }}
                   onListByosContent={port.listByosContent}
@@ -4506,9 +5315,9 @@ export function App() {
                     const next = await port.resolveByosConflict(id, res);
                     if (!current()) return;
                     requests.current.delete("cloudStatus");
-                    setByos(withSyncPreference(next));
+                    acceptCloudStatus(next);
                     notify("冲突已处理", "success");
-                    void refreshPartition();
+                    void refreshPartition(true);
                   }}
                   onDisconnectByos={async () => {
                     if (!sameView() || changingSession.current) return;
@@ -4518,7 +5327,7 @@ export function App() {
                     if (!current()) return;
                     invalidateByosConnection();
                     setAutoSyncDraft(null);
-                    setByos(withSyncPreference(next));
+                    acceptCloudStatus(next);
                     notify("已断开云盘连接");
                   }}
                   onExportBackup={(inc) => port.exportLocalBackup(inc)}
@@ -4570,7 +5379,7 @@ export function App() {
                       if (added.failedCount)
                         notify(`已添加文件夹，有 ${added.failedCount} 个文件未导入`, "neutral");
                       await refreshWatchRoots();
-                      await Promise.all([refreshPartition(), refreshGroups()]);
+                      await Promise.all([refreshPartition(true), refreshGroups(true)]);
                     }
                   }}
                   onRemoveWatchRoot={async (id) => {
@@ -4590,12 +5399,14 @@ export function App() {
               onClose={resetWishes}
               sourceAvailability={wishes.sourceAvailability}
               onOpenSource={(item) => {
-                if (!sameOverlay()) return;
-                const tab = wishes.openSource(item);
-                if (tab) {
-                  if (pendingBook.current) cancelPendingOpen();
-                  visitTab(tab);
-                }
+                leaveReader(() => {
+                  if (!sameOverlay()) return;
+                  const tab = wishes.openSource(item);
+                  if (tab) {
+                    if (pendingBook.current) cancelPendingOpen();
+                    visitTab(tab);
+                  }
+                });
               }}
             />
           </Suspense>
@@ -4604,9 +5415,13 @@ export function App() {
 
       {/* Unified Immersive Reader Overlay */}
       {readerProps ? (
-        <Suspense fallback={<ReaderSurfaceFallback />}>
+        <Suspense fallback={<ReaderSurfaceFallback {...readerProps} />}>
           <ReaderSurfaceErrorBoundary key={openTarget?.key} onClose={closeReader}>
-            <LazyUnifiedReaderView {...readerProps} displayAction={displayAction} />
+            <LazyUnifiedReaderView
+              {...readerProps}
+              displayAction={displayAction}
+              leaveAction={leaveAction}
+            />
           </ReaderSurfaceErrorBoundary>
         </Suspense>
       ) : null}
@@ -4774,9 +5589,14 @@ export function App() {
       )}
 
       <ToastViewport
-        reading={!!activeBook}
-        toasts={toasts}
-        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+        reading={reading}
+        shellTarget={toastSlot}
+        privateScreen={privateScreen}
+        toasts={reading ? withoutToasts(toasts, isSyncToast) : toasts}
+        onDismiss={(id) => {
+          const shown = toasts.find((item) => item.id === id);
+          if (shown) setToasts((items) => withoutToasts(items, (item) => item === shown));
+        }}
       />
     </ReaderDisplayName>
   );

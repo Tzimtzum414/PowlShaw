@@ -45,7 +45,7 @@ export type SalonReplyCursor = NonNullable<SalonPostItem["repliesNextCursor"]>;
 export type NoteHandoff = { id: number; text: string };
 type Channel = "salon" | "library" | "askbox";
 
-const spaceControl = `${control} rounded-[5px]!`;
+const spaceControl = `${control} ps-space-control`;
 
 function salonRequestFailure(error: unknown, offline: boolean) {
   if (offline) return "当前离线";
@@ -129,6 +129,7 @@ export interface PowlshawSpaceViewProps {
   readonly onImportCustomFontFiles?: (files: readonly File[]) => Promise<FontBatchImportResult>;
   readonly onImportCustomFontFile?: (file: File) => Promise<void>;
   readonly onRemoveCustomFont?: (id: string) => Promise<void>;
+  readonly onRemoveCustomFonts?: (ids: readonly string[]) => Promise<void>;
   readonly onOpenSystemLookup?: (term: string) => Promise<boolean>;
   readonly onRefresh: (kind: SalonKind, month?: string, sort?: SalonSort) => Promise<void>;
   readonly editionLoading?: boolean;
@@ -176,22 +177,43 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
     setDetail(null);
     openWork(null);
   }, [view.isLoggedIn]);
-  const [kind, setKind] = useState<SalonPostItem["kind"]>(view.initialNoteDraft ? "note" : "folio");
+  // A draft handoff selects notes in the layout effect, including its first query.
+  const [kind, setKind] = useState<SalonKind>("folio");
   const section = channel === "salon" ? kind : channel;
   const positions = useRef({ library: 0, askbox: 0, folio: 0, note: 0, thread: 0 });
   const current = useRef(section);
+  const edition = catalogEdition(view);
+  const owner = view.isLoggedIn ? (view.accountScope ?? "signed-in") : "guest";
+  // An empty catalog can be a successful response. Claim it before the first await.
+  const ensured = useRef<{ owner: string; edition: string | undefined } | null>(null);
+  useLayoutEffect(() => {
+    if (view.editionError) ensured.current = null;
+    else if (view.editionLoading || view.libraryWorks.length) ensured.current = { owner, edition };
+  }, [owner, edition, view.editionLoading, view.editionError, view.libraryWorks.length]);
   const changeSection = useCallback(
     (next: Channel, nextKind: SalonKind = kind) => {
       const nextSection = next === "salon" ? nextKind : next;
       if (nextSection === current.current) return;
       positions.current[current.current] = window.scrollY;
-      if (next === "library" && view.libraryWorks.length === 0 && !view.editionLoading) {
-        void view.onEnsureLibrary?.();
+      if (
+        next === "library" &&
+        !view.libraryWorks.length &&
+        !view.editionLoading &&
+        view.onEnsureLibrary &&
+        (ensured.current?.owner !== owner || ensured.current.edition !== edition)
+      ) {
+        const request = { owner, edition };
+        ensured.current = request;
+        void Promise.resolve()
+          .then(view.onEnsureLibrary)
+          .catch(() => {
+            if (ensured.current === request) ensured.current = null;
+          });
       }
       setChannel(next);
       setKind(nextKind);
     },
-    [kind, view.editionLoading, view.libraryWorks.length, view.onEnsureLibrary],
+    [kind, owner, edition, view.editionLoading, view.libraryWorks.length, view.onEnsureLibrary],
   );
   useLayoutEffect(() => {
     if (view.initialAskboxFocus && channel !== "askbox") {
@@ -248,6 +270,15 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
   const activeMonth = kind === "note" ? month : "";
   function selectKind(next: SalonKind) {
     changeSection("salon", next);
+    if (next === kind) {
+      if (query.pending || view.salonLoadingByKind?.[next]) return;
+      if (
+        !query.error &&
+        view.salonErrorByKind?.[next] == null &&
+        view.salonByKind[next] !== undefined
+      )
+        return;
+    }
     void querySalon(() => view.onSelectSalonKind(next, next === "note" ? month : "", salonSort));
   }
   function selectMonth(next: string) {
@@ -266,7 +297,6 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
   // Both retry controls must complete the same category change, even across Activity hides.
   const selection = usePendingAction();
   const attempted = useRef<{ slug: string; commit?: () => void } | null>(null);
-  const edition = catalogEdition(view);
   const libraryBusy = selection.pending || !!view.editionLoading;
   const salonBusy = query.pending || !!view.isLoading || !!view.salonLoadingByKind?.[kind];
   // App also stores snapshots per salon category. Give the strip and SalonView the same notice.
@@ -301,6 +331,7 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
       () => {
         // Legacy void callbacks can report failure later through editionError.
         attempted.current = { slug };
+        ensured.current = { owner, edition: slug };
         commit?.();
       },
     );
@@ -488,7 +519,7 @@ export function PowlshawSpaceView(view: PowlshawSpaceViewProps) {
       <AskboxView
         visible={channel === "askbox"}
         isLoggedIn={view.isLoggedIn}
-        accountKey={view.isLoggedIn ? (view.accountScope ?? "signed-in") : "guest"}
+        accountKey={owner}
         isOffline={view.isOffline}
         refreshNonce={askboxRefreshNonce}
         onLoadingChange={setAskboxBusy}

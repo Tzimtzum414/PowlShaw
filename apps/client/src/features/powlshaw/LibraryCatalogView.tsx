@@ -1,4 +1,4 @@
-import { Activity, useMemo, useState } from "react";
+import { Activity, useDeferredValue, useMemo, useState } from "react";
 import { ArictiaButton, Icon, TopProgressThread } from "@/components/primitives";
 import type { WorkTarget } from "./libraryHistory";
 import { control, Feedback } from "../coreading/CommunityControls";
@@ -53,7 +53,7 @@ function LibraryCatalogContent({
   const { libraryWorks, libraryEditions } = view;
   const busy = loading;
   const hasCatalog = !!(libraryWorks.length || libraryEditions.length);
-  const hasPersonal = libraryWorks.some((work) => !work.editionSlug);
+  const hasPersonal = useMemo(() => libraryWorks.some((work) => !work.editionSlug), [libraryWorks]);
   const [requestedCategory, setCategory] = useState<LibraryCategory>("all");
   const [track, setTrack] = useState("");
   const [lastTotal, setLastTotal] = useState<number>();
@@ -101,7 +101,8 @@ function LibraryCatalogContent({
     return counts;
   }, [scopedWorks]);
   const selectedTrack = tracks.size > 1 && tracks.has(track) ? track : "";
-  const search = searchQuery.trim().toLowerCase();
+  const deferredQuery = useDeferredValue(searchQuery);
+  const search = deferredQuery.trim().toLowerCase();
   const works = useMemo(
     () =>
       scopedWorks.filter(
@@ -112,7 +113,63 @@ function LibraryCatalogContent({
       ),
     [scopedWorks, selectedTrack, search],
   );
-  const recentWorks = recent.flatMap((slug) => works.filter((w) => w.slug === slug));
+  const recentWorks = useMemo(() => {
+    if (search || !recent.length) return [];
+    const bySlug = new Map(works.map((work) => [work.slug, work]));
+    return recent.flatMap((slug) => {
+      const work = bySlug.get(slug);
+      return work ? [work] : [];
+    });
+  }, [works, recent, search]);
+  const entries = useMemo(
+    () =>
+      works.map((work) => {
+        const authorName = visibleLibraryAuthor(work.penName);
+        const trackLabel = work.trackLabel?.trim() ?? "";
+        const editionMeta = work.editionSlug ? editionBySlug.get(work.editionSlug) : undefined;
+        const workKind = !work.editionSlug
+          ? "personal"
+          : editionMeta?.kind === "contest"
+            ? "contest"
+            : "event";
+        const editionLabel = !active ? (editionMeta?.title?.trim() ?? "") : "";
+        const sublineText =
+          workKind === "personal"
+            ? "个人发布"
+            : [editionLabel, trackLabel].filter(Boolean).join(" · ");
+        return (
+          <button
+            type="button"
+            key={work.id}
+            className="ps-library-entry ps-pressable min-h-11 w-full min-w-11 cursor-pointer"
+            data-entry-kind={workKind}
+            onClick={() => onRead(work)}
+          >
+            <span className="ps-library-entry-main">
+              <span className="ps-display-title">{work.title}</span>
+              {sublineText && (
+                <span className="ps-library-subline ps-ui-label [overflow-wrap:anywhere]">
+                  {sublineText}
+                </span>
+              )}
+            </span>
+            {(authorName || work.wordCount > 0) && (
+              <span className="ps-entry-meta ps-ui-label">
+                {authorName && (
+                  <span className="ps-library-author ps-marginalia">{authorName}</span>
+                )}
+                {work.wordCount > 0 && (
+                  <span className="ps-library-words ps-tabular">
+                    {work.wordCount.toLocaleString("zh-CN")} 字
+                  </span>
+                )}
+              </span>
+            )}
+          </button>
+        );
+      }),
+    [works, active, editionBySlug, onRead],
+  );
   function choose(next: LibraryCategory, slug: string) {
     if (busy) return;
     function commit() {
@@ -145,20 +202,15 @@ function LibraryCatalogContent({
             <div
               role="group"
               aria-label="筛选赛道"
-              className="ps-filter-fade-x ps-no-scrollbar flex min-w-0 gap-1 overflow-x-auto pr-6"
+              data-local
+              className="ps-segment ps-filter-fade-x ps-no-scrollbar min-w-0 overflow-x-auto"
             >
               {[["", total ?? scopedWorks.length] as const, ...tracks].map(([name, count]) => (
                 <button
                   key={name}
                   type="button"
                   aria-pressed={selectedTrack === name}
-                  className={
-                    "ps-ui-label inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center " +
-                    "justify-center gap-1 rounded-none border-0 border-b-2 border-transparent bg-transparent " +
-                    "px-2 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] " +
-                    "hover:bg-[var(--bg-whisper)] aria-pressed:border-b-[var(--accent-vermilion)] " +
-                    "aria-pressed:text-[var(--accent-vermilion-ink)]"
-                  }
+                  className="ps-choice shrink-0 px-2 whitespace-nowrap last:me-6"
                   onClick={() => setTrack(name)}
                 >
                   {name || "全部赛道"}
@@ -219,54 +271,8 @@ function LibraryCatalogContent({
         </div>
       ) : (
         <section>
-          <div className="ps-library-entries">
-            {works.map((work) => {
-              const authorName = visibleLibraryAuthor(work.penName);
-              const trackLabel = work.trackLabel?.trim() ?? "";
-              const editionMeta = work.editionSlug
-                ? editionBySlug.get(work.editionSlug)
-                : undefined;
-              const workKind = !work.editionSlug
-                ? "personal"
-                : editionMeta?.kind === "contest"
-                  ? "contest"
-                  : "event";
-              const editionLabel = !active ? (editionMeta?.title?.trim() ?? "") : "";
-              const sublineText =
-                workKind === "personal"
-                  ? "个人发布"
-                  : [editionLabel, trackLabel].filter(Boolean).join(" · ");
-              return (
-                <button
-                  type="button"
-                  key={work.id}
-                  className="ps-library-entry ps-pressable min-h-11 w-full min-w-11 cursor-pointer"
-                  data-entry-kind={workKind}
-                  onClick={() => onRead(work)}
-                >
-                  <span className="ps-library-entry-main">
-                    <span className="ps-display-title">{work.title}</span>
-                    {sublineText && (
-                      <span className="ps-library-subline ps-ui-label [overflow-wrap:anywhere]">
-                        {sublineText}
-                      </span>
-                    )}
-                  </span>
-                  {(authorName || work.wordCount > 0) && (
-                    <span className="ps-entry-meta ps-ui-label">
-                      {authorName && (
-                        <span className="ps-library-author ps-marginalia">{authorName}</span>
-                      )}
-                      {work.wordCount > 0 && (
-                        <span className="ps-library-words ps-tabular">
-                          {work.wordCount.toLocaleString("zh-CN")} 字
-                        </span>
-                      )}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+          <div className="ps-library-entries" aria-busy={deferredQuery !== searchQuery}>
+            {entries}
           </div>
         </section>
       )}

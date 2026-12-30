@@ -26,7 +26,15 @@ export type BookPages = {
 
 // Keep only numbers and chapter keys across window evictions. Limit the number of
 // cached layouts so dragging a type slider cannot retain every intermediate size.
-const layouts = new Map<string, Map<string, Measurement>>();
+type Layout = {
+  samples: Map<string, Measurement>;
+  totalWeight: number;
+  totalLeaves: number;
+  last?: { generation: symbol; ordinal: number; pages: BookPages };
+};
+const layouts = new Map<string, Layout>();
+const generations = new WeakMap<readonly Chapter[], symbol>();
+const visualWeights = new WeakMap<Chapter, number>();
 
 export function layoutFingerprint(
   frame: Pick<HTMLElement, "clientWidth" | "clientHeight">,
@@ -61,6 +69,8 @@ export function scrollLeaves(frame: HTMLElement, vertical: boolean) {
 }
 
 function visualWeight(chapter: Chapter) {
+  const cached = visualWeights.get(chapter);
+  if (cached !== undefined) return cached;
   let text = 0;
   let images = 0;
   for (const paragraph of chapter.paragraphs) {
@@ -69,7 +79,10 @@ function visualWeight(chapter: Chapter) {
   }
   if (!text && chapter.html) text = chapter.html.replace(/<[^>]+>/g, "").trim().length;
   images = Math.max(images, chapter.imageUrl ? 1 : 0, chapter.html.match(/<img\b/gi)?.length ?? 0);
-  return text + Math.max(0, chapter.paragraphs.length - 1) * 18 + images * 450 || chapter.wordCount;
+  const weight =
+    text + Math.max(0, chapter.paragraphs.length - 1) * 18 + images * 450 || chapter.wordCount;
+  visualWeights.set(chapter, weight);
+  return weight;
 }
 
 // Called on measurement, never on a turn. A prefetch cannot renumber the active chapter.
@@ -81,11 +94,40 @@ export function measureBookPages(
   leaves: number,
 ): BookPages {
   const key = JSON.stringify([bookId, chapters.length, fingerprint]);
-  const measured = layouts.get(key) ?? new Map<string, Measurement>();
+  const layout: Layout = layouts.get(key) ?? {
+    samples: new Map(),
+    totalWeight: 0,
+    totalLeaves: 0,
+  };
   layouts.delete(key);
-  layouts.set(key, measured);
+  layouts.set(key, layout);
   if (layouts.size > 16) layouts.delete(layouts.keys().next().value!);
 
+  // BookWindow replaces the array on hydration/eviction. Keep its identity
+  // token, never the array or the chapter bodies, in the cross-window LRU.
+  let generation = generations.get(chapters);
+  if (!generation) {
+    generation = Symbol();
+    generations.set(chapters, generation);
+  }
+  const chapterTotal = Math.max(1, leaves);
+  const { last, samples: measured } = layout;
+  if (
+    last?.generation === generation &&
+    last.ordinal === ordinal &&
+    last.pages.chapterTotal === chapterTotal
+  )
+    return last.pages;
+
+  if (last && last.generation !== generation) {
+    const keys = new Set(chapters.map((chapter) => chapter.key));
+    for (const [key, sample] of measured) {
+      if (keys.has(key)) continue;
+      measured.delete(key);
+      layout.totalWeight -= sample.weight;
+      layout.totalLeaves -= sample.leaves;
+    }
+  }
   const weights = chapters.map((ch) =>
     ch.deferred ? (measured.get(ch.key)?.weight ?? ch.wordCount) : visualWeight(ch),
   );
@@ -94,20 +136,14 @@ export function measureBookPages(
     : [];
   const middle = Math.floor(known.length / 2);
   const fallback = known.length ? (known[middle]! + known[known.length - 1 - middle]!) / 2 : 1800;
-  const chapterTotal = Math.max(1, leaves);
-  measured.set(chapters[ordinal]!.key, {
-    weight: weights[ordinal] || fallback,
-    leaves: chapterTotal,
-  });
-
   // Ratio of sums weights each sample by its measured leaf count, including the live one.
-  let totalWeight = 0;
-  let totalLeaves = 0;
-  for (const sample of measured.values()) {
-    totalWeight += sample.weight;
-    totalLeaves += sample.leaves;
-  }
-  const weightPerLeaf = totalWeight / totalLeaves;
+  const live = chapters[ordinal]!.key;
+  const previous = measured.get(live);
+  const weight = weights[ordinal] || fallback;
+  layout.totalWeight += weight - (previous?.weight ?? 0);
+  layout.totalLeaves += chapterTotal - (previous?.leaves ?? 0);
+  measured.set(live, { weight, leaves: chapterTotal });
+  const weightPerLeaf = layout.totalWeight / layout.totalLeaves;
   let before = 0;
   let bookTotal = 0;
   let estimated = false;
@@ -121,7 +157,17 @@ export function measureBookPages(
     if (i < ordinal) before += count;
     bookTotal += count;
   });
-  return { before, chapterTotal, bookTotal, estimated, chapterPages };
+  // Snapshot hits share both objects. Protect the cached vector and totals
+  // from accidental mutation by a consumer between measurements.
+  const pages = Object.freeze({
+    before,
+    chapterTotal,
+    bookTotal,
+    estimated,
+    chapterPages: Object.freeze(chapterPages),
+  });
+  layout.last = { generation, ordinal, pages };
+  return pages;
 }
 
 type WorkPagesInput = Pick<
@@ -129,20 +175,47 @@ type WorkPagesInput = Pick<
   "slug" | "wordCount" | "currentChapter" | "chapterSlug" | "toc" | "paragraphs" | "sanitizedHtml"
 >;
 
-export function measureWorkPages(work: WorkPagesInput, fingerprint: string, leaves: number) {
+const directories = new WeakMap<
+  WorkPagesInput["toc"],
+  { bySlug: Map<string, number>; flagged: number; entries: Chapter[] }
+>();
+const projections = new WeakMap<WorkPagesInput, { ordinal: number; chapters: Chapter[] }>();
+
+function workChapters(work: WorkPagesInput) {
+  const cached = projections.get(work);
+  if (cached) return cached;
+  let directory = directories.get(work.toc);
+  if (!directory) {
+    const bySlug = new Map<string, number>();
+    let flagged = Infinity;
+    const entries = work.toc.map(({ slug, isCurrent, wordCount }, i): Chapter => {
+      if (!bySlug.has(slug)) bySlug.set(slug, i);
+      if (isCurrent && flagged === Infinity) flagged = i;
+      return { key: slug, wordCount: wordCount ?? 0, paragraphs: [], html: "", deferred: true };
+    });
+    directory = { bySlug, flagged, entries };
+    directories.set(work.toc, directory);
+  }
+  // Keep the first entry matching either slug or isCurrent, even if they disagree.
   const current = work.currentChapter?.slug ?? work.chapterSlug;
-  const ordinal = Math.max(
-    0,
-    work.toc.findIndex((entry) => entry.slug === current || entry.isCurrent),
-  );
-  const toc = work.toc.length ? work.toc : [work];
-  const chapters: Chapter[] = toc.map((entry, i) => ({
-    key: entry.slug,
-    wordCount: entry.wordCount ?? 0,
-    ...(i === ordinal
-      ? { paragraphs: work.paragraphs, html: work.sanitizedHtml }
-      : { paragraphs: [], html: "", deferred: true }),
-  }));
+  const match = current == null ? undefined : directory.bySlug.get(current);
+  const first = Math.min(match ?? Infinity, directory.flagged);
+  const ordinal = Number.isFinite(first) ? first : 0;
+  const chapters = directory.entries.slice();
+  const entry = chapters[ordinal];
+  chapters[ordinal] = {
+    key: entry?.key ?? work.slug,
+    wordCount: entry?.wordCount ?? work.wordCount ?? 0,
+    paragraphs: work.paragraphs,
+    html: work.sanitizedHtml,
+  };
+  const projection = { ordinal, chapters };
+  projections.set(work, projection);
+  return projection;
+}
+
+export function measureWorkPages(work: WorkPagesInput, fingerprint: string, leaves: number) {
+  const { chapters, ordinal } = workChapters(work);
   return measureBookPages("work:" + work.slug, chapters, ordinal, fingerprint, leaves);
 }
 

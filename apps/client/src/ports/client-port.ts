@@ -1,4 +1,3 @@
-import { browserFonts } from "../lib/browserFonts";
 import type { LocalFace } from "../lib/local-fonts";
 import { applyBookTypographyPatch } from "../lib/bookTypography";
 import {
@@ -18,6 +17,7 @@ import type {
   CustomReadingFont,
   FontBatchImportResult,
   FontImportFailure,
+  FontRemovalBatchResult,
   ListCacheNotice,
   LocalBackupExportResult,
   LocalBackupImportResult,
@@ -316,13 +316,14 @@ export interface ClientPort {
   ): Promise<{ readonly copied: boolean }>;
   clearShareCacheForBook(bookKey: string, scopeKey?: string): Promise<void>;
   listSystemFonts?: () => Promise<LocalFace[]>;
-  listCustomFonts(): Promise<readonly CustomReadingFont[]>;
+  listCustomFonts(preferredIds?: readonly string[]): Promise<CustomReadingFont[]>;
   importCustomFont(filename: string, base64Font: string): Promise<CustomReadingFont>;
   importCustomFontFile(file: File): Promise<CustomReadingFont>;
   importCustomFontsFromPicker?(): Promise<FontBatchImportResult>;
   importCustomFontFiles?(files: readonly File[]): Promise<FontBatchImportResult>;
   importCustomFontFromPath?(path: string): Promise<CustomReadingFont>;
   removeCustomFont(id: string): Promise<void>;
+  removeCustomFonts(ids: readonly string[]): Promise<FontRemovalBatchResult>;
   getApiOrigin(): Promise<ApiOriginInfo>;
   setApiOrigin(origin: string | null): Promise<ApiOriginInfo>;
   probeApiOrigin(origin?: string | null): Promise<ApiConnectionProbeResult>;
@@ -637,7 +638,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.5.1";
+const CURRENT_APP_VERSION = "3.6.0";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -1432,38 +1433,61 @@ function validateFontFile(filename: string, bytes: number) {
   if (bytes > MAX_FONT_BYTES) throw new Error("字体文件不能超过 96 MiB");
 }
 
+function fontRemovalIds(ids: readonly string[]): string[] {
+  const unique = Array.isArray(ids) ? [...new Set<string>(ids)] : [];
+  if (
+    !unique.length ||
+    !unique.every((id) => typeof id === "string" && /^[a-f0-9]{32}$/.test(id))
+  ) {
+    throw new Error("请选择有效的字体文件");
+  }
+  return unique;
+}
+
 function fontFailureReason(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   return /[\u4e00-\u9fff]/.test(message) ? message : "无法导入字体，请检查文件格式和读取权限";
 }
 
-// Older hosts return void after updating their own list. Each resolved call still counts.
+// Older callbacks return strings or void. Only an explicit duplicate receipt is a skip.
 export async function importFontFiles<T>(
   files: readonly File[],
   importOne: (file: File) => Promise<T>,
 ) {
   const fonts: T[] = [];
   const failures: FontImportFailure[] = [];
+  let skippedDuplicates = 0;
   for (const file of files) {
     try {
       validateFontFile(file.name, file.size);
-      fonts.push(await importOne(file));
+      const font = await importOne(file);
+      if (font && typeof font === "object" && "duplicate" in font && font.duplicate === true)
+        skippedDuplicates++;
+      else fonts.push(font);
     } catch (error) {
       failures.push({ name: file.name, reason: fontFailureReason(error) });
     }
   }
-  return { fonts, failures };
+  return { fonts, failures, ...(skippedDuplicates > 0 && { skippedDuplicates }) };
 }
 
 export function fontImportNotice({
   fonts,
   failures,
+  skippedDuplicates = 0,
 }: {
   fonts: readonly unknown[];
   failures: readonly FontImportFailure[];
+  skippedDuplicates?: number;
 }) {
-  if (!fonts.length && !failures.length) return "";
-  const summary = `已导入 ${fonts.length} 款字体`;
+  if (!fonts.length && !failures.length && !skippedDuplicates) return "";
+  if (!fonts.length && !failures.length && skippedDuplicates === 1) return "该字体已存在";
+  const summary = [
+    (fonts.length || !skippedDuplicates) && `已导入 ${fonts.length} 款字体`,
+    skippedDuplicates && `已跳过 ${skippedDuplicates} 个重复字体`,
+  ]
+    .filter(Boolean)
+    .join("，");
   if (!failures.length) return summary;
   return [
     `${summary}，另有 ${failures.length} 个文件未导入：`,
@@ -1472,20 +1496,31 @@ export function fontImportNotice({
 }
 
 function normalizeFontBatch(result: FontBatchImportResult): FontBatchImportResult {
-  if (!Array.isArray(result?.fonts) || !Array.isArray(result.failures)) {
+  if (
+    !Array.isArray(result?.fonts) ||
+    !Array.isArray(result.failures) ||
+    (result.skippedDuplicates !== undefined && !isProgressCount(result.skippedDuplicates))
+  ) {
     throw new Error("无法读取字体导入结果");
   }
   const failures = result.failures.map((item) => ({
     name: item?.name || "字体文件",
     reason: fontFailureReason(item?.reason),
   }));
+  let flagged = 0;
   const fonts = result.fonts.filter((font) => {
+    if (font?.duplicate === true) {
+      flagged++;
+      return false;
+    }
     if (font?.id && font.family && font.url && font.name && font.fileName && font.bytes > 0)
       return true;
     failures.push({ name: font?.fileName || "字体文件", reason: "无法读取字体信息" });
     return false;
   });
-  return { fonts, failures };
+  // A picker may include the skipped receipts as well as the aggregate count.
+  const skippedDuplicates = Math.max(flagged, result.skippedDuplicates ?? 0);
+  return { fonts, failures, ...(skippedDuplicates > 0 && { skippedDuplicates }) };
 }
 
 const DEFAULT_API_ORIGIN = "https://powlshaw.com";
@@ -1604,18 +1639,49 @@ function previewUpdatePrefs(patch: Partial<AppUpdatePrefs> = {}): AppUpdatePrefs
 
 function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
   let apiOrigin = previewOrigin(null);
-  const fonts = browserFonts();
+  let fontsPromise: Promise<ReturnType<typeof import("../lib/browserFonts").browserFonts>> | null =
+    null;
+  const loadFonts = () =>
+    (fontsPromise ??= import("../lib/browserFonts").then((m) => m.browserFonts()));
   async function importCustomFontFile(file: File) {
     validateFontFile(file.name, file.size);
-    return fonts.add(file);
+    return (await loadFonts()).add(file);
   }
 
   let hiddenAt: number | null = null;
   const pendingTxtReloads = new Map<string, symbol>();
+  const pendingTxtLoads = new Map<
+    string,
+    { encoding: TxtEncoding; request: Promise<readonly ReaderChapter[]> }
+  >();
   const chaptersStore = new Map<
     string,
     { encoding: TxtEncoding | undefined; chapters: readonly ReaderChapter[] }
   >();
+  let activeBookId: string | undefined;
+
+  // The pending promise is the book's generation, including when switching back
+  // to the same encoding. Forget it synchronously before touching the source.
+  function invalidateChapters(bookId: string) {
+    pendingTxtLoads.delete(bookId);
+    pendingTxtReloads.delete(bookId);
+    chaptersStore.delete(bookId);
+  }
+
+  function cacheChapters(book: ShelfBook, chapters: readonly ReaderChapter[]) {
+    if (book.origin === "local") rememberHeadings(book, chapters);
+    chaptersStore.delete(book.id);
+    chaptersStore.set(book.id, { encoding: book.txtEncoding, chapters });
+    // A shelf-wide search or note refresh must not retain every decoded book.
+    if (chaptersStore.size > 4) {
+      for (const id of chaptersStore.keys()) {
+        if (id === activeBookId) continue;
+        chaptersStore.delete(id);
+        break;
+      }
+    }
+    return chapters;
+  }
 
   let policy: ByosSyncPolicy = {
     syncReadingData: true,
@@ -1689,25 +1755,36 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       },
     };
   };
-  const loadChaptersMap = async (bookId: string): Promise<readonly ReaderChapter[]> => {
+  function loadChaptersMap(bookId: string): Promise<readonly ReaderChapter[]> {
     const book = lsGet<ShelfBook[]>("books", []).find((item) => item.id === bookId);
-    if (book?.localFileReleased) return [];
-    const encoding = book?.txtEncoding;
-    const cached = chaptersStore.get(bookId);
-    if (cached && cached.encoding === encoding) return cached.chapters;
-    let chapters: readonly ReaderChapter[];
-    if (encoding) {
-      const source = await txtSource(bookId);
-      if (!source) throw new Error("找不到原文件");
-      chapters = decodeTxt(source.bytes, encoding, source.lengths);
-    } else {
-      chapters = lsGet<readonly ReaderChapter[]>(`chapters_${bookId}`, []);
+    if (!book || book.localFileReleased) {
+      invalidateChapters(bookId);
+      return Promise.resolve([]);
     }
-    // Backfill pre-existing preview books only when the reader already needs their text.
-    if (book?.origin === "local") rememberHeadings(book, chapters);
-    chaptersStore.set(bookId, { encoding, chapters });
-    return chapters;
-  };
+    const encoding = book.txtEncoding;
+    const cached = chaptersStore.get(bookId);
+    if (cached && cached.encoding === encoding) return Promise.resolve(cached.chapters);
+    if (!encoding) {
+      pendingTxtLoads.delete(bookId);
+      const chapters = lsGet<readonly ReaderChapter[]>(`chapters_${bookId}`, []);
+      return Promise.resolve(cacheChapters(book, chapters));
+    }
+    const pending = pendingTxtLoads.get(bookId);
+    if (pending?.encoding === encoding) return pending.request;
+    const request = txtSource(bookId)
+      .then((source): readonly ReaderChapter[] => {
+        if (pendingTxtLoads.get(bookId)?.request !== request) return [];
+        const current = lsGet<ShelfBook[]>("books", []).find((item) => item.id === bookId);
+        if (!current || current.localFileReleased || current.txtEncoding !== encoding) return [];
+        if (!source) throw new Error("找不到原文件");
+        return cacheChapters(current, decodeTxt(source.bytes, encoding, source.lengths));
+      })
+      .finally(() => {
+        if (pendingTxtLoads.get(bookId)?.request === request) pendingTxtLoads.delete(bookId);
+      });
+    pendingTxtLoads.set(bookId, { encoding, request });
+    return request;
+  }
 
   return {
     async setSelectionMenuSuppressed() {},
@@ -1721,9 +1798,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     async copyPng() {
       return { copied: false };
     },
-    async listCustomFonts() {
-      return fonts.list();
-    },
+    listCustomFonts: async (preferredIds) => (await loadFonts()).list(preferredIds),
     async importCustomFont(filename, base64Font) {
       validateFontFile(filename, Math.floor((base64Font.length * 3) / 4));
       const binary = atob(base64Font);
@@ -1737,7 +1812,10 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       throw new Error("请在浏览器中选择字体文件");
     },
     async removeCustomFont(id) {
-      await fonts.remove(id);
+      await (await loadFonts()).remove(id);
+    },
+    async removeCustomFonts(ids) {
+      return (await loadFonts()).removeMany(fontRemovalIds(ids));
     },
     async getApiOrigin() {
       return apiOrigin;
@@ -1940,6 +2018,10 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       if (!matched.length) return result;
 
       const idSet = new Set(matched);
+      for (const id of matched) {
+        invalidateChapters(id);
+        if (activeBookId === id) activeBookId = undefined;
+      }
       if (release) {
         const updated = books.map<ShelfBook>((book) =>
           idSet.has(book.id)
@@ -1968,7 +2050,6 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       }
       for (const book of books) {
         if (!idSet.has(book.id)) continue;
-        chaptersStore.delete(book.id);
         window.localStorage.removeItem(LS_PREFIX + `chapters_${book.id}`);
         if (!release && book.origin === "local") {
           for (const prefix of ["typography.v1", "typography.v2", "headings", "journey"])
@@ -2022,6 +2103,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
         if (!chapters.some((chapter) => chapter.wordCount > 0))
           throw new Error("import_empty_file");
         const bookId = uid("book");
+        invalidateChapters(bookId);
         const now = new Date().toISOString();
         const book: ShelfBook = {
           id: bookId,
@@ -2063,8 +2145,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
           else window.localStorage.removeItem(LS_PREFIX + `chapters_${bookId}`);
           throw error;
         }
-        rememberHeadings(book, chapters);
-        chaptersStore.set(bookId, { encoding: book.txtEncoding, chapters });
+        cacheChapters(book, chapters);
         yield [book];
       });
     },
@@ -2085,10 +2166,12 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       );
     },
 
-    async loadBookChapters(bookId) {
+    loadBookChapters(bookId) {
+      activeBookId = bookId;
       return loadChaptersMap(bookId);
     },
     async reloadTxtEncoding(bookId, encoding) {
+      invalidateChapters(bookId);
       const request = Symbol();
       pendingTxtReloads.set(bookId, request);
       let source: TxtSource | undefined;
@@ -2103,6 +2186,7 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       if (
         !source ||
         book?.origin !== "local" ||
+        book.localFileReleased ||
         book.format !== "TXT" ||
         book.bindingStatus !== "ready" ||
         source.bytes.byteLength !== book.fileSizeBytes
@@ -2123,8 +2207,9 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       // Reuse the updated UTF-16 context on the next reload, including after a restart.
       if (marks.length) lsSetPairStrict("marks", refreshed, "books", books);
       else lsSetStrict("books", books);
-      rememberHeadings(updated, chapters);
-      chaptersStore.set(bookId, { encoding, chapters });
+      // Discard reads begun while this replacement was being decoded.
+      invalidateChapters(bookId);
+      cacheChapters(updated, chapters);
       return { chapters, marks, bookmarks };
     },
     async saveReadingProgress(params) {
@@ -2952,7 +3037,10 @@ function createDropImports() {
   }
 
   function cancel() {
-    for (const controller of active.keys()) controller.abort();
+    for (const [controller, op] of active) {
+      active.set(controller, { ...op, cancellable: false });
+      controller.abort();
+    }
     return active.size > 0;
   }
 
@@ -3043,20 +3131,32 @@ function createDropImports() {
   return { subscribe, getState, cancel, importIndividually };
 }
 
-async function blobBase64(blob: Blob): Promise<string> {
+async function blobBase64(blob: Blob, signal?: AbortSignal): Promise<string> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
+  signal?.throwIfAborted();
   const chunks: string[] = [];
-  for (let start = 0; start < bytes.length; start += 32768) {
-    chunks.push(String.fromCharCode(...bytes.subarray(start, start + 32768)));
+  // Complete triples keep padding at the payload end. Limit spread arguments
+  // separately from the amount of work performed in one event-loop task.
+  const slice = 3 * 8192;
+  for (let start = 0; start < bytes.length; start += slice) {
+    if (start && start % (8 * slice) === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      signal?.throwIfAborted();
+    }
+    chunks.push(btoa(String.fromCharCode(...bytes.subarray(start, start + slice))));
   }
-  return btoa(chunks.join(""));
+  return chunks.join("");
+}
+
+function importNativeFont(filename: string, base64Font: string): Promise<CustomReadingFont> {
+  return tauriInvoke("fonts_import_custom", { filename, base64Font });
 }
 
 async function importNativeFontFile(file: File): Promise<CustomReadingFont> {
   const { name: filename, size: total } = file;
   validateFontFile(filename, total);
   if (total <= 4 * 1024 * 1024) {
-    return tauriInvoke("fonts_import_custom", { filename, base64Font: await blobBase64(file) });
+    return importNativeFont(filename, await blobBase64(file));
   }
   const transferId = crypto.randomUUID();
   const chunk = 2 * 1024 * 1024;
@@ -3084,7 +3184,7 @@ type NativeListCacheEvent =
 
 function subscribeListCache(listener: (ev: ListCacheEvent) => void) {
   let active = true;
-  const subscription = import("@tauri-apps/api/event")
+  const subscription = loadTauriEvent()
     .then(({ listen }) =>
       listen<NativeListCacheEvent>("ps-list-cache", ({ payload }) => {
         if (!active) return;
@@ -3138,7 +3238,13 @@ async function readCacheAware<T>(
 
 let tauriEventModule: Promise<typeof import("@tauri-apps/api/event")> | null = null;
 function loadTauriEvent() {
-  return (tauriEventModule ??= import("@tauri-apps/api/event"));
+  if (tauriEventModule) return tauriEventModule;
+  const request = import("@tauri-apps/api/event").catch((error) => {
+    if (tauriEventModule === request) tauriEventModule = null;
+    throw error;
+  });
+  tauriEventModule = request;
+  return request;
 }
 
 function subscribeProgress<T>(
@@ -3172,7 +3278,7 @@ function importDroppedFiles(input: readonly File[], drops: ReturnType<typeof cre
       for (let offset = 0; offset < file.size && !signal.aborted; offset += chunk) {
         if (offset > 0) await new Promise((resolve) => setTimeout(resolve, 0));
         if (signal.aborted) return;
-        const base64 = await blobBase64(file.slice(offset, offset + chunk));
+        const base64 = await blobBase64(file.slice(offset, offset + chunk), signal);
         if (signal.aborted) return;
         const files = [{ filename: file.name, transferId, offset, total: file.size, base64 }];
         yield await tauriInvoke<NativeImport>("library_import_bytes", { files });
@@ -3250,12 +3356,12 @@ function createTauriClientAdapter(): ClientPort {
     windows.release(bookId, windowId);
     return tauriInvoke("reader_release_window", { bookId, windowId });
   };
-  const importLocalBackup = async (
-    request: LocalBackupRequest,
-  ): Promise<LocalBackupImportResult> => {
-    const result = await tauriInvoke("backup_import_local", { request });
-    return result as LocalBackupImportResult;
-  };
+  const importLocalBackup = mutation(
+    async (request: LocalBackupRequest): Promise<LocalBackupImportResult> => {
+      const result = await tauriInvoke("backup_import_local", { request });
+      return result as LocalBackupImportResult;
+    },
+  );
   const backupPreviewLocal = async (): Promise<
     BackupPreview | { restored: false; cancelled: true }
   > => {
@@ -3279,6 +3385,74 @@ function createTauriClientAdapter(): ClientPort {
   const retries = new Map<string, string>();
   const pendingWrites = new Map<string, Promise<unknown>>();
   const typographyWrites = new Map<string, Promise<BookTypographyOverride | null>>();
+  const reads = new Map<string, Promise<unknown>>();
+  let readEpoch = 0;
+
+  // A read started before or during a mutation must not serve a later caller.
+  function mutation<A extends unknown[], T>(write: (...args: A) => Promise<T>) {
+    return async (...args: A): Promise<T> => {
+      readEpoch++;
+      try {
+        return await write(...args);
+      } finally {
+        readEpoch++;
+      }
+    };
+  }
+
+  function shareRead<T>(key: readonly [keyof ClientPort, ...unknown[]], read: () => Promise<T>) {
+    const id = JSON.stringify([authRevision, account, readEpoch, ...key]);
+    const pending = reads.get(id);
+    if (pending) return pending as Promise<T>;
+    const request = read().finally(() => {
+      if (reads.get(id) === request) reads.delete(id);
+    });
+    reads.set(id, request);
+    return request;
+  }
+
+  function readCustomFonts(preferredIds?: readonly string[]) {
+    return tauriInvoke<CustomReadingFont[]>("fonts_list_custom", {
+      ...(preferredIds !== undefined && { preferredIds }),
+    });
+  }
+
+  function listCustomFonts(preferredIds?: readonly string[]) {
+    // Omission is a legacy read. Even an empty ordered list opts into alias resolution.
+    const hints = preferredIds?.slice();
+    return shareRead(["listCustomFonts", hints], async () => {
+      try {
+        return await readCustomFonts(hints);
+      } catch (error) {
+        const detail = authErrorRecord(error);
+        const code = detail.code ?? detail.message ?? error;
+        if (hints === undefined || code !== "invalid_input") throw error;
+        return readCustomFonts();
+      }
+    });
+  }
+
+  const importCustomFontFile = mutation(importNativeFontFile);
+
+  let libraryRevision = 0;
+  let librarySubscribers = 0;
+  let nativeLibraryOp: LibraryOpProgress | null = null;
+  function getLibraryOpState() {
+    const revision = libraryRevision;
+    const epoch = readEpoch;
+    return shareRead(["getLibraryOpState", revision], async () => {
+      const snapshot = await tauriInvoke<LibraryOpProgress | null>("library_get_op_state")
+        .then(normalizeLibraryOpState)
+        .catch(() => nativeLibraryOp);
+      // A live event (including completion) outranks a snapshot already in flight.
+      const native = revision === libraryRevision ? snapshot : nativeLibraryOp;
+      const running = native && native.phase === libraryPhases[native.kind] ? native : null;
+      if (librarySubscribers && revision === libraryRevision && epoch === readEpoch)
+        nativeLibraryOp = running;
+      const local = drops.getState();
+      return running ?? local ?? native;
+    });
+  }
 
   // Native commands run on a blocking pool. Keep edits (including resets)
   // in input order even when the previous write hasn't finished yet.
@@ -3315,9 +3489,12 @@ function createTauriClientAdapter(): ClientPort {
     const pending = sessionMutation.then(operation);
     sessionMutation = pending.then(
       (session) => {
+        readEpoch++;
         if (revision === authRevision && session) rememberAccount(session);
       },
-      () => undefined,
+      () => {
+        readEpoch++;
+      },
     );
     return pending;
   }
@@ -3424,52 +3601,70 @@ function createTauriClientAdapter(): ClientPort {
       }),
     clearShareCacheForBook: (bookKey, scopeKey) =>
       tauriInvoke<void>("media_clear_share_cache", { bookKey, ...(scopeKey ? { scopeKey } : {}) }),
-    async listSystemFonts() {
-      // OpenType widths arrive as percentages. The browser font API and
-      // LocalFace both consume CSS strings, including for variable fonts.
-      const faces =
-        await tauriInvoke<
-          Array<Omit<LocalFace, "stretch"> & { stretch?: number | string; familyGroup?: string }>
-        >("fonts_list_system");
-      return faces.map((face) =>
-        typeof face.stretch === "number"
-          ? { ...face, stretch: face.stretch + "%" }
-          : (face as LocalFace),
-      );
-    },
-    listCustomFonts: () => tauriInvoke<CustomReadingFont[]>("fonts_list_custom"),
-    importCustomFont: (filename, base64Font) =>
-      tauriInvoke("fonts_import_custom", { filename, base64Font }),
-    importCustomFontFile: importNativeFontFile,
-    importCustomFontFiles: (files) => importFontFiles(files, importNativeFontFile),
-    importCustomFontsFromPicker: async () =>
+    listSystemFonts: () =>
+      shareRead(["listSystemFonts"], async () => {
+        // OpenType widths arrive as percentages. The browser font API and
+        // LocalFace both consume CSS strings, including for variable fonts.
+        const faces =
+          await tauriInvoke<
+            Array<Omit<LocalFace, "stretch"> & { stretch?: number | string; familyGroup?: string }>
+          >("fonts_list_system");
+        return faces.map((face) =>
+          typeof face.stretch === "number"
+            ? { ...face, stretch: face.stretch + "%" }
+            : (face as LocalFace),
+        );
+      }),
+    listCustomFonts,
+    importCustomFont: mutation(importNativeFont),
+    importCustomFontFile,
+    importCustomFontFiles: (files) => importFontFiles(files, importCustomFontFile),
+    importCustomFontsFromPicker: mutation(async () =>
       normalizeFontBatch(await tauriInvoke("fonts_import_picker", {})),
-    importCustomFontFromPath: (path) => tauriInvoke("fonts_import_from_path", { path }),
-    removeCustomFont: (id) => tauriInvoke("fonts_remove_custom", { id }),
+    ),
+    importCustomFontFromPath: mutation((path) =>
+      tauriInvoke<CustomReadingFont>("fonts_import_from_path", { path }),
+    ),
+    removeCustomFont: mutation((id) => tauriInvoke<void>("fonts_remove_custom", { id })),
+    removeCustomFonts: mutation(async (input) => {
+      const ids = fontRemovalIds(input);
+      const result = await tauriInvoke<FontRemovalBatchResult>("fonts_remove_custom_batch", {
+        ids,
+      });
+      if (
+        !Array.isArray(result?.removedIds) ||
+        result.removedIds.length !== ids.length ||
+        !ids.every((id, i) => result.removedIds[i] === id) ||
+        !isProgressCount(result.pendingCleanup)
+      )
+        throw new Error("无法确认字体移除结果，请刷新字体列表");
+      return result;
+    }),
     getApiOrigin: () => tauriInvoke("api_origin_get"),
-    setApiOrigin: (origin) => tauriInvoke("api_origin_set", { origin }),
+    setApiOrigin: mutation((origin) => tauriInvoke<ApiOriginInfo>("api_origin_set", { origin })),
     probeApiOrigin: (origin) => tauriInvoke("api_origin_probe", { origin: origin ?? null }),
     subscribeListCache,
     onCoReadingDownloadProgress: (listener) =>
       subscribeProgress(listener, (listen, receive) =>
         listen<CoReadingDownloadProgress>("ps-coreading-download-progress", receive),
       ),
-    getCoReadingDownloadStates: async () => {
-      try {
-        return await tauriInvoke<Readonly<Record<string, CoReadingDownloadProgress>>>(
-          "reading_get_download_states",
-        );
-      } catch {
-        // Older native binaries do not expose the registry command.
-        return {};
-      }
-    },
+    getCoReadingDownloadStates: () =>
+      shareRead(["getCoReadingDownloadStates"], async () => {
+        try {
+          return await tauriInvoke<Readonly<Record<string, CoReadingDownloadProgress>>>(
+            "reading_get_download_states",
+          );
+        } catch {
+          // Older native binaries do not expose the registry command.
+          return {};
+        }
+      }),
     setVolumeTurn: (enabled) => tauriInvoke("volume_turn_set", { enabled }),
     resetPassword: (input) =>
       queueSessionMutation(() => tauriInvoke("auth_reset_password", { input })),
     withdrawCoReadingBubble: (bubbleId) => tauriInvoke("reading_withdraw_bubble", { bubbleId }),
     getCoReadingEssayDetail: (essayId) => tauriInvoke("reading_get_essay_detail", { essayId }),
-    importBrowserFiles: (files) => importDroppedFiles(files, drops),
+    importBrowserFiles: mutation((files) => importDroppedFiles(files, drops)),
     readSystemChrome: () => tauriInvoke("chrome_status", {}),
     applySystemChrome: (state) => tauriInvoke("chrome_apply", { state }),
     setBackIntercept: (enabled) => tauriInvoke("back_intercept_set", { enabled }),
@@ -3481,44 +3676,57 @@ function createTauriClientAdapter(): ClientPort {
         prefs = { ...prefs, typographyV2: typographyOverrideSchema.parse(prefs.typographyV2) };
       return tauriInvoke("prefs_save_typography", { prefs });
     },
-    async getBookTypography(bookId) {
-      const pending = typographyWrites.get(bookId);
-      if (pending) await pending.catch(() => null);
-      return tauriInvoke("prefs_get_book_typography", { bookId });
-    },
-    patchBookTypography,
+    getBookTypography: (bookId) =>
+      shareRead(["getBookTypography", bookId], async () => {
+        const pending = typographyWrites.get(bookId);
+        if (pending) await pending.catch(() => null);
+        return tauriInvoke<BookTypographyOverride | null>("prefs_get_book_typography", { bookId });
+      }),
+    patchBookTypography: mutation(patchBookTypography),
     getBookJourney: (bookId, cursor) => tauriInvoke("library_get_book_journey", { bookId, cursor }),
     listWishes: () => tauriInvoke("wishlist_list"),
     setWish: (input) => tauriInvoke("wishlist_set", { input }),
-    listShelfBooks: () => tauriInvoke("library_list_shelf"),
+    listShelfBooks: () =>
+      shareRead(["listShelfBooks"], () => tauriInvoke<readonly ShelfBook[]>("library_list_shelf")),
     listShelfGroups: () => tauriInvoke("library_list_groups"),
-    createShelfGroup: (name) => tauriInvoke("library_create_group", { name }),
-    deleteShelfGroup: (groupId) => tauriInvoke("library_delete_group", { groupId }),
-    assignBooksToGroup: (bookIds, groupId) =>
+    createShelfGroup: mutation((name) => tauriInvoke("library_create_group", { name })),
+    deleteShelfGroup: mutation((groupId) => tauriInvoke("library_delete_group", { groupId })),
+    assignBooksToGroup: mutation((bookIds, groupId) =>
       tauriInvoke("library_assign_group", { bookIds, groupId }),
-    updateBookMetadata: (bookId, patch) =>
+    ),
+    updateBookMetadata: mutation((bookId, patch) =>
       tauriInvoke("library_update_metadata", { bookId, patch }),
-    markBooksFinished: (bookIds, finished) =>
+    ),
+    markBooksFinished: mutation((bookIds, finished) =>
       tauriInvoke("library_mark_finished", { bookIds, finished }),
-    resetBookProgress: (bookId) => tauriInvoke("library_reset_progress", { bookId }),
-    removeBooks: async (bookIds, options) => {
+    ),
+    resetBookProgress: mutation((bookId) => tauriInvoke("library_reset_progress", { bookId })),
+    removeBooks: mutation(async (bookIds, options) => {
       const raw = await tauriInvoke("library_remove_books", {
         bookIds,
         ...(options ? { options } : {}),
       });
       return normalizeRemoveResult(raw, bookIds, options?.mode);
-    },
-    setBookHideAnnotations: (bookId, hide) =>
+    }),
+    setBookHideAnnotations: mutation((bookId, hide) =>
       tauriInvoke("library_set_hide_annotations", { bookId, hide }),
-    importFromNativePicker: async (mode) =>
+    ),
+    importFromNativePicker: mutation(async (mode) =>
       unpackImport(await tauriInvoke("library_import_picker", { mode })),
-    importFromNativeFolder: async () => unpackImport(await tauriInvoke("library_import_folder")),
-    scanNativeFolder: () => tauriInvoke<FolderScanPreview | null>("library_scan_folder_preview"),
-    commitNativeFolderScan: async (scanId, options) =>
+    ),
+    importFromNativeFolder: mutation(async () =>
+      unpackImport(await tauriInvoke("library_import_folder")),
+    ),
+    scanNativeFolder: mutation(() =>
+      tauriInvoke<FolderScanPreview | null>("library_scan_folder_preview"),
+    ),
+    commitNativeFolderScan: mutation(async (scanId, options) =>
       unpackImport(await tauriInvoke("library_commit_folder_scan", { scanId, options })),
-    importFromNativePaths: async (paths, mode) =>
+    ),
+    importFromNativePaths: mutation(async (paths, mode) =>
       unpackImport(await tauriInvoke("library_import_paths", { paths, mode })),
-    async cancelLibraryImport() {
+    ),
+    cancelLibraryImport: mutation(async () => {
       const local = drops.cancel();
       try {
         const result = await tauriInvoke<{ cancelled: boolean }>("library_cancel_import");
@@ -3528,31 +3736,54 @@ function createTauriClientAdapter(): ClientPort {
         if (local) return { cancelled: true };
         throw error;
       }
-    },
-    getLibraryOpState: () =>
-      tauriInvoke<LibraryOpProgress | null>("library_get_op_state")
-        .then(normalizeLibraryOpState)
-        .catch(() => null),
+    }),
+    getLibraryOpState,
     onLibraryOpProgress(listener) {
-      const stopLocal = drops.subscribe(listener);
-      const stopNative = subscribeProgress(listener, (listen, receive) =>
-        listen<LibraryOpProgress>("ps-library-op-progress", receive),
+      let active = true;
+      librarySubscribers++;
+      function publish(op: LibraryOpProgress) {
+        listener(op);
+        if (!active || op.phase === libraryPhases[op.kind]) return;
+        // The terminal event closes just this operation, not another active drop.
+        const remaining = nativeLibraryOp ?? drops.getState();
+        if (remaining && remaining.opId !== op.opId) listener(remaining);
+      }
+      const stopLocal = drops.subscribe(publish);
+      const stopNative = subscribeProgress<LibraryOpProgress>(
+        (progress) => {
+          const op = normalizeLibraryOpState(progress);
+          if (!op) return;
+          libraryRevision++;
+          if (op.phase === libraryPhases[op.kind]) nativeLibraryOp = op;
+          else if (!op.opId || !nativeLibraryOp?.opId || nativeLibraryOp.opId === op.opId)
+            nativeLibraryOp = null;
+          publish(op);
+        },
+        (listen, receive) => listen<LibraryOpProgress>("ps-library-op-progress", receive),
       );
       return () => {
+        if (!active) return;
+        active = false;
         stopLocal();
         stopNative();
+        if (--librarySubscribers === 0) {
+          libraryRevision++;
+          nativeLibraryOp = null;
+        }
       };
     },
     getLibraryFtsStatus: () =>
-      tauriInvoke<LibraryFtsStatus>("library_fts_status").catch(() => ({
-        pendingBooks: 0,
-        indexing: false,
-      })),
+      shareRead(["getLibraryFtsStatus"], () =>
+        tauriInvoke<LibraryFtsStatus>("library_fts_status").catch(() => ({
+          pendingBooks: 0,
+          indexing: false,
+        })),
+      ),
     onLibraryFtsProgress: (listener) =>
       subscribeProgress(listener, (listen, receive) =>
         listen<LibraryFtsStatus>("ps-fts-index-progress", receive),
       ),
-    relinkBookFile: (bookId) => tauriInvoke("library_relink_file", { bookId }),
+    relinkBookFile: mutation((bookId) => tauriInvoke("library_relink_file", { bookId })),
     listWatchRoots: () => tauriInvoke("library_list_watch_roots"),
     addWatchRoot: () => tauriInvoke("library_add_watch_root"),
     removeWatchRoot: (id) => tauriInvoke("library_remove_watch_root", { id }),
@@ -3562,31 +3793,41 @@ function createTauriClientAdapter(): ClientPort {
     readerReleaseWindow: releaseBookWindow,
     loadBookChapters: (bookId, chapterIndex) =>
       tauriInvoke("reader_load_chapters", { bookId, chapterIndex }),
-    reloadTxtEncoding: async (bookId, encoding) => {
+    reloadTxtEncoding: mutation(async (bookId, encoding) => {
       const result = await tauriInvoke<ReloadedTxt>("reader_reload_txt_encoding", {
         bookId,
         encoding,
       });
       return { ...result, bookmarks: result.bookmarks.map(normalizeBookmark) };
-    },
-    saveReadingProgress: (params) => tauriInvoke("reader_save_progress", { params }),
+    }),
+    saveReadingProgress: mutation((params) => tauriInvoke("reader_save_progress", { params })),
     searchFullText: (query, bookId) => tauriInvoke("reader_search_fts", { query, bookId }),
-    listMarks: (bookId) => tauriInvoke("reader_list_marks", { bookId }),
-    upsertMark: (input) => {
+    listMarks: (bookId) =>
+      shareRead(["listMarks", bookId], () =>
+        tauriInvoke<readonly ReaderHighlightMark[]>("reader_list_marks", { bookId }),
+      ),
+    upsertMark: mutation((input) => {
       const mark =
         input.customColor === undefined
           ? input
           : { ...input, customColor: normalizeCustomMarkColor(input.customColor) };
       return tauriInvoke("reader_upsert_mark", { mark });
-    },
-    deleteMark: (markId, partition) => tauriInvoke("reader_delete_mark", { markId, partition }),
-    listBookmarks: async (bookId) =>
-      (await tauriInvoke<ReaderBookmark[]>("reader_list_bookmarks", { bookId })).map(
-        normalizeBookmark,
+    }),
+    deleteMark: mutation((markId, partition) =>
+      tauriInvoke("reader_delete_mark", { markId, partition }),
+    ),
+    listBookmarks: (bookId) =>
+      shareRead(["listBookmarks", bookId], async () =>
+        (await tauriInvoke<ReaderBookmark[]>("reader_list_bookmarks", { bookId })).map(
+          normalizeBookmark,
+        ),
       ),
-    toggleBookmark: (input) => tauriInvoke("reader_toggle_bookmark", { input }),
+    toggleBookmark: mutation((input) => tauriInvoke("reader_toggle_bookmark", { input })),
     openSystemDictionary: (term) => tauriInvoke("reader_system_lookup", { term }),
-    getCachedSession: () => tauriInvoke("auth_get_cached_session"),
+    getCachedSession: () =>
+      shareRead(["getCachedSession"], () =>
+        tauriInvoke<UserSession | null>("auth_get_cached_session"),
+      ),
     getSession: readSession,
     loginNative: (input) => queueSessionMutation(() => tauriInvoke("auth_login", { input })),
     registerNative: (input) => queueSessionMutation(() => tauriInvoke("auth_register", { input })),
@@ -3594,16 +3835,18 @@ function createTauriClientAdapter(): ClientPort {
       queueSessionMutation(() => tauriInvoke("auth_change_password", { input })),
     logout: () => queueSessionMutation(() => tauriInvoke("auth_logout")),
     listDevices: () => tauriInvoke("auth_list_devices"),
-    revokeDevice: (sessionId) => tauriInvoke("auth_revoke_device", { sessionId }),
-    updateProfile: (patch) => tauriInvoke("profile_update", { patch }),
+    revokeDevice: mutation((sessionId) => tauriInvoke("auth_revoke_device", { sessionId })),
+    updateProfile: mutation((patch) => tauriInvoke("profile_update", { patch })),
     listCoReadingLobby: (async (options?: ListReadOptions) =>
       readCacheAware<readonly CoReadingBookSummary[]>(
         "reading_list_lobby",
         options?.cacheOnly === true ? { cacheOnly: true } : undefined,
         options,
       )) as ClientPort["listCoReadingLobby"],
-    enrollCoReadingBook: (bookId) => tauriInvoke("reading_enroll", { bookId }),
-    downloadCoReadingOffline: (bookId) => tauriInvoke("reading_download_offline", { bookId }),
+    enrollCoReadingBook: mutation((bookId) => tauriInvoke("reading_enroll", { bookId })),
+    downloadCoReadingOffline: mutation((bookId) =>
+      tauriInvoke("reading_download_offline", { bookId }),
+    ),
     pickCoReadingSubmitFile: () => tauriInvoke("reading_submit_pick_file"),
     submitCoReadingBook: (input) => tauriInvoke("reading_submit_book", { input }),
     withdrawCoReadingBook: (bookId) => tauriInvoke("reading_withdraw_book", { bookId }),
@@ -3627,12 +3870,17 @@ function createTauriClientAdapter(): ClientPort {
     publishCircleBookList: (input) => submit("circle_publish_book_list", { input }),
     toggleCircleLike: (entryId) => submit("circle_toggle_like", { entryId }),
     replyCircleEntry: (entryId, body) => submit("circle_reply_entry", { entryId, body }),
-    listBulletins: (async (options?: ListReadOptions) =>
-      readCacheAware<readonly PowlshawBulletinItem[]>(
-        "powlshaw_list_bulletins",
-        options?.cacheOnly === true ? { cacheOnly: true } : undefined,
-        options,
-      )) as ClientPort["listBulletins"],
+    listBulletins: ((options?: ListReadOptions) => {
+      const read = () =>
+        readCacheAware<readonly PowlshawBulletinItem[]>(
+          "powlshaw_list_bulletins",
+          options?.cacheOnly === true ? { cacheOnly: true } : undefined,
+          options,
+        );
+      return options?.cacheOnly === true
+        ? shareRead(["listBulletins", true], read)
+        : mutation(read)();
+    }) as ClientPort["listBulletins"],
     listSalonPosts: (async (
       kind: SalonPostItem["kind"],
       month?: string,
@@ -3686,12 +3934,14 @@ function createTauriClientAdapter(): ClientPort {
     getReadingStats: () => tauriInvoke("stats_get_summary"),
     getByosStatus: () => tauriInvoke("byos_get_status"),
     getByosSyncState: () =>
-      tauriInvoke<ByosActiveSyncState | null>("byos_get_sync_state")
-        .catch((error) => {
-          if (/unknown.command|not found/i.test(String(error))) return null;
-          throw error;
-        })
-        .then(normalizeByosSyncState),
+      shareRead(["getByosSyncState"], () =>
+        tauriInvoke<ByosActiveSyncState | null>("byos_get_sync_state")
+          .catch((error) => {
+            if (/unknown.command|not found/i.test(String(error))) return null;
+            throw error;
+          })
+          .then(normalizeByosSyncState),
+      ),
     getByosNetworkPrefs: () =>
       tauriInvoke<ByosNetworkPrefs | null>("byos_get_network_prefs").then(
         normalizeByosNetworkPrefs,
@@ -3731,12 +3981,13 @@ function createTauriClientAdapter(): ClientPort {
     takePendingOAuthUrl: async () => (await byosGdriveTakePendingCallback()).url,
     configureByos: (input) => tauriInvoke("byos_configure", { input }),
     testByosConnection: (input) => tauriInvoke("byos_test_connection", { input }),
-    triggerByosSync: (trigger = "manual") =>
+    triggerByosSync: mutation((trigger = "manual") =>
       tauriInvoke("byos_trigger_sync", {
         trigger,
         automatic: trigger !== "manual",
         networkType: networkType(),
       }),
+    ),
     cancelByosSync: (jobId) => tauriInvoke("byos_cancel_sync", jobId ? { jobId } : undefined),
     syncByosBook: (bookId) => tauriInvoke("byos_sync_book", { bookId }),
     batchUpdateByosBooks: (bookIds, action) =>
@@ -3750,17 +4001,19 @@ function createTauriClientAdapter(): ClientPort {
       subscribeProgress(listener, (listen, receive) =>
         listen<ByosSyncProgress>("ps-byos-sync-progress", receive),
       ),
-    resolveByosConflict: (conflictId, resolution) =>
+    resolveByosConflict: mutation((conflictId, resolution) =>
       tauriInvoke("byos_resolve_conflict", { conflictId, resolution }),
-    disconnectByos: () => tauriInvoke("byos_disconnect"),
+    ),
+    disconnectByos: mutation(() => tauriInvoke("byos_disconnect")),
     importLocalBackup,
     backupPreviewLocal,
     exportNotes,
     exportNotesMarkdown: exportNotes,
     exportLocalBackup,
     getStorageUsage: () => tauriInvoke("storage_get_usage"),
-    clearCache: (clearIncompleteTransfers = false) =>
+    clearCache: mutation((clearIncompleteTransfers = false) =>
       tauriInvoke("storage_clear_cache", { clearIncompleteTransfers }),
+    ),
     exportNotesSnapshot: ({ records, format, fields, public: shared = false }) =>
       tauriInvoke("export_notes_snapshot", { records, format, fields, public: shared }),
     getAppLockConfig: async () =>
@@ -3813,49 +4066,55 @@ interface BackStackEntry {
 
 const backStack: BackStackEntry[] = [];
 let nextBackId = 1;
-let backBridgeBound = false;
+let backBridgeOwners = 0;
 let confirmedBackIntercept: boolean | null = null;
 let backSyncRunning = false;
-let backSyncRequested = false;
+let backRetry: ReturnType<typeof setTimeout> | undefined;
 
-async function syncNativeBackIntercept(): Promise<void> {
-  // Serialize native calls and recheck the live stack if it changed during an invoke.
-  backSyncRequested = true;
+function wantsBackIntercept() {
+  return backBridgeOwners > 0 && backStack.length > 0;
+}
+
+async function syncNativeBackIntercept(attempt = 0): Promise<void> {
   if (backSyncRunning) return;
+  clearTimeout(backRetry);
+  backRetry = undefined;
+  const enabled = wantsBackIntercept();
+  if (confirmedBackIntercept === enabled) return;
   backSyncRunning = true;
-  while (backSyncRequested) {
-    backSyncRequested = false;
-    const shouldIntercept = backStack.length > 0;
-    if (confirmedBackIntercept === shouldIntercept) continue;
-    try {
-      await getClientPort().setBackIntercept(shouldIntercept);
-      confirmedBackIntercept = shouldIntercept;
-    } catch {
-      // The next stack change can retry, even if the desired state is unchanged.
-    }
+  try {
+    await getClientPort().setBackIntercept(enabled);
+    confirmedBackIntercept = enabled;
+  } catch {
+    // The host may have applied a change even if its acknowledgement failed.
+    confirmedBackIntercept = null;
+  } finally {
+    backSyncRunning = false;
   }
-  backSyncRunning = false;
+  // An unbind can race a late enable. Always reconcile the current owner and stack.
+  if (enabled !== wantsBackIntercept()) void syncNativeBackIntercept();
+  else if (confirmedBackIntercept === null && attempt < 3)
+    backRetry = setTimeout(() => void syncNativeBackIntercept(attempt + 1), 50 * 2 ** attempt);
+}
+
+function onNativeBack() {
+  backStack.at(-1)?.handler();
 }
 
 export function bindNativeBackBridge(): () => void {
   if (typeof window === "undefined") return () => {};
-  if (backBridgeBound) {
-    void syncNativeBackIntercept();
-    return () => {};
-  }
-  backBridgeBound = true;
-  const onNativeBack = () => {
-    const top = backStack[backStack.length - 1];
-    if (top) {
-      top.handler();
-    }
-  };
-  window.addEventListener("ps-native-back", onNativeBack);
-  void syncNativeBackIntercept();
-  return () => {
-    window.removeEventListener("ps-native-back", onNativeBack);
-    backBridgeBound = false;
+  if (++backBridgeOwners === 1) {
+    window.addEventListener("ps-native-back", onNativeBack);
     confirmedBackIntercept = null;
+  }
+  void syncNativeBackIntercept();
+  let bound = true;
+  return () => {
+    if (!bound) return;
+    bound = false;
+    if (--backBridgeOwners > 0) return;
+    window.removeEventListener("ps-native-back", onNativeBack);
+    void syncNativeBackIntercept();
   };
 }
 
@@ -3874,11 +4133,11 @@ export function useBackHandler(active: boolean, handler: () => void): void {
       handler: () => handlerRef.current(),
     };
     backStack.push(entry);
-    void syncNativeBackIntercept();
+    if (backBridgeOwners) void syncNativeBackIntercept();
     return () => {
       const idx = backStack.findIndex((item) => item.id === entry.id);
       if (idx >= 0) backStack.splice(idx, 1);
-      void syncNativeBackIntercept();
+      if (backBridgeOwners) void syncNativeBackIntercept();
     };
   }, [active]);
 }

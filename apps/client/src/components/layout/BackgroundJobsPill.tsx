@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { Icon } from "@/components/primitives";
+import { useCallback, useEffect, useState, type Ref } from "react";
 import type { ByosSyncProgress, LibraryOpProgress } from "@/ports/types";
 import type { PrimaryTab } from "./AppShell";
 
@@ -12,6 +11,13 @@ export interface BackgroundJobsPillProps {
   readonly ftsPendingBooks: number;
   readonly byosSyncing: boolean;
   readonly byosProgress: ByosSyncProgress | null;
+  readonly cloudTucked?: boolean;
+  readonly onTuckCloud?: () => void;
+  readonly libraryTucked?: boolean;
+  readonly onTuckLibrary?: () => void;
+  readonly ftsSuppressed?: boolean;
+  readonly inStack?: boolean;
+  readonly viewButtonRef?: Ref<HTMLButtonElement>;
   readonly onGoShelf: () => void;
   readonly onOpenCloudSync: (section?: CloudSyncFocusTarget) => void;
   readonly onCancelLibraryOp: () => void;
@@ -28,7 +34,7 @@ const libraryLabels = {
 };
 
 const actionClass =
-  "ps-ui-label min-h-[40px] min-w-[40px] cursor-pointer rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2.5 text-[13px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)] disabled:opacity-45";
+  "ps-ui-label min-h-[44px] min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2.5 text-[13px] enabled:hover:bg-[var(--bg-whisper)] disabled:cursor-default";
 
 function cloudLabel(phase: ByosSyncProgress["phase"] | undefined) {
   switch (phase) {
@@ -36,6 +42,8 @@ function cloudLabel(phase: ByosSyncProgress["phase"] | undefined) {
       return "正在后台上传原书";
     case "originalsDownload":
       return "正在后台下载原书";
+    case "deleting":
+      return "正在删除云端原书";
     case "auditing":
       return "正在后台检查云端文件";
     case "pruning":
@@ -49,7 +57,8 @@ function cloudLabel(phase: ByosSyncProgress["phase"] | undefined) {
 
 function cloudTargetSection(phase: ByosSyncProgress["phase"] | undefined): CloudSyncFocusTarget {
   if (phase === "auditing" || phase === "pruning") return "storage";
-  if (phase === "originalsUpload" || phase === "originalsDownload") return "books";
+  if (phase === "originalsUpload" || phase === "originalsDownload" || phase === "deleting")
+    return "books";
   return "overview";
 }
 
@@ -65,54 +74,48 @@ function JobCard({
   count,
   completed,
   total,
-  cancelling,
+  viewButtonRef,
   onView,
   onCancel,
-  onCollapse,
-  onHide,
+  onTuck,
 }: {
   label: string;
   title: string | null | undefined;
   count: string;
   completed: number;
   total: number;
-  cancelling?: boolean;
+  viewButtonRef?: Ref<HTMLButtonElement> | undefined;
   onView: () => void;
-  onCancel: (() => void) | undefined;
-  onCollapse: () => void;
-  onHide: () => void;
+  onCancel: (() => void | Promise<void>) | undefined;
+  onTuck: () => void;
 }) {
+  // Cards are keyed by operation. A late reply cannot change the next card.
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelFailed, setCancelFailed] = useState(false);
+  async function cancel() {
+    if (!onCancel || cancelling) return;
+    setCancelling(true);
+    setCancelFailed(false);
+    try {
+      await onCancel();
+    } catch {
+      setCancelFailed(true);
+    } finally {
+      setCancelling(false);
+    }
+  }
+
   return (
     <section aria-label={label} className="px-4 pt-3 pb-2">
-      <div className="flex items-center justify-between gap-2 text-[14px]">
-        <span className="ps-ui-label min-w-0 truncate font-medium text-[var(--ink-primary)]">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 text-[14px]">
+        <span className="ps-ui-label font-medium text-[var(--ink-primary)]">
           {cancelling ? "正在停止…" : label}
         </span>
-        <div className="flex shrink-0 items-center gap-1">
-          {count && (
-            <span className="ps-ui-label ps-tabular text-[12.5px] text-[var(--ink-secondary)]">
-              {count}
-            </span>
-          )}
-          <button
-            type="button"
-            aria-label="收起任务浮窗"
-            title="收起为迷你胶囊"
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
-            onClick={onCollapse}
-          >
-            <Icon name="minimize" size={14} />
-          </button>
-          <button
-            type="button"
-            aria-label="隐藏任务浮窗（后台静默继续）"
-            title="隐藏（后台静默继续）"
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
-            onClick={onHide}
-          >
-            <Icon name="x" size={15} />
-          </button>
-        </div>
+        {count && (
+          <span className="ps-ui-label ps-tabular text-[12.5px] text-[var(--ink-secondary)]">
+            {count}
+          </span>
+        )}
       </div>
       <div className="ps-op-track mt-2">
         <progress
@@ -122,34 +125,58 @@ function JobCard({
           max={total > 0 ? total : undefined}
         />
       </div>
-      <div className="-mx-1 mt-1 flex items-center gap-1">
-        <span className="ps-ui-label min-w-0 flex-1 truncate pl-1 text-[12.5px] text-[var(--ink-secondary)]">
-          {title || "离开此页面后仍会在后台继续"}
-        </span>
-        <button type="button" className={actionClass} onClick={onView}>
+      {title && (
+        <div className="ps-ui-label mt-2 truncate text-[12.5px] text-[var(--ink-secondary)]">
+          {title}
+        </div>
+      )}
+      <div className="-mx-2 mt-1 flex flex-wrap items-center gap-x-1">
+        <button
+          type="button"
+          className={`${actionClass} mr-auto text-[var(--ink-secondary)]`}
+          onClick={onTuck}
+        >
+          收起至后台
+        </button>
+        <button
+          type="button"
+          ref={viewButtonRef}
+          className={`${actionClass} text-[var(--ink-primary)]`}
+          onClick={onView}
+        >
           查看
         </button>
         {onCancel && (
           <button
             type="button"
             disabled={cancelling}
-            className={`${actionClass} text-[var(--accent-vermilion-ink)]!`}
-            onClick={onCancel}
+            className={`${actionClass} text-[var(--accent-vermilion-ink)]`}
+            onClick={cancel}
           >
-            {cancelling ? "停止中" : "取消"}
+            取消
           </button>
         )}
       </div>
+      {cancelFailed && onCancel && <div role="alert">取消失败，请重试</div>}
     </section>
   );
 }
 
-/**
- * Three-state background job capsule:
- * - expanded: full progress card with View / Cancel / Collapse / Hide-to-silent
- * - collapsed: compact corner pill (`↑ 正在上传 · 64% · 展开`)
- * - hidden: completely out of view while the task continues silently in background
- */
+// Older callers keep local dismissal for one operation, across phase changes.
+function useTuck(key: string | null, controlled?: boolean, onTuck?: () => void) {
+  const [local, setLocal] = useState<string | null>(null);
+  useEffect(() => {
+    if (key !== local) setLocal(null);
+  }, [key, local]);
+  return {
+    tucked: controlled ?? (key !== null && key === local),
+    tuck() {
+      if (controlled === undefined) setLocal(key);
+      onTuck?.();
+    },
+  };
+}
+
 export function BackgroundJobsPill({
   activeTab,
   readerOpen,
@@ -157,6 +184,13 @@ export function BackgroundJobsPill({
   ftsPendingBooks,
   byosSyncing,
   byosProgress,
+  cloudTucked,
+  onTuckCloud,
+  libraryTucked,
+  onTuckLibrary,
+  ftsSuppressed,
+  inStack = false,
+  viewButtonRef,
   onGoShelf,
   onOpenCloudSync,
   onCancelLibraryOp,
@@ -169,43 +203,33 @@ export function BackgroundJobsPill({
       return false;
     }
   });
-  const [mode, setMode] = useState<"expanded" | "collapsed" | "hidden">("expanded");
-  const [hiddenJobKey, setHiddenJobKey] = useState<string>("");
-  const [cancellingCloud, setCancellingCloud] = useState(false);
+  const [insideStack, setInsideStack] = useState(false);
+  const attach = useCallback((node: HTMLElement | null) => {
+    if (node) setInsideStack(!!node.closest(".ps-shell-bottom-stack"));
+  }, []);
 
-  const libraryLabel = activeTab !== "shelf" && libraryOp ? libraryLabels[libraryOp.phase] : null;
+  const libraryLabel = libraryOp && libraryLabels[libraryOp.phase];
+  const libraryKey = libraryLabel ? (libraryOp.opId ?? libraryOp.kind) : null;
   const sync = isTerminalPhase(byosProgress?.phase) ? null : byosProgress;
-  const showCloud = byosSyncing || !!sync;
-  const showIndex = !libraryLabel && !showCloud && ftsPendingBooks > 0 && !indexDismissed;
-  const activeJobKey = [
-    libraryLabel ? `lib:${libraryOp?.phase}` : "",
-    showCloud
-      ? `cloud:${(sync as { jobId?: string } | null)?.jobId ?? sync?.phase ?? "active"}`
-      : "",
-  ]
-    .filter(Boolean)
-    .join("|");
-
-  // Reset silent/cancelling state when a brand-new job begins or finishes.
+  const cloudKey = sync?.jobId ?? (byosSyncing && !byosProgress ? "starting" : null);
+  const cloud = useTuck(cloudKey, cloudTucked, onTuckCloud);
+  const library = useTuck(libraryKey, libraryTucked, onTuckLibrary);
+  // Keep the index work immediately following a tucked import quiet, too.
+  const [quietIndex, setQuietIndex] = useState(false);
   useEffect(() => {
-    if (!showCloud) setCancellingCloud(false);
-  }, [showCloud]);
+    if (library.tucked && libraryOp?.kind === "import") setQuietIndex(true);
+    else if (!libraryLabel && !ftsPendingBooks) setQuietIndex(false);
+  }, [library.tucked, libraryOp?.kind, libraryLabel, ftsPendingBooks]);
+  const showLibrary = activeTab !== "shelf" && libraryLabel && !library.tucked;
+  const showCloud = cloudKey !== null && !cloud.tucked;
+  const showIndex =
+    !libraryLabel &&
+    cloudKey === null &&
+    !(ftsSuppressed ?? quietIndex) &&
+    ftsPendingBooks > 0 &&
+    !indexDismissed;
 
-  useEffect(() => {
-    if (!activeJobKey) {
-      setHiddenJobKey("");
-      if (mode === "hidden") setMode("expanded");
-    } else if (hiddenJobKey && hiddenJobKey !== activeJobKey) {
-      setHiddenJobKey("");
-      setMode("expanded");
-    }
-  }, [activeJobKey, hiddenJobKey, mode]);
-
-  if (readerOpen) return null;
-  if (!libraryLabel && !showCloud && !showIndex) return null;
-  if ((libraryLabel || showCloud) && mode === "hidden" && hiddenJobKey === activeJobKey) {
-    return null;
-  }
+  if (readerOpen || (!showLibrary && !showCloud && !showIndex)) return null;
 
   const useBytes = sync && sync.totalBytes > 0;
   const completed = useBytes ? sync.completedBytes : (sync?.completedItems ?? 0);
@@ -216,93 +240,52 @@ export function BackgroundJobsPill({
       : sync && sync.bytesPerSec > 0
         ? `${Math.ceil(sync.bytesPerSec / 1024)} KB/s`
         : "";
-  const cloudCancellable = (sync as { cancellable?: boolean } | null)?.cancellable !== false;
-
-  const hideCurrent = () => {
-    setHiddenJobKey(activeJobKey);
-    setMode("hidden");
-  };
-
-  if ((libraryLabel || showCloud) && mode === "collapsed") {
-    const summaryLabel = showCloud
-      ? `${cloudLabel(sync?.phase)}${cloudCount ? ` · ${cloudCount}` : ""}`
-      : `${libraryLabel} · ${libraryOp?.completed ?? 0}/${libraryOp?.total ?? 0}`;
-    return (
-      <aside
-        aria-label="后台任务胶囊"
-        className="fixed right-4 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+10px)] z-40 flex items-center gap-1 rounded-full border border-[var(--border-control)] bg-[var(--bg-sheet)] py-1 pr-1.5 pl-3.5 text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)] sm:right-6 sm:bottom-6"
-      >
-        <button
-          type="button"
-          className="ps-ui-label flex min-h-[36px] cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-[13px] text-[var(--ink-primary)]"
-          onClick={() => setMode("expanded")}
-        >
-          <span className="size-2 rounded-full bg-[var(--accent-vermilion)]" aria-hidden="true" />
-          <span className="max-w-[200px] truncate ps-tabular">{summaryLabel}</span>
-          <span className="text-[12px] text-[var(--ink-secondary)]">展开</span>
-        </button>
-        <button
-          type="button"
-          aria-label="隐藏任务胶囊（后台静默继续）"
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
-          onClick={hideCurrent}
-        >
-          <Icon name="x" size={14} />
-        </button>
-      </aside>
-    );
-  }
 
   return (
     <aside
+      ref={inStack ? undefined : attach}
       aria-label="后台任务"
-      className="fixed inset-x-4 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+10px)] z-40 divide-y divide-[var(--border-hair)] rounded-2xl border border-[var(--border-hair)] bg-[var(--bg-sheet)] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)] sm:right-6 sm:bottom-6 sm:left-auto sm:w-[368px]"
+      className={`pointer-events-auto min-w-0 shrink-0 divide-y divide-[var(--border-hair)] rounded-2xl border border-[var(--border-hair)] bg-[var(--bg-sheet)] text-[var(--ink-primary)] shadow-[var(--ps-shadow-float)] ${
+        inStack || insideStack
+          ? "w-full max-w-[368px] self-center sm:self-end"
+          : "fixed inset-x-4 bottom-[calc(var(--ps-bottom-nav-h)+var(--ps-safe-bottom)+10px)] z-40 sm:right-6 sm:bottom-6 sm:left-auto sm:w-[368px]"
+      }`}
     >
-      {libraryLabel && libraryOp && (
+      {showLibrary && libraryOp && (
         <JobCard
+          key={`library:${libraryKey}`}
           label={libraryLabel}
           title={libraryOp.currentTitle}
-          count={`${libraryOp.completed} / ${libraryOp.total}`}
+          count={libraryOp.total > 0 ? `${libraryOp.completed} / ${libraryOp.total}` : ""}
           completed={libraryOp.completed}
           total={libraryOp.total}
           onView={onGoShelf}
           onCancel={libraryOp.cancellable ? onCancelLibraryOp : undefined}
-          onCollapse={() => setMode("collapsed")}
-          onHide={hideCurrent}
+          onTuck={library.tuck}
         />
       )}
       {showCloud && (
         <JobCard
-          label={cloudLabel(sync?.phase)}
+          key={`cloud:${cloudKey}`}
+          label={sync?.queued ? "正在排队" : cloudLabel(sync?.phase)}
           title={sync?.bookTitle || sync?.message}
           count={cloudCount}
           completed={completed}
           total={total}
-          cancelling={cancellingCloud}
+          viewButtonRef={viewButtonRef}
           onView={() => onOpenCloudSync(cloudTargetSection(sync?.phase))}
-          onCancel={
-            cloudCancellable
-              ? () => {
-                  if (cancellingCloud) return;
-                  setCancellingCloud(true);
-                  void Promise.resolve(onCancelByosSync()).finally(() => {
-                    // Keep cancelling indicator briefly until terminal event clears showCloud.
-                    window.setTimeout(() => setCancellingCloud(false), 1800);
-                  });
-                }
-              : undefined
-          }
-          onCollapse={() => setMode("collapsed")}
-          onHide={hideCurrent}
+          onCancel={sync?.cancellable ? onCancelByosSync : undefined}
+          onTuck={cloud.tuck}
         />
       )}
       {showIndex && (
-        <div className="flex items-center gap-1 pr-1 pl-4 text-[13px] text-[var(--ink-secondary)]">
-          <span className="flex-1 py-2.5">正在后台为 {ftsPendingBooks} 本新书建立全文索引</span>
+        <div className="ps-ui-label flex items-center gap-1 pr-1 pl-4 text-[13px] text-[var(--ink-secondary)]">
+          <span className="min-w-0 flex-1 py-2.5">
+            正在后台为 {ftsPendingBooks} 本新书建立全文索引
+          </span>
           <button
             type="button"
-            aria-label="隐藏索引进度"
-            className={`${actionClass} grid place-items-center`}
+            className={`${actionClass} shrink-0`}
             onClick={() => {
               setIndexDismissed(true);
               try {
@@ -312,7 +295,7 @@ export function BackgroundJobsPill({
               }
             }}
           >
-            <Icon name="x" size={16} />
+            收起至后台
           </button>
         </div>
       )}

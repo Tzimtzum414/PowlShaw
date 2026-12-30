@@ -18,6 +18,7 @@
 
 :root {
   --ps-shell-sticky-top: var(--ps-safe-top);
+  --ps-segment-shadow: 0 1px 2px color-mix(in oklab, black 10%, transparent);
 }
 
 @media (min-width: 1024px) {
@@ -28,6 +29,7 @@
 
 html {
   scrollbar-gutter: stable;
+  scrollbar-gutter: stable both-edges;
   background-color: var(--bg-page);
   color: var(--ink-primary);
   color-scheme: light;
@@ -169,6 +171,13 @@ button,
 :root[data-theme="dark"],
 :root:has(> head > meta[name="color-scheme"][content="dark"]) {
   color-scheme: dark;
+  --ps-segment-shadow: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ps-segment-shadow: none;
+  }
 }
 
 /* Native controls retain their semantics while receiving the same editorial ink. */
@@ -426,11 +435,6 @@ button.ps-ui-label[aria-pressed],
   border-radius: var(--ps-radius-control);
 }
 
-.ps-visibility-group [aria-pressed="true"] {
-  border-bottom: 2px solid var(--accent-vermilion);
-  box-shadow: none;
-}
-
 /* Reader overlays also appear outside the shared dialog and drawer primitives. */
 :root :is(.ps-editorial-popover, .ps-passage, .ps-work-message),
 :root :is(.reader-paragraph, .ps-work-bottom),
@@ -478,6 +482,107 @@ button.ps-ui-label[aria-pressed],
   background-color: var(--ps-surface-nav);
   -webkit-backdrop-filter: var(--ps-nav-filter, none);
   backdrop-filter: var(--ps-nav-filter, none);
+}
+
+/* Toast, background jobs and shelf report share one scrollport above the navigation. */
+.ps-shell-bottom-stack {
+  --ps-stack-bottom: calc(
+    max(var(--ps-overlay-bottom), var(--ps-bottom-nav-h) + var(--ps-safe-bottom)) + 10px
+  );
+  position: fixed;
+  z-index: 40;
+  bottom: var(--ps-stack-bottom);
+  left: calc(var(--ps-safe-left) + 16px);
+  right: calc(var(--ps-safe-right) + 16px);
+  margin-inline: auto;
+  max-width: 460px;
+  max-height: max(
+    0px,
+    100dvh - max(var(--ps-overlay-top), var(--ps-shell-sticky-top)) - var(--ps-stack-bottom) - 8px
+  );
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: none;
+}
+
+.ps-shell-bottom-stack > * {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+}
+
+.ps-shell-bottom-stack > :empty {
+  display: none;
+}
+
+/* A primed toast viewport still contains its two live regions between messages. */
+.ps-shell-bottom-stack > [data-toast-slot]:not(:has([data-toast-id])) {
+  position: absolute;
+}
+
+.ps-shell-bottom-stack > aside {
+  max-width: 368px;
+}
+
+.ps-shell-bottom-stack > aside,
+.ps-shell-bottom-stack > [data-shelf-slot] > *,
+.ps-shell-bottom-stack [data-toast-id] {
+  pointer-events: auto;
+}
+
+@media (min-width: 640px) {
+  .ps-shell-bottom-stack {
+    --ps-stack-bottom: calc(var(--ps-overlay-bottom) + 24px);
+    left: calc(var(--ps-safe-left) + 76px + 16px);
+    margin-right: 0;
+    align-items: flex-end;
+  }
+}
+
+@media (min-width: 1024px) {
+  .ps-shell-bottom-stack {
+    left: calc(var(--ps-safe-left) + 216px + 16px);
+  }
+}
+
+/* The icon's other corner holds the unread dot. Only the outer halo pulses. */
+.ps-sync-ring {
+  position: absolute;
+  inset-block-start: -2px;
+  inset-inline-start: -9px;
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--ink-primary);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .ps-sync-ring::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border: 1px solid var(--ink-primary);
+    border-radius: inherit;
+    opacity: 0;
+    animation: ps-sync-halo 1.8s ease-out 2;
+  }
+}
+
+@keyframes ps-sync-halo {
+  from {
+    transform: scale(1);
+    opacity: 0.5;
+  }
+  to {
+    transform: scale(1.5);
+    opacity: 0;
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -918,9 +1023,6 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 @media (hover: hover) and (pointer: fine) {
   .ps-book-tile:hover .ps-book-cover {
     transform: translateY(-2.5px);
-    box-shadow:
-      0 2px 4px color-mix(in oklab, var(--ink-primary) 15%, transparent),
-      0 10px 22px -8px color-mix(in oklab, var(--ink-primary) 24%, transparent);
   }
 }
 
@@ -1285,6 +1387,11 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   padding-inline: 12px;
 }
 
+.ps-bracket-btn--lobby {
+  padding-inline: 16px;
+  letter-spacing: 0.04em;
+}
+
 .ps-bracket-btn--row {
   justify-content: flex-start;
   text-align: left;
@@ -1436,7 +1543,7 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .ps-pressable:not(.ps-library-entry):not(.ps-salon-entry):active,
+  .ps-pressable:not(.ps-library-entry):not(.ps-salon-entry):not(.ps-choice):active,
   .ps-arictia-btn:active {
     transform: scale(0.985);
   }
@@ -1445,24 +1552,181 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
   }
 }
 
-/* Share the radios' grid so the highlight follows their width on resize.
-   Keep the track fixed and move only the ink inside it. */
-.ps-segment-thumb {
-  position: absolute;
-  inset: 0;
+/* A moving sheet spans one full grid cell. Local choices keep their own
+   wrapping or scrolling layout and paint the sheet on the selected button. */
+.ps-segment {
+  position: relative;
+  isolation: isolate;
   display: grid;
-  grid-template-columns: inherit;
-  border-radius: inherit;
+  grid-template-rows: auto;
+  grid-template-columns: repeat(var(--ps-segment-count), minmax(44px, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(44px, 1fr);
+  padding: 0;
+  gap: 0;
+  border: 0;
+  border-radius: var(--ps-radius-control);
+  background: var(--bg-whisper);
+}
+
+.ps-segment[data-local] {
+  display: flex;
+  gap: revert-layer;
+}
+
+/* Stack the excerpt swatch and its label even in a 44px column. */
+.ps-segment.grid-cols-4 > .ps-choice:has(> [aria-hidden="true"]) {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ps-segment > .ps-segment-thumb {
+  position: absolute;
+  grid-area: 1 / 1 / 2 / 2;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  transform: translate3d(calc(var(--ps-segment-index) * 100%), 0, 0);
+}
+
+.ps-segment:is(:dir(rtl), [dir="rtl"]) > .ps-segment-thumb {
+  transform: translate3d(calc(var(--ps-segment-index) * -100%), 0, 0);
+}
+
+@layer components {
+  .ps-choice,
+  .reader-choice,
+  .reader-scope {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding-inline: 4px;
+    font: 500 13px/1.4 var(--font-ui);
+    cursor: pointer;
+  }
+
+  .ps-choice:disabled {
+    cursor: default;
+  }
+}
+
+/* The reader's direct buttons have no shared thumb. They use the local sheet. */
+.ps-choice,
+.reader-choice,
+.reader-scope {
+  position: relative;
+  z-index: 1;
+  min-height: 44px;
+  min-width: 44px;
+  border: 0;
+  border-radius: var(--ps-radius-control);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-weight: 500;
+  transition: none;
+}
+
+.ps-segment > .ps-choice:disabled,
+.ps-choice[data-local]:disabled {
+  opacity: 1;
+}
+
+.ps-segment > .ps-segment-thumb::before,
+:is(.ps-choice, .reader-choice, .reader-scope)::before,
+:is(.ps-choice, .reader-choice, .reader-scope)::after {
+  position: absolute;
+  inset: var(--ps-choice-inset, 3px);
+  box-sizing: border-box;
+  border-radius: 6px;
   pointer-events: none;
 }
 
-.ps-segment-thumb::before {
+.ps-segment > .ps-segment-thumb::before {
   content: "";
-  grid-column: 1;
-  transform: translate3d(calc(var(--ps-segment-index) * 100%), 0, 0);
+}
+
+.ps-segment > .ps-segment-thumb::before,
+:where(.ps-segment[data-local]) > .ps-choice::before,
+.ps-choice[data-local]::before,
+.reader-choice::before,
+.reader-scope::before {
   background: var(--bg-sheet);
-  border-radius: 1px;
-  border-bottom: 2px solid var(--accent-vermilion);
+  box-shadow: var(--ps-segment-shadow);
+}
+
+/* Only the sheet moves. A stationary rim never crosses other labels. */
+.ps-choice:is([aria-checked="true"], [aria-pressed="true"]),
+:is(.reader-choice, .reader-scope)[aria-pressed="true"] {
+  color: var(--ink-primary);
+
+  &::before {
+    content: "";
+    z-index: -1;
+    border: 1px solid var(--border-control);
+    @media (forced-colors: active) {
+      background: transparent;
+      box-shadow: none;
+      border: 2px solid Highlight;
+    }
+  }
+}
+
+.ps-choice:focus-visible,
+.reader-choice:focus-visible,
+.reader-scope:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: -2px;
+  @media (forced-colors: active) {
+    outline: 2px dashed ButtonText;
+  }
+}
+
+:is(.ps-choice, .reader-choice, .reader-scope)::after {
+  content: "";
+  border: 1px solid var(--ink-primary);
+  opacity: 0;
+}
+
+:is(.ps-choice, .reader-choice, .reader-scope):enabled:active::after {
+  opacity: 0.8;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.ps-choice, .reader-choice, .reader-scope):enabled:hover {
+    color: var(--ink-primary);
+  }
+}
+
+/* Three 44px targets leave 40px for the longest masthead label. */
+.ps-segment--masthead {
+  --ps-choice-inset: 1px;
+  overflow: visible;
+}
+
+.ps-segment--masthead > .ps-choice {
+  padding-inline: 0;
+}
+
+.ps-segment--masthead > .ps-choice:focus-visible {
+  outline-offset: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .ps-segment > .ps-segment-thumb {
+    transition: transform 180ms var(--ease-editorial);
+  }
+
+  :is(.ps-choice, .reader-choice, .reader-scope)::after {
+    transition: opacity 100ms ease-out;
+  }
+}
+
+@media (forced-colors: active) {
+  .ps-segment > .ps-segment-thumb,
+  :is(.ps-choice, .reader-choice, .reader-scope)::after {
+    display: none;
+  }
 }
 
 .ps-progress-thread {
@@ -1524,10 +1788,6 @@ dialog.ps-dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .ps-segment-thumb::before {
-    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
   .ps-progress-thread::before {
     width: 50%;
     animation: ps-thread-travel 1.2s ease-in-out infinite;

@@ -250,25 +250,30 @@ export function LocalFontPicker({
                 </div>
               </div>
               {trial.weights.length > 1 && (
-                <div
-                  className="flex flex-wrap items-center gap-1.5"
-                  role="group"
-                  aria-label="选择字重"
-                >
-                  <span className="ps-ui-label mr-1 text-[12px] text-[var(--ink-secondary)]">
+                <div className="min-w-0 space-y-1.5">
+                  <span className="ps-ui-label block text-[12px] text-[var(--ink-secondary)]">
                     字重
                   </span>
-                  {trial.weights.map((w) => (
-                    <button
-                      key={w}
-                      type="button"
-                      aria-pressed={trialWeight === w}
-                      className="reader-action reader-choice min-h-[36px] px-2.5 text-[12px]"
-                      onClick={() => setTrialWeight(w)}
-                    >
-                      {weightName(w)} {w}
-                    </button>
-                  ))}
+                  <div
+                    className="ps-segment"
+                    data-local
+                    role="group"
+                    aria-label="选择字重"
+                    style={{ display: "flex", flexWrap: "wrap", gap: 6 }}
+                  >
+                    {trial.weights.map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        aria-pressed={trialWeight === w}
+                        className="ps-choice min-h-[44px] min-w-[44px] text-[12px] whitespace-nowrap"
+                        style={{ flex: "1 0 max-content", paddingInline: 6 }}
+                        onClick={() => setTrialWeight(w)}
+                      >
+                        {weightName(w)} {w}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
               <button

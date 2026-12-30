@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Icon, TopProgressThread, WarmDialog } from "@/components/primitives";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icon, SegmentTrack, TopProgressThread, WarmDialog } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { SalonPostItem } from "@/ports/types";
 import {
@@ -50,9 +50,6 @@ type SalonProps = {
   error: string;
   searchQuery: string;
 };
-const salonTab =
-  "ps-ui-label ps-focus-inset min-h-11 min-w-11 shrink-0 cursor-pointer border-b-2 border-transparent bg-transparent px-1.5 whitespace-nowrap text-[var(--ink-secondary)] aria-pressed:border-[var(--zone-salon-accent)] aria-pressed:text-[var(--zone-salon-ink)]";
-
 const salonSelect = "appearance-none hover:bg-[var(--bg-whisper)]";
 
 function describeSalonFailure(message: string) {
@@ -99,31 +96,35 @@ export function SalonView({
     // A completed empty response also supersedes this category's old snapshot.
     if (!showSnapshot) cachedRowsByKind.current[kind] = liveRows ?? [];
   }, [kind, liveRows, showSnapshot]);
-  const rows = (showSnapshot ? cachedRowsByKind.current[kind] : liveRows) ?? [];
-  const posts = rows.filter(
-    (post) => post.kind === kind && !deniedSalonSource(post, view.isDeniedWork),
-  );
+  const rows = showSnapshot ? cachedRowsByKind.current[kind] : liveRows;
+  const matching = useMemo(() => rows?.filter((post) => post.kind === kind) ?? [], [rows, kind]);
+  // The permission check may change without a new function or page reference.
+  // Reuse the filtered page only while every source is still available.
+  const denied = (post: SalonPostItem) => deniedSalonSource(post, view.isDeniedWork);
+  const posts = matching.some(denied) ? matching.filter((post) => !denied(post)) : matching;
   const showMonths = kind === "note";
-  const months = [
-    ...new Set(
-      [month, ...posts.map((post) => post.publishedMonth)].filter(
-        (value): value is string => !!value,
-      ),
-    ),
-  ]
-    .sort()
-    .reverse();
+  const months = useMemo(() => {
+    if (!showMonths) return [];
+    const values = [month, ...posts.map((post) => post.publishedMonth)];
+    return [...new Set(values.filter((value): value is string => !!value))].sort().reverse();
+  }, [showMonths, month, posts]);
   const showTypes = kind === "folio";
   const search = searchQuery.trim().toLowerCase();
-  const searched = search
-    ? posts.filter((post) =>
-        [post.title, post.body, post.summary, post.authorName, post.sourceWork?.title]
-          .filter(Boolean)
-          .some((value) => value!.toLowerCase().includes(search)),
-      )
-    : posts;
-  const visible =
-    showTypes && scope ? searched.filter((post) => folioType(post) === scope) : searched;
+  const searched = useMemo(
+    () =>
+      search
+        ? posts.filter((post) =>
+            [post.title, post.body, post.summary, post.authorName, post.sourceWork?.title].some(
+              (value) => value?.toLowerCase().includes(search),
+            ),
+          )
+        : posts,
+    [posts, search],
+  );
+  const visible = useMemo(
+    () => (showTypes && scope ? searched.filter((post) => folioType(post) === scope) : searched),
+    [showTypes, scope, searched],
+  );
   const summary = posts.find((post) => post.id === active?.id && post.kind === active.kind);
   // App prunes affected rows synchronously on D94. Don't retain an opening snapshot.
   const removed = !!active?.fromList && !summary;
@@ -208,11 +209,17 @@ export function SalonView({
       <TopProgressThread active={loading} />
       <div className="ps-salon-toolbar">
         <div className="flex flex-wrap items-center justify-between gap-x-2">
-          <div role="group" aria-label="展厅分类" className="ps-salon-sections">
+          <div
+            role="group"
+            aria-label="展厅分类"
+            className="ps-segment ps-salon-sections flex-wrap"
+            data-local
+          >
             {sections.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
+                className="ps-choice"
                 aria-pressed={kind === key}
                 onClick={() => onKind(key)}
               >
@@ -294,7 +301,7 @@ export function SalonView({
           <button
             type="button"
             disabled={loading}
-            className={control + " rounded-[5px]!"}
+            className={control + " ps-space-control"}
             onClick={() => onKind(kind)}
           >
             重试
@@ -317,7 +324,6 @@ export function SalonView({
               {...actions}
               like={likeFor(post.id, post)}
               sort={sort}
-              onMedia={(item) => setMedia({ item, owner: { id: post.id, kind, fromList: true } })}
               onOpen={() => onActive({ id: post.id, kind, fromList: true })}
             />
           ))}
@@ -434,11 +440,7 @@ function SalonComposer({
           disabled={pending}
           className="ps-ui-label m-0 grid min-w-0 gap-4 border-0 p-0 text-[13px]"
         >
-          <div
-            role="group"
-            aria-label="发布到"
-            className="grid grid-cols-2 border-b border-[var(--border-hair)]"
-          >
+          <SegmentTrack role="group" aria-label="发布到" count={2} index={thread ? 1 : 0}>
             {(
               [
                 ["note", "随笔"],
@@ -449,13 +451,13 @@ function SalonComposer({
                 key={key}
                 type="button"
                 aria-pressed={channel === key}
-                className={salonTab}
+                className="ps-choice"
                 onClick={() => setChannel(key)}
               >
                 {label}
               </button>
             ))}
-          </div>
+          </SegmentTrack>
           <label>
             {thread ? "标题（必填）" : "标题（选填）"}
             <input

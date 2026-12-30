@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.res.Configuration
 import android.database.Cursor
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -46,6 +47,7 @@ import androidx.core.view.*
 import androidx.lifecycle.Lifecycle
 import app.tauri.annotation.*
 import app.tauri.plugin.*
+import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
 import java.lang.ref.WeakReference
@@ -57,6 +59,9 @@ import java.util.ArrayDeque
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -110,6 +115,135 @@ class ClearShareCacheArgs {
 
 internal fun safeTop(statusVisible: Boolean, status: Int, cutout: Int, caption: Int): Int =
     maxOf(if (statusVisible) status else 0, cutout, caption)
+
+// The deadline covers both queueing and provider I/O. A provider may ignore
+// cancellation, so the timer must be independent of the two open workers.
+internal class SafDescriptorQueue(
+    private val workers: ThreadPoolExecutor,
+    private val deadlines: ScheduledExecutorService,
+    private val timeoutMs: Long = 15_000L,
+) {
+    fun <T : Closeable> submit(
+        open: () -> T,
+        cancel: () -> Unit,
+        detach: (T) -> Int,
+        closeFd: (Int) -> Unit,
+        resolve: (Int) -> Unit,
+        reject: () -> Unit,
+    ) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        fun remainingNanos() = deadline - System.nanoTime()
+        val settled = AtomicBoolean()
+        lateinit var alarm: ScheduledFuture<*>
+        val task = Runnable {
+            var claimed = false
+            var fd = -1
+            try {
+                if (settled.get()) return@Runnable
+                check(remainingNanos() > 0)
+                open().use {
+                    // A late reply stays owned by use, even if the timer is delayed.
+                    check(remainingNanos() > 0)
+                    if (!settled.compareAndSet(false, true)) return@Runnable
+                    claimed = true
+                    fd = detach(it)
+                }
+                resolve(fd)
+            } catch (_: Exception) {
+                // After detach we own the raw descriptor until resolve succeeds.
+                if (fd >= 0) runCatching { closeFd(fd) }
+                if (claimed || settled.compareAndSet(false, true)) reject()
+            } finally {
+                alarm.cancel(false)
+            }
+        }
+        alarm = deadlines.schedule({
+            if (settled.compareAndSet(false, true)) {
+                val queued = workers.remove(task)
+                try {
+                    reject()
+                } finally {
+                    if (!queued) cancel()
+                }
+            }
+        }, remainingNanos(), TimeUnit.NANOSECONDS)
+        try {
+            workers.execute(task)
+            // The submitting thread could have paused between scheduling and enqueueing.
+            if (settled.get()) workers.remove(task)
+        } catch (_: RejectedExecutionException) {
+            alarm.cancel(false)
+            if (settled.compareAndSet(false, true)) reject()
+        }
+    }
+}
+
+internal data class InsetSnapshot(val values: List<Int>, val density: Float, val scale: Float)
+
+// Main thread only. Each posted frame owns its latest complete snapshot, even
+// when a burst returns to the previously delivered geometry before the flush.
+internal class InsetFrames(
+    private val post: (Runnable) -> Unit,
+    private val cancel: (Runnable) -> Unit,
+    private val refresh: (InsetSnapshot) -> InsetSnapshot?,
+    private val deliver: (InsetSnapshot, (Boolean) -> Unit) -> Unit,
+) {
+    private var generation = 0L
+    private var lastAttempt: InsetSnapshot? = null
+    private var delivered: InsetSnapshot? = null
+    private var pending: Frame? = null
+
+    private inner class Frame(var latest: InsetSnapshot) : Runnable {
+        override fun run() {
+            if (pending !== this) return
+            pending = null
+            // Pixels may have returned to the previous tuple while the scale changed.
+            val current = refresh(latest) ?: return invalidate()
+            if (current != delivered) send(current)
+        }
+    }
+
+    fun invalidate() {
+        generation++
+        pending?.let { cancel(it) }
+        pending = null
+        lastAttempt = null
+        delivered = null
+    }
+
+    fun scaleChanged(density: Float, scale: Float): Boolean =
+        lastAttempt?.let { it.density != density || it.scale != scale } ?: false
+
+    fun submit(snapshot: InsetSnapshot) {
+        if (scaleChanged(snapshot.density, snapshot.scale)) invalidate()
+        val frame = pending
+        when {
+            frame != null -> frame.latest = snapshot
+            lastAttempt == null -> send(snapshot)
+            snapshot != delivered -> enqueue(snapshot)
+        }
+    }
+
+    private fun enqueue(snapshot: InsetSnapshot) {
+        val next = Frame(snapshot)
+        pending = next
+        post(next)
+    }
+
+    private fun send(snapshot: InsetSnapshot) {
+        // A navigation or a newer evaluation supersedes this acknowledgement,
+        // even if both documents have the same WebView and identical pixels.
+        val request = ++generation
+        lastAttempt = snapshot
+        delivered = null
+        deliver(snapshot) { applied ->
+            if (request == generation) {
+                if (applied) delivered = snapshot
+                else if (pending == null) enqueue(snapshot)
+            }
+        }
+    }
+}
 
 @InvokeArg
 class ChromeArgs {
@@ -256,6 +390,14 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
     companion object {
         private val mainHandler = Handler(Looper.getMainLooper())
         private val pickerExecutor = Executors.newSingleThreadExecutor()
+        // Slow SAF providers must not occupy the UI, scan or delete threads.
+        private val descriptorExecutor = ThreadPoolExecutor(
+            2, 2, 30L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(64),
+        ).apply { allowCoreThreadTimeOut(true) }
+        private val descriptors = SafDescriptorQueue(
+            descriptorExecutor,
+            ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true },
+        )
         private const val DELETE_TIMEOUT_MS = 30_000L
         // A blocked provider can occupy at most one delete worker and cannot stall folder scans.
         private val deleteExecutor = ThreadPoolExecutor(
@@ -568,6 +710,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         val web = view ?: return
         if (!web.isAttachedToWindow || web.rootView !== activity.window.decorView) return
         lastChrome?.let { applyChrome(activity, it, rebind = true) }
+        publishRootInsets(web, replay = true)
         // Pause/detach clears ActionMode ownership. Ask the active document
         // to re-evaluate focus instead of reinstating a stale editor flag.
         web.evaluateJavascript("window.dispatchEvent(new Event('ps-reader-rebind'))", null)
@@ -578,25 +721,45 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             v.post { if (view === v) activeHost()?.let(::restoreReader) }
         }
         override fun onViewDetachedFromWindow(v: View) {
-            if (webRef.get() === v) resetSelection()
+            if (webRef.get() === v) {
+                insetFrames.invalidate()
+                resetSelection()
+            }
         }
     }
 
     private val webLocation = IntArray(2)
+    private val insetFrames = InsetFrames(
+        post = { view?.postOnAnimation(it) },
+        cancel = { webRef.get()?.removeCallbacks(it) },
+        refresh = ::refreshInsets,
+        deliver = ::deliverInsets,
+    )
+
+    @Suppress("DEPRECATION")
+    private fun scaleChanged(web: WebView) =
+        insetFrames.scaleChanged(web.resources.displayMetrics.density, web.scale)
+
     private val insetLayoutListener =
         View.OnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (view === v && v.display?.rotation != rotation) {
+            val web = view ?: return@OnLayoutChangeListener
+            if (web !== v) return@OnLayoutChangeListener
+            val rotated = v.display?.rotation != rotation
+            if (rotated) {
                 rotation = v.display?.rotation
                 activeHost()?.let { host ->
                     lastChrome?.let { applyChrome(host, it, rebind = true) }
                 }
             }
-            if ((top != oldTop || bottom != oldBottom) && view === v) {
-                ViewCompat.getRootWindowInsets(v)?.let(::publish)
+            if (rotated || scaleChanged(web)) {
+                publishRootInsets(web, replay = true)
+            } else if (top != oldTop || bottom != oldBottom) {
+                publishRootInsets(web)
             }
         }
 
     private fun detachView() {
+        insetFrames.invalidate()
         resetSelection()
         hostRef.get()?.window?.peekDecorView()?.viewTreeObserver
             ?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(awaitWebView)
@@ -653,24 +816,39 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             rotation = webView.display?.rotation
             webView.addOnLayoutChangeListener(insetLayoutListener)
             ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
-                if (view === webView) publish(insets)
+                if (view === webView) insetFrames.submit(insetSnapshot(webView, insets))
                 insets
             }
             ViewCompat.setWindowInsetsAnimationCallback(webView, object :
                 WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
                 override fun onProgress(insets: WindowInsetsCompat,
                     runningAnimations: MutableList<WindowInsetsAnimationCompat>): WindowInsetsCompat {
-                    if (view === webView) publish(insets)
+                    if (view === webView) insetFrames.submit(insetSnapshot(webView, insets))
                     return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                    // The last progress callback can be intermediate on cancellation.
+                    if (view === webView) publishRootInsets(webView)
                 }
             })
         }
-        ViewCompat.requestApplyInsets(webView)
+        publishRootInsets(webView, replay = true)
         dispatchPendingOAuth()
     }
 
     override fun onWebViewHistoryChanged(webView: WebView) {
-        webView.post { bindView(webView) }
+        // Retire the old document's frame before the posted bind can run.
+        if (webRef.get() === webView) insetFrames.invalidate()
+        webView.post {
+            // The host may already have attached a replacement while this was queued.
+            if (view == null || view === webView) bindView(webView)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        val web = view ?: return insetFrames.invalidate()
+        publishRootInsets(web, replay = true)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -715,8 +893,26 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }
     }
 
-    private fun publish(i: WindowInsetsCompat) {
-        val web = view ?: return
+    private fun publishRootInsets(web: WebView, replay: Boolean = false) {
+        if (replay) insetFrames.invalidate()
+        // Never flush intermediate animation geometry while awaiting a missing root.
+        val snapshot = rootSnapshot(web, replay) ?: return insetFrames.invalidate()
+        insetFrames.submit(snapshot)
+    }
+
+    private fun rootSnapshot(web: WebView, replay: Boolean): InsetSnapshot? {
+        val root = ViewCompat.getRootWindowInsets(web)
+        if (replay || root == null) ViewCompat.requestApplyInsets(web)
+        return root?.let { insetSnapshot(web, it) }
+    }
+
+    private fun refreshInsets(latest: InsetSnapshot): InsetSnapshot? {
+        val web = view ?: return null
+        return if (scaleChanged(web)) rootSnapshot(web, replay = true) else latest
+    }
+
+    @Suppress("DEPRECATION")
+    private fun insetSnapshot(web: WebView, i: WindowInsetsCompat): InsetSnapshot {
         val bars = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
         val stable = i.getInsetsIgnoringVisibility(bars)
         val live = i.getInsets(bars)
@@ -737,11 +933,23 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             i.getInsets(WindowInsetsCompat.Type.captionBar()).top)
         val values = listOf(top,stable.right,stable.bottom,stable.left,
             live.top,live.right,live.bottom,live.left,imeBottom,gestures.left,gestures.right)
+        return InsetSnapshot(values, web.resources.displayMetrics.density, web.scale)
+    }
+
+    private fun deliverInsets(snapshot: InsetSnapshot, acknowledge: (Boolean) -> Unit) {
+        val web = view ?: return insetFrames.invalidate()
+        val values = snapshot.values
         val names = "native-safe-top native-safe-right native-safe-bottom native-safe-left " +
             "live-top live-right live-bottom live-left ime-bottom gesture-left gesture-right"
-        web.evaluateJavascript("(()=>{const s=document.documentElement?.style;if(!s)return;" +
+        web.evaluateJavascript("(()=>{const s=document.documentElement?.style;if(!s)return 'defer';" +
             "'$names'.split(' ').forEach((n,i)=>s.setProperty('--ps-'+n," +
-            "$values[i]/window.devicePixelRatio+'px'))})()", null)
+            "$values[i]/window.devicePixelRatio+'px'));return 'ok'})()") { result ->
+            if (view !== web) return@evaluateJavascript
+            when (result) {
+                "\"ok\"" -> acknowledge(true)
+                "\"defer\"" -> acknowledge(false)
+            }
+        }
     }
 
     @Command
@@ -1068,7 +1276,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                         volumeBlocked = it
                         (activity as? MainActivity)?.setVolumeTurn(view, blocked = it)
                     }
-                    view?.let { ViewCompat.getRootWindowInsets(it)?.let(::publish) }
+                    view?.let { publishRootInsets(it) }
                 }
                 invoke.resolve()
             } catch (_: Exception) { invoke.reject("Chrome unavailable") }
@@ -1292,8 +1500,16 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             val args = invoke.parseArgs(VaultArgs::class.java)
             val uri = android.net.Uri.parse(args.key)
             require(uri.scheme == "content" && args.op == "r")
-            val fd = requireNotNull(appContext.contentResolver.openFileDescriptor(uri, "r"))
-            invoke.resolve(JSObject().apply { put("fd", fd.detachFd()) })
+            val resolver = appContext.contentResolver
+            val signal = CancellationSignal()
+            descriptors.submit(
+                open = { requireNotNull(resolver.openFileDescriptor(uri, "r", signal)) },
+                cancel = signal::cancel,
+                detach = ParcelFileDescriptor::detachFd,
+                closeFd = { ParcelFileDescriptor.adoptFd(it).close() },
+                resolve = { invoke.resolve(JSObject().put("fd", it)) },
+                reject = { invoke.reject("File access failed") },
+            )
         } catch (_: Exception) { invoke.reject("File access failed") }
     }
 

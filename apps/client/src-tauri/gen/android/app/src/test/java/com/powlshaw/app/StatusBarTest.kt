@@ -1,5 +1,13 @@
 package com.powlshaw.app
 
+import java.io.Closeable
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -13,6 +21,325 @@ class StatusBarTest {
         assertEquals(36, safeTop(false, 72, 36, 0))
         assertEquals(0, safeTop(false, 72, 0, 0))
         assertEquals(48, safeTop(true, 24, 0, 48))
+    }
+}
+
+class InsetFramesTest {
+    private val queued = mutableListOf<Runnable>()
+    private val delivered = mutableListOf<InsetSnapshot>()
+    private var refreshFrame: (InsetSnapshot) -> InsetSnapshot? = { it }
+    private var acknowledge: ((Boolean) -> Unit) -> Unit = { it(true) }
+    private val frames = InsetFrames(
+        post = { queued.add(it) },
+        cancel = { assertTrue(queued.remove(it)) },
+        refresh = { refreshFrame(it) },
+        deliver = { snapshot, callback ->
+            delivered.add(snapshot)
+            acknowledge(callback)
+        },
+    )
+
+    private fun snapshot(top: Int) = InsetSnapshot(
+        listOf(top, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), density = 2f, scale = 2f,
+    )
+
+    private fun flush() {
+        assertEquals(1, queued.size)
+        queued.removeAt(0).run()
+    }
+
+    @Test
+    fun deliversFirstImmediatelyAndCoalescesRepeatedFrames() {
+        frames.submit(snapshot(72))
+        assertEquals(listOf(snapshot(72)), delivered)
+        frames.submit(snapshot(72))
+        assertTrue(queued.isEmpty())
+
+        for (top in listOf(72, 36, 36)) frames.submit(snapshot(top))
+        assertEquals(1, delivered.size)
+        flush()
+        frames.submit(snapshot(36))
+        assertTrue(queued.isEmpty())
+        assertEquals(listOf(snapshot(72), snapshot(36)), delivered)
+    }
+
+    @Test
+    fun missingDocumentRootRetriesIdenticalPixelsUntilAcknowledged() {
+        val replies = mutableListOf<(Boolean) -> Unit>()
+        acknowledge = { replies.add(it) }
+        val initial = snapshot(72)
+        frames.submit(initial)
+        replies.single()(false)
+        frames.submit(initial)
+        flush()
+        replies.last()(false)
+        // The document can become ready without another apply-insets event.
+        flush()
+        replies.last()(true)
+        frames.submit(initial)
+        assertTrue(queued.isEmpty())
+        assertEquals(listOf(initial, initial, initial), delivered)
+    }
+
+    @Test
+    fun oldDocumentCannotPrimeOrRequeueAfterRebind() {
+        val replies = mutableListOf<(Boolean) -> Unit>()
+        acknowledge = { replies.add(it) }
+        val initial = snapshot(72)
+        frames.submit(initial)
+        frames.invalidate()
+        frames.submit(initial)
+        replies[0](true)
+        frames.submit(initial)
+        flush()
+        replies[2](true)
+        replies[1](false)
+        frames.submit(initial)
+        assertTrue(queued.isEmpty())
+        assertEquals(listOf(initial, initial, initial), delivered)
+        frames.invalidate()
+        frames.submit(initial)
+        frames.invalidate()
+        replies.last()(false)
+        assertTrue(queued.isEmpty())
+    }
+
+    @Test
+    fun deferredReplyKeepsNewerGeometryAndIgnoresLateSuccess() {
+        val replies = mutableListOf<(Boolean) -> Unit>()
+        acknowledge = { replies.add(it) }
+        frames.submit(snapshot(72))
+        frames.submit(snapshot(36))
+        replies[0](false)
+        flush()
+        frames.submit(snapshot(48))
+        flush()
+        replies[2](true)
+        replies[1](true)
+        frames.submit(snapshot(48))
+        assertTrue(queued.isEmpty())
+        assertEquals(listOf(snapshot(72), snapshot(36), snapshot(48)), delivered)
+    }
+
+    @Test
+    fun preservesARealReturnAcrossFramesButDropsAnInterruptedTransition() {
+        frames.submit(snapshot(72))
+        frames.submit(snapshot(36))
+        flush()
+        frames.submit(snapshot(72))
+        flush()
+        frames.submit(snapshot(36))
+        frames.submit(snapshot(72))
+        flush()
+        assertEquals(listOf(snapshot(72), snapshot(36), snapshot(72)), delivered)
+    }
+
+    @Test
+    fun comparesEveryEdgeAndUsesTheWholeFinalSnapshot() {
+        var current = snapshot(72)
+        frames.submit(current)
+        for (index in 0..10) {
+            val values = current.values.toMutableList()
+            values[index] += 1
+            current = current.copy(values = values)
+            frames.submit(snapshot(36))
+            frames.submit(current)
+            flush()
+            assertEquals(current, delivered.last())
+        }
+        assertEquals(12, delivered.size)
+    }
+
+    @Test
+    fun rebindReplaysIdenticalPixelsAndIgnoresAnOldViewsLateFrame() {
+        frames.submit(snapshot(72))
+        frames.submit(snapshot(36))
+        val stale = queued.single()
+        frames.invalidate()
+        assertTrue(queued.isEmpty())
+        frames.submit(snapshot(72))
+        frames.submit(snapshot(48))
+        stale.run()
+        assertEquals(listOf(snapshot(72), snapshot(72)), delivered)
+        flush()
+        assertEquals(snapshot(48), delivered.last())
+    }
+
+    @Test
+    fun detachCancelsOnceAndReattachDeliversBeforeAnyFrame() {
+        frames.submit(snapshot(72))
+        frames.submit(snapshot(36))
+        val stale = queued.single()
+        frames.invalidate()
+        frames.invalidate()
+        assertTrue(queued.isEmpty())
+        refreshFrame = { error("A detached view must not be sampled") }
+        stale.run()
+        assertEquals(listOf(snapshot(72)), delivered)
+
+        frames.submit(snapshot(72))
+        assertEquals(listOf(snapshot(72), snapshot(72)), delivered)
+        assertTrue(queued.isEmpty())
+    }
+
+    @Test
+    fun checksScaleBeforeDroppingAFrameThatReturnsToItsOriginalPixels() {
+        val initial = snapshot(72)
+        val zoomed = initial.copy(scale = 3f)
+        frames.submit(initial)
+        frames.submit(snapshot(36))
+        frames.submit(initial)
+        refreshFrame = { it.copy(scale = 3f) }
+        flush()
+        assertEquals(listOf(initial, zoomed), delivered)
+        frames.submit(zoomed)
+        assertTrue(queued.isEmpty())
+    }
+
+    @Test
+    fun missingRootAtFlushDropsProgressAndReplaysNextAvailableInsets() {
+        frames.submit(snapshot(72))
+        frames.submit(snapshot(36))
+        refreshFrame = { null }
+        flush()
+        assertEquals(listOf(snapshot(72)), delivered)
+        frames.submit(snapshot(72))
+        assertEquals(listOf(snapshot(72), snapshot(72)), delivered)
+        assertTrue(queued.isEmpty())
+    }
+
+    @Test
+    fun densityAndWebScaleEachCancelPendingWorkAndReplay() {
+        val initial = snapshot(72)
+        val denser = initial.copy(density = 3f)
+        val zoomed = denser.copy(scale = 3f)
+        frames.submit(initial)
+        frames.submit(snapshot(36))
+        frames.submit(denser)
+        assertTrue(queued.isEmpty())
+        frames.submit(snapshot(36).copy(density = 3f))
+        frames.submit(zoomed)
+        assertTrue(queued.isEmpty())
+        assertEquals(listOf(initial, denser, zoomed), delivered)
+    }
+}
+
+class SafDescriptorQueueTest {
+    private val workers = ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, ArrayBlockingQueue(64))
+    private val timers = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+
+    @After
+    fun stopExecutors() {
+        workers.shutdownNow()
+        timers.shutdownNow()
+    }
+
+    @Test
+    fun stalledProvidersExpireQueuedWorkAndCloseLateRepliesWithoutDetaching() {
+        val queue = SafDescriptorQueue(workers, timers, timeoutMs = 1_000)
+        val started = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val cancelled = CountDownLatch(2)
+        val finished = CountDownLatch(3)
+        val opens = AtomicInteger()
+        val closes = AtomicInteger()
+        val detaches = AtomicInteger()
+        val rejects = AtomicInteger()
+        repeat(3) {
+            queue.submit(
+                open = {
+                    opens.incrementAndGet()
+                    started.countDown()
+                    release.await() // Simulate a provider ignoring CancellationSignal.
+                    Closeable { closes.incrementAndGet() }
+                },
+                cancel = { cancelled.countDown() },
+                detach = { detaches.incrementAndGet() },
+                closeFd = { error("No raw fd expected") },
+                resolve = { error("Late open resolved") },
+                reject = {
+                    rejects.incrementAndGet()
+                    finished.countDown()
+                },
+            )
+        }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        assertEquals(1, workers.queue.size)
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertTrue(cancelled.await(5, TimeUnit.SECONDS))
+        assertTrue(workers.queue.isEmpty())
+        release.countDown()
+        workers.shutdown()
+        assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS))
+        assertEquals(2, opens.get())
+        assertEquals(2, closes.get())
+        assertEquals(0, detaches.get())
+        assertEquals(3, rejects.get())
+    }
+
+    @Test
+    fun expiredWorkSkipsProviderEvenIfTimerIsDelayed() {
+        val release = CountDownLatch(1)
+        timers.execute { release.await() }
+        val finished = CountDownLatch(1)
+        val opens = AtomicInteger()
+        SafDescriptorQueue(workers, timers, timeoutMs = 0).submit(
+            open = {
+                opens.incrementAndGet()
+                Closeable {}
+            },
+            cancel = { error("No active provider") },
+            detach = { 42 },
+            closeFd = {},
+            resolve = { error("Expired open resolved") },
+            reject = { finished.countDown() },
+        )
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+        release.countDown()
+        assertEquals(0, opens.get())
+    }
+
+    @Test
+    fun executorRejectionDisarmsTheDeadlineWithoutOpening() {
+        workers.shutdown()
+        val rejects = AtomicInteger()
+        SafDescriptorQueue(workers, timers).submit<Closeable>(
+            open = { error("Rejected task started") },
+            cancel = { error("No active provider") },
+            detach = { error("No fd expected") },
+            closeFd = { error("No fd expected") },
+            resolve = { error("Rejected task resolved") },
+            reject = { rejects.incrementAndGet() },
+        )
+        assertEquals(1, rejects.get())
+        assertTrue(timers.queue.isEmpty())
+    }
+
+    @Test
+    fun onlyFailedHandoffClosesTheDetachedFd() {
+        val queue = SafDescriptorQueue(workers, timers)
+        val delivered = AtomicInteger()
+        val closed = AtomicInteger()
+        val rejected = AtomicInteger()
+        for (fd in listOf(41, 42)) {
+            queue.submit(
+                open = { Closeable {} },
+                cancel = { error("Unexpected timeout") },
+                detach = { fd },
+                closeFd = { closed.addAndGet(it) },
+                resolve = {
+                    check(it != 42) { "Receiver gone" }
+                    delivered.addAndGet(it)
+                },
+                reject = { rejected.incrementAndGet() },
+            )
+        }
+        workers.shutdown()
+        assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS))
+        assertEquals(41, delivered.get())
+        assertEquals(42, closed.get())
+        assertEquals(1, rejected.get())
+        assertTrue(timers.queue.isEmpty())
     }
 }
 

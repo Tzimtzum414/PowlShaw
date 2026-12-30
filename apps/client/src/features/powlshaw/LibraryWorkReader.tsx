@@ -3,12 +3,12 @@ import { formatFolio } from "@/reader/book-pages";
 import { ReaderFilament } from "@/reader/ReaderHud";
 import { useCallback } from "react";
 import { useLocalChoice } from "@/lib/use-local-choice";
-import { getFontCustomScale } from "@/lib/local-fonts";
+import { getFontCustomScale, resolveFontAlias } from "@/lib/local-fonts";
 import { formatWholeBookPercent, resolveOpticalFontSize } from "@powlshaw/reader-core";
 import { rememberLibraryWorkMeta } from "@/features/profile/notesIndex";
 import { focusModes, useReadingFocus } from "@/reader/useReadingFocus";
 import { attachLocalMarks } from "@powlshaw/reader-core";
-import { HIGHLIGHT_SWATCHES, markStrength } from "@/lib/v3-tokens";
+import { customMarkPaint, HIGHLIGHT_SWATCHES, markStrength } from "@/lib/v3-tokens";
 import { sampleSentence, useReaderFont } from "../../lib/local-fonts";
 import { typographyVars, resolveTypography } from "../../lib/typography";
 import { ReaderOverlayHost } from "@/reader/ReaderOverlayHost";
@@ -23,7 +23,7 @@ import {
   type CSSProperties,
   type ComponentProps,
 } from "react";
-import { Icon, TopProgressThread } from "@/components/primitives";
+import { Icon, TopProgressThread, registerLibraryReaderActive } from "@/components/primitives";
 import { getReadingSurfaceCssVars, resolveReadingPaperPalette } from "@/lib/v3-tokens";
 import { getClientPort, useBackHandler } from "@/ports/client-port";
 import type { LibraryWorkContent, ReaderTypographyPrefs } from "@/ports/types";
@@ -34,7 +34,13 @@ import {
   readingFonts,
   type TypographyPage,
 } from "@/reader/ReaderTypographyDrawer";
-import { readerKeyBlocked, useReaderInputs, useTurnQueue } from "@/reader/ReaderNavigation";
+import {
+  readerKeyBlocked,
+  useReaderInputs,
+  useRunningNotice,
+  useTurnQueue,
+  type ReaderSyncNotice,
+} from "@/reader/ReaderNavigation";
 import { useReaderSelectionMenu } from "@/reader/ReaderSelection";
 import "@/reader/reader.css";
 import { control, Feedback } from "../coreading/CommunityControls";
@@ -57,7 +63,8 @@ import {
 } from "./useLibraryPages";
 
 type Props = {
-  view: PowlshawSpaceViewProps;
+  readerSyncNotice?: ReaderSyncNotice | null;
+  view: PowlshawSpaceViewProps & { readonly readerSyncNotice?: ReaderSyncNotice | null };
   target: WorkTarget;
   onRead: (target: WorkTarget) => void;
   onOpened: (slug: string) => void;
@@ -259,7 +266,12 @@ function LibraryReaderSession(props: Props) {
     ...view.readerPrefs,
   }));
   const [localDark, setLocalDark] = useState(view.isDark);
-  const prefs = resolveTypography(view.onUpdateReaderPrefs ? view.readerPrefs : localPrefs);
+  const rawPrefs = resolveTypography(view.onUpdateReaderPrefs ? view.readerPrefs : localPrefs);
+  const fontKey = useMemo(
+    () => resolveFontAlias(view.customFonts ?? [], rawPrefs.fontKey),
+    [view.customFonts, rawPrefs.fontKey],
+  );
+  const prefs = rawPrefs.fontKey === fontKey ? rawPrefs : { ...rawPrefs, fontKey };
   const dark = view.onToggleDark ? view.isDark : localDark;
   const [panel, setPanel] = useState<LibraryPanel | null>(null);
   const [origin, setOrigin] = useState<TocOrigin | null>(null);
@@ -275,13 +287,17 @@ function LibraryReaderSession(props: Props) {
   );
   const font = useReaderFont(prefs.fontKey, fonts, notify);
   const proseFamily = prefs.usePublisherStyles ? "var(--font-body-serif)" : font.cssFamily;
-  const palette = resolveReadingPaperPalette({
-    isDark: dark,
-    dayPaper: prefs.dayPaper,
-    nightPaper: prefs.nightPaper,
-    extraDim: dark ? prefs.extraDim : 0,
-    ...(view.interfacePaper ? { interfacePaper: view.interfacePaper } : {}),
-  });
+  const palette = useMemo(
+    () =>
+      resolveReadingPaperPalette({
+        isDark: dark,
+        dayPaper: prefs.dayPaper,
+        nightPaper: prefs.nightPaper,
+        extraDim: dark ? prefs.extraDim : 0,
+        ...(view.interfacePaper ? { interfacePaper: view.interfacePaper } : {}),
+      }),
+    [dark, prefs.dayPaper, prefs.nightPaper, prefs.extraDim, view.interfacePaper],
+  );
   const vars = {
     ...getReadingSurfaceCssVars(palette),
     ...typographyVars(prefs),
@@ -312,6 +328,7 @@ function LibraryReaderSession(props: Props) {
     work,
   );
   const marks = useRef<ReturnType<typeof attachLocalMarks>>(undefined);
+  const updateMarkPaint = useRef<() => void>(undefined);
   const [colorRange, setColorRange] = useState<Range | null>(null);
   const [custom, setCustom] = useState("#a5adba");
   if (!passage && colorRange) setColorRange(null);
@@ -332,17 +349,54 @@ function LibraryReaderSession(props: Props) {
       JSON.stringify(["library", view.accountScope ?? "guest", work.slug, chapterOf(work)]),
       () => ({ sheet, ink1, ink2, dark, strength }),
     );
+    if (!store) return;
     marks.current = store;
+    // reader-core registers each local hex as a named highlight. Scope the
+    // V3 stroke override to this work, leaving stored colors and fills intact.
+    const strokes = new CSSStyleSheet();
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, strokes];
+    const repaint = () => {
+      const rules: string[] = [];
+      CSS.highlights.forEach((highlight, name) => {
+        const match = /^ps-mark-\d+-([\da-f]{6})$/i.exec(name);
+        if (!match) return;
+        const first = highlight.values().next().value;
+        if (!first || !root.contains(first.startContainer)) return;
+        const { stroke } = customMarkPaint(`#${match[1]}`, palette);
+        rules.push(
+          `.ps-library-dialog .ps-editorial-html *::highlight(${name}),.ps-library-dialog .ps-editorial-html::highlight(${name}){text-decoration:underline ${stroke}}`,
+        );
+      });
+      strokes.replaceSync(rules.join("\n"));
+    };
+    updateMarkPaint.current = repaint;
+    repaint();
+    window.addEventListener("storage", repaint);
     return () => {
+      window.removeEventListener("storage", repaint);
+      updateMarkPaint.current = undefined;
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((item) => item !== strokes);
       store?.dispose();
       marks.current = undefined;
     };
-  }, [article, work, view.accountScope, view.isLoggedIn, sheet, ink1, ink2, dark, strength]);
+  }, [
+    article,
+    work,
+    view.accountScope,
+    view.isLoggedIn,
+    sheet,
+    ink1,
+    ink2,
+    dark,
+    strength,
+    palette,
+  ]);
   function mark(color: Parameters<NonNullable<ReturnType<typeof attachLocalMarks>>["save"]>[1]) {
     if (!passage || !marks.current?.save(passage.anchor.range, color)) {
       notify("无法在本机保存标注");
       return;
     }
+    updateMarkPaint.current?.();
     dismiss();
   }
   const { prev, next } = work ? neighbours(work) : { prev: null, next: null };
@@ -361,8 +415,17 @@ function LibraryReaderSession(props: Props) {
   useLayoutEffect(() => {
     const el = dialog.current!;
     el.showModal();
+    const unregister = registerLibraryReaderActive(el);
+    const onClose = () => {
+      if (!el.open) unregister();
+    };
+    el.addEventListener("close", onClose);
     el.focus({ preventScroll: true });
-    return () => el.close();
+    return () => {
+      el.removeEventListener("close", onClose);
+      unregister();
+      el.close();
+    };
   }, []);
   const chrome = useReaderChrome(
     surface,
@@ -414,6 +477,7 @@ function LibraryReaderSession(props: Props) {
       : {}),
     ...(view.onImportCustomFontFile ? { onImportCustomFontFile: view.onImportCustomFontFile } : {}),
     ...(view.onRemoveCustomFont ? { onRemoveCustomFont: view.onRemoveCustomFont } : {}),
+    ...(view.onRemoveCustomFonts && { onRemoveCustomFonts: view.onRemoveCustomFonts }),
     onNotify: (message: string) => notify(message),
   } satisfies Pick<
     TypographyReader,
@@ -427,6 +491,7 @@ function LibraryReaderSession(props: Props) {
     | "onImportCustomFontFiles"
     | "onImportCustomFontFile"
     | "onRemoveCustomFont"
+    | "onRemoveCustomFonts"
     | "onNotify"
   > & { book: Pick<TypographyReader["book"], "title" | "author"> };
 
@@ -509,7 +574,11 @@ function LibraryReaderSession(props: Props) {
     work,
     blocked || !!failure || !!passage,
   );
-  const turn = queue.push;
+  const turn = (delta: -1 | 1) => {
+    if (!work || busy || blocked || failure || passage) return false;
+    queue.push(delta);
+    return true;
+  };
   function back() {
     if (media) setMedia(null);
     else if (excerpt) setExcerpt(null);
@@ -567,6 +636,7 @@ function LibraryReaderSession(props: Props) {
     zoomImage: (src, alt, gesture) =>
       setMedia({ src, alt, ...(gesture ? { gesture } : { initialScale: 2 }) }),
     ownerDialog: dialog,
+    ownerKey: work ? (chapterOf(work) ?? work.slug) : "",
     rtl: layout.vertical,
     blocked: blocked || busy,
     swipe: layout.paged,
@@ -614,6 +684,12 @@ function LibraryReaderSession(props: Props) {
   const pctText = formatWholeBookPercent(pct);
   const lastPage = layout.paged ? pages.pages === 1 || ratio >= 1 : atEnd;
   const shown = (hud || !work) && !passage && !blocked;
+  const { title: runningTitle, warning } = useRunningNotice(
+    props.readerSyncNotice === undefined ? view.readerSyncNotice : props.readerSyncNotice,
+    frame,
+    !!work && display.showHeader && !hud && !blocked && !passage && !busy && !failure,
+    dialog,
+  );
   const actions = [
     { key: "toc", label: "目录", icon: "list" },
     { key: "search", label: "搜索", icon: "search" },
@@ -720,8 +796,14 @@ function LibraryReaderSession(props: Props) {
               <>
                 {display.line.enabled && <ReaderFilament overallPercent={pct} quiet />}
                 {display.showHeader && (
-                  <div className="reader-running ps-ui-label">
-                    <span className="truncate">{title}</span>
+                  <div ref={runningTitle} className="reader-running ps-ui-label">
+                    {warning ? (
+                      <span className="reader-sync-warning" data-kind={warning.kind}>
+                        {warning.text}
+                      </span>
+                    ) : (
+                      <span className="truncate">{title}</span>
+                    )}
                   </div>
                 )}
                 {!lastPage && pages.folio && display.folioMode !== "off" && (
@@ -926,6 +1008,7 @@ function LibraryReaderSession(props: Props) {
         {/* The shared drawer only reads title and author from its book preview. */}
         {work && panel === "type" && (
           <ReaderTypographyDrawer
+            {...(view.onRemoveCustomFonts && { onRemoveCustomFonts: view.onRemoveCustomFonts })}
             display={display}
             readingFocus={readingFocus}
             onReadingFocusChange={setReadingFocus}

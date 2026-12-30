@@ -53,17 +53,49 @@ fn expired_transfer(path: &Path) -> bool {
             })
         })
 }
-struct Scan<'a> {
-    partition: &'a ps_db::Partition,
+struct Scan {
     originals: HashSet<String>,
     variants: HashSet<String>,
     protected: HashSet<String>,
+    removed_variants: Vec<String>,
     installer: Option<String>,
     clean: bool,
     transfers: bool,
 }
-impl Scan<'_> {
-    fn walk(&self, base: &Path, path: &Path, usage: &mut Usage, depth: usize) -> Result<()> {
+impl Scan {
+    fn load(
+        p: &ps_db::Partition,
+        installer: Option<String>,
+        clean: bool,
+        transfers: bool,
+    ) -> Result<Self> {
+        // Take one consistent snapshot of file ownership. Only owned paths
+        // survive this function, so even a slow walk cannot pin the WAL.
+        let tx = p.db.unchecked_transaction()?;
+        let paths = |sql: &str| -> Result<HashSet<String>> {
+            Ok(tx
+                .prepare(sql)?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let scan = Self {
+            clean,
+            transfers,
+            installer,
+            originals: paths(
+                "SELECT a.relative_path FROM assets a JOIN local_books b ON a.book_id=b.id WHERE a.kind='source_book' AND b.storage_mode='copy' AND b.local_file_released=0",
+            )?,
+            protected: paths("SELECT relative_path FROM assets WHERE relative_path IS NOT NULL")?,
+            variants: paths(
+                "SELECT v.relative_path FROM cover_variants v WHERE EXISTS(SELECT 1 FROM cover_variants big WHERE big.book_id=v.book_id AND big.width>v.width)",
+            )?,
+            removed_variants: Vec::new(),
+        };
+        tx.commit()?;
+        Ok(scan)
+    }
+
+    fn walk(&mut self, base: &Path, path: &Path, usage: &mut Usage, depth: usize) -> Result<()> {
         if depth > 16 {
             return Ok(());
         }
@@ -127,9 +159,7 @@ impl Scan<'_> {
         if eligible && self.clean && fs::remove_file(path).is_ok() {
             usage.freed += size;
             if dir == "covers" {
-                self.partition
-                    .db
-                    .execute("DELETE FROM cover_variants WHERE relative_path=?", [&rel])?;
+                self.removed_variants.push(rel);
             }
             return Ok(());
         }
@@ -143,31 +173,27 @@ impl Scan<'_> {
 }
 pub(crate) fn usage(c: &Client, clean: bool, args: &Value, cache: Option<&Path>) -> Result<Value> {
     let mut u = Usage::default();
+    let installer = updater::UpdatePrefs::load(&c.personal)?.last_downloaded_file_name;
     for p in c.parts() {
         if clean {
             p.db.execute("DELETE FROM remote_cache", [])?;
             p.db.execute_batch("PRAGMA shrink_memory;")?;
         }
-        let paths = |sql: &str| -> Result<HashSet<String>> {
-            Ok(p.db
-                .prepare(sql)?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
-        };
-        let scan = Scan {
-            partition: p,
+        let mut scan = Scan::load(
+            p,
+            installer.clone(),
             clean,
-            transfers: args["clearIncompleteTransfers"] == true,
-            originals: paths(
-                "SELECT a.relative_path FROM assets a JOIN local_books b ON a.book_id=b.id WHERE a.kind='source_book' AND b.storage_mode='copy' AND b.local_file_released=0",
-            )?,
-            protected: paths("SELECT relative_path FROM assets WHERE relative_path IS NOT NULL")?,
-            variants: paths(
-                "SELECT v.relative_path FROM cover_variants v WHERE EXISTS(SELECT 1 FROM cover_variants big WHERE big.book_id=v.book_id AND big.width>v.width)",
-            )?,
-            installer: updater::UpdatePrefs::load(&c.personal)?.last_downloaded_file_name,
-        };
-        scan.walk(&p.dir, &p.dir, &mut u, 0)?;
+            args["clearIncompleteTransfers"] == true,
+        )?;
+        let walked = scan.walk(&p.dir, &p.dir, &mut u, 0);
+        // Account for successful unlinks even if a later directory failed.
+        if !scan.removed_variants.is_empty() {
+            p.db.execute(
+                "DELETE FROM cover_variants WHERE relative_path IN (SELECT value FROM json_each(?))",
+                [serde_json::to_string(&scan.removed_variants)?],
+            )?;
+        }
+        walked?;
         if p.scope == "device"
             && let Some(cache) = cache
         {

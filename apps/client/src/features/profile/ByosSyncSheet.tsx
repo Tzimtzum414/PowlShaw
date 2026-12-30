@@ -101,6 +101,11 @@ function cloudError(error: unknown, fallback: string) {
   return classifyCloudNetworkError(message) || fallback;
 }
 
+function isSyncCancelled(error: unknown) {
+  const detail = error as { code?: unknown; message?: unknown } | null;
+  return (detail?.code ?? detail?.message ?? error) === "byos_sync_cancelled";
+}
+
 type CloudFeedback = { state: "success" | "neutral" | "error"; message: string };
 
 function runCloudAction<T>(
@@ -2273,18 +2278,18 @@ export function ByosSyncSheet(props: Props) {
         ? await props.onCancelByosSync()
         : await port.cancelByosSync(syncProgress.jobId);
       if (attempt !== cancellation.current) return;
-      if (!result) throw new Error();
-      attempt.cancelled = result.cancelled;
-      if (!result.cancelled) {
+      // App returns no reply when the job has already left the progress card.
+      attempt.cancelled = result?.cancelled ?? false;
+      if (!attempt.cancelled) {
         cancellation.current = null;
         setCancelling(false);
-        if (result.state === "committing") setCancelError("正在完成最后提交…");
+        if (result?.state === "committing") setCancelError("正在完成最后提交…");
       }
-    } catch {
+    } catch (error) {
       if (attempt !== cancellation.current) return;
       cancellation.current = null;
       setCancelling(false);
-      setCancelError("未能取消同步，请重试。");
+      if (!isSyncCancelled(error)) setCancelError("未能取消同步，请重试。");
     }
   }
 
@@ -2336,11 +2341,11 @@ export function ByosSyncSheet(props: Props) {
       action,
       "正在同步…",
       (latest: ByosStatus | void) => {
-        if (wasCancelled) return { state: "neutral", message: "已取消同步。" };
-        if (latest && latest.conflicts.length) {
+        if (!latest || wasCancelled) return { state: "neutral", message: "已取消同步。" };
+        if (latest.conflicts.length) {
           return { state: "neutral", message: "请核对两个版本，再继续同步。" };
         }
-        if (latest && latest.omittedBookFiles) {
+        if (latest.omittedBookFiles) {
           return {
             state: "neutral",
             message: `有 ${latest.omittedBookFiles} 份原书文件未同步，请在「原书管理」查看。`,
@@ -2363,9 +2368,10 @@ export function ByosSyncSheet(props: Props) {
           if (status) publish(status);
           return status;
         } catch (error) {
-          if (!cancellation.current?.cancelled) throw error;
+          wasCancelled = isSyncCancelled(error);
+          if (!wasCancelled && !cancellation.current?.cancelled) throw error;
         } finally {
-          wasCancelled = cancellation.current?.cancelled ?? false;
+          wasCancelled ||= cancellation.current?.cancelled ?? false;
           cancellation.current = null;
           setCancelling(false);
           setCancelError("");

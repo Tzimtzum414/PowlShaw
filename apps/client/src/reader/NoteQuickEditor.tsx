@@ -1,15 +1,22 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { Icon } from "@/components/primitives";
+import { Icon, SegmentTrack } from "@/components/primitives";
+import { ConfirmDialog, useConfirmIntent } from "../components/ConfirmDialog";
 import { useBackHandler } from "@/ports/client-port";
 import { CustomColorButton, MarkColorPicker } from "./MarkColorPicker";
 import type { CustomMarkColor } from "@powlshaw/contracts";
-import { HIGHLIGHT_SWATCHES, type HighlightColor, type HighlightStyle } from "@/lib/v3-tokens";
+import {
+  HIGHLIGHT_STYLES,
+  HIGHLIGHT_SWATCHES,
+  type HighlightColor,
+  type HighlightStyle,
+} from "@/lib/v3-tokens";
 
 export const BUBBLE_BODY_MAX_LENGTH = 1000;
 export const PERSONAL_NOTE_MAX_LENGTH = 2000;
@@ -79,18 +86,11 @@ export function NoteQuickEditor({
   const [visibility, setVisibility] = useState<"private_self" | "public">(initialVisibility);
   const [saving, setSaving] = useState(false);
   const inFlight = useRef<symbol | null>(null);
-  useLayoutEffect(
-    () => () => {
-      inFlight.current = null;
-    },
-    [open],
-  );
+  const { pending, request, take, dismiss, invalidate } = useConfirmIntent<"close" | "delete">();
   const [error, setError] = useState("");
   const [draftSaved, setDraftSaved] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const restoreFocusRef = useRef<HTMLElement | null>(null);
-  const initialDraftRef = useRef(initialNote);
   // Hash key with FNV-1a and keep in sessionStorage so raw quote text never persists in
   // localStorage across accounts or after a D94 takedown.
   const draftKey = (() => {
@@ -103,7 +103,11 @@ export function NoteQuickEditor({
     return `ps_v3_note_draft_${(h >>> 0).toString(16)}`;
   })();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    invalidate();
+    inFlight.current = null;
+    setSaving(false);
+    setPicking(false);
     if (!open) return;
     let restored = initialNote;
     try {
@@ -119,14 +123,15 @@ export function NoteQuickEditor({
     }
     setNote(restored);
     setError("");
-    initialDraftRef.current = initialNote;
     setColor(initialColor);
     setCustomColor(initialCustomColor);
     setStyle(initialStyle);
     setVisibility(initialVisibility);
-    const id = window.setTimeout(() => textareaRef.current?.focus(), 60);
-    return () => window.clearTimeout(id);
+    return () => {
+      inFlight.current = null;
+    };
   }, [
+    invalidate,
     open,
     initialNote,
     initialColor,
@@ -136,23 +141,24 @@ export function NoteQuickEditor({
     draftKey,
   ]);
 
+  const storeDraft = useCallback(() => {
+    try {
+      if (note.trim() && note !== initialNote) {
+        sessionStorage.setItem(draftKey, note);
+        return true;
+      }
+      sessionStorage.removeItem(draftKey);
+    } catch {
+      // Session storage may be unavailable.
+    }
+    return false;
+  }, [note, initialNote, draftKey]);
+
   useEffect(() => {
     if (!open) return;
-    const timer = window.setTimeout(() => {
-      try {
-        if (note.trim() && note !== initialDraftRef.current) {
-          sessionStorage.setItem(draftKey, note);
-          setDraftSaved(true);
-        } else {
-          sessionStorage.removeItem(draftKey);
-          setDraftSaved(false);
-        }
-      } catch {
-        /* ignore storage restrictions */
-      }
-    }, 350);
+    const timer = window.setTimeout(() => setDraftSaved(storeDraft()), 350);
     return () => window.clearTimeout(timer);
-  }, [open, note, draftKey]);
+  }, [open, storeDraft]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -160,39 +166,37 @@ export function NoteQuickEditor({
     const fallback = dialogRef.current
       ?.closest<HTMLElement>(".ps-reader-root")
       ?.querySelector<HTMLElement>(".reader-stage");
-    restoreFocusRef.current = opener;
-    return () => {
-      const target = opener?.isConnected ? opener : fallback?.isConnected ? fallback : null;
-      target?.focus({ preventScroll: true });
-      if (restoreFocusRef.current === opener) restoreFocusRef.current = null;
-    };
-  }, [open]);
-
-  useLayoutEffect(() => {
     const dialog = dialogRef.current;
-    if (!open || !dialog) return;
+    if (!dialog) return;
     if (!dialog.open) {
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    textareaRef.current?.focus({ preventScroll: true });
     return () => {
       if (dialog.open) {
         if (typeof dialog.close === "function") dialog.close();
         else dialog.removeAttribute("open");
       }
+      const target = opener?.isConnected ? opener : fallback?.isConnected ? fallback : null;
+      target?.focus({ preventScroll: true });
     };
   }, [open]);
 
   const isDirty =
-    note !== initialDraftRef.current ||
+    note !== initialNote ||
     color !== initialColor ||
     customColor !== initialCustomColor ||
     style !== initialStyle ||
     visibility !== initialVisibility;
   const requestClose = () => {
-    if (saving || inFlight.current) return;
-    if (isDirty && !window.confirm("笔记尚未保存，确定要关闭吗？")) return;
-    onClose();
+    if (saving || inFlight.current || pending) return;
+    if (picking) return setPicking(false);
+    if (isDirty) request("close");
+    else {
+      storeDraft();
+      onClose();
+    }
   };
 
   useBackHandler(open, requestClose);
@@ -208,20 +212,9 @@ export function NoteQuickEditor({
   } = noteCapabilities(isCoReading, crossParagraph, visibility);
   const tooLong = note.length > limit;
 
+  const hasInitialNote = !!initialNote.trim();
   const handleSubmit = async (remove = false) => {
-    if (saving || inFlight.current || (!remove && tooLong)) return;
-    const hasInitialNote = initialDraftRef.current.trim().length > 0;
-    const hasUnsavedNote = !hasInitialNote && note.trim().length > 0;
-    if (
-      remove &&
-      (hasInitialNote || hasUnsavedNote) &&
-      !window.confirm(
-        hasUnsavedNote
-          ? "删除划线并丢弃尚未保存的笔记？"
-          : `删除划线和笔记？${published ? "讨论中的公开批注仍会保留。" : ""}`,
-      )
-    )
-      return;
+    if (saving || inFlight.current || picking || (remove ? !onDelete : pending || tooLong)) return;
     const request = Symbol();
     inFlight.current = request;
     setSaving(true);
@@ -257,9 +250,16 @@ export function NoteQuickEditor({
     }
   };
 
+  function requestDelete() {
+    if (!onDelete || saving || inFlight.current || picking || pending) return;
+    if (hasInitialNote || note.trim()) request("delete");
+    else void handleSubmit(true);
+  }
+
   const onDialogKeyDown = (event: ReactKeyboardEvent<HTMLDialogElement>) => {
     if (
       picking ||
+      pending ||
       event.defaultPrevented ||
       !(event.ctrlKey || event.metaKey) ||
       event.key !== "Enter" ||
@@ -271,7 +271,7 @@ export function NoteQuickEditor({
     if (!saving) void handleSubmit();
   };
 
-  return (
+  const editor = (
     <dialog
       ref={dialogRef}
       aria-label={canPublish ? "写共读批注" : "写笔记"}
@@ -282,6 +282,7 @@ export function NoteQuickEditor({
       }}
       onKeyDown={onDialogKeyDown}
       onCancel={(event) => {
+        if (event.target !== event.currentTarget) return;
         event.preventDefault();
         requestClose();
       }}
@@ -325,7 +326,6 @@ export function NoteQuickEditor({
           <textarea
             aria-label={canPublish ? "批注内容" : "笔记内容"}
             ref={textareaRef}
-            autoFocus
             readOnly={saving}
             rows={4}
             aria-invalid={tooLong}
@@ -385,36 +385,48 @@ export function NoteQuickEditor({
               />
             </div>
 
-            {canPublish ? (
-              <div className="ps-visibility-group inline-flex flex-wrap items-end gap-3">
+            <SegmentTrack
+              role="group"
+              aria-label="划线样式"
+              className="flex-1 basis-40"
+              count={HIGHLIGHT_STYLES.length}
+              index={HIGHLIGHT_STYLES.findIndex((item) => item.style === style)}
+            >
+              {HIGHLIGHT_STYLES.map((item) => (
                 <button
                   type="button"
-                  aria-pressed={visibility === "public"}
+                  key={item.style}
+                  className="ps-choice min-h-[44px] min-w-[44px]"
+                  aria-pressed={style === item.style}
                   disabled={saving}
-                  onClick={() => setVisibility("public")}
-                  className={`ps-ui-label min-h-11 cursor-pointer border-x-0 border-t-0 border-b-2 bg-transparent px-2.5 py-1 text-[12px] ${
-                    visibility === "public"
-                      ? "border-b-[var(--accent-vermilion)] text-[var(--accent-vermilion-ink)]"
-                      : "border-b-transparent text-[var(--ink-secondary)]"
-                  }`}
+                  onClick={() => setStyle(item.style)}
                 >
-                  公开同读批注
+                  {item.label}
                 </button>
-                <button
-                  type="button"
-                  aria-pressed={visibility === "private_self"}
-                  disabled={saving}
-                  onClick={() => setVisibility("private_self")}
-                  className={`ps-ui-label min-h-11 cursor-pointer border-x-0 border-t-0 border-b-2 bg-transparent px-2.5 py-1 text-[12px] ${
-                    visibility === "private_self"
-                      ? "border-b-[var(--accent-vermilion)] text-[var(--ink-primary)]"
-                      : "border-b-transparent text-[var(--ink-secondary)]"
-                  }`}
-                >
-                  仅自己可见
-                </button>
-              </div>
-            ) : null}
+              ))}
+            </SegmentTrack>
+            {canPublish && (
+              <SegmentTrack
+                role="group"
+                aria-label="批注可见范围"
+                className="flex-1 basis-48"
+                count={2}
+                index={visibility === "public" ? 0 : 1}
+              >
+                {(["public", "private_self"] as const).map((value) => (
+                  <button
+                    type="button"
+                    key={value}
+                    className="ps-choice min-h-[44px] min-w-[44px]"
+                    aria-pressed={visibility === value}
+                    disabled={saving}
+                    onClick={() => setVisibility(value)}
+                  >
+                    {value === "public" ? "公开共读批注" : "仅自己可见"}
+                  </button>
+                ))}
+              </SegmentTrack>
+            )}
           </div>
         </div>
 
@@ -429,7 +441,7 @@ export function NoteQuickEditor({
             <button
               disabled={saving}
               type="button"
-              onClick={() => void handleSubmit(true)}
+              onClick={requestDelete}
               className="ps-cta ps-cta--quiet ps-cta--compact text-[var(--ink-secondary)] hover:text-[var(--accent-vermilion-ink)]"
             >
               删除
@@ -460,5 +472,38 @@ export function NoteQuickEditor({
         />
       )}
     </dialog>
+  );
+  const deleting = pending?.value === "delete";
+  return (
+    <>
+      {editor}
+      {pending && (
+        <ConfirmDialog
+          key={pending.id}
+          title={deleting ? "删除划线和笔记？" : "关闭笔记编辑器？"}
+          message={
+            deleting
+              ? (hasInitialNote ? "删除后无法恢复。" : "尚未保存的笔记也会被删除。") +
+                (published ? "讨论中的公开批注仍会保留。" : "")
+              : "笔记尚未保存，确定要关闭吗？"
+          }
+          cancelLabel={deleting ? "取消" : "继续编辑"}
+          actions={[
+            { value: pending.value, label: deleting ? "确认删除" : "关闭", tone: "danger" },
+          ]}
+          onDismiss={() => dismiss(pending.id)}
+          onChoose={() => {
+            const intent = take(pending.id);
+            if (!intent || !open || saving || picking || inFlight.current) return;
+            if (intent === "delete") {
+              if (onDelete) void handleSubmit(true);
+            } else {
+              storeDraft();
+              onClose();
+            }
+          }}
+        />
+      )}
+    </>
   );
 }

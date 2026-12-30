@@ -100,37 +100,41 @@ function essayBody(essay: Essay) {
     .join("\n\n");
 }
 type Result<T> = { state: "loading" | "failed" } | { state: "ready"; data: T };
+const loading = { state: "loading" } as const;
 
 // The parent keys each drawer by book. A retry or dismissal also invalidates in-flight work.
-function useDetailRequest<T>(load: () => Promise<T>, enabled = true) {
+function useDetailRequest<T>(
+  load: () => Promise<T>,
+  enabled = true,
+  resource: string | null = null,
+) {
   const requestId = useRef(0);
-  const [result, setResult] = useState<Result<T>>({ state: "loading" });
+  const [settled, setSettled] = useState<{ resource: string | null; result: Result<T> } | null>(
+    null,
+  );
   const [attempt, retry] = useState(0);
   const openBookDetail = useEffectEvent(async (id: number) => {
     try {
       const data = await load();
-      if (id === requestId.current) setResult({ state: "ready", data });
+      if (id === requestId.current) setSettled({ resource, result: { state: "ready", data } });
     } catch {
-      if (id === requestId.current) setResult({ state: "failed" });
+      if (id === requestId.current) setSettled({ resource, result: { state: "failed" } });
     }
   });
   useEffect(() => {
-    if (!enabled) {
-      requestId.current++;
-      setResult({ state: "loading" });
-      return;
-    }
+    setSettled(null);
+    if (!enabled) return;
     const id = ++requestId.current;
-    setResult({ state: "loading" });
     void openBookDetail(id);
     return () => {
       requestId.current++;
     };
-  }, [attempt, enabled]);
+  }, [attempt, enabled, resource]);
   return {
-    result,
+    result: enabled && settled?.resource === resource ? settled.result : loading,
     reload: () => {
-      setResult({ state: "loading" });
+      requestId.current++;
+      setSettled(null);
       retry((a) => a + 1);
     },
   };
@@ -174,6 +178,7 @@ function BookDetail({
   shelf,
 }: DetailProps & { shelf: (ShelfBook & { chapters?: readonly ChapterInfo[] }) | undefined }) {
   const [section, setSection] = useState<"overview" | "contents" | "matrix" | "essays">("overview");
+  const [visited, setVisited] = useState({ contents: false, essays: false });
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const [confirmWithdraw, setConfirmWithdraw] = useState(false);
   const [withdrawing, setWithdrawing] = useState(false);
@@ -192,6 +197,8 @@ function BookDetail({
     async () => {
       const user = await appView.onCheckSession?.();
       if (!user?.authenticated || !user.accountScope) throw new Error();
+      if (appView.session?.accountScope && user.accountScope !== appView.session.accountScope)
+        throw new Error();
       return user;
     },
     checkSession && section === "essays",
@@ -230,8 +237,11 @@ function BookDetail({
   // BookDetail is keyed by book and account. Keep this request alive across tabs
   // so the contents and progress views share the same reader counts.
   const matrixEnabled = view.isLoggedIn && view.session?.authenticated !== false && book.enrolled;
-  const matrix = useDetailRequest(() => view.onLoadMatrix(book.id), matrixEnabled);
-  const list = useDetailRequest(() => view.onLoadEssays(book.id), section === "essays");
+  const access = `${view.revocationGeneration ?? 0}:${book.enrolled}`;
+  const matrix = useDetailRequest(() => view.onLoadMatrix(book.id), matrixEnabled, access);
+  // Keep visited data and in-flight reads alive. Session checks above still run
+  // on each visit, and access changes invalidate results before they can render.
+  const list = useDetailRequest(() => view.onLoadEssays(book.id), visited.essays, access);
   // Keep only chapter labels while the drawer is open. Switching tabs should
   // not transfer the full offline book again.
   const metadata = book.chapters?.length ? book.chapters : shelf?.chapters;
@@ -246,14 +256,20 @@ function BookDetail({
         : await port.loadBookChapters(localId);
       return chapters.map(({ index, title }) => ({ index, title }));
     },
-    !!localId && section === "contents",
+    !!localId && visited.contents,
+    localId && `${access}:${localId}`,
   );
-  const fetched = list.result.state === "ready" ? list.result.data : [];
   // Revisions stay in their original row so the restored focus remains in view.
-  const essays: readonly Essay[] = [
-    ...saved.filter((item) => !fetched.some((e) => e.id === item.id)),
-    ...fetched.map((item) => saved.find((e) => e.id === item.id) ?? item),
-  ];
+  const essays = useMemo<readonly Essay[]>(() => {
+    const fetched = list.result.state === "ready" ? list.result.data : [];
+    if (!saved.length) return fetched;
+    const revisions = new Map(saved.map((item) => [item.id, item]));
+    const existing = new Set(fetched.map((item) => item.id));
+    return [
+      ...saved.filter((item) => !existing.has(item.id)),
+      ...fetched.map((item) => revisions.get(item.id) ?? item),
+    ];
+  }, [saved, list.result]);
   const [lastCount, setLastCount] = useState(0);
   const essayCount = Math.max(
     book.essayCount,
@@ -348,6 +364,8 @@ function BookDetail({
                     setConfirmWithdraw(false);
                     setWithdrawError("");
                   }
+                  if ((value === "contents" || value === "essays") && !visited[value])
+                    setVisited((previous) => ({ ...previous, [value]: true }));
                   setSection(value);
                 }
               }}
@@ -1395,7 +1413,16 @@ function EssayComposer({ book, view, essay, onClose, onSaved }: EssayEditorProps
                   </button>
                   <button
                     type="submit"
-                    className="ps-action-btn ps-focus-inset ps-pressable disabled:cursor-default! disabled:bg-[var(--bg-whisper)]! disabled:text-[var(--ink-muted)]!"
+                    className="ps-action-btn ps-focus-inset ps-pressable"
+                    style={
+                      !valid || pending
+                        ? {
+                            cursor: "default",
+                            background: "var(--bg-whisper)",
+                            color: "var(--ink-muted)",
+                          }
+                        : undefined
+                    }
                     disabled={!valid || pending}
                   >
                     {pending ? "发布中…" : essay ? "发布修改" : "发布长评"}

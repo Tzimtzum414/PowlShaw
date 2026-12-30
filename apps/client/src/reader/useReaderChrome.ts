@@ -20,6 +20,7 @@ export function createReaderChrome(port: Bridge, platform: ReturnType<typeof nat
   const sessions = new Map<HTMLElement, Session>();
   const owner = () => Array.from(sessions.keys()).at(-1);
   let shell: Surface | undefined;
+  let shellNeedsRetry = false;
   let restoreState: boolean | null | undefined;
   let volumeTurnBlocked = false;
   let current = 0;
@@ -35,6 +36,7 @@ export function createReaderChrome(port: Bridge, platform: ReturnType<typeof nat
     const session = root && sessions.get(root);
     const surface = session ?? shell;
     if (!surface) return;
+    if (!session) shellNeedsRetry = false;
     const check = async () => {
       if (!session || platform === "browser" || id !== current) return;
       const actual = await read();
@@ -63,15 +65,17 @@ export function createReaderChrome(port: Bridge, platform: ReturnType<typeof nat
           volumeTurnBlocked,
           revision: id,
         });
-        if (!session) restoreState = undefined;
         if (current !== id) return;
+        if (!session) restoreState = undefined;
         await check();
         // UIKit, Windows and macOS can acknowledge before their animation finishes.
         if (session && current === id && platform !== "browser")
           timer = setTimeout(() => void check(), 500);
       })
       .catch(() => {
-        if (id === current) session?.report(null);
+        if (id !== current) return;
+        if (session) session.report(null);
+        else shellNeedsRetry = dirty = true;
       });
     return pending;
   }
@@ -81,7 +85,10 @@ export function createReaderChrome(port: Bridge, platform: ReturnType<typeof nat
       const changed =
         !shell || shell.surfaceHex !== surfaceHex || shell.isDarkIcons !== isDarkIcons;
       shell = { surfaceHex, isDarkIcons };
-      if (!owner() && changed) return sync(true);
+      if (!owner() && (changed || shellNeedsRetry)) return sync(true);
+    },
+    retryShell() {
+      if (shell && !owner() && shellNeedsRetry) return sync(true);
     },
     block(blocked: boolean) {
       if (volumeTurnBlocked === blocked) return;

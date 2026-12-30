@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { computePaperIndex } from "@/lib/v3-tokens";
 import { Icon } from "@/components/primitives";
 import type { ShelfBook } from "@/ports/types";
@@ -18,27 +18,20 @@ function displayFormat(book: ShelfBook) {
   return book.format === "COREADING" ? "共读" : book.format;
 }
 
+let graphemes: Intl.Segmenter | undefined;
+
 function firstGrapheme(text: string) {
   const trimmed = text.trim();
   if (!trimmed) return "书";
-  const Segmenter = (
-    Intl as unknown as {
-      Segmenter?: new (
-        locales?: string | string[],
-        options?: { granularity: "grapheme" },
-      ) => { segment: (value: string) => Iterable<{ segment: string }> };
-    }
-  ).Segmenter;
-  if (Segmenter) {
-    const first = Array.from(
-      new Segmenter(undefined, { granularity: "grapheme" }).segment(trimmed),
-    )[0];
+  if (typeof Intl.Segmenter === "function") {
+    graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    const first = graphemes.segment(trimmed)[Symbol.iterator]().next().value;
     if (first?.segment) return first.segment;
   }
-  return Array.from(trimmed)[0] || "书";
+  return trimmed[Symbol.iterator]().next().value ?? "书";
 }
 
-export function HardcoverCover({
+export const HardcoverCover = memo(function HardcoverCover({
   book,
   size = "grid",
   selected = false,
@@ -52,10 +45,10 @@ export function HardcoverCover({
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const paperIndex = computePaperIndex(book.stableIdentity);
   const thumb = size === "thumb";
-  const monogram = thumb ? firstGrapheme(book.title) : "";
   const author = authorIsKnown(book) ? book.author.trim() : "";
   const progress = book.isFinished ? 100 : Math.min(100, Math.max(0, book.progressPercent));
   const hasRealCover = Boolean(book.coverUrl && book.coverUrl !== failedSrc);
+  const monogram = thumb && !hasRealCover ? firstGrapheme(book.title) : "";
   const hasBindingIssue =
     book.bindingStatus === "missing" ||
     book.bindingStatus === "permission_lost" ||
@@ -65,8 +58,12 @@ export function HardcoverCover({
     <div
       data-paper-index={paperIndex}
       data-cover-kind={hasRealCover ? "image" : "typographic"}
-      style={{ backgroundColor: PAPER_WASHES[paperIndex] }}
-      className={`ps-book-cover relative w-full select-none motion-reduce:transform-none! motion-reduce:transition-none! [container-type:inline-size] [--ps-radius-book-spine:0px] [--ps-radius-book-edge:4px] ${
+      style={{
+        backgroundColor: PAPER_WASHES[paperIndex],
+        transform: "var(--ps-cover-motion, revert-layer)",
+        transition: "var(--ps-cover-motion, revert-layer)",
+      }}
+      className={`ps-book-cover relative w-full select-none motion-reduce:[--ps-cover-motion:none] [container-type:inline-size] [--ps-radius-book-spine:0px] [--ps-radius-book-edge:4px] ${
         selecting && selected ? "outline-2 outline-offset-2 outline-[var(--ink-primary)]" : ""
       }`}
     >
@@ -77,6 +74,7 @@ export function HardcoverCover({
           alt={book.title}
           className="h-full w-full object-cover"
           loading="lazy"
+          decoding="async"
           onError={() => setFailedSrc(book.coverUrl ?? null)}
         />
       ) : thumb ? (
@@ -156,4 +154,4 @@ export function HardcoverCover({
       ) : null}
     </div>
   );
-}
+});

@@ -30,7 +30,7 @@ type Options = {
   openSearch: () => void;
   canOpenBook: (book: ShelfBook) => boolean;
   openBook: (book: ShelfBook, target?: OpenTarget) => void;
-  leaveReader: () => void;
+  leaveReader: (next: () => void) => void;
   selectTab: (tab: PrimaryTab) => void;
   toggleTheme: () => void;
   showPaper: () => void;
@@ -134,8 +134,9 @@ export function useAppCommands(options: Options) {
       if (target) setJump((prev) => ({ ...target, readerKey, nonce: (prev?.nonce ?? 0) + 1 }));
       return;
     }
-    if (activeBook) options.leaveReader();
-    options.openBook(book, target);
+    options.leaveReader(() => {
+      if (options.canOpenBook(book)) options.openBook(book, target);
+    });
   }
 
   function openAtLocation(bookId: string, chapterIndex: number, location?: ReaderNoteLocation) {
