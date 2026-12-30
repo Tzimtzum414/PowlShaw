@@ -32,19 +32,23 @@ export interface AnchoredMark extends LocalTextMark {
 }
 const validColor = /^#[0-9a-f]{6}$/i;
 
+function presetName(color: string) {
+  return color === "gray" ? "blue" : presets.find((key) => key === color);
+}
+
 function paintOf(input: LocalMarkPaint) {
   const color =
     typeof input === "string" ? input : "customColor" in input ? input.customColor : input.color;
   if (typeof color !== "string") return null;
   if (typeof input !== "string" && "customColor" in input)
     return validColor.test(color) ? { color, customColor: color } : null;
-  if (color === "gray") return { color: "blue" };
-  if (presets.some((key) => key === color)) return { color };
+  const preset = presetName(color);
+  if (preset) return { color: preset };
   return validColor.test(color) ? { color } : null;
 }
 
 export function localMarkHex(mark: LocalTextMark, dark: boolean) {
-  const preset = mark.color === "gray" ? "blue" : presets.find((key) => key === mark.color);
+  const preset = presetName(mark.color);
   return mark.customColor ?? (preset ? (dark ? night : day)[preset] : mark.color);
 }
 
@@ -102,10 +106,11 @@ export function anchorLocalMarks(text: string, marks: readonly LocalTextMark[]):
     .map(({ start, end, color, customColor }) => {
       // Only legacy hex calls need swatch inference. An explicit custom color
       // may deliberately equal a preset and must not follow theme changes.
-      const preset = presets.find(
-        (key) =>
-          key === color || day[key] === color.toLowerCase() || night[key] === color.toLowerCase(),
-      );
+      const preset =
+        presetName(color) ??
+        presets.find(
+          (key) => day[key] === color.toLowerCase() || night[key] === color.toLowerCase(),
+        );
       const paint = customColor
         ? { color: customColor, customColor }
         : preset
@@ -145,7 +150,15 @@ export function restoreLocalMarks(text: string, input: unknown) {
   const hash = fingerprint(text);
   const marks: LocalTextMark[] = [];
   const orphans: AnchoredMark[] = [];
-  for (const candidate of updateLocalMarks(input, 0, 0, null)) {
+  // Older migrations wrote the gray preset as an invalid custom color.
+  const stored = Array.isArray(input)
+    ? input.map((mark) =>
+        mark?.color === "gray" && mark.customColor === "gray"
+          ? { ...mark, color: "blue", customColor: undefined }
+          : mark,
+      )
+    : input;
+  for (const candidate of updateLocalMarks(stored, 0, 0, null)) {
     const m = candidate as AnchoredMark;
     if (
       typeof m.quote !== "string" ||

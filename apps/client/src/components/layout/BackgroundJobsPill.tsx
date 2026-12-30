@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/primitives";
 import type { ByosSyncProgress, LibraryOpProgress } from "@/ports/types";
 import type { PrimaryTab } from "./AppShell";
@@ -28,7 +28,7 @@ const libraryLabels = {
 };
 
 const actionClass =
-  "ps-ui-label min-h-[40px] min-w-[40px] cursor-pointer rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2.5 text-[13px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)] disabled:opacity-45";
+  "ps-ui-label min-h-[40px] min-w-[40px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] cursor-pointer rounded-[var(--ps-radius-control)] border-0 bg-transparent px-2.5 text-[13px] text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)] hover:text-[var(--ink-primary)] disabled:opacity-45";
 
 function cloudLabel(phase: ByosSyncProgress["phase"] | undefined) {
   switch (phase) {
@@ -98,7 +98,7 @@ function JobCard({
             type="button"
             aria-label="收起任务浮窗"
             title="收起为迷你胶囊"
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
+            className="flex h-8 w-8 [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
             onClick={onCollapse}
           >
             <Icon name="minimize" size={14} />
@@ -107,7 +107,7 @@ function JobCard({
             type="button"
             aria-label="隐藏任务浮窗（后台静默继续）"
             title="隐藏（后台静默继续）"
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
+            className="flex h-8 w-8 [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
             onClick={onHide}
           >
             <Icon name="x" size={15} />
@@ -171,25 +171,42 @@ export function BackgroundJobsPill({
   });
   const [mode, setMode] = useState<"expanded" | "collapsed" | "hidden">("expanded");
   const [hiddenJobKey, setHiddenJobKey] = useState<string>("");
-  const [cancellingCloud, setCancellingCloud] = useState(false);
+  const [cancellingJobKey, setCancellingJobKey] = useState<string | null>(null);
+  const cancelTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  const clearCancelTimer = () => {
+    if (cancelTimerRef.current !== null) {
+      window.clearTimeout(cancelTimerRef.current);
+      cancelTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearCancelTimer();
+    };
+  }, []);
 
   const libraryLabel = activeTab !== "shelf" && libraryOp ? libraryLabels[libraryOp.phase] : null;
   const sync = isTerminalPhase(byosProgress?.phase) ? null : byosProgress;
   const showCloud = byosSyncing || !!sync;
   const showIndex = !libraryLabel && !showCloud && ftsPendingBooks > 0 && !indexDismissed;
-  const activeJobKey = [
-    libraryLabel ? `lib:${libraryOp?.phase}` : "",
-    showCloud
-      ? `cloud:${(sync as { jobId?: string } | null)?.jobId ?? sync?.phase ?? "active"}`
-      : "",
-  ]
+  const cloudJobKey = showCloud ? `cloud:${sync?.jobId || sync?.phase || "active"}` : "";
+  const cancellingCloud = !!cloudJobKey && cancellingJobKey === cloudJobKey;
+  const activeJobKey = [libraryLabel ? `lib:${libraryOp?.phase}` : "", cloudJobKey]
     .filter(Boolean)
     .join("|");
 
-  // Reset silent/cancelling state when a brand-new job begins or finishes.
+  // Reset silent/cancelling state whenever the active cloud job changes or ends.
   useEffect(() => {
-    if (!showCloud) setCancellingCloud(false);
-  }, [showCloud]);
+    if (!cloudJobKey || (cancellingJobKey && cancellingJobKey !== cloudJobKey)) {
+      clearCancelTimer();
+      setCancellingJobKey(null);
+    }
+  }, [cloudJobKey, cancellingJobKey]);
 
   useEffect(() => {
     if (!activeJobKey) {
@@ -216,7 +233,7 @@ export function BackgroundJobsPill({
       : sync && sync.bytesPerSec > 0
         ? `${Math.ceil(sync.bytesPerSec / 1024)} KB/s`
         : "";
-  const cloudCancellable = (sync as { cancellable?: boolean } | null)?.cancellable !== false;
+  const cloudCancellable = sync?.cancellable !== false;
 
   const hideCurrent = () => {
     setHiddenJobKey(activeJobKey);
@@ -244,7 +261,7 @@ export function BackgroundJobsPill({
         <button
           type="button"
           aria-label="隐藏任务胶囊（后台静默继续）"
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
+          className="flex h-8 w-8 [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
           onClick={hideCurrent}
         >
           <Icon name="x" size={14} />
@@ -283,11 +300,18 @@ export function BackgroundJobsPill({
           onCancel={
             cloudCancellable
               ? () => {
-                  if (cancellingCloud) return;
-                  setCancellingCloud(true);
+                  if (cancellingCloud || !cloudJobKey) return;
+                  const targetJobKey = cloudJobKey;
+                  clearCancelTimer();
+                  setCancellingJobKey(targetJobKey);
                   void Promise.resolve(onCancelByosSync()).finally(() => {
-                    // Keep cancelling indicator briefly until terminal event clears showCloud.
-                    window.setTimeout(() => setCancellingCloud(false), 1800);
+                    if (!mountedRef.current) return;
+                    // Keep cancelling indicator briefly only for this exact job.
+                    clearCancelTimer();
+                    cancelTimerRef.current = window.setTimeout(() => {
+                      cancelTimerRef.current = null;
+                      setCancellingJobKey((current) => (current === targetJobKey ? null : current));
+                    }, 1800);
                   });
                 }
               : undefined

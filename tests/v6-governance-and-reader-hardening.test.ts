@@ -274,6 +274,37 @@ describe("V6 governance & reader hardening", () => {
       expect(allowed.ok).toBe(true);
     });
 
+    it.each(["move", "delete", "merge_prev"] as const)(
+      "remaps the active resume point on chapter %s independently of the furthest position",
+      async (action) => {
+        const f = await seedCoReadingFixture();
+        await handle.client.execute({
+          sql: `UPDATE reading_enrollments SET last_chapter_index=2,last_scroll_paragraph=0,
+            current_chapter_index=?,current_scroll_paragraph=1,current_scroll_ratio=0.5
+            WHERE book_id=?`,
+          args: [action === "move" ? 1 : 2, f.bookId],
+        });
+        const chapterId = f.ch2;
+        const op =
+          action === "move"
+            ? { action, chapterId, direction: "up" as const }
+            : { action, chapterId };
+        expect(
+          await mutateAdminReadingChapter(handle.client, f.admin, "mirror-test", op),
+        ).toMatchObject({ ok: true });
+        const progress = await handle.client.execute({
+          sql: `SELECT current_chapter_index,current_scroll_paragraph,current_scroll_ratio
+            FROM reading_enrollments WHERE book_id=?`,
+          args: [f.bookId],
+        });
+        expect(progress.rows[0]).toEqual({
+          current_chapter_index: action === "move" ? 2 : 1,
+          current_scroll_paragraph: action === "move" ? 1 : action === "delete" ? 0 : 4,
+          current_scroll_ratio: action === "move" ? 0.5 : 0,
+        });
+      },
+    );
+
     it("preserves the resume paragraph on reorder and clears it if the chapter disappears", async () => {
       const f = await seedCoReadingFixture();
       await handle.client.execute({

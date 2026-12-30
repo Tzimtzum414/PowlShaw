@@ -185,6 +185,37 @@ describe("co-reading dual-track reading progress resume", () => {
     }
   });
 
+  it("keeps the active resume point when completing a chapter from the matrix", async () => {
+    const { client } = await createP2Database();
+    try {
+      const userId = await seedUser(client);
+      const bookSlug = "matrix-resume";
+      await seedReadingBook(client, userId, bookSlug);
+      await enrollReadingBook(client, userId, { bookSlug, authorSlug: null });
+      const resume = { currentChapterIndex: 2, currentScrollParagraph: 1, currentScrollRatio: 0.5 };
+      const progress = { bookSlug, lastChapterIndex: 4, lastScrollParagraph: 0 };
+      expect(
+        await syncReadingProgress(client, userId, {
+          ...progress,
+          ...resume,
+          completedChapterIndices: [],
+        }),
+      ).toMatchObject({ ok: true, ...resume });
+      for (const lastChapterIndex of [4, 5]) {
+        expect(
+          await syncReadingProgress(client, userId, {
+            ...progress,
+            lastChapterIndex,
+            completedChapterIndices: [lastChapterIndex],
+            replaceCompleted: false,
+          }),
+        ).toMatchObject({ ok: true, ...resume, lastChapterIndex });
+      }
+    } finally {
+      client.close();
+    }
+  });
+
   it("pickFresherResume chooses the fresher timestamp and respects maxChapter", () => {
     const picked = pickFresherResume(
       {

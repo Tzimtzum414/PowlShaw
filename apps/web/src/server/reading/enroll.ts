@@ -323,6 +323,9 @@ async function updatePosition(
   // 3) the previous session write is older than 30s (prevents cross-device clock skew from blocking updates).
   const acceptPositionExpr = `(enr.last_read_at = '' OR incoming.recorded_at >= enr.last_read_at OR enr.updated_at < incoming.stale_cutoff)`;
 
+  // The matrix checks chapters with replaceCompleted=false and no active position.
+  // Only legacy clients omit both fields and use last_* as their resume point.
+  const legacyResume = input.replaceCompleted === undefined && !isPositionUpdate;
   // Explicit progress replacement can rewind the resume pointer independently of visibility.
   const rewind =
     "(incoming.recorded_at >= enr.updated_at AND enr.current_chapter_index > incoming.chapter)";
@@ -338,34 +341,39 @@ async function updatePosition(
                  last_scroll_paragraph = ${
                    input.replaceCompleted === true
                      ? "CASE WHEN incoming.recorded_at >= enr.updated_at AND MAX(1, incoming.chapter) <> enr.last_chapter_index THEN 0 ELSE enr.last_scroll_paragraph END"
-                     : `CASE WHEN incoming.chapter > enr.last_chapter_index
-                   OR (incoming.chapter = enr.last_chapter_index AND (incoming.recorded_at >= enr.updated_at OR (${
-                     isPositionUpdate ? "1" : "0"
-                   } = 1 AND ${acceptPositionExpr})))
-                   THEN incoming.paragraph ELSE enr.last_scroll_paragraph END`
+                     : `CASE WHEN incoming.chapter > enr.last_chapter_index THEN incoming.paragraph
+                         WHEN incoming.chapter = enr.last_chapter_index THEN MAX(enr.last_scroll_paragraph, incoming.paragraph)
+                         ELSE enr.last_scroll_paragraph END`
                  },
                  current_chapter_index = ${
                    input.replaceCompleted === true
                      ? `CASE WHEN ${rewind} THEN incoming.chapter ELSE enr.current_chapter_index END`
                      : isPositionUpdate
                        ? `CASE WHEN ${acceptPositionExpr} THEN incoming.cur_chapter ELSE enr.current_chapter_index END`
-                       : `CASE WHEN incoming.chapter > enr.last_chapter_index THEN incoming.chapter ELSE enr.current_chapter_index END`
+                       : legacyResume
+                         ? `CASE WHEN incoming.chapter > enr.last_chapter_index THEN incoming.chapter ELSE enr.current_chapter_index END`
+                         : "enr.current_chapter_index"
                  },
                  current_scroll_paragraph = ${
                    input.replaceCompleted === true
                      ? `CASE WHEN ${rewind} THEN 0 ELSE enr.current_scroll_paragraph END`
                      : isPositionUpdate
                        ? `CASE WHEN ${acceptPositionExpr} THEN incoming.cur_paragraph ELSE enr.current_scroll_paragraph END`
-                       : `CASE WHEN incoming.chapter > enr.last_chapter_index
-                            OR (incoming.chapter = enr.last_chapter_index AND incoming.recorded_at >= enr.updated_at)
+                       : legacyResume
+                         ? `CASE WHEN incoming.chapter > enr.last_chapter_index
+                            OR (incoming.chapter = enr.last_chapter_index AND incoming.chapter = enr.current_chapter_index
+                                AND incoming.recorded_at >= enr.updated_at)
                           THEN incoming.paragraph ELSE enr.current_scroll_paragraph END`
+                         : "enr.current_scroll_paragraph"
                  },
                  current_scroll_ratio = ${
                    input.replaceCompleted === true
                      ? `CASE WHEN ${rewind} THEN 0 ELSE enr.current_scroll_ratio END`
                      : isPositionUpdate
                        ? `CASE WHEN ${acceptPositionExpr} THEN incoming.cur_ratio ELSE enr.current_scroll_ratio END`
-                       : `CASE WHEN incoming.chapter > enr.last_chapter_index THEN 0 ELSE enr.current_scroll_ratio END`
+                       : legacyResume
+                         ? `CASE WHEN incoming.chapter > enr.last_chapter_index THEN 0 ELSE enr.current_scroll_ratio END`
+                         : "enr.current_scroll_ratio"
                  },
                  last_read_at = ${
                    isPositionUpdate

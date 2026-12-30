@@ -287,9 +287,13 @@ describe("reading system bug regressions", () => {
       bookSlug: "shorten-book",
       lastChapterIndex: 5,
       lastScrollParagraph: 1,
+      currentChapterIndex: 5,
+      currentScrollParagraph: 3,
+      currentScrollRatio: 0.75,
       completedChapterIndices: [1, 2, 3, 4, 5],
     });
     expect((await findEnrollment(handle.client, bookId, memberId))?.last_chapter_index).toBe(5);
+    expect((await findEnrollment(handle.client, bookId, memberId))?.current_chapter_index).toBe(5);
 
     // Re-upload shorter 2-chapter edition
     const twoChapters = makeEpub({
@@ -313,9 +317,13 @@ describe("reading system bug regressions", () => {
       "committed",
     );
 
-    // Enrollment frontier must be clamped to 2 so progress sync never breaks with 400
+    // Both furthest and active resume pointers must be clamped to 2 with stale offsets reset
     const clamped = await findEnrollment(handle.client, bookId, memberId);
     expect(clamped?.last_chapter_index).toBe(2);
+    expect(clamped?.last_scroll_paragraph).toBe(0);
+    expect(clamped?.current_chapter_index).toBe(2);
+    expect(clamped?.current_scroll_paragraph).toBe(0);
+    expect(clamped?.current_scroll_ratio).toBe(0);
     const syncAfter = await syncReadingProgress(handle.client, memberId, {
       bookSlug: "shorten-book",
       lastChapterIndex: clamped?.last_chapter_index ?? 1,

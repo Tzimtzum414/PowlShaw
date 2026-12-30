@@ -20,7 +20,12 @@ export interface NoteMetaRecord {
 const REMOVED = "原书已移除";
 const LIBRARY_ORIGIN_LABEL = "破晓文库";
 const META_STORAGE_KEY = "ps_v3_note_meta_v1";
-const LIBRARY_META_KEY = "ps_v3_library_work_meta_v1";
+// Unscoped v1 records cannot be safely attributed to the active account.
+function libraryMetaKey(scope: string) {
+  return "ps_v3_library_work_meta_v2:" + scope;
+}
+
+type NoteReference = Pick<ReaderHighlightMark, "partition" | "id" | "localLibraryScope">;
 
 function readMetaMap(): Record<string, NoteMetaRecord> {
   try {
@@ -41,7 +46,8 @@ function writeMetaMap(map: Record<string, NoteMetaRecord>) {
   }
 }
 
-export function noteMetaKey(mark: Pick<ReaderHighlightMark, "partition" | "id">): string {
+export function noteMetaKey(mark: NoteReference): string {
+  if (mark.localLibraryScope) return "library:" + JSON.stringify([mark.localLibraryScope, mark.id]);
   return `${mark.partition ?? "personal"}:${mark.id}`;
 }
 
@@ -49,9 +55,7 @@ export function getAllNoteMeta(): Record<string, NoteMetaRecord> {
   return readMetaMap();
 }
 
-export function toggleNoteStar(
-  mark: Pick<ReaderHighlightMark, "partition" | "id">,
-): Record<string, NoteMetaRecord> {
+export function toggleNoteStar(mark: NoteReference): Record<string, NoteMetaRecord> {
   const map = readMetaMap();
   const key = noteMetaKey(mark);
   const prev = map[key] ?? {};
@@ -63,7 +67,7 @@ export function toggleNoteStar(
 }
 
 export function setNoteTags(
-  mark: Pick<ReaderHighlightMark, "partition" | "id">,
+  mark: NoteReference,
   tags: readonly string[],
 ): Record<string, NoteMetaRecord> {
   const cleaned = [
@@ -86,9 +90,11 @@ export function rememberLibraryWorkMeta(
   author: string,
   chapterKey?: string,
   chapterTitle?: string,
+  accountScope?: string | null,
 ) {
   try {
-    const raw = localStorage.getItem(LIBRARY_META_KEY);
+    const key = libraryMetaKey(accountScope?.trim() || "guest");
+    const raw = localStorage.getItem(key);
     const map: Record<
       string,
       { title: string; author: string; chapters?: Record<string, string> }
@@ -97,7 +103,7 @@ export function rememberLibraryWorkMeta(
     const chapters = { ...(prev.chapters ?? {}) };
     if (chapterKey && chapterTitle) chapters[chapterKey] = chapterTitle;
     map[slug] = { title: title || prev.title, author: author || prev.author, chapters };
-    localStorage.setItem(LIBRARY_META_KEY, JSON.stringify(map));
+    localStorage.setItem(key, JSON.stringify(map));
   } catch {
     /* ignore */
   }
@@ -112,8 +118,8 @@ export function loadLibraryLocalMarks(accountScope?: string | null): ReaderHighl
     { title?: string; author?: string; chapters?: Record<string, string> }
   > = {};
   try {
-    const raw = localStorage.getItem(LIBRARY_META_KEY);
-    if (raw) workMeta = JSON.parse(raw);
+    const raw = localStorage.getItem(libraryMetaKey(targetScope));
+    if (raw) workMeta = JSON.parse(raw) ?? {};
   } catch {
     workMeta = {};
   }
@@ -142,9 +148,20 @@ export function loadLibraryLocalMarks(accountScope?: string | null): ReaderHighl
       }
       if (!Array.isArray(parsed)) continue;
       const meta = workMeta[workSlug];
-      parsed.forEach((entry: Record<string, unknown>, idx: number) => {
-        const quote = typeof entry["quote"] === "string" ? entry["quote"].trim() : "";
-        if (!quote) return;
+      parsed.forEach((entry: Record<string, unknown>) => {
+        if (!entry || typeof entry !== "object") return;
+        const { start, end, quote } = entry;
+        if (
+          typeof start !== "number" ||
+          !Number.isSafeInteger(start) ||
+          start < 0 ||
+          typeof end !== "number" ||
+          !Number.isSafeInteger(end) ||
+          typeof quote !== "string" ||
+          !quote.trim() ||
+          quote.length !== end - start
+        )
+          return;
         const rawColor = typeof entry["color"] === "string" ? entry["color"] : "yellow";
         const color: HighlightColor =
           rawColor === "red" || rawColor === "green" || rawColor === "yellow" ? rawColor : "gray";
@@ -153,7 +170,8 @@ export function loadLibraryLocalMarks(accountScope?: string | null): ReaderHighl
             ? (entry["customColor"] as `#${string}`)
             : undefined;
         out.push({
-          id: `lib:${workSlug}:${chapterSlug}:${entry["start"] ?? idx}:${entry["end"] ?? idx}`,
+          id: `lib:${workSlug}:${chapterSlug}:${start}:${end}`,
+          localLibraryScope: targetScope,
           partition: "personal",
           bookId: `library:${workSlug}`,
           bookTitle: meta?.title || workSlug,
@@ -162,8 +180,8 @@ export function loadLibraryLocalMarks(accountScope?: string | null): ReaderHighl
           chapterKey: chapterSlug,
           chapterTitle: meta?.chapters?.[chapterSlug] || chapterSlug || "正文",
           paragraphIndex: 0,
-          startUtf16: typeof entry["start"] === "number" ? entry["start"] : 0,
-          endUtf16: typeof entry["end"] === "number" ? entry["end"] : quote.length,
+          startUtf16: start,
+          endUtf16: end,
           exact: quote,
           prefix: typeof entry["prefix"] === "string" ? entry["prefix"] : "",
           suffix: typeof entry["suffix"] === "string" ? entry["suffix"] : "",

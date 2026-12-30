@@ -651,9 +651,24 @@ async function commitReadingBook(input: {
         // which would otherwise make every subsequent progress sync fail with 400 invalid_input.
         await tx.execute({
           sql: `UPDATE reading_enrollments
-                   SET last_chapter_index = ?
-                 WHERE book_id = ? AND last_chapter_index > ?`,
-          args: [chapters.length, bookId, chapters.length],
+                   SET last_chapter_index = CASE WHEN last_chapter_index > ? THEN ? ELSE last_chapter_index END,
+                       last_scroll_paragraph = CASE WHEN last_chapter_index > ? THEN 0 ELSE last_scroll_paragraph END,
+                       current_chapter_index = CASE WHEN current_chapter_index > ? THEN ? ELSE current_chapter_index END,
+                       current_scroll_paragraph = CASE WHEN current_chapter_index > ? THEN 0 ELSE current_scroll_paragraph END,
+                       current_scroll_ratio = CASE WHEN current_chapter_index > ? THEN 0 ELSE current_scroll_ratio END
+                 WHERE book_id = ? AND (last_chapter_index > ? OR current_chapter_index > ?)`,
+          args: [
+            chapters.length,
+            chapters.length,
+            chapters.length,
+            chapters.length,
+            chapters.length,
+            chapters.length,
+            chapters.length,
+            bookId,
+            chapters.length,
+            chapters.length,
+          ],
         });
       }
       if (hasChapters) await finishBookReset(tx, bookId, timestamp);
