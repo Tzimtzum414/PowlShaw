@@ -59,14 +59,6 @@ import {
 } from "../reading/permissions";
 import { enrollReadingBook, syncReadingProgress } from "../reading/enroll";
 import {
-  completeMemberReadingSubmit,
-  readCommittedMemberBook,
-  renewMemberReadingUpload,
-  submitMemberReadingBook,
-  uploadMemberReadingChunk,
-  withdrawMemberReadingBook,
-} from "../reading/member-submit";
-import {
   readingLobbyFields,
   readingLobbyFrom,
   readingLobbySubmitter,
@@ -91,6 +83,9 @@ import { getStorageProvider } from "../storage";
 import { issueSubscription, retryRevocations } from "../reading/revocation-push";
 import { publicCoverUrlFromSetting } from "../reading/covers";
 import { mobilePrivateConditionalJson } from "./anthology";
+
+// Load upload parsing and validation only when handling a submission.
+const memberUploads = () => import("../reading/member-submit");
 
 type Device = NonNullable<Awaited<ReturnType<typeof getLiveDevice>>>;
 type Row = Record<string, unknown>;
@@ -439,6 +434,7 @@ export async function withDeviceV3(
       const prior = await one(tx, receiptSql, [uid, input.operationId]);
       if (prior) {
         if (prior["digest"] !== digest) fail("operation_conflict", 409);
+        const { readCommittedMemberBook } = await memberUploads();
         return readCommittedMemberBook(tx, device.actor, target);
       }
       await receipt(tx, uid, input.operationId, digest, { jobId: target.jobId });
@@ -475,6 +471,7 @@ export async function withDeviceV3(
         missing();
       const saved = JSON.parse(String(prior["response_json"]));
       if (id === "POST reading/submit") {
+        const { renewMemberReadingUpload } = await memberUploads();
         const renewed = await renewMemberReadingUpload(
           tx,
           getStorageProvider(),
@@ -1737,21 +1734,27 @@ async function dispatch(
     case "PUT profile/avatar":
       domain(await updateAccountAvatar(db, uid, input.bytes, input.expectedRevision));
       return profile(db, uid);
-    case "POST reading/submit":
+    case "POST reading/submit": {
+      const { submitMemberReadingBook } = await memberUploads();
       return submissionData(
         domain(await submitMemberReadingBook(db, getStorageProvider(), device.actor, input)),
       );
-    case "POST reading/submit/chunk":
+    }
+    case "POST reading/submit/chunk": {
+      const { uploadMemberReadingChunk } = await memberUploads();
       return submissionData(
         domain(await uploadMemberReadingChunk(db, getStorageProvider(), device.actor, input)),
       );
+    }
     case "POST reading/submit/complete": {
+      const { completeMemberReadingSubmit } = await memberUploads();
       const done = submissionData(
         domain(await completeMemberReadingSubmit(db, getStorageProvider(), device.actor, input)),
       );
       return done;
     }
     case "POST reading/withdraw": {
+      const { withdrawMemberReadingBook } = await memberUploads();
       const done = submissionData(
         domain(
           await withdrawMemberReadingBook(

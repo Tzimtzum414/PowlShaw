@@ -47,7 +47,12 @@ export default defineConfig({
     ],
   },
   test: {
-    include: ["tests/**/*.test.ts", "packages/**/*.test.ts", "tools/**/*.test.ts"],
+    include: [
+      "tests/**/*.test.ts",
+      "packages/**/*.test.ts",
+      "tools/**/*.test.ts",
+      "apps/continuity/*.test.mjs",
+    ],
     environment: "node",
     // @libsql/client ships a native addon that can segfault a worker thread at
     // exit; fork isolation keeps the vitest process exit code truthful.

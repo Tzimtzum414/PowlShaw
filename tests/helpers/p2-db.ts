@@ -143,7 +143,10 @@ export async function seedSession(client: LibsqlClient, input: SeedSessionInput)
       id,
       input.userId,
       input.tokenHash,
-      input.expiresAt ?? isoAt(30 * 24 * 3600 * 1000),
+      // HTTP handlers use wall time, while domain tests inject P2_NOW.
+      // Tests of expiry pass their own explicit boundary.
+      input.expiresAt ??
+        new Date(Math.max(Date.now(), Date.parse(P2_NOW)) + 30 * 86400000).toISOString(),
       input.createdAt ?? P2_NOW,
     ],
   });

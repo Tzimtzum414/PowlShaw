@@ -75,7 +75,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      SITE_URL: ${{ secrets.SITE_URL }}
+      # Same canonical origin as the event and cache jobs. Never forward a bearer to a redirect.
+      SITE_URL: https://powlshaw.com
       CLEANUP_SECRET: ${{ secrets.CLEANUP_SECRET }}
       EXPLICIT_CLEANUP: ${{ github.event_name == 'workflow_dispatch' && inputs.cleanup == true }}
     steps:
@@ -94,15 +95,23 @@ jobs:
             echo "Skipping scheduled cleanup: SITE_URL or CLEANUP_SECRET is not configured."
             exit 0
           fi
-          code=$(curl -sS --max-time 300 -o /tmp/cleanup.json -w "%{http_code}" \
+          output="$RUNNER_TEMP/cleanup.json"
+          code=$(curl -sS --connect-timeout 10 --max-time 300 -o "$output" -w "%{http_code}" \
             -X POST "${SITE_URL%/}/api/internal/cleanup-expired" \
             -H "Authorization: Bearer $CLEANUP_SECRET")
-          cat /tmp/cleanup.json
-          if [ "$code" = "200" ]; then
+          if [ "$code" = "200" ] && jq -es '
+            length == 1 and (.[0] | .ok == true
+              and (.verifiedAt | type == "string" and length > 0)
+              and (.completedAt | type == "string" and length > 0)
+              and (.batches | type == "number")
+              and (.deleted | type == "object"))' "$output" >/dev/null; then
+            echo "Verified cleanup completed."
             exit 0
           fi
-          if [ "$EXPLICIT_CLEANUP" != "true" ] && [ "$code" = "503" ] && grep -Eq '"error"[[:space:]]*:[[:space:]]*"(cleanup_disabled|cleanup_not_configured)"' /tmp/cleanup.json; then
-            echo "Skipping scheduled cleanup: app deployment has not opted in via CLEANUP_ENABLED=1."
+          if [ "$EXPLICIT_CLEANUP" != "true" ] && [ "$code" = "503" ] && jq -es '
+            length == 1 and (.[0].error == "cleanup_disabled" or .[0].error == "cleanup_not_configured")' "$output" >/dev/null; then
+            echo "Skipping scheduled cleanup: deployment has not opted in."
             exit 0
           fi
+          echo "::error::Cleanup was not confirmed (HTTP $code). Check the main origin and backup gate."
           exit 1

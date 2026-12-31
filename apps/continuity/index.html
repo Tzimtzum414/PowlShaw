@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>破晓 PowlShaw · 离线阅读与下载</title>
+    <link rel="icon" href="/brand-mark.svg" />
+    <style>
+      :root {
+        --paper: #f7f6f3;
+        --ink: #1b1a18;
+        --sub: #504d47;
+        --line: #7d7870;
+        --accent: #9e2a22;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --paper: #161412;
+          --ink: #ebe6de;
+          --sub: #c2bbb0;
+          --accent: #ebe6de;
+        }
+      }
+      body {
+        background: var(--paper);
+        color: var(--ink);
+        margin: 0;
+        font:
+          1rem/1.8 "Noto Serif SC",
+          "Source Han Serif SC",
+          Georgia,
+          serif;
+      }
+      main {
+        max-width: 36rem;
+        margin: auto;
+        padding: 3rem 1.25rem;
+      }
+      header,
+      footer,
+      nav {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 1rem;
+      }
+      header {
+        border-bottom: 1px solid var(--line);
+        padding-bottom: 1rem;
+        letter-spacing: 0.12em;
+      }
+      h1 {
+        font-size: clamp(1.5rem, 5vw, 2rem);
+        margin: 2rem 0 0.5rem;
+      }
+      h2 {
+        font-size: 1.25rem;
+        margin: 2rem 0 0.5rem;
+      }
+      p,
+      footer {
+        color: var(--sub);
+      }
+      a {
+        color: var(--accent);
+        text-underline-offset: 0.25em;
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+      }
+      a:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: 4px;
+      }
+      .primary {
+        background: var(--ink);
+        color: var(--paper);
+        text-decoration: none;
+        padding: 0 1.25rem;
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+        column-gap: 1.25rem;
+      }
+      li {
+        border-bottom: 1px solid var(--line);
+      }
+      li a {
+        display: flex;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      small {
+        color: var(--sub);
+        font-family: system-ui, sans-serif;
+      }
+      footer {
+        font-size: 0.9rem;
+        justify-content: space-between;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="/brand-mark.svg" width="44" height="44" alt="" /><strong>破晓 · POWLSHAW</strong>
+      </header>
+      <h1>{{heading}}</h1>
+      <p>
+        已保存在这台设备上的作品仍可离线阅读。在线服务中断期间，登录、投稿、评论和同步暂不可用。请保留本地草稿和浏览器数据，恢复后再提交。
+      </p>
+      <nav aria-label="阅读和重试">
+        <a class="primary" href="/offline">打开离线书架</a><a href="/">重试进入主站</a>
+      </nav>
+      <h2>下载破晓阅读器 · v{{version}}</h2>
+      <p>已安装的阅读器可继续打开本地书籍。新安装不会自动带入原有书架。</p>
+      <ul>
+        {{links}}
+      </ul>
+      <footer>
+        <span>iOS 为未签名安装包，需自行签名。</span
+        ><a href="{{release}}" rel="noreferrer">全部版本与校验文件 ↗</a>
+      </footer>
+    </main>
+  </body>
+</html>
