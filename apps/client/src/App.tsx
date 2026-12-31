@@ -35,10 +35,6 @@ import { useOverlayViewport } from "@/components/primitives/useOverlayViewport";
 import type { NativeAuthModalHandle } from "@/features/auth/AuthAndGlobalOverlays";
 
 import type { BookRemoveConfirmPlan } from "@/features/bookshelf/BookRemoveDialog";
-import {
-  formatRemoveOutcomeNotice,
-  importFailureNotice,
-} from "@/features/bookshelf/bookshelf-import";
 import type { CoReadingViewProps } from "@/features/coreading/CoReadingView";
 import type { PowlshawSpaceViewProps } from "@/features/powlshaw/PowlshawSpaceView";
 import type { AskboxFocusTarget } from "@/features/powlshaw/AskboxView";
@@ -50,7 +46,6 @@ import {
 } from "@powlshaw/contracts";
 import type { CloudSyncFocusTarget } from "@/components/layout/BackgroundJobsPill";
 import type { DriveProvider } from "@/ports/types";
-import { driveCallback, autoSyncKey, readAutoSyncOnLaunch } from "@/features/profile/cloudPresets";
 import { WishProvider } from "@/features/wishlist/WishProvider";
 import { ProgressQueue } from "@/reader/reading-progress";
 import { BookWindow } from "@/reader/book-window";
@@ -141,6 +136,16 @@ import type {
 const BookshelfView = lazy(() =>
   import("@/features/bookshelf/BookshelfView").then((m) => ({ default: m.BookshelfView })),
 );
+const AUTO_SYNC_KEY = "powlshaw.profile.autoSyncOnLaunch";
+function readAutoSyncOnLaunch(initial = false) {
+  try {
+    const stored = localStorage.getItem(AUTO_SYNC_KEY);
+    return stored === null ? initial : stored === "true";
+  } catch {
+    return initial;
+  }
+}
+
 const LazyBackgroundJobsPill = lazy(() =>
   import("@/components/layout/BackgroundJobsPill").then((m) => ({
     default: m.BackgroundJobsPill,
@@ -3488,7 +3493,7 @@ export function App() {
       setAutoSyncDraft(null);
       acceptCloudStatus({ ...next, autoSyncOnLaunch });
       try {
-        localStorage.setItem(autoSyncKey, String(autoSyncOnLaunch));
+        localStorage.setItem(AUTO_SYNC_KEY, String(autoSyncOnLaunch));
       } catch {
         notify("云盘已连接，启动同步偏好未能保存", "error");
       }
@@ -3607,6 +3612,7 @@ export function App() {
           (callback.nonce && callback.nonce !== pending.nonce)
         )
           return;
+        const { driveCallback } = await import("@/features/profile/cloudPresets");
         const result = driveCallback(callback.url, provider);
         if (!result || result.nonce !== pending.nonce) return;
         if (result.error || !result.code || pending.expiresAtMs <= Date.now()) {
@@ -3779,7 +3785,9 @@ export function App() {
     const stop = onImportFailures((report) => {
       if (!report.failures.length) return;
       reported = true;
-      setImportNotice(importFailureNotice(report));
+      void import("@/features/bookshelf/bookshelf-import").then(({ importFailureNotice }) => {
+        setImportNotice(importFailureNotice(report));
+      });
     });
     try {
       const imported = await action();
@@ -4044,6 +4052,7 @@ export function App() {
     void refreshShelf(true);
     void refreshGroups(true);
     invalidateStats();
+    const { formatRemoveOutcomeNotice } = await import("@/features/bookshelf/bookshelf-import");
     const outcome = formatRemoveOutcomeNotice(result, options.mode);
     if (outcome.detail) setImportNotice(outcome.detail);
     notify(outcome.message, outcome.tone);
@@ -5320,7 +5329,7 @@ export function App() {
                       setAutoSyncDraft(enabled);
                       return;
                     }
-                    localStorage.setItem(autoSyncKey, String(enabled));
+                    localStorage.setItem(AUTO_SYNC_KEY, String(enabled));
                     setByos((prev) => ({ ...prev, autoSyncOnLaunch: enabled }));
                   }}
                   onTestByosConnection={(input) => port.testByosConnection(input)}
