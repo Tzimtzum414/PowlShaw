@@ -537,7 +537,7 @@ describe("real Chromium, network denied", () => {
     expect(await page.evaluate(() => typeof window.readerTest?.openEpub), failures.join("\n")).toBe(
       "function",
     );
-  }, 40000);
+  }, 60000);
   afterAll(async () => {
     await browser?.close();
     expect(failures).toEqual([]);

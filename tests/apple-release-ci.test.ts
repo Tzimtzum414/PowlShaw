@@ -463,3 +463,32 @@ describe("Release checksums", () => {
     assert.throws(() => mergeChecksums(conflict, local, "", unexpected), /digest differs/);
   });
 });
+
+describe("Publish-from-run workflow", () => {
+  const publishFromRun = workflow("client-v3-publish-from-run");
+
+  it("validates source run, guards tag drift strictly to CI/tests, and reuses the release publisher", () => {
+    const publish = job(publishFromRun, "publish");
+    for (const check of [
+      "workflow_dispatch:",
+      "contents: write",
+      "actions: read",
+      '[[ ! "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]',
+      '[[ "$RUN_PATH" != ".github/workflows/client-v3-release.yml" ]]',
+      'if [[ "$ALLOW_CI_ONLY_DRIFT" != "true" ]]',
+      'for pair in "${LS_REMOTE}...${RUN_SHA}" "${RUN_SHA}...${LS_REMOTE}"; do',
+      'test("^(\\\\.github/workflows/|tests/)") | not',
+      'if [[ "$FILE_COUNT" -ge 300 ]]',
+      "(.expired == false)",
+      "^powlshaw-v3-macos(-fb[1-3])?$",
+      "^powlshaw-v3-ios(-fb[1-3])?$",
+      "gh run download",
+      "node scripts/publish-client-release-assets.mjs",
+      '--sha "$TARGET_SHA"',
+    ]) {
+      assert.ok(publishFromRun.includes(check), `Missing guard: ${check}`);
+    }
+    assert.ok(publish.includes("timeout-minutes: 15"));
+    assert.doesNotMatch(publishFromRun, /tauri (?:ios )?build|cargo build/);
+  });
+});

@@ -21,6 +21,7 @@
     "search:repair": "node --import ./scripts/ts-run.mjs apps/web/scripts/repair-search-index.ts",
     "library:corrections": "node --import ./scripts/ts-run.mjs apps/web/scripts/apply-library-corrections.ts",
     "verify:client-copy": "node scripts/verify-client-copy.mjs",
+    "verify:client-release": "node scripts/verify-client-copy.mjs && node apps/web/scripts/verify-tokens-contrast.mjs && pnpm --filter @powlshaw/mobile fonts:verify && pnpm --filter @powlshaw/mobile assets:verify && pnpm --filter @powlshaw/client typecheck && pnpm --filter @powlshaw/client build && node scripts/verify-client-chunks.mjs && node scripts/verify-v3-zero-demo.mjs apps/client/dist && vitest run tests/apple-release-ci.test.ts tests/app-version-route.test.ts",
     "verify": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm db:fk-check"
   },
   "devDependencies": {

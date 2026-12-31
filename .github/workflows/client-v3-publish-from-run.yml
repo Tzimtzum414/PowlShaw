@@ -1,0 +1,149 @@
+name: PowlShaw Client V3 Publish From Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Existing client-v3-release.yml workflow run ID containing built artifacts"
+        required: true
+        type: string
+      version:
+        description: "Release version without leading v (e.g. 3.8.0)"
+        required: true
+        default: "3.8.0"
+        type: string
+      platform:
+        description: "Platform(s) to publish from the specified run"
+        type: choice
+        options:
+          - all
+          - apple
+          - android
+          - ios
+          - windows
+          - macos
+          - linux
+        default: all
+      allow_ci_only_tag_drift:
+        description: "Allow publishing when the existing release tag differs only under .github/workflows/ or tests/"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: client-v3-publish-run-app-v${{ github.event.inputs.version }}-${{ github.event.inputs.platform }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Validate source run, artifacts, download selected platforms and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.inputs.source_run_id }}
+          INPUT_VER: ${{ github.event.inputs.version }}
+          PLATFORM: ${{ github.event.inputs.platform }}
+          ALLOW_CI_ONLY_DRIFT: ${{ github.event.inputs.allow_ci_only_tag_drift }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid source_run_id (expected digits): ${SOURCE_RUN_ID}" >&2
+            exit 1
+          fi
+          VERSION="${INPUT_VER#v}"
+          if [[ ! "$VERSION" =~ ^3\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a Client V3 release version (3.x.y), got: ${VERSION}" >&2
+            exit 1
+          fi
+          TAG="app-v${VERSION}"
+
+          # Verify the source run belongs to the release workflow and read its exact commit SHA.
+          RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}")"
+          RUN_PATH="$(jq -r '.path // ""' <<< "$RUN_JSON")"
+          RUN_SHA="$(jq -r '.head_sha // ""' <<< "$RUN_JSON")"
+          if [[ "$RUN_PATH" != ".github/workflows/client-v3-release.yml" ]]; then
+            echo "::error::Run ${SOURCE_RUN_ID} belongs to ${RUN_PATH}, expected .github/workflows/client-v3-release.yml" >&2
+            exit 1
+          fi
+          if [[ ! "$RUN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid head_sha on run ${SOURCE_RUN_ID}: ${RUN_SHA}" >&2
+            exit 1
+          fi
+
+          # Check tag consistency; allow drift only when explicitly requested and strictly CI/test-only.
+          TARGET_SHA="$RUN_SHA"
+          LS_REMOTE="$(git ls-remote --refs origin "refs/tags/${TAG}" | awk '{print $1}')"
+          if [[ -n "$LS_REMOTE" && "$LS_REMOTE" != "$RUN_SHA" ]]; then
+            if [[ "$ALLOW_CI_ONLY_DRIFT" != "true" ]]; then
+              echo "::error::${TAG} points to ${LS_REMOTE}, but run ${SOURCE_RUN_ID} built ${RUN_SHA}" >&2
+              exit 1
+            fi
+            for pair in "${LS_REMOTE}...${RUN_SHA}" "${RUN_SHA}...${LS_REMOTE}"; do
+              COMPARE="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${pair}")"
+              FILE_COUNT="$(jq -r '.files | length' <<< "$COMPARE")"
+              if [[ "$FILE_COUNT" -ge 300 ]]; then
+                echo "::error::Diff (${pair}) reached API limit (${FILE_COUNT}); refusing drift" >&2
+                exit 1
+              fi
+              BAD_FILES="$(jq -r '.files[].filename | select(test("^(\\.github/workflows/|tests/)") | not)' <<< "$COMPARE")"
+              if [[ -n "$BAD_FILES" ]]; then
+                echo "::error::Refusing drift — non-CI/test files differ (${pair}):" >&2
+                echo "$BAD_FILES" >&2
+                exit 1
+              fi
+            done
+            echo "Verified CI/test-only bidirectional diff between ${TAG} (${LS_REMOTE}) and run ${SOURCE_RUN_ID} (${RUN_SHA})."
+            TARGET_SHA="$LS_REMOTE"
+          fi
+
+          case "$PLATFORM" in
+            all) TARGET_PLATFORMS=(linux windows android macos ios) ;;
+            apple) TARGET_PLATFORMS=(macos ios) ;;
+            android|ios|windows|macos|linux) TARGET_PLATFORMS=("$PLATFORM") ;;
+            *) echo "::error::Invalid platform: ${PLATFORM}" >&2; exit 1 ;;
+          esac
+
+          # List all artifacts from the source run (single API call) and verify none are missing or expired.
+          ARTIFACTS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}/artifacts" --jq '.artifacts[]')"
+          rm -rf downloaded-artifacts
+          mkdir -p downloaded-artifacts
+
+          for p in "${TARGET_PLATFORMS[@]}"; do
+            case "$p" in
+              macos) PATTERN='^powlshaw-v3-macos(-fb[1-3])?$' ;;
+              ios) PATTERN='^powlshaw-v3-ios(-fb[1-3])?$' ;;
+              *) PATTERN="^powlshaw-v3-${p}$" ;;
+            esac
+            SELECTED="$(jq -s --arg re "$PATTERN" '
+              map(select((.name | test($re)) and (.expired == false)))
+              | sort_by(.created_at)
+              | last // empty
+            ' <<< "$ARTIFACTS")"
+            if [[ -z "$SELECTED" ]]; then
+              echo "::error::Missing or expired artifact for platform '${p}' in run ${SOURCE_RUN_ID}" >&2
+              exit 1
+            fi
+            ART_NAME="$(jq -r '.name' <<< "$SELECTED")"
+            ART_SIZE="$(jq -r '.size_in_bytes' <<< "$SELECTED")"
+            echo "Downloading ${ART_NAME} (${ART_SIZE} bytes) for platform '${p}' from run ${SOURCE_RUN_ID}..."
+            gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$ART_NAME" -D "downloaded-artifacts/powlshaw-v3-${p}"
+          done
+
+          node scripts/publish-client-release-assets.mjs \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --platform "$PLATFORM" \
+            --artifacts-dir downloaded-artifacts \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$TARGET_SHA"

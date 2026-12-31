@@ -80,6 +80,11 @@
 - **全仓门禁**：`node apps/web/scripts/verify-tokens-contrast.mjs` **且** `pnpm --filter @powlshaw/mobile fonts:verify` **且** `pnpm --filter @powlshaw/mobile assets:verify` **且** `pnpm --filter @powlshaw/mobile typecheck` **且** `pnpm --filter @powlshaw/mobile build` **且** `pnpm --filter @powlshaw/client typecheck` **且** `pnpm --filter @powlshaw/client build` **且** `node scripts/verify-v3-zero-demo.mjs apps/client/dist` **且** `pnpm verify` **且** `pnpm build`（Rust 侧：`cd apps/client/src-tauri && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`）
   - `pnpm verify` 串联：`format:check`、`lint`、`typecheck`、`test`、`db:fk-check`；
   - `pnpm build` 校验 Turbopack + `cacheComponents: true` 静态壳预渲染与 `phase0-csp.mjs` 脚本哈希白名单。
+- **客户端五端发版与止损纪律**（防重复编译与漏检）：
+  1. **发版与改 CI 前必跑总门禁**：推送任何客户端发版提交或修改 `.github/workflows/*.yml` 前，先执行 `pnpm verify:client-release`（覆盖文案、对比度、字体、资源、类型、构建、首屏入口体积 `verify-client-chunks.mjs`、零演示与 `tests/apple-release-ci.test.ts` / `tests/app-version-route.test.ts`）；
+  2. **失败/超时先查 `artifacts`**：任何一次 `client-v3-release.yml` 失败或超时（包括 `Post Cache` 超时）后，先列出该 run 的未过期 artifact；只要产物已上传且 `expired: false`，严禁重编该平台；
+  3. **复用成品发布，严禁 `platform=all` 连坐**：预检已产出有效成品时，优先触发 `.github/workflows/client-v3-publish-from-run.yml`（传入 `source_run_id` 与目标 `platform`）直接复用 artifact 合并上传与更新 `SHA256SUMS.txt`；若仅单端失败需重编，只传 `platform=<失败端>` 配合 `source_ref` 回填；
+  4. **锁定发版提交**：应用代码一旦编出有效产物，不在同版本发布期间混入无关的 CI 优化提交，避免前后 commit 漂移。
 - **隔离 worktree 与 `node_modules` 防污染铁律**：`pnpm-workspace.yaml` 锁定 `verifyDepsBeforeRun: error`（禁止静默删改软链）；**严禁在 `isolateWorktree` / `git worktree` 内通过 Junction 或 Symlink 复用主仓 `node_modules`**。子代理如需在隔离树内跑检查，须独立执行 `pnpm install --frozen-lockfile --prefer-offline`（复用本地 store、零跨树污染），否则直接交由主控合并后在主仓统一跑双门禁，并复核主仓依赖完整性与零跨树链接。
 
 ## Agent skills
