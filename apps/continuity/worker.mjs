@@ -147,7 +147,84 @@ async function readMirror(req, asset, key, bucket, send) {
   });
 }
 
-export async function handle(req, data, send = fetch, bucket) {
+// Netlify inserts a newline between the charset tag and its hosting
+// comment. React's head hydration treats that whitespace as a text node.
+export function headWhitespace() {
+  let afterCharset = false;
+  return {
+    element(tag) {
+      afterCharset = tag.tagName === "meta" && tag.hasAttribute("charset");
+    },
+    comments() {
+      afterCharset = false;
+    },
+    text(chunk) {
+      if (afterCharset && /^[\r\n]+$/.test(chunk.text)) chunk.remove();
+      if (chunk.lastInTextNode || chunk.text.trim()) afterCharset = false;
+    },
+  };
+}
+
+// One upstream attempt, including non-idempotent requests. No cookies or bearer
+// tokens are sent to a redirect target by this Worker.
+export async function secondary(req, send, host) {
+  if (!/^[a-z0-9-]+\.netlify\.app$/.test(host)) return unavailable(req);
+  const u = new URL(req.url);
+  u.hostname = host;
+  const headers = new Headers(req.headers);
+  for (const name of [...headers.keys()]) {
+    if (
+      /^(?:host$|forwarded$|x-forwarded-|x-real-ip$|x-vercel-|x-nf-|x-ps-internal-|x-middleware-)/i.test(
+        name,
+      )
+    )
+      headers.delete(name);
+  }
+  const immutable =
+    /^\/_next\/static\/[a-zA-Z0-9_./-]+\.(?:js|css|woff2|png|svg)$/.test(u.pathname) &&
+    ["GET", "HEAD"].includes(req.method) &&
+    !u.search;
+  if (immutable) {
+    headers.delete("authorization");
+    headers.delete("cookie");
+  }
+  const init = {
+    method: req.method,
+    headers,
+    redirect: "manual",
+    ...(req.body ? { body: req.body, duplex: "half" } : {}),
+  };
+  const response = await send(new Request(u, init), {
+    cf: immutable
+      ? { cacheEverything: true, cacheTtlByStatus: { 200: 86400, "400-599": -1 } }
+      : { cacheTtl: -1 },
+  });
+  if (
+    req.method === "GET" &&
+    response.status === 200 &&
+    response.body &&
+    /^text\/html\b/i.test(response.headers.get("content-type") ?? "")
+  ) {
+    const handler = headWhitespace();
+    return new HTMLRewriter()
+      .on("head > *", { element: handler.element })
+      .on("head", { text: handler.text, comments: handler.comments })
+      .transform(response);
+  }
+  const location = response.headers.get("location");
+  if (location && response.status >= 300 && response.status < 400) {
+    const next = new URL(location, u);
+    if (next.origin === u.origin) {
+      next.hostname = "powlshaw.com";
+      const copy = new Response(response.body, response);
+      copy.headers.set("Location", next.href);
+      return copy;
+    }
+  }
+  return response;
+}
+
+export async function handle(req, data, send = fetch, bucket, standby) {
   const u = new URL(req.url),
     p = u.pathname;
   const read = req.method === "GET" || req.method === "HEAD";
@@ -170,13 +247,25 @@ export async function handle(req, data, send = fetch, bucket) {
   const pinned = asset && app[1] === manifest.tagName;
   const publicRead = read && !req.headers.has("authorization");
   if (!publicRead || (!pinned && p !== "/service-status")) {
-    const result = await send(req);
-    if (
-      result.status !== 402 ||
-      !["DEPLOYMENT_DISABLED", "DEPLOYMENT_PAUSED"].includes(result.headers.get("x-vercel-error"))
-    )
-      return result;
-    await result.body?.cancel();
+    let result;
+    try {
+      result = standby ? await secondary(req, send, standby) : await send(req);
+    } catch {
+      // Preserve cached books and published downloads if the upstream is unreachable.
+      if (!publicRead) return unavailable(req);
+    }
+    const paused =
+      result?.status === 402 &&
+      ["DEPLOYMENT_DISABLED", "DEPLOYMENT_PAUSED"].includes(result.headers.get("x-vercel-error"));
+    const emergencyRead =
+      publicRead &&
+      (p === "/" ||
+        p === "/offline" ||
+        p === "/api/app/version" ||
+        Object.hasOwn(files, p) ||
+        (asset && app[1] === "latest"));
+    if (result && !paused && !(standby && emergencyRead && result.status >= 500)) return result;
+    await result?.body?.cancel();
     if (!publicRead) return unavailable(req);
   }
   if (p === "/api/app/version")
@@ -255,6 +344,6 @@ export async function handle(req, data, send = fetch, bucket) {
 }
 export default {
   fetch(request, env) {
-    return handle(request, globalThis.POWLSHAW_SNAPSHOT, fetch, env.RELEASES);
+    return handle(request, globalThis.POWLSHAW_SNAPSHOT, fetch, env.RELEASES, env.SECONDARY_HOST);
   },
 };

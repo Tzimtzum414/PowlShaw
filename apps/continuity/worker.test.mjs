@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { handle } from "./worker.mjs";
+import { handle, headWhitespace } from "./worker.mjs";
 const root = "https://powlshaw.com";
 const asset = {
   url: "https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.7.0/PowlShaw.exe",
@@ -16,6 +16,80 @@ const snapshot = {
 const req = (p, init = {}) => new Request(root + p, { headers: { accept: "text/html" }, ...init });
 const blocked = async () =>
   new Response(null, { status: 402, headers: { "x-vercel-error": "DEPLOYMENT_DISABLED" } });
+describe("secondary origin", () => {
+  it("drops only the standalone charset newline and leaves scripts and attribution intact", () => {
+    const h = headWhitespace(),
+      remove = vi.fn();
+    const newline = { text: "\n", lastInTextNode: true, remove };
+    const meta = { tagName: "meta", hasAttribute: (n) => n === "charset" };
+    h.text(newline);
+    h.element(meta);
+    h.text(newline);
+    h.comments();
+    h.text(newline);
+    h.element(meta);
+    h.element({ tagName: "script" });
+    h.text(newline);
+    h.element(meta);
+    h.text({ ...newline, text: "content" });
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+  const host = "powlshaw-test.netlify.app";
+  const run = (request, send) => handle(request, snapshot, send, undefined, host);
+  it("forwards a write only once and never follows a redirect carrying credentials", async () => {
+    const send = vi.fn(async (r) => {
+      expect(r.redirect).toBe("manual");
+      expect(r.headers.get("authorization")).toBe("Bearer example");
+      expect(r.headers.get("x-forwarded-host")).toBeNull();
+      expect(r.headers.get("x-nf-client-connection-ip")).toBeNull();
+      expect(r.url).toBe("https://" + host + "/api/edit?a=1");
+      expect(await r.text()).toBe("example");
+      return Response.redirect("https://" + host + "/login?a=1", 307);
+    });
+    const res = await run(
+      req("/api/edit?a=1", {
+        method: "POST",
+        body: "example",
+        headers: {
+          authorization: "Bearer example",
+          "x-forwarded-host": "spoof",
+          "x-nf-client-connection-ip": "spoof",
+        },
+      }),
+      send,
+    );
+    expect(res.headers.get("location")).toBe(root + "/login?a=1");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("keeps external redirects unchanged, prevents credential caching, and never retries a failed submit", async () => {
+    const redirect = Response.redirect("https://accounts.google.com/", 302);
+    expect(await run(req("/auth"), async () => redirect)).toBe(redirect);
+    const requests = [];
+    const reply = async (r, o) => {
+      requests.push([r.headers.has("cookie"), o.cf.cacheEverything]);
+      return new Response("ok");
+    };
+    for (const p of ["/_next/static/chunks/a.js", "/works/a", "/api/a.js"])
+      await run(req(p, { headers: { cookie: "example" } }), reply);
+    expect(requests).toEqual([
+      [false, true],
+      [true, undefined],
+      [true, undefined],
+    ]);
+    const fail = vi.fn(async () => {
+      throw Error("offline");
+    });
+    expect((await run(req("/api/save", { method: "POST" }), fail)).status).toBe(503);
+    expect(fail).toHaveBeenCalledTimes(1);
+    expect(await (await run(req("/offline"), fail)).text()).toBe("shelf");
+    expect(
+      await (await run(req("/offline"), async () => new Response(null, { status: 503 }))).text(),
+    ).toBe("shelf");
+    expect(
+      (await run(req("/offline"), async () => new Response(null, { status: 403 }))).status,
+    ).toBe(403);
+  });
+});
 describe("emergency access", () => {
   it("uses only the published digest for range reads, including suffixes", async () => {
     const get = vi.fn(async () => ({

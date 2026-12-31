@@ -440,8 +440,15 @@ export async function applyPhase0Csp(dist, vercelAdapter = false) {
 }
 
 if (import.meta.main) {
+  const dist = fileURLToPath(new URL("../.next", import.meta.url));
+  const standalone = join(dist, "standalone", "apps", "web", ".next");
+  if (await readOptional(join(standalone, "routes-manifest.json"))) {
+    await applyPhase0Csp(standalone);
+  }
   await applyPhase0Csp(
-    fileURLToPath(new URL("../.next", import.meta.url)),
-    Boolean(process.env.NEXT_ADAPTER_PATH) || process.env.NEXT_ENABLE_ADAPTER === "1",
+    dist,
+    process.env.NETLIFY === "true"
+      ? Boolean(await readOptional(join(dist, "output", "config.json")))
+      : Boolean(process.env.NEXT_ADAPTER_PATH) || process.env.NEXT_ENABLE_ADAPTER === "1",
   );
 }

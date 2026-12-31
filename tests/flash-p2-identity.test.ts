@@ -361,6 +361,24 @@ describe("tokens.ts", () => {
     expect(hashResetCode(raw)).not.toBe(hashResetCode("ABCD2345EFGJ"));
   });
 
+  it("uses only the Netlify connection IP before evaluating Cloudflare forwarding", () => {
+    vi.stubEnv("PS_NETLIFY_ORIGIN", "1");
+    try {
+      const headers = new Headers({
+        "x-vercel-forwarded-for": "203.0.113.1",
+        "x-real-ip": "203.0.113.2",
+        "cf-connecting-ip": "203.0.113.3",
+      });
+      expect(clientIpFromHeaders(headers)).toBe("unknown");
+      headers.set("x-nf-client-connection-ip", "203.0.113.4");
+      expect(clientIpFromHeaders(headers)).toBe("203.0.113.4");
+      headers.set("x-nf-client-connection-ip", "104.16.0.2");
+      expect(clientIpFromHeaders(headers)).toBe("203.0.113.3");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("derives the client IP from Vercel then real-ip on the platform", () => {
     vi.stubEnv("VERCEL", "1");
     try {

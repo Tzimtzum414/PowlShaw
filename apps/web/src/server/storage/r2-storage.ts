@@ -29,6 +29,7 @@ export interface R2BucketConfig {
 
 export interface R2Config {
   endpoint: string;
+  mediaOnly?: boolean;
   /** Shared credential fallback; bucket-specific credentials take precedence. */
   accessKeyId?: string;
   secretAccessKey?: string;
@@ -51,12 +52,17 @@ export function r2ConfigFromEnv(env: NodeJS.ProcessEnv = process.env): R2Config 
   const endpoint = env["R2_ENDPOINT"];
   const staging = env["R2_BUCKET_STAGING"];
   const media = env["R2_BUCKET_MEDIA"];
-  const backups = env["R2_BUCKET_BACKUPS"];
+  const mediaOnly = env["PS_MEDIA_ONLY"] === "1";
+  const backups = mediaOnly ? "disabled" : env["R2_BUCKET_BACKUPS"];
   if (!endpoint || !staging || !media || !backups) return null;
-  const shared = credentialFromEnv(env, "R2");
+  const shared = mediaOnly ? undefined : credentialFromEnv(env, "R2");
   const buckets = {} as Record<BucketName, R2BucketConfig>;
   const names: Record<BucketName, string> = { staging, media, backups };
   for (const bucket of ["staging", "media", "backups"] as const) {
+    if (mediaOnly && bucket === "backups") {
+      buckets.backups = { name: backups };
+      continue;
+    }
     const own = credentialFromEnv(env, `R2_${bucket.toUpperCase()}`);
     const credentials =
       own ??
@@ -67,6 +73,7 @@ export function r2ConfigFromEnv(env: NodeJS.ProcessEnv = process.env): R2Config 
   }
   return {
     endpoint,
+    ...(mediaOnly ? { mediaOnly } : {}),
     ...(shared ? { accessKeyId: shared.accessKeyId, secretAccessKey: shared.secretAccessKey } : {}),
     buckets,
     ...(env["R2_REGION"] ? { region: env["R2_REGION"] } : {}),
@@ -80,7 +87,7 @@ export function r2ConfigFromEnv(env: NodeJS.ProcessEnv = process.env): R2Config 
 export function r2BackupReadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): R2Config | null {
   const base = r2ConfigFromEnv(env);
   const read = credentialFromEnv(env, "R2_BACKUPS_READONLY");
-  if (!base || !read) return null;
+  if (!base || base.mediaOnly || !read) return null;
   const otherCredentials = ["R2", "R2_STAGING", "R2_MEDIA", "R2_BACKUPS", "R2_BACKUPS_WRITE"];
   if (otherCredentials.some((prefix) => env[`${prefix}_ACCESS_KEY_ID`] === read.accessKeyId)) {
     return null;
@@ -109,6 +116,7 @@ export class R2StorageProvider implements StorageProvider {
   }
 
   private async clientFor(bucket: BucketName) {
+    if (bucket === "backups" && this.config.mediaOnly) throw new Error("backups_disabled");
     // Routes also import storage for key validation. Load S3 only for actual I/O.
     const sdk = await import("@aws-sdk/client-s3");
     const entry = this.config.buckets[bucket];

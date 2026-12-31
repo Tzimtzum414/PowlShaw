@@ -47,6 +47,19 @@ const csp = [
 
 const config: NextConfig = {
   cacheComponents: true,
+  // Netlify executes the proxy in an edge runtime without a Node module loader.
+  ...(process.env.NETLIFY === "true"
+    ? {
+        transpilePackages: [
+          "@libsql/client",
+          "@libsql/core",
+          "@libsql/hrana-client",
+          "@libsql/isomorphic-ws",
+          "js-base64",
+          "promise-limit",
+        ],
+      }
+    : {}),
   partialPrefetching: true,
   outputFileTracingExcludes: {
     "/**": [

@@ -209,7 +209,11 @@ function normalizeCandidateIp(raw: string | null): string | null {
  * rate-limited bucket instead of granting a fresh bucket per rotated header.
  */
 export function isPlatformClientIpTrusted(): boolean {
-  return process.env.VERCEL === "1" || process.env.PS_TRUST_PROXY_IP === "1";
+  return (
+    process.env.VERCEL === "1" ||
+    process.env.PS_NETLIFY_ORIGIN === "1" ||
+    process.env.PS_TRUST_PROXY_IP === "1"
+  );
 }
 
 /**
@@ -223,7 +227,11 @@ export function isPlatformClientIpTrusted(): boolean {
  */
 export function clientIpFromHeaders(headers: Headers): string {
   if (!isPlatformClientIpTrusted()) return UNTRUSTED_CLIENT_IP;
-  const platformRaw = headers.get("x-vercel-forwarded-for") ?? headers.get("x-real-ip");
+  // Only accept the connecting IP supplied by the configured hosting platform.
+  const platformRaw =
+    process.env.PS_NETLIFY_ORIGIN === "1"
+      ? headers.get("x-nf-client-connection-ip")
+      : (headers.get("x-vercel-forwarded-for") ?? headers.get("x-real-ip"));
   const platformIp = normalizeCandidateIp(platformRaw);
   if (!platformIp) return "unknown";
   if (process.env.PS_TRUST_CF_CONNECTING_IP === "1" || isCloudflareProxyIp(platformIp)) {

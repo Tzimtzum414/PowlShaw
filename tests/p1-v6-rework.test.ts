@@ -27,6 +27,7 @@ import { ageDecrypt, ageEncrypt, generateAgeIdentity } from "../apps/web/src/ser
 import { getStorageProvider, setStorageProvider } from "../apps/web/src/server/storage";
 import { LocalStorageProvider } from "../apps/web/src/server/storage/local-storage";
 import {
+  R2StorageProvider,
   r2BackupReadConfigFromEnv,
   r2ConfigFromEnv,
 } from "../apps/web/src/server/storage/r2-storage";
@@ -391,6 +392,34 @@ describe("deployment and upload guardrails", () => {
     const context = { params: Promise.resolve({ bucket: "media", key: ["object.webp"] }) };
     expect((await localMedia(new Request(url), context)).status).toBe(404);
     expect((await localPut(new Request(url, { method: "PUT" }), context)).status).toBe(404);
+  });
+
+  it("serves media without granting the secondary origin any backup access", async () => {
+    const env = {
+      NODE_ENV: "production" as const,
+      PS_MEDIA_ONLY: "1",
+      R2_ENDPOINT: "https://preview.r2.example.invalid",
+      R2_BUCKET_STAGING: "staging",
+      R2_BUCKET_MEDIA: "media",
+      R2_STAGING_ACCESS_KEY_ID: "stage",
+      R2_STAGING_SECRET_ACCESS_KEY: "stage-secret",
+      R2_MEDIA_ACCESS_KEY_ID: "media",
+      R2_MEDIA_SECRET_ACCESS_KEY: "media-secret",
+    };
+    const config = r2ConfigFromEnv(env);
+    if (!config) throw new Error("missing media configuration");
+    expect(config.buckets.backups).toEqual({ name: "disabled" });
+    expect(r2ConfigFromEnv({ ...env, R2_MEDIA_ACCESS_KEY_ID: "" })).toBeNull();
+    expect(
+      r2BackupReadConfigFromEnv({
+        ...env,
+        R2_BACKUPS_READONLY_ACCESS_KEY_ID: "read",
+        R2_BACKUPS_READONLY_SECRET_ACCESS_KEY: "secret",
+      }),
+    ).toBeNull();
+    const storage = new R2StorageProvider(config);
+    await expect(storage.headObject("backups", "test")).resolves.toBeNull();
+    await expect(storage.deleteObject("backups", "test")).rejects.toThrow("backups_disabled");
   });
 
   it("requires an independent R2 verifier credential without requiring a backup write key", () => {
