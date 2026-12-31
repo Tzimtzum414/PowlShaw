@@ -8,9 +8,9 @@ on:
         required: true
         type: string
       version:
-        description: "Release version without leading v (e.g. 3.8.0)"
+        description: "Release version without leading v (e.g. 3.8.1)"
         required: true
-        default: "3.8.0"
+        default: "3.8.1"
         type: string
       platform:
         description: "Platform(s) to publish from the specified run"
