@@ -279,7 +279,7 @@ describe("Apple release workflows", () => {
     assert.match(build, /steps:\s+- id: mark\s+run: echo "acquired=true"/);
     for (const setting of [
       "runs-on: ${{ inputs.runner }}",
-      "timeout-minutes: 75",
+      "timeout-minutes: 110",
       'CARGO_INCREMENTAL: "0"',
       'CARGO_TERM_COLOR: "always"',
       "apps/client/src-tauri/target/debug",

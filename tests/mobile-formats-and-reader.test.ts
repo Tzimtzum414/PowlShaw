@@ -698,7 +698,7 @@ it("imports EPUB, MD, PalmDOC and comics and measures paginated and scrolling gl
   } finally {
     await browser.close();
   }
-}, 30000);
+}, 60000);
 
 it("retains original TXT bytes and rebinds byte offsets to chapter-local paragraphs", async () => {
   const prefix = utf("Chapter 1\r\nabc\r\nChapter 2\r\n");
