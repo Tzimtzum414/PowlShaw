@@ -1,3 +1,4 @@
+import { updateFailureMessage } from "../update/useAppUpdater";
 import { LocalFontPicker } from "../../components/reading/LocalFontPicker";
 import { ReaderFontFaces, readingFonts } from "../../components/reading/ReaderFontFaces";
 import {
@@ -94,10 +95,26 @@ function ReleaseCard({
 }) {
   const { busy, run, status } = useProfileAction();
   const published = releaseDate(info.publishedAt);
+  const notes =
+    info.notesSummary
+      ?.map((note) =>
+        note
+          .trim()
+          .replace(/\bAPI\b/gi, "接口")
+          .replace(/\bSQL\b/gi, "数据库"),
+      )
+      .filter((note) => note && readerCopy(note)) ?? [];
   const heading = (
     <>
       <h3 className="ps-display-title text-[18px]">最新版本 {version(info.latestVersion)}</h3>
       {published && <p className="profile-hint mt-1">{published} 发布</p>}
+      {notes.length > 0 && (
+        <ul className="my-3 list-disc space-y-1 pl-5">
+          {notes.map((note, index) => (
+            <li key={index}>{note}</li>
+          ))}
+        </ul>
+      )}
     </>
   );
   if (onInstall || onOpenUpdateModal) {
@@ -121,21 +138,14 @@ function ReleaseCard({
       </section>
     );
   }
-  const notes =
-    info.notesSummary?.map((note) => note.trim()).filter((note) => note && readerCopy(note)) ?? [];
+
   const url = [info.downloadUrl, info.releaseUrl].find(
     (link) => link && /^https?:\/\//i.test(link),
   );
   return (
     <section className="profile-release" aria-label="版本更新">
       {heading}
-      {notes.length > 0 && (
-        <ul className="my-3 list-disc space-y-1 pl-5">
-          {notes.map((note, index) => (
-            <li key={index}>{note}</li>
-          ))}
-        </ul>
-      )}
+
       <button
         className="profile-button ps-tap-44 mt-3 min-h-12 w-full"
         type="button"
@@ -358,9 +368,11 @@ function About({
       },
     );
   }
-  const lastSuccess = updatePrefs?.lastSuccessAtMs
-    ? formatTime(new Date(updatePrefs.lastSuccessAtMs).toISOString())
-    : null;
+  const checkedAt = updatePrefs?.lastSuccessAtMs || updatePrefs?.lastCheckedAtMs;
+  const lastSuccess =
+    checkedAt && Number.isFinite(new Date(checkedAt).getTime())
+      ? formatTime(new Date(checkedAt).toISOString())
+      : null;
   const lastError = updatePrefs?.lastErrorCode;
   return (
     <div className="profile-stack">
@@ -368,7 +380,7 @@ function About({
         <h3 className="ps-display-title text-[19px]">{currentVersion(updateInfo)}</h3>
         <p className="profile-hint m-0 ps-tabular">
           {lastSuccess ? `上次检查：${lastSuccess}` : "尚未成功检查更新"}
-          {lastError ? " · 上次检查未能连通服务器" : ""}
+          {lastError ? ` · ${updateFailureMessage(lastError)}` : ""}
         </p>
         {onCheckUpdate && (
           <button
@@ -1538,20 +1550,6 @@ function SettingsIndex({
   const used = totalUsage(storage);
   return (
     <div className="profile-stack">
-      <SettingsGroup title="阅读工具">
-        <ProfileRow
-          title={titles.translation}
-          hint="配置 OpenAI 兼容或 DeepL 接口，支持双语与仅看译文"
-          icon="globe"
-          onClick={() => onOpen("translation")}
-        />
-        <ProfileRow
-          title={titles.dictionaries}
-          hint="导入 StarDict、MDict 与词表进行离线查词"
-          icon="book-open"
-          onClick={() => onOpen("dictionaries")}
-        />
-      </SettingsGroup>
       <SettingsGroup title="备份与存储">
         <ProfileRow
           title={titles.backup}
@@ -1607,25 +1605,18 @@ function SettingsIndex({
 export function SettingsSheets({
   page,
   onClose,
+  fromSettings = false,
   onOpen = onClose,
   backup,
   ...props
 }: Dashboard & {
   page: SettingsPage;
+  fromSettings?: boolean;
   onClose: () => void;
   onOpen?: (page: SettingsPage) => void;
   backup: BackupState;
 }) {
-  const isSubpage =
-    page === "backup" ||
-    page === "restore" ||
-    page === "storage" ||
-    page === "privacy" ||
-    page === "about" ||
-    page === "translation" ||
-    page === "dictionaries";
-  const goBack = isSubpage ? () => onOpen("settings") : onClose;
-  useBackHandler(true, goBack);
+  useBackHandler(true, onClose);
 
   return (
     <WarmDrawer
@@ -1633,11 +1624,11 @@ export function SettingsSheets({
       title={settingsTitles()[page]}
       onClose={onClose}
       headerLeft={
-        isSubpage && (
+        fromSettings && (
           <button
             type="button"
             aria-label="返回设置与系统"
-            onClick={goBack}
+            onClick={onClose}
             className="ps-touch-btn ps-pressable -ml-1.5 flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--ps-radius-control)] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-whisper)]"
           >
             <Icon name="arrow-left" size={18} />

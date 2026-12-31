@@ -2366,7 +2366,8 @@ pub fn pick_dictionary_sources(
             .add_filter(
                 "词典文件",
                 &[
-                    "ifo", "idx", "dict", "dz", "mdx", "mdd", "zip", "tsv", "json", "jsonl", "txt",
+                    "ifo", "idx", "gz", "syn", "dict", "dz", "mdx", "mdd", "zip", "tsv", "json",
+                    "jsonl", "txt",
                 ],
             )
             .blocking_pick_files()
@@ -2404,7 +2405,7 @@ pub fn pick_dictionary_sources(
         let res = call(
             app,
             "pick",
-            json!({"folder": folder, "multiple": !folder, "persist": false, "allFiles": folder}),
+            json!({"folder": folder, "multiple": !folder, "persist": false, "allFiles": true}),
         )?;
         let Some(files) = res["files"].as_array() else {
             return Ok(None);
@@ -2414,14 +2415,28 @@ pub fn pick_dictionary_sources(
         }
         let mut remaining = MAX_DICT_STAGE_BYTES;
         let mut staged = Vec::new();
-        for item in files.iter().take(512) {
+        ensure!(
+            files.len() <= 512 && res["truncated"] != true,
+            "too_many_files"
+        );
+        let mut groups = std::collections::HashMap::new();
+        for item in files {
             let Some(uri) = item["uri"].as_str() else {
                 continue;
             };
             let raw_name = item["name"].as_str().unwrap_or("dict.bin");
             let safe_name = safe_export_filename(raw_name);
             let mut src = descriptor(app, uri, "r")?;
-            let dest = stage_dir.join(&safe_name);
+            let index = groups.len();
+            let group = groups
+                .entry(item["dictionaryFolder"].as_str().unwrap_or_default())
+                .or_insert(index);
+            let parent = stage_dir.join(group.to_string());
+            std::fs::create_dir_all(&parent)?;
+            let dest = parent.join(&safe_name);
+            if dest.exists() {
+                continue;
+            }
             copy_bounded(&mut src, &dest, &mut remaining)?;
             staged.push(dest);
         }
@@ -2464,7 +2479,8 @@ pub fn pick_dictionary_sources(
         }
         let mut remaining = MAX_DICT_STAGE_BYTES;
         let mut staged = Vec::new();
-        for item in picked.into_iter().take(512) {
+        ensure!(picked.len() <= 512, "too_many_files");
+        for item in picked {
             let raw_name = item
                 .to_string()
                 .rsplit('/')

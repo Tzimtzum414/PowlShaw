@@ -23,7 +23,18 @@ pub fn save_profile(
         .map(|v| serde_json::from_str::<Profile>(&v))
         .transpose()?;
     tx.execute("INSERT INTO translation_profiles(id,config,active) VALUES(?,?,NOT EXISTS(SELECT 1 FROM translation_profiles)) ON CONFLICT(id) DO UPDATE SET config=excluded.config",params![p.id,serde_json::to_string(p)?])?;
-    if let Some(key) = api_key {
+    let migrated = if api_key.is_none()
+        && let Some(prev) = &old
+        && prev.slot() != p.slot()
+        && prev.same_origin(p)
+    {
+        store
+            .get(&prev.slot())
+            .map_err(|_| anyhow!("keystore_error"))?
+    } else {
+        None
+    };
+    if let Some(key) = api_key.or(migrated.as_deref()) {
         let res = if key.is_empty() {
             store.remove(&p.slot())
         } else {
@@ -43,6 +54,31 @@ pub fn save_profile(
             .remove(&previous.slot())
             .map_err(|_| anyhow!("keystore_error"))?;
     }
+    Ok(())
+}
+pub fn delete_profile(db: &Connection, store: &mut impl KeyStore, id: &str) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let raw: String = tx
+        .query_row(
+            "SELECT config FROM translation_profiles WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("profile_not_found")?;
+    let p: Profile = serde_json::from_str(&raw)?;
+    tx.execute("DELETE FROM translation_profiles WHERE id=?", [id])?;
+    tx.execute("UPDATE translation_profiles SET active=1 WHERE id=(SELECT min(id) FROM translation_profiles) AND NOT EXISTS(SELECT 1 FROM translation_profiles WHERE active=1)",[])?;
+    if store
+        .get(&p.slot())
+        .map_err(|_| anyhow!("keystore_error"))?
+        .is_some()
+    {
+        store
+            .remove(&p.slot())
+            .map_err(|_| anyhow!("keystore_error"))?;
+    }
+    tx.commit()?;
     Ok(())
 }
 pub fn select_profile(db: &Connection, id: &str) -> Result<()> {

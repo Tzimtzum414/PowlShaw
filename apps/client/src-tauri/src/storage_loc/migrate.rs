@@ -146,7 +146,12 @@ fn transfer(
         .map_err(|_| anyhow::anyhow!("migration_busy"))?;
     check(cancel)?;
     ensure!(
-        target.is_absolute() && !target.is_symlink() && !source.is_symlink(),
+        target.is_absolute()
+            && !target.is_symlink()
+            && bootstrap::plain_directory(source)
+            && !target
+                .components()
+                .any(|part| part == std::path::Component::ParentDir),
         "invalid_target"
     );
     let source = source.canonicalize()?;
@@ -159,7 +164,7 @@ fn transfer(
     let existed = target.try_exists()?;
     if existed {
         ensure!(
-            target.is_dir() && fs::read_dir(&target)?.next().is_none(),
+            bootstrap::plain_directory(&target) && fs::read_dir(&target)?.next().is_none(),
             "target_not_empty"
         );
     }
@@ -174,6 +179,7 @@ fn transfer(
     );
     let mut items = Vec::new();
     inventory(&source, Path::new(""), &mut items)?;
+    ensure!(!items.is_empty(), "invalid_source");
     items.sort();
     let total = items
         .iter()
@@ -187,6 +193,7 @@ fn transfer(
     if existed {
         tempfile::NamedTempFile::new_in(&target)?;
     }
+    // Only rename within the destination volume. The source may be on a different drive.
     let staging = tempfile::tempdir_in(&parent)?;
     let mut manifest = Vec::new();
     let mut done = 0;
@@ -275,7 +282,9 @@ mod tests {
     fn preflight_rollback_and_switch() -> Result<()> {
         let base = tempfile::tempdir()?;
         let src = base.path().join("original");
-        let dest = base.path().join("copy");
+        let other = base.path().join("other");
+        fs::create_dir(&other)?;
+        let dest = other.join("copy");
         fs::create_dir_all(src.join("books"))?;
         let file = src.join("books/test");
         fs::write(&file, vec![42; 300000])?;
@@ -293,6 +302,9 @@ mod tests {
         };
         assert!(run(&src, u64::MAX).is_err());
         assert!(run(&src.join("child"), u64::MAX).is_err());
+        assert!(run(&src.join("books/child"), u64::MAX).is_err());
+        assert!(run(&src.join("books/../../escape"), u64::MAX).is_err());
+        assert!(file.is_file());
         assert_eq!(run(&dest, 0).unwrap_err().to_string(), "insufficient_space");
         fs::create_dir(&dest)?;
         fs::write(dest.join("conflict"), "x")?;

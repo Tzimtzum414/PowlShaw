@@ -1849,7 +1849,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                 signal.throwIfCanceled()
                 val rawName = display?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment
                 val name = SafFolderFilter.sanitizeFileName(rawName)
-                val withExtension = if ('.' in name) name else {
+                val withExtension = if (args.allFiles || '.' in name) name else {
                     val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
                     name + (extensionForMime(mime) ?: ".bin")
                 }
@@ -1926,9 +1926,11 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                     val rawName = if (nameIndex >= 0) rows.getString(nameIndex) else null
                     val mime = if (mimeIndex >= 0) rows.getString(mimeIndex) else null
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (allFiles && (frame.depth >= 4 || rawName == "__MACOSX")) continue
                         queue.enqueue(frame, documentId(), rawName)
                         continue
                     }
+                    if (allFiles && rawName?.startsWith('.') == true) continue
                     if (!allFiles && !SafFolderFilter.isSupportedEbook(rawName, mime)) continue
                     if (SafFolderFilter.atFileLimit(files.length())) {
                         truncated = true
@@ -1942,6 +1944,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                     val doc = DocumentsContract.buildDocumentUriUsingTree(tree, documentId())
                     val name = if (allFiles) SafFolderFilter.sanitizeFileName(rawName) else SafFolderFilter.sanitizeFileName(rawName, mime)
                     files.put(selectedFile(doc, name, persisted).apply {
+                        if (allFiles) put("dictionaryFolder", frame.docId)
                         frame.topSubfolder?.let { put("subfolder", it) }
                         size?.let { put("size", it) }
                         rows.nonNegativeLong(modifiedIndex)?.let { put("modifiedMs", it) }

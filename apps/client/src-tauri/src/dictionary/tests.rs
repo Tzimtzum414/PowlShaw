@@ -272,3 +272,141 @@ fn mdict_blocks_redirect_cycle_and_resource() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn nested_archives_gzip_and_synonyms() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let input = tempfile::tempdir()?;
+    let dir = input.path().join("nested/subfolder");
+    fs::create_dir_all(&dir)?;
+    let ifo = dir.join("test.ifo");
+    fs::write(&ifo, "\u{feff}wordcount=2\r\nsametypesequence=m\r\n")?;
+    let mut idx = GzEncoder::new(
+        File::create(ifo.with_extension("idx.gz"))?,
+        Compression::fast(),
+    );
+    idx.write_all(b"run\0\0\0\0\0\0\0\0\x04")?;
+    idx.finish()?;
+    fs::write(ifo.with_extension("dict"), b"go!\xff")?;
+    fs::write(ifo.with_extension("syn"), b"race\0\0\0\0\0")?;
+    let archive = root.path().join("nested.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+    for file in fs::read_dir(&dir)? {
+        let file = file?;
+        zip.start_file(
+            format!("nested/subfolder/{}", file.file_name().to_string_lossy()),
+            zip::write::SimpleFileOptions::default(),
+        )?;
+        zip.write_all(&fs::read(file.path())?)?;
+    }
+    for name in [
+        "__MACOSX/test.ifo",
+        "nested/._test.ifo",
+        ".hidden/test.ifo",
+        "a/readme.txt",
+        "b/readme.txt",
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"ignore")?;
+    }
+    zip.finish()?;
+    for path in [ifo, input.path().to_owned(), archive] {
+        let db = Connection::open_in_memory()?;
+        import(&db, root.path(), &[path], "star")?;
+        assert_eq!(
+            lookup(&db, root.path(), "race")?["results"][0]["html"],
+            "<p>go!�</p>"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_case_header_homographs_shards_and_links() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Connection::open_in_memory()?;
+    let path = root.path().join("test.mdx");
+    synthetic(
+        &path,
+        &[
+            ("alias", "@@@LINK=Term\0"),
+            ("term", "first"),
+            ("term", "second"),
+        ],
+        true,
+        false,
+    )?;
+    let data = fs::read(&path)?;
+    let old_len = u32::from_be_bytes(data[..4].try_into()?) as usize;
+    let header: Vec<u8> =
+        "<Dictionary generatedbyengineversion = ' 2.0 ' Encoding='utf8' encrypted='no'/>\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+    let mut out = (header.len() as u32).to_be_bytes().to_vec();
+    out.extend(header);
+    out.extend(&data[4 + old_len..]);
+    fs::write(&path, out)?;
+    synthetic(
+        &path.with_extension("mdd"),
+        &[("\\base.css", "b{color:blue}")],
+        true,
+        true,
+    )?;
+    synthetic(
+        &path.with_extension("1.mdd"),
+        &[("\\more.css", "b{color:red}")],
+        true,
+        true,
+    )?;
+    let id = import(&db, root.path(), &[path], "test")?;
+    let result = lookup(&db, root.path(), "alias")?;
+    let html = result["results"][0]["html"].as_str().unwrap();
+    assert!(html.contains("first") && html.contains("second"));
+    assert_eq!(resource(root.path(), &id, "more.css")?.1, b"b{color:red}");
+    assert_eq!(resource(root.path(), &id, "base.css")?.1, b"b{color:blue}");
+    let safe = sanitize(
+        "<a href='entry://two words'>next</a><a href='https://evil.test'>bad</a>",
+        "id",
+    );
+    assert!(
+        safe.contains("entry://two%20words") && !safe.contains("evil.test"),
+        "{safe}"
+    );
+    Ok(())
+}
+#[test]
+fn typed_v3_sections() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("v3.mdx");
+    let header: Vec<u8> = "<Dictionary GeneratedByEngineVersion='3.0'/>"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut bytes = (header.len() as u32).to_be_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend([0; 4]);
+    for (kind, data) in [
+        (1, b"value".as_slice()),
+        (3, b"\0\0\0\0\0\0\0\0word\0".as_slice()),
+    ] {
+        let mut block = block(data, 2);
+        let checksum = super::mdict::adler(&block[8..]);
+        block[4..8].copy_from_slice(&checksum.to_be_bytes());
+        bytes.extend([kind, 0, 0, 0]);
+        bytes.extend((20 + block.len() as u64).to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend((8 + block.len() as u64).to_be_bytes());
+        bytes.extend((data.len() as u32).to_be_bytes());
+        bytes.extend((block.len() as u32).to_be_bytes());
+        bytes.extend(block);
+    }
+    fs::write(&path, bytes)?;
+    let db = Connection::open_in_memory()?;
+    import(&db, root.path(), &[path], "v3")?;
+    assert_eq!(
+        lookup(&db, root.path(), "word")?["results"][0]["html"],
+        "value"
+    );
+    Ok(())
+}

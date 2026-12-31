@@ -65,7 +65,10 @@ export function splitReadingIntervals(
   endMs: number,
   readChars = 0,
 ): { intervals: ReadingInterval[]; nextSegmentIndex: number; remainderMs: number } {
-  const totalMs = Math.max(0, endMs - startMs);
+  const span = endMs - startMs;
+  const totalMs =
+    Number.isFinite(span) && startMs >= 0 ? Math.min(86_400_000, Math.max(0, span)) : 0;
+  const chars = Number.isFinite(readChars) ? Math.max(0, Math.trunc(readChars)) : 0;
   const totalSeconds = Math.floor(totalMs / 1000);
   if (totalSeconds <= 0) {
     return { intervals: [], nextSegmentIndex: startSegmentIndex, remainderMs: totalMs };
@@ -82,24 +85,27 @@ export function splitReadingIntervals(
 
   while (cursor < creditedEndMs && remainingSeconds > 0) {
     const midnight = nextLocalMidnightMs(cursor);
-    const chunkEnd = Math.min(creditedEndMs, midnight, cursor + MAX_SEGMENT_SECONDS * 1000);
-    const spanMs = Math.max(0, chunkEnd - cursor);
-    const finalChunk = chunkEnd >= creditedEndMs;
-    const seconds = finalChunk
-      ? remainingSeconds
-      : Math.min(remainingSeconds, Math.floor(spanMs / 1000));
+    let chunkEnd = Math.min(creditedEndMs, midnight, cursor + MAX_SEGMENT_SECONDS * 1000);
+    const offset = new Date(cursor).getTimezoneOffset();
+    // Split at a DST boundary so the stored offset describes the whole segment.
+    if (new Date(chunkEnd - 1).getTimezoneOffset() !== offset) {
+      let lo = cursor;
+      while (chunkEnd - lo > 1) {
+        const mid = Math.floor((lo + chunkEnd) / 2);
+        if (new Date(mid).getTimezoneOffset() === offset) lo = mid;
+        else chunkEnd = mid;
+      }
+    }
+    if (!(chunkEnd > cursor)) break;
+    const credited = Math.floor((chunkEnd - startMs) / 1000);
+    const seconds = credited - (totalSeconds - remainingSeconds);
     if (seconds <= 0) {
       // Sub-second fragment right before midnight rolls into the next day without double-counting.
       cursor = chunkEnd;
       continue;
     }
     remainingSeconds -= seconds;
-    const chunkChars =
-      readChars > 0
-        ? remainingSeconds === 0
-          ? Math.max(0, readChars - allocatedChars)
-          : Math.round((readChars * seconds) / totalSeconds)
-        : 0;
+    const chunkChars = Math.round((chars * credited) / totalSeconds) - allocatedChars;
     allocatedChars += chunkChars;
 
     intervals.push({
@@ -109,7 +115,7 @@ export function splitReadingIntervals(
       endedAtMs: chunkEnd,
       creditedSeconds: seconds,
       localDay: formatLocalDay(cursor),
-      utcOffsetMin: -new Date(cursor).getTimezoneOffset(),
+      utcOffsetMin: -offset,
       ...(tz ? { timezoneId: tz } : {}),
       ...(chunkChars > 0 ? { readChars: chunkChars } : {}),
     });
@@ -126,6 +132,7 @@ export class ReadingSessionTracker {
   private activeStartMs: number | null = null;
   private remainderMs = 0;
   private pendingReadChars = 0;
+  private queued: ReadingInterval[] = [];
   private totalSessionSeconds = 0;
   private lastActivityMs: number;
   private idleMinutes: ReadingIdleMinutes;
@@ -144,9 +151,17 @@ export class ReadingSessionTracker {
 
   touchActivity(readChars = 0) {
     const t = this.now();
+    if (this.paused) return;
+    if (this.activeStartMs !== null && this.effectiveEndMs(t).idledOut) {
+      this.queued = this.drain();
+    }
     this.lastActivityMs = t;
-    if (readChars > 0) this.pendingReadChars += Math.min(readChars, 20000);
-    if (!this.paused && this.activeStartMs === null) {
+    if (Number.isFinite(readChars) && readChars > 0)
+      this.pendingReadChars = Math.min(
+        0xffffffff,
+        this.pendingReadChars + Math.min(Math.trunc(readChars), 20000),
+      );
+    if (this.activeStartMs === null) {
       this.activeStartMs = t;
     }
   }
@@ -159,6 +174,7 @@ export class ReadingSessionTracker {
   }
 
   resume() {
+    if (!this.paused && this.activeStartMs !== null) return;
     this.paused = false;
     const t = this.now();
     this.lastActivityMs = t;
@@ -176,28 +192,17 @@ export class ReadingSessionTracker {
 
   drain(force = false): ReadingInterval[] {
     const t = this.now();
-    if (this.activeStartMs === null) {
-      if (force && this.remainderMs >= 1000) {
-        const spanEnd = t;
-        const spanStart = spanEnd - this.remainderMs;
-        const { intervals, nextSegmentIndex, remainderMs } = splitReadingIntervals(
-          this.sessionId,
-          this.segmentIndex,
-          spanStart,
-          spanEnd,
-          this.pendingReadChars,
-        );
-        this.segmentIndex = nextSegmentIndex;
-        this.remainderMs = remainderMs;
-        this.pendingReadChars = 0;
-        for (const item of intervals) this.totalSessionSeconds += item.creditedSeconds;
-        return intervals;
-      }
-      return [];
+    const queued = this.queued;
+    this.queued = [];
+    if (this.activeStartMs === null) return queued;
+    if (t < this.activeStartMs) {
+      this.activeStartMs = this.lastActivityMs = t;
+      return queued;
     }
-
     const { endMs, idledOut } = this.effectiveEndMs(t);
     const effectiveStart = this.activeStartMs - this.remainderMs;
+    // Leave the fractional start in place until a whole second is available or we pause.
+    if (!force && !idledOut && endMs - effectiveStart < 1000) return queued;
     const { intervals, nextSegmentIndex, remainderMs } = splitReadingIntervals(
       this.sessionId,
       this.segmentIndex,
@@ -215,7 +220,7 @@ export class ReadingSessionTracker {
     } else if (!this.paused) {
       this.activeStartMs = endMs;
     }
-    return intervals;
+    return queued.concat(intervals);
   }
 
   liveSeconds(): number {

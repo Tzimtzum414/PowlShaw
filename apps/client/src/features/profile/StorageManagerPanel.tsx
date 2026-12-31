@@ -6,6 +6,7 @@ import { Icon } from "@/components/primitives";
 import { getClientPort, isTauriRuntime, nativePlatform } from "@/ports/client-port";
 import type {
   BookStorageUsage,
+  JobSnapshot,
   ShelfBook,
   StorageLocationItem,
   StorageUsageBreakdown,
@@ -71,6 +72,7 @@ export function StorageManagerPanel({
   const platform = nativePlatform();
   const isNative = isTauriRuntime();
 
+  const [jobProgress, setJobProgress] = useState<JobSnapshot | null>(null);
   const [locations, setLocations] = useState<readonly StorageLocationItem[]>([]);
   const [selectedCategories, setSelectedCategories] = useState<readonly string[]>(() =>
     CLEANABLE_OPTIONS.map((c) => c.id),
@@ -89,11 +91,13 @@ export function StorageManagerPanel({
       .then((list) => {
         if (active) setLocations(list);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) onNotify("暂时无法读取数据位置，请重新打开存储管理。", "error");
+      });
     return () => {
       active = false;
     };
-  }, [isNative, port]);
+  }, [isNative, port, onNotify]);
 
   const total = Math.max(1, totalUsage(storage));
   const summaryBars = useMemo(() => {
@@ -120,7 +124,7 @@ export function StorageManagerPanel({
       },
       {
         key: "cache",
-        label: "缓存与可回收页",
+        label: "缓存与数据库日志",
         bytes:
           storage.coverThumbnailsBytes +
           (storage.netCacheBytes ?? 0) +
@@ -144,6 +148,9 @@ export function StorageManagerPanel({
         ["笔记与元数据", storage.notesAndDbBytes],
         ["导入字体", storage.importedFontsBytes],
         ["导入词典", storage.dictionariesBytes],
+        ["待安装新版本", storage.pendingInstallerBytes],
+        ["未完成下载", storage.incompleteTransfersBytes],
+        ["其他文件", storage.unclassifiedBytes],
       ],
     ],
     [
@@ -151,7 +158,7 @@ export function StorageManagerPanel({
       [
         ["全文检索索引", storage.ftsIndexBytes],
         ["数据库空闲页与日志", storage.dbOverheadBytes],
-        ["预计可压缩回收", storage.reclaimableDbBytes],
+        ["其中可复用空闲页", storage.reclaimableDbBytes],
       ],
     ],
     [
@@ -162,8 +169,6 @@ export function StorageManagerPanel({
         ["临时与分享缓存", storage.tempFilesBytes],
         ["译文缓存", storage.translationCacheBytes],
         ["旧安装包", storage.oldInstallersBytes],
-        ["待安装新版本", storage.pendingInstallerBytes],
-        ["未完成下载", storage.incompleteTransfersBytes],
       ],
     ],
   ] as const;
@@ -206,7 +211,11 @@ export function StorageManagerPanel({
             : `已释放 ${formatBytes(usage.freedBytes)}，书籍与笔记均已保留。`,
       }),
       "清理失败，请重试。",
-      () => onClearCache(transfers, selectedCategories),
+      async () => {
+        const result = await onClearCache(transfers, selectedCategories);
+        setBookUsages({});
+        return result;
+      },
     );
   }
 
@@ -222,11 +231,16 @@ export function StorageManagerPanel({
           message:
             freed > 0
               ? `整理完成，已回收 ${formatBytes(freed)} 磁盘空间。`
-              : "数据库已处于紧凑状态。",
+              : "整理完成，暂未释放磁盘空间。",
         };
       },
       "整理失败，请关闭正在进行的同步或导入后重试。",
-      () => port.compactStorage!("all"),
+      async () => {
+        const result = await port.compactStorage!("all");
+        const terminal = result.jobId ? await awaitJobTerminal(result.jobId) : null;
+        setBookUsages({});
+        return { freedBytes: terminal?.result?.freedBytes ?? result.freedBytes };
+      },
     );
   }
 
@@ -246,16 +260,32 @@ export function StorageManagerPanel({
     }
   }
 
-  async function awaitJobTerminal(jobId: string): Promise<void> {
-    if (!port.getJobStatus) return;
-    for (let attempt = 0; attempt < 240; attempt++) {
-      const snap = await port.getJobStatus(jobId);
-      if (!snap || snap.state === "done") return;
-      if (snap.state === "cancelled") throw new Error("cancelled");
-      if (snap.state === "failed") throw new Error(snap.errorCode ?? "job_failed");
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
+  async function awaitJobTerminal(jobId: string) {
+    if (!port.getJobStatus) throw new Error("job_unavailable");
+    let latest: JobSnapshot | undefined;
+    function receive(snapshot: JobSnapshot) {
+      if (snapshot.jobId !== jobId) return;
+      latest = snapshot;
+      setJobProgress(snapshot);
     }
-    throw new Error("job_timeout");
+    const unsubscribe = port.onJobProgress?.(receive);
+    try {
+      // Large libraries may take several minutes. Only a terminal snapshot confirms completion.
+      for (;;) {
+        const previous = latest;
+        const snapshot = await port.getJobStatus(jobId);
+        if (snapshot && previous === latest) receive(snapshot);
+        const current: JobSnapshot | undefined = latest;
+        if (!current || (!snapshot && previous === latest)) throw new Error("job_unavailable");
+        if (current.state === "done") return current;
+        if (current.state === "failed" || current.state === "cancelled")
+          throw new Error(current.errorCode ?? current.state);
+        await new Promise((resolve) => window.setTimeout(resolve, unsubscribe ? 1000 : 500));
+      }
+    } finally {
+      unsubscribe?.();
+      setJobProgress(null);
+    }
   }
 
   function executeMigration(
@@ -268,7 +298,10 @@ export function StorageManagerPanel({
     void run(
       isRootMove ? "正在迁移并校验数据…" : "正在保存目录授权…",
       () => {
-        void port.getStorageLocations?.().then((next) => setLocations(next));
+        void port
+          .getStorageLocations?.()
+          .then(setLocations)
+          .catch(() => onNotify("请重新打开存储管理以查看新位置。"));
         onRefreshStorage?.();
         return {
           state: "success",
@@ -278,11 +311,12 @@ export function StorageManagerPanel({
         };
       },
       isRootMove
-        ? "迁移未完成，原数据已完整保留。请检查目标磁盘空间与写入权限。"
+        ? "未能确认迁移结果。请检查当前数据位置、磁盘空间与写入权限。"
         : "保存目录授权失败，请重新选择目录。",
       async () => {
         const ref = await port.migrateStorageLocation!(ticketId, "move");
-        if (ref?.jobId) await awaitJobTerminal(ref.jobId);
+        if (!ref?.jobId) throw new Error("job_unavailable");
+        await awaitJobTerminal(ref.jobId);
       },
     );
   }
@@ -316,8 +350,12 @@ export function StorageManagerPanel({
       },
       "清理失败，请稍后重试。",
       async () => {
-        const ref = await port.releaseBookCache!(book.id, ["cache", "images", "translation"]);
-        if (ref?.jobId) await awaitJobTerminal(ref.jobId);
+        const ref = await port.releaseBookCache!(
+          book.id,
+          book.origin === "coreading" ? ["coReadingCache"] : ["cache", "index"],
+        );
+        if (!ref?.jobId) throw new Error("job_unavailable");
+        await awaitJobTerminal(ref.jobId);
       },
     );
   }
@@ -387,7 +425,22 @@ export function StorageManagerPanel({
         </div>
       )}
 
-      {status}
+      {jobProgress && busy ? (
+        <p role="status" className="profile-status ps-tabular">
+          {jobProgress.phase === "copy"
+            ? "正在复制数据"
+            : jobProgress.phase === "verify"
+              ? "正在校验数据"
+              : jobProgress.phase === "release"
+                ? "正在释放缓存"
+                : "正在整理数据"}
+          {jobProgress.total
+            ? ` · ${Math.min(100, Math.floor((100 * jobProgress.completed) / jobProgress.total))}%`
+            : "…"}
+        </p>
+      ) : (
+        status
+      )}
 
       {/* 数据位置管理（参考 Readest） */}
       {isNative && (
@@ -421,7 +474,11 @@ export function StorageManagerPanel({
                         type="button"
                         className="profile-button"
                         disabled={busy}
-                        onClick={() => void port.openStorageLocation!(loc.id)}
+                        onClick={() =>
+                          void port.openStorageLocation!(loc.id).catch(() =>
+                            onNotify("无法打开文件夹，请检查目录是否存在。", "error"),
+                          )
+                        }
                       >
                         打开所在文件夹
                       </button>
@@ -436,16 +493,23 @@ export function StorageManagerPanel({
                         更改数据位置
                       </button>
                     )}
-                    {platform === "android" && loc.kind === "books_dir" && (
-                      <button
-                        type="button"
-                        className="profile-button"
-                        disabled={busy}
-                        onClick={() => void changeLocation("books_dir")}
-                      >
-                        {loc.state === "permission_lost" ? "重新授权目录" : "更改书库目录"}
-                      </button>
-                    )}
+                    {platform === "android" &&
+                      port.pickStorageLocation &&
+                      (loc.kind === "books_dir" ||
+                        !locations.some((item) => item.kind === "books_dir")) && (
+                        <button
+                          type="button"
+                          className="profile-button"
+                          disabled={busy}
+                          onClick={() => void changeLocation("books_dir")}
+                        >
+                          {loc.kind === "data_root"
+                            ? "选择个人书库目录"
+                            : loc.state === "permission_lost"
+                              ? "重新授权目录"
+                              : "更改书库目录"}
+                        </button>
+                      )}
                   </div>
                 </div>
               ))}
@@ -592,7 +656,7 @@ export function StorageManagerPanel({
                             <button
                               type="button"
                               className="profile-link ps-tap-44"
-                              disabled={inspecting || busy}
+                              disabled={loadingBookId !== null || busy}
                               onClick={() => void inspectBook(book)}
                             >
                               {inspecting ? "分析中…" : "分析占用"}
@@ -602,7 +666,7 @@ export function StorageManagerPanel({
                             <button
                               type="button"
                               className="profile-link ps-tap-44"
-                              disabled={busy}
+                              disabled={busy || loadingBookId !== null}
                               onClick={() => void releaseBookCache(book)}
                             >
                               清理缓存
@@ -623,6 +687,7 @@ export function StorageManagerPanel({
                             索引 {detail.indexEstimated ? "约 " : ""}
                             {formatBytes(detail.indexBytes)}
                           </span>
+                          <span>可清理约 {formatBytes(detail.reclaimableBytes)}</span>
                           {detail.cacheBytes > 0 && (
                             <span>缓存 {formatBytes(detail.cacheBytes)}</span>
                           )}
@@ -712,7 +777,7 @@ export function StorageManagerPanel({
               ? confirm.pending.value.locationKind === "data_root"
                 ? `将个人数据目录迁移至「${confirm.pending.value.displayName}」？迁移期间会校验完整性，若中断原数据保持完好。`
                 : `将个人电子书目录设为「${confirm.pending.value.displayName}」？数据库与笔记仍保留在应用安全目录中。`
-              : `将清理《${confirm.pending.value.book.title}》的可重建缓存与离线副本，个人划线、笔记和阅读进度都会保留。`
+              : `将清理《${confirm.pending.value.book.title}》的缓存与索引${confirm.pending.value.book.origin === "coreading" ? "，再次阅读需重新下载" : ""}，个人划线、笔记和阅读进度都会保留。`
           }
           actions={[
             {

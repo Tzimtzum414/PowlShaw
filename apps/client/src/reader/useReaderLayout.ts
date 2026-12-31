@@ -22,6 +22,14 @@ import {
   placeReaderPosition,
 } from "./readerAnchor";
 
+/** Use the stationary frame, never the previous snapped height. The frame
+ * already excludes the safe area and folio. Reserve a little ink clearance. */
+export function pagedHeight(available: number, lineHeight: number) {
+  if (!Number.isFinite(lineHeight) || lineHeight <= 0 || available < lineHeight) return available;
+  const clearance = Math.min(4, available - lineHeight);
+  return Math.floor((available - clearance) / lineHeight) * lineHeight;
+}
+
 function jumpParagraph(position: ReaderPosition) {
   if (position.resumed || position.landing || position.atEnd) return;
   if (position.paragraphIndex !== undefined && position.paragraphIndex >= 0)
@@ -465,6 +473,17 @@ export function useReaderLayout({
       measureFrame = 0;
       if (settled.current && reason !== "content") dismiss();
       settled.current = null;
+      if (paged && !el.hasAttribute("data-full-image")) {
+        const height = pagedHeight(
+          el.getBoundingClientRect().height,
+          parseFloat(getComputedStyle(article).lineHeight),
+        );
+        const value = height + "px";
+        if (el.style.getPropertyValue("--reader-paged-height") !== value)
+          el.style.setProperty("--reader-paged-height", value);
+      } else if (el.style.getPropertyValue("--reader-paged-height")) {
+        el.style.removeProperty("--reader-paged-height");
+      }
       const spread = measureReaderSpread(el, article, columns, paged, columnGap);
       const { width } = article.getBoundingClientRect();
       const stride = (Number.isFinite(width) && width > 0 ? width : el.clientWidth) + columnGap;

@@ -412,6 +412,9 @@ const Paragraph = memo(function Paragraph({
             key={start}
             htmlFor={`${noteId}-${note.id}`}
             className="inline-note-anchor"
+            onPointerDown={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.stopPropagation()}
             data-note-marker={isNoteMarker(note) || undefined}
             data-reader-interactive="true"
             ref={(node) => {
@@ -420,7 +423,13 @@ const Paragraph = memo(function Paragraph({
             }}
             onClick={(event) => {
               event.stopPropagation();
-              if (window.getSelection()?.toString()) event.preventDefault();
+              const selection = window.getSelection();
+              if (
+                selection &&
+                !selection.isCollapsed &&
+                selection.containsNode(event.currentTarget, true)
+              )
+                event.preventDefault();
             }}
           >
             {parts}
@@ -445,7 +454,8 @@ const Paragraph = memo(function Paragraph({
       data-no-indent={noIndent || undefined}
       data-poetry={noIndent || undefined}
       data-quoted={rich?.quoted || undefined}
-      data-caption={para.isCaption || undefined}
+      data-caption={para.isCaption || rich?.caption || undefined}
+      data-epigraph={rich?.epigraph || undefined}
     >
       {image && (
         <button
@@ -468,7 +478,10 @@ const Paragraph = memo(function Paragraph({
         </button>
       )}
       <Line
-        style={publisher?.line ?? readerTextStyle}
+        style={
+          publisher?.line ??
+          (rich?.quoted || rich?.caption || para.isCaption ? undefined : readerTextStyle)
+        }
         className={
           heading ? "reader-chapter-title" : level ? "reader-subhead ps-prose" : "ps-prose"
         }

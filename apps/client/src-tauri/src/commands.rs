@@ -716,6 +716,10 @@ impl Client {
             "translation_get_settings" => crate::v38_commands::translation_get_settings(self),
             "translation_save_settings" => crate::v38_commands::translation_save_settings(self, a),
             "translation_test" => crate::v38_commands::translation_test(self, a),
+            "translation_list_models" => crate::v38_commands::translation_list_models(self, a),
+            "translation_delete_profile" => {
+                crate::v38_commands::translation_delete_profile(self, text(a, "providerId")?)
+            }
             "translation_start" => crate::v38_commands::translation_start(self, app, &a["request"]),
             "translation_clear_cache" => crate::v38_commands::translation_clear_cache(self, a),
             "dictionary_list" => crate::v38_commands::dictionary_list(self),

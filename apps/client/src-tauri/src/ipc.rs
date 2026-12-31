@@ -161,6 +161,8 @@ commands!(
     translation_get_settings(),
     translation_save_settings("settings", "apiKey", "clearKey", "keyProviderId"),
     translation_test("providerId", "draft", "apiKey"),
+    translation_list_models("providerId", "draft", "apiKey"),
+    translation_delete_profile("providerId"),
     translation_start("request"),
     translation_clear_cache("bookId", "providerId"),
     dictionary_list(),

@@ -73,47 +73,123 @@ fn binding(p: &Partition, book: &str) -> Result<(String, bool)> {
     Ok(p.db.query_row("SELECT uri,storage_mode='copy' FROM file_bindings f JOIN local_books b ON b.id=f.book_id WHERE b.id=? AND b.format IN ('EPUB','FIXED_EPUB') AND b.status!='taken_down' AND b.availability='ready' AND f.status='ready' AND f.fingerprint=b.stable_identity",[book],|r|Ok((r.get(0)?,r.get(1)?)))?)
 }
 static ACTIVE: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Default::default);
+fn upgraded(book: &str, index: usize) {
+    use tauri::Emitter;
+    if let Some(app) = UPGRADE_APP.get() {
+        let _ = app.emit(
+            "ps-book-upgraded",
+            json!({"bookId":book,"chapterIndices":[index]}),
+        );
+    }
+}
+
+struct Active((PathBuf, String));
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(all(test, desktop))]
+pub(super) fn wait_for_upgrade(p: &Partition, book: &str) {
+    for _ in 0..500 {
+        if !ACTIVE
+            .lock()
+            .unwrap()
+            .contains(&(p.dir.clone(), book.to_owned()))
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("background EPUB upgrade did not finish");
+}
+
 pub(super) fn schedule(
     p: &Partition,
     book: &str,
+    chapter: Option<u64>,
     #[cfg(target_os = "android")] app: &AppHandle,
 ) -> Result<()> {
-    let needed: bool = p.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM spine_items s WHERE book_id=? AND
-        (content_version<2 OR EXISTS(SELECT 1 FROM spine_images i WHERE i.spine_id=s.id AND
-        (i.width IS NULL OR NOT EXISTS(SELECT 1 FROM spine_image_slots x
-        WHERE x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal)))))",
-        [book],
-        |r| r.get(0),
-    )?;
-    if !needed {
-        return Ok(());
-    }
-    let (uri, copy) = binding(p, book)?;
+    #[cfg(target_os = "android")]
+    register_upgrade_emitter(app);
     let key = (p.dir.clone(), book.to_owned());
     if !ACTIVE.lock().unwrap().insert(key.clone()) {
         return Ok(());
     }
+    let active = Active(key);
     #[cfg(target_os = "android")]
     let app = app.clone();
-    std::thread::spawn(move || {
-        let _ = (|| -> Result<()> {
-            let p = Partition::attach_worker(&key.0, "device")?;
-            let mut file = open_archive(
+    std::thread::Builder::new()
+        .name("epub-upgrade".into())
+        .spawn(move || {
+            let (dir, book) = &active.0;
+            let _ = run_upgrade(
+                dir,
+                book,
+                chapter,
                 #[cfg(target_os = "android")]
                 &app,
-                &p.dir,
-                &uri,
-                copy,
-            )?;
-            ps_importer::upgrade_epub(&p, &key.1, &mut file)
-        })();
-        ACTIVE.lock().unwrap().remove(&key);
-    });
+            );
+        })?;
     Ok(())
+}
+
+fn run_upgrade(
+    dir: &Path,
+    book: &str,
+    chapter: Option<u64>,
+    #[cfg(target_os = "android")] app: &AppHandle,
+) -> Result<()> {
+    let p = Partition::attach_worker(dir, "device")?;
+    p.db.busy_timeout(std::time::Duration::from_millis(10))?;
+    // Check the manifest only once, never parse its JSON once per spine.
+    let needed:bool=p.db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM publisher_books WHERE book_id=?1 AND version=1
+             AND CASE WHEN json_valid(manifest) THEN json_extract(manifest,'$._inline')=2 END)
+         OR EXISTS(SELECT 1 FROM spine_items s WHERE book_id=?1 AND
+            (content_version<2 OR (s.kind='chapter' AND NOT EXISTS(
+                SELECT 1 FROM publisher_chapters c WHERE c.spine_id=s.id AND c.digest='inline2:'||s.content_digest))
+            OR EXISTS(SELECT 1 FROM spine_images i WHERE i.spine_id=s.id AND
+                (i.width IS NULL OR NOT EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal)
+                 OR EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal AND x.kind IN ('glyph','inline') AND x.offset_utf16 IS NULL)))))",
+        [book],|r|r.get(0))?;
+    if !needed
+        && publisher::prepare(&p, book)?.is_some()
+        && repair_candidate(&p, book, chapter)?.is_none()
+    {
+        return Ok(());
+    }
+    let (uri, copy) = binding(&p, book)?;
+    let mut file = open_archive(
+        #[cfg(target_os = "android")]
+        app,
+        dir,
+        &uri,
+        copy,
+    )?;
+    // A window's immutable loaders remain valid until its replacement
+    // is bound. release_window and list_book_images retire only the old token.
+    let result = ps_importer::upgrade_epub_prioritized(
+        &p,
+        book,
+        &mut file,
+        chapter.map(|i| i as usize),
+        |i| upgraded(book, i),
+    );
+    if p.is_book_fts_pending(book)?
+        && let Some(app) = UPGRADE_APP.get()
+    {
+        crate::library_ops::wake_fts_worker(app);
+    }
+    result
 }
 pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
     let p = c.part(book_id)?;
+    #[cfg(target_os = "android")]
+    if let Some(app) = crate::library_ops::READER_APP.get() {
+        register_upgrade_emitter(app);
+    }
     let (uri, copy) = binding(p, book_id)?;
     let mut file = open_archive(
         #[cfg(target_os = "android")]
@@ -124,7 +200,7 @@ pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
         &uri,
         copy,
     )?;
-    ps_importer::upgrade_epub(p, book_id, &mut file)?;
+    ps_importer::upgrade_epub_prioritized(p, book_id, &mut file, None, |i| upgraded(book_id, i))?;
     let notes_count: u64 =
         p.db.query_row(
             "SELECT count(*) FROM epub_notes WHERE book_id=?",
@@ -165,42 +241,96 @@ pub(crate) fn list_book_images(c: &mut Client, book_id: &str) -> Result<V> {
         |r| r.get(0),
     )?;
     let mut stmt=p.db.prepare(
-        "SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),i.ordinal,i.href,i.width,i.height,coalesce(x.kind,'illustration'),coalesce(x.alt,''),coalesce(x.paragraph_index,0)
+        "SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),i.ordinal,i.href,i.width,i.height,coalesce(x.kind,'illustration'),coalesce(x.alt,''),x.paragraph_index,0,s.id
          FROM spine_items s JOIN spine_images i ON i.spine_id=s.id LEFT JOIN spine_image_slots x ON x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal
          WHERE s.book_id=?1 AND coalesce(x.kind,'illustration') IN ('illustration','fixed-page')
          UNION ALL
-         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),0,s.href,s.width,s.height,'fixed-page','',0
+         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),0,s.href,s.width,s.height,'fixed-page','',0,0,s.id
          FROM spine_items s WHERE s.book_id=?1 AND s.kind='comic_page' AND s.asset_id IS NULL AND ?2
          UNION ALL
-         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),coalesce(CAST(a.origin AS INTEGER),0),a.relative_path,a.width,a.height,'illustration','',0
+         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),coalesce(CAST(a.origin AS INTEGER),0),a.relative_path,a.width,a.height,'illustration','',NULL,1,s.id
          FROM assets a JOIN spine_items s ON s.book_id=a.book_id AND (s.id=a.canonical_chapter_slug OR s.asset_id=a.id)
          WHERE a.book_id=?1 AND a.kind='illustration' AND a.state='ready'
          ORDER BY 1,10,4",
     )?;
     let mut rows = stmt.query(params![book_id, p.scope == "device"])?;
-    let source = if p.scope == "device" {
-        Some(zip_cache::Archive::for_book(
-            p,
-            book_id,
-            #[cfg(target_os = "android")]
-            crate::library_ops::READER_APP
-                .get()
-                .context("reader unavailable")?,
-        )?)
-    } else {
-        None
-    };
+    let mut source = None;
+    let mut legacy = HashMap::new();
+    let mut unavailable = false;
+    let mut occurrences = HashMap::new();
+    #[cfg(target_os = "android")]
+    let app = crate::library_ops::READER_APP
+        .get()
+        .context("reader unavailable")?;
     while let Some(row) = rows.next()? {
         let chapter_index: usize = row.get(0)?;
         let chapter_key: String = row.get(1)?;
         let chapter_title: String = row.get(2)?;
         let image_ordinal: usize = row.get(3)?;
         let name: String = row.get(4)?;
-        let key = format!("gallery_{}", items.len());
-        let loader = if let Some(archive) = &source {
-            archive.loader(name)
+        // Save runs in a different maintenance client. A numeric list position
+        // can refer to another file after inline glyphs disappear from the list.
+        let hash = Sha256::digest(format!("{chapter_index}:{image_ordinal}:{name}"));
+        let asset_id = u64::from_be_bytes(hash[..8].try_into()?);
+        let occurrence = occurrences.entry(asset_id).or_insert(0usize);
+        let key = format!("gallery_{asset_id:020}{occurrence}");
+        *occurrence += 1;
+        let asset: bool = row.get(10)?;
+        let loader = if asset {
+            let Ok(loader) = account_image(p, &name) else {
+                unavailable = true;
+                continue;
+            };
+            loader
         } else {
-            account_image(p, &name)?
+            ensure!(p.scope == "device");
+            let archive = source.get_or_insert_with(|| {
+                zip_cache::Archive::for_book(
+                    p,
+                    book_id,
+                    #[cfg(target_os = "android")]
+                    app,
+                )
+            });
+            let Ok(archive) = archive else {
+                unavailable = true;
+                continue;
+            };
+            archive.loader(name)
+        };
+        let paragraph = if let Some(position) = row.get::<_, Option<usize>>(9)? {
+            position
+        } else {
+            let spine: String = row.get(11)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = legacy.entry(chapter_index) {
+                let chapter = ps_db::content::read_chapter_content(&p.db, &spine)?;
+                let mut positions = HashMap::new();
+                for (i, (_, n)) in
+                    ps_reader_host::illustrated_lines(chapter.html.as_deref().unwrap_or_default())
+                        .into_iter()
+                        .enumerate()
+                {
+                    if let Some(n) = n {
+                        positions.entry(n).or_insert(i);
+                    }
+                }
+                if positions.is_empty() {
+                    positions.extend(
+                        chapter
+                            .paragraphs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.is_empty())
+                            .map(|(i, _)| i)
+                            .enumerate(),
+                    );
+                }
+                entry.insert(positions);
+            }
+            legacy[&chapter_index]
+                .get(&image_ordinal)
+                .copied()
+                .unwrap_or(0)
         };
         pages.insert(key.clone(), loader);
         items.push(json!({
@@ -213,12 +343,16 @@ pub(crate) fn list_book_images(c: &mut Client, book_id: &str) -> Result<V> {
             "height": row.get::<_, Option<u32>>(6)?,
             "kind": row.get::<_, String>(7)?,
             "alt": row.get::<_, String>(8)?,
-            "paragraphIndex": row.get::<_, usize>(9)?,
+            "paragraphIndex":paragraph,
             "url": key
         }));
     }
     drop(rows);
     drop(stmt);
+    ensure!(
+        !items.is_empty() || !unavailable,
+        "image source unavailable"
+    );
     if !items.is_empty() {
         let token = c.host.open_pages(&reference, pages)?;
         if let Err(e) = c.part(book_id) {

@@ -12,6 +12,16 @@ fn setup(root: &Path) -> Result<Connection> {
         CREATE TABLE spine_images(spine_id,ordinal,href);
         INSERT INTO spine_images VALUES('s',0,'img.webp');
         INSERT INTO cover_variants VALUES('b','img.webp',480);")?;
+    db.execute_batch(
+        "ALTER TABLE local_books ADD COLUMN local_file_released INTEGER DEFAULT 0;
+        ALTER TABLE spine_items ADD COLUMN href TEXT;
+        ALTER TABLE spine_items ADD COLUMN asset_id TEXT;
+        ALTER TABLE assets ADD COLUMN id TEXT;
+        ALTER TABLE spine_items ADD COLUMN paragraphs_blob BLOB;
+        ALTER TABLE spine_items ADD COLUMN html_blob BLOB;
+        ALTER TABLE spine_items ADD COLUMN content_codec TEXT;",
+    )?;
+    ps_db::content::register(&db)?;
     std::fs::write(
         root.join("img.webp"),
         b"RIFF\x12\0\0\0WEBPVP8L\x06\0\0\0\x2f\0\0\0\0\0",
@@ -55,11 +65,6 @@ fn archive_and_deflate() -> Result<()> {
         }
     }
     assert!(zip.by_name("OEBPS/images/img0_0.webp")?.size() > 0);
-    db.execute_batch(
-        "ALTER TABLE spine_items ADD COLUMN paragraphs_blob BLOB;
-        ALTER TABLE spine_items ADD COLUMN html_blob BLOB;
-        ALTER TABLE spine_items ADD COLUMN content_codec TEXT;",
-    )?;
     db.execute("UPDATE spine_items SET content_codec='deflate_v1',paragraphs_blob=?,html_blob=?,paragraphs_json=NULL,html=NULL",params![deflate("[\"compressed\"]")?,deflate("")?])?;
     assert!(std::fs::read_to_string(pack(&db, root, "b", Format::Txt)?)?.contains("compressed"));
     db.execute(
@@ -137,5 +142,56 @@ fn fails_closed_before_file_creation() -> Result<()> {
                 .next()
                 .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn compressed_personal_and_offline_books_keep_epub_text() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = setup(temp.path())?;
+    db.execute_batch("DELETE FROM spine_images")?;
+    db.execute("UPDATE spine_items SET paragraphs_json=NULL,html=NULL,content_codec='deflate_v1',paragraphs_blob=?", [deflate("[\"压缩后的段落\"]")?])?;
+    for source in ["reading_book", "local", "personal_cloud"] {
+        db.execute(
+            "UPDATE local_books SET source_kind=?, enrolled=?",
+            params![source, source == "reading_book"],
+        )?;
+        let file = pack(&db, temp.path(), "b", Format::Epub)?;
+        let mut zip = zip::ZipArchive::new(File::open(&file)?)?;
+        let mut chapter = String::new();
+        zip.by_name("OEBPS/chapter0.xhtml")?
+            .read_to_string(&mut chapter)?;
+        assert!(chapter.contains("压缩后的段落"));
+        assert!(
+            std::fs::read_to_string(pack(&db, temp.path(), "b", Format::Txt)?)?
+                .contains("压缩后的段落")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[test]
+fn real_personal_import_exports_original_txt_and_epub() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut p = ps_db::Partition::open(&tmp.path().join("personal"), "device")?;
+    crate::commands::prepare(&p)?;
+    let path = tmp.path().join("sample.txt");
+    std::fs::write(&path, "本地导出正文")?;
+    let book = ps_importer::import(&mut p, &path, ps_importer::Mode::Copy)?;
+    let file = resolver::OriginalFileResolver {
+        db: &p.db,
+        root: &p.dir,
+    }
+    .prepare(&book)?;
+    assert_eq!(std::fs::read_to_string(file)?, "本地导出正文");
+    let txt = pack(&p.db, &p.dir, &book, Format::Txt)?;
+    assert!(std::fs::read_to_string(txt)?.contains("本地导出正文"));
+    let epub = pack(&p.db, &p.dir, &book, Format::Epub)?;
+    let mut zip = zip::ZipArchive::new(File::open(&epub)?)?;
+    let mut chapter = String::new();
+    zip.by_name("OEBPS/chapter0.xhtml")?
+        .read_to_string(&mut chapter)?;
+    assert!(chapter.contains("本地导出正文"));
     Ok(())
 }

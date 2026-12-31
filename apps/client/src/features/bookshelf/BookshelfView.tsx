@@ -11,12 +11,14 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
-import { EmptyPlate, Icon, SearchField, OfflineBanner } from "@/components/primitives";
+import { WarmDrawer, EmptyPlate, Icon, SearchField, OfflineBanner } from "@/components/primitives";
 import { getClientPort, isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
 import type { BookRemoveConfirmPlan } from "./BookRemoveDialog";
 import type { FinisBookplateModalProps } from "@/reader/ExcerptAndLightbox";
 import type {
+  BookExportFormat,
+  BookExportDestination,
   BookJourneySummary,
   CoReadingDownloadProgress,
   FolderCommitOptions,
@@ -194,6 +196,14 @@ export function BookshelfView({
   const folderScanPreview = scanPreview?.scanId === dismissedScanId ? null : scanPreview;
   const closeFolderScanPreview =
     onCloseFolderScanPreview ?? (() => setDismissedScanId(folderScanPreview?.scanId ?? null));
+  const [exportChoice, setExportChoice] = useState<{
+    id: string;
+    destination: BookExportDestination;
+  } | null>(null);
+  const exportLock = useRef(false);
+  const exportTarget =
+    exportChoice &&
+    shelfBooks.find((item) => item.id === exportChoice.id && !item.coReadingTakenDown);
   const [localNotice, setDropNotice] = useState<string | null>(null);
   // An omitted host keeps standalone rendering. The shell passes null while
   // its shelf slot is unavailable, including reading and privacy screens.
@@ -540,6 +550,46 @@ export function BookshelfView({
   };
 
   // A late completion must not dismiss a sheet opened for a new action.
+  const closeExport = () => setExportChoice(null);
+  useBackHandler(Boolean(exportTarget), closeExport);
+  function chooseExport(book: ShelfBook, destination: BookExportDestination) {
+    if (exportLock.current) return;
+    closeBookSheet();
+    setExportChoice({ id: book.id, destination });
+  }
+  async function deliverBook(format: BookExportFormat) {
+    if (!exportChoice || !exportTarget || exportLock.current) return;
+    const port = getClientPort();
+    const { destination } = exportChoice;
+    const action = destination === "share" ? "分享" : "另存";
+    closeExport();
+    if (!port.exportBook) return setDropNotice("无法导出电子书，请重新打开应用后重试。");
+    exportLock.current = true;
+    setDropNotice(`正在准备《${exportTarget.title}》…`);
+    try {
+      const result = await port.exportBook(exportTarget.id, format, destination);
+      if (result.cancelled) setDropNotice(`已取消${action}。`);
+      else if (result.exported)
+        setDropNotice(
+          destination === "share"
+            ? `已打开《${exportTarget.title}》的分享菜单。`
+            : `已保存《${exportTarget.title}》的副本。`,
+        );
+      else setDropNotice(`${action}未完成，请重试。`);
+    } catch (error) {
+      const code = error instanceof Error ? error.message : String(error);
+      if (code.includes("cancelled")) setDropNotice(`已取消${action}。`);
+      else if (code.includes("book_taken_down")) setDropNotice("这本书已下架，无法导出。");
+      else if (code.includes("original_")) setDropNotice("原文件已移动或修改，请重新关联后重试。");
+      else if (code.includes("book_no_text"))
+        setDropNotice("书中没有可导出的文字，请选择 EPUB 格式。");
+      else if (code.includes("book_not_offline"))
+        setDropNotice("书籍内容不完整，请重新下载或导入。");
+      else setDropNotice(`${action}失败，请检查存储空间和文件权限。`);
+    } finally {
+      exportLock.current = false;
+    }
+  }
   const closeBookSheet = () => setBookSheet((current) => (current === bookSheet ? null : current));
 
   const retryShelf = async () => {
@@ -676,6 +726,42 @@ export function BookshelfView({
         }}
       />
 
+      {exportTarget && exportChoice && (
+        <WarmDrawer
+          open
+          title={exportChoice.destination === "save" ? "另存电子书" : "分享电子书"}
+          onClose={closeExport}
+        >
+          <p className="truncate text-[14px] font-medium">{exportTarget.title}</p>
+          <div className="flex flex-col divide-y divide-[var(--border-hair)]">
+            {exportTarget.origin !== "coreading" && (
+              <button
+                type="button"
+                className="min-h-[44px] text-left"
+                onClick={() => void deliverBook("original")}
+              >
+                原文件（{exportTarget.format}）
+              </button>
+            )}
+            <button
+              type="button"
+              className="min-h-[44px] text-left"
+              onClick={() => void deliverBook("epub")}
+            >
+              EPUB 电子书
+            </button>
+            {exportTarget.format !== "CBZ" && exportTarget.format !== "ZIP" && (
+              <button
+                type="button"
+                className="min-h-[44px] text-left"
+                onClick={() => void deliverBook("txt")}
+              >
+                TXT 纯文本
+              </button>
+            )}
+          </div>
+        </WarmDrawer>
+      )}
       <BookshelfDropOverlay
         reportContainer={dropReportHost}
         importingNote={reportsEnabled ? importingNote : null}
@@ -1013,32 +1099,10 @@ export function BookshelfView({
               ? {
                   ...(nativePlatform() === "android" || nativePlatform() === "ios"
                     ? {
-                        onShareBookFile: async (book: ShelfBook) => {
-                          closeBookSheet();
-                          const port = getClientPort();
-                          if (!port.exportBook) return;
-                          try {
-                            const fmt = book.origin === "coreading" ? "epub" : "original";
-                            const res = await port.exportBook(book.id, fmt, "share");
-                            if (res?.exported) setDropNotice(`已准备好分享《${book.title}》`);
-                          } catch {
-                            setDropNotice("分享电子书失败，请确认原文件可用或已离线下载。");
-                          }
-                        },
+                        onShareBookFile: (book: ShelfBook) => chooseExport(book, "share"),
                       }
                     : {}),
-                  onSaveBookFile: async (book: ShelfBook) => {
-                    closeBookSheet();
-                    const port = getClientPort();
-                    if (!port.exportBook) return;
-                    try {
-                      const fmt = book.origin === "coreading" ? "epub" : "original";
-                      const res = await port.exportBook(book.id, fmt, "save");
-                      if (res?.exported) setDropNotice(`已保存《${book.title}》电子书副本`);
-                    } catch {
-                      setDropNotice("另存电子书失败，请检查存储空间与权限。");
-                    }
-                  },
+                  onSaveBookFile: (book: ShelfBook) => chooseExport(book, "save"),
                   onUpgradeEpub: async (book: ShelfBook) => {
                     closeBookSheet();
                     const port = getClientPort();

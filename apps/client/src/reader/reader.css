@@ -210,6 +210,9 @@ html:has(.ps-reader-root) {
   overflow: auto;
   overscroll-behavior: contain;
 }
+.reader-frame:not([data-mode="vertical"]) {
+  container-type: size;
+}
 .reader-measure {
   margin-inline: auto;
   width: min(100%, var(--type-width));
@@ -229,7 +232,7 @@ html:has(.ps-reader-root) {
 }
 .reader-frame[data-mode="paged"] .reader-measure {
   position: relative;
-  height: 100%;
+  height: var(--reader-paged-height, 100%);
   overflow: clip;
 }
 .reader-track {
@@ -244,6 +247,8 @@ html:has(.ps-reader-root) {
 .reader-frame[data-mode="paged"] .reader-track {
   height: 100%;
   column-count: 1;
+  orphans: 2;
+  widows: 2;
   column-fill: auto;
 }
 .reader-frame[data-spread] .reader-track {
@@ -386,16 +391,19 @@ html:has(.ps-reader-root) {
   letter-spacing: var(--type-letter);
   word-spacing: var(--type-word);
 }
-.reader-paragraph:not([data-special], [data-poetry], [data-quoted]) > p {
+.reader-paragraph:not([data-special], [data-poetry], [data-quoted], [data-caption]) > p {
   text-align: var(--type-align);
 }
 .reader-paragraph:is([data-special], [data-poetry], [data-quoted]) {
   padding-block-start: var(--type-before, 0);
   margin-block-end: var(--type-after, 0.9em);
 }
-.reader-paragraph[data-quoted] {
-  padding-inline-start: 1.05em;
-  border-inline-start: 1px solid var(--border-hair);
+.reader-paragraph:is([data-caption], [data-epigraph]) > p {
+  text-indent: 0;
+}
+.reader-paragraph[data-caption] {
+  break-before: avoid;
+  break-inside: avoid;
 }
 .reader-paragraph:is([data-special], [data-poetry], [data-quoted]) > p {
   text-indent: 0;
@@ -424,6 +432,14 @@ html:has(.ps-reader-root) {
 .publisher-flow {
   position: absolute;
   display: flow-root;
+  overflow: auto;
+}
+.reader-track > .reader-paragraph:has(> .reader-figure) {
+  display: flow-root;
+  position: relative;
+  break-inside: avoid;
+  margin-block: 0;
+  padding-block: 0;
 }
 .publisher-flow > .reader-paragraph {
   position: relative;
@@ -473,33 +489,38 @@ html:has(.ps-reader-root) {
   }
 }
 .reader-figure {
-  break-inside: avoid-column;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
+  --figure-height: min(62dvh, calc(100cqh - 3em), calc(var(--reader-paged-height, 100cqh) - 3em));
+  display: block;
+  position: relative;
+  box-sizing: border-box;
   width: 100%;
   height: auto;
+  max-height: 62dvh;
+  max-height: var(--figure-height);
   min-height: 44px;
+  break-inside: avoid;
   padding: 0;
+  margin-block: 0.9em;
   background: none;
   border: 0;
-  margin-block: 0.85em;
+  overflow: hidden;
   cursor: zoom-in;
-  overflow: visible;
   user-select: none;
   -webkit-user-select: none;
 }
 .reader-figure img {
   display: block;
+  max-width: 100%;
+  max-height: 62dvh;
+  max-height: var(--figure-height);
   width: auto;
   height: auto;
-  max-width: 100%;
-  max-height: min(
-    55dvh,
-    calc(100dvh - var(--reader-inset-top, 48px) - var(--reader-inset-bottom, 48px) - 3.5em)
-  );
+  margin-inline: auto;
   object-fit: contain;
+}
+.publisher-canvas .reader-figure,
+.reader-frame[data-full-image] .reader-figure {
+  max-height: 100%;
 }
 .reader-caption {
   margin-block: -0.35em 0.9em;

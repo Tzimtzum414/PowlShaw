@@ -36,55 +36,12 @@ fn report(p: &Partition, book: &str) -> Result<Option<Status>> {
     })
 }
 
-// Only the initial open may trigger a scan. Neighbour prefetch never retries.
-pub(super) fn prepare(
-    p: &Partition,
-    book: &str,
-    #[cfg(target_os = "android")] app: &AppHandle,
-) -> Result<Option<Status>> {
+// Missing presentations are rebuilt by the same worker as image slots.
+pub(super) fn prepare(p: &Partition, book: &str) -> Result<Option<Status>> {
     if p.scope != "device" {
         return Ok(None);
     }
-    if let Some(cached) = report(p, book)? {
-        return Ok(Some(cached));
-    }
-    let binding=p.db.query_row(
-        "SELECT f.uri,b.storage_mode='copy' FROM local_books b LEFT JOIN file_bindings f ON f.book_id=b.id AND f.status='ready'
-         WHERE b.id=? AND b.source_kind='local' AND b.status!='taken_down'
-         AND b.format IN ('EPUB','FIXED_EPUB') AND b.availability='ready'",
-         [book],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,bool>(1)?))).optional()?;
-    if let Some((uri, copy)) = binding {
-        let Some(uri) = uri else {
-            return Ok(Some(ReselectRequired));
-        };
-        let Ok(mut file) = open_archive(
-            #[cfg(target_os = "android")]
-            app,
-            &p.dir,
-            &uri,
-            copy,
-        ) else {
-            return Ok(Some(ReselectRequired));
-        };
-        if let Err(error) = ps_importer::repair_publisher_styles(p, book, &mut file) {
-            return Ok(Some(
-                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::InvalidInput
-                            | std::io::ErrorKind::NotFound
-                            | std::io::ErrorKind::PermissionDenied
-                    )
-                }) {
-                    ReselectRequired
-                } else {
-                    ParseFailed
-                },
-            ));
-        }
-        return report(p, book);
-    }
-    Ok(None)
+    report(p, book)
 }
 
 #[cfg(all(test, desktop))]
@@ -145,7 +102,10 @@ fn scoped_font_survives_repair_but_not_release_or_revocation() -> Result<()> {
     assert_eq!(missing["chapters"][0]["publisherUnavailable"], true);
     assert_eq!(missing["publisherStatus"], "reselect_required");
     assert_eq!(missing["chapters"][0]["paragraphs"][0]["text"], "Welcome");
+    illustrations::wait_for_upgrade(&client.personal, &book);
     std::fs::rename(&moved, &original)?;
+    client.load_window(&book, &request)?;
+    illustrations::wait_for_upgrade(&client.personal, &book);
     let plain = client.load_window(&book, &json!({"mode":"open","chapterIndex":1}))?;
     assert_eq!(plain["publisherStatus"], "restored");
     assert_eq!(plain["chapters"][0]["publisherStatus"], "no_styles");
@@ -204,7 +164,8 @@ pub(super) fn attach(
     let index = chapter["index"].as_u64().context("chapter ordinal")?;
     let Some((manifest,layout))=p.db.query_row(
         "SELECT b.manifest,CASE WHEN s.kind='comic_page' THEN '{\"paragraphs\":{}}' ELSE c.presentation END FROM publisher_books b JOIN spine_items s ON s.book_id=b.book_id
-         LEFT JOIN publisher_chapters c ON c.spine_id=s.id AND c.digest=s.content_digest
+         LEFT JOIN publisher_chapters c ON c.spine_id=s.id AND c.digest=CASE
+             WHEN json_extract(b.manifest,'$._inline')=2 THEN 'inline2:'||s.content_digest ELSE s.content_digest END
          WHERE b.book_id=? AND b.version=1 AND s.ordinal=?",
         params![book,index],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()? else{
         return Ok(ReselectRequired)
@@ -214,6 +175,10 @@ pub(super) fn attach(
     };
     let mut manifest: V = serde_json::from_str(&manifest)?;
     let layout: V = serde_json::from_str(&layout)?;
+    manifest
+        .as_object_mut()
+        .context("manifest")?
+        .remove("_inline");
     if layout["unavailable"] == true {
         return Ok(PartialUnavailable);
     }

@@ -47,6 +47,19 @@ pub(super) fn save(p: &Partition, book: &str, input: &V) -> Result<()> {
     let point = locator(input)?;
     let percent = input["progressPercent"].as_f64();
     ensure!(percent.is_none_or(|v| (0.0..=100.0).contains(&v)));
+    // Older clients can serialize an absent interval list as null. An explicit
+    // empty array is authoritative and must not replay elapsedSeconds.
+    let mut legacy;
+    let input = if input.get("intervals").is_some_and(V::is_null) {
+        legacy = input.clone();
+        legacy
+            .as_object_mut()
+            .context("position")?
+            .remove("intervals");
+        &legacy
+    } else {
+        input
+    };
     let mut left = if input.get("intervals").is_some() {
         0
     } else {

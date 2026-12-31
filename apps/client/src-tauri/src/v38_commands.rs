@@ -100,7 +100,9 @@ fn translation_error_message(code: &str) -> &'static str {
         "rate_limited" => "接口触发限流，请稍后再试。",
         "timeout" => "请求超时，请检查网络连接或代理设置。",
         "network_or_proxy_error" => "网络连接失败，请检查接口地址与代理设置。",
-        "invalid_endpoint" => "接口地址无效，请填写有效的 HTTPS 地址。",
+        "models_unavailable" => "接口未提供可用的模型列表，请手动填写模型名称。",
+        "invalid_response" => "接口返回的内容无法识别，请检查协议和模型。",
+        "invalid_endpoint" => "请检查接口地址。使用内网地址时，请先允许本地和内网访问。",
         "invalid_profile" => "接口参数不完整，请检查地址与模型名称。",
         "provider_error" => "翻译服务返回错误，请稍后重试。",
         "keystore_error" => "无法读取本机系统密钥链，请重试。",
@@ -120,7 +122,7 @@ fn default_preset_name(id: &str) -> &str {
     }
 }
 
-fn slice_utf16(text: &str, start: usize, end: usize) -> Option<String> {
+pub(crate) fn slice_utf16(text: &str, start: usize, end: usize) -> Option<String> {
     let total_utf16: usize = text.chars().map(char::len_utf16).sum();
     if start >= end || end > total_utf16 {
         return None;
@@ -138,7 +140,7 @@ fn slice_utf16(text: &str, start: usize, end: usize) -> Option<String> {
         }
         utf16_pos += ch.len_utf16();
     }
-    if utf16_pos == end {
+    if byte_end.is_none() && utf16_pos == end {
         byte_end = Some(text.len());
     }
     let (s, e) = (byte_start?, byte_end?);
@@ -152,10 +154,10 @@ fn build_profile_from_json(
 ) -> Result<translation::Profile> {
     let id = item["id"].as_str().context("invalid_profile")?.trim();
     let kind = item["kind"].as_str().unwrap_or("openai_compatible");
-    let protocol = if kind == "deepl" {
-        "deepl"
-    } else {
-        "openai-compatible"
+    let protocol = match kind {
+        "deepl" | "anthropic" | "gemini" => kind,
+        "openai_compatible" | "openai-compatible" | "openai" => "openai-compatible",
+        _ => anyhow::bail!("invalid_profile"),
     };
     let base_url = item["baseUrl"].as_str().unwrap_or_default().trim();
     let model = item["model"].as_str().unwrap_or_default().trim();
@@ -669,11 +671,10 @@ pub(crate) fn translation_get_settings(c: &Client) -> Result<V> {
         if item["active"] == true {
             active_id = Some(id.clone());
         }
-        let kind = if item["protocol"].as_str() == Some("deepl") {
-            "deepl"
-        } else {
-            "openai_compatible"
-        };
+        let kind = item["protocol"]
+            .as_str()
+            .filter(|s| matches!(*s, "deepl" | "anthropic" | "gemini"))
+            .unwrap_or("openai_compatible");
         let name = item["name"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -686,6 +687,7 @@ pub(crate) fn translation_get_settings(c: &Client) -> Result<V> {
             "presetId": item["presetId"].as_str().unwrap_or(&id),
             "baseUrl": item["baseUrl"].as_str().unwrap_or_default(),
             "model": item["model"].as_str().unwrap_or_default(),
+            "allowLocal":item["allowLocal"]==true,
             "hasApiKey": item["hasApiKey"] == true
         });
         if let Some(prompt) = item["systemPrompt"].as_str().filter(|s| !s.is_empty()) {
@@ -719,7 +721,12 @@ pub(crate) fn translation_save_settings(c: &mut Client, args: &V) -> Result<V> {
         .unwrap_or("zh-CN");
     let concurrency = settings["concurrency"].as_u64().unwrap_or(2).clamp(1, 4) as usize;
     let active_id = settings["activeProviderId"].as_str();
-    let api_key = args.get("apiKey").and_then(|v| v.as_str());
+    // Blank editor input keeps the saved key. Only clearKey explicitly removes it.
+    let api_key = args
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
     let clear_key = args
         .get("clearKey")
         .and_then(|v| v.as_bool())
@@ -807,14 +814,28 @@ impl<S: KeyStore> KeyStore for OverlayStore<'_, S> {
     }
 }
 
+pub(crate) fn translation_delete_profile(c: &mut Client, id: &str) -> Result<V> {
+    translation::ensure_schema(&c.personal.db)?;
+    translation::delete_profile(&c.personal.db, &mut c.vault, id)?;
+    translation_get_settings(c)
+}
+pub(crate) fn translation_list_models(c: &Client, args: &V) -> Result<V> {
+    let mut res = probe_translation(c, args, true)?;
+    if !res["models"].is_array() {
+        res["models"] = json!([]);
+    }
+    Ok(res)
+}
 pub(crate) fn translation_test(c: &Client, args: &V) -> Result<V> {
+    probe_translation(c, args, false)
+}
+fn probe_translation(c: &Client, args: &V, models: bool) -> Result<V> {
     let started = Instant::now();
     let provider_id = text(args, "providerId")?;
     let draft_key = args
         .get("apiKey")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let profile = if let Some(draft) = args.get("draft").filter(|v| v.is_object()) {
         let target_lang = draft["targetLang"].as_str().unwrap_or("zh-CN");
@@ -843,17 +864,35 @@ pub(crate) fn translation_test(c: &Client, args: &V) -> Result<V> {
             }
         }
     };
+    ensure!(profile.id == provider_id, "invalid_profile");
+    let draft_key = if draft_key.is_none()
+        && let Ok(previous) = load_translation_profile(c, provider_id)
+        && previous.same_origin(&profile)
+        && previous.slot() != profile.slot()
+    {
+        c.vault
+            .get(&previous.slot())
+            .map_err(|_| anyhow::anyhow!("keystore_error"))?
+    } else {
+        draft_key
+    };
     let store = OverlayStore {
         base: &c.vault,
         override_key: draft_key,
     };
-    match translation::test_provider_sample(&profile, &store) {
-        Ok(sample) => Ok(json!({
-            "ok": true,
-            "latencyMs": started.elapsed().as_millis() as u64,
-            "sample": sample.trim(),
-            "message": "连接成功"
-        })),
+    let result = if models {
+        translation::list_models(&profile, &store)
+            .map(|ids| json!({"models":ids,"message":"已获取模型列表"}))
+    } else {
+        translation::test_provider_sample(&profile, &store)
+            .map(|sample| json!({"sample":sample.trim(),"message":"连接成功"}))
+    };
+    match result {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            value["latencyMs"] = json!(started.elapsed().as_millis() as u64);
+            Ok(value)
+        }
         Err(err) => {
             let code =
                 crate::safe_api_code(&err.to_string()).unwrap_or_else(|| "provider_error".into());
@@ -892,47 +931,81 @@ pub(crate) fn translation_start(c: &Client, app: &AppHandle, req_val: &V) -> Res
             |r| r.get(0),
         )
         .context("chapter_not_found")?;
-    let content = ps_db::content::read_chapter_content(&p.db, &spine_id)?;
+    let texts = req_val["texts"].as_array();
+    let indices = req_val["paragraphs"].as_array();
+    let content = if texts.is_none() {
+        Some(ps_db::content::read_chapter_content(&p.db, &spine_id)?)
+    } else {
+        None
+    };
     let mut paragraphs = Vec::new();
     match mode.as_str() {
         "selection" => {
-            let sel = req_val
-                .get("selection")
-                .filter(|v| v.is_object())
-                .context("invalid_selection")?;
+            let sel = &req_val["selection"];
             let idx = sel["paragraphIndex"]
                 .as_u64()
-                .context("invalid_selection")? as usize;
+                .and_then(|v| u32::try_from(v).ok())
+                .context("invalid_selection")?;
             let start = sel["startUtf16"].as_u64().context("invalid_selection")? as usize;
             let end = sel["endUtf16"].as_u64().context("invalid_selection")? as usize;
-            let para = content.paragraphs.get(idx).context("invalid_selection")?;
-            let slice = slice_utf16(para, start, end).context("invalid_selection")?;
+            ensure!(start < end, "invalid_selection");
+            let slice = if let Some(direct) = texts {
+                ensure!(direct.len() == 1, "invalid_selection");
+                let s = direct[0].as_str().context("invalid_selection")?;
+                ensure!(s.encode_utf16().count() == end - start, "invalid_selection");
+                s.to_owned()
+            } else {
+                let para = content
+                    .as_ref()
+                    .and_then(|c| c.paragraphs.get(idx as usize))
+                    .context("invalid_selection")?;
+                slice_utf16(para, start, end).context("invalid_selection")?
+            };
             ensure!(!slice.trim().is_empty(), "empty_translation_request");
             paragraphs.push(translation::Paragraph {
-                paragraph_index: idx as u32,
+                paragraph_index: idx,
                 text: slice,
             });
         }
         "visible" | "retry" => {
-            let indices = req_val["paragraphs"]
-                .as_array()
-                .context("invalid_request")?;
-            for raw_idx in indices.iter().take(512) {
-                let Some(idx) = raw_idx.as_u64() else {
-                    continue;
+            let count = texts.or(indices).context("invalid_request")?.len();
+            ensure!(
+                count <= 512 && indices.is_none_or(|v| v.len() == count),
+                "invalid_request"
+            );
+            let mut seen = std::collections::HashSet::new();
+            for i in 0..count {
+                let idx = if let Some(ids) = indices {
+                    ids[i]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .context("invalid_request")?
+                } else {
+                    i as u32
                 };
-                if let Some(para) = content.paragraphs.get(idx as usize)
-                    && !para.trim().is_empty()
-                {
+                let text = if let Some(direct) = texts {
+                    direct[i].as_str().context("invalid_request")?
+                } else {
+                    content
+                        .as_ref()
+                        .and_then(|c| c.paragraphs.get(idx as usize))
+                        .context("invalid_paragraph_index")?
+                        .as_str()
+                };
+                if !text.trim().is_empty() && seen.insert(idx) {
                     paragraphs.push(translation::Paragraph {
-                        paragraph_index: idx as u32,
-                        text: para.clone(),
+                        paragraph_index: idx,
+                        text: text.to_owned(),
                     });
                 }
             }
         }
         _ => anyhow::bail!("invalid_request"),
     }
+    ensure!(
+        paragraphs.iter().all(|p| p.text.len() <= 131072),
+        "paragraph_too_long"
+    );
     ensure!(!paragraphs.is_empty(), "empty_translation_request");
 
     let state = app.state::<State>();

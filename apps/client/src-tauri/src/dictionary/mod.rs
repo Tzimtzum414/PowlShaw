@@ -9,7 +9,7 @@ mod stardict;
 mod tests;
 mod tsv;
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -69,21 +69,41 @@ fn insert(
 }
 fn extract(path: &Path, dir: &Path) -> Result<Vec<PathBuf>> {
     let mut zip = zip::ZipArchive::new(File::open(path)?)?;
-    ensure!(zip.len() <= 512, "too_many_files");
+    ensure!(zip.len() <= 4096, "too_many_files");
     let mut remaining = MAX_FILE;
     let mut out = vec![];
+    let mut folders = std::collections::HashMap::new();
     for i in 0..zip.len() {
         let mut item = zip.by_index(i)?;
         if item.is_dir() {
             continue;
         }
         let safe = item.enclosed_name().context("unsafe_archive")?;
+        ensure!(
+            safe.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "unsafe_archive"
+        );
+        if item.is_symlink() || safe.iter().any(|n| hidden(&n.to_string_lossy())) {
+            continue;
+        }
+        ensure!(out.len() < 512, "too_many_files");
         let name = safe.file_name().context("unsafe_archive")?;
         ensure!(
             !name.to_string_lossy().contains([':', '\\', '/']),
             "unsafe_archive"
         );
-        let file = dir.join(name);
+        // Numeric directories preserve sibling groups without trusting archive paths.
+        let index = folders.len();
+        let group = folders
+            .entry(safe.parent().map(Path::to_owned))
+            .or_insert(index);
+        let parent = dir.join(group.to_string());
+        fs::create_dir_all(&parent)?;
+        let file = parent.join(name);
+        if file.exists() {
+            continue;
+        }
         let mut dest = File::create_new(&file)?;
         let n = std::io::copy(&mut (&mut item).take(remaining + 1), &mut dest)?;
         ensure!(n <= remaining && n == item.size(), "invalid_archive_size");
@@ -109,6 +129,51 @@ fn is_safe_path(path: &Path) -> bool {
     meta.is_file() || meta.is_dir()
 }
 
+fn hidden(name: &str) -> bool {
+    name.starts_with('.') || name.eq_ignore_ascii_case("__MACOSX")
+}
+fn collect_folder(dir: &Path, depth: u8, files: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if hidden(&entry.file_name().to_string_lossy()) || !is_safe_path(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            if depth < 4 {
+                collect_folder(&path, depth + 1, files)?;
+            }
+        } else {
+            ensure!(files.len() < 512, "too_many_files");
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+fn companion(main: &Path, file: &Path) -> bool {
+    let Some(name) = file.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    let stem = main
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let Some(suffix) = name.strip_prefix(&stem).and_then(|s| s.strip_prefix('.')) else {
+        return false;
+    };
+    match ext(main).as_str() {
+        "ifo" => matches!(suffix, "idx" | "idx.gz" | "dict" | "dict.dz" | "syn"),
+        "mdx" => {
+            suffix == "mdd"
+                || suffix
+                    .strip_suffix(".mdd")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
 pub fn import(db: &Connection, root: &Path, paths: &[PathBuf], name: &str) -> Result<String> {
     ensure_schema(db)?;
     ensure!(
@@ -122,24 +187,47 @@ pub fn import(db: &Connection, root: &Path, paths: &[PathBuf], name: &str) -> Re
     let stage = tempfile::tempdir_in(parent)?;
     let dir = stage.path();
     let extracted = tempfile::tempdir_in(parent)?;
-    let files = match paths {
-        [p] if p.is_dir() => fs::read_dir(p)?
-            .take(513)
-            .map(|e| e.map(|v| v.path()))
-            .collect::<std::io::Result<Vec<_>>>()?,
-        [p] if ext(p) == "zip" => extract(p, extracted.path())?,
-        [p] if matches!(ext(p).as_str(), "ifo" | "mdx") => {
-            let mut v = vec![p.clone()];
-            for suffix in ["dict", "dict.dz", "idx", "mdd"] {
-                let f = p.with_extension(suffix);
-                if f.is_file() {
-                    v.push(f)
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_folder(path, 0, &mut files)?;
+        } else {
+            files.push(path.clone());
+        }
+    }
+    ensure!(files.len() <= 512, "too_many_files");
+    files.sort();
+    if !files
+        .iter()
+        .any(|p| matches!(ext(p).as_str(), "mdx" | "ifo" | "tsv" | "json" | "jsonl"))
+        && let Some(archive) = files.iter().find(|p| ext(p) == "zip")
+    {
+        files = extract(archive, extracted.path())?;
+    }
+    if let Some(main) = files
+        .iter()
+        .find(|f| matches!(ext(f).as_str(), "ifo" | "mdx"))
+        .cloned()
+    {
+        if paths.contains(&main)
+            && let Some(parent) = main.parent()
+            && let Ok(entries) = fs::read_dir(parent)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if companion(&main, &path)
+                    && is_safe_path(&path)
+                    && path.is_file()
+                    && !files.contains(&path)
+                {
+                    ensure!(files.len() < 512, "too_many_files");
+                    files.push(path);
                 }
             }
-            v
         }
-        _ => paths.to_vec(),
-    };
+        files.retain(|f| f == &main || companion(&main, f));
+        files.sort_by_key(|f| f.parent() != main.parent());
+    }
     ensure!(
         files.len() <= 512
             && files
@@ -157,11 +245,16 @@ pub fn import(db: &Connection, root: &Path, paths: &[PathBuf], name: &str) -> Re
         ("stardict", stardict::build(&tx, dir, &files, p)?)
     } else if let Some(p) = files.iter().find(|f| ext(f) == "mdx") {
         let encoding = mdict::build(&tx, dir, p, false)?;
-        if let Some(mdd) = files
-            .iter()
-            .find(|f| ext(f) == "mdd" && f.file_stem() == p.file_stem())
-        {
-            mdict::build(&tx, dir, mdd, true)?;
+        let mut names = HashSet::new();
+        for mdd in files.iter().filter(|f| ext(f) == "mdd") {
+            if names.insert(
+                mdd.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            ) {
+                mdict::build(&tx, dir, mdd, true)?;
+            }
         }
         ("mdict", encoding)
     } else {
@@ -283,21 +376,30 @@ fn resource_key(name: &str) -> Result<String> {
     );
     Ok(path)
 }
-fn read(db: &Connection, dir: &Path, word: &str, resource: bool) -> Result<Option<Vec<u8>>> {
-    let row=db.query_row("SELECT offset,size,record_block_idx FROM words WHERE resource=? AND word_fold=? ORDER BY rowid LIMIT 1",params![resource,word],
-        |r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,Option<u64>>(2)?))).optional()?;
-    let Some((offset, size, block)) = row else {
-        return Ok(None);
-    };
-    ensure!(size <= MAX_BLOCK, "entry_too_large");
-    if let Some(idx) = block {
-        return Ok(Some(mdict::read(db, dir, resource, idx, offset, size)?));
+fn records(db: &Connection, dir: &Path, word: &str, resource: bool) -> Result<Vec<Vec<u8>>> {
+    let mut query=db.prepare_cached("SELECT offset,size,record_block_idx FROM words WHERE resource=? AND word_fold=? ORDER BY rowid")?;
+    let mut rows = query.query(params![resource, word])?;
+    let mut result = Vec::new();
+    let mut remaining = MAX_BLOCK;
+    while let Some(row) = rows.next()? {
+        let offset: u64 = row.get(0)?;
+        let size: u64 = row.get(1)?;
+        remaining = remaining.checked_sub(size).context("entry_too_large")?;
+        let buf = if let Some(idx) = row.get::<_, Option<u64>>(2)? {
+            mdict::read(db, dir, resource, idx, offset, size)?
+        } else {
+            let mut f = File::open(dir.join("data"))?;
+            f.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0; size as usize];
+            f.read_exact(&mut buf)?;
+            buf
+        };
+        result.push(buf);
+        if resource {
+            break;
+        }
     }
-    let mut f = File::open(dir.join("data"))?;
-    f.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0; size as usize];
-    f.read_exact(&mut buf)?;
-    Ok(Some(buf))
+    Ok(result)
 }
 fn index(dir: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
@@ -308,7 +410,9 @@ fn index(dir: &Path) -> Result<Connection> {
 pub fn resource(root: &Path, id: &str, name: &str) -> Result<(String, Vec<u8>)> {
     let dir = folder(root, id)?;
     let key = resource_key(name)?;
-    let bytes = read(&index(&dir)?, &dir, &key, true)?.context("missing_resource")?;
+    let bytes = records(&index(&dir)?, &dir, &key, true)?
+        .pop()
+        .context("missing_resource")?;
     if key.ends_with(".css") {
         let css = std::str::from_utf8(&bytes)?.to_lowercase();
         ensure!(
@@ -332,8 +436,39 @@ fn sanitize(html: &str, id: &str) -> String {
     // quoted class tokens through its parser. Never splice untrusted markup
     // back into the result, or enable style, script or external URLs.
     let marker = format!("ps-class-{}-", uuid::Uuid::new_v4());
-    let mut prepared = String::with_capacity(html.len());
-    let mut rest = html;
+    let mut doc = scraper::Html::parse_fragment(html);
+    let link_marker = format!("ps-entry-{}-", uuid::Uuid::new_v4());
+    for node in doc.tree.values_mut() {
+        if let scraper::Node::Element(element) = node
+            && element.name() == "a"
+            && let Some(word) = element
+                .attr("href")
+                .and_then(|s| s.strip_prefix("entry://"))
+            && !word.is_empty()
+            && word.len() <= 2048
+        {
+            let value = format!(
+                "{link_marker}{}",
+                percent_encoding::utf8_percent_encode(
+                    &percent_encoding::percent_decode_str(word).decode_utf8_lossy(),
+                    percent_encoding::NON_ALPHANUMERIC
+                )
+            );
+            let mut name = element
+                .attrs
+                .iter()
+                .find(|(name, _)| name.local.as_ref() == "href")
+                .unwrap()
+                .0
+                .clone();
+            name.local = "title".into();
+            element.attrs.clear();
+            element.attrs.extend([(name, value.into())]);
+        }
+    }
+    let markup = doc.html();
+    let mut prepared = String::with_capacity(markup.len());
+    let mut rest = markup.as_str();
     while let Some((before, after)) = rest.split_once(" class=") {
         prepared.push_str(before);
         if let Some(quote @ ('\'' | '"')) = after.chars().next()
@@ -357,6 +492,7 @@ fn sanitize(html: &str, id: &str) -> String {
         Some(format!("psimg:{id}/{path}"))
     });
     clean
+        .replace(&format!(" title=\"{link_marker}"), " href=\"entry://")
         .replace(&format!(" title=\"{marker}"), " class=\"")
         .replace(&format!(" title=&quot;{marker}"), " class=&quot;")
 }
@@ -366,28 +502,32 @@ fn definition(db: &Connection, dir: &Path, id: &str, word: &str) -> Result<Optio
             Ok((r.get(0)?, r.get(1)?))
         })?;
     let mut seen = HashSet::new();
-    let mut current = word.to_owned();
-    for _ in 0..=4 {
-        if !seen.insert(current.clone()) {
-            return Ok(None);
-        }
-        let Some(data) = read(db, dir, &current, false)? else {
-            return Ok(None);
-        };
-        let html = match kind.as_str() {
-            "mdict" => mdict::text(&data, &encoding)?,
-            "stardict" => stardict::definition(&data, &encoding)?,
-            _ => escape(std::str::from_utf8(&data)?),
-        };
-        if kind == "mdict"
-            && let Some(link) = html.trim().strip_prefix("@@@LINK=")
-        {
-            current = link.trim().to_lowercase();
+    let mut queue = std::collections::VecDeque::from([word.to_owned()]);
+    let mut definitions = Vec::new();
+    let mut remaining = MAX_BLOCK;
+    while let Some(current) = queue.pop_front() {
+        if seen.len() >= 32 || !seen.insert(current.clone()) {
             continue;
         }
-        return Ok(Some(sanitize(&html, id)));
+        for data in records(db, dir, &current, false)? {
+            remaining = remaining
+                .checked_sub(data.len() as u64)
+                .context("entry_too_large")?;
+            let html = match kind.as_str() {
+                "mdict" => mdict::text(&data, &encoding)?,
+                "stardict" => stardict::definition(&data, &encoding)?,
+                _ => escape(&String::from_utf8_lossy(&data)),
+            };
+            if kind == "mdict"
+                && let Some(link) = html.trim().strip_prefix("@@@LINK=")
+            {
+                queue.push_back(link.trim().to_lowercase());
+            } else if !html.trim().is_empty() {
+                definitions.push(sanitize(&html, id));
+            }
+        }
     }
-    Ok(None)
+    Ok((!definitions.is_empty()).then(|| definitions.join("<hr>")))
 }
 pub fn lookup(db: &Connection, root: &Path, input: &str) -> Result<Value> {
     let forms = lemmatize::candidates(input);

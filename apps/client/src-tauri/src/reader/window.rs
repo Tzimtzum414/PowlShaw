@@ -111,12 +111,7 @@ impl Client {
             _ => anyhow::bail!("invalid reader window"),
         };
         let report = if request["mode"] == "open" {
-            publisher::prepare(
-                self.part(book)?,
-                book,
-                #[cfg(target_os = "android")]
-                app,
-            )?
+            publisher::prepare(self.part(book)?, book)?
         } else {
             None
         };
@@ -126,6 +121,7 @@ impl Client {
             app,
             selected,
             report,
+            request["mode"] == "open",
         )?;
         // Each bind owns a fresh generation, even when no URLs were needed.
         // Releasing an older windowId can never close a newer generation.
@@ -163,12 +159,7 @@ impl Client {
         index: Option<u64>,
     ) -> Result<V> {
         let report = if index.is_none() {
-            publisher::prepare(
-                self.part(book)?,
-                book,
-                #[cfg(target_os = "android")]
-                app,
-            )?
+            publisher::prepare(self.part(book)?, book)?
         } else {
             None
         };
@@ -178,6 +169,7 @@ impl Client {
             app,
             index,
             report,
+            true,
         )?;
         if let Some(token) = token
             && let Some(old) = self.sessions.insert(format!("pages:{book}"), token)

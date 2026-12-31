@@ -39,7 +39,12 @@ fn kind(node: Node) -> Option<&'static str> {
             | "rearnote"
             | "zhushi"
             | "kindle-footnote"
+            | "kindle-noteref"
+            | "kindle-footnote-ref"
+            | "calibre-footnote"
+            | "calibre-footnote-ref"
             | "calibre-noteref"
+            | "duokan-noteref"
             | "footnote-ref"
             | "duokan-footnote-link"
             | "note-link"
@@ -87,9 +92,10 @@ fn marker(label: &str) -> bool {
     {
         return true;
     }
-    let digits = s
-        .trim_start_matches(['[', '〔', '【', '注'])
-        .trim_end_matches([']', '〕', '】']);
+    if NUMBER.find(s).is_some_and(|m| m.as_str() == s) {
+        return true;
+    }
+    let digits = s.strip_prefix('注').unwrap_or(s);
     !digits.is_empty() && digits.len() <= 6 && digits.bytes().all(|c| c.is_ascii_digit())
 }
 
@@ -163,7 +169,8 @@ pub(super) fn references<'z>(
                 return None;
             }
             let (doc, fragment) = destination(source, a.attribute("href")?, entries)?;
-            let explicit = noteref(a) || a.parent_element().is_some_and(noteref);
+            let explicit =
+                noteref(a) || a.parent_element().is_some_and(noteref) || a.children().any(noteref);
             let source_id = a
                 .ancestors()
                 .find_map(|n| n.attribute("id").or_else(|| n.attribute("name")))
@@ -223,8 +230,197 @@ struct Occurrence<'z> {
     label: String,
 }
 
+pub(super) struct Resolved {
+    pub chapter: usize,
+    paragraph: usize,
+    ordinal: usize,
+    label: String,
+    body: String,
+    start: usize,
+    kind: &'static str,
+    target: Option<(usize, usize)>,
+    unanchored: bool,
+}
+impl Resolved {
+    pub fn insert(&self, sink: &Sink) -> Result<()> {
+        sink.db
+            .prepare_cached(
+                "INSERT INTO epub_notes(spine_id,book_id,chapter_index,paragraph_index,ordinal,
+            label,body_text,start_utf16,end_utf16,kind,target_chapter,target_paragraph,unanchored)
+            SELECT id,book_id,ordinal,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 FROM spine_items
+            WHERE book_id=?1 AND ordinal=?2",
+            )?
+            .execute(params![
+                sink.id,
+                self.chapter,
+                self.paragraph,
+                self.ordinal,
+                self.label,
+                self.body,
+                self.start,
+                self.start + self.label.encode_utf16().count(),
+                self.kind,
+                self.target.map(|p| p.0),
+                self.target.map(|p| p.1),
+                self.unanchored
+            ])?;
+        Ok(())
+    }
+}
+
+static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"[①-⑳]|\(注?[0-9]{1,3}\)|（注?[0-9]{1,3}）|\[注?[0-9]{1,3}\]|〔注?[0-9]{1,3}〕|【注?[0-9]{1,3}】").unwrap()
+});
+fn number(s: &str) -> Option<usize> {
+    let c = s.chars().next()?;
+    if ('①'..='⑳').contains(&c) {
+        return Some(c as usize - '①' as usize + 1);
+    }
+    s.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()
+}
+
+// Require a distinct terminal definition or explicit note container.
+fn numbered(chapter: usize, body: Node, lines: &[String], mut ordinal: usize) -> Vec<Resolved> {
+    if ordinal >= MAX_REFERENCES
+        || (!lines.iter().any(|s| NUMBER.is_match(s))
+            && !body.descendants().any(|n| n.has_tag_name("sup")))
+    {
+        return vec![];
+    }
+    let mut semantic = HashSet::new();
+    let mut ordered = HashMap::new();
+    let mut references = Vec::new();
+    let mut linked = HashSet::new();
+    let mut list_indices = HashMap::new();
+    let mut seen = None;
+    let mut visit = |n: Node, p: usize, byte: usize, offset: usize, _: usize| {
+        if seen == Some(n.id()) {
+            return;
+        }
+        seen = Some(n.id());
+        if n.ancestors()
+            .any(|a| a.has_tag_name("a") && a.has_attribute("href"))
+        {
+            linked.insert((p, byte));
+        }
+        if n.ancestors().any(|a| {
+            a.has_tag_name("aside")
+                || tokens(a).any(|s| {
+                    matches!(
+                        s,
+                        "notes"
+                            | "footnote"
+                            | "footnotes"
+                            | "endnotes"
+                            | "endnote"
+                            | "duokan-footnote-content"
+                    )
+                })
+        }) {
+            semantic.insert(p);
+            if let Some(li) = n.ancestors().find(|a| a.has_tag_name("li"))
+                && let Some(ol) = li.parent_element().filter(|a| a.has_tag_name("ol"))
+            {
+                let start = ol
+                    .attribute("start")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1usize);
+                let next = list_indices.entry(ol.id()).or_insert((None, start));
+                if next.0 != Some(li.id()) {
+                    next.0 = Some(li.id());
+                    let index = li
+                        .attribute("value")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(next.1);
+                    ordered.insert(p, index);
+                    next.1 = index.saturating_add(1);
+                }
+            }
+        } else if n.ancestors().any(|a| a.has_tag_name("sup")) {
+            let s = n.text().unwrap_or("").trim();
+            if references.len() < MAX_REFERENCES
+                && s.len() <= 3
+                && !lines[p][..byte].ends_with(['(', '（', '[', '【', '〔'])
+                && let Ok(k) = s.parse::<usize>()
+            {
+                references.push((k, p, byte, offset, s.to_owned()));
+            }
+        }
+    };
+    if !walk_text(body, lines, true, &mut visit) {
+        return vec![];
+    }
+    let mut defs = HashMap::new();
+    let mut tail = true;
+    for (p, line) in lines.iter().enumerate().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let first = NUMBER
+            .find(line)
+            .filter(|m| line[..m.start()].trim().is_empty());
+        let definition = first
+            .and_then(|m| Some((number(m.as_str())?, line[m.end()..].trim())))
+            .or_else(|| Some((*ordered.get(&p)?, line.trim())));
+        if (tail || semantic.contains(&p))
+            && let Some((k, text)) = definition
+            && !text.is_empty()
+            && !linked.contains(&(p, 0))
+        {
+            defs.entry(k)
+                .and_modify(|v| *v = None)
+                .or_insert(Some((p, text)));
+            continue;
+        }
+        tail = false;
+        if semantic.contains(&p) {
+            continue;
+        }
+        let mut last = 0;
+        let mut offset = 0;
+        for m in NUMBER.find_iter(line) {
+            if references.len() >= MAX_REFERENCES {
+                return vec![];
+            }
+            offset += line[last..m.start()].encode_utf16().count();
+            last = m.start();
+            if let Some(k) = number(m.as_str()) {
+                references.push((k, p, m.start(), offset, m.as_str().to_owned()));
+            }
+        }
+    }
+    let mut result = vec![];
+    references.sort_by_key(|r| (r.1, r.2));
+    for (k, p, byte, start, label) in references {
+        if ordinal >= MAX_REFERENCES {
+            break;
+        }
+        if linked.contains(&(p, byte)) {
+            continue;
+        }
+        if let Some(Some((target, text))) = defs.get(&k)
+            && p < *target
+        {
+            result.push(Resolved {
+                chapter,
+                paragraph: p,
+                ordinal,
+                label,
+                body: text.chars().take(MAX_BODY).collect(),
+                start,
+                kind: "footnote",
+                target: Some((chapter, *target)),
+                unanchored: false,
+            });
+            ordinal += 1;
+        }
+    }
+    result
+}
+
 #[derive(Default)]
 pub(super) struct Notes<'z> {
+    resolved: Vec<Resolved>,
     documents: HashMap<&'z str, HashMap<String, Vec<Occurrence<'z>>>>,
 }
 
@@ -236,8 +432,11 @@ impl<'z> Notes<'z> {
         mut links: Vec<Reference<'z>>,
         lines: &[String],
     ) -> bool {
+        let inferred = numbered(chapter, body, lines, links.len());
+        let any = !inferred.is_empty();
+        self.resolved.extend(inferred);
         if links.is_empty() {
-            return false;
+            return any;
         }
         if !align(body, &mut links, lines, true) {
             // Imported V3 books may have counted ruby readings as selectable
@@ -282,21 +481,13 @@ impl<'z> Notes<'z> {
         true
     }
 
-    pub(super) fn insert(
+    pub(super) fn resolve(
         self,
         zip: &mut ZipArchive<&mut File>,
         entries: &archive::Entries<'z>,
-        sink: &Sink,
-    ) -> Result<()> {
-        if self.documents.is_empty() {
-            return Ok(());
-        }
-        let mut insert = sink.db.prepare(
-            "INSERT INTO epub_notes(spine_id,book_id,chapter_index,paragraph_index,ordinal,
-                                    label,body_text,start_utf16,end_utf16,kind,target_chapter,target_paragraph,unanchored)
-             SELECT id,book_id,ordinal,?3,?4,?5,?6,?7,?8,?10,?11,?12,?13 FROM spine_items
-             WHERE book_id=?1 AND ordinal=?2 AND href=?9",
-        )?;
+        chapters: &HashMap<&str, (usize, &[String])>,
+    ) -> Vec<Resolved> {
+        let mut resolved = self.resolved;
         // Parse each referenced ZIP entry once, even for shared non-spine endnotes.
         // A broken optional target must not prevent reading the source book.
         for (path, mut wanted) in self.documents {
@@ -310,7 +501,7 @@ impl<'z> Notes<'z> {
             let Ok(doc) = archive::parse_page(&raw, &mut repaired) else {
                 continue;
             };
-            let target = target_positions(&doc, path, sink)?;
+            let target = target_positions(&doc, chapters.get(path).copied());
             for node in doc.descendants().filter(|n| n.is_element()) {
                 let Some(id) = node.attribute("id").or_else(|| node.attribute("name")) else {
                     continue;
@@ -322,16 +513,16 @@ impl<'z> Notes<'z> {
                 // actual aside. A link with its own href is never such a marker.
                 let node = if matches!(node.tag_name().name(), "a" | "span")
                     && !node.has_attribute("href")
-                    && !node.has_children()
+                    && (!node.has_children() || node.text().is_some_and(marker))
                 {
                     node.ancestors()
                         .find(|n| note_element(*n))
+                        .or_else(|| node.parent_element().filter(|n| n.has_tag_name("p")))
                         .or_else(|| {
                             node.next_sibling_element().filter(|n| {
                                 note_element(*n) || matches!(n.tag_name().name(), "p" | "div")
                             })
                         })
-                        .or_else(|| node.parent_element().filter(|n| n.has_tag_name("p")))
                         .unwrap_or(node)
                 } else {
                     node
@@ -380,48 +571,33 @@ impl<'z> Notes<'z> {
                         } else {
                             "footnote"
                         });
-                    insert.execute(params![
-                        sink.id,
-                        r.chapter,
-                        r.paragraph,
-                        r.ordinal,
-                        r.label,
-                        body,
-                        r.start,
-                        r.start + r.label.encode_utf16().count(),
-                        r.source,
+                    resolved.push(Resolved {
+                        chapter: r.chapter,
+                        paragraph: r.paragraph,
+                        ordinal: r.ordinal,
+                        label: r.label,
+                        body: body.clone(),
+                        start: r.start,
                         kind,
-                        position.map(|p| p.0),
-                        position.map(|p| p.1),
-                        r.unanchored
-                    ])?;
+                        target: position.copied(),
+                        unanchored: r.unanchored,
+                    });
                 }
             }
         }
-        Ok(())
+        resolved
     }
 }
 
 // Map element starts to the first actual paragraph in the stored chapter.
 fn target_positions(
     doc: &roxmltree::Document,
-    path: &str,
-    sink: &Sink,
-) -> Result<HashMap<usize, (usize, usize)>> {
-    use rusqlite::OptionalExtension;
+    chapter: Option<(usize, &[String])>,
+) -> HashMap<usize, (usize, usize)> {
     let mut positions = HashMap::new();
-    let Some((chapter, Some(json))) = sink
-        .db
-        .query_row(
-            "SELECT ordinal,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=? AND href=?",
-            params![sink.id, path],
-            |row| Ok((row.get::<_, usize>(0)?, row.get::<_, Option<String>>(1)?)),
-        )
-        .optional()?
-    else {
-        return Ok(positions);
+    let Some((chapter, lines)) = chapter else {
+        return positions;
     };
-    let lines: Vec<String> = serde_json::from_str(&json)?;
     let body = doc
         .descendants()
         .find(|n| n.has_tag_name("body"))
@@ -429,7 +605,7 @@ fn target_positions(
     // Only keep coordinates for elements that can be addressed by a link.
     for skip_ruby in [true, false] {
         let mut seen = None;
-        if walk_text(body, &lines, skip_ruby, |node, p, _, _, _| {
+        if walk_text(body, lines, skip_ruby, |node, p, _, _, _| {
             if seen == Some(node.id()) {
                 return;
             }
@@ -448,7 +624,7 @@ fn target_positions(
         }
         positions.clear();
     }
-    Ok(positions)
+    positions
 }
 
 // Compare non-space characters in document order. Only the stored paragraphs

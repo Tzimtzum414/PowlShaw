@@ -1,6 +1,6 @@
 // 层次：时长与连续天数优先，年度热力图与时段分布次之，单书与完读书墙再次。
 // 沿用 --bg-sheet、--ink-primary、--border-hair、--ps-cal-tier1..3，文案清晰直白。
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useRef, useMemo, useState } from "react";
 import { Icon, WarmDrawer } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { ReadingStatsSummary, ShelfBook } from "@/ports/types";
@@ -12,12 +12,14 @@ import {
 import { Choices } from "./ProfileShared";
 import {
   buildArchive,
+  changeScope,
+  localCover,
   durationFromSeconds,
   localMonth,
   stepPeriod,
   type ArchivePeriod,
 } from "./readingArchive";
-import { ArchiveBreakdown } from "./ReadingCalendarCard";
+import { ArchiveBreakdown, MonthGrid, DayCover, DayBooks } from "./ReadingCalendarCard";
 
 export interface ReadingArchiveSheetProps {
   readonly open: boolean;
@@ -84,7 +86,7 @@ const HeatmapGrid = memo(function HeatmapGrid({
   readonly onSelect: (date: string) => void;
 }) {
   return (
-    <div className="profile-heatmap" role="grid" aria-label="近一年阅读热力图">
+    <div className="profile-heatmap" role="group" aria-label="近一年阅读热力图">
       {days.map((day) => (
         <HeatmapCell
           key={day.date}
@@ -108,6 +110,12 @@ export function ReadingArchiveSheet({
   onClose,
 }: ReadingArchiveSheetProps) {
   useBackHandler(open, onClose);
+  const heatScroll = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = heatScroll.current;
+    if (open && node) node.scrollLeft = node.scrollWidth;
+  }, [open]);
+  const [selectedWeekDay, setSelectedWeekDay] = useState<string | null>(null);
   const [selectedHeatDay, setSelectedHeatDay] = useState<string | null>(null);
   const handleSelectHeatDay = useCallback((date: string) => {
     setSelectedHeatDay((prev) => (prev === date ? null : date));
@@ -148,7 +156,9 @@ export function ReadingArchiveSheet({
     : null;
 
   const avgDailySeconds =
-    archive.activeDays > 0 ? Math.round(archive.seconds / archive.activeDays) : 0;
+    archive.activeDays > 0
+      ? Math.round(Math.max(0, archive.seconds - archive.undatedRemoteSeconds) / archive.activeDays)
+      : 0;
 
   return (
     <WarmDrawer
@@ -159,7 +169,7 @@ export function ReadingArchiveSheet({
       headerRight={
         <button type="button" className="profile-link ps-tap-44" onClick={onOpenReport}>
           <Icon name="file-text" size={15} />
-          <span>报告海报</span>
+          <span>{period.scope === "week" ? "生成月报" : "生成报告"}</span>
         </button>
       }
     >
@@ -174,7 +184,7 @@ export function ReadingArchiveSheet({
               ["all", "全部"],
             ]}
             value={period.scope}
-            onChange={(scope) => onPeriod({ ...period, scope })}
+            onChange={(scope) => onPeriod(changeScope(period, scope))}
           />
           {period.scope === "all" ? (
             <button type="button" className="profile-link" onClick={() => onPeriod(localMonth())}>
@@ -193,8 +203,8 @@ export function ReadingArchiveSheet({
               <button
                 type="button"
                 className="profile-current"
-                title="返回当前"
-                onClick={() => onPeriod(localMonth())}
+                title="返回当前时段"
+                onClick={() => onPeriod({ ...localMonth(), scope: period.scope })}
               >
                 {archive.title}
               </button>
@@ -243,37 +253,61 @@ export function ReadingArchiveSheet({
           </p>
         )}
 
+        {period.scope === "month" && (
+          <MonthGrid key={archive.key} archive={archive} stats={stats} books={books} />
+        )}
         {/* 周趋势条 */}
         {period.scope === "week" && (
           <section className="profile-archive-block">
-            <h3 className="ps-display-title text-[15px]">本周每日</h3>
-            <div className="profile-week-bars" role="list" aria-label="本周每日阅读时长">
+            <h3 className="ps-display-title text-[15px]">每日阅读</h3>
+            <div className="profile-week-bars" role="group" aria-label="每日阅读时长">
               {archive.weekCells.map((cell) => {
                 const heightPct =
                   cell.seconds > 0
                     ? Math.max(12, Math.round((cell.seconds / maxWeekSec) * 100))
                     : 4;
                 return (
-                  <div key={cell.date} className="profile-week-col" role="listitem">
-                    <span className="profile-hint ps-tabular text-[11px]">
+                  <button
+                    type="button"
+                    key={cell.date}
+                    className="profile-week-col"
+                    aria-pressed={selectedWeekDay === cell.date}
+                    aria-label={`${cell.date}，阅读 ${durationFromSeconds(cell.seconds)}`}
+                    onClick={() =>
+                      setSelectedWeekDay(selectedWeekDay === cell.date ? null : cell.date)
+                    }
+                  >
+                    <span className="profile-hint ps-tabular text-[12px]">
                       {cell.seconds > 0
                         ? cell.seconds < 60
-                          ? `${cell.seconds}s`
-                          : `${cell.minutes}m`
+                          ? `${cell.seconds}秒`
+                          : cell.minutes >= 60
+                            ? `${Math.floor(cell.minutes / 60)}时`
+                            : `${cell.minutes}分`
                         : ""}
                     </span>
-                    <div className="profile-week-track">
+                    <span className="profile-week-track">
                       <span
                         className="profile-week-fill"
                         data-tier={cell.tier}
                         style={{ height: `${heightPct}%` }}
                       />
-                    </div>
+                    </span>
                     <span className="profile-hint text-[12px]">周{cell.weekday}</span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
+            {archive.weekCells
+              .filter((cell) => cell.date === selectedWeekDay)
+              .map((cell) => (
+                <div className="profile-day-detail" key={cell.date}>
+                  <p role="status">
+                    {cell.date} · {durationFromSeconds(cell.seconds)}
+                  </p>
+                  <DayBooks stats={stats} books={books} date={cell.date} />
+                </div>
+              ))}
           </section>
         )}
 
@@ -292,13 +326,16 @@ export function ReadingArchiveSheet({
             <h3 className="ps-display-title text-[15px]">近一年阅读印记</h3>
             <span className="profile-hint ps-tabular">最长连续 {archive.longestStreakDays} 天</span>
           </div>
-          <div className="profile-heatmap-scroll">
+          <div className="profile-heatmap-scroll" ref={heatScroll}>
             <HeatmapGrid
               days={archive.heatmapDays}
               selectedDate={selectedHeatDay}
               onSelect={handleSelectHeatDay}
             />
           </div>
+          {heatDetail && (
+            <DayBooks key={heatDetail.date} date={heatDetail.date} stats={stats} books={books} />
+          )}
           {heatDetail && (
             <p className="profile-hint m-0 ps-tabular" role="status">
               {heatDetail.date} · 阅读 {durationFromSeconds(heatDetail.seconds)}
@@ -310,7 +347,7 @@ export function ReadingArchiveSheet({
         {/* 阅读时段分布 */}
         {bands.totalSec > 0 && (
           <section className="profile-archive-block">
-            <h3 className="ps-display-title text-[15px]">常读时段</h3>
+            <h3 className="ps-display-title text-[15px]">常读时段（全部记录）</h3>
             <div className="profile-bands">
               {bands.items.map((band) => {
                 const pct = Math.round((band.seconds / bands.maxSec) * 100);
@@ -348,7 +385,11 @@ export function ReadingArchiveSheet({
               {archive.ranking.slice(0, 12).map((item) => {
                 const shelfBook = bookMap.get(item.id);
                 return (
-                  <li key={item.id} className="flex items-center justify-between gap-3 py-2.5">
+                  <li
+                    key={item.id}
+                    className="profile-rank-row flex items-center justify-between gap-2 py-2.5"
+                  >
+                    {item.coverUrl && <DayCover src={item.coverUrl} />}
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-[14px] font-medium text-[var(--ink-primary)]">
                         {item.title}
@@ -362,7 +403,7 @@ export function ReadingArchiveSheet({
                     <span className="profile-hint ps-tabular shrink-0 text-[var(--ink-primary)]">
                       {item.seconds > 0 ? durationFromSeconds(item.seconds) : `${item.days} 天`}
                     </span>
-                    {shelfBook && onOpenBook && (
+                    {shelfBook && !shelfBook.coReadingTakenDown && onOpenBook && (
                       <button
                         type="button"
                         className="profile-link ps-tap-44 shrink-0"
@@ -393,14 +434,15 @@ export function ReadingArchiveSheet({
                 <button
                   key={book.id}
                   type="button"
+                  disabled={!onOpenBook}
                   className="profile-finished-item"
                   onClick={() => {
                     onClose();
                     onOpenBook?.(book);
                   }}
                 >
-                  {book.coverUrl ? (
-                    <img src={book.coverUrl} alt="" loading="lazy" />
+                  {localCover(book.coverUrl, true) ? (
+                    <img src={localCover(book.coverUrl, true)} alt="" loading="lazy" />
                   ) : (
                     <span className="profile-finished-fallback">{book.title.slice(0, 8)}</span>
                   )}

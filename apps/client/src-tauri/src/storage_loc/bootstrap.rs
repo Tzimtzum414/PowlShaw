@@ -11,6 +11,20 @@ pub struct Roots {
     pub root: PathBuf,
     pub last_known_good: PathBuf,
 }
+pub(super) fn plain_directory(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.is_symlink()
+}
+
 pub fn resolve(default: &Path) -> PathBuf {
     let config = fs::read(default.join(CONFIG))
         .ok()
@@ -18,11 +32,10 @@ pub fn resolve(default: &Path) -> PathBuf {
     if let Some(roots) = config {
         for dir in [roots.root, roots.last_known_good] {
             if dir.is_absolute()
-                && !dir.is_symlink()
-                && dir.is_dir()
-                && fs::read_dir(&dir)
-                    .ok()
-                    .is_some_and(|mut entries| entries.next().is_some())
+                && plain_directory(&dir)
+                && fs::read_dir(&dir).ok().is_some_and(|entries| {
+                    entries.flatten().any(|entry| entry.file_name() != CONFIG)
+                })
             {
                 return dir;
             }
@@ -33,8 +46,7 @@ pub fn resolve(default: &Path) -> PathBuf {
 pub fn save(default: &Path, roots: &Roots) -> Result<()> {
     ensure!(
         roots.root.is_absolute()
-            && roots.root.is_dir()
-            && !roots.root.is_symlink()
+            && plain_directory(&roots.root)
             && roots.last_known_good.is_absolute(),
         "invalid_storage_root"
     );

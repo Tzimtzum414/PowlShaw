@@ -127,7 +127,16 @@ export function extractCanonicalAuthors(rawAuthor: string): string[] {
     return [];
   }
 
-  const nfkc = collapseSpaces(trimmed.normalize("NFKC"));
+  const nfkc = collapseSpaces(trimmed.normalize("NFKC"))
+    // Keep the author when a contributor credit is attached without a separator.
+    .replace(/\s*[(【\[]\s*(?:译者|翻译|译注|translated by)\s*[:：]?\s*[^)】\]]+[)】\]]/giu, "")
+    .replace(/\s*[(【\[]\s*[^)】\]]{2,30}\s+译\s*[)】\]]/gu, "")
+    .replace(/\s+(?=(?:译者|翻译|译注|translated by)\s*[:：])/giu, "/")
+    .replace(/(著|编著)\s+(?=[^/、;,]{2,20}\s*译$)/u, "$1/")
+    // A dot followed by a new origin tag or explicit byline separates authors.
+    // Bare middle dots commonly belong to a single transliterated name.
+    .replace(/[·•‧・]\s*(?=[(【\[〔]|作者\s*:)/gu, "/")
+    .replace(/(著|编著)\s*[·•‧・]\s*/gu, "$1/");
   if (!nfkc || UNKNOWN_PLACEHOLDERS.has(nfkc.toLowerCase())) {
     if (extractCache.size < MAX_CACHE) extractCache.set(rawAuthor, []);
     return [];
@@ -140,7 +149,12 @@ export function extractCanonicalAuthors(rawAuthor: string): string[] {
         .map((s) => s.trim())
         .filter(Boolean);
 
-  const primarySegments = rawSegments.filter((seg) => !NON_AUTHOR_SEGMENT_RE.test(seg));
+  const primarySegments = rawSegments.filter(
+    (seg, index) =>
+      !NON_AUTHOR_SEGMENT_RE.test(seg) &&
+      !/[(【\[]\s*(?:译|翻译|译者|校注|translator)\s*[)】\]]$/iu.test(seg) &&
+      !(index > 0 && /^[\p{Script=Han}]{2,8}译$/u.test(seg)),
+  );
   const effectiveSegments = primarySegments.length > 0 ? primarySegments : rawSegments;
 
   const seen = new Set<string>();
@@ -152,7 +166,7 @@ export function extractCanonicalAuthors(rawAuthor: string): string[] {
     seen.add(key);
     results.push(clean);
   }
-  if (extractCache.size < MAX_CACHE) extractCache.set(rawAuthor, results);
+  if (extractCache.size < MAX_CACHE) extractCache.set(rawAuthor, [...results]);
   return results;
 }
 
@@ -214,7 +228,7 @@ export class AuthorFacetIndex {
       const normalized =
         selected === UNKNOWN_AUTHOR_LABEL
           ? UNKNOWN_AUTHOR_LABEL
-          : authorKeyFromClean(selected) || selected;
+          : authorCanonicalKey(selected) || selected;
       const matched =
         this.buckets.has(selected) ||
         this.buckets.has(normalized) ||
@@ -241,6 +255,6 @@ export function bookMatchesAuthorFacet(rawAuthor: string, selectedAuthor: string
   if (selectedAuthor === UNKNOWN_AUTHOR_LABEL) {
     return authors.length === 0;
   }
-  const targetKey = authorKeyFromClean(selectedAuthor) || selectedAuthor;
+  const targetKey = authorCanonicalKey(selectedAuthor) || selectedAuthor;
   return authors.some((name) => authorKeyFromClean(name) === targetKey || name === selectedAuthor);
 }

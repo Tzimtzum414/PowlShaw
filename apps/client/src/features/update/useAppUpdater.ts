@@ -42,10 +42,24 @@ function nextBackoffMs(failures: number): number {
   return RETRY_BACKOFF_MS[index]!;
 }
 
-export function isAutoCheckDue(prefs: AppUpdatePrefs, now = Date.now()): boolean {
+export function updateFailureMessage(code: string): string {
+  if (code === "timeout") return "检查超时，请检查网络后重试";
+  if (code === "update_proxy" || code === "update_http_407") return "请检查代理设置后重试";
+  if (code === "update_redirect" || code === "tls") return "无法确认更新地址，请检查服务器设置";
+  if (code === "update_format" || code === "version_unavailable")
+    return "版本信息不完整，请稍后重试";
+  if (/^update_http_\d{3}$/.test(code))
+    return `服务器暂时无法提供更新（${code.slice(-3)}），请稍后重试`;
+  return "无法连接更新服务器，请检查网络后重试";
+}
+
+type LoadedPrefs = AppUpdatePrefs & { readonly versionChanged?: boolean };
+
+export function isAutoCheckDue(prefs: LoadedPrefs, now = Date.now(), launch = false): boolean {
   if (!prefs.autoCheckOnLaunch) return false;
   const retryAt = prefs.nextRetryAtMs ?? 0;
-  if (retryAt > 0 && now < retryAt) return false;
+  if (retryAt > 0) return now >= retryAt || retryAt - now > 3 * 3_600_000;
+  if (launch && prefs.versionChanged) return true;
   const lastSuccess =
     (prefs.lastSuccessAtMs ?? 0) > 0 ? prefs.lastSuccessAtMs! : (prefs.lastCheckedAtMs ?? 0);
   if (lastSuccess <= 0) return true;
@@ -54,7 +68,8 @@ export function isAutoCheckDue(prefs: AppUpdatePrefs, now = Date.now()): boolean
       ? prefs.checkIntervalHours
       : DEFAULT_UPDATE_PREFS.checkIntervalHours;
   const elapsed = now - lastSuccess;
-  return elapsed < 0 || elapsed >= hours * 3_600_000;
+  const interval = launch && hours === DEFAULT_UPDATE_PREFS.checkIntervalHours ? 1 : hours;
+  return elapsed < 0 || elapsed >= interval * 3_600_000;
 }
 
 async function loadPrefs(port: ClientPort): Promise<AppUpdatePrefs> {
@@ -128,7 +143,7 @@ export function useAppUpdater({
   const [downloadFallback, setDownloadFallback] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const currentPrefs = useRef(prefs);
+  const currentPrefs = useRef<LoadedPrefs>(prefs);
   const readingActiveRef = useRef(readingActive);
   const loading = useRef<Promise<void> | null>(null);
   const saving = useRef(Promise.resolve());
@@ -172,7 +187,11 @@ export function useAppUpdater({
 
   async function updatePrefs(patch: Partial<AppUpdatePrefs>): Promise<void> {
     await loading.current;
-    const next = { ...currentPrefs.current, ...patch };
+    const next = {
+      ...currentPrefs.current,
+      ...patch,
+      ...(patch.lastSuccessAtMs ? { versionChanged: false } : {}),
+    };
     currentPrefs.current = next;
     setPrefs(next);
     saving.current = saving.current.then(async () => {
@@ -313,6 +332,7 @@ export function useAppUpdater({
     try {
       const result = await port.installAppUpdate?.(downloadedPath);
       if (result?.needsPermission) {
+        setModalOpen(true);
         setInstallNeedsPermission(true);
         return;
       }
@@ -339,7 +359,7 @@ export function useAppUpdater({
     });
   }
 
-  async function checkForUpdate(manual: boolean): Promise<AppUpdateInfo | null> {
+  async function checkForUpdate(manual: boolean, launch = false): Promise<AppUpdateInfo | null> {
     const pending = loading.current;
     await pending;
     if (!pending || pending !== loading.current || checkActive.current || installActive.current) {
@@ -348,7 +368,7 @@ export function useAppUpdater({
     const options = currentPrefs.current;
     const now = Date.now();
     if (!manual) {
-      if (!enabled || !isAutoCheckDue(options, now)) return null;
+      if (!enabled || !isAutoCheckDue(options, now, launch)) return null;
     }
     if (transfer.current) {
       if (manual) setModalOpen(true);
@@ -363,32 +383,18 @@ export function useAppUpdater({
       if (pending !== loading.current) return null;
       if (release.status === "unavailable") {
         await recordFailure(now, release.errorCode ?? "version_unavailable");
-        if (manual) report("未能获取版本信息，请检查网络后重试");
+        if (manual) report(updateFailureMessage(release.errorCode ?? "version_unavailable"));
         return release;
       }
-      const hadFailure =
-        (currentPrefs.current.consecutiveFailures ?? 0) > 0 ||
-        Boolean(currentPrefs.current.lastErrorCode) ||
-        (currentPrefs.current.nextRetryAtMs ?? 0) > 0;
-      const successPatch: Partial<AppUpdatePrefs> = hadFailure
-        ? {
-            lastCheckedAtMs: now,
-            lastAttemptAtMs: now,
-            lastSuccessAtMs: now,
-            consecutiveFailures: 0,
-            lastErrorCode: null,
-            nextRetryAtMs: 0,
-          }
-        : { lastCheckedAtMs: now };
-      currentPrefs.current = {
-        ...currentPrefs.current,
+      await updatePrefs({
+        lastCheckedAtMs: now,
         lastAttemptAtMs: now,
         lastSuccessAtMs: now,
         consecutiveFailures: 0,
         lastErrorCode: null,
         nextRetryAtMs: 0,
-      };
-      await updatePrefs(successPatch);
+      });
+      if (pending !== loading.current) return null;
       setInfo(release);
       setDownloadProgress(null);
       setInstallNeedsPermission(false);
@@ -451,7 +457,7 @@ export function useAppUpdater({
 
   useEffect(() => {
     if (!enabled) return;
-    const initial = window.setTimeout(() => void check.current(false), 2500);
+    const initial = window.setTimeout(() => void check.current(false, true), 2500);
     const periodic =
       typeof window.setInterval === "function"
         ? window.setInterval(() => {

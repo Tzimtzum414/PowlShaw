@@ -288,19 +288,16 @@ impl<'a> Publisher<'a> {
         self.data_budget -= data.len();
         Some((data, styled))
     }
-    pub fn save(self, sink: &Sink, has_styles: bool, incomplete: bool) -> Result<()> {
-        let mut refs = Vec::new();
-        sink.db
-            .execute("DELETE FROM publisher_fonts WHERE book_id=?", [sink.id])?;
-        for (i, (path, digest)) in self.fonts.resources.into_iter().enumerate() {
-            let id = format!("f{i}");
-            sink.db.execute(
-                "INSERT INTO publisher_fonts VALUES(?,?,?,?)",
-                params![sink.id, id, path, digest],
-            )?;
-            refs.push(id);
-        }
-        // Cache-only metadata, stripped before sending the v1 manifest to the reader.
+    pub fn finish(self, has_styles: bool, incomplete: bool) -> Presentation {
+        let fonts: Vec<_> = self
+            .fonts
+            .resources
+            .into_iter()
+            .map(|(path, digest)| (path.to_owned(), digest))
+            .collect();
+        let refs = (0..fonts.len())
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>();
         let flow = if incomplete {
             "partial_unavailable"
         } else if has_styles {
@@ -308,10 +305,33 @@ impl<'a> Publisher<'a> {
         } else {
             "no_styles"
         };
-        let manifest = json!({"_flow":flow,"version":1,"styles":self.styles,"fontRefs":refs});
+        let manifest =
+            json!({"_flow":flow,"_inline":2,"version":1,"styles":self.styles,"fontRefs":refs})
+                .to_string();
+        Presentation { fonts, manifest }
+    }
+}
+
+pub(super) struct Presentation {
+    fonts: Vec<(String, String)>,
+    manifest: String,
+}
+impl Presentation {
+    pub fn matches(&self, sink: &Sink) -> Result<bool> {
+        Ok(sink.db.query_row("SELECT EXISTS(SELECT 1 FROM publisher_books WHERE book_id=? AND version=1 AND manifest=?)",params![sink.id,self.manifest],|r|r.get(0))?)
+    }
+    pub fn save(&self, sink: &Sink) -> Result<()> {
+        sink.db
+            .execute("DELETE FROM publisher_fonts WHERE book_id=?", [sink.id])?;
+        for (i, (path, digest)) in self.fonts.iter().enumerate() {
+            sink.db.execute(
+                "INSERT INTO publisher_fonts VALUES(?,?,?,?)",
+                params![sink.id, format!("f{i}"), path, digest],
+            )?;
+        }
         sink.db.execute(
             "INSERT OR REPLACE INTO publisher_books VALUES(?,1,?)",
-            params![sink.id, manifest.to_string()],
+            params![sink.id, self.manifest],
         )?;
         Ok(())
     }

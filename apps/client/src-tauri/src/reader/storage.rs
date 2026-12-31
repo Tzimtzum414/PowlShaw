@@ -222,6 +222,14 @@ fn selected(categories: &Option<HashSet<String>>, name: &str) -> bool {
             || alias.is_some_and(|short| c.contains(short))
     })
 }
+fn has_dbstat(db: &rusqlite::Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_module_list WHERE name='dbstat')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 fn database(p: &ps_db::Partition, u: &mut Usage) -> Result<()> {
     let db = &p.db;
     u.safe += db.query_row(
@@ -237,6 +245,10 @@ fn database(p: &ps_db::Partition, u: &mut Usage) -> Result<()> {
     )?;
     // dbstat accounts for overflow pages and indexes. The remaining physical
     // files include WAL frames, shared memory, freelist and pointer maps.
+    if !has_dbstat(db)? {
+        // Keep the measured files in overhead on SQLite builds without dbstat.
+        return Ok(());
+    }
     let mut st=db.prepare("SELECT coalesce(s.tbl_name,d.name),sum(d.pgsize) FROM dbstat d LEFT JOIN sqlite_schema s ON s.name=d.name WHERE d.aggregate=1 GROUP BY 1")?;
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
@@ -320,7 +332,7 @@ pub(crate) fn usage(c: &Client, clean: bool, args: &Value, cache: Option<&Path>)
             }
         }
         if clean {
-            u.freed += ps_db::maintenance::reclaim_pages(&p.db)?;
+            u.freed += reclaim_pages(&p.db)?;
         } else {
             database(p, &mut u)?;
         }
@@ -339,6 +351,90 @@ pub(crate) fn usage(c: &Client, clean: bool, args: &Value, cache: Option<&Path>)
     )
 }
 
+// PASSIVE never waits for readers. Drain the vacuum statement (one row per page)
+// and bound work even when a large import has left a long freelist.
+fn reclaim_pages(db: &rusqlite::Connection) -> Result<u64> {
+    let bytes = || {
+        db.query_row(
+            "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size",
+            [],
+            |r| r.get::<_, u64>(0),
+        )
+    };
+    let before = bytes()?;
+    if db.pragma_query_value(None, "auto_vacuum", |r| r.get::<_, i32>(0))? == 2 {
+        let mut vacuum = db.prepare("PRAGMA incremental_vacuum(1024)")?;
+        let mut rows = vacuum.query([])?;
+        while rows.next()?.is_some() {}
+    }
+    db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+    Ok(before.saturating_sub(bytes()?))
+}
+
+// The shared batch compressor selects rows with paragraphs_json. Some older
+// EPUB and co-reading chapters only stored HTML. Preserve it losslessly too.
+fn compact_html_only(db: &rusqlite::Connection) -> Result<usize> {
+    let mut count = 0;
+    let mut cursor = None::<String>;
+    loop {
+        let tx = db.unchecked_transaction()?;
+        let batch = tx
+            .prepare_cached(
+                "SELECT s.id FROM spine_items s
+            JOIN local_books b ON b.id=s.book_id
+            WHERE s.content_codec='plain' AND s.paragraphs_json IS NULL AND s.html IS NOT NULL
+            AND b.format NOT IN ('TXT','MD') AND b.status!='taken_down'
+            AND NOT EXISTS(SELECT 1 FROM denied_local_books WHERE id=b.id)
+            AND (?1 IS NULL OR s.id>?1) ORDER BY s.id LIMIT 16",
+            )?
+            .query_map([cursor.as_deref()], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if batch.is_empty() {
+            break;
+        }
+        for id in batch {
+            let chapter = ps_db::content::read_chapter_content(&tx, &id)?;
+            ps_db::content::write_chapter_content(
+                &tx,
+                &id,
+                &chapter.paragraphs,
+                chapter.html.as_deref(),
+            )?;
+            count += 1;
+            cursor = Some(id);
+        }
+        tx.commit()?;
+    }
+    Ok(count)
+}
+
+fn compact_books(db: &rusqlite::Connection) -> Result<usize> {
+    let timeout = db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?;
+    db.busy_timeout(std::time::Duration::from_millis(250))?;
+    let result = (|| -> Result<usize> {
+        let books = db.prepare("SELECT id FROM local_books WHERE status!='taken_down'
+            AND NOT EXISTS(SELECT 1 FROM denied_local_books WHERE id=local_books.id)
+            AND EXISTS(SELECT 1 FROM spine_items WHERE book_id=local_books.id AND content_codec='plain' AND paragraphs_json IS NOT NULL)")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut count = 0;
+        for (index, book) in books.iter().enumerate() {
+            // The shared codec commits every 16 chapters. Do not wrap it in an outer transaction.
+            count += ps_db::content::compact_book_content(db, book)?;
+            if index % 16 == 15 {
+                db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+            }
+        }
+        count += compact_html_only(db)?;
+        reclaim_pages(db)?;
+        // Release the WAL file only if other readers and writers can yield immediately.
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(count)
+    })();
+    db.busy_timeout(std::time::Duration::from_millis(timeout))?;
+    result
+}
+
 pub(crate) fn compact_storage(c: &mut Client, scope: &str, cache: Option<&Path>) -> Result<Value> {
     let before = usage(c, false, &Value::Null, cache)?["totalDiskBytes"]
         .as_u64()
@@ -348,7 +444,7 @@ pub(crate) fn compact_storage(c: &mut Client, scope: &str, cache: Option<&Path>)
     for p in c.parts() {
         if scope == "all" || scope == p.scope || scope == super::partition_name(p) {
             matched = true;
-            count += ps_db::maintenance::compact_partition(p)?;
+            count += compact_books(&p.db)?;
         }
     }
     ensure!(matched, "invalid scope");
@@ -367,9 +463,13 @@ pub(crate) fn book_usage(c: &Client, book_id: &str) -> Result<Value> {
     let text = bytes(
         "SELECT coalesce(sum(coalesce(length(paragraphs_blob),length(CAST(paragraphs_json AS BLOB)),0)+coalesce(length(html_blob),length(CAST(html AS BLOB)),0)),0) FROM spine_items WHERE book_id=?",
     )?;
-    let index = bytes(
-        "SELECT coalesce((SELECT sum(pgsize) FROM dbstat WHERE aggregate=1 AND (name GLOB 'chapter_fts_*' OR name='fts_map' OR name GLOB 'sqlite_autoindex_fts_map_*'))*count(*)/(SELECT count(*) FROM fts_map),0) FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=?",
-    )?;
+    let index = if has_dbstat(db)? {
+        bytes(
+            "SELECT coalesce((SELECT sum(pgsize) FROM dbstat WHERE aggregate=1 AND (name GLOB 'chapter_fts_*' OR name='fts_map' OR name GLOB 'sqlite_autoindex_fts_map_*'))*count(*)/(SELECT count(*) FROM fts_map),0) FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=?",
+        )?
+    } else {
+        0
+    };
     let translations = bytes(
         "SELECT coalesce(sum(length(CAST(translated_text AS BLOB))),0) FROM translation_cache WHERE book_id=?",
     )?;
@@ -446,7 +546,11 @@ pub(crate) fn release_book_cache(
     }
     if free_index {
         ps_db::clear_book_index(&tx, book_id)?;
-        tx.execute("DELETE FROM pending_fts_index WHERE book_id=?", [book_id])?;
+        if release {
+            tx.execute("DELETE FROM pending_fts_index WHERE book_id=?", [book_id])?;
+        } else {
+            p.queue_deferred_fts(book_id)?;
+        }
     }
     if release || media {
         tx.execute("INSERT OR IGNORE INTO pending_unlinks SELECT book_id,relative_path FROM assets WHERE book_id=? AND kind='illustration' AND relative_path LIKE 'reading/%'",[book_id])?;
@@ -469,7 +573,7 @@ pub(crate) fn release_book_cache(
     if release || media {
         p.finish_cleanup()?;
     }
-    let freed_pages = ps_db::maintenance::reclaim_pages(&p.db)?;
+    let freed_pages = reclaim_pages(&p.db)?;
     let after = book_usage(c, book_id)?;
     let freed_images = before["imageBytes"]
         .as_u64()
@@ -513,5 +617,49 @@ fn release_concluded_book_cache_keeps_bookmarks_marks_and_time() -> Result<()> {
     )?);
     p.record_denied_book("ref", None, "taken_down")?;
     assert!(book_usage(&c, "b").is_err());
+    Ok(())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn compact_storage_preserves_text_and_skips_compressed_rows() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut c = super::test_client(root.path())?;
+    let path = root.path().join("compact.txt");
+    std::fs::write(&path, "测试压缩")?;
+    let book = ps_importer::import(&mut c.personal, &path, ps_importer::Mode::Copy)?;
+    let spine: String = c.personal.db.query_row(
+        "SELECT id FROM spine_items WHERE book_id=? LIMIT 1",
+        [book],
+        |r| r.get(0),
+    )?;
+    c.personal.db.execute("UPDATE spine_items SET paragraphs_json='[\"测试压缩\"]',content_codec='plain',paragraphs_blob=NULL WHERE id=?",[&spine])?;
+    c.personal.db.execute_batch(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+        VALUES('old','local','html-id','legacy','EPUB',0);
+        INSERT INTO spine_items(id,book_id,ordinal,kind,href,html,fts_rowid)
+        VALUES('legacy-html','old',0,'chapter','old','<p>HTML only</p>',999999)",
+    )?;
+    let usage = compact_storage(&mut c, "personal", None)?;
+    assert_eq!(
+        ps_db::content::read_chapter_content(&c.personal.db, "legacy-html")?
+            .html
+            .as_deref(),
+        Some("<p>HTML only</p>")
+    );
+    assert!(c.personal.db.query_row(
+        "SELECT html IS NULL AND html_blob IS NOT NULL FROM spine_items WHERE id='legacy-html'",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
+    assert!(usage["compactedChapters"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        ps_db::content::read_chapter_content(&c.personal.db, &spine)?.paragraphs,
+        ["测试压缩"]
+    );
+    assert_eq!(
+        compact_storage(&mut c, "all", None)?["compactedChapters"],
+        0
+    );
     Ok(())
 }

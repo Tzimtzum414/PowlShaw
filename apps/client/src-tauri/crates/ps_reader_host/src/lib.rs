@@ -274,7 +274,32 @@ pub fn sanitize_images(
         .url_schemes(HashSet::from(["psreader", "http", "https", "psimg"]))
         .url_relative(ammonia::UrlRelative::PassThrough)
         .rm_generic_attributes(&["style"])
+        .add_generic_attributes(&["class", "epub:type"])
         .attribute_filter(move |tag, attr, value| match (tag, attr) {
+            (_, "class") => {
+                let classes = value
+                    .split_ascii_whitespace()
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "quote"
+                                | "blockquote"
+                                | "citation"
+                                | "epigraph"
+                                | "caption"
+                                | "img-caption"
+                                | "duokan-image-des"
+                                | "pic-note"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (!classes.is_empty()).then_some(std::borrow::Cow::Owned(classes))
+            }
+            (_, "epub:type") => value
+                .split_ascii_whitespace()
+                .any(|v| v == "epigraph")
+                .then_some(std::borrow::Cow::Borrowed("epigraph")),
             ("img", "src") => resolve(value).map(std::borrow::Cow::Owned),
             (
                 _,

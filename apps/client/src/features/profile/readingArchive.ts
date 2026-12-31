@@ -31,6 +31,18 @@ export function localMonth(now = new Date()): ArchivePeriod {
   };
 }
 
+export function changeScope(period: ArchivePeriod, scope: Period, now = new Date()): ArchivePeriod {
+  if (scope !== "week") return { ...period, scope };
+  const current = localMonth(now);
+  if (
+    period.scope === "all" ||
+    (period.year === current.year && (period.scope === "year" || period.month === current.month))
+  )
+    return { ...current, scope };
+  const anchor = new Date(period.year, period.month - 1, 1);
+  return { ...localMonth(anchor), scope };
+}
+
 export function stepPeriod(period: ArchivePeriod, step: number): ArchivePeriod {
   if (period.scope === "all") return period;
   if (period.scope === "week") {
@@ -38,6 +50,7 @@ export function stepPeriod(period: ArchivePeriod, step: number): ArchivePeriod {
       ? new Date(`${period.weekStart}T00:00:00`)
       : startOfLocalWeek(new Date(period.year, period.month - 1, 1));
     base.setDate(base.getDate() + step * 7);
+    if (base.getFullYear() < 1000 || base.getFullYear() > 9999) return period;
     return {
       scope: "week",
       year: base.getFullYear(),
@@ -45,9 +58,10 @@ export function stepPeriod(period: ArchivePeriod, step: number): ArchivePeriod {
       weekStart: localDateIso(base),
     };
   }
-  if (period.scope === "year") return { ...period, year: period.year + step };
+  if (period.scope === "year")
+    return { ...period, year: Math.min(9999, Math.max(1000, period.year + step)) };
   const date = new Date(period.year, period.month - 1 + step, 1);
-  return localMonth(date);
+  return date.getFullYear() < 1000 || date.getFullYear() > 9999 ? period : localMonth(date);
 }
 
 export function periodKey({ scope, year, month, weekStart }: ArchivePeriod) {
@@ -65,7 +79,7 @@ export function periodTitle({ scope, year, month, weekStart }: ArchivePeriod) {
       : startOfLocalWeek(new Date(year, month - 1, 1));
     const end = new Date(start);
     end.setDate(end.getDate() + 6);
-    return `${start.getMonth() + 1} 月 ${start.getDate()} 日 – ${end.getMonth() + 1} 月 ${end.getDate()} 日`;
+    return `${start.getFullYear()} 年 ${start.getMonth() + 1} 月 ${start.getDate()} 日 – ${end.getMonth() + 1} 月 ${end.getDate()} 日`;
   }
   return `${year} 年 ${month} 月`;
 }
@@ -145,7 +159,7 @@ function plainTitle(value: string) {
     : value;
 }
 
-function localCover(url: ShelfBook["coverUrl"], native: boolean) {
+export function localCover(url: ShelfBook["coverUrl"], native: boolean) {
   if (!url) return undefined;
   if (/^(?:blob:|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i.test(url)) return url;
   const localPath =
@@ -163,7 +177,7 @@ export function computeStreaks(byDate: ReadonlyMap<string, GroupedDay>, now = ne
   let longest = 1;
   let run = 1;
   const toEpochDay = (iso: string) => {
-    const d = new Date(`${iso}T00:00:00`);
+    const d = new Date(`${iso}T00:00:00Z`);
     return Math.round(d.getTime() / 86_400_000);
   };
   for (let i = 1; i < activeDates.length; i++) {
@@ -219,17 +233,20 @@ export function booksForDay(
   }
   return Array.from(refs, (key): DayBookEntry => {
     const book = matches.get(key);
-    const fallback = source === "title" ? plainTitle(key.trim()) : "";
+    const archived =
+      source === "id" ? stats.bookStats?.find((item) => item.bookId === key) : undefined;
+    const fallback = source === "title" ? plainTitle(key.trim()) : archived?.title;
     const title = book?.title.trim() || fallback || "未命名书籍";
-    const seconds = entry?.bookSeconds.get(key) ?? 0;
+    const canInferDuration = refs.size === 1 && (book || archived) && !book?.coReadingTakenDown;
+    const seconds = entry?.bookSeconds.get(key) ?? (canInferDuration ? (entry?.seconds ?? 0) : 0);
     const withSeconds = seconds > 0 ? { seconds } : {};
-    if (!book || book.coReadingTakenDown) return { key, title, ...withSeconds };
+    if (book?.coReadingTakenDown || (!book && !archived)) return { key, title, ...withSeconds };
     return {
       key,
       title,
-      author: book.author.trim(),
-      coverUrl: localCover(book.coverUrl, source === "id"),
-      isFinished: book.isFinished,
+      author: book?.author.trim() || archived?.author,
+      coverUrl: localCover(book?.coverUrl ?? archived?.coverUrl, source === "id"),
+      isFinished: book?.isFinished ?? archived?.isFinished,
       ...withSeconds,
     };
   }).sort((a, b) => (b.seconds ?? 0) - (a.seconds ?? 0) || a.title.localeCompare(b.title, "zh-CN"));
@@ -244,9 +261,11 @@ export function buildArchive(
   const key = periodKey(period);
   const bookById = new Map(books.map((b) => [b.id, b]));
   const allDays = groupAllDays(stats);
-  const titleOf = (id: string) => bookById.get(id)?.title ?? plainTitle(id);
+
   const bookStatsMap = new Map((stats.bookStats ?? []).map((item) => [item.bookId, item]));
 
+  const titleOf = (id: string) =>
+    bookById.get(id)?.title || bookStatsMap.get(id)?.title || plainTitle(id);
   const bookAgg = new Map<string, { days: number; seconds: number }>();
   const byYear = new Map<number, { seconds: number; minutes: number; days: number }>();
   const months = Array.from({ length: 12 }, (_, i) => ({
@@ -277,7 +296,7 @@ export function buildArchive(
     for (const bookId of day.books) {
       const current = bookAgg.get(bookId) ?? { days: 0, seconds: 0 };
       current.days += 1;
-      current.seconds += day.bookSeconds.get(bookId) ?? 0;
+      current.seconds += day.bookSeconds.get(bookId) ?? (day.books.size === 1 ? day.seconds : 0);
       bookAgg.set(bookId, current);
     }
   }
@@ -291,7 +310,10 @@ export function buildArchive(
       author: shelfBook?.author.trim() || serverStat?.author || "",
       days: agg.days,
       seconds: agg.seconds || (scope === "all" ? (serverStat?.totalSeconds ?? 0) : 0),
-      charsPerMinute: serverStat?.charsPerMinute ?? null,
+      coverUrl: shelfBook?.coReadingTakenDown
+        ? undefined
+        : localCover(shelfBook?.coverUrl ?? serverStat?.coverUrl, true),
+      charsPerMinute: serverStat?.charsPerMinute ? Math.round(serverStat.charsPerMinute) : null,
       isFinished: shelfBook?.isFinished ?? serverStat?.isFinished ?? false,
     };
   }).sort(
@@ -339,7 +361,7 @@ export function buildArchive(
         })
       : [];
 
-  // 365-day trailing heatmap for the full Reading Archive workspace
+  // 364-day trailing heatmap for the full Reading Archive workspace
   const today = new Date();
   const heatmapDays = Array.from({ length: 364 }, (_, idx) => {
     const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (363 - idx));
@@ -370,7 +392,7 @@ export function buildArchive(
     activeDays,
     streakDays: stats.streakDays ?? streaks.current,
     longestStreakDays: stats.longestStreakDays ?? streaks.longest,
-    undatedRemoteSeconds: stats.undatedRemoteSeconds ?? 0,
+    undatedRemoteSeconds: scope === "all" ? (stats.undatedRemoteSeconds ?? 0) : 0,
     hourlyDistribution: stats.hourlyDistribution ?? Array.from({ length: 24 }, () => 0),
     ranking,
     firstWeekday,

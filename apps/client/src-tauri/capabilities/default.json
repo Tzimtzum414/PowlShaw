@@ -165,6 +165,8 @@
     "allow-translation-get-settings",
     "allow-translation-save-settings",
     "allow-translation-test",
+    "allow-translation-list-models",
+    "allow-translation-delete-profile",
     "allow-translation-start",
     "allow-translation-clear-cache",
     "allow-dictionary-list",

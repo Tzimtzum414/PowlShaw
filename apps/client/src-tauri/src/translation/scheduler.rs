@@ -23,7 +23,15 @@ pub fn start(app: Option<AppHandle>, scope: &str, r: &Request) -> Result<Job> {
         app,
         &r.mode,
         r.paragraphs.len() as u64,
-        Some((format!("translation:{scope}:{}", r.book_id), r.generation)),
+        Some((
+            format!(
+                "translation:{scope}:{}:{}:{}",
+                r.book_id,
+                r.chapter_key,
+                r.mode == "selection"
+            ),
+            r.generation,
+        )),
     )
 }
 pub fn run(
@@ -117,7 +125,7 @@ fn dispatch_guarded<T: provider::Transport>(
                        final_chunk: bool|
      -> Result<()> {
         check()?;
-        let mut delta = json!({"jobId":job.id,"generation":r.generation,"bookId":r.book_id,"chapterKey":r.chapter_key,
+        let mut delta = json!({"jobId":job.id,"mode":r.mode,"generation":r.generation,"bookId":r.book_id,"chapterKey":r.chapter_key,
             "paragraphIndex":key.paragraph.paragraph_index,"text":"","done":final_chunk,"cached":cached});
         match translated {
             Ok(text) => {
@@ -178,12 +186,12 @@ fn dispatch_guarded<T: provider::Transport>(
                         let mut buf = String::new();
                         let mut last_flush = std::time::Instant::now();
                         let flush_interval = std::time::Duration::from_millis(batch_ms);
-                        let res = provider::translate_stream(
+                        let res = provider::translate_checked(
                             http,
                             p,
                             &key.paragraph.text,
                             &r.target_language,
-                            |piece| {
+                            Some(&mut |piece| {
                                 ensure!(!job.cancelled(), "cancelled");
                                 allow()?;
                                 if batch_ms == 0 {
@@ -199,6 +207,10 @@ fn dispatch_guarded<T: provider::Transport>(
                                     }
                                     Ok(())
                                 }
+                            }),
+                            || {
+                                ensure!(!job.cancelled(), "cancelled");
+                                allow()
                             },
                         );
                         if !buf.is_empty() && res.is_ok() && !job.cancelled() && allow().is_ok() {

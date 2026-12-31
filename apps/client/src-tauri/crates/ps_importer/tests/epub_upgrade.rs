@@ -1,0 +1,236 @@
+use anyhow::Result;
+use ps_db::Partition;
+use ps_importer::{Mode, import, upgrade_epub_prioritized};
+use rusqlite::params;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{Cursor, Write},
+    path::Path,
+};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+fn raster(transparent: bool) -> Result<Vec<u8>> {
+    let mut pixels = image::RgbaImage::from_pixel(
+        192,
+        160,
+        if transparent {
+            image::Rgba([98, 12, 240, 0])
+        } else {
+            image::Rgba([249, 242, 223, 255])
+        },
+    );
+    for y in 8..150 {
+        for x in 80..112 {
+            pixels.put_pixel(x, y, image::Rgba([14, 14, 14, 255]));
+        }
+        pixels.put_pixel(112, y, image::Rgba([0, 0, 0, 110]));
+    }
+    let mut data = Cursor::new(vec![]);
+    if transparent {
+        pixels.write_to(&mut data, image::ImageFormat::Png)?;
+    } else {
+        image::DynamicImage::ImageRgba8(pixels)
+            .to_rgb8()
+            .write_to(&mut data, image::ImageFormat::Jpeg)?;
+    }
+    Ok(data.into_inner())
+}
+
+fn book(path: &Path, body: &str) -> Result<()> {
+    let mut z = ZipWriter::new(File::create(path)?);
+    let opt = SimpleFileOptions::default();
+    z.start_file("book.opf", opt)?;
+    z.write_all(br#"<package><manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/><item id="g" href="g.png" media-type="image/png"/><item id="n" href="notes.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#)?;
+    z.start_file("a.xhtml", opt)?;
+    z.write_all(b"<html><body><p>opening</p></body></html>")?;
+    z.start_file("b.xhtml", opt)?;
+    write!(
+        z,
+        "<html xmlns:epub='http://www.idpf.org/2007/ops'><body>{body}</body></html>"
+    )?;
+    z.start_file("notes.xhtml", opt)?;
+    z.write_all(b"<html><body><p id='a2'>cross file</p></body></html>")?;
+    z.start_file("g.png", opt)?;
+    z.write_all(&raster(true)?)?;
+    z.finish()?;
+    Ok(())
+}
+#[test]
+fn transparent_edges_and_cream_paper_masks() -> Result<()> {
+    for transparent in [true, false] {
+        let mask =
+            image::load_from_memory(&ps_importer::glyph_mask(&raster(transparent)?)?)?.to_rgba8();
+        assert!(mask[(0, 0)][3] < 5);
+        assert!(mask[(90, 90)][3] > 230);
+        if transparent {
+            assert_eq!(mask[(112, 90)][3], 110);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn prioritized_upgrade_yields_writer_and_moves_user_data_atomically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    let path = dir.path().join("old.epub");
+    book(
+        &path,
+        "<p>𠮷大笑，<img src='g.png'/>下驴来</p><p>流得<img src='g.png'/><img src='g.png'/>的响</p><p><img src='g.png'/>。句首</p><p><img src='g.png'/></p><p>图后</p>",
+    )?;
+    let id = import(&mut p, &path, Mode::Link)?;
+    let spine = format!("{id}-1");
+    let count = || {
+        p.db.query_row(
+            "SELECT count(*) FROM spine_image_slots WHERE kind='glyph' AND offset_utf16 IN (0,2,5)",
+            [],
+            |r| r.get::<_, usize>(0),
+        )
+    };
+    assert_eq!(count()?, 4);
+    let old = [
+        "𠮷大笑，",
+        "",
+        "下驴来",
+        "流得",
+        "",
+        "",
+        "的响",
+        "",
+        "。句首",
+        "",
+        "图后",
+    ];
+    p.db.execute(
+        "UPDATE spine_items SET paragraphs_json=? WHERE id=?",
+        params![serde_json::to_string(&old)?, spine],
+    )?;
+    p.db.execute_batch("UPDATE spine_items SET content_version=0;DELETE FROM spine_image_slots;DELETE FROM pending_fts_index;")?;
+    p.db.execute("INSERT INTO marks(id,book_id,kind,locator_json,quote,note,updated_at) VALUES('m',?,'highlight',?,'驴来','kept',42)",params![id,json!({"chapterIndex":1,"chapterKey":"b.xhtml","paragraphIndex":2,"startUtf16":1,"endUtf16":3}).to_string()])?;
+    p.db.execute(
+        "INSERT INTO bookmarks VALUES('rb:6:1:keep',?,1,'b.xhtml','book','的响',1)",
+        [&id],
+    )?;
+    p.db.execute(
+        "INSERT INTO bookmarks VALUES('rb:9:0:picture',?,1,'b.xhtml','book','图',1)",
+        [&id],
+    )?;
+    p.save_locator(
+        &id,
+        &ps_db::TextLocator {
+            chapter_index: 1,
+            chapter_key: "b.xhtml".into(),
+            paragraph_index: 6,
+            offset_utf16: 1,
+        },
+        Some(82.0),
+    )?;
+    let other = Partition::attach_worker(dir.path(), "device")?;
+    other.db.busy_timeout(std::time::Duration::ZERO)?;
+    let mut order = vec![];
+    upgrade_epub_prioritized(&p, &id, &mut File::open(&path)?, Some(1), |index| {
+        order.push(index);
+        assert!(p.db.is_autocommit());
+        other
+            .db
+            .execute("UPDATE marks SET color='red' WHERE id='m'", [])
+            .unwrap();
+        if index == 1 {
+            assert_eq!(
+                other
+                    .db
+                    .query_row(
+                        "SELECT content_version FROM spine_items WHERE ordinal=0",
+                        [],
+                        |r| r.get::<_, usize>(0)
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+    })?;
+    assert_eq!(order, [1, 0]);
+    assert_eq!(count()?, 4);
+    assert_eq!(
+        ps_db::content::read_chapter_content(&p.db, &spine)?.paragraphs,
+        ["𠮷大笑，下驴来", "流得的响", "。句首", "", "图后"]
+    );
+    let read = |sql: &str| -> Result<Value> {
+        Ok(serde_json::from_str(
+            &p.db.query_row(sql, [], |r| r.get::<_, String>(0))?,
+        )?)
+    };
+    let image =
+        read("SELECT value_json FROM preferences WHERE key='bookmark.locator:rb:9:0:picture'")?;
+    assert_eq!(image["paragraphIndex"], 3);
+    assert_eq!(image["offsetUtf16"], 0);
+    let mark = read(
+        "SELECT locator_json FROM marks WHERE id='m' AND note='kept' AND color='red' AND updated_at=42 AND quote='驴来'",
+    )?;
+    assert_eq!(mark["paragraphIndex"], 0);
+    assert_eq!(mark["startUtf16"], 6);
+    assert_eq!(mark["endUtf16"], 8);
+    for query in [
+        "SELECT value_json FROM preferences WHERE key='bookmark.locator:rb:6:1:keep'",
+        "SELECT current_locator FROM reading_progress",
+        "SELECT furthest_locator FROM reading_progress",
+    ] {
+        let point = read(query)?;
+        assert_eq!(point["paragraphIndex"], 1);
+        assert_eq!(point["offsetUtf16"], 3);
+    }
+    assert_eq!(
+        p.db.query_row("SELECT furthest_offset FROM reading_progress", [], |r| r
+            .get::<_, i64>(0))?,
+        ps_db::pack_locator_offset(1, 3)
+    );
+    assert_eq!(p.db.execute("DELETE FROM pending_fts_index", [])?, 1);
+    upgrade_epub_prioritized(&p, &id, &mut File::open(&path)?, None, |_| {})?;
+    assert_eq!(p.db.execute("DELETE FROM pending_fts_index", [])?, 0);
+    Ok(())
+}
+
+#[test]
+fn linked_and_numbered_references_with_utf16_and_semantic_markup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    let path = dir.path().join("notes.epub");
+    book(&path,"<div epub:type='epigraph'><p>题记</p></div><div class='pic-note'>图说</div><p>𠮷天下从此定矣。”(2)甲（注3）乙<sup>④</sup>丙(1012—1077)丁[5]戊<sup>6</sup>末〔7〕</p>
+    <p><a href='notes.xhtml#a2'>（1）</a><a href='#p12'>(注8)</a></p><p id='p12'>本地</p>
+    <ol class='notes' start='6'><li>列表说明</li></ol><aside>④注四</aside><p>（2）注二</p><p>(3)注三</p><p>[5]重复</p><p>[5]歧义</p><p>〔7〕注七</p>")?;
+    let id = import(&mut p, &path, Mode::Link)?;
+    let ch = ps_db::content::read_chapter_content(&p.db, &format!("{id}-1"))?;
+    let html = ch.html.unwrap();
+    assert!(
+        html.contains("epigraph") && html.contains("pic-note"),
+        "{html}"
+    );
+    let mut stmt=p.db.prepare("SELECT label,body_text,paragraph_index,start_utf16,end_utf16 FROM epub_notes ORDER BY paragraph_index,start_utf16")?;
+    let mut rows = stmt.query([])?;
+    let mut labels = vec![];
+    while let Some(row) = rows.next()? {
+        let label: String = row.get(0)?;
+        let units = ch.paragraphs[row.get::<_, usize>(2)?]
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            String::from_utf16(&units[row.get::<_, usize>(3)?..row.get::<_, usize>(4)?])?,
+            label
+        );
+        labels.push((label, row.get::<_, String>(1)?));
+    }
+    assert_eq!(
+        labels,
+        [
+            ("(2)", "注二"),
+            ("（注3）", "注三"),
+            ("④", "注四"),
+            ("6", "列表说明"),
+            ("〔7〕", "注七"),
+            ("（1）", "cross file"),
+            ("(注8)", "本地")
+        ]
+        .map(|(a, b)| (a.into(), b.into()))
+    );
+    Ok(())
+}

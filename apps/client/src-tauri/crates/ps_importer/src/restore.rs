@@ -34,7 +34,7 @@ pub(super) fn before_rebuild(db: &Connection, book: &str) -> Result<Vec<PriorMar
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn only_hit(lines: &[String], text: &str) -> Option<(usize, usize)> {
+pub(crate) fn only_hit(lines: &[String], text: &str) -> Option<(usize, usize)> {
     let mut result = None;
     for (i, line) in lines.iter().enumerate() {
         if let Some(byte) = line.find(text) {

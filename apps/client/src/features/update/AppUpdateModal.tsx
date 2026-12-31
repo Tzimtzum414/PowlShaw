@@ -127,7 +127,14 @@ export function AppUpdateModal({ updater }: AppUpdateModalProps) {
     downloadProgress?.phase === "downloading" || downloadProgress?.phase === "verifying";
   const size = info.byteSize && info.byteSize > 0 ? formatBytes(info.byteSize) : null;
   const date = info.publishedAt?.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
-  const highlights = info.notesSummary.map((line) => line.trim()).filter(isHighlight);
+  const highlights = info.notesSummary
+    .map((line) =>
+      line
+        .trim()
+        .replace(/\bAPI\b/gi, "接口")
+        .replace(/\bSQL\b/gi, "数据库"),
+    )
+    .filter(isHighlight);
   const reveal = platform === "macos" || platform === "linux";
   const installLabel = installNeedsPermission
     ? "重新尝试安装"

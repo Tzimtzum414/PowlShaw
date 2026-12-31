@@ -19,13 +19,21 @@ export function BookImageGallery({
   const port = getClientPort();
   const hasNativeGallery = Boolean(port.listBookImages);
   const [nativeImages, setNativeImages] = useState<readonly BookImageItem[] | null>(null);
+  const [retry, setRetry] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const [saving, setSaving] = useState("");
+  const [notice, setNotice] = useState("");
+  const [broken, setBroken] = useState<ReadonlySet<string>>(new Set());
   const [loading, setLoading] = useState(hasNativeGallery);
   const [visibleCount, setVisibleCount] = useState(30);
 
   useEffect(() => {
     setVisibleCount(30);
+    setNativeImages(null);
+    setBroken(new Set());
+    setNotice("");
+    setFailed(false);
     if (!port.listBookImages) {
-      setNativeImages(null);
       setLoading(false);
       return;
     }
@@ -37,7 +45,7 @@ export function BookImageGallery({
         if (active) setNativeImages(list);
       })
       .catch(() => {
-        if (active) setNativeImages(null);
+        if (active) setFailed(true);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -45,9 +53,9 @@ export function BookImageGallery({
     return () => {
       active = false;
     };
-  }, [bookId, port]);
+  }, [bookId, port, retry]);
 
-  const shouldScanFallback = !loading && nativeImages === null;
+  const shouldScanFallback = !nativeImages?.length;
   const fallbackImages = useMemo<BookImageItem[]>(() => {
     if (!shouldScanFallback) return [];
     const out: BookImageItem[] = [];
@@ -87,16 +95,26 @@ export function BookImageGallery({
     );
   }
 
+  const retryButton = (
+    <button type="button" className="ps-choice min-h-[44px]" onClick={() => setRetry((r) => r + 1)}>
+      重试
+    </button>
+  );
+  if (failed && !images.length)
+    return <div role="status">插图加载失败，请检查原书是否可用。{retryButton}</div>;
   if (images.length === 0) {
     return <EmptyPlate title="本书没有插图" description="当前书目中未检测到可浏览的插图。" />;
   }
 
   return (
     <div className="flex flex-col gap-3 pb-4">
+      {failed && <div role="status">全书插图加载失败，暂时显示已打开章节的插图。{retryButton}</div>}
+      {notice && <p role="status">{notice}</p>}
+      {broken.size > 0 && <div role="status">部分插图加载失败。{retryButton}</div>}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         {visibleImages.map((item) => (
           <figure
-            key={item.id}
+            key={bookId + ":" + retry + ":" + item.id}
             className="m-0 flex flex-col overflow-hidden rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-page)]"
           >
             <button
@@ -108,22 +126,48 @@ export function BookImageGallery({
                   : onJumpToImage(item.chapterIndex, item.paragraphIndex)
               }
             >
-              <img
-                src={item.url}
-                alt={item.alt || item.chapterTitle}
-                loading="lazy"
-                decoding="async"
-                className="max-h-full max-w-full object-contain"
-              />
+              {broken.has(item.url) ? (
+                "插图不可用"
+              ) : (
+                <img
+                  onError={() => setBroken((prev) => new Set(prev).add(item.url))}
+                  src={item.url}
+                  alt={item.alt || item.chapterTitle}
+                  loading="lazy"
+                  decoding="async"
+                  className="max-h-full max-w-full object-contain"
+                />
+              )}
             </button>
             <button
               type="button"
-              className="ps-ui-label min-h-[38px] truncate border-0 border-t border-[var(--border-hair)] bg-transparent px-2 py-1.5 text-left text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+              className="ps-ui-label min-h-[44px] truncate border-0 border-t border-[var(--border-hair)] bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
               title={`前往 ${item.chapterTitle}`}
               onClick={() => onJumpToImage(item.chapterIndex, item.paragraphIndex)}
             >
-              {item.chapterTitle || `第 ${item.chapterIndex + 1} 章`}
+              前往 {item.chapterTitle || `第 ${item.chapterIndex + 1} 章`}
             </button>
+            {!!nativeImages?.length && port.saveReaderImage && (
+              <button
+                className="ps-choice min-h-[44px]"
+                type="button"
+                disabled={!!saving}
+                onClick={async () => {
+                  setSaving(item.id);
+                  setNotice("");
+                  try {
+                    const result = await port.saveReaderImage!(bookId, item.id);
+                    setNotice(result.saved ? "原图已保存" : "原图未保存");
+                  } catch {
+                    setNotice("保存失败，请检查原书是否可用。");
+                  } finally {
+                    setSaving("");
+                  }
+                }}
+              >
+                {saving === item.id ? "正在保存…" : "保存原图"}
+              </button>
+            )}
           </figure>
         ))}
       </div>

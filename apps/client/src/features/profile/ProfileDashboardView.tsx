@@ -90,6 +90,7 @@ export interface ReaderNoteLocation {
 
 export interface ProfileDashboardViewProps {
   readonly openSettingsNonce?: number;
+  readonly onSettingsOpened?: () => void;
   readonly openSettingsTarget?: SettingsPage;
   readonly openCloudSyncNonce?: number;
   readonly onOpenBook?: (book: ShelfBook) => void;
@@ -505,25 +506,30 @@ export function ProfileDashboardView(props: ProfileDashboardViewProps) {
 }
 
 function ProfileSession(props: ProfileDashboardViewProps) {
-  const [page, setPage] = useState<Page | null>(null);
+  const [pageStack, setPageStack] = useState<Page[]>([]);
+  const page = pageStack.at(-1);
+  const setPage = (next: Page) =>
+    setPageStack((stack) => (stack.at(-1) === next ? stack : [...stack, next]));
   const refreshStorage = props.onRefreshStorage;
   useEffect(() => {
     if (page === "storage") refreshStorage?.();
   }, [page, refreshStorage]);
-  const handledSettingsNonce = useRef(props.openSettingsNonce ?? 0);
+  const handledSettingsNonce = useRef(0);
   useEffect(() => {
     const next = props.openSettingsNonce ?? 0;
+    if (!next) handledSettingsNonce.current = 0;
     if (next > handledSettingsNonce.current) {
       handledSettingsNonce.current = next;
-      setPage(props.openSettingsTarget ?? "settings");
+      setPageStack([props.openSettingsTarget ?? "settings"]);
+      props.onSettingsOpened?.();
     }
-  }, [props.openSettingsNonce, props.openSettingsTarget]);
+  }, [props.openSettingsNonce, props.openSettingsTarget, props.onSettingsOpened]);
   const [cloudTarget, setCloudTarget] =
     useState<ProfileDashboardViewProps["cloudSyncSection"]>("overview");
   useEffect(() => {
     if (!props.openCloudSyncNonce) return;
     setCloudTarget(props.cloudSyncSection ?? "overview");
-    setPage("sync");
+    setPageStack(["sync"]);
     props.onCloudSyncOpened?.();
   }, [props.openCloudSyncNonce, props.cloudSyncSection, props.onCloudSyncOpened]);
   // Each drawer reconnects to its own operation, including results settled while closed.
@@ -536,7 +542,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
   const [restoreResult, setRestoreResult] = useState<ByosRestoreResult | null>(null);
   const [originals, setOriginals] = useState(false);
   const updates = useUpdates(props);
-  const close = () => setPage(null);
+  const close = () => setPageStack((stack) => stack.slice(0, -1));
   const savePng = props.onSavePng ?? (isTauriRuntime() ? getClientPort().savePng : undefined);
   const nativeBackup =
     !props.onImportBackup && isTauriRuntime()
@@ -622,6 +628,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
               setOriginals,
             }}
             page={page}
+            fromSettings={pageStack.at(-2) === "settings"}
             onOpen={setPage}
             onClose={close}
           />

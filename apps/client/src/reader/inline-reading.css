@@ -68,21 +68,22 @@
   margin-block: 0.65em 0.95em;
   border-inline-start: 2px solid
     color-mix(in oklab, var(--accent-vermilion) 52%, var(--border-hair));
-  color: color-mix(in oklab, var(--ink-primary) 88%, var(--ink-secondary));
+  color: var(--ink-primary);
 }
-.reader-paragraph[data-quoted] > p {
+.reader-paragraph:is([data-quoted], [data-epigraph]) > p {
   font-family: var(--font-marginalia), var(--ps-reader-font);
 }
 .reader-paragraph[data-epigraph] {
   padding-inline: 1.2em;
   margin-block: 0.7em 1em;
-  color: var(--ink-secondary);
+  border-inline-start: none;
+  color: var(--ink-primary);
 }
 .reader-paragraph[data-caption] > p {
   text-indent: 0;
   text-align: center;
-  font: 400 0.86em/1.6 var(--font-marginalia);
-  color: var(--ink-secondary);
+  font: 500 max(12px, 0.86em)/1.6 var(--font-marginalia);
+  color: var(--ink-primary);
 }
 
 /* 行内生僻字与行内小图：保持正文流不换行，透明遮罩随 10 套阅读纸和纯黑 DK2 墨色变化 */
@@ -226,6 +227,7 @@
    of the paragraph's UTF-16 text stream. */
 .inline-note-anchor {
   cursor: pointer;
+  touch-action: manipulation;
   color: var(--accent-vermilion-ink);
   position: relative;
   text-decoration: underline dotted var(--accent-vermilion);
@@ -256,6 +258,7 @@
 }
 .inline-note-popover {
   position: fixed;
+  box-sizing: border-box;
   inset: auto;
   writing-mode: horizontal-tb;
   overflow-wrap: anywhere;

@@ -177,6 +177,7 @@ fn redirect_host_allowed(host: &str) -> bool {
     matches!(
         host,
         "powlshaw.com"
+            | "www.powlshaw.com"
             | "github.com"
             | "release-assets.githubusercontent.com"
             | "objects.githubusercontent.com"
@@ -332,6 +333,7 @@ fn parse_for_platform(p: &V, current: &str, origin: &str, platform: &str) -> V {
     info["sha256"] = sha.clone();
     info["canInAppDownload"] = json!(
         download.is_some()
+            && sha.as_str().is_some_and(valid_sha256)
             && platform != "ios"
             && size.is_none_or(|bytes| (1..=MAX_BYTES).contains(&bytes))
     );
@@ -348,6 +350,7 @@ pub struct UpdatePrefs {
     pub last_checked_at_ms: i64,
     pub last_attempt_at_ms: i64,
     pub last_success_at_ms: i64,
+    last_checked_version: Option<String>,
     pub consecutive_failures: u32,
     pub last_error_code: Option<String>,
     pub next_retry_at_ms: i64,
@@ -367,6 +370,7 @@ impl Default for UpdatePrefs {
             last_checked_at_ms: 0,
             last_attempt_at_ms: 0,
             last_success_at_ms: 0,
+            last_checked_version: None,
             consecutive_failures: 0,
             last_error_code: None,
             next_retry_at_ms: 0,
@@ -404,16 +408,13 @@ impl UpdatePrefs {
         if let Some(hours) = patch["checkIntervalHours"].as_i64() {
             self.check_interval_hours = hours.clamp(1, 168) as u32;
         }
-        if let Some(ms) = patch["lastCheckedAtMs"].as_i64().filter(|&ms| ms >= 0) {
-            self.last_checked_at_ms = ms;
+        if let Some(ms) = patch["lastCheckedAtMs"].as_i64() {
+            self.last_checked_at_ms = self.last_checked_at_ms.max(ms);
         }
-        if let Some(ms) = patch["lastAttemptAtMs"]
-            .as_i64()
-            .filter(|&ms| ms >= self.last_attempt_at_ms)
-        {
-            self.last_attempt_at_ms = ms;
-        } else if patch.get("lastAttemptAtMs").is_some() {
-            return;
+        let attempt = patch["lastAttemptAtMs"].as_i64();
+        let stale = attempt.is_some_and(|ms| ms < self.last_attempt_at_ms);
+        if let Some(ms) = attempt {
+            self.last_attempt_at_ms = self.last_attempt_at_ms.max(ms);
         }
         if let Some(ms) = patch["lastSuccessAtMs"]
             .as_i64()
@@ -422,42 +423,46 @@ impl UpdatePrefs {
             self.last_success_at_ms = ms;
             self.last_attempt_at_ms = self.last_attempt_at_ms.max(ms);
             if ms == self.last_attempt_at_ms {
-                self.last_checked_at_ms = ms;
+                self.last_checked_at_ms = self.last_checked_at_ms.max(ms);
+                self.last_checked_version = Some(env!("CARGO_PKG_VERSION").to_owned());
                 self.consecutive_failures = 0;
                 self.last_error_code = None;
                 self.next_retry_at_ms = 0;
             }
         }
-        if let Some(n) = patch["consecutiveFailures"].as_u64() {
-            self.consecutive_failures = n.min(u32::MAX as u64) as u32;
-        }
-        match patch.get("lastErrorCode") {
-            Some(V::Null) => self.last_error_code = None,
-            Some(V::String(code)) => {
-                self.last_error_code =
-                    Some(crate::safe_api_code(code).unwrap_or_else(|| "update_failed".into()));
-                if patch.get("consecutiveFailures").is_none() {
-                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                }
+        // Ignore stale retry state, but always process independent user choices.
+        if !stale {
+            if let Some(n) = patch["consecutiveFailures"].as_u64() {
+                self.consecutive_failures = n.min(u32::MAX as u64) as u32;
             }
-            _ => {}
-        }
-        let minutes = match self.consecutive_failures {
-            0 => 0,
-            1 => 5,
-            2 => 30,
-            _ => 120,
-        };
-        if minutes == 0 {
-            self.next_retry_at_ms = 0;
-        } else if patch.get("lastErrorCode").is_some()
-            || patch.get("consecutiveFailures").is_some()
-            || patch.get("nextRetryAtMs").is_some()
-        {
-            self.next_retry_at_ms = patch["nextRetryAtMs"]
-                .as_i64()
-                .filter(|&ms| ms > self.last_attempt_at_ms)
-                .unwrap_or_else(|| self.last_attempt_at_ms.saturating_add(minutes * 60_000));
+            match patch.get("lastErrorCode") {
+                Some(V::Null) => self.last_error_code = None,
+                Some(V::String(code)) => {
+                    self.last_error_code =
+                        Some(crate::safe_api_code(code).unwrap_or_else(|| "update_failed".into()));
+                    if patch.get("consecutiveFailures").is_none() {
+                        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+            let minutes = match self.consecutive_failures {
+                0 => 0,
+                1 => 5,
+                2 => 30,
+                _ => 120,
+            };
+            if minutes == 0 {
+                self.next_retry_at_ms = 0;
+            } else if patch.get("lastErrorCode").is_some()
+                || patch.get("consecutiveFailures").is_some()
+                || patch.get("nextRetryAtMs").is_some()
+            {
+                self.next_retry_at_ms = patch["nextRetryAtMs"]
+                    .as_i64()
+                    .filter(|&ms| ms > self.last_attempt_at_ms)
+                    .unwrap_or_else(|| self.last_attempt_at_ms.saturating_add(minutes * 60_000));
+            }
         }
         match patch.get("ignoredVersion") {
             Some(V::Null) => self.ignored_version = None,
@@ -707,15 +712,34 @@ impl Progress<'_> {
     }
 }
 
-fn request_download(url: Url, origin: &str) -> Result<blocking::Response> {
+fn redirect_policy(origin: &str, metadata: bool) -> Policy {
     let origin = https_url(origin);
-    let policy = Policy::custom(move |attempt| {
-        if !redirect_allowed(attempt.url(), origin.as_ref(), attempt.previous().len()) {
+    Policy::custom(move |attempt| {
+        let url = attempt.url();
+        // Only a pinned asset may redirect to third-party storage.
+        let metadata_host = origin
+            .as_ref()
+            .is_some_and(|base| base.origin() == url.origin())
+            || matches!(
+                url.host_str(),
+                Some("powlshaw.com" | "www.powlshaw.com" | "github.com")
+            );
+        if (metadata && !metadata_host)
+            || !redirect_allowed(url, origin.as_ref(), attempt.previous().len())
+        {
             attempt.error("update_redirect_denied")
         } else {
             attempt.follow()
         }
-    });
+    })
+}
+
+pub(crate) fn version_redirect_policy(origin: &str) -> Policy {
+    redirect_policy(origin, true)
+}
+
+fn request_download(url: Url, origin: &str) -> Result<blocking::Response> {
+    let policy = redirect_policy(origin, false);
     let cfg = crate::sync::management::updater_config();
     let uses_proxy = match cfg.proxy_mode {
         ps_sync_byos::ProxyMode::Custom => true,
@@ -773,9 +797,12 @@ fn download(c: &Client, progress: &mut Progress<'_>) -> Result<V> {
     let url = progress
         .input
         .platform_url(&origin, update_asset_platform())?;
+    ensure!(
+        progress.input.sha256.is_some(),
+        ApiError("invalid_checksum".into())
+    );
     let guard = DownloadGuard::begin()?;
     progress.emit("start", None, None);
-    let mut prefs = UpdatePrefs::load(&c.personal)?;
     let dir = native::updates_cache_dir(progress.app, &c.personal.dir)?;
     fs::create_dir_all(&dir)?;
     check_cache_dir(&dir)?;
@@ -823,6 +850,8 @@ fn download(c: &Client, progress: &mut Progress<'_>) -> Result<V> {
     guard.finish()?;
     temp.persist(&saved)
         .map_err(|_| ApiError("update_save_failed".into()))?;
+    // A slow transfer must not overwrite newer check timestamps or user choices.
+    let mut prefs = UpdatePrefs::load(&c.personal)?;
     prefs.last_downloaded_version = Some(input.version.to_owned());
     prefs.last_downloaded_file_name = Some(input.file_name.to_owned());
     prefs.last_downloaded_path = Some(path.to_owned());
@@ -879,13 +908,14 @@ fn verified_installer(dir: &Path, prefs: &UpdatePrefs, saved: Option<&str>) -> R
     let expected = prefs
         .last_downloaded_sha256
         .as_deref()
-        .filter(|_| same_file);
+        .filter(|sha| same_file && valid_sha256(sha))
+        .ok_or_else(|| ApiError("invalid_update_path".into()))?;
     stream_verified(
         File::open(&canonical)?,
         io::sink(),
         name,
         None,
-        expected,
+        Some(expected),
         |_, _| Ok(()),
     )?;
     Ok(canonical)
@@ -899,9 +929,12 @@ pub fn execute(c: &mut Client, name: &str, args: &V, app: &AppHandle) -> Result<
             let original = prefs.clone();
             prefs.refresh(&dir);
             if original != prefs {
-                return prefs.save(&c.personal);
+                prefs.save(&c.personal)?;
             }
-            Ok(serde_json::to_value(prefs)?)
+            let mut value = serde_json::to_value(&prefs)?;
+            value["versionChanged"] =
+                json!(prefs.last_checked_version.as_deref() != Some(env!("CARGO_PKG_VERSION")));
+            Ok(value)
         }
         "app_save_update_prefs" => {
             let mut prefs = UpdatePrefs::load(&c.personal)?;
@@ -1056,6 +1089,8 @@ mod tests {
             assert_eq!(parse(&p)["canInAppDownload"], false);
         }
         p["platformAssets"]["windows"] = json!({"url":GITHUB.replace(".apk",".exe")});
+        assert_eq!(parse(&p)["canInAppDownload"], false);
+        p["platformAssets"]["windows"]["sha256"] = json!("ab".repeat(32));
         assert_eq!(parse(&p)["canInAppDownload"], true);
         p["releaseUrl"] = json!("https://powlshaw.com/");
         assert_eq!(parse(&p)["status"], "unavailable");
@@ -1079,6 +1114,20 @@ mod tests {
     }
 
     #[test]
+    fn stale_attempt_keeps_user_preferences_and_newer_retry() {
+        let mut prefs = UpdatePrefs::default();
+        prefs.merge(&json!({"lastAttemptAtMs":50,"lastErrorCode":"timeout"}));
+        prefs.merge(
+            &json!({"lastAttemptAtMs":0,"autoCheckOnLaunch":false,"autoUpdateEnabled":true,
+            "ignoredVersion":"3.8.1","lastErrorCode":null,"consecutiveFailures":0}),
+        );
+        assert_eq!(prefs.last_attempt_at_ms, 50);
+        assert_eq!(prefs.last_error_code.as_deref(), Some("timeout"));
+        assert!(!prefs.auto_check_on_launch && prefs.auto_update_enabled);
+        assert_eq!(prefs.ignored_version.as_deref(), Some("3.8.1"));
+    }
+
+    #[test]
     fn only_success_starts_cooldown() {
         let mut prefs = UpdatePrefs::default();
         for (at, min) in [(1, 5), (2, 30), (3, 120), (4, 120)] {
@@ -1088,6 +1137,10 @@ mod tests {
         }
         prefs.merge(&json!({"lastAttemptAtMs":5,"lastSuccessAtMs":5}));
         assert_eq!(prefs.last_success_at_ms, 5);
+        assert_eq!(
+            prefs.last_checked_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         assert_eq!(prefs.consecutive_failures, 0);
         assert_eq!(prefs.next_retry_at_ms, 0);
         assert!(prefs.last_error_code.is_none());
@@ -1176,6 +1229,7 @@ mod tests {
             "https://release-assets.githubusercontent.com",
             "https://objects.githubusercontent.com",
             "https://powlshaw.com",
+            "https://www.powlshaw.com",
             "https://bucket.r2.cloudflarestorage.com",
         ] {
             assert!(allowed(url));
@@ -1359,6 +1413,13 @@ mod tests {
             verified_installer(&dir, &prefs, None)?,
             saved.canonicalize()?
         );
+        assert_eq!(
+            verified_installer(&dir, &prefs, saved.canonicalize()?.to_str())?,
+            saved.canonicalize()?
+        );
+        let unrelated = dir.join("unrelated.exe");
+        fs::write(&unrelated, b"MZother")?;
+        assert!(verified_installer(&dir, &prefs, unrelated.to_str()).is_err());
         assert!(verified_installer(&dir, &prefs, other.to_str()).is_err());
         assert!(confined_path(&dir, &dir.join("../updates/app.exe")).is_err());
         fs::create_dir(dir.join("folder.exe"))?;

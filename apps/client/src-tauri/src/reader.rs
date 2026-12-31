@@ -17,6 +17,13 @@ use std::{
 #[cfg(target_os = "android")]
 use tauri::AppHandle;
 pub(crate) mod illustrations;
+static UPGRADE_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+// Non-Android dispatchers can register once without extending the reader IPC.
+#[allow(dead_code)]
+pub(crate) fn register_upgrade_emitter(app: &tauri::AppHandle) {
+    UPGRADE_APP.get_or_init(|| app.clone());
+}
 mod positions;
 #[allow(unused_imports)]
 pub(crate) use illustrations::{list_book_images, upgrade_epub};
@@ -424,6 +431,7 @@ impl Client {
         #[cfg(target_os = "android")] app: &AppHandle,
         chapter_index: Option<u64>,
         report: Option<publisher::Status>,
+        opening: bool,
     ) -> Result<(V, Option<String>)> {
         let p = self.part(book)?;
         // The window owner already prefetches neighbours. Reuse query plans across
@@ -435,29 +443,9 @@ impl Client {
             )?
             .query_row([book], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut out = Vec::new();
-        if p.scope == "device"
-            && matches!(format.as_str(), "EPUB" | "FIXED_EPUB")
-            && let Some((uri, copy)) = repair_candidate(p, book, chapter_index)?
-            && let Ok(mut archive) = open_archive(
-                #[cfg(target_os = "android")]
-                app,
-                &p.dir,
-                &uri,
-                copy,
-            )
-        {
-            // A missing or replaced linked file must not block cached text.
-            let _ = ps_importer::repair_epub_images(p, book, &mut archive);
-        }
-
-        if p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") {
-            let _ = illustrations::schedule(
-                p,
-                book,
-                #[cfg(target_os = "android")]
-                app,
-            );
-        }
+        // Read slots, text and notes from the same WAL snapshot during upgrades.
+        let snapshot = p.db.unchecked_transaction()?;
+        let mut check_upgrade = opening;
         let mut pages: HashMap<String, Loader> = HashMap::new();
         let mut source = None;
         let mut mobi_binding = None;
@@ -501,7 +489,7 @@ impl Client {
             "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),
                     coalesce(html,ps_inflate(html_blob),''),coalesce(paragraphs_json,ps_inflate(paragraphs_blob),'[]'),kind,href,id,
                     (SELECT relative_path FROM assets a WHERE a.id=spine_items.asset_id
-                      AND a.book_id=spine_items.book_id AND a.kind='illustration' AND a.state='ready'),width,height
+                      AND a.book_id=spine_items.book_id AND a.kind='illustration' AND a.state='ready'),width,height,content_version
              FROM spine_items WHERE book_id=?1
              AND ordinal BETWEEN coalesce(?2,0) AND coalesce(?2,9223372036854775807)
              ORDER BY ordinal",
@@ -510,6 +498,8 @@ impl Client {
         while let Some(row) = rows.next()? {
             let index = row.get::<_, usize>(0)?;
             let raw = row.get_ref(3)?.as_str()?;
+            check_upgrade |=
+                row.get::<_, u64>(11)? < 2 || raw.contains("<img") && !raw.contains("psimg:");
             let mut html = if raw.is_empty() {
                 String::new()
             } else {
@@ -663,6 +653,17 @@ impl Client {
         drop(st);
 
         attach_epub_notes(p, book, chapter_index, &mut out)?;
+        snapshot.commit()?;
+        if check_upgrade && p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB")
+        {
+            let _ = illustrations::schedule(
+                p,
+                book,
+                chapter_index,
+                #[cfg(target_os = "android")]
+                app,
+            );
+        }
         let mut window_id = None;
         if !pages.is_empty() {
             let token = self.host.open_pages(&reference, pages)?;

@@ -1378,13 +1378,14 @@ export interface BookImageItem {
   readonly alt?: string;
 }
 
-export type TranslationProviderKind = "openai_compatible" | "deepl";
+export type TranslationProviderKind = "openai_compatible" | "anthropic" | "gemini" | "deepl";
 export type TranslationDisplayMode = "off" | "bilingual" | "translation_only";
 
 export interface TranslationProviderProfile {
   readonly id: string;
   readonly name: string;
   readonly kind: TranslationProviderKind;
+  readonly allowLocal?: boolean;
   readonly presetId?: string;
   readonly baseUrl: string;
   readonly model: string;
@@ -1406,7 +1407,8 @@ export interface TranslationRequest {
   readonly providerId: string;
   readonly targetLang: string;
   readonly mode: "selection" | "visible" | "retry";
-  readonly paragraphs: readonly number[];
+  readonly paragraphs?: readonly number[];
+  readonly texts?: readonly string[];
   readonly selection?: {
     readonly paragraphIndex: number;
     readonly startUtf16: number;
@@ -1416,6 +1418,7 @@ export interface TranslationRequest {
 }
 
 export interface TranslationDeltaEvent {
+  readonly mode?: TranslationRequest["mode"];
   readonly jobId: string;
   readonly generation: number;
   readonly bookId: string;
@@ -1425,6 +1428,10 @@ export interface TranslationDeltaEvent {
   readonly done: boolean;
   readonly cached?: boolean;
   readonly error?: string | null;
+}
+
+export interface TranslationModelsResult extends TranslationTestResult {
+  readonly models: readonly string[];
 }
 
 export interface TranslationTestResult {

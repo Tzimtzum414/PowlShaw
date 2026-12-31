@@ -14,7 +14,9 @@ import type { ReaderInlineNote as InlineFootnote } from "@powlshaw/contracts";
 export type { InlineFootnote };
 
 export function isNoteMarker(note: InlineFootnote) {
-  return /^(?:※|\[\^[^\]]+\]|[①-⑳*†‡]|[〔【[]?注?\d+[〕】\]]?)$/u.test(note.label.trim());
+  return /^(?:※|\[\^[^\]]+\]|[①-⑳*†‡]|注?\d+|\(注?\d+\)|（注?\d+）|〔注?\d+〕|【注?\d+】|\[注?\d+\])$/u.test(
+    note.label.trim(),
+  );
 }
 
 export interface FootnoteSegment {
@@ -309,7 +311,10 @@ export function InlineNote({
             onCopy={stop}
             onClick={(event) => {
               stop(event);
-              if (event.target === event.currentTarget) {
+              if (
+                !("closedBy" in HTMLDialogElement.prototype) &&
+                event.target === event.currentTarget
+              ) {
                 const r = event.currentTarget.getBoundingClientRect();
                 if (
                   event.clientX < r.left ||

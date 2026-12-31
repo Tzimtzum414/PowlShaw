@@ -1,5 +1,4 @@
 use super::*;
-use flate2::read::DeflateDecoder;
 use rusqlite::{OptionalExtension, params};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -15,9 +14,17 @@ pub enum Format {
     Txt,
 }
 fn guard(db: &Connection, id: &str) -> Result<()> {
-    let (denied,ready):(bool,bool)=db.query_row("SELECT status='taken_down' OR EXISTS(SELECT 1 FROM denied_local_books WHERE id=?1),
-        enrolled=1 AND availability='ready' FROM local_books WHERE id=?1 AND source_kind='reading_book'",
-        [id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("book_not_offline")?;
+    let (denied, ready): (bool, bool) = db
+        .query_row(
+            "SELECT status='taken_down' OR EXISTS(SELECT 1 FROM denied_local_books WHERE id=?1),
+        availability='ready' AND ((source_kind='reading_book' AND enrolled=1)
+        OR (source_kind IN ('local','personal_cloud') AND local_file_released=0))
+        FROM local_books WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .context("book_not_offline")?;
     ensure!(!denied, "book_taken_down");
     ensure!(ready, "book_not_offline");
     Ok(())
@@ -33,37 +40,6 @@ fn xml(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
-fn content(row: &rusqlite::Row<'_>, plain: usize, blob: usize) -> Result<String> {
-    if row.get::<_, Option<String>>(3)?.as_deref() == Some("deflate_v1")
-        && let Some(bytes) = row.get::<_, Option<Vec<u8>>>(blob)?
-    {
-        let mut s = String::new();
-        DeflateDecoder::new(&bytes[..])
-            .take((64 << 20) + 1)
-            .read_to_string(&mut s)
-            .context("book_not_offline")?;
-        ensure!(s.len() <= 64 << 20, "book_not_offline");
-        return Ok(s);
-    }
-    Ok(row.get::<_, Option<String>>(plain)?.unwrap_or_default())
-}
-fn columns(db: &Connection) -> Result<String> {
-    let mut query = db.prepare("PRAGMA table_info(spine_items)")?;
-    let cols = query
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    Ok([
-        "content_codec",
-        "paragraphs_json",
-        "html",
-        "paragraphs_blob",
-        "html_blob",
-    ]
-    .into_iter()
-    .map(|v| if cols.contains(v) { v } else { "NULL" })
-    .collect::<Vec<_>>()
-    .join(","))
-}
 type Archive<'a> = ZipWriter<&'a mut File>;
 fn put(zip: &mut Archive<'_>, path: &str, text: &str) -> Result<()> {
     zip.start_file(
@@ -74,16 +50,14 @@ fn put(zip: &mut Archive<'_>, path: &str, text: &str) -> Result<()> {
     Ok(())
 }
 fn image(
-    root: &Path,
-    path: &str,
+    source: impl Read,
     id: &str,
     zip: &mut Option<Archive<'_>>,
     manifest: &mut String,
 ) -> Result<String> {
-    let f = File::open(confined(root, path)?)?;
-    ensure!(f.metadata()?.len() <= 32 << 20, "book_not_offline");
     let mut data = Vec::new();
-    f.take((32 << 20) + 1).read_to_end(&mut data)?;
+    source.take((32 << 20) + 1).read_to_end(&mut data)?;
+    ensure!(data.len() <= 32 << 20, "book_not_offline");
     let mime = ps_reader_host::image_mime(&data).context("book_not_offline")?;
     let ext = mime.strip_prefix("image/").context("invalid_image")?;
     let name = format!("images/{id}.{ext}");
@@ -111,6 +85,12 @@ fn page(title: &str, body: &str) -> String {
 }
 pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<TempPath> {
     guard(db, id)?;
+    let local: bool = db.query_row(
+        "SELECT source_kind!='reading_book' FROM local_books WHERE id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    let mut original = None;
     let (title,author,lang):(String,String,String)=db.query_row(
         "SELECT title,coalesce(author,''),coalesce(nullif(language,''),'zh') FROM local_books WHERE id=?",[id],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -154,7 +134,12 @@ pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<Te
     if let Some(path) = cover
         && zip.is_some()
     {
-        image(root, &path, "cover", &mut zip, &mut manifest)?;
+        image(
+            File::open(confined(root, &path)?)?,
+            "cover",
+            &mut zip,
+            &mut manifest,
+        )?;
     }
     let ids = db
         .prepare("SELECT id,ordinal FROM spine_items WHERE book_id=? ORDER BY ordinal")?
@@ -163,29 +148,25 @@ pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<Te
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(!ids.is_empty(), "book_not_offline");
-    let sql = format!(
-        "SELECT title,kind,ordinal,{} FROM spine_items WHERE id=? AND book_id=?",
-        columns(db)?
-    );
     let mut any_text = false;
     for (i, (key, ordinal)) in ids.iter().enumerate() {
         guard(db, id)?;
         ensure!(*ordinal == i, "book_not_offline");
-        let (heading, kind, stored, html) = {
-            let mut q = db.prepare_cached(&sql)?;
-            let mut rows = q.query(params![key, id])?;
-            let row = rows.next()?.context("book_not_offline")?;
-            (
-                row.get::<_, Option<String>>(0)?
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format!("第 {} 章", i + 1)),
-                row.get::<_, String>(1)?,
-                content(row, 4, 6)?,
-                content(row, 5, 7)?,
-            )
-        };
+        let (heading, kind, href): (Option<String>, String, Option<String>) = db.query_row(
+            "SELECT title,kind,href FROM spine_items WHERE id=? AND book_id=?",
+            params![key, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let heading = heading
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("第 {} 章", i + 1));
+        let chapter = ps_db::content::read_chapter_content(db, key).context("book_not_offline")?;
+        let html = chapter.html.unwrap_or_default();
         let mut paths = BTreeMap::new();
-        {
+        if local && kind == "comic_page" {
+            paths.insert(0, href.context("book_not_offline")?);
+        }
+        if zip.is_some() {
             let mut q = db.prepare("SELECT ordinal,href FROM spine_images WHERE spine_id=?")?;
             for row in q.query_map([key], |r| {
                 Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?))
@@ -193,7 +174,7 @@ pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<Te
                 let (n, path) = row?;
                 paths.insert(n, path);
             }
-            let mut q=db.prepare("SELECT CAST(origin AS INTEGER),relative_path,state FROM assets WHERE book_id=? AND canonical_chapter_slug=? AND kind='illustration' ORDER BY origin")?;
+            let mut q=db.prepare("SELECT CAST(origin AS INTEGER),relative_path,state FROM assets WHERE book_id=? AND (canonical_chapter_slug=?2 OR id=(SELECT asset_id FROM spine_items WHERE id=?2)) AND kind='illustration' ORDER BY origin")?;
             let mut rows = q.query(params![id, key])?;
             while let Some(row) = rows.next()? {
                 ensure!(row.get::<_, String>(2)? == "ready", "book_not_offline");
@@ -206,25 +187,41 @@ pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<Te
         let mut images = BTreeMap::new();
         for (n, path) in paths {
             guard(db, id)?;
-            images.insert(
-                n,
-                image(root, &path, &format!("img{i}_{n}"), &mut zip, &mut manifest)?,
-            );
+            let image_id = format!("img{i}_{n}");
+            let name = if local {
+                // Personal EPUB/CBZ image hrefs refer to ZIP entries, never filesystem paths.
+                if original.is_none() {
+                    let source = resolver::OriginalFileResolver { db, root }.prepare(id)?;
+                    let archive =
+                        zip::ZipArchive::new(std::io::BufReader::new(File::open(&source)?))?;
+                    original = Some((archive, source));
+                }
+                let (archive, _) = original.as_mut().context("original_missing")?;
+                image(archive.by_name(&path)?, &image_id, &mut zip, &mut manifest)?
+            } else {
+                image(
+                    File::open(confined(root, &path)?)?,
+                    &image_id,
+                    &mut zip,
+                    &mut manifest,
+                )?
+            };
+            images.insert(n, name);
         }
         let mut lines = ps_reader_host::illustrated_lines(&html);
+        if zip.is_none() && kind == "comic_page" {
+            continue;
+        }
         if lines
             .iter()
-            .all(|(s, n)| s.trim().is_empty() && n.is_none())
-            && !stored.is_empty()
+            .all(|(s, n)| s.trim().is_empty() && (zip.is_none() || n.is_none()))
+            && !chapter.paragraphs.is_empty()
         {
-            lines = serde_json::from_str::<Vec<String>>(&stored)
-                .context("book_not_offline")?
-                .into_iter()
-                .map(|s| (s, None))
-                .collect();
+            lines = chapter.paragraphs.into_iter().map(|s| (s, None)).collect();
         }
         ensure!(
-            !images.is_empty()
+            zip.is_none()
+                || !images.is_empty()
                 || (kind != "comic_page" && lines.iter().any(|(s, _)| !s.trim().is_empty())),
             "book_not_offline"
         );
@@ -234,7 +231,9 @@ pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<Te
             writeln!(f, "\n{heading}")?;
         }
         for (line, n) in lines {
-            if let Some(n) = n {
+            if let Some(n) = n
+                && zip.is_some()
+            {
                 let name = images.get(&n).context("book_not_offline")?;
                 seen.insert(n);
                 body.push_str(&format!(r#"<p><img src="{name}" alt=""/></p>"#));
@@ -285,7 +284,7 @@ pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<Te
         )?;
         z.finish()?;
     } else {
-        ensure!(any_text, "book_not_offline");
+        ensure!(any_text, "book_no_text");
     }
     drop(zip);
     file.as_file().sync_all()?;

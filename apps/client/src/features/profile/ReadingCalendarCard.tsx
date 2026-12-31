@@ -6,6 +6,7 @@ import { Choices, SectionHeading } from "./ProfileShared";
 import {
   booksForDay,
   buildArchive,
+  changeScope,
   durationFromSeconds,
   localMonth,
   stepPeriod,
@@ -42,7 +43,7 @@ export function ArchiveControls({ archive, onPeriod }: Controls) {
           ["all", "全部"],
         ]}
         value={period.scope === "week" ? "month" : period.scope}
-        onChange={(scope) => onPeriod({ ...period, scope })}
+        onChange={(scope) => onPeriod(changeScope(period, scope))}
       />
       {period.scope === "all" ? (
         <button className="profile-link" onClick={() => onPeriod(localMonth())}>
@@ -202,13 +203,13 @@ type Props = Pick<ProfileDashboardViewProps, "stats" | "books" | "onNotify"> & {
 type CalendarData = Pick<Props, "stats" | "books">;
 const previewCount = 3;
 
-function DayCover({ src }: { src: string }) {
+export function DayCover({ src }: { src: string }) {
   const [failed, setFailed] = useState<string>();
   if (failed === src) return null;
   return <img src={src} alt="" width={32} height={48} onError={() => setFailed(src)} />;
 }
 
-function DayBooks({ stats, books, date }: CalendarData & { date: string }) {
+export function DayBooks({ stats, books, date }: CalendarData & { date: string }) {
   const [expanded, setExpanded] = useState(false);
   const listId = useId();
   const entries = useMemo(
@@ -259,7 +260,7 @@ const todayStyle = {
   fontWeight: 600,
 };
 
-function MonthGrid({ archive, stats, books }: CalendarData & { archive: ReadingArchive }) {
+export function MonthGrid({ archive, stats, books }: CalendarData & { archive: ReadingArchive }) {
   const [selected, setSelected] = useState<number | null>(null);
   const today = new Date();
   const detail = selected ? archive.cells[selected - 1] : undefined;
@@ -327,6 +328,7 @@ export function ReadingCalendarCard({
 }: Props) {
   const [period, setPeriod] = useState<ArchivePeriod>(() => localMonth());
   const [report, setReport] = useState(false);
+  const [detailPeriod, setDetailPeriod] = useState<ArchivePeriod | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const archive = useMemo(() => buildArchive(stats, books, period), [books, stats, period]);
   const controls = { archive, onPeriod: setPeriod };
@@ -367,7 +369,7 @@ export function ReadingCalendarCard({
           <span>全部笔记 {stats.notesCount} 条</span>
         </div>
         {archive.undatedRemoteSeconds > 0 && (
-          <p className="profile-hint mt-1 text-center text-[11.5px]">
+          <p className="profile-hint mt-1 text-center text-[12px]">
             另含共读无日期历史 {durationFromSeconds(archive.undatedRemoteSeconds)}
           </p>
         )}
@@ -394,16 +396,29 @@ export function ReadingCalendarCard({
             open={detailOpen}
             stats={stats}
             books={books}
-            period={period}
-            onPeriod={setPeriod}
+            period={detailPeriod ?? period}
+            onPeriod={setDetailPeriod}
             onOpenBook={onOpenBook}
             onOpenReport={() => {
+              if (detailPeriod)
+                setPeriod(
+                  detailPeriod.scope === "week"
+                    ? { ...detailPeriod, scope: "month" }
+                    : detailPeriod,
+                );
+              setDetailPeriod(null);
               setDetailOpen(false);
               setReport(true);
             }}
             onClose={() => {
               setDetailOpen(false);
-              setPeriod((cur) => (cur.scope === "week" ? { ...cur, scope: "month" } : cur));
+              if (detailPeriod)
+                setPeriod(
+                  detailPeriod.scope === "week"
+                    ? { ...detailPeriod, scope: "month" }
+                    : detailPeriod,
+                );
+              setDetailPeriod(null);
             }}
           />
         </Suspense>

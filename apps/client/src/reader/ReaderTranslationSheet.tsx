@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import type { TranslationModeHandler, TranslationSheetControls } from "./useBookTranslation";
 import { WarmDrawer } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { TranslationDisplayMode } from "@/ports/types";
@@ -26,7 +28,8 @@ export interface ReaderTranslationSheetProps {
   readonly isConfigured: boolean;
   readonly providerName: string | null;
   readonly isCoReading: boolean;
-  readonly onModeChange: (mode: TranslationDisplayMode) => void;
+  readonly onModeChange: TranslationModeHandler;
+  readonly controls?: TranslationSheetControls;
   readonly onTargetLangChange: (lang: string) => void;
   readonly onOpenSettings?: (() => void) | undefined;
   readonly onClose: () => void;
@@ -40,11 +43,30 @@ export function ReaderTranslationSheet({
   providerName,
   isCoReading,
   onModeChange,
+  controls = onModeChange.controls,
   onTargetLangChange,
   onOpenSettings,
   onClose,
 }: ReaderTranslationSheetProps) {
   useBackHandler(open, onClose);
+  const reload = controls?.reloadSettings;
+  const [clearing, setClearing] = useState(false);
+  const [prompt, setPrompt] = useState(false);
+  useEffect(() => {
+    if (open) {
+      setPrompt(false);
+      void reload?.();
+    }
+  }, [open, reload]);
+  const progress = controls?.progress;
+  function openSettings() {
+    if (!onOpenSettings) {
+      setPrompt(true);
+      return;
+    }
+    onClose();
+    onOpenSettings();
+  }
   return (
     <WarmDrawer
       open={open}
@@ -66,8 +88,9 @@ export function ReaderTranslationSheet({
               className="ps-choice"
               data-local="true"
               aria-pressed={mode === value}
-              disabled={!isConfigured && value !== "off"}
-              onClick={() => onModeChange(value)}
+              onClick={() =>
+                !isConfigured && value !== "off" ? openSettings() : onModeChange(value)
+              }
             >
               {label}
             </button>
@@ -91,10 +114,12 @@ export function ReaderTranslationSheet({
 
         {isConfigured ? (
           <p className="ps-ui-label m-0 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-            当前接口：{providerName}。
+            {providerName}
+            {controls?.providerModel ? " · " + controls.providerModel : ""}
+            <br />
             {isCoReading
               ? "正文直接发往你自行配置的接口，不经过破晓服务器。"
-              : "翻译结果会自动缓存在本机，翻页不会消耗重复额度。"}
+              : "译文保存在本机，翻页时优先读取已保存的译文。"}
           </p>
         ) : (
           <div className="rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] p-3">
@@ -102,19 +127,48 @@ export function ReaderTranslationSheet({
               尚未配置翻译接口
             </p>
             <p className="ps-ui-label mt-1 mb-0 text-[12px] text-[var(--ink-secondary)]">
-              在「我的 → 沉浸式翻译接口」导入 OpenAI 兼容或 DeepL 密钥后即可启用。
+              请在「我的」中打开翻译设置，添加并启用接口。
             </p>
           </div>
         )}
 
+        {prompt && (
+          <p role="alert" className="profile-hint">
+            请先在「我的」中设置翻译接口。
+          </p>
+        )}
+        {progress && progress.total > 0 && (
+          <div role="status" className="ps-ui-label text-[13px] text-[var(--ink-primary)]">
+            已翻译 {progress.done} / {progress.total} 段
+            {progress.failed > 0 && (
+              <p>
+                {progress.failed} 段失败。{progress.error}
+              </p>
+            )}
+          </div>
+        )}
+        {controls && (
+          <button
+            type="button"
+            className="ps-action-btn min-h-[44px] w-full"
+            disabled={clearing}
+            onClick={async () => {
+              setClearing(true);
+              try {
+                await controls.clearBookCache();
+              } finally {
+                setClearing(false);
+              }
+            }}
+          >
+            {clearing ? "正在清理…" : "清理本书译文并切回原文"}
+          </button>
+        )}
         {onOpenSettings && (
           <button
             type="button"
             className="ps-action-btn min-h-[44px] w-full"
-            onClick={() => {
-              onClose();
-              onOpenSettings();
-            }}
+            onClick={openSettings}
           >
             {isConfigured ? "管理翻译接口" : "前往配置翻译接口"}
           </button>

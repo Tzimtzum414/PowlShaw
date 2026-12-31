@@ -14,11 +14,15 @@ pub(super) fn build(db: &Connection, dir: &Path, files: &[PathBuf], ifo: &Path) 
         })
     };
     ensure!(ifo.metadata()?.len() <= 65536, "invalid_ifo");
-    let meta = fs::read_to_string(ifo)?;
+    let meta = String::from_utf8_lossy(&fs::read(ifo)?).into_owned();
     let field = |name: &str| {
         meta.lines()
             .filter_map(|line| line.split_once('='))
-            .find(|(k, _)| *k == name)
+            .find(|(k, _)| {
+                k.trim_start_matches('\u{feff}')
+                    .trim()
+                    .eq_ignore_ascii_case(name)
+            })
             .map(|(_, v)| v.trim())
     };
     let wide = match field("idxoffsetbits").unwrap_or("32") {
@@ -38,7 +42,14 @@ pub(super) fn build(db: &Connection, dir: &Path, files: &[PathBuf], ifo: &Path) 
         ensure!(n <= MAX_FILE, "dictionary_too_large");
         n
     };
-    let mut idx = BufReader::new(File::open(associated("idx").context("missing_idx")?)?);
+    let input: Box<dyn Read> = if let Some(path) = associated("idx") {
+        Box::new(File::open(path)?)
+    } else {
+        Box::new(flate2::read::MultiGzDecoder::new(File::open(
+            associated("idx.gz").context("missing_idx")?,
+        )?))
+    };
+    let mut idx = BufReader::new(input.take(MAX_FILE + 1));
     let mut count = 0;
     loop {
         let mut buf = vec![];
@@ -46,7 +57,8 @@ pub(super) fn build(db: &Connection, dir: &Path, files: &[PathBuf], ifo: &Path) 
             break;
         }
         ensure!(buf.pop() == Some(0), "invalid_idx");
-        let word = std::str::from_utf8(&buf)?;
+        let word = String::from_utf8_lossy(&buf);
+        let word = word.trim_start_matches('\u{feff}');
         let offset = mdict::number(&mut idx, wide)?;
         let len = mdict::number(&mut idx, false)?;
         ensure!(
@@ -56,8 +68,25 @@ pub(super) fn build(db: &Connection, dir: &Path, files: &[PathBuf], ifo: &Path) 
         insert(db, word, offset, len, None)?;
         count += 1;
     }
-    if let Some(expected) = field("wordcount") {
-        ensure!(count == expected.parse::<usize>()?, "invalid_wordcount")
+    // Treat wordcount as advisory. Every entry has already passed its bounds check.
+    ensure!(count > 0, "empty_dictionary");
+    ensure!(idx.get_ref().limit() > 0, "dictionary_too_large");
+    if let Some(path) = associated("syn") {
+        let mut syn = BufReader::new(File::open(path)?);
+        let mut alias=db.prepare("INSERT INTO words(word,word_fold,offset,size,resource) SELECT ?1,?2,offset,size,0 FROM words WHERE rowid=?3")?;
+        loop {
+            let mut name = Vec::new();
+            if (&mut syn).take(8192).read_until(0, &mut name)? == 0 {
+                break;
+            }
+            ensure!(name.pop() == Some(0), "invalid_syn");
+            let at = mdict::number(&mut syn, false)?;
+            let name = String::from_utf8_lossy(&name);
+            let name = name.trim_start_matches('\u{feff}').trim();
+            if at < count && !name.is_empty() {
+                alias.execute(params![name, name.to_lowercase(), at + 1])?;
+            }
+        }
     }
     Ok(field("sametypesequence").unwrap_or("").to_owned())
 }
@@ -82,12 +111,19 @@ pub(super) fn definition(data: &[u8], sequence: &str) -> Result<String> {
         };
         let field = rest.get(..len).context("invalid_field")?;
         if kind.is_ascii_lowercase() {
-            let text = std::str::from_utf8(field)?.trim_end_matches('\0');
+            let decoded = String::from_utf8_lossy(field);
+            let text = decoded.trim_end_matches('\0');
             html.push_str("<p>");
-            if matches!(kind, b'h' | b'x' | b'g') {
+            if matches!(kind, b'h' | b'x' | b'g' | b'k') {
                 html.push_str(text)
             } else {
-                html.push_str(&escape(text))
+                if matches!(kind, b't' | b'y') {
+                    html.push_str("<i>");
+                }
+                html.push_str(&escape(text));
+                if matches!(kind, b't' | b'y') {
+                    html.push_str("</i>");
+                }
             }
             html.push_str("</p>");
         }

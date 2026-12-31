@@ -161,9 +161,12 @@ fn app_update(origin: &str, fresh: bool) -> V {
             reqwest::blocking::Client::builder()
                 .user_agent(concat!("PowlShawClient/", env!("CARGO_PKG_VERSION")))
                 .https_only(true)
-                .redirect(reqwest::redirect::Policy::none()),
+                .redirect(crate::updater::version_redirect_policy(&origin)),
             &crate::sync::management::updater_config(),
-        )?
+        )
+        .map_err(|_| ApiError("update_proxy".into()))?
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(6))
         .build()?;
         let mut request = client
             .get(format!("{origin}/api/app/version"))
@@ -171,13 +174,39 @@ fn app_update(origin: &str, fresh: bool) -> V {
         if fresh {
             request = request.query(&[("fresh", "1")]);
         }
+        // Retry transient GET failures on the configured origin only.
         send_get_with_retry(request, |reply| read_json(reply, 1 << 20))
     };
-    crate::updater::parse_update_info(
-        &load().unwrap_or_default(),
+    let result = load();
+    let mut info = crate::updater::parse_update_info(
+        result.as_ref().unwrap_or(&V::Null),
         env!("CARGO_PKG_VERSION"),
         origin,
-    )
+    );
+    if info["status"] == "unavailable" {
+        let code = match result {
+            Ok(_) => "version_unavailable".to_owned(),
+            Err(e) if e.is::<serde_json::Error>() => "update_format".to_owned(),
+            Err(e)
+                if e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_redirect) =>
+            {
+                "update_redirect".to_owned()
+            }
+            Err(e) => {
+                if let Some(failure) = e.downcast_ref::<HttpFailure>() {
+                    format!("update_http_{}", failure.status.as_u16())
+                } else {
+                    public_error(e)
+                        .downcast_ref::<ApiError>()
+                        .and_then(|error| crate::safe_api_code(&error.0))
+                        .unwrap_or_else(|| "network_error".to_owned())
+                }
+            }
+        };
+        info["errorCode"] = json!(code);
+    }
+    info
 }
 
 #[cfg(test)]

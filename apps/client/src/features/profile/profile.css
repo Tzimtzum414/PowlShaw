@@ -982,12 +982,20 @@
   overflow: auto;
 }
 .ps-cloud-nav button[role="tab"] {
+  border: 0;
+  box-shadow: none;
+  text-decoration: none;
+  border-radius: var(--ps-radius-control);
+  background: transparent;
+  color: var(--ink-secondary);
   flex: none;
   justify-content: start;
   padding-inline: 14px;
   font: 500 13.5px/1.45 var(--font-ui);
 }
-.ps-cloud-nav button[aria-selected="true"] {
+.ps-cloud-nav .ps-cloud-tab[aria-selected="true"] {
+  background: var(--bg-sheet);
+  box-shadow: inset 0 0 0 1px var(--border-control);
   font-weight: 600;
   color: var(--ink-primary);
 }
@@ -1093,6 +1101,8 @@
   font: 500 12.5px/1.4 var(--font-ui);
 }
 .profile-archive-block {
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1102,11 +1112,18 @@
 .profile-week-bars {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 8px;
+  gap: 0;
   align-items: end;
   padding-top: 6px;
 }
+.profile-week-col[aria-pressed="true"] {
+  background: var(--bg-whisper);
+  outline: 1px solid var(--border-control);
+  outline-offset: -1px;
+}
 .profile-week-col {
+  min-width: 0;
+  padding-block: 6px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1128,10 +1145,10 @@
   background: var(--border-control);
 }
 .profile-week-fill[data-tier="1"] {
-  background: color-mix(in oklab, var(--accent-vermilion) 42%, var(--bg-whisper));
+  background: var(--border-control);
 }
 .profile-week-fill[data-tier="2"] {
-  background: color-mix(in oklab, var(--accent-vermilion) 70%, var(--bg-whisper));
+  background: var(--ink-secondary);
 }
 .profile-week-fill[data-tier="3"] {
   background: var(--accent-vermilion);
@@ -1143,15 +1160,15 @@
 }
 .profile-heatmap {
   display: grid;
-  grid-template-rows: repeat(7, 12px);
+  grid-template-rows: repeat(7, var(--heat-size, 24px));
   grid-auto-flow: column;
-  grid-auto-columns: 12px;
+  grid-auto-columns: var(--heat-size, 24px);
   gap: 3px;
   width: max-content;
 }
 .profile-heat-cell {
-  width: 12px;
-  height: 12px;
+  width: 100%;
+  height: 100%;
   padding: 0;
   border: 1px solid var(--border-hair);
   border-radius: 2px;
@@ -1160,18 +1177,56 @@
 }
 .profile-heat-cell[data-tier="1"] {
   background: color-mix(in oklab, var(--accent-vermilion) 38%, var(--bg-sheet));
-  border-color: color-mix(in oklab, var(--accent-vermilion) 58%, var(--border-control));
+  border-color: var(--border-control);
 }
 .profile-heat-cell[data-tier="2"] {
   background: color-mix(in oklab, var(--accent-vermilion) 68%, var(--bg-sheet));
-  border-color: var(--accent-vermilion);
+  border-color: var(--accent-vermilion-ink);
 }
 .profile-heat-cell[data-tier="3"] {
   background: var(--accent-vermilion);
   border-color: var(--accent-vermilion-ink);
 }
 .profile-heat-cell[aria-pressed="true"] {
-  border-color: var(--ink-primary);
+  outline: 2px solid var(--ink-primary);
+  outline-offset: -2px;
+}
+.profile-heatmap-scroll {
+  max-width: 100%;
+  overscroll-behavior-inline: contain;
+}
+.profile-rank-row img {
+  flex: none;
+  object-fit: cover;
+  border-radius: 2px;
+}
+.profile-rank-row > span {
+  max-width: 35%;
+  overflow-wrap: anywhere;
+}
+.profile-metrics dd {
+  margin: 0;
+}
+@media (pointer: coarse) {
+  .profile-heatmap {
+    --heat-size: 44px;
+    gap: 0;
+  }
+  .profile-heat-cell {
+    border: 4px solid var(--bg-sheet);
+    box-shadow: inset 0 0 0 1px var(--border-control);
+    border-radius: var(--ps-radius-control);
+  }
+  .profile-week-bars {
+    grid-template-columns: repeat(7, minmax(44px, 1fr));
+    margin-inline: clamp(-16px, (100% - 308px) / 2, 0px);
+    overflow-x: auto;
+  }
+  .profile-period button,
+  .profile-day-detail button {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 .profile-bands {
   display: flex;

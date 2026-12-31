@@ -92,6 +92,13 @@ fn request_error_code(name: &str, error: &anyhow::Error) -> String {
         }
         return "network_error".into();
     }
+    if matches!(
+        name,
+        "translation_list_models" | "translation_delete_profile" | "dictionary_import"
+    ) && let Some(code) = safe_api_code(&error.to_string())
+    {
+        return code;
+    }
     if let Some(code) = ps_api_client::network_error_code(error) {
         return code.into();
     }

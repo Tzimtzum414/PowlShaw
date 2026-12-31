@@ -47,6 +47,7 @@ import type {
   TranslationRequest,
   TranslationSettings,
   TranslationTestResult,
+  TranslationModelsResult,
   BookRemoveDiskResult,
   BookRemoveMode,
   BookRemoveOptions,
@@ -677,6 +678,12 @@ export interface ClientPort {
     clearKey?: boolean,
     keyProviderId?: string,
   ): Promise<TranslationSettings>;
+  listTranslationModels?(
+    providerId: string,
+    draft?: Record<string, unknown>,
+    apiKey?: string,
+  ): Promise<TranslationModelsResult>;
+  deleteTranslationProfile?(providerId: string): Promise<TranslationSettings>;
   testTranslationProvider?(
     providerId: string,
     draft?: Record<string, unknown>,
@@ -4218,10 +4225,18 @@ function createTauriClientAdapter(): ClientPort {
     saveTranslationSettings: (settings, apiKey, clearKey, keyProviderId) =>
       tauriInvoke("translation_save_settings", {
         settings,
-        ...(apiKey !== undefined ? { apiKey } : {}),
+        ...(apiKey?.trim() ? { apiKey: apiKey.trim() } : {}),
         ...(clearKey !== undefined ? { clearKey } : {}),
         ...(keyProviderId !== undefined ? { keyProviderId } : {}),
       }),
+    listTranslationModels: (providerId, draft, apiKey) =>
+      tauriInvoke("translation_list_models", {
+        providerId,
+        ...(draft ? { draft } : {}),
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      }),
+    deleteTranslationProfile: (providerId) =>
+      tauriInvoke("translation_delete_profile", { providerId }),
     testTranslationProvider: (providerId, draft, apiKey) =>
       tauriInvoke("translation_test", {
         providerId,

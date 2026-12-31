@@ -55,22 +55,47 @@ pub(crate) fn stats_archive(
             finished += usize::from(b.is_finished);
             books.insert(b.id.clone(), b);
         }
-        let mut st=p.db.prepare("SELECT coalesce(book_id,''),started_at,ended_at,credited_seconds,read_chars,
- coalesce(utc_offset_min*60000,(unixepoch(started_at/1000,'unixepoch','localtime')-started_at/1000)*1000)
- FROM reading_sessions WHERE (?1 IS NULL OR book_id=?1) AND credited_seconds>0
- AND (local_day IS NULL OR ((?2 IS NULL OR local_day>=?2) AND (?3 IS NULL OR local_day<=?3)))")?;
-        let mut rows = st.query(params![book_id, from_day, to_day])?;
+        // Filter after splitting. A legacy interval can start the day before the range.
+        let mut st = p.db.prepare(
+            "SELECT coalesce(book_id,''),started_at,ended_at,
+            credited_seconds,coalesce(read_chars,0),utc_offset_min
+            FROM reading_sessions WHERE (?1 IS NULL OR book_id=?1) AND credited_seconds>0",
+        )?;
+        let mut local =
+            p.db.prepare("SELECT (unixepoch(?1,'unixepoch','localtime')-?1)*1000")?;
+        let mut rows = st.query(params![book_id])?;
         while let Some(row) = rows.next()? {
             let book: String = row.get(0)?;
-            let offset: i64 = row.get(5)?;
-            let start = row.get::<_, i64>(1)? + offset;
-            let end = (row.get::<_, i64>(2)? + offset).max(start + 1);
-            let seconds: u64 = row.get(3)?;
-            let chars: u64 = row.get(4)?;
+            let start: i64 = row.get(1)?;
+            if !(0..=253402127999999).contains(&start) {
+                continue;
+            }
+            let seconds = row.get::<_, u64>(3)?.min(86400);
+            let chars = row.get::<_, i64>(4)?.clamp(0, u32::MAX as i64) as u64;
+            let recorded = row
+                .get::<_, Option<i64>>(5)?
+                .filter(|v| (-840..=840).contains(v));
+            // Never traverse more than one day, even for a corrupt end timestamp.
+            let span = row.get::<_, i64>(2)?.saturating_sub(start);
+            // A valid final segment may carry a fractional second from the previous day.
+            let duration = if span > 0 {
+                span.min(86_400_000)
+            } else {
+                seconds as i64 * 1000
+            };
+            let end = start + duration;
             let mut t = start;
             while t < end {
-                let next = end.min((t.div_euclid(3600000) + 1) * 3600000);
-                let day = time::OffsetDateTime::from_unix_timestamp(t.div_euclid(1000))?
+                // Re-evaluate legacy offsets at hour boundaries across DST transitions.
+                let offset = match recorded {
+                    Some(minutes) => minutes * 60_000,
+                    None => local
+                        .query_row([t / 1000], |r| r.get::<_, Option<i64>>(0))?
+                        .unwrap_or(0),
+                };
+                let wall = t + offset;
+                let next = end.min(t + 3_600_000 - wall.rem_euclid(3_600_000));
+                let day = time::OffsetDateTime::from_unix_timestamp(wall.div_euclid(1000))?
                     .date()
                     .to_string();
                 if from_day.is_none_or(|d| day.as_str() >= d)
@@ -85,7 +110,7 @@ pub(crate) fn stats_archive(
                     let total = totals.entry(book.clone()).or_default();
                     total.chars += portion(chars);
                     if credit > 0 {
-                        hourly[t.div_euclid(3600000).rem_euclid(24) as usize] += credit;
+                        hourly[wall.div_euclid(3600000).rem_euclid(24) as usize] += credit;
                         total.seconds += credit;
                         total.days.insert(day.clone());
                         *days
@@ -108,11 +133,16 @@ pub(crate) fn stats_archive(
     let mut today_seconds = 0;
     let day_fmt = time::macros::format_description!("[year]-[month]-[day]");
     let julian = |s: &str| -> Result<i32> { Ok(time::Date::parse(s, day_fmt)?.to_julian_day()) };
+    let last = julian(to_day.unwrap_or(&today))?;
+    let mut current_streak = 0;
     for (day, by_book) in &days {
         let n = julian(day)?;
         streak = if prev == Some(n - 1) { streak + 1 } else { 1 };
         longest = longest.max(streak);
         prev = Some(n);
+        if n == last || n == last - 1 {
+            current_streak = streak;
+        }
         let seconds = by_book.values().sum::<u64>();
         if *day == today {
             today_seconds = seconds;
@@ -121,10 +151,6 @@ pub(crate) fn stats_archive(
         *years.entry(day[..4].into()).or_default() += seconds;
         daily.push(json!({"date":day,"seconds":seconds,"minutes":seconds/60,"booksRead":by_book.keys().collect::<Vec<_>>(),"bookSeconds":by_book}));
     }
-    let last = julian(to_day.unwrap_or(&today))?;
-    if prev.is_some_and(|d| d < last - 1) {
-        streak = 0;
-    }
     let stats = totals
         .iter()
         .filter_map(|(id, t)| {
@@ -132,14 +158,14 @@ pub(crate) fn stats_archive(
             Some(json!({
                 "bookId":id, "title":b.title, "author":b.author,
                 "totalSeconds":t.seconds, "activeDays":t.days.len(), "readChars":t.chars,
-                "charsPerMinute":t.chars as f64*60.0/t.seconds.max(1) as f64,
+                "charsPerMinute":(t.chars>0 && t.seconds>0).then_some(t.chars as f64*60.0/t.seconds.max(1) as f64),
                 "isFinished":b.is_finished, "completedAt":b.completed_at, "coverUrl":b.cover_url
             }))
         })
         .collect::<Vec<_>>();
     let total = hourly.iter().sum::<u64>() + remote;
     Ok(
-        json!({"totalSeconds":total,"totalMinutes":total/60,"todaySeconds":today_seconds,"monthSeconds":months.get(&today[..7]).copied().unwrap_or(0),"yearSeconds":years.get(&today[..4]).copied().unwrap_or(0),"months":months,"years":years,"days":daily,"activeDays":days.len(),"monthActiveDays":days.keys().filter(|k|k.starts_with(&today[..7])).count(),"finishedCount":finished,"notesCount":notes,"hourlyDistribution":hourly,"streakDays":streak,"longestStreakDays":longest,"bookStats":stats,"undatedRemoteSeconds":remote}),
+        json!({"totalSeconds":total,"totalMinutes":total/60,"todaySeconds":today_seconds,"monthSeconds":months.get(&today[..7]).copied().unwrap_or(0),"yearSeconds":years.get(&today[..4]).copied().unwrap_or(0),"months":months,"years":years,"days":daily,"activeDays":days.len(),"monthActiveDays":days.keys().filter(|k|k.starts_with(&today[..7])).count(),"finishedCount":finished,"notesCount":notes,"hourlyDistribution":hourly,"streakDays":current_streak,"longestStreakDays":longest,"bookStats":stats,"undatedRemoteSeconds":remote}),
     )
 }
 
@@ -193,5 +219,43 @@ fn archive_and_cache_maintenance_preserve_subminute_history() -> Result<()> {
             .db
             .query_row("SELECT note='keep' FROM marks", [], |r| r.get::<_, bool>(0))?
     );
+    Ok(())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn legacy_local_time_and_extreme_session_ranges() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut c = super::test_client(root.path())?;
+    let path = root.path().join("legacy.txt");
+    std::fs::write(&path, "旧版阅读记录")?;
+    let book = ps_importer::import(&mut c.personal, &path, ps_importer::Mode::Copy)?;
+    let db = &c.personal.db;
+    let noon: i64 = db.query_row(
+        "SELECT unixepoch('now','localtime','start of day','+12 hours','utc')*1000",
+        [],
+        |r| r.get(0),
+    )?;
+    db.execute("INSERT INTO reading_sessions(id,book_id,started_at,ended_at,active_spans_json,credited_seconds,sync_state)
+        VALUES('a',?1,?2,?2+9000,'[]',9,'pending'),('b',?1,?2,?2-1,'[]',1,'pending')",params![book,noon])?;
+    let stats = stats_archive(&c, None, None, None)?;
+    for field in [
+        "todaySeconds",
+        "monthSeconds",
+        "yearSeconds",
+        "totalSeconds",
+    ] {
+        assert_eq!(stats[field], 10);
+    }
+    assert_eq!(stats["hourlyDistribution"][12], 10);
+    assert_eq!(stats["streakDays"], 1);
+    assert!(stats["bookStats"][0]["charsPerMinute"].is_null());
+    db.execute(
+        "UPDATE reading_sessions SET ended_at=? WHERE id='a'",
+        [i64::MAX],
+    )?;
+    let stats = stats_archive(&c, None, None, None)?;
+    assert_eq!(stats["totalSeconds"], 10);
+    assert!(stats["activeDays"].as_u64().unwrap() <= 2);
     Ok(())
 }

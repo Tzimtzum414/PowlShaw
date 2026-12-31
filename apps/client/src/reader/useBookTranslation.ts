@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { getClientPort } from "@/ports/client-port";
 import type {
+  JobSnapshot,
   ReaderChapter,
   ShelfBook,
   TranslationDisplayMode,
@@ -50,36 +51,49 @@ function saveBookTranslationPrefs(bookKey: string, prefs: BookTranslationPrefs) 
   }
 }
 
-function coReadingAckKey(
-  book: ShelfBook,
-  provider: TranslationProviderProfile | undefined,
-): string | null {
-  if (!provider) return null;
-  const scope = book.coReadingScope ?? "personal";
-  return `${COREADING_ACK_PREFIX}${scope}:${provider.id}:${provider.baseUrl.trim()}`;
+export interface TranslationSheetControls {
+  reloadSettings: () => Promise<void>;
+  clearBookCache: () => Promise<void>;
+  providerModel: string | null;
+  progress: { total: number; done: number; failed: number; error: string | null };
 }
+export type TranslationModeHandler = ((mode: TranslationDisplayMode) => void) & {
+  controls?: TranslationSheetControls;
+};
 
-function hasCoReadingAck(
-  book: ShelfBook,
-  provider: TranslationProviderProfile | undefined,
-): boolean {
-  const key = coReadingAckKey(book, provider);
-  if (!key) return false;
+function diagnostic(code: unknown): string {
+  const messages: Record<string, string> = {
+    authentication_failed: "密钥无效，请检查翻译配置。",
+    network_or_proxy_error: "连接失败，请检查网络和代理设置。",
+    model_not_found: "找不到模型，请检查模型名称。",
+    rate_limited: "请求过多，请稍后重试。",
+    timeout: "翻译超时，请稍后重试。",
+    invalid_endpoint: "请检查接口地址和内网访问设置。",
+    book_taken_down: "该书已下架，无法翻译。",
+    paragraph_too_long: "段落过长，请选取较短的文字。",
+    cancelled: "翻译已取消。",
+  };
+  return messages[String(code)] ?? "翻译失败，请检查接口配置。";
+}
+function configured(profile: TranslationProviderProfile) {
+  if (profile.hasApiKey || profile.allowLocal) return true;
   try {
-    return localStorage.getItem(key) === "1";
+    return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(profile.baseUrl).hostname);
   } catch {
     return false;
   }
 }
-
-function saveCoReadingAck(book: ShelfBook, provider: TranslationProviderProfile | undefined) {
-  const key = coReadingAckKey(book, provider);
-  if (!key) return;
+function authorized(key: string | null) {
   try {
-    localStorage.setItem(key, "1");
+    return !!key && localStorage.getItem(key) === "1";
   } catch {
-    // Ignore storage failures.
+    return false;
   }
+}
+let sequence = 0;
+function nextGeneration() {
+  sequence = Math.max(sequence + 1, Date.now() * 100);
+  return sequence;
 }
 
 export function useBookTranslation(
@@ -88,7 +102,8 @@ export function useBookTranslation(
   onNotify: (message: string) => void,
 ) {
   const port = getClientPort();
-  const bookScopeKey = `${book.coReadingScope ?? "personal"}:${book.id}`;
+  const { id: bookId, origin, coReadingScope, coReadingTakenDown } = book;
+  const bookScopeKey = `${coReadingScope ?? "personal"}:${bookId}`;
   const [settings, setSettings] = useState<TranslationSettings | null>(null);
   const [prefs, setPrefs] = useState<BookTranslationPrefs>(() =>
     loadBookTranslationPrefs(bookScopeKey),
@@ -101,8 +116,13 @@ export function useBookTranslation(
     null,
   );
 
-  const generationRef = useRef(Date.now() * 100);
-  const activeJobsRef = useRef(new Set<string>());
+  const [selection, setSelection] = useState<ParagraphTranslationState | null>(null);
+  const [ack, setAck] = useState<string | null>(null);
+  const [prefScope, setPrefScope] = useState(bookScopeKey);
+  const generationRef = useRef(0);
+  const selectionGen = useRef(0);
+  const jobs = useRef(new Map<string, { indices: readonly number[]; selection: boolean }>());
+  const settingsVersion = useRef(0);
   const requestedSetRef = useRef(new Set<number>());
   const streamBuffersRef = useRef(new Map<number, string>());
   const pendingUpdatesRef = useRef(new Map<number, ParagraphTranslationState>());
@@ -111,29 +131,47 @@ export function useBookTranslation(
   const hadTranslationsRef = useRef(false);
 
   useEffect(() => {
+    setPrefScope(bookScopeKey);
     setPrefs(loadBookTranslationPrefs(bookScopeKey));
   }, [bookScopeKey]);
 
-  useEffect(() => {
+  const reloadSettings = useCallback(async () => {
     if (!port.getTranslationSettings) return;
-    let active = true;
-    void port
-      .getTranslationSettings()
-      .then((loaded) => {
-        if (active) setSettings(loaded);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+    const version = ++settingsVersion.current;
+    try {
+      const loaded = await port.getTranslationSettings();
+      if (settingsVersion.current === version)
+        setSettings((old) => (JSON.stringify(old) === JSON.stringify(loaded) ? old : loaded));
+    } catch {
+      if (settingsVersion.current === version) setSettings(null);
+    }
   }, [port]);
-
+  useEffect(() => {
+    void reloadSettings();
+    return () => {
+      settingsVersion.current++;
+    };
+  }, [reloadSettings]);
   const activeProvider = settings?.providers.find(
-    (p) => p.id === settings.activeProviderId && p.hasApiKey,
+    (p) => p.id === settings.activeProviderId && configured(p),
   );
-  const isConfigured = Boolean(activeProvider);
+  const isConfigured = !!activeProvider;
   const targetLang = prefs.targetLang || settings?.targetLang || "zh-CN";
-  const coReadingAuthorized = book.origin !== "coreading" || hasCoReadingAck(book, activeProvider);
+  const ackKey = activeProvider
+    ? COREADING_ACK_PREFIX +
+      (coReadingScope ?? "personal") +
+      ":" +
+      activeProvider.id +
+      ":" +
+      activeProvider.baseUrl.trim()
+    : null;
+  const coReadingAuthorized =
+    origin !== "coreading" || (!!ackKey && (ack === ackKey || authorized(ackKey)));
+  const profileKey = JSON.stringify(activeProvider);
+  const byIndex = useMemo(
+    () => new Map(chapter.paragraphs.map((p) => [p.index, p])),
+    [chapter.paragraphs],
+  );
 
   const scheduleLayoutVersionBump = useCallback(() => {
     if (layoutTimerRef.current !== null) window.clearTimeout(layoutTimerRef.current);
@@ -169,7 +207,8 @@ export function useBookTranslation(
   }, [scheduleLayoutVersionBump]);
 
   const cancelAllJobs = useCallback(() => {
-    generationRef.current += 1;
+    generationRef.current = nextGeneration();
+    selectionGen.current = nextGeneration();
     requestedSetRef.current.clear();
     streamBuffersRef.current.clear();
     pendingUpdatesRef.current.clear();
@@ -181,62 +220,75 @@ export function useBookTranslation(
       window.clearTimeout(layoutTimerRef.current);
       layoutTimerRef.current = null;
     }
-    const jobs = Array.from(activeJobsRef.current);
-    activeJobsRef.current.clear();
+    const ids = Array.from(jobs.current.keys());
+    jobs.current.clear();
     if (port.cancelJob) {
-      for (const jobId of jobs) {
+      for (const jobId of ids) {
         void port.cancelJob(jobId).catch(() => {});
       }
     }
   }, [port]);
 
-  useEffect(() => {
-    if (!port.onJobProgress) return;
-    return port.onJobProgress((snap) => {
-      if (!activeJobsRef.current.has(snap.jobId)) return;
-      if (snap.state === "done" || snap.state === "failed" || snap.state === "cancelled") {
-        activeJobsRef.current.delete(snap.jobId);
-        if (snap.state === "failed" || snap.state === "cancelled") {
-          setTranslations((prev) => {
-            let changed = false;
-            const next = new Map(prev);
-            for (const [idx, cur] of prev) {
-              if (cur.loading) {
-                requestedSetRef.current.delete(idx);
-                streamBuffersRef.current.delete(idx);
-                next.set(idx, {
-                  text: cur.text,
-                  loading: false,
-                  error: snap.state === "failed" ? (snap.errorCode ?? "翻译请求失败") : null,
-                });
-                changed = true;
-              }
-            }
-            return changed ? next : prev;
-          });
-        }
+  const finishJob = useCallback((snap: JobSnapshot | null) => {
+    if (!snap || !["done", "failed", "cancelled"].includes(snap.state)) return;
+    const batch = jobs.current.get(snap.jobId);
+    if (!batch) return;
+    jobs.current.delete(snap.jobId);
+    if (snap.state === "done") return;
+    const error = diagnostic(snap.errorCode ?? snap.state);
+    if (batch.selection) {
+      setSelection((cur) => (cur?.loading ? { text: "", loading: false, error } : cur));
+      return;
+    }
+    const unfinished = batch.indices.filter(
+      (idx) => pendingUpdatesRef.current.get(idx)?.loading !== false,
+    );
+    for (const idx of unfinished) {
+      streamBuffersRef.current.delete(idx);
+      pendingUpdatesRef.current.delete(idx);
+    }
+    setTranslations((prev) => {
+      const next = new Map(prev);
+      for (const idx of unfinished) {
+        if (prev.get(idx)?.loading) next.set(idx, { text: "", loading: false, error });
       }
+      return next;
     });
-  }, [port]);
+  }, []);
+  useEffect(() => port.onJobProgress?.(finishJob), [port, finishJob]);
+  const track = useCallback(
+    (jobId: string, indices: readonly number[], isSelection = false) => {
+      jobs.current.set(jobId, { indices, selection: isSelection });
+      // Cached jobs may finish before their IPC response arrives.
+      void port
+        .getJobStatus?.(jobId)
+        .then(finishJob)
+        .catch(() => {});
+    },
+    [port, finishJob],
+  );
 
   useEffect(() => {
     if (!port.onTranslationDelta) return;
     return port.onTranslationDelta((event) => {
-      if (
-        event.bookId !== book.id ||
-        event.chapterKey !== chapter.key ||
-        event.generation !== generationRef.current
-      ) {
+      if (event.bookId !== bookId || event.chapterKey !== chapter.key) return;
+      if (event.mode === "selection") {
+        if (event.generation !== selectionGen.current) return;
+        setSelection((prev) => ({
+          text: event.done ? event.text : (prev?.text ?? "") + event.text,
+          loading: !event.done,
+          error: event.error ? diagnostic(event.error) : null,
+        }));
         return;
       }
+      if (event.generation !== generationRef.current) return;
       const prev = pendingUpdatesRef.current.get(event.paragraphIndex);
       if (event.error) {
-        requestedSetRef.current.delete(event.paragraphIndex);
         streamBuffersRef.current.delete(event.paragraphIndex);
         pendingUpdatesRef.current.set(event.paragraphIndex, {
           text: prev?.text ?? "",
           loading: false,
-          error: event.error,
+          error: diagnostic(event.error),
         });
       } else {
         const nextText = event.done
@@ -257,11 +309,11 @@ export function useBookTranslation(
         flushTimerRef.current = window.setTimeout(flushPendingUpdates, 80);
       }
     });
-  }, [book.id, chapter.key, flushPendingUpdates, port]);
+  }, [bookId, chapter.key, flushPendingUpdates, port]);
 
   const requestParagraphs = useCallback(
     async (paragraphIndices: readonly number[], mode: "visible" | "retry" = "visible") => {
-      if (book.coReadingTakenDown) {
+      if (coReadingTakenDown) {
         onNotify("该书已下架，无法翻译");
         return;
       }
@@ -269,12 +321,12 @@ export function useBookTranslation(
         if (mode === "retry") onNotify("请先在「设置 → 沉浸式翻译接口」配置接口密钥");
         return;
       }
-      if (book.origin === "coreading" && !hasCoReadingAck(book, activeProvider)) {
+      if (origin === "coreading" && !coReadingAuthorized) {
         return;
       }
       const indices = paragraphIndices.filter((idx) => {
         if (mode !== "retry" && requestedSetRef.current.has(idx)) return false;
-        const para = chapter.paragraphs.find((p) => p.index === idx);
+        const para = byIndex.get(idx);
         return Boolean(para && para.text.trim() && !para.hasHeimu);
       });
       if (indices.length === 0) return;
@@ -297,36 +349,48 @@ export function useBookTranslation(
 
       try {
         const ref = await port.startTranslation({
-          bookId: book.id,
+          bookId: bookId,
           chapterKey: chapter.key,
           providerId: activeProvider.id,
           targetLang,
           mode,
           paragraphs: indices,
+          texts: indices.map((i) => byIndex.get(i)!.text),
           generation: gen,
         });
         if (generationRef.current === gen) {
-          activeJobsRef.current.add(ref.jobId);
+          track(ref.jobId, indices);
         } else if (port.cancelJob) {
           // Stale job started before chapter/mode switched -> cancel immediately.
           void port.cancelJob(ref.jobId).catch(() => {});
         }
-      } catch {
+      } catch (error) {
         if (generationRef.current !== gen) return;
-        for (const idx of indices) requestedSetRef.current.delete(idx);
         setTranslations((prev) => {
           const next = new Map(prev);
           for (const idx of indices) {
             const cur = prev.get(idx);
             if (cur?.loading) {
-              next.set(idx, { text: cur.text, loading: false, error: "翻译请求失败" });
+              next.set(idx, { text: cur.text, loading: false, error: diagnostic(error) });
             }
           }
           return next;
         });
       }
     },
-    [activeProvider, book, chapter.key, chapter.paragraphs, onNotify, port, targetLang],
+    [
+      activeProvider,
+      bookId,
+      origin,
+      coReadingTakenDown,
+      coReadingAuthorized,
+      chapter.key,
+      byIndex,
+      onNotify,
+      port,
+      targetLang,
+      track,
+    ],
   );
 
   /**
@@ -337,9 +401,10 @@ export function useBookTranslation(
   const ensureAroundParagraph = useCallback(
     (anchorParagraphIndex: number) => {
       if (
+        prefScope !== bookScopeKey ||
         prefs.mode === "off" ||
         !activeProvider ||
-        book.coReadingTakenDown ||
+        coReadingTakenDown ||
         !coReadingAuthorized
       ) {
         return;
@@ -356,7 +421,9 @@ export function useBookTranslation(
     },
     [
       activeProvider,
-      book.coReadingTakenDown,
+      prefScope,
+      bookScopeKey,
+      coReadingTakenDown,
       chapter.paragraphs,
       coReadingAuthorized,
       prefs.mode,
@@ -364,67 +431,179 @@ export function useBookTranslation(
     ],
   );
 
-  // Reset only when chapter, targetLang, activeProvider, or mode changes.
-  useEffect(() => {
-    cancelAllJobs();
-    if (hadTranslationsRef.current) {
-      hadTranslationsRef.current = false;
-      setTranslations(new Map());
-      setTranslationVersion((v) => v + 1);
-    }
-    if (prefs.mode === "off" || !activeProvider || book.coReadingTakenDown) return;
-    if (book.origin === "coreading" && !hasCoReadingAck(book, activeProvider)) {
-      // Provider or account changed since prior consent -> pause & ask fresh consent.
-      setNeedsCoReadingConfirm(prefs.mode);
-      return;
-    }
-    const initialIndices = chapter.paragraphs
-      .filter((p) => p.text.trim().length > 0 && !p.hasHeimu)
+  const beginChapter = useEffectEvent(() => {
+    const ids = chapter.paragraphs
+      .filter((p) => p.text.trim() && !p.hasHeimu)
       .slice(0, INITIAL_WINDOW)
       .map((p) => p.index);
-    if (initialIndices.length > 0) {
-      void requestParagraphs(initialIndices, "visible");
+    void requestParagraphs(ids);
+  });
+  useEffect(() => {
+    cancelAllJobs();
+    setSelection(null);
+    setTranslations(new Map());
+    setNeedsCoReadingConfirm(null);
+    if (hadTranslationsRef.current) {
+      hadTranslationsRef.current = false;
+      setTranslationVersion((v) => v + 1);
+    }
+    if (prefScope === bookScopeKey && prefs.mode !== "off" && isConfigured && !coReadingTakenDown) {
+      if (!coReadingAuthorized) setNeedsCoReadingConfirm(prefs.mode);
+      else beginChapter();
     }
     return cancelAllJobs;
   }, [
-    activeProvider,
-    book,
-    cancelAllJobs,
+    bookScopeKey,
+    prefScope,
+    origin,
+    coReadingTakenDown,
     chapter.key,
-    chapter.paragraphs,
+    profileKey,
+    isConfigured,
     prefs.mode,
-    requestParagraphs,
+    coReadingAuthorized,
     targetLang,
+    cancelAllJobs,
   ]);
 
   const applyMode = useCallback(
-    (nextMode: TranslationDisplayMode) => {
-      if (
-        nextMode !== "off" &&
-        book.origin === "coreading" &&
-        !hasCoReadingAck(book, activeProvider)
-      ) {
-        setNeedsCoReadingConfirm(nextMode);
+    (mode: TranslationDisplayMode) => {
+      if (mode !== "off" && !isConfigured) {
+        onNotify("请先配置翻译接口。");
         return;
       }
-      const next: BookTranslationPrefs = { ...prefs, mode: nextMode };
+      if (mode !== "off" && !coReadingAuthorized) {
+        setNeedsCoReadingConfirm(mode);
+        return;
+      }
+      const next = { ...prefs, mode };
       setPrefs(next);
       saveBookTranslationPrefs(bookScopeKey, next);
     },
-    [activeProvider, book, bookScopeKey, prefs],
+    [bookScopeKey, coReadingAuthorized, isConfigured, onNotify, prefs],
   );
 
   const confirmCoReadingTranslation = useCallback(() => {
-    saveCoReadingAck(book, activeProvider);
-    const pendingMode = needsCoReadingConfirm;
+    if (!ackKey) return;
+    try {
+      localStorage.setItem(ackKey, "1");
+    } catch {
+      /* Session-only consent. */
+    }
+    setAck(ackKey);
+    const mode = needsCoReadingConfirm;
     setNeedsCoReadingConfirm(null);
-    if (pendingMode) {
-      const next: BookTranslationPrefs = { ...prefs, mode: pendingMode };
+    if (mode) {
+      const next = { ...prefs, mode };
       setPrefs(next);
       saveBookTranslationPrefs(bookScopeKey, next);
     }
-  }, [activeProvider, book, bookScopeKey, needsCoReadingConfirm, prefs]);
+  }, [ackKey, needsCoReadingConfirm, prefs, bookScopeKey]);
 
+  const translateSelection = useCallback(
+    async (paragraphIndex: number, startUtf16: number, endUtf16: number, selectedText: string) => {
+      if (!activeProvider || !port.startTranslation) {
+        onNotify("请先配置翻译接口。");
+        return;
+      }
+      if (coReadingTakenDown) {
+        onNotify("该书已下架，无法翻译。");
+        return;
+      }
+      if (!coReadingAuthorized) {
+        setNeedsCoReadingConfirm(prefs.mode);
+        onNotify("确认后请重新选择要翻译的文字。");
+        return;
+      }
+      const p = byIndex.get(paragraphIndex);
+      if (
+        !p ||
+        p.hasHeimu ||
+        startUtf16 < 0 ||
+        endUtf16 > p.text.length ||
+        !selectedText.trim() ||
+        p.text.slice(startUtf16, endUtf16) !== selectedText
+      ) {
+        onNotify("请在同一段内重新选择文字。");
+        return;
+      }
+      const generation = nextGeneration();
+      for (const [jobId, batch] of jobs.current) {
+        if (batch.selection) {
+          jobs.current.delete(jobId);
+          void port.cancelJob?.(jobId).catch(() => {});
+        }
+      }
+      selectionGen.current = generation;
+      setSelection({ text: "", loading: true });
+      try {
+        const ref = await port.startTranslation({
+          mode: "selection",
+          bookId,
+          chapterKey: chapter.key,
+          providerId: activeProvider.id,
+          targetLang,
+          generation,
+          selection: { paragraphIndex, startUtf16, endUtf16 },
+          texts: [selectedText],
+        });
+        if (selectionGen.current === generation) track(ref.jobId, [paragraphIndex], true);
+        else void port.cancelJob?.(ref.jobId).catch(() => {});
+      } catch (e) {
+        if (selectionGen.current === generation) setSelection({ text: "", error: diagnostic(e) });
+      }
+    },
+    [
+      activeProvider,
+      port,
+      onNotify,
+      coReadingTakenDown,
+      coReadingAuthorized,
+      prefs.mode,
+      byIndex,
+      bookId,
+      chapter.key,
+      targetLang,
+      track,
+    ],
+  );
+  const clearBookCache = useCallback(async () => {
+    if (!port.clearTranslationCache) return;
+    cancelAllJobs();
+    setSelection(null);
+    setTranslations(new Map());
+    setTranslationVersion((v) => v + 1);
+    const next: BookTranslationPrefs = { ...prefs, mode: "off" };
+    setPrefs(next);
+    saveBookTranslationPrefs(bookScopeKey, next);
+    try {
+      const result = await port.clearTranslationCache(bookId);
+      onNotify("已清理本书 " + result.removed + " 条译文。");
+    } catch {
+      onNotify("未能清理本书译文，请重试。");
+    }
+  }, [port, bookId, bookScopeKey, prefs, onNotify, cancelAllJobs]);
+  const progress = useMemo(() => {
+    const summary = { total: translations.size, done: 0, failed: 0, error: null as string | null };
+    for (const value of translations.values()) {
+      if (value.error) {
+        summary.failed++;
+        summary.error ??= value.error;
+      } else if (!value.loading) summary.done++;
+    }
+    return summary;
+  }, [translations]);
+  // Keep the existing reader call site usable until it passes controls explicitly.
+  const controls: TranslationSheetControls = {
+    reloadSettings,
+    clearBookCache,
+    providerModel: activeProvider?.model ?? null,
+    progress,
+  };
+  const setMode: TranslationModeHandler = Object.assign(
+    (mode: TranslationDisplayMode) => applyMode(mode),
+    { controls },
+  );
   const setTargetLang = useCallback(
     (lang: string) => {
       const next: BookTranslationPrefs = { ...prefs, targetLang: lang };
@@ -442,7 +621,10 @@ export function useBookTranslation(
   );
 
   return {
-    mode: coReadingAuthorized ? prefs.mode : ("off" as TranslationDisplayMode),
+    mode:
+      coReadingAuthorized && isConfigured && !coReadingTakenDown
+        ? prefs.mode
+        : ("off" as TranslationDisplayMode),
     targetLang,
     isConfigured,
     providerName: activeProvider?.name ?? null,
@@ -460,7 +642,13 @@ export function useBookTranslation(
       }
     },
     confirmCoReadingTranslation,
-    setMode: applyMode,
+    setMode,
+    controls,
+    translateSelection,
+    selection,
+    reloadSettings,
+    clearBookCache,
+    progress,
     setTargetLang,
     retryParagraph,
   };

@@ -468,12 +468,109 @@ pub(super) fn text_nodes<'a, 'input>(
     })
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Import {
-    Pages,
-    Epub,
-    NotesOnly,
-    StylesOnly,
+mod upgrade;
+pub use upgrade::{upgrade_epub, upgrade_epub_prioritized};
+
+#[derive(Default)]
+struct Chapter {
+    key: String,
+    title: String,
+    html: String,
+    lines: Vec<String>,
+    comic: bool,
+    size: Option<(u32, u32)>,
+    images: Vec<(usize, String, Option<images::Raster>)>,
+    slots: Vec<(ps_reader_host::ImageSlot, &'static str, String)>,
+    presentation: Option<String>,
+    notes: Vec<epub_notes::Resolved>,
+}
+impl Chapter {
+    fn page(key: &str, title: &str) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            comic: true,
+            ..Default::default()
+        }
+    }
+    fn bind(&self, sink: &Sink, spine: &str) -> Result<()> {
+        let db = sink.db;
+        if let Some((width, height)) = self.size {
+            db.execute(
+                "UPDATE spine_items SET width=?,height=? WHERE id=?",
+                params![width, height, spine],
+            )?;
+        }
+        db.execute("DELETE FROM spine_image_slots WHERE spine_id=?", [spine])?;
+        db.execute("DELETE FROM spine_images WHERE spine_id=?", [spine])?;
+        for (index, name, r) in &self.images {
+            let r = r.as_ref();
+            db.prepare_cached("INSERT INTO spine_images(spine_id,ordinal,href,width,height,mime,digest) VALUES(?,?,?,?,?,?,?)")?
+              .execute(params![spine,index,name,r.map(|r|r.width),r.map(|r|r.height),r.map(|r|&r.mime),r.map(|r|&r.digest)])?;
+        }
+        for (slot, kind, alt) in &self.slots {
+            db.prepare_cached("INSERT INTO spine_image_slots(spine_id,occurrence,image_ordinal,paragraph_index,offset_utf16,kind,alt)
+                SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM spine_images WHERE spine_id=?1 AND ordinal=?3)")?
+              .execute(params![spine,slot.occurrence,slot.image,slot.paragraph,slot.offset_utf16,kind,alt])?;
+        }
+        self.save_notes(sink, spine)
+    }
+    fn save_notes(&self, sink: &Sink, spine: &str) -> Result<()> {
+        sink.db
+            .execute("DELETE FROM epub_notes WHERE spine_id=?", [spine])?;
+        for note in &self.notes {
+            note.insert(sink)?;
+        }
+        Ok(())
+    }
+    fn style(&self, db: &Connection, spine: &str) -> Result<()> {
+        if let Some(data) = &self.presentation {
+            // Namespacing the cache key prevents a new manifest from binding
+            // stale style ids, without deleting the whole book under one lock.
+            db.execute(
+                "INSERT OR REPLACE INTO publisher_chapters
+                 SELECT id,'inline2:'||content_digest,?2 FROM spine_items WHERE id=?1",
+                params![spine, data],
+            )?;
+        }
+        Ok(())
+    }
+}
+pub(super) struct Prepared {
+    meta: Meta,
+    chapters: Vec<Chapter>,
+    presentation: publisher_layout::Presentation,
+}
+impl Prepared {
+    pub(super) fn insert(self, sink: &mut Sink) -> Result<Meta> {
+        for chapter in self.chapters {
+            let spine = format!("{}-{}", sink.id, sink.n);
+            sink.insert_clean(
+                &chapter.key,
+                &chapter.title,
+                &chapter.html,
+                &chapter.lines,
+                chapter.comic,
+            )?;
+            chapter.bind(sink, &spine)?;
+            chapter.style(sink.db, &spine)?;
+        }
+        self.presentation.save(sink)?;
+        Ok(self.meta)
+    }
+    pub(super) fn refresh_notes(&self, sink: &Sink) -> Result<()> {
+        for ch in &self.chapters {
+            if let Some(note) = ch.notes.first() {
+                let spine: String = sink.db.query_row(
+                    "SELECT id FROM spine_items WHERE book_id=? AND ordinal=? AND href=?",
+                    params![sink.id, note.chapter, ch.key],
+                    |r| r.get(0),
+                )?;
+                ch.save_notes(sink, &spine)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn checked_names(z: &mut ZipArchive<&mut File>) -> Result<Vec<String>> {
@@ -544,11 +641,11 @@ fn package_paths<'a>(
     paths
 }
 
-pub(super) fn parse(file: &mut File, sink: &mut Sink, mode: Import) -> Result<Meta> {
+pub(super) fn pages(file: &mut File, sink: &mut Sink) -> Result<Meta> {
     let mut z = ZipArchive::new(file).context("import_corrupt_archive")?;
     let mut names = checked_names(&mut z)?;
     let mut meta = Meta::default();
-    if mode == Import::Pages {
+    {
         names.retain(|n| visible(n) && raster(n));
         names.sort_by(|a, b| natord::compare_ignore_case(strip_prefix(a), strip_prefix(b)));
         // Decode the first page for the cover. For later pages only check
@@ -575,8 +672,14 @@ pub(super) fn parse(file: &mut File, sink: &mut Sink, mode: Import) -> Result<Me
             )?;
         }
         ensure!(sink.n > 0, "import_no_readable_content (no readable pages)");
-        return Ok(meta);
+        Ok(meta)
     }
+}
+
+pub(super) fn prepare(file: &mut File, cover: bool, existing: Option<&Sink>) -> Result<Prepared> {
+    file.rewind()?;
+    let mut z = ZipArchive::new(file).context("import_corrupt_archive")?;
+    let names = checked_names(&mut z)?;
     let entries = Entries::new(names.iter().map(String::as_str))?;
     for opf in package_paths(&mut z, &entries, &names) {
         let Ok(bytes) = read(&mut z, opf) else {
@@ -587,7 +690,7 @@ pub(super) fn parse(file: &mut File, sink: &mut Sink, mode: Import) -> Result<Me
             continue;
         };
         if doc.root_element().has_tag_name("package")
-            && let Some(meta) = parse_package(&mut z, sink, mode, &names, &entries, opf, &doc)?
+            && let Some(meta) = parse_package(&mut z, cover, existing, &names, &entries, opf, &doc)?
         {
             return Ok(meta);
         }
@@ -597,13 +700,14 @@ pub(super) fn parse(file: &mut File, sink: &mut Sink, mode: Import) -> Result<Me
 
 fn parse_package<'a>(
     z: &mut ZipArchive<&mut File>,
-    sink: &mut Sink,
-    mode: Import,
+    cover: bool,
+    existing: Option<&Sink>,
     names: &'a [String],
     entries: &Entries<'a>,
     opf: &'a str,
     doc: &Document,
-) -> Result<Option<Meta>> {
+) -> Result<Option<Prepared>> {
+    let mut chapters = Vec::new();
     let mut meta = Meta::default();
     let mut rasters = Rasters::from_manifest(doc, entries, opf);
     let mut items = HashMap::new();
@@ -735,13 +839,13 @@ fn parse_package<'a>(
     let mut titles: HashSet<String> = HashSet::new();
     let mut notes = epub_notes::Notes::default();
     let mut publisher = publisher_layout::Publisher::new(doc, opf, entries);
-    let repair = mode == Import::StylesOnly;
+    let mut ordinals = Vec::new();
     let mut has_styles = false;
     let mut incomplete = false;
     // Only open the auxiliary spine if the main spine yielded no usable
     // chapters. Notes-only repair follows the stored layout from either pass.
     for auxiliary in [false, true] {
-        if auxiliary && mode != Import::NotesOnly && sink.n > 0 {
+        if auxiliary && !chapters.is_empty() {
             break;
         }
         for n in doc.descendants().filter(|n| n.has_tag_name("itemref")) {
@@ -757,19 +861,21 @@ fn parse_package<'a>(
             if !seen.insert(key) {
                 continue;
             }
-            let candidates = if sink.n == 0 { &mut first } else { &mut later };
+            let candidates = if chapters.is_empty() {
+                &mut first
+            } else {
+                &mut later
+            };
             if rasters.candidate(key) {
                 candidates.push(key);
                 if rasters.readable(z, key) {
-                    if mode != Import::NotesOnly {
-                        save_epub_page(sink, repair, key, key, "", &[], true)?;
-                    }
-                    if !repair
-                        && let Ok(info) =
-                            read(z, key).and_then(|bytes| ps_reader_host::validate_image(&bytes))
-                    {
-                        sink.db.execute("UPDATE spine_items SET width=?,height=? WHERE book_id=? AND href=? AND kind='comic_page'",params![info.width,info.height,sink.id,key])?;
-                    }
+                    let mut page = Chapter::page(key, key);
+                    page.size = read(z, key)
+                        .and_then(|bytes| ps_reader_host::validate_image(&bytes))
+                        .ok()
+                        .map(|i| (i.width, i.height));
+                    ordinals.push(chapters.len());
+                    chapters.push(page);
                 }
                 continue;
             }
@@ -828,64 +934,10 @@ fn parse_package<'a>(
                 kinds.push(hint);
                 matches!(hint.0, "glyph" | "inline")
             });
-            let db = sink.db;
-            let mut bind = |spine: &str, lines: &[String]| -> Result<()> {
-                for (index, name) in paths.iter().enumerate() {
-                    if !rasters.readable(z, name) {
-                        continue;
-                    }
-                    let r = info.get(&index);
-                    db.execute("INSERT INTO spine_images(spine_id,ordinal,href,width,height,mime,digest) VALUES(?,?,?,?,?,?,?)
-              ON CONFLICT(spine_id,ordinal) DO UPDATE SET width=excluded.width,height=excluded.height,mime=excluded.mime,digest=excluded.digest WHERE href=excluded.href",
-               params![spine,index,name,r.map(|r|r.width),r.map(|r|r.height),r.map(|r|&r.mime),r.map(|r|&r.digest)])?;
-                }
-                let old;
-                let slots = if segments.lines.iter().map(|l| &l.0).eq(lines) {
-                    &segments.slots
-                } else {
-                    old = ps_reader_host::classified_lines(&html, |_, _| false);
-                    if !old.lines.iter().map(|l| &l.0).eq(lines) {
-                        return Ok(());
-                    }
-                    &old.slots
-                };
-                db.execute("DELETE FROM spine_image_slots WHERE spine_id=?", [spine])?;
-                for slot in slots {
-                    let (kind, alt) = kinds[slot.occurrence];
-                    db.execute("INSERT INTO spine_image_slots(spine_id,occurrence,image_ordinal,paragraph_index,offset_utf16,kind,alt)
-              SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM spine_images WHERE spine_id=?1 AND ordinal=?3 AND href=?8)",
-              params![spine,slot.occurrence,slot.image,slot.paragraph,slot.offset_utf16,kind,alt,paths.get(slot.image)])?;
-                }
-                Ok(())
-            };
-            if mode == Import::NotesOnly {
-                // Older imports may have retained spacers or split inline runs.
-                // Use their actual ordinal and paragraph layout without rewriting them.
-                let stored = sink.db.query_row(
-                    "SELECT ordinal,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)),id FROM spine_items WHERE book_id=? AND href=?",
-                    params![sink.id, key],
-                    |row| Ok((row.get::<_, usize>(0)?, row.get::<_, Option<String>>(1)?,row.get::<_,String>(2)?)),
-                ).optional()?;
-                if let Some((chapter, Some(stored), spine)) = stored {
-                    let lines = serde_json::from_str::<Vec<String>>(&stored)
-                        .context("stored EPUB paragraphs")?;
-                    bind(&spine, &lines)?;
-                    if notes.collect(chapter, body, links, &lines) {
-                        sink.db.execute(
-                            "DELETE FROM epub_notes WHERE book_id=? AND chapter_index=?",
-                            params![sink.id, chapter],
-                        )?;
-                    }
-                }
-                continue;
-            }
+
             candidates.extend(image_links(body).filter_map(|src| entries.resolve(key, src)));
             let has_image = !info.is_empty();
-            let lines = segments
-                .lines
-                .iter()
-                .map(|l| l.0.clone())
-                .collect::<Vec<_>>();
+            let lines = segments.lines.into_iter().map(|l| l.0).collect::<Vec<_>>();
             let own_title = x
                 .descendants()
                 .find(|n| {
@@ -911,99 +963,116 @@ fn parse_package<'a>(
                     && seen.insert(name)
                     && rasters.readable(z, name)
                 {
-                    save_epub_page(sink, repair, name, &title, "", &[], true)?;
+                    ordinals.push(chapters.len());
+                    chapters.push(Chapter::page(name, &title));
                 }
                 continue;
             }
-            if !repair {
-                notes.collect(sink.n, body, links, &lines);
-            }
-            let spine = save_epub_page(sink, repair, key, &title, &html, &lines, false)?;
-            if !repair {
-                bind(&spine, &lines)?;
-            }
-            {
-                // Empty paragraphs are a successful extraction. A skipped chapter
-                // (alignment or resource budget) is explicitly unavailable.
-                let data = match publisher.chapter(z, entries, body, key, &lines, fixed) {
-                    Some((data, styled)) => {
-                        has_styles |= styled;
-                        data
-                    }
-                    None => {
-                        incomplete = true;
-                        r#"{"unavailable":true}"#.into()
-                    }
+            let mut lines = lines;
+            let ordinal = if let Some(sink) = existing {
+                let Some((index, spine)) = sink
+                    .db
+                    .query_row(
+                        "SELECT ordinal,id FROM spine_items WHERE book_id=? AND href=?",
+                        params![sink.id, key],
+                        |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+                else {
+                    continue;
                 };
-                sink.db.execute(
-                    "INSERT OR REPLACE INTO publisher_chapters VALUES(?,?,?)",
-                    params![spine, format!("{:x}", Sha256::digest(&html)), data],
-                )?;
-            }
+                lines = ps_db::content::read_chapter_content(sink.db, &spine)?.paragraphs;
+                index
+            } else {
+                chapters.len()
+            };
+            ordinals.push(ordinal);
+            notes.collect(ordinal, body, links, &lines);
+            // Empty paragraphs are a successful extraction. A skipped chapter
+            // (alignment or resource budget) is explicitly unavailable.
+            let data = match publisher.chapter(z, entries, body, key, &lines, fixed) {
+                Some((data, styled)) => {
+                    has_styles |= styled;
+                    data
+                }
+                None => {
+                    incomplete = true;
+                    r#"{"unavailable":true}"#.into()
+                }
+            };
+            let images = paths
+                .into_iter()
+                .enumerate()
+                .filter(|(_, name)| rasters.readable(z, name))
+                .map(|(i, name)| (i, name.into(), info.remove(&i)))
+                .collect();
+            let slots = segments
+                .slots
+                .into_iter()
+                .zip(kinds)
+                .map(|(s, (kind, alt))| (s, kind, alt.to_owned()))
+                .collect();
+            chapters.push(Chapter {
+                key: key.into(),
+                title,
+                html,
+                lines,
+                images,
+                slots,
+                presentation: Some(data),
+                ..Default::default()
+            });
         }
     }
-    if seen.is_empty() || mode != Import::NotesOnly && sink.n == 0 {
+    if chapters.is_empty() {
         return Ok(None);
     }
-    if mode != Import::NotesOnly {
-        publisher.save(sink, has_styles, incomplete)?;
+    let targets = chapters
+        .iter()
+        .zip(&ordinals)
+        .map(|(c, i)| (c.key.as_str(), (*i, c.lines.as_slice())))
+        .collect();
+    let resolved = notes.resolve(z, entries, &targets);
+    let indices: HashMap<_, _> = ordinals
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| (n, i))
+        .collect();
+    for note in resolved {
+        chapters[indices[&note.chapter]].notes.push(note);
     }
-    if repair {
-        return Ok(Some(meta));
+    if cover {
+        meta.cover = find_cover(
+            z,
+            entries,
+            &rasters,
+            explicit
+                .into_iter()
+                .chain(legacy)
+                .chain(guide)
+                .chain(first)
+                .chain(likely)
+                .chain(later)
+                .chain(
+                    names
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| rasters.candidate(s) && visible(s)),
+                ),
+        );
     }
-    notes.insert(z, entries, sink)?;
-    if mode == Import::NotesOnly {
-        return Ok(Some(meta));
-    }
-    meta.cover = find_cover(
-        z,
-        entries,
-        &rasters,
-        explicit
-            .into_iter()
-            .chain(legacy)
-            .chain(guide)
-            .chain(first)
-            .chain(likely)
-            .chain(later)
-            .chain(
-                names
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|s| rasters.candidate(s) && visible(s)),
-            ),
-    );
-    Ok(Some(meta))
-}
-
-fn save_epub_page(
-    sink: &mut Sink,
-    repair: bool,
-    key: &str,
-    title: &str,
-    html: &str,
-    lines: &[String],
-    comic: bool,
-) -> Result<String> {
-    if !repair {
-        let id = format!("{}-{}", sink.id, sink.n);
-        sink.insert_clean(key, title, html, lines, comic)?;
-        return Ok(id);
-    }
-    let id=sink.db.query_row(
-        "SELECT id FROM spine_items WHERE book_id=?1 AND ordinal=?2 AND href=?3 AND coalesce(stable_chapter_key,href)=?3
-         AND coalesce(html,ps_inflate(html_blob))=?4 AND coalesce(paragraphs_json,ps_inflate(paragraphs_blob))=?5 AND kind=?6 AND content_digest=?7",
-        params![sink.id,sink.n,key,html,serde_json::to_string(lines)?,if comic{"comic_page"}else{"chapter"},format!("{:x}",Sha256::digest(html))],|r|r.get(0)).context("EPUB anchors changed")?;
-    sink.n += 1;
-    Ok(id)
+    Ok(Some(Prepared {
+        meta,
+        chapters,
+        presentation: publisher.finish(has_styles, incomplete),
+    }))
 }
 
 /// Replay exactly the importer's spine selection in a write-isolated mode.
 pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Result<()> {
     ensure!(p.scope == "device" && file.metadata()?.len() <= MAX);
     let stamp = file.metadata()?.modified().ok();
-    let tx = p.db.unchecked_transaction()?;
-    let (identity, count): (String, usize) = tx.query_row(
+    let (identity, count): (String, usize) = p.db.query_row(
         "SELECT stable_identity,(SELECT count(*) FROM spine_items WHERE book_id=?1)
          FROM local_books WHERE id=?1 AND source_kind='local' AND format IN ('EPUB','FIXED_EPUB')
          AND status!='taken_down' AND availability='ready'",
@@ -1017,11 +1086,22 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
         size <= MAX && format!("sha256:{:x}:{size}", hash.finalize()) == identity,
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "source changed")
     );
-    file.rewind()?;
-    tx.execute("DELETE FROM publisher_chapters WHERE spine_id IN(SELECT id FROM spine_items WHERE book_id=?)",[book])?;
-    let mut sink = Sink::new(&tx, book)?;
-    parse(file, &mut sink, Import::StylesOnly)?;
-    ensure!(sink.n == count, "EPUB spine changed");
+    let prepared = prepare(file, false, None)?;
+    ensure!(prepared.chapters.len() == count, "EPUB spine changed");
+    let tx = p.db.unchecked_transaction()?;
+    let sink = Sink::new(&tx, book)?;
+    let mut matched = vec![];
+    for (i, ch) in prepared.chapters.iter().enumerate() {
+        let spine:String=tx.query_row("SELECT id FROM spine_items WHERE book_id=?1 AND ordinal=?2 AND href=?3 AND coalesce(stable_chapter_key,href)=?3
+            AND coalesce(html,ps_inflate(html_blob))=?4 AND coalesce(paragraphs_json,ps_inflate(paragraphs_blob))=?5 AND kind=?6 AND content_digest=?7",
+            params![book,i,ch.key,ch.html,serde_json::to_string(&ch.lines)?,if ch.comic{"comic_page"}else{"chapter"},format!("{:x}",Sha256::digest(&ch.html))],|r|r.get(0)).context("EPUB anchors changed")?;
+        matched.push(spine);
+    }
+    for (ch, spine) in prepared.chapters.iter().zip(matched) {
+        ch.style(&tx, &spine)?;
+    }
+    prepared.presentation.save(&sink)?;
+
     ensure!(
         file.metadata()?.len() == size && file.metadata()?.modified().ok() == stamp,
         "source changed during extraction"
@@ -1166,7 +1246,7 @@ pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<
             })
         })
         .collect();
-    let tx = p.db.unchecked_transaction()?;
+    let tx = &p.db;
     let rows=tx.prepare("SELECT id,href,ordinal,content_digest FROM spine_items WHERE book_id=? AND (instr(lower(coalesce(html,ps_inflate(html_blob))),'<img')>0 OR instr(lower(coalesce(html,ps_inflate(html_blob))),'<image')>0) AND instr(coalesce(html,ps_inflate(html_blob)),'psimg:')=0")?
         .query_map([book],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,usize>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     // Use the package that actually describes the stored chapters. An
@@ -1262,64 +1342,48 @@ pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<
                 .iter()
                 .all(|(i, path)| verified.next() == Some((*i, path.as_str())))
                 && verified.next().is_none()
-                && ps_db::content::read_chapter_content(&tx, &spine)?.paragraphs == lines
+                && ps_db::content::read_chapter_content(tx, &spine)?.paragraphs == lines
             {
+                let tx = p.db.unchecked_transaction()?;
                 ps_db::content::write_chapter_content(&tx, &spine, &lines, Some(&html))?;
                 tx.execute(
                     "UPDATE spine_items SET content_digest=? WHERE id=?",
                     params![format!("{:x}", Sha256::digest(&html)), spine],
                 )?;
+                tx.commit()?;
             }
             continue;
         }
         // A v3 import may have skipped a picture or split text runs differently.
         // A repair must never silently move an existing text coordinate.
-        let stored = ps_db::content::read_chapter_content(&tx, &spine)?;
+        let stored = ps_db::content::read_chapter_content(tx, &spine)?;
         if !stored.paragraphs.is_empty() && stored.paragraphs != lines {
             continue;
         }
-        ps_db::content::write_chapter_content(&tx, &spine, &lines, Some(&html))?;
-        tx.execute("DELETE FROM spine_images WHERE spine_id=?", [&spine])?;
-        for (index, name) in paths.iter().enumerate() {
+        let mut images = Vec::new();
+        for (i, name) in paths.into_iter().enumerate() {
             if let Ok(info) = read(&mut z, name).and_then(|bytes| images::Raster::inspect(&bytes)) {
-                tx.execute(
-                    "INSERT INTO spine_images(spine_id,ordinal,href,width,height,mime,digest) VALUES(?,?,?,?,?,?,?)",
-                    params![spine,index,name,info.width,info.height,info.mime,info.digest])?;
+                images.push((i, name.to_owned(), Some(info)));
             }
         }
-        ps_db::index_chapter(&tx, book, ordinal, &lines)?;
-        // Resolve footnotes against the verified paragraph layout.
-        tx.execute("DELETE FROM epub_notes WHERE spine_id=?", [&spine])?;
         let links = epub_notes::references(body, &key, &entries, &documents);
         let mut notes = epub_notes::Notes::default();
         notes.collect(ordinal, body, links, &lines);
-        let sink = Sink::new(&tx, book)?;
-        notes.insert(&mut z, &entries, &sink)?;
+        let notes = notes.resolve(
+            &mut z,
+            &entries,
+            &HashMap::from([(key.as_str(), (ordinal, lines.as_slice()))]),
+        );
+        let tx = p.db.unchecked_transaction()?;
+        ps_db::content::write_chapter_content(&tx, &spine, &lines, Some(&html))?;
+        ps_db::index_chapter(&tx, book, ordinal, &lines)?;
+        Chapter {
+            images,
+            notes,
+            ..Default::default()
+        }
+        .bind(&Sink::new(&tx, book)?, &spine)?;
+        tx.commit()?;
     }
-    tx.commit()?;
-    Ok(())
-}
-
-/// Refresh only derived metadata. Coordinates, FTS and reader-owned rows never change.
-pub fn upgrade_epub(p: &Partition, book: &str, file: &mut File) -> Result<()> {
-    ensure!(p.scope == "device");
-    let stamp = file.metadata()?.modified().ok();
-    file.rewind()?;
-    let mut hash = Sha256::new();
-    let size = std::io::copy(&mut file.take(MAX + 1), &mut hash)?;
-    ensure!(size <= MAX);
-    let identity = format!("sha256:{:x}:{size}", hash.finalize());
-    file.rewind()?;
-    let tx = p.db.unchecked_transaction()?;
-    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM local_books WHERE id=? AND stable_identity=? AND status!='taken_down' AND availability='ready' AND format IN ('EPUB','FIXED_EPUB'))",params![book,identity],|r|r.get::<_,bool>(0))?,"EPUB source changed");
-    let mut sink = Sink::new(&tx, book)?;
-    sink.notes_only = true;
-    parse(file, &mut sink, Import::NotesOnly)?;
-    ensure!(file.metadata()?.modified().ok() == stamp && file.metadata()?.len() == size);
-    tx.execute(
-        "UPDATE spine_items SET content_version=2 WHERE book_id=?",
-        [book],
-    )?;
-    tx.commit()?;
     Ok(())
 }

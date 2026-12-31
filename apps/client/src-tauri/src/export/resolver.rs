@@ -13,6 +13,13 @@ pub struct OriginalFileResolver<'a> {
 impl OriginalFileResolver<'_> {
     pub fn prepare(&self, book_id: &str) -> Result<TempPath> {
         self.prepare_with(book_id, |uri| {
+            #[cfg(target_os = "android")]
+            if uri.starts_with("content://") {
+                let app = crate::library_ops::READER_APP
+                    .get()
+                    .context("original_missing")?;
+                return crate::native::descriptor(app, uri, "r");
+            }
             let path = Path::new(uri);
             ensure!(
                 path.is_absolute() && path.is_file() && !path.is_symlink(),
@@ -38,7 +45,8 @@ impl OriginalFileResolver<'_> {
                 "SELECT coalesce(f.uri,a.relative_path),coalesce(f.fingerprint,a.digest),b.stable_identity,b.storage_mode,b.format
                  FROM local_books b LEFT JOIN file_bindings f ON f.book_id=b.id
                  LEFT JOIN assets a ON a.book_id=b.id AND a.kind='source_book' AND a.state='ready'
-                 WHERE b.id=? AND b.source_kind IN ('local','personal_cloud') AND b.local_file_released=0
+                 WHERE b.id=? AND b.source_kind IN ('local','personal_cloud') AND b.local_file_released=0 AND b.status!='taken_down'
+                  AND NOT EXISTS(SELECT 1 FROM denied_local_books WHERE id=b.id)
                  AND coalesce(f.status,'ready')='ready' AND coalesce(f.uri,a.relative_path) IS NOT NULL",
                 [book_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -127,6 +135,7 @@ fn copies_and_links_detect_mutation() -> Result<()> {
         CREATE TABLE file_bindings(book_id,uri,fingerprint,status);
         CREATE TABLE assets(book_id,relative_path,kind,state,digest);",
     )?;
+    db.execute_batch("ALTER TABLE local_books ADD COLUMN status TEXT DEFAULT 'active'; CREATE TABLE denied_local_books(id)")?;
     let resolver = OriginalFileResolver {
         db: &db,
         root: root.path(),
@@ -140,7 +149,7 @@ fn copies_and_links_detect_mutation() -> Result<()> {
             file.to_str().unwrap()
         };
         db.execute(
-            "INSERT INTO local_books VALUES(?,?,?,'local',0,'TXT')",
+            "INSERT INTO local_books VALUES(?,?,?,'local',0,'TXT','active')",
             [mode, &fingerprint, mode],
         )?;
         db.execute(

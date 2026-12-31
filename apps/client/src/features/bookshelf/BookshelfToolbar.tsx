@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type MouseEvent } from "react";
 import { Icon } from "@/components/primitives";
 import { nativePlatform } from "@/ports/client-port";
+import { authorCanonicalKey } from "./authorNormalize";
 import type { ShelfGroup } from "@/ports/types";
 import {
   FILTERS,
@@ -26,10 +27,16 @@ export function ShelfFacetSelect({
   onChange: (value: string) => void;
 }>) {
   if (!value && options.length <= 1) return null;
+  // A different filtered set may choose a different display spelling for the same author.
+  const selected =
+    label === "作者" && value
+      ? (options.find((item) => authorCanonicalKey(item.label) === authorCanonicalKey(value))
+          ?.label ?? value)
+      : value;
   return (
     <select
       aria-label={label}
-      value={value}
+      value={selected}
       onChange={(event) => onChange(event.target.value)}
       className="ps-ui-label min-h-[44px] min-w-[44px] max-w-[12rem] flex-1 basis-28 truncate rounded-[5px] border-0 bg-transparent px-1 text-[13px] font-medium text-[var(--ink-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-primary)]"
     >

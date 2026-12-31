@@ -7,7 +7,7 @@ pub use archive::repair_publisher_styles;
 pub use publisher_fonts::publisher_font;
 mod epub_notes;
 mod images;
-pub use archive::upgrade_epub;
+pub use archive::{upgrade_epub, upgrade_epub_prioritized};
 pub use images::glyph_mask;
 mod md;
 mod mobi;
@@ -583,9 +583,8 @@ pub fn import_with_options(
     if let Some(found) = alternate {
         p.flush_purge_for_book(&found)?;
     }
-    let tx = p.db.transaction()?;
-    let existing = tx
-        .query_row(
+    let lookup = |db: &Connection| {
+        db.query_row(
             "SELECT id,availability,local_file_released FROM local_books WHERE stable_identity=?",
             [&identity],
             |r| {
@@ -596,7 +595,26 @@ pub fn import_with_options(
                 ))
             },
         )
-        .optional()?;
+        .optional()
+    };
+    let existing = lookup(&p.db)?;
+    let prepared = if format == "EPUB" {
+        let previous = existing
+            .as_ref()
+            .filter(|(_, status, released)| status == "ready" && !released)
+            .map(|(book, _, _)| Sink::new(&p.db, book))
+            .transpose()?;
+        let file = copy.as_mut().map_or(&mut input, |tmp| tmp.as_file_mut());
+        Some(archive::prepare(
+            file,
+            previous.is_none(),
+            previous.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    let tx = p.db.transaction()?;
+    ensure!(lookup(&tx)? == existing, "import state changed");
     let book = existing.as_ref().map(|(key, _, _)| key).unwrap_or(&id);
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=?)",
@@ -637,7 +655,7 @@ pub fn import_with_options(
                     tx.execute("DELETE FROM epub_notes WHERE book_id=?", [&found])?;
                     text(file, &mut sink, None, None, true)?;
                 } else {
-                    archive::parse(file, &mut sink, archive::Import::NotesOnly)?;
+                    prepared.context("missing EPUB")?.refresh_notes(&sink)?;
                 }
             }
             tx.commit()?;
@@ -699,8 +717,8 @@ pub fn import_with_options(
         }
         "TXT" | "MD" => text(file, &mut sink, None, None, format == "MD")?,
         "MOBI" | "AZW3" => mobi::parse(file, &mut sink)?,
-        "EPUB" => archive::parse(file, &mut sink, archive::Import::Epub)?,
-        _ => archive::parse(file, &mut sink, archive::Import::Pages)?,
+        "EPUB" => prepared.context("missing EPUB")?.insert(&mut sink)?,
+        _ => archive::pages(file, &mut sink)?,
     };
     ensure!(sink.n > 0, "import_no_readable_content (no chapters)");
     restore::reanchor(&tx, &id, prior_marks)?;

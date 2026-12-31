@@ -162,7 +162,7 @@ fn protocols_and_errors() -> Result<()> {
         "translated"
     );
     p.base_url = "http://127.0.0.1:5000".into();
-    assert!(p.endpoint().is_err());
+    p.endpoint()?;
     p.allow_local = true;
     p.endpoint()?;
     for bad in [
@@ -234,5 +234,342 @@ fn bounded_wave_drops_cancelled_results() -> Result<()> {
     assert!(result.is_err());
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert_eq!(clear_cache(&db, None, None)?, 0);
+    Ok(())
+}
+
+#[test]
+fn endpoints_and_models() -> Result<()> {
+    let mut p = profile();
+    for (kind, base, expected, models) in [
+        (
+            "openai-compatible",
+            "",
+            "/v1/chat/completions",
+            "/v1/models",
+        ),
+        (
+            "openai-compatible",
+            "/v1/",
+            "/v1/chat/completions",
+            "/v1/models",
+        ),
+        (
+            "openai-compatible",
+            "/chat/completions",
+            "/chat/completions",
+            "/models",
+        ),
+        (
+            "openai-compatible",
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            "/v1/models",
+        ),
+        (
+            "openai-compatible",
+            "/v1beta/openai",
+            "/v1beta/openai/chat/completions",
+            "/v1beta/openai/models",
+        ),
+        ("anthropic", "", "/v1/messages", "/v1/models"),
+        ("anthropic", "/v1/messages", "/v1/messages", "/v1/models"),
+        (
+            "gemini",
+            "/v1beta/models",
+            "/v1beta/models/mock:generateContent",
+            "/v1beta/models",
+        ),
+        ("deepl", "/v2", "/v2/translate", "/v2/models"),
+    ] {
+        p.protocol = kind.into();
+        p.base_url = format!("https://example.org{base}");
+        assert_eq!(p.endpoint()?.path(), expected);
+        assert_eq!(p.models_url()?.path(), models);
+    }
+    assert_eq!(
+        list_models(&p, &ps_keystore::MemoryStore::default())?,
+        ["deepl-free", "deepl-pro"]
+    );
+    for kind in ["openai-compatible", "anthropic"] {
+        assert_eq!(
+            provider::model_ids(kind, &json!({"data":[{"id":"b"},{"id":"a"},{"id":"b"}]})),
+            ["a", "b"]
+        );
+    }
+    assert_eq!(
+        provider::model_ids(
+            "gemini",
+            &json!({"models":[{"name":"models/flash","supportedGenerationMethods":["generateContent"]},{"name":"models/embed","supportedGenerationMethods":["embedContent"]}]})
+        ),
+        ["flash"]
+    );
+    Ok(())
+}
+#[test]
+fn stream_and_plain_responses() -> Result<()> {
+    for wire in [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\ndata: {\"choices\":[{\"delta\":{\"content\":\"nk>secret</think>你好\"},\"finish_reason\":\"STOP\"}]}\ndata: {\"choices\":[]}\ndata: [DONE]",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":\"length\"}]}",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"你好\"}}\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"}}",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"private\"},{\"text\":\"你好\"}]},\"finishReason\":\"STOP\"}]}",
+        r#"{"choices":[{"message":{"content":"你好"}}]}"#,
+        r#"{"content":[{"type":"text","text":"你好"}]}"#,
+        r#"{"candidates":[{"content":{"parts":[{"text":"你好"}]}}]}"#,
+        r#"{"translations":[{"text":"你好"}]}"#,
+    ] {
+        let mut rendered = String::new();
+        assert_eq!(
+            provider::read_stream(wire.as_bytes(), &mut |s| {
+                rendered.push_str(s);
+                Ok(())
+            })?,
+            "你好"
+        );
+        assert_eq!(rendered, "你好");
+    }
+    assert!(
+        provider::read_stream(
+            b"data: {\"choices\":[]}\ndata: [DONE]".as_slice(),
+            &mut |_| Ok(())
+        )
+        .is_err()
+    );
+    Ok(())
+}
+#[test]
+fn live_routes_and_key_migration() -> Result<()> {
+    let mut cfg = crate::sync::management::updater_config();
+    cfg.proxy_mode = ps_sync_byos::ProxyMode::Direct;
+    assert!(provider::pin_dns(&cfg, false));
+    assert!(!provider::pin_dns(&cfg, true));
+    cfg.proxy_mode = ps_sync_byos::ProxyMode::Custom;
+    cfg.weak_network_mode = true;
+    cfg.proxy_url = Some("socks5h://127.0.0.1:7890".into());
+    assert!(!provider::pin_dns(&cfg, false));
+    let (db, r) = fixture()?;
+    let first = start(None, "parallel", &r)?;
+    let second = start(None, "parallel", &r)?;
+    assert!(!first.cancelled() && !second.cancelled());
+    first.finish(Ok(Value::Null));
+    second.finish(Ok(Value::Null));
+    let mut store = ps_keystore::MemoryStore::default();
+    let mut p = profile();
+    save_profile(&db, &mut store, &p, Some("secret"))?;
+    let old = p.slot();
+    p.base_url.push('/');
+    save_profile(&db, &mut store, &p, None)?;
+    assert_eq!(store.get(&p.slot())?.as_deref(), Some("secret"));
+    assert_eq!(store.get(&old)?, None);
+    delete_profile(&db, &mut store, &p.id)?;
+    assert!(profiles(&db, &store)?.is_empty());
+    assert_eq!(store.get(&p.slot())?, None);
+    Ok(())
+}
+#[test]
+fn retries_are_bounded_and_cancellable() {
+    struct Busy(AtomicUsize);
+    impl Transport for Busy {
+        fn post(&self, _: Value) -> Result<(u16, Value)> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok((502, Value::Null))
+        }
+    }
+    let busy = Busy(AtomicUsize::new(0));
+    let res = provider::translate_checked(&busy, &profile(), "hello", "en", None, || {
+        ensure!(busy.0.load(Ordering::SeqCst) == 0, "cancelled");
+        Ok(())
+    });
+    assert_eq!(res.unwrap_err().to_string(), "cancelled");
+    assert_eq!(busy.0.load(Ordering::SeqCst), 1);
+    assert!(provider::translate(&busy, &profile(), "hello", "en").is_err());
+    assert_eq!(busy.0.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn selection_utf16_preserves_exact_boundaries() {
+    use crate::v38_commands::slice_utf16;
+    assert_eq!(slice_utf16("前𝄞后", 1, 3).as_deref(), Some("𝄞"));
+    assert_eq!(slice_utf16("前𝄞后", 3, 4).as_deref(), Some("后"));
+    assert!(slice_utf16("前𝄞后", 2, 3).is_none());
+    assert!(slice_utf16("前𝄞后", 0, 2).is_none());
+}
+
+// One-shot loopback fixture. No service keys, network access or global proxy mutations.
+fn serve(response: String) -> Result<(String, std::thread::JoinHandle<Result<String>>)> {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+    let socket = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", socket.local_addr()?);
+    let server = std::thread::spawn(move || {
+        socket.set_nonblocking(true)?;
+        let started = std::time::Instant::now();
+        let mut stream = loop {
+            match socket.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && started.elapsed() < Duration::from_secs(8) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let mut reader = BufReader::new(&stream);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            ensure!(reader.read_line(&mut request)? > 0, "incomplete_headers");
+        }
+        let length = request
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        request.push_str(&String::from_utf8(body)?);
+        let content_type = if response.starts_with("data:") {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        )?;
+        Ok(request)
+    });
+    Ok((url, server))
+}
+#[test]
+fn native_protocols_send_expected_headers_and_bodies() -> Result<()> {
+    for (kind, path, header, reply) in [
+        (
+            "openai-compatible",
+            "/v1/chat/completions",
+            "authorization: Bearer dummy",
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        ),
+        (
+            "anthropic",
+            "/v1/messages",
+            "x-api-key: dummy",
+            r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
+        ),
+        (
+            "gemini",
+            "/v1beta/models/mock:streamGenerateContent?alt=sse",
+            "x-goog-api-key: dummy",
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+        ),
+        (
+            "deepl",
+            "/v2/translate",
+            "authorization: DeepL-Auth-Key dummy",
+            r#"{"translations":[{"text":"ok"}]}"#,
+        ),
+    ] {
+        let (url, server) = serve(reply.into())?;
+        let mut p = profile();
+        p.protocol = kind.into();
+        p.base_url = url;
+        let mut store = ps_keystore::MemoryStore::default();
+        store.set(&p.slot(), "dummy")?;
+        let http = provider::connect(&p, &store)?;
+        let translated = provider::translate_checked(
+            &http,
+            &p,
+            "hello",
+            "en",
+            Some(&mut |_| Ok(())),
+            || Ok(()),
+        )?;
+        assert_eq!(translated, "ok");
+        let wire = server.join().unwrap()?;
+        assert!(wire.starts_with(&format!("POST {path} HTTP/1.1")));
+        assert!(wire.contains(header));
+        let body: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1)?;
+        match kind {
+            "anthropic" => {
+                assert!(wire.contains("anthropic-version: 2023-06-01"));
+                assert_eq!(body["messages"][0]["content"], "hello");
+            }
+            "gemini" => {
+                assert_eq!(body["contents"][0]["parts"][0]["text"], "hello");
+                assert!(body.get("stream").is_none());
+            }
+            "deepl" => assert_eq!(body["target_lang"], "EN"),
+            _ => assert_eq!(body["stream"], true),
+        }
+    }
+    Ok(())
+}
+#[test]
+fn custom_proxy_receives_hostname_without_local_resolution() -> Result<()> {
+    let (url, server) = serve(r#"{"choices":[{"message":{"content":"ok"}}]}"#.into())?;
+    let mut p = profile();
+    p.base_url = "https://translation.invalid".into();
+    let mut store = ps_keystore::MemoryStore::default();
+    store.set(&p.slot(), "dummy")?;
+    let cfg = ps_sync_byos::NetworkConfig {
+        proxy_mode: ps_sync_byos::ProxyMode::Custom,
+        proxy_url: Some(url),
+        weak_network_mode: true,
+    };
+    let client = provider::Http::with_config(&p, &store, p.endpoint()?, cfg)?;
+    // Fake CONNECT proxy closes before TLS. Verify the host reached the proxy first.
+    assert!(client.post(json!({})).is_err());
+    let wire = server.join().unwrap()?;
+    assert!(wire.starts_with("CONNECT translation.invalid:443 "));
+    assert!(!wire.contains("dummy"));
+    Ok(())
+}
+
+#[test]
+fn listing_does_not_require_an_existing_model_or_leak_keys_in_urls() -> Result<()> {
+    for (kind, path, header, reply) in [
+        (
+            "openai-compatible",
+            "/v1/models",
+            "authorization: Bearer dummy",
+            r#"{"data":[{"id":"mock"}]}"#,
+        ),
+        (
+            "anthropic",
+            "/v1/models",
+            "x-api-key: dummy",
+            r#"{"data":[{"id":"mock"}]}"#,
+        ),
+        (
+            "gemini",
+            "/v1beta/models",
+            "x-goog-api-key: dummy",
+            r#"{"models":[{"name":"models/mock","supportedGenerationMethods":["generateContent"]}]}"#,
+        ),
+    ] {
+        let (url, server) = serve(reply.into())?;
+        let mut p = profile();
+        p.protocol = kind.into();
+        p.model.clear();
+        p.base_url = url;
+        let mut store = ps_keystore::MemoryStore::default();
+        store.set(&p.slot(), "dummy")?;
+        assert_eq!(list_models(&p, &store)?, ["mock"]);
+        let wire = server.join().unwrap()?;
+        assert!(wire.starts_with(&format!("GET {path} HTTP/1.1")));
+        assert!(wire.contains(header));
+    }
     Ok(())
 }
