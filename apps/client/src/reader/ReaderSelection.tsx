@@ -817,6 +817,7 @@ type SelectionProps = {
   edit: (note: NoteTarget) => void;
   excerpt: (selection: PendingSelectionState) => void;
   lookup: (term: string) => void;
+  translate: () => void;
   requestShare?: (destination: ShareRequest["destination"], quote: string) => boolean;
 };
 
@@ -868,6 +869,7 @@ function SelectionSession({
   edit,
   excerpt,
   lookup,
+  translate,
   requestShare,
   selectionKey,
 }: SelectionProps & { selectionKey: string }) {
@@ -1156,6 +1158,15 @@ function SelectionSession({
           excerpt(selection);
           close();
         }}
+        onTranslate={
+          selection.spans || book.presentation === "comic"
+            ? undefined
+            : () => {
+                if (!requireVisible()) return;
+                translate();
+                close();
+              }
+        }
         onOpenDictionary={() => {
           if (!requireVisible()) return;
           lookup(exact.slice(0, 32).replace(/[\uD800-\uDBFF]$/, ""));

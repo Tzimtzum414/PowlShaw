@@ -1106,10 +1106,18 @@ export function BookshelfView({
                   onUpgradeEpub: async (book: ShelfBook) => {
                     closeBookSheet();
                     const port = getClientPort();
-                    if (!port.upgradeEpub) return;
+                    if (!port.upgradeEpub) {
+                      setDropNotice("当前设备不支持重新解析。");
+                      return;
+                    }
+                    setDropNotice("正在重新解析排版与注释…");
                     try {
-                      await port.upgradeEpub(book.id);
-                      setDropNotice(`已重新解析《${book.title}》排版与注释`);
+                      const result = await port.upgradeEpub(book.id);
+                      setDropNotice(
+                        result.upgraded
+                          ? `已重新解析《${book.title}》排版与注释，找到 ${result.notesCount ?? 0} 条注释、${result.glyphsCount ?? 0} 个行内字形或插图。`
+                          : "排版与注释已是最新。",
+                      );
                     } catch {
                       setDropNotice("重新解析失败，请确认原 EPUB 文件完整可用。");
                     }

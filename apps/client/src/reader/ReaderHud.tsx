@@ -392,6 +392,7 @@ export function ReaderHud(props: HudProps) {
     setMenu,
     openDrawer,
     openMemo,
+    openTranslation,
     openFinis,
     backTitle,
     goBack,
@@ -449,13 +450,14 @@ export function ReaderHud(props: HudProps) {
             {chapter.title || book.title}
           </div>
         </div>
-        {!comic && props.openTranslation && (
+        {!comic && openTranslation && (
           <button
             type="button"
-            className="ps-action-btn"
+            className="ps-action-btn pointer-events-auto size-[44px] shrink-0"
+            aria-haspopup="dialog"
             aria-label={props.translationActive ? "翻译设置（已开启）" : "沉浸式翻译"}
             aria-pressed={props.translationActive}
-            onClick={props.openTranslation}
+            onClick={() => run(openTranslation)}
           >
             <Icon name="globe" size={19} />
           </button>
@@ -517,6 +519,16 @@ export function ReaderHud(props: HudProps) {
                 {comic ? "页" : "章"}
               </p>
             </details>
+            {!comic && openTranslation && (
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-pressed={props.translationActive}
+                onClick={() => run(openTranslation)}
+              >
+                沉浸式翻译
+              </button>
+            )}
             <button type="button" onClick={() => run(openMemo)}>
               全书备忘
             </button>

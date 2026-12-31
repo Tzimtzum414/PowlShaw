@@ -1107,7 +1107,11 @@ describe("Wave 8 bookshelf, community and profile journeys", () => {
       expect(index).toContain(`onOpen("${page}")`);
     }
     expect(settings).toContain('aria-label="返回设置与系统"');
-    expect(settings).toContain('onOpen("settings")');
+    expect(profile).toContain('fromSettings={pageStack.at(-2) === "settings"}');
+    expect(profile).toContain("setPageStack((stack) => stack.slice(0, -1))");
+    expect(settings).toMatch(
+      /fromSettings && \([\s\S]*?aria-label="返回设置与系统"\s+onClick=\{onClose\}/,
+    );
     expect(profile).toContain('about: "关于破晓"');
     expect(profile).toContain('fonts: "本地阅读字体"');
     expect(profile).toContain('aria-label="界面纸色"');

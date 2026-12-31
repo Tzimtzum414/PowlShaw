@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { TranslationModeHandler, TranslationSheetControls } from "./useBookTranslation";
+import type { ParagraphTranslationState, TranslationSheetControls } from "./useBookTranslation";
 import { WarmDrawer } from "@/components/primitives";
 import { useBackHandler } from "@/ports/client-port";
 import type { TranslationDisplayMode } from "@/ports/types";
@@ -28,10 +28,12 @@ export interface ReaderTranslationSheetProps {
   readonly isConfigured: boolean;
   readonly providerName: string | null;
   readonly isCoReading: boolean;
-  readonly onModeChange: TranslationModeHandler;
-  readonly controls?: TranslationSheetControls;
+  readonly onModeChange: (mode: TranslationDisplayMode) => void;
+  readonly controls: TranslationSheetControls;
+  readonly selection?:
+    { original: string; result: ParagraphTranslationState | null; retry: () => void } | undefined;
   readonly onTargetLangChange: (lang: string) => void;
-  readonly onOpenSettings?: (() => void) | undefined;
+  readonly onOpenSettings: () => void;
   readonly onClose: () => void;
 }
 
@@ -43,59 +45,103 @@ export function ReaderTranslationSheet({
   providerName,
   isCoReading,
   onModeChange,
-  controls = onModeChange.controls,
+  controls,
+  selection,
   onTargetLangChange,
   onOpenSettings,
   onClose,
 }: ReaderTranslationSheetProps) {
   useBackHandler(open, onClose);
-  const reload = controls?.reloadSettings;
+  const reload = controls.reloadSettings;
   const [clearing, setClearing] = useState(false);
-  const [prompt, setPrompt] = useState(false);
+  const [copyStatus, setCopyStatus] = useState("");
   useEffect(() => {
-    if (open) {
-      setPrompt(false);
-      void reload?.();
-    }
+    if (open) void reload();
   }, [open, reload]);
-  const progress = controls?.progress;
-  function openSettings() {
-    if (!onOpenSettings) {
-      setPrompt(true);
-      return;
-    }
-    onClose();
-    onOpenSettings();
-  }
+  const { progress } = controls;
+  const result = selection?.result;
+  useEffect(() => setCopyStatus(""), [result, open]);
   return (
     <WarmDrawer
       open={open}
       onClose={onClose}
-      title="沉浸式翻译"
+      title={selection ? "划词翻译" : "沉浸式翻译"}
       mobileHeight="compact"
       maxHeightClass="max-h-[64dvh]"
     >
       <div className="flex flex-col gap-4 pb-2">
-        <div
-          role="group"
-          aria-label="译文显示方式"
-          className="grid grid-cols-3 gap-1 rounded-[var(--ps-radius-control)] bg-[var(--bg-whisper)] p-1"
-        >
-          {MODES.map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              className="ps-choice"
-              data-local="true"
-              aria-pressed={mode === value}
-              onClick={() =>
-                !isConfigured && value !== "off" ? openSettings() : onModeChange(value)
-              }
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        {selection ? (
+          <div className="flex flex-col gap-3 text-[var(--ink-primary)]">
+            <p className="m-0 text-[14px] whitespace-pre-wrap wrap-anywhere text-[var(--ink-secondary)]">
+              {selection.original}
+            </p>
+            {isConfigured && (
+              <div className="border-t border-[var(--border-hair)] pt-3">
+                {result?.text && (
+                  <p className="m-0 text-[16px] leading-relaxed whitespace-pre-wrap wrap-anywhere">
+                    {result.text}
+                  </p>
+                )}
+                {result?.error ? (
+                  <div role="alert">
+                    {result.error}
+                    <button
+                      className="reader-action min-h-[44px] px-3"
+                      type="button"
+                      onClick={selection.retry}
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : !result || result.loading ? (
+                  <p role="status">正在翻译…</p>
+                ) : (
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      className="reader-action min-h-[44px]"
+                      disabled={!result.text}
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(result.text);
+                          setCopyStatus("已复制");
+                        } catch {
+                          setCopyStatus("复制失败，请重试");
+                        }
+                      }}
+                    >
+                      复制译文
+                    </button>
+                    <span role="status" className="ps-ui-label text-[13px]">
+                      {copyStatus}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div
+            role="group"
+            aria-label="译文显示方式"
+            className="grid grid-cols-3 gap-1 rounded-[var(--ps-radius-control)] bg-[var(--bg-whisper)] p-1"
+          >
+            {MODES.map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className="ps-choice"
+                data-local="true"
+                aria-pressed={mode === value}
+                onClick={() =>
+                  !isConfigured && value !== "off" ? onOpenSettings() : onModeChange(value)
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <label className="flex items-center justify-between gap-3">
           <span className="ps-ui-label text-[13.5px] text-[var(--ink-primary)]">目标语言</span>
@@ -115,9 +161,9 @@ export function ReaderTranslationSheet({
         {isConfigured ? (
           <p className="ps-ui-label m-0 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
             {providerName}
-            {controls?.providerModel ? " · " + controls.providerModel : ""}
+            {controls.providerModel ? " · " + controls.providerModel : ""}
             <br />
-            {isCoReading
+            {isCoReading || selection
               ? "正文直接发往你自行配置的接口，不经过破晓服务器。"
               : "译文保存在本机，翻页时优先读取已保存的译文。"}
           </p>
@@ -127,17 +173,12 @@ export function ReaderTranslationSheet({
               尚未配置翻译接口
             </p>
             <p className="ps-ui-label mt-1 mb-0 text-[12px] text-[var(--ink-secondary)]">
-              请在「我的」中打开翻译设置，添加并启用接口。
+              请点击下方按钮，添加并启用翻译接口。
             </p>
           </div>
         )}
 
-        {prompt && (
-          <p role="alert" className="profile-hint">
-            请先在「我的」中设置翻译接口。
-          </p>
-        )}
-        {progress && progress.total > 0 && (
+        {!selection && progress.total > 0 && (
           <div role="status" className="ps-ui-label text-[13px] text-[var(--ink-primary)]">
             已翻译 {progress.done} / {progress.total} 段
             {progress.failed > 0 && (
@@ -147,7 +188,7 @@ export function ReaderTranslationSheet({
             )}
           </div>
         )}
-        {controls && (
+        {!selection && (
           <button
             type="button"
             className="ps-action-btn min-h-[44px] w-full"
@@ -164,15 +205,13 @@ export function ReaderTranslationSheet({
             {clearing ? "正在清理…" : "清理本书译文并切回原文"}
           </button>
         )}
-        {onOpenSettings && (
-          <button
-            type="button"
-            className="ps-action-btn min-h-[44px] w-full"
-            onClick={openSettings}
-          >
-            {isConfigured ? "管理翻译接口" : "前往配置翻译接口"}
-          </button>
-        )}
+        <button
+          type="button"
+          className="ps-action-btn min-h-[44px] w-full"
+          onClick={onOpenSettings}
+        >
+          {isConfigured ? "管理翻译接口" : "前往配置翻译接口"}
+        </button>
       </div>
     </WarmDrawer>
   );

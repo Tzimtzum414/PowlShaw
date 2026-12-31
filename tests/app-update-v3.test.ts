@@ -131,7 +131,15 @@ describe("useAppUpdater", () => {
     });
     await vi.advanceTimersByTimeAsync(startupDelay);
     expect(port.checkForAppUpdate.mock.calls).toEqual(runs ? [[false]] : []);
-    expect(port.saveAppUpdatePrefs.mock.calls).toEqual(runs ? [[{ lastCheckedAtMs: now }]] : []);
+    const success = {
+      lastCheckedAtMs: now,
+      lastAttemptAtMs: now,
+      lastSuccessAtMs: now,
+      consecutiveFailures: 0,
+      lastErrorCode: null,
+      nextRetryAtMs: 0,
+    };
+    expect(port.saveAppUpdatePrefs.mock.calls).toEqual(runs ? [[success]] : []);
     expect(render().modalOpen).toBe(runs);
     expect(port.downloadAppUpdate).not.toHaveBeenCalled();
   });

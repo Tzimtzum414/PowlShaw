@@ -371,6 +371,7 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            reader::register_upgrade_emitter(app.handle());
             #[cfg(target_os = "windows")]
             if let Err(error) = native::install_selection_menu(app.handle()) {
                 eprintln!("WebView2 selection menu: {error:#}");

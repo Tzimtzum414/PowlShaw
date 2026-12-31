@@ -55,6 +55,7 @@ export class BookWindow {
   private foregroundIndex: number | undefined;
   private queuedForeground: QueuedForeground | undefined;
   private readonly inFlight = new Map<number, ChapterMiss>();
+  private readonly refreshes = new Map<number, symbol>();
   private windows = new Map<number, string | undefined>();
   private entries: readonly ReaderChapter[] = [];
   constructor(
@@ -74,6 +75,7 @@ export class BookWindow {
     this.closed = true;
     this.revision++;
     this.inFlight.clear();
+    this.refreshes.clear();
     this.foregroundIndex = undefined;
     this.queuedForeground?.resolve(undefined);
     this.queuedForeground = undefined;
@@ -195,6 +197,30 @@ export class BookWindow {
     return this.startMiss(entry, ticket);
   }
 
+  /** Rebind only resident bodies. A refresh never claims foreground navigation. */
+  async refreshChapter(index: number): Promise<ReaderChapter | undefined> {
+    if (this.closed || !this.port.loadBookWindow) return;
+    const pending = this.inFlight.get(index);
+    if (pending) await pending.promise;
+    const entry = this.entries.find((item) => item.index === index);
+    if (!entry || (entry.deferred && index !== this.activeIndex)) return;
+    const ticket = Symbol();
+    this.refreshes.set(index, ticket);
+    try {
+      const result = await this.port.loadBookWindow(this.bookId, {
+        mode: "chapter",
+        chapterIndex: index,
+      });
+      if (this.closed || this.refreshes.get(index) !== ticket || !this.entries.includes(entry)) {
+        this.release(result.windowId);
+        return;
+      }
+      return this.install(entry, result);
+    } finally {
+      if (this.refreshes.get(index) === ticket) this.refreshes.delete(index);
+    }
+  }
+
   private coldest() {
     return Array.from(this.windows.keys()).find(
       (key) => key !== this.activeIndex && key !== this.previousIndex && key !== this.lastDemand,
@@ -226,6 +252,11 @@ export class BookWindow {
       this.release(result.windowId);
       return;
     }
+    return this.install(entry, result);
+  }
+
+  private install(entry: ReaderChapter, result: ReaderWindow) {
+    const index = entry.index;
     const raw = result.chapters?.[0];
     let body;
     try {
@@ -238,8 +269,9 @@ export class BookWindow {
       this.release(result.windowId);
       throw new Error("Chapter directory changed");
     }
-    const oldest = this.windows.size >= 3 ? this.coldest() : undefined;
-    if (this.windows.size >= 3) {
+    const needsSpace = !this.windows.has(index) && this.windows.size >= 3;
+    const oldest = needsSpace ? this.coldest() : undefined;
+    if (needsSpace) {
       if (oldest === undefined) {
         this.release(result.windowId);
         return;
@@ -248,11 +280,11 @@ export class BookWindow {
       this.windows.delete(oldest);
     }
     const priorToken = this.windows.get(index);
-    if (priorToken && priorToken !== result.windowId) this.release(priorToken);
     this.windows.set(index, result.windowId);
     this.entries = this.entries.map((item) =>
       item.index === index ? body : item.index === oldest ? placeholder(item) : item,
     );
+    if (priorToken && priorToken !== result.windowId) this.release(priorToken);
     return body;
   }
 }

@@ -53,6 +53,7 @@ type Props = {
   reader: UnifiedReaderViewProps;
   chapter: ReaderChapter;
   panel: SidePanel;
+  dictionary?: { refreshKey: number; onOpenSettings: () => void } | undefined;
   close: () => void;
   jump: (location: NonNullable<UnifiedReaderViewProps["initialLocation"]>) => void;
   paneMode?: ReaderPaneMode;
@@ -595,11 +596,13 @@ function BookSearch({
   reader,
   jump,
   lookup,
+  dictionary,
   at,
 }: {
   reader: UnifiedReaderViewProps;
   jump: Props["jump"];
   lookup?: string;
+  dictionary?: Props["dictionary"];
   at?: TextPlace;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -694,10 +697,11 @@ function BookSearch({
       {lookup ? (
         <div className="mb-4">
           <ReaderDictionaryPanel
-            term={term}
-            onSelectTerm={(next) => setQuery(next)}
+            term={lookup}
+            refreshKey={dictionary?.refreshKey ?? 0}
+            onSelectTerm={setQuery}
             onOpenSystemLookup={reader.onOpenSystemLookup}
-            onOpenDictionarySettings={reader.onOpenDictionarySettings}
+            onOpenDictionarySettings={dictionary?.onOpenSettings}
             onNotify={reader.onNotify}
           />
           <h3 className="mt-4">本书此前出现</h3>
@@ -1881,7 +1885,19 @@ export function ReaderSideDrawers(props: Props) {
       ? panel.paragraphs
       : undefined;
   const body = (
-    <div className="reader-side">
+    <div
+      className="reader-side"
+      onPointerDown={
+        typeof panel === "object" && "term" in panel
+          ? (event) => event.stopPropagation()
+          : undefined
+      }
+      onClick={
+        typeof panel === "object" && "term" in panel
+          ? (event) => event.stopPropagation()
+          : undefined
+      }
+    >
       {panel === "toc" ? (
         <Contents key={reader.book.id} {...props} />
       ) : panel === "notes" ? (
@@ -1896,6 +1912,7 @@ export function ReaderSideDrawers(props: Props) {
           reader={reader}
           jump={jump}
           lookup={panel.term}
+          dictionary={props.dictionary}
           at={panel.at}
         />
       ) : (

@@ -613,6 +613,34 @@ export function bindReaderFrame(
   };
 }
 
+// The EPUB upgrader can merge a row of glyphs into the surrounding text.
+// Keep the old character's viewport ratio even if paragraph indices shifted.
+export function relocateReadingAnchor(
+  point: ReaderPosition,
+  before: ReaderChapter["paragraphs"],
+  after: ReaderChapter["paragraphs"],
+): ReaderPosition | null {
+  const index = point.paragraphIndex;
+  if (index === undefined || index < 0 || point.landing || point.atEnd) return point;
+  const old = before.find((p) => p.index === index);
+  const same = after.find((p) => p.index === index);
+  if (!old?.text || same?.text === old.text) return same ? point : null;
+  const offset = point.startUtf16 ?? 0;
+  const start = Math.max(0, offset - 24);
+  const sample = old.text.slice(start, offset + 40);
+  let best: ReaderPosition | null = null;
+  let distance = Infinity;
+  for (const p of after) {
+    if (Math.abs(p.index - index) >= distance) continue;
+    const match = p.text.indexOf(sample);
+    if (match < 0) continue;
+    distance = Math.abs(p.index - index);
+    best = { ...point, paragraphIndex: p.index, startUtf16: match + offset - start };
+  }
+  // With no surviving text or paragraph, keep the current scroll/page offset.
+  return best ?? (same ? point : null);
+}
+
 // A reflow is not a jump. Let the layout owner keep its original character
 // instead of replacing it with the start of a temporary, narrower page.
 export function retainReadingAnchor(container: HTMLElement) {

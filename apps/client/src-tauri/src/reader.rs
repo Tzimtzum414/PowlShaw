@@ -19,8 +19,6 @@ use tauri::AppHandle;
 pub(crate) mod illustrations;
 static UPGRADE_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
-// Non-Android dispatchers can register once without extending the reader IPC.
-#[allow(dead_code)]
 pub(crate) fn register_upgrade_emitter(app: &tauri::AppHandle) {
     UPGRADE_APP.get_or_init(|| app.clone());
 }

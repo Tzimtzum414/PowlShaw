@@ -5,6 +5,7 @@ import type { DictionaryLookupResponse } from "@/ports/types";
 
 export interface ReaderDictionaryPanelProps {
   readonly term: string;
+  readonly refreshKey?: number;
   readonly onSelectTerm?: (nextTerm: string) => void;
   readonly onOpenSystemLookup?: ((term: string) => Promise<boolean>) | undefined;
   readonly onOpenDictionarySettings?: (() => void) | undefined;
@@ -121,8 +122,13 @@ const DictionaryEntryBody = memo(function DictionaryEntryBody({
   );
 });
 
+export function dictionaryTabs(entries: DictionaryLookupResponse["entries"]) {
+  return Array.from(new Map(entries.map((entry) => [entry.dictionaryId, entry])).values());
+}
+
 export function ReaderDictionaryPanel({
   term,
+  refreshKey = 0,
   onSelectTerm,
   onOpenSystemLookup,
   onOpenDictionarySettings,
@@ -131,23 +137,31 @@ export function ReaderDictionaryPanel({
   const port = getClientPort();
   const [query, setQuery] = useState(term);
   const [tab, setTab] = useState<string | null>(null);
+  const [history, setHistory] = useState<{ word: string; tab: string | null }[]>([]);
   const lookup = useCallback(
     (word: string) => {
+      if (word === query) return;
+      setHistory((stack) => [...stack, { word: query, tab }]);
+      setTab(null);
       setQuery(word);
       onSelectTerm?.(word);
     },
-    [onSelectTerm],
+    [onSelectTerm, query, tab],
   );
-  useEffect(() => {
-    setQuery(term);
-  }, [term]);
+  function backTerm() {
+    const previous = history.at(-1);
+    if (!previous) return;
+    setHistory((stack) => stack.slice(0, -1));
+    setTab(previous.tab);
+    setQuery(previous.word);
+    onSelectTerm?.(previous.word);
+  }
   const [loading, setLoading] = useState(false);
   const [response, setResponse] = useState<DictionaryLookupResponse | null>(null);
   const [error, setError] = useState(false);
 
   useEffect(() => {
     const clean = query.trim();
-    setTab(null);
     setResponse(null);
     if (!clean || !port.lookupDictionary) {
       setLoading(false);
@@ -171,14 +185,31 @@ export function ReaderDictionaryPanel({
     return () => {
       active = false;
     };
-  }, [port, query]);
+  }, [port, query, refreshKey]);
+
+  const uniqueDictionaries = dictionaryTabs(response?.entries ?? []);
+  const activeId =
+    uniqueDictionaries.find((entry) => entry.dictionaryId === tab)?.dictionaryId ??
+    uniqueDictionaries[0]?.dictionaryId;
 
   return (
     <section
       className="mb-5 flex flex-col gap-3"
       aria-label="词典释义"
+      onPointerDown={(event) => event.stopPropagation()}
+      onPointerUp={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
     >
+      {history.length > 0 && (
+        <button
+          type="button"
+          className="reader-action ps-ui-label min-h-[44px] self-start text-[var(--ink-secondary)]"
+          onClick={backTerm}
+        >
+          <Icon name="arrow-left" size={15} />
+          返回上一词
+        </button>
+      )}
       <div className="flex items-baseline justify-between gap-2">
         <h3 className="ps-display-title m-0 min-w-0 wrap-anywhere text-[18px] text-[var(--ink-primary)]">
           {query}
@@ -225,15 +256,15 @@ export function ReaderDictionaryPanel({
 
       {!loading && !error && response && response.entries.length > 0 && (
         <div className="flex flex-col divide-y divide-[var(--border-hair)] border-y border-[var(--border-hair)]">
-          {response.entries.length > 1 && (
+          {uniqueDictionaries.length > 1 && (
             <div role="group" aria-label="选择词典" className="flex flex-wrap gap-2 py-2">
-              {response.entries.map((entry) => (
+              {uniqueDictionaries.map((entry) => (
                 <button
                   type="button"
                   key={entry.dictionaryId}
                   className="ps-choice min-h-[44px] max-w-full wrap-anywhere"
                   data-local="true"
-                  aria-pressed={(tab ?? response.entries[0]?.dictionaryId) === entry.dictionaryId}
+                  aria-pressed={activeId === entry.dictionaryId}
                   onClick={() => setTab(entry.dictionaryId)}
                 >
                   {entry.dictionaryName}
@@ -242,7 +273,7 @@ export function ReaderDictionaryPanel({
             </div>
           )}
           {response.entries
-            .filter((entry) => entry.dictionaryId === (tab ?? response.entries[0]?.dictionaryId))
+            .filter((entry) => entry.dictionaryId === activeId)
             .map((entry, idx) => (
               <article key={`${entry.dictionaryId}-${idx}`} className="py-3">
                 <div className="mb-1.5 flex items-baseline justify-between gap-2">
@@ -273,10 +304,8 @@ export function ReaderDictionaryPanel({
       {!loading && !error && (!response || response.entries.length === 0) && (
         <div className="rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-whisper)] px-3 py-2.5">
           <p className="ps-ui-label m-0 text-[13px] text-[var(--ink-secondary)]">
-            本地词典未查到该词条。
-            {onOpenDictionarySettings
-              ? "可在「设置 → 离线词典管理」导入 StarDict 或 MDict 词典。"
-              : ""}
+            本地词典未查到该词条。可点击上方「管理词典」或前往「我的 → 离线词典管理」导入
+            StarDict、MDict 或词表。
           </p>
         </div>
       )}
@@ -284,18 +313,20 @@ export function ReaderDictionaryPanel({
       {!loading && response && response.suggestions.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="ps-ui-label text-[12px] text-[var(--ink-secondary)]">相近词：</span>
-          {response.suggestions.slice(0, 6).map((word) => (
-            <button
-              key={word}
-              type="button"
-              className="ps-choice ps-choice--compact min-h-[44px] text-[12px]"
-              data-local="true"
-              onClick={() => lookup(word)}
-            >
-              <Icon name="search" size={12} />
-              <span>{word}</span>
-            </button>
-          ))}
+          {Array.from(new Set(response.suggestions))
+            .slice(0, 6)
+            .map((word) => (
+              <button
+                key={word}
+                type="button"
+                className="ps-choice ps-choice--compact min-h-[44px] text-[12px]"
+                data-local="true"
+                onClick={() => lookup(word)}
+              >
+                <Icon name="search" size={12} />
+                <span>{word}</span>
+              </button>
+            ))}
         </div>
       )}
     </section>

@@ -120,6 +120,16 @@ const loadTypography = () => {
   });
   return pending;
 };
+const DictionaryManagerPanel = lazy(() =>
+  import("../features/profile/DictionaryManagerPanel").then((m) => ({
+    default: m.DictionaryManagerPanel,
+  })),
+);
+const TranslationSettingsPanel = lazy(() =>
+  import("../features/profile/TranslationSettingsPanel").then((m) => ({
+    default: m.TranslationSettingsPanel,
+  })),
+);
 const ReaderTypographyDrawer = lazy(async () => ({
   default: (await loadTypography()).ReaderTypographyDrawer,
 }));
@@ -215,8 +225,7 @@ export interface UnifiedReaderViewProps {
   readonly onRemoveCustomFont?: (id: string) => Promise<void>;
   readonly onReloadWithEncoding?: (encoding: TxtEncoding) => Promise<void>;
   readonly onWithdrawBubble?: (bubbleId: string) => Promise<void>;
-  readonly onOpenTranslationSettings?: () => void;
-  readonly onOpenDictionarySettings?: () => void;
+  readonly retainChapterAnchor?: import("react").Ref<(index: number) => void>;
   readonly isDark: boolean;
   readonly interfacePaper?: InterfacePaper;
   readonly isLoggedIn: boolean;
@@ -249,7 +258,7 @@ export interface UnifiedReaderViewProps {
   readonly onClose: () => void;
 }
 
-class ShareEditorErrorBoundary extends Component<
+class ReaderPanelErrorBoundary extends Component<
   { children: ReactNode; onClose: () => void },
   { failed: boolean }
 > {
@@ -264,10 +273,10 @@ class ShareEditorErrorBoundary extends Component<
     return (
       <div className="space-y-3 py-4 text-center">
         <p role="alert" className="ps-ui-label text-[14px] text-[var(--ink-primary)]">
-          编辑器加载失败
+          面板加载失败
         </p>
         <button type="button" className="reader-action" onClick={this.props.onClose}>
-          返回阅读
+          关闭
         </button>
       </div>
     );
@@ -676,6 +685,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     const el = frame();
     if (el) retainReadingAnchor(el);
   }, []);
+  useImperativeHandle(
+    reader.retainChapterAnchor,
+    () => (index) => {
+      if (chapter.index === index) beforeReflow();
+    },
+    [beforeReflow, chapter.index],
+  );
   const announceOpening = useEffectEvent(() => {
     if (!document.querySelector('dialog[open], [aria-modal="true"]'))
       stage.current?.focus({ preventScroll: true });
@@ -798,6 +814,33 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const modalPanel = !!panel && !typePinned;
   const [translationSheetOpen, setTranslationSheetOpen] = useState(false);
   const translation = useBookTranslation(book, chapter, reader.onNotify);
+  const [settings, setSettings] = useState<"dictionary" | "translation" | null>(null);
+  const [dictionaryRefresh, setDictionaryRefresh] = useState(0);
+  const [translationSource, setTranslationSource] = useState<Pick<
+    PendingSelectionState,
+    "paragraphIndex" | "startUtf16" | "endUtf16" | "exact"
+  > | null>(null);
+  const closeSettings = () => {
+    setSettings(null);
+    if (settings === "dictionary") setDictionaryRefresh((n) => n + 1);
+    if (settings === "translation") void translation.reloadSettings();
+  };
+  const closeTranslation = () => {
+    setTranslationSheetOpen(false);
+    setTranslationSource(null);
+  };
+  const { translateSelection, cancelSelection, isConfigured } = translation;
+  const translate = useCallback(() => {
+    if (!translationSource || !isConfigured) return;
+    const { paragraphIndex, startUtf16, endUtf16, exact } = translationSource;
+    void translateSelection(paragraphIndex, startUtf16, endUtf16, exact);
+  }, [translationSource, isConfigured, translateSelection]);
+  // A language change or consent decision replaces only this selection job.
+  useEffect(() => {
+    if (!translationSource) return;
+    translate();
+    return cancelSelection;
+  }, [translate, translationSource, cancelSelection]);
   const temporary = !!(
     pending ||
     modalPanel ||
@@ -805,6 +848,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     selection ||
     menu ||
     footnoteOpen ||
+    settings ||
     translationSheetOpen ||
     translation.needsCoReadingConfirm ||
     sharing
@@ -814,7 +858,16 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   useReaderSelectionMenu(
     surface,
     reader.onSelectionMenuSuppressed,
-    !!(modalPanel || note || (side && !pinned) || menu || footnoteOpen || sharing),
+    !!(
+      modalPanel ||
+      note ||
+      (side && !pinned) ||
+      menu ||
+      footnoteOpen ||
+      sharing ||
+      settings ||
+      translationSheetOpen
+    ),
   );
   const rest = useReadingRestClock({ minutes: restMinutes, active: true, paused: blocked });
   const onScrollPause = useEffectEvent(() => {
@@ -1639,7 +1692,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     else if (side && (!pinned || native)) closeSide();
     else leaveFromHud();
   };
-  useBackHandler(!pending && !note && panel !== "memo", () => back(true));
+  useBackHandler(!pending && !note && panel !== "memo" && !translationSheetOpen && !settings, () =>
+    back(true),
+  );
+  useBackHandler(!!settings, closeSettings);
   async function bookmark() {
     try {
       const point = readingPoint(chapter, viewport.current?.snapshot());
@@ -1864,7 +1920,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           openMemo={memo}
           openFinis={openFinis}
           openTranslation={() => {
-            setHud(false);
+            hideHud();
             setTranslationSheetOpen(true);
           }}
           translationActive={translation.mode !== "off"}
@@ -1898,6 +1954,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           chapter={chapter}
           requestShare={(destination, quote) => requestShare(selection, destination, quote)}
           edit={(target) => setNote({ editorInstanceId: ++nextEditorId.current, target })}
+          translate={() => {
+            if (comic || !isSelectionRevealed(selection)) return clearHiddenSelection();
+            hideHud();
+            const { paragraphIndex, startUtf16, endUtf16, exact } = selection;
+            setTranslationSource({ paragraphIndex, startUtf16, endUtf16, exact });
+            setTranslationSheetOpen(true);
+          }}
           lookup={(term) =>
             isSelectionRevealed(selection)
               ? open({
@@ -2015,6 +2078,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           <ReaderSideDrawers
             editsRef={editsRef}
             reader={reader}
+            dictionary={{
+              refreshKey: dictionaryRefresh,
+              onOpenSettings: () => setSettings("dictionary"),
+            }}
             panel={panel}
             chapter={chapter}
             openBubble={openBubble}
@@ -2036,9 +2103,32 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         isCoReading={book.origin === "coreading"}
         onModeChange={translation.setMode}
         onTargetLangChange={translation.setTargetLang}
-        onOpenSettings={reader.onOpenTranslationSettings}
-        onClose={() => setTranslationSheetOpen(false)}
+        controls={translation.controls}
+        selection={
+          translationSource
+            ? { original: translationSource.exact, result: translation.selection, retry: translate }
+            : undefined
+        }
+        onOpenSettings={() => setSettings("translation")}
+        onClose={closeTranslation}
       />
+      {settings && (
+        <WarmDrawer
+          open
+          title={settings === "dictionary" ? "离线词典管理" : "翻译设置"}
+          onClose={closeSettings}
+        >
+          <ReaderPanelErrorBoundary onClose={closeSettings}>
+            <Suspense fallback={<p role="status">正在加载设置…</p>}>
+              {settings === "dictionary" ? (
+                <DictionaryManagerPanel onNotify={reader.onNotify} />
+              ) : (
+                <TranslationSettingsPanel onNotify={reader.onNotify} />
+              )}
+            </Suspense>
+          </ReaderPanelErrorBoundary>
+        </WarmDrawer>
+      )}
       {translation.needsCoReadingConfirm && (
         <ConfirmDialog<"confirm">
           title="使用自有接口翻译共读书"
@@ -2046,7 +2136,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           cancelLabel="取消"
           actions={[{ value: "confirm", label: "开启翻译", tone: "default" }]}
           onChoose={() => translation.confirmCoReadingTranslation()}
-          onDismiss={translation.dismissCoReadingConfirm}
+          onDismiss={() => {
+            translation.dismissCoReadingConfirm();
+            if (translationSource) closeTranslation();
+          }}
         />
       )}
       {shareTicket?.phase === "compose" && reader.onPublishShare && (
@@ -2060,7 +2153,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           title={shareTicket.destination === "circle" ? "分享到书友圈" : "发到展厅随笔"}
           onClose={dismissShare}
         >
-          <ShareEditorErrorBoundary onClose={dismissShare}>
+          <ReaderPanelErrorBoundary onClose={dismissShare}>
             <Suspense
               fallback={
                 <p role="status" className="ps-ui-label py-6 text-center">
@@ -2076,7 +2169,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
                 onPublish={reader.onPublishShare}
               />
             </Suspense>
-          </ShareEditorErrorBoundary>
+          </ReaderPanelErrorBoundary>
         </WarmDrawer>
       )}
     </div>

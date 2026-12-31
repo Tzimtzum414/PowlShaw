@@ -19,6 +19,7 @@ import {
   measureReaderSpread,
   readerColumns,
   captureReadingAnchor,
+  relocateReadingAnchor,
   placeReaderPosition,
 } from "./readerAnchor";
 
@@ -669,6 +670,8 @@ export function useReaderLayout({
   // The command is independent of a request still loading behind this surface.
   const applied = useRef<{
     owner: Placement;
+    paragraphs: ReaderChapter["paragraphs"];
+    key: string;
     command: number;
     metrics: string;
     preparing: boolean;
@@ -685,7 +688,17 @@ export function useReaderLayout({
       direction.current = target.landing || target.atEnd ? -1 : 1;
       setJumpFocus(jumpParagraph(target));
     }
-    applied.current = { owner: current, command, metrics, preparing };
+    if (
+      !jump &&
+      prior?.key === key &&
+      prior.paragraphs !== paragraphs &&
+      prior.paragraphs.length &&
+      anchor.current
+    ) {
+      anchor.current = relocateReadingAnchor(anchor.current, prior.paragraphs, paragraphs);
+      lastCaptured.current = anchor.current;
+    }
+    applied.current = { owner: current, command, metrics, preparing, key, paragraphs };
     if (jump || prior?.owner !== current) current.measure(jump ? "command" : "content");
     else if (prior.metrics !== metrics || prior.preparing !== preparing) current.measure("metrics");
   }, [

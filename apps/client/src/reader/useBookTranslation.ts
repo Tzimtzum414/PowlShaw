@@ -57,9 +57,6 @@ export interface TranslationSheetControls {
   providerModel: string | null;
   progress: { total: number; done: number; failed: number; error: string | null };
 }
-export type TranslationModeHandler = ((mode: TranslationDisplayMode) => void) & {
-  controls?: TranslationSheetControls;
-};
 
 function diagnostic(code: unknown): string {
   const messages: Record<string, string> = {
@@ -318,7 +315,7 @@ export function useBookTranslation(
         return;
       }
       if (!activeProvider || !port.startTranslation) {
-        if (mode === "retry") onNotify("请先在「设置 → 沉浸式翻译接口」配置接口密钥");
+        if (mode === "retry") onNotify("请先在翻译设置中配置接口密钥。");
         return;
       }
       if (origin === "coreading" && !coReadingAuthorized) {
@@ -458,6 +455,7 @@ export function useBookTranslation(
     origin,
     coReadingTakenDown,
     chapter.key,
+    chapter.windowGeneration,
     profileKey,
     isConfigured,
     prefs.mode,
@@ -500,19 +498,30 @@ export function useBookTranslation(
     }
   }, [ackKey, needsCoReadingConfirm, prefs, bookScopeKey]);
 
+  const cancelSelection = useCallback(() => {
+    selectionGen.current = nextGeneration();
+    setSelection(null);
+    for (const [jobId, batch] of jobs.current) {
+      if (batch.selection) {
+        jobs.current.delete(jobId);
+        void port.cancelJob?.(jobId).catch(() => {});
+      }
+    }
+  }, [port]);
+
   const translateSelection = useCallback(
     async (paragraphIndex: number, startUtf16: number, endUtf16: number, selectedText: string) => {
+      cancelSelection();
       if (!activeProvider || !port.startTranslation) {
-        onNotify("请先配置翻译接口。");
+        setSelection({ text: "", error: "当前设备无法使用翻译接口。" });
         return;
       }
       if (coReadingTakenDown) {
-        onNotify("该书已下架，无法翻译。");
+        setSelection({ text: "", error: "该书已下架，无法翻译。" });
         return;
       }
       if (!coReadingAuthorized) {
         setNeedsCoReadingConfirm(prefs.mode);
-        onNotify("确认后请重新选择要翻译的文字。");
         return;
       }
       const p = byIndex.get(paragraphIndex);
@@ -524,16 +533,10 @@ export function useBookTranslation(
         !selectedText.trim() ||
         p.text.slice(startUtf16, endUtf16) !== selectedText
       ) {
-        onNotify("请在同一段内重新选择文字。");
+        setSelection({ text: "", error: "请在同一段内重新选择文字。" });
         return;
       }
       const generation = nextGeneration();
-      for (const [jobId, batch] of jobs.current) {
-        if (batch.selection) {
-          jobs.current.delete(jobId);
-          void port.cancelJob?.(jobId).catch(() => {});
-        }
-      }
       selectionGen.current = generation;
       setSelection({ text: "", loading: true });
       try {
@@ -556,7 +559,7 @@ export function useBookTranslation(
     [
       activeProvider,
       port,
-      onNotify,
+      cancelSelection,
       coReadingTakenDown,
       coReadingAuthorized,
       prefs.mode,
@@ -593,17 +596,12 @@ export function useBookTranslation(
     }
     return summary;
   }, [translations]);
-  // Keep the existing reader call site usable until it passes controls explicitly.
   const controls: TranslationSheetControls = {
     reloadSettings,
     clearBookCache,
     providerModel: activeProvider?.model ?? null,
     progress,
   };
-  const setMode: TranslationModeHandler = Object.assign(
-    (mode: TranslationDisplayMode) => applyMode(mode),
-    { controls },
-  );
   const setTargetLang = useCallback(
     (lang: string) => {
       const next: BookTranslationPrefs = { ...prefs, targetLang: lang };
@@ -642,8 +640,9 @@ export function useBookTranslation(
       }
     },
     confirmCoReadingTranslation,
-    setMode,
+    setMode: applyMode,
     controls,
+    cancelSelection,
     translateSelection,
     selection,
     reloadSettings,

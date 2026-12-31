@@ -111,8 +111,6 @@ pub(super) fn schedule(
     chapter: Option<u64>,
     #[cfg(target_os = "android")] app: &AppHandle,
 ) -> Result<()> {
-    #[cfg(target_os = "android")]
-    register_upgrade_emitter(app);
     let key = (p.dir.clone(), book.to_owned());
     if !ACTIVE.lock().unwrap().insert(key.clone()) {
         return Ok(());
@@ -186,10 +184,6 @@ fn run_upgrade(
 }
 pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
     let p = c.part(book_id)?;
-    #[cfg(target_os = "android")]
-    if let Some(app) = crate::library_ops::READER_APP.get() {
-        register_upgrade_emitter(app);
-    }
     let (uri, copy) = binding(p, book_id)?;
     let mut file = open_archive(
         #[cfg(target_os = "android")]

@@ -755,8 +755,6 @@ export function App() {
   const [cloudSyncSection, setCloudSyncSection] = useState<CloudSyncFocusTarget>("overview");
   const reconcileSync = useRef<() => void>(() => {});
   const [openSettingsNonce, setOpenSettingsNonce] = useState(0);
-  const [openSettingsTarget, setOpenSettingsTarget] =
-    useState<import("@/features/profile/ProfileDashboardView").SettingsPage>("settings");
   const [systemTheme, setSystemTheme] = useState<"light" | "dark">(() =>
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches
       ? "dark"
@@ -1028,6 +1026,8 @@ export function App() {
   const openGeneration = useRef(0);
   const txtReloadSequence = useRef(0);
   const pendingBook = useRef<ShelfBook | null>(null);
+  const openingUpgrades = useRef(new Set<number>());
+  const retainChapterAnchor = useRef<((index: number) => void) | null>(null);
   const cancelPendingOpen = useCallback(() => {
     ++openGeneration.current;
     pendingBook.current = null;
@@ -1277,10 +1277,12 @@ export function App() {
     enabled: appLockLoaded === "ready" && !isAppLocked,
     readingActive: Boolean(openTarget),
   });
+  const canDownloadUpdate =
+    nativePlatform() !== "ios" && updater.info?.canInAppDownload && !updater.downloadFallback;
   const updateControls = {
     updatePrefs: updater.prefs,
     onUpdateUpdatePrefs: updater.updatePrefs,
-    onOpenUpdateModal: () => updater.setModalOpen(true),
+    ...(canDownloadUpdate && { onOpenUpdateModal: () => updater.setModalOpen(true) }),
     updateDownloadedVersion: updater.downloadedVersion,
     onInstallDownloadedUpdate: updater.installDownloaded,
   };
@@ -1563,6 +1565,58 @@ export function App() {
     );
   }, [port, read, publishFonts]);
 
+  // The importer emits one event per spine. Batch annotation reads across a burst,
+  // but publish a refreshed visible chapter as soon as its new window is bound.
+  const upgradeTimer = useRef<number | undefined>(undefined);
+  const refreshUpgradedBook = useCallback(
+    (bookId: string, indices: readonly number[]) => {
+      const current = reader.current;
+      if (!current || current.book.id !== bookId || current.book.origin !== "local") return;
+      const source = current.window;
+      const owner = accountGeneration.current;
+      const live = () =>
+        reader.current === current &&
+        current.window === source &&
+        owner === accountGeneration.current &&
+        !changingSession.current;
+      for (const index of new Set(indices)) {
+        void source
+          .refreshChapter(index)
+          .then((chapter) => {
+            if (!chapter || !live() || chapter.windowInvalidated?.aborted) return;
+            retainChapterAnchor.current?.(index);
+            setOpenChapters(current.window.chapters);
+          })
+          .catch(() => {}); // Keep the old window usable if the replacement failed.
+      }
+      window.clearTimeout(upgradeTimer.current);
+      upgradeTimer.current = window.setTimeout(() => {
+        if (!live()) return;
+        const marksRequest = requests.current.get("marks");
+        const bookmarksRequest = requests.current.get("bookmarks");
+        void port
+          .listMarks(bookId)
+          .then((items) => {
+            if (live() && requests.current.get("marks") === marksRequest) {
+              setMarks((previous) => [
+                ...previous.filter((mark) => mark.bookId !== bookId),
+                ...items,
+              ]);
+            }
+          })
+          .catch(() => {});
+        void port
+          .listBookmarks(bookId)
+          .then((items) => {
+            if (live() && requests.current.get("bookmarks") === bookmarksRequest)
+              setOpenBookmarks(items);
+          })
+          .catch(() => {});
+      }, 120);
+    },
+    [port],
+  );
+
   const refreshWatchRoots = useCallback(
     () =>
       read("watchRoots", "文件夹列表刷新失败", () => port.listWatchRoots(), setWatchRoots, {
@@ -1584,11 +1638,34 @@ export function App() {
         }),
       )
       .catch(() => undefined);
+    const upgraded = import("@tauri-apps/api/event")
+      .then((events) =>
+        events.listen<{ bookId: string; chapterIndices: number[] }>(
+          "ps-book-upgraded",
+          ({ payload }) => {
+            if (disposed || !Array.isArray(payload?.chapterIndices)) return;
+            if (pendingBook.current?.id === payload.bookId) {
+              for (const index of payload.chapterIndices) openingUpgrades.current.add(index);
+            }
+            refreshUpgradedBook(payload.bookId, payload.chapterIndices);
+          },
+        ),
+      )
+      .catch(() => undefined);
     return () => {
       disposed = true;
+      window.clearTimeout(upgradeTimer.current);
+      void upgraded.then((unlisten) => unlisten?.());
       void listen.then((unlisten) => unlisten?.());
     };
-  }, [appLockLoaded, isAppLocked, refreshShelf, refreshGroups, refreshWatchRoots]);
+  }, [
+    appLockLoaded,
+    isAppLocked,
+    refreshShelf,
+    refreshGroups,
+    refreshWatchRoots,
+    refreshUpgradedBook,
+  ]);
 
   const clearLibrary = useCallback(() => {
     libraryHead.current = null;
@@ -3034,6 +3111,7 @@ export function App() {
         !changingSession.current &&
         !isWithdrawn(book, deniedBooks.current);
       ++txtReloadSequence.current;
+      openingUpgrades.current.clear();
       pendingBook.current = book;
       const point = book.currentLocator;
       if (!target && point) {
@@ -3084,6 +3162,8 @@ export function App() {
         setOpenBookId(book.id);
         void refreshBookmarks(book.id);
         void refreshBubbles(book);
+        if (openingUpgrades.current.size)
+          refreshUpgradedBook(book.id, [...openingUpgrades.current]);
       } catch {
         if (current()) notify("这本书暂时无法打开，请检查本地文件后重试", "error");
       } finally {
@@ -3101,6 +3181,7 @@ export function App() {
       revocationGeneration,
       port,
       refreshBookmarks,
+      refreshUpgradedBook,
       refreshBubbles,
     ],
   );
@@ -4606,18 +4687,7 @@ export function App() {
           return bookType.patchBookTypography(patch);
         },
         bookTypographyError: bookType.bookTypographyError,
-        onOpenTranslationSettings: () => {
-          leaveReader(() => {
-            setOpenSettingsTarget("translation");
-            selectTab("profile", () => setOpenSettingsNonce((n) => n + 1));
-          });
-        },
-        onOpenDictionarySettings: () => {
-          leaveReader(() => {
-            setOpenSettingsTarget("dictionaries");
-            selectTab("profile", () => setOpenSettingsNonce((n) => n + 1));
-          });
-        },
+        retainChapterAnchor,
         onReselectOriginal: async () => {
           const current = reader.current;
           if (!current || current.book.id !== activeBook.id || activeBook.origin !== "local")
@@ -5221,7 +5291,7 @@ export function App() {
                     });
                   }}
                   openSettingsNonce={openSettingsNonce}
-                  openSettingsTarget={openSettingsTarget}
+                  onSettingsOpened={() => setOpenSettingsNonce(0)}
                   onOpenBook={(book) => {
                     void openBook(book);
                   }}
@@ -5401,7 +5471,10 @@ export function App() {
                   updateIgnoredVersion={updater.prefs.ignoredVersion}
                   onCheckUpdate={(fresh) => updater.checkForUpdate(fresh)}
                   onOpenExternalUrl={(url) => port.openExternalUrl(url)}
-                  onDownloadUpdate={(url) => port.openExternalUrl(url)}
+                  onDownloadUpdate={async (url) => {
+                    if (canDownloadUpdate) updater.setModalOpen(true);
+                    else await port.openExternalUrl(url);
+                  }}
                   onIgnoreUpdateVersion={(ver) => void updater.ignoreVersion(ver)}
                   onClearCache={async (clearIncompleteTransfers = false, categories) => {
                     const usage = await port.clearCache(clearIncompleteTransfers, categories);

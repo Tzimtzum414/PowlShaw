@@ -89,9 +89,13 @@ describe("章节标记与正文对齐", () => {
     ]);
     expect(rich.get(1)!.quoted).toBe(true);
   });
-  it("正文与标记有出入时整章按纯文本显示", () => {
+  it("正文与标记有出入时只跳过不匹配的段落", () => {
     expect(align("<p><b>甲乙丙</b></p>", "甲乙丁")).toBeNull();
-    expect(align("<p><b>甲乙</b></p>", "甲乙", "多出来的段")).toBeNull();
+    for (const html of ["<p><b>甲乙</b></p>", "<p><b>甲乙</b></p><p>不匹配</p>"]) {
+      const rich = align(html, "甲乙", "多出来的段");
+      expect(rich?.get(0)?.styles).toEqual([{ start: 0, end: 2, style: "strong" }]);
+      expect(rich?.has(1)).toBe(false);
+    }
   });
   it("被错标成标题的正文按正文显示", () => {
     const rich = align(

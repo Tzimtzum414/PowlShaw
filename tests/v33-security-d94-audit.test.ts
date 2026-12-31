@@ -68,13 +68,25 @@ describe("v3.3 updater", () => {
       "Ok(ip) => public_ip(ip)",
     );
     ordered(
-      block(updater, "fn request_download("),
+      block(updater, "fn redirect_policy("),
       "Policy::custom",
-      "if !redirect_allowed(attempt.url(), origin.as_ref(), attempt.previous().len())",
+      "let url = attempt.url()",
+      "base.origin() == url.origin()",
+      'Some("powlshaw.com" | "www.powlshaw.com" | "github.com")',
+      "if (metadata && !metadata_host) || !redirect_allowed(url, origin.as_ref(), attempt.previous().len())",
       'attempt.error("update_redirect_denied")',
       "else { attempt.follow() }",
+    );
+    assert.strictEqual(
+      block(updater, "fn version_redirect_policy("),
+      compact("redirect_policy(origin, true)"),
+    );
+    ordered(
+      block(updater, "fn request_download("),
+      "let policy = redirect_policy(origin, false)",
+      "ProxyMode::Direct => false",
       ".https_only(true)",
-      ".dns_resolver(Arc::new(PublicDns))",
+      "if !uses_proxy { builder = builder.dns_resolver(Arc::new(PublicDns)); }",
       ".redirect(policy)",
       ".get(url)",
     );
@@ -90,6 +102,7 @@ describe("v3.3 updater", () => {
     const hosts = block(updater, "fn redirect_host_allowed(");
     const allowed = [
       "powlshaw.com",
+      "www.powlshaw.com",
       "github.com",
       "release-assets.githubusercontent.com",
       "objects.githubusercontent.com",

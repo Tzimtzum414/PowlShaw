@@ -27,6 +27,7 @@ export interface SelectionDockProps {
   readonly onOpenNoteEditor: () => void;
   readonly onOpenExcerptCard: () => void;
   readonly onOpenDictionary: () => void;
+  readonly onTranslate?: (() => void) | undefined;
   readonly onShareToCircle: () => void;
   readonly onSendToSalon?: () => void;
   readonly onDismiss?: () => void;
@@ -64,6 +65,7 @@ export function SelectionDock({
   onOpenNoteEditor,
   onOpenExcerptCard,
   onOpenDictionary,
+  onTranslate,
   onShareToCircle,
   onSendToSalon,
   onDismiss,
@@ -366,6 +368,11 @@ export function SelectionDock({
           <button type="button" onClick={onOpenDictionary} className={dockButton}>
             查词
           </button>
+          {onTranslate && (
+            <button type="button" onClick={onTranslate} className={dockButton}>
+              翻译
+            </button>
+          )}
           {!isCoReading ? (
             <button type="button" onClick={() => setView({ kind: "more" })} className={dockButton}>
               更多
