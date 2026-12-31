@@ -11,8 +11,8 @@ use std::ops::Range;
 use zip::ZipArchive;
 
 const OPS: &str = "http://www.idpf.org/2007/ops";
-const MAX_REFERENCES: usize = 128;
-const MAX_BODY: usize = 4096;
+const MAX_REFERENCES: usize = 1024;
+const MAX_BODY: usize = 16384;
 
 fn tokens<'a>(node: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
     [
@@ -30,13 +30,18 @@ fn kind(node: Node) -> Option<&'static str> {
         .chain([node.tag_name().name()])
         .find_map(|s| match s.trim_start_matches("doc-") {
             "glossref" | "glossdef" | "glossary" | "dd" => Some("glossary"),
-            "biblioref" | "biblioentry" | "citation" => Some("citation"),
+            "blockquote" | "cite" | "figcaption" | "epigraph" | "biblioref" | "biblioentry"
+            | "citation" => Some("citation"),
             "annotation" | "annoref" => Some("annotation"),
             "footnote"
             | "noteref"
             | "endnote"
             | "rearnote"
             | "zhushi"
+            | "kindle-footnote"
+            | "calibre-noteref"
+            | "footnote-ref"
+            | "duokan-footnote-link"
             | "note-link"
             | "duokan-footnote"
             | "duokan-footnote-item"
@@ -161,7 +166,7 @@ pub(super) fn references<'z>(
             let explicit = noteref(a) || a.parent_element().is_some_and(noteref);
             let source_id = a
                 .ancestors()
-                .find_map(|n| n.attribute("id"))
+                .find_map(|n| n.attribute("id").or_else(|| n.attribute("name")))
                 .map(str::to_owned);
             let label: String = a
                 .descendants()
@@ -177,8 +182,9 @@ pub(super) fn references<'z>(
                     .any(|n| n.has_tag_name("sup"));
             if (doc != source && !documents.contains(doc))
                 || (doc == source
-                    && a.ancestors()
-                        .any(|n| n.attribute("id") == Some(fragment.as_str())))
+                    && a.ancestors().any(|n| {
+                        n.attribute("id").or_else(|| n.attribute("name")) == Some(fragment.as_str())
+                    }))
                 || (!candidate && source_id.is_none())
                 || matches!(label.trim(), "↑" | "↩" | "返回" | "返" | "return")
             {
@@ -306,7 +312,7 @@ impl<'z> Notes<'z> {
             };
             let target = target_positions(&doc, path, sink)?;
             for node in doc.descendants().filter(|n| n.is_element()) {
-                let Some(id) = node.attribute("id") else {
+                let Some(id) = node.attribute("id").or_else(|| node.attribute("name")) else {
                     continue;
                 };
                 let Some(refs) = wanted.remove(id) else {
@@ -318,7 +324,15 @@ impl<'z> Notes<'z> {
                     && !node.has_attribute("href")
                     && !node.has_children()
                 {
-                    node.ancestors().find(|n| note_element(*n)).unwrap_or(node)
+                    node.ancestors()
+                        .find(|n| note_element(*n))
+                        .or_else(|| {
+                            node.next_sibling_element().filter(|n| {
+                                note_element(*n) || matches!(n.tag_name().name(), "p" | "div")
+                            })
+                        })
+                        .or_else(|| node.parent_element().filter(|n| n.has_tag_name("p")))
+                        .unwrap_or(node)
                 } else {
                     node
                 };
@@ -399,7 +413,7 @@ fn target_positions(
     let Some((chapter, Some(json))) = sink
         .db
         .query_row(
-            "SELECT ordinal,paragraphs_json FROM spine_items WHERE book_id=? AND href=?",
+            "SELECT ordinal,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=? AND href=?",
             params![sink.id, path],
             |row| Ok((row.get::<_, usize>(0)?, row.get::<_, Option<String>>(1)?)),
         )
@@ -420,10 +434,10 @@ fn target_positions(
                 return;
             }
             seen = Some(node.id());
-            for el in node
-                .ancestors()
-                .filter(|n| n.is_element() && (n.has_attribute("id") || note_element(*n)))
-            {
+            for el in node.ancestors().filter(|n| {
+                n.is_element()
+                    && (n.has_attribute("id") || n.has_attribute("name") || note_element(*n))
+            }) {
                 if positions.contains_key(&el.range().start) {
                     break;
                 }
@@ -652,7 +666,7 @@ mod tests {
         )?;
         let book = import(&mut p, &file, Mode::Link)?;
         let json: String = p.db.query_row(
-            "SELECT paragraphs_json FROM spine_items WHERE book_id=?",
+            "SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=?",
             [&book],
             |r| r.get(0),
         )?;
@@ -696,7 +710,7 @@ mod tests {
         let book = import(&mut p, &file, Mode::Link)?;
         let note = |db: &rusqlite::Connection| -> rusqlite::Result<(String, usize, usize, usize)> {
             db.query_row(
-                "SELECT paragraphs_json,paragraph_index,start_utf16,end_utf16
+                "SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)),paragraph_index,start_utf16,end_utf16
                  FROM spine_items JOIN epub_notes ON spine_items.id=spine_id
                  WHERE spine_items.book_id=? AND title='kept' AND label='𠮷' AND body_text='尾注'",
                 [&book],
@@ -804,23 +818,26 @@ mod tests {
         let mut p = Partition::open(dir.path(), "device")?;
         let body = format!(
             r#"<p>{}</p><aside id="fn">{}</aside>"#,
-            r##"<a href="#fn">1</a>"##.repeat(130),
-            "𠮷".repeat(4100)
+            r##"<a href="#fn">1</a>"##.repeat(1026),
+            "𠮷".repeat(16400)
         );
         let file = fixture(dir.path(), &body, "<body/>")?;
         import(&mut p, &file, Mode::Link)?;
         let counts: (usize, usize, usize) = p.db.query_row(
-            "SELECT count(*),min(length(body_text)),json_array_length(paragraphs_json)
+            "SELECT count(*),min(length(body_text)),json_array_length(coalesce(paragraphs_json,ps_inflate(paragraphs_blob)))
              FROM epub_notes JOIN spine_items ON spine_id=spine_items.id",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        assert_eq!(counts, (128, 4096, 2));
-        let text: String =
-            p.db.query_row("SELECT paragraphs_json FROM spine_items", [], |r| r.get(0))?;
+        assert_eq!(counts, (1024, 16384, 2));
+        let text: String = p.db.query_row(
+            "SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items",
+            [],
+            |r| r.get(0),
+        )?;
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&text)?,
-            ["1".repeat(130), "𠮷".repeat(4100)]
+            ["1".repeat(1026), "𠮷".repeat(16400)]
         );
         Ok(())
     }

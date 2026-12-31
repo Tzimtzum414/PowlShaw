@@ -30,7 +30,7 @@ fn page(head: &str, body: &str) -> String {
 }
 fn rows(p: &Partition, id: &str) -> Result<Vec<Row>> {
     p.db
-        .prepare("SELECT stable_chapter_key,title,paragraphs_json,html FROM spine_items WHERE book_id=? ORDER BY ordinal")?
+        .prepare("SELECT stable_chapter_key,title,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)),coalesce(html,ps_inflate(html_blob)) FROM spine_items WHERE book_id=? ORDER BY ordinal")?
         .query_map([id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?))
         })?

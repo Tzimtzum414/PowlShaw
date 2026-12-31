@@ -475,20 +475,39 @@ html:has(.ps-reader-root) {
 .reader-figure {
   break-inside: avoid-column;
   display: flex;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
   width: 100%;
+  height: auto;
+  min-height: 44px;
   padding: 0;
   background: none;
   border: 0;
-  margin-block: 0.75em;
+  margin-block: 0.85em;
   cursor: zoom-in;
+  overflow: visible;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .reader-figure img {
   display: block;
+  width: auto;
+  height: auto;
   max-width: 100%;
-  max-height: 52dvh;
-  aspect-ratio: auto 4/3;
+  max-height: min(
+    55dvh,
+    calc(100dvh - var(--reader-inset-top, 48px) - var(--reader-inset-bottom, 48px) - 3.5em)
+  );
   object-fit: contain;
+}
+.reader-caption {
+  margin-block: -0.35em 0.9em;
+  text-align: center;
+  text-indent: 0;
+  font: 400 0.86em/1.6 var(--font-marginalia);
+  color: var(--ink-secondary);
+  break-before: avoid-column;
 }
 .reader-frame[data-full-image] .reader-paragraph,
 .reader-frame[data-full-image] .reader-figure {
@@ -503,12 +522,6 @@ html:has(.ps-reader-root) {
 .reader-frame[data-full-image] .reader-paragraph > .ps-prose {
   position: absolute;
   inset: 0 auto auto 0;
-}
-.reader-figure {
-  align-items: center;
-  min-height: 44px;
-  user-select: none;
-  -webkit-user-select: none;
 }
 .reader-chip {
   font: 500 0.75rem var(--font-ui);
@@ -577,15 +590,34 @@ html:has(.ps-reader-root) {
   pointer-events: none;
 }
 .reader-tab {
+  position: relative;
+  z-index: 1;
   flex: 1;
-  padding-inline: 8px;
+  padding-inline: 10px;
   white-space: nowrap;
-  border-bottom: 2px solid transparent;
+  border: 0;
+  border-radius: var(--ps-radius-control);
+  background: transparent;
   color: var(--ink-secondary);
 }
 .reader-tab[aria-selected="true"] {
-  border-color: var(--accent-vermilion);
-  color: var(--accent-vermilion-ink);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+.reader-tab[aria-selected="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 4px 2px;
+  z-index: -1;
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  background: var(--bg-sheet);
+  box-shadow: var(--ps-segment-shadow);
+  @media (forced-colors: active) {
+    background: transparent;
+    box-shadow: none;
+    border: 2px solid Highlight;
+  }
 }
 .reader-drawer:has(.reader-discussion) {
   height: min(78dvh, calc(var(--ps-overlay-available, 100dvh) - 48px));
@@ -1758,7 +1790,6 @@ html:has(.ps-reader-root) {
     min-height: 44px;
   }
   .reader-chip,
-  .reader-figure,
   .reader-field,
   .reader-rest-setting select,
   .reader-menu .reader-rest-setting select {

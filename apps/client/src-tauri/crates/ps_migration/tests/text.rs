@@ -56,7 +56,7 @@ fn ordinary_chapters_and_per_book_indexes_survive_upgrade_and_resume() -> Result
         [],
     )?;
     p.db.execute(
-        "DELETE FROM chapter_fts WHERE book_id='real' AND ordinal=1",
+        "DELETE FROM fts_map WHERE spine_id=(SELECT id FROM spine_items WHERE book_id='real' AND ordinal=1)",
         [],
     )?;
     drop(p);

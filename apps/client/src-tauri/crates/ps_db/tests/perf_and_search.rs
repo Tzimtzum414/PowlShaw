@@ -103,7 +103,7 @@ fn seed_chapter(
 
 fn reference_fts_search(p: &Partition, book: Option<&str>, term: &str) -> Result<Vec<SearchHit>> {
     let (predicate, query) = if term.chars().count() < 3 {
-        ("instr(lower(body),lower(?1))>0", term.to_owned())
+        ("instr(lower(j.value),lower(?1))>0", term.to_owned())
     } else {
         (
             "chapter_fts MATCH ?1",
@@ -111,11 +111,10 @@ fn reference_fts_search(p: &Partition, book: Option<&str>, term: &str) -> Result
         )
     };
     let sql = format!(
-        "SELECT b.id,coalesce(o.title,b.title),f.ordinal,coalesce(s.title,''),f.paragraph,
-                substr(body,max(1,instr(lower(body),lower(?3))-35),120)
-         FROM chapter_fts f
-         JOIN local_books b ON b.id=f.book_id
-         JOIN spine_items s ON s.book_id=b.id AND s.ordinal=f.ordinal
+        "SELECT b.id,coalesce(o.title,b.title),s.ordinal,coalesce(s.title,''),m.paragraph,
+                substr(j.value,max(1,instr(lower(j.value),lower(?3))-35),120)
+         FROM chapter_fts f JOIN fts_map m ON m.id=f.rowid JOIN spine_items s ON s.id=m.spine_id
+         JOIN local_books b ON b.id=s.book_id JOIN json_each(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob))) j ON j.key=m.paragraph
          LEFT JOIN book_metadata_overrides o ON o.book_id=b.id
          WHERE {predicate}
            AND (?2 IS NULL OR b.id=?2)
@@ -976,7 +975,7 @@ fn deferred_fts_splits_179_then_1200_and_preserves_the_exact_resume_slot() -> Re
     assert_eq!(fts_cursor(&p, "b")?, (9, 1));
     assert_eq!(finish_fts_book(&mut p, "b", 180, 1199)?, 1199);
     let mut stmt =
-        p.db.prepare("SELECT ordinal,paragraph,body FROM chapter_fts ORDER BY ordinal,paragraph")?;
+        p.db.prepare("SELECT ordinal,paragraph,json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||m.paragraph||']') FROM fts_map m JOIN spine_items s ON s.id=m.spine_id ORDER BY ordinal,paragraph")?;
     let mut rows = stmt.query([])?;
     for (ordinal, count, body) in [(0, 179, "first"), (9, 1200, "second")] {
         for index in 0..count {
@@ -1184,7 +1183,7 @@ fn v3_queue_upgrade_and_worker_pragmas_are_partition_specific() -> Result<()> {
                 1
             );
             for (key, expected) in [
-                ("user_version", 3),
+                ("user_version", 4),
                 ("busy_timeout", timeout),
                 ("synchronous", synchronous),
                 ("foreign_keys", 1),

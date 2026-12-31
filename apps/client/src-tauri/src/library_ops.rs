@@ -462,7 +462,13 @@ fn account_target(client: &Client) -> Option<(PathBuf, String)> {
         .map(|p| (p.dir.clone(), p.scope.clone()))
 }
 
+// Manual EPUB maintenance also needs the platform descriptor for linked SAF files.
+#[cfg(target_os = "android")]
+pub(crate) static READER_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
 pub fn ensure_background_workers(app: &AppHandle) {
+    #[cfg(target_os = "android")]
+    READER_APP.get_or_init(|| app.clone());
     let state = app.state::<State>();
     if let Ok((dir, account)) = state.local(|c| Ok((c.personal.dir.clone(), account_target(c)))) {
         wake_purge_worker(app, dir.clone(), account);
@@ -1717,6 +1723,7 @@ mod tests {
                INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
                VALUES('a','b',0,'chapter','a',1,'["needle"]')"#,
         )?;
+        assert_eq!(ps_db::content::compact_book_content(&p.db, "b")?, 1);
         p.queue_deferred_fts("b")?;
         let mut blocker = Some(rusqlite::Transaction::new_unchecked(
             &p.db,

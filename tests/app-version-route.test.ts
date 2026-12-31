@@ -355,9 +355,9 @@ describe("GET /api/app/version", () => {
     const json = (await response.json()) as Record<string, unknown>;
     expect(json["source"]).toBe("fallback");
     expect(json["latestVersion"]).toBe(clientPkg.version);
-    expect(json["latestVersion"]).toBe("3.7.0");
-    expect(json["tagName"]).toBe("app-v3.7.0");
-    const release = (await import("../apps/web/src/config/mobile-releases/3.7.0.json")).default;
+    expect(json["latestVersion"]).toBe("3.8.0");
+    expect(json["tagName"]).toBe("app-v3.8.0");
+    const release = (await import("../apps/web/src/config/mobile-releases/3.8.0.json")).default;
     expect(json["notesSummary"]).toEqual(release.highlights);
     expect(json["releaseUrl"]).toBe("https://github.com/Tzimtzum414/PowlShaw/releases/latest");
   });
@@ -445,9 +445,9 @@ describe("GET /api/app/version", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps v3.7.0 fallback highlights non-empty and plain Chinese", async () => {
+  it("keeps v3.8.0 fallback highlights non-empty and plain Chinese", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
-    const release = (await import("../apps/web/src/config/mobile-releases/3.7.0.json")).default;
+    const release = (await import("../apps/web/src/config/mobile-releases/3.8.0.json")).default;
     const { fetchLatestAppRelease } = await import("../apps/web/src/lib/server/app-release");
     const payload = await fetchLatestAppRelease(true);
     expect(payload.source).toBe("fallback");

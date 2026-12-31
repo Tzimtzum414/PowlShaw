@@ -257,8 +257,9 @@ function SyncTabs({
             id={`${id}-tab-${key}`}
             aria-controls={`${id}-panel-${key}`}
             aria-selected={active === key}
+            data-local="true"
             tabIndex={active === key ? 0 : -1}
-            className="ps-ui-label flex min-h-[44px] min-w-[44px] flex-auto items-center justify-center gap-x-1 rounded-[var(--ps-radius-control)] border-0 bg-transparent px-3 text-[13px] whitespace-nowrap text-[var(--ink-secondary)] aria-selected:bg-[var(--bg-sheet)] aria-selected:font-semibold aria-selected:text-[var(--ink-primary)]"
+            className="ps-choice ps-ui-label flex min-h-[44px] min-w-[44px] flex-auto items-center justify-center gap-x-1.5 whitespace-nowrap text-[13px]"
             onClick={() => onChange(key)}
             onKeyDown={(event) => {
               const positions: Record<string, number> = {

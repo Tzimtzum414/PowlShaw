@@ -12,7 +12,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { EmptyPlate, Icon, SearchField, OfflineBanner } from "@/components/primitives";
-import { isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
+import { getClientPort, isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
 import type { BookMetadataPatch } from "./BookMetadataDialog";
 import type { BookRemoveConfirmPlan } from "./BookRemoveDialog";
 import type { FinisBookplateModalProps } from "@/reader/ExcerptAndLightbox";
@@ -1009,6 +1009,49 @@ export function BookshelfView({
               await onDownloadCoReading(book.coReadingBookId ?? book.id);
               closeBookSheet();
             }}
+            {...(isTauriRuntime()
+              ? {
+                  ...(nativePlatform() === "android" || nativePlatform() === "ios"
+                    ? {
+                        onShareBookFile: async (book: ShelfBook) => {
+                          closeBookSheet();
+                          const port = getClientPort();
+                          if (!port.exportBook) return;
+                          try {
+                            const fmt = book.origin === "coreading" ? "epub" : "original";
+                            const res = await port.exportBook(book.id, fmt, "share");
+                            if (res?.exported) setDropNotice(`已准备好分享《${book.title}》`);
+                          } catch {
+                            setDropNotice("分享电子书失败，请确认原文件可用或已离线下载。");
+                          }
+                        },
+                      }
+                    : {}),
+                  onSaveBookFile: async (book: ShelfBook) => {
+                    closeBookSheet();
+                    const port = getClientPort();
+                    if (!port.exportBook) return;
+                    try {
+                      const fmt = book.origin === "coreading" ? "epub" : "original";
+                      const res = await port.exportBook(book.id, fmt, "save");
+                      if (res?.exported) setDropNotice(`已保存《${book.title}》电子书副本`);
+                    } catch {
+                      setDropNotice("另存电子书失败，请检查存储空间与权限。");
+                    }
+                  },
+                  onUpgradeEpub: async (book: ShelfBook) => {
+                    closeBookSheet();
+                    const port = getClientPort();
+                    if (!port.upgradeEpub) return;
+                    try {
+                      await port.upgradeEpub(book.id);
+                      setDropNotice(`已重新解析《${book.title}》排版与注释`);
+                    } catch {
+                      setDropNotice("重新解析失败，请确认原 EPUB 文件完整可用。");
+                    }
+                  },
+                }
+              : {})}
             onRelink={async (book) => {
               closeBookSheet();
               await onRelinkFile(book.id).catch(() => setDropNotice("关联文件失败，请重试。"));

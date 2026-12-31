@@ -307,6 +307,9 @@ pub fn migrate(
                 == scope,
             "partition mismatch"
         );
+        if original.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 3 {
+            ps_db::initialize(&original, scope)?;
+        }
         if !done(&original, "COMMIT")? {
             return Ok(());
         }

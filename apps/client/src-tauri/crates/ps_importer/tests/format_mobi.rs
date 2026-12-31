@@ -37,7 +37,7 @@ fn load(html: &str) -> Result<Vec<(String, String, Vec<String>)>> {
     std::fs::write(&file, mobi(html))?;
     let id = import(&mut p, &file, Mode::Copy)?;
     p.db
-        .prepare("SELECT stable_chapter_key,title,paragraphs_json FROM spine_items WHERE book_id=? ORDER BY ordinal")?
+        .prepare("SELECT stable_chapter_key,title,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=? ORDER BY ordinal")?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?
         .map(|r| {
             let (key, title, lines) = r?;

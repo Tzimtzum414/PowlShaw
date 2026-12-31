@@ -92,13 +92,14 @@ interface InlineNoteProps {
 interface PopoverLayout {
   readonly style: CSSProperties;
   readonly sheet: boolean;
+  readonly compact: boolean;
 }
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
 
-function getPopoverLayout(trigger: DOMRect): PopoverLayout {
+function getPopoverLayout(trigger: DOMRect, bodyLength: number): PopoverLayout {
   const visual = window.visualViewport;
   const root = getComputedStyle(document.documentElement);
   const safe = (edge: string) => parseFloat(root.getPropertyValue("--ps-safe-" + edge)) || 0;
@@ -106,21 +107,36 @@ function getPopoverLayout(trigger: DOMRect): PopoverLayout {
   const top = (visual?.offsetTop ?? 0) + safe("top") + 12;
   const right = (visual?.offsetLeft ?? 0) + (visual?.width ?? innerWidth) - safe("right") - 12;
   const bottom = (visual?.offsetTop ?? 0) + (visual?.height ?? innerHeight) - safe("bottom") - 12;
-  const sheet = right - left < 616;
-  const width = Math.min(sheet ? Infinity : 400, right - left);
-  if (sheet)
+  const availWidth = Math.max(220, right - left);
+  const availHeight = Math.max(180, bottom - top);
+  const narrow = availWidth < 616;
+  const above = trigger.top - top - 10;
+  const below = bottom - trigger.bottom - 10;
+  const bestVertical = Math.max(above, below);
+  // Mobile defaults to an anchored floating card beside the tapped marker.
+  // Escalate smoothly to a bottom sheet only for very long notes or cramped vertical space.
+  const sheet = narrow && (bodyLength > 360 || bestVertical < 156);
+  if (sheet) {
     return {
-      sheet,
-      style: { left, width, bottom: innerHeight - bottom, maxHeight: (bottom - top) * 0.72 },
+      sheet: true,
+      compact: false,
+      style: {
+        left,
+        width: availWidth,
+        bottom: innerHeight - bottom,
+        maxHeight: Math.min(availHeight * 0.72, 480),
+      },
     };
-  const above = trigger.top - top - 8;
-  const below = bottom - trigger.bottom - 8;
-  const useAbove = above > below;
-  const maxHeight = Math.min(440, Math.max(above, below));
+  }
+  const width = Math.min(narrow ? 344 : 400, availWidth);
+  const useAbove = above >= below;
+  const maxHeight = Math.min(narrow ? 300 : 420, Math.max(148, bestVertical));
+  const preferredLeft = narrow ? trigger.left + trigger.width / 2 - width / 2 : trigger.left;
   return {
-    sheet,
+    sheet: false,
+    compact: narrow,
     style: {
-      left: clamp(trigger.left, left, right - width),
+      left: clamp(preferredLeft, left, right - width),
       width,
       maxHeight,
       ...(useAbove ? { bottom: innerHeight - trigger.top + 8 } : { top: trigger.bottom + 8 }),
@@ -176,9 +192,10 @@ export function InlineNote({
       const target = latest.current.anchor?.();
       const source = target?.isConnected ? target : trigger;
       if (!source?.isConnected) return;
-      const next = getPopoverLayout(source.getBoundingClientRect());
+      const next = getPopoverLayout(source.getBoundingClientRect(), note.body.length);
       if (
         previous?.sheet === next.sheet &&
+        previous?.compact === next.compact &&
         previous.style.left === next.style.left &&
         previous.style.width === next.style.width &&
         previous.style.top === next.style.top &&
@@ -207,12 +224,12 @@ export function InlineNote({
       window.removeEventListener("scroll", update, true);
       visual?.removeEventListener("resize", update);
       visual?.removeEventListener("scroll", update);
-      node.close();
+      if (node.open) node.close();
       // The reader also observes this attribute to release its input lock.
       trigger?.setAttribute("aria-expanded", "false");
       latest.current.onOpenChange?.(false);
     };
-  }, [open]);
+  }, [note.body.length, open]);
 
   const close = useCallback(() => {
     restoreFocus.current = true;
@@ -272,12 +289,20 @@ export function InlineNote({
         createPortal(
           <dialog
             ref={dialog}
+            {...({ closedby: "any" } as Record<string, string>)}
             className="inline-note-popover reader-float"
             data-sheet={layout?.sheet || undefined}
+            data-compact={layout?.compact || undefined}
             aria-label={title}
             data-reader-interactive="true"
             style={layout?.style}
-            onCancel={close}
+            onCancel={(event) => {
+              event.preventDefault();
+              close();
+            }}
+            onClose={() => {
+              if (open) close();
+            }}
             onPointerDown={stop}
             onPointerUp={stop}
             onMouseDown={stop}

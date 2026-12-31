@@ -9,6 +9,11 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+mod intervals;
+mod migration_v4;
+pub use intervals::*;
+pub mod content;
+pub mod maintenance;
 mod progress;
 pub use progress::*;
 mod shelf;
@@ -163,6 +168,7 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
     );
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL;")?;
     configure_durability(db, scope)?;
+    content::register(db)?;
     for key in ["foreign_keys", "secure_delete"] {
         ensure!(db.pragma_query_value(None, key, |r| r.get::<_, i64>(0))? == 1);
     }
@@ -245,25 +251,7 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
             tx.execute_batch(&format!("ALTER TABLE epub_notes ADD COLUMN {column}"))?;
         }
     }
-    // Keep the schema file stable while upgrading older FTS5 content tables
-    // transactionally. The composite lookup is needed by chapter replacement
-    // and the delete trigger must use the same content-table row ids.
-    if !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_chapter_fts_book_ordinal')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        tx.execute_batch(
-            "DROP INDEX IF EXISTS idx_chapter_fts_book;
-             CREATE INDEX idx_chapter_fts_book_ordinal ON chapter_fts_content(c0,c1);
-             DROP TRIGGER drop_book_index;
-             CREATE TRIGGER drop_book_index AFTER DELETE ON local_books
-             BEGIN
-               DELETE FROM chapter_fts WHERE rowid IN
-                 (SELECT id FROM chapter_fts_content WHERE c0=OLD.id);
-             END;",
-        )?;
-    }
+    migration_v4::migrate(&tx)?;
     ensure!(
         tx.query_row(
             "SELECT v FROM chapter_fts_config WHERE k='secure-delete'",
@@ -281,32 +269,29 @@ pub fn index_chapter_fresh(
     ordinal: usize,
     text: &[String],
 ) -> Result<()> {
-    insert_paragraphs(db, id, ordinal, text.iter().enumerate())?;
+    db.prepare_cached("UPDATE spine_items SET paragraphs_json=? WHERE book_id=? AND ordinal=? AND paragraphs_json IS NULL AND paragraphs_blob IS NULL")?.execute(params![serde_json::to_string(text)?,id,ordinal])?;
+    for (i, line) in text.iter().enumerate() {
+        index_line(db, id, ordinal, i, line)?;
+    }
     Ok(())
 }
 
-fn insert_paragraphs<'a>(
-    db: &Connection,
-    id: &str,
-    ordinal: usize,
-    lines: impl Iterator<Item = (usize, &'a String)>,
-) -> Result<usize> {
-    let mut st = db.prepare_cached("INSERT INTO chapter_fts VALUES(?,?,?,?)")?;
-    let mut indexed = 0;
-    for (i, s) in lines {
-        st.execute(params![id, ordinal, i, s])?;
-        indexed += 1;
-    }
-    Ok(indexed)
+pub fn index_line(db: &Connection, id: &str, ordinal: usize, i: usize, line: &str) -> Result<()> {
+    let row=db.prepare_cached("INSERT INTO fts_map(spine_id,paragraph) VALUES((SELECT id FROM spine_items WHERE book_id=? AND ordinal=?),?)")?.insert(params![id,ordinal,i])?;
+    db.prepare_cached("INSERT INTO chapter_fts(rowid,body) VALUES(?,?)")?
+        .execute(params![row, line])?;
+    Ok(())
 }
 
+pub fn clear_book_index(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM fts_map WHERE spine_id IN (SELECT id FROM spine_items WHERE book_id=?)",
+        [id],
+    )?;
+    Ok(())
+}
 fn clear_chapter_index(db: &Connection, id: &str, ordinal: usize) -> Result<()> {
-    // Both FTS metadata columns are UNINDEXED. Use the V3 content index.
-    db.prepare_cached(
-        "DELETE FROM chapter_fts WHERE rowid IN
-         (SELECT id FROM chapter_fts_content WHERE c0=?1 AND c1=?2)",
-    )?
-    .execute(params![id, ordinal])?;
+    db.prepare_cached("DELETE FROM fts_map WHERE spine_id=(SELECT id FROM spine_items WHERE book_id=? AND ordinal=?)")?.execute(params![id,ordinal])?;
     Ok(())
 }
 
@@ -334,8 +319,8 @@ struct FtsChapter {
     lines: Vec<String>,
 }
 
-const FTS_CHAPTERS: &str = "SELECT ordinal,kind,CAST(paragraphs_json AS BLOB) FROM spine_items
-     WHERE book_id=?1 AND ordinal>=?2 AND paragraphs_json IS NOT NULL ORDER BY ordinal LIMIT ?3";
+const FTS_CHAPTERS: &str = "SELECT ordinal,kind,coalesce(CAST(paragraphs_json AS BLOB),paragraphs_blob),paragraphs_json IS NULL FROM spine_items
+     WHERE book_id=?1 AND ordinal>=?2 AND (paragraphs_json IS NOT NULL OR paragraphs_blob IS NOT NULL) ORDER BY ordinal LIMIT ?3";
 
 impl FtsJob {
     fn head(db: &Connection) -> Result<Option<Self>> {
@@ -363,7 +348,16 @@ impl FtsJob {
             Ok(FtsChapter {
                 ordinal: r.get(0)?,
                 kind: r.get(1)?,
-                lines: serde_json::from_slice(&raw).unwrap_or_default(),
+                lines: if r.get::<_, bool>(3)? {
+                    // Match the plain-cache recovery path. One damaged chapter
+                    // must not starve the rest of the index queue.
+                    content::unpack(&raw)
+                        .ok()
+                        .and_then(|data| serde_json::from_str(&data).ok())
+                        .unwrap_or_default()
+                } else {
+                    serde_json::from_slice(&raw).unwrap_or_default()
+                },
                 raw,
             })
         })?;
@@ -709,6 +703,7 @@ impl Partition {
         db.busy_timeout(timeout)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         configure_durability(&db, scope)?;
+        content::register(&db)?;
         ensure!(
             db.query_row(
                 "SELECT scope FROM partition_identity WHERE singleton=1",
@@ -739,7 +734,7 @@ impl Partition {
         db.busy_timeout(BUSY_TIMEOUT)?;
         let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         ensure!(
-            version == 3
+            matches!(version, 3 | 4)
                 || db.query_row(
                     "SELECT count(*)=0 FROM sqlite_master WHERE type='table'",
                     [],
@@ -839,10 +834,9 @@ impl Partition {
             let mut source = tx.prepare_cached(FTS_CHAPTERS)?;
             let mut rows = source.query(params![id, job.ordinal, MAX_CHAPTERS])?;
             let mut clear = tx.prepare_cached(
-                "DELETE FROM chapter_fts WHERE rowid IN
-                 (SELECT id FROM chapter_fts_content WHERE c0=?1 AND c1=?2 LIMIT ?3)",
+                "DELETE FROM fts_map WHERE id IN (SELECT id FROM fts_map WHERE spine_id=(SELECT id FROM spine_items WHERE book_id=?1 AND ordinal=?2) LIMIT ?3)",
             )?;
-            let mut insert = tx.prepare_cached("INSERT INTO chapter_fts VALUES(?,?,?,?)")?;
+
             let mut seek = job.ordinal;
             'chapters: for (visited, chapter) in chapters.iter().enumerate() {
                 if visited > 0 && (remaining == 0 || elapsed(start) >= MAX_WRITE_TIME) {
@@ -889,7 +883,7 @@ impl Partition {
                         break 'chapters;
                     }
                     if !comic || !line.trim().is_empty() {
-                        insert.execute(params![id, ordinal, offset, line])?;
+                        index_line(&tx, id, ordinal, offset, line)?;
                         indexed += 1;
                     }
                     offset += 1;
@@ -903,7 +897,7 @@ impl Partition {
                 next = tx
                     .prepare_cached(
                         "SELECT ordinal FROM spine_items WHERE book_id=?1 AND ordinal>=?2
-                     AND paragraphs_json IS NOT NULL ORDER BY ordinal LIMIT 1",
+                     AND (paragraphs_json IS NOT NULL OR paragraphs_blob IS NOT NULL) ORDER BY ordinal LIMIT 1",
                     )?
                     .query_row(params![id, seek], |r| Ok((r.get::<_, usize>(0)?, 0)))
                     .optional()?;
@@ -953,7 +947,7 @@ impl Partition {
                 .db
                 .prepare_cached(
                     "SELECT coalesce(o.title,b.title), NOT EXISTS(
-                     SELECT 1 FROM spine_items WHERE book_id=?1 AND paragraphs_json IS NULL)
+                     SELECT 1 FROM spine_items WHERE book_id=?1 AND paragraphs_json IS NULL AND paragraphs_blob IS NULL)
                  FROM local_books b LEFT JOIN book_metadata_overrides o ON o.book_id=b.id
                  WHERE b.id=?1 AND b.status!='taken_down' AND b.availability!='quarantine'
                  AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
@@ -972,60 +966,70 @@ impl Partition {
                 Some((_, false)) => drop(tx), // Legacy spines can lack the paragraph cache.
             }
         }
-        let (predicate, query) = if short {
-            ("instr(lower(body),lower(?1))>0", term.into())
-        } else {
-            (
-                "chapter_fts MATCH ?1",
-                format!("\"{}\"", term.replace('"', "\"\"")),
-            )
-        };
+        let query = format!("\"{}\"", term.replace('"', "\"\""));
         let (comparison, order) = match cursor.map(|c| c.direction) {
             Some(SearchDirection::Earlier) => ("<", "DESC"),
             _ => (">", "ASC"),
         };
-        // Only fixed SQL fragments are interpolated. Apply the cursor before
-        // the limit so a late selection can still see its nearest neighbors.
-        let sql = format!(
-            "SELECT b.id,coalesce(o.title,b.title),f.ordinal,coalesce(s.title,''),f.paragraph,
-                    substr(body,max(1,instr(lower(body),lower(?3))-35),120)
-             FROM chapter_fts f JOIN local_books b ON b.id=f.book_id
-             JOIN spine_items s ON s.book_id=b.id AND s.ordinal=f.ordinal
+        let source = if short {
+            "fts_map m"
+        } else {
+            "chapter_fts JOIN fts_map m ON m.id=chapter_fts.rowid"
+        };
+        let predicate = if short {
+            "?1 IS NOT NULL"
+        } else {
+            "chapter_fts MATCH ?1"
+        };
+        let sql=format!(
+            "SELECT b.id,coalesce(o.title,b.title),s.ordinal,coalesce(s.title,''),m.paragraph,s.id
+             FROM {source} JOIN spine_items s ON s.id=m.spine_id JOIN local_books b ON b.id=s.book_id
              LEFT JOIN book_metadata_overrides o ON o.book_id=b.id
              WHERE {predicate} AND (?2 IS NULL OR b.id=?2)
-             AND (?4 IS NULL OR (f.ordinal,f.paragraph) {comparison} (?4,?5))
+             AND (?3 IS NULL OR (s.ordinal,m.paragraph) {comparison} (?3,?4))
              AND b.status!='taken_down' AND b.availability!='quarantine'
              AND NOT EXISTS(SELECT 1 FROM removed_from_shelf WHERE book_id=b.id)
              AND NOT EXISTS(SELECT 1 FROM pending_book_purges pbp WHERE pbp.book_id=b.id AND pbp.mode='remove_entry')
              AND (b.source_kind IN ('local','personal_cloud') OR (b.source_kind='reading_book'
                   AND b.enrolled=1 AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id)))
-             ORDER BY b.id,f.ordinal {order},f.paragraph {order},f.rowid {order} LIMIT ?6"
-        );
-        let hits = self
-            .db
-            .prepare_cached(&sql)?
-            .query_map(
-                params![
-                    query,
-                    book,
-                    term,
-                    cursor.map(|c| c.chapter_index),
-                    cursor.map(|c| c.paragraph_index),
-                    SEARCH_LIMIT + 1
-                ],
-                |r| {
-                    Ok(SearchHit {
-                        book_id: r.get(0)?,
-                        book_title: r.get(1)?,
-                        chapter_index: r.get(2)?,
-                        chapter_title: r.get(3)?,
-                        paragraph_index: r.get(4)?,
-                        snippet: r.get(5)?,
-                        match_term: term.into(),
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<_>>()?;
+             ORDER BY b.id,s.ordinal {order},m.paragraph {order} LIMIT ?5");
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![
+            query,
+            book,
+            cursor.map(|c| c.chapter_index),
+            cursor.map(|c| c.paragraph_index),
+            if short { -1 } else { (SEARCH_LIMIT + 1) as i64 }
+        ])?;
+        let matcher = ShortMatcher::new(term);
+        let mut hits = Vec::new();
+        let mut last = None;
+        let mut lines = Vec::<String>::new();
+        while let Some(r) = rows.next()? {
+            let spine: String = r.get(5)?;
+            if last.as_ref() != Some(&spine) {
+                lines=self.db.prepare_cached("SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE id=?")?.query_row([&spine],|row|Ok(cached_paragraphs(row.get_ref(0)?,None)))?;
+                last = Some(spine);
+            }
+            let paragraph_index: usize = r.get(4)?;
+            let body = lines.get(paragraph_index).map_or("", String::as_str);
+            let pos = matcher.find(body);
+            if short && pos.is_none() {
+                continue;
+            }
+            hits.push(SearchHit {
+                book_id: r.get(0)?,
+                book_title: r.get(1)?,
+                chapter_index: r.get(2)?,
+                chapter_title: r.get(3)?,
+                paragraph_index,
+                snippet: extract_snippet(body, pos.unwrap_or(0)),
+                match_term: term.into(),
+            });
+            if hits.len() > SEARCH_LIMIT {
+                break;
+            }
+        }
         Ok(SearchPage::from_hits(hits))
     }
 
@@ -1039,10 +1043,10 @@ impl Partition {
         let matcher = ShortMatcher::new(term);
         let earlier = cursor.is_some_and(|c| c.direction == SearchDirection::Earlier);
         let sql = if earlier {
-            "SELECT ordinal,coalesce(title,''),paragraphs_json FROM spine_items
+            "SELECT ordinal,coalesce(title,''),coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items
              WHERE book_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC"
         } else {
-            "SELECT ordinal,coalesce(title,''),paragraphs_json FROM spine_items
+            "SELECT ordinal,coalesce(title,''),coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items
              WHERE book_id=?1 AND ordinal>=?2 ORDER BY ordinal"
         };
         let mut st = self.db.prepare_cached(sql)?;
@@ -1293,8 +1297,7 @@ impl Partition {
         };
         let limit = max_fts_rows.max(64).min(i64::MAX as usize);
         let changed = tx.execute(
-            "DELETE FROM chapter_fts WHERE rowid IN
-             (SELECT id FROM chapter_fts_content WHERE c0=?1 LIMIT ?2)",
+            "DELETE FROM fts_map WHERE id IN (SELECT m.id FROM spine_items s JOIN fts_map m ON m.spine_id=s.id WHERE s.book_id=?1 LIMIT ?2)",
             params![id, limit],
         )?;
         if changed >= limit {
@@ -1774,7 +1777,7 @@ mod fts_tests {
         while step(&mut p, Duration::ZERO)?.1 {}
         let hits: (usize, usize, usize, usize) = p.db.query_row(
             "SELECT count(*),count(DISTINCT paragraph),min(paragraph),max(paragraph)
-             FROM chapter_fts WHERE ordinal=9",
+             FROM fts_map m JOIN spine_items s ON m.spine_id=s.id WHERE ordinal=9",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
@@ -1839,7 +1842,7 @@ mod fts_tests {
         drop(p);
         let p = Partition::open(dir.path(), "device")?;
         assert_eq!(cursor(&p)?, (7, 77));
-        for (pragma, value) in [("schema_version", version), ("user_version", 3)] {
+        for (pragma, value) in [("schema_version", version), ("user_version", 4)] {
             assert_eq!(
                 p.db.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?,
                 value

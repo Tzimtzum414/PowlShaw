@@ -427,14 +427,14 @@ fn illustrated_books() -> Result<()> {
         fs::write(&path, bytes)?;
         let id = import(&mut p, &path, Mode::Copy)?;
         let book = p.books()?.into_iter().find(|b| b.id == id).unwrap();
-        let (html,entry):(String,String)=p.db.query_row("SELECT html,i.href FROM spine_items s JOIN spine_images i ON i.spine_id=s.id WHERE s.book_id=?",[&id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (html,entry):(String,String)=p.db.query_row("SELECT coalesce(html,ps_inflate(html_blob)),i.href FROM spine_items s JOIN spine_images i ON i.spine_id=s.id WHERE s.book_id=?",[&id],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(entry, "O/c.png");
         p.db.execute("DELETE FROM spine_images WHERE spine_id=(SELECT id FROM spine_items WHERE book_id=? AND ordinal=0)",[&id])?;
         p.db.execute("UPDATE spine_items SET html='<p>forest<img>after</p>',content_digest=? WHERE book_id=? AND ordinal=0",rusqlite::params![format!("{:x}",<sha2::Sha256 as sha2::Digest>::digest(b"<body><p>forest<img src='c.png'/>after</p></body>")),id])?;
         ps_importer::repair_epub_images(&p, &id, &mut fs::File::open(&path)?)?;
         assert_eq!(
             p.db.query_row(
-                "SELECT html FROM spine_items WHERE book_id=? AND ordinal=0",
+                "SELECT coalesce(html,ps_inflate(html_blob)) FROM spine_items WHERE book_id=? AND ordinal=0",
                 [&id],
                 |r| r.get::<_, String>(0)
             )?,
@@ -526,7 +526,7 @@ fn encodings_and_scan() -> Result<()> {
 
 fn chapters(p: &Partition, id: &str) -> Result<Vec<(String, Vec<String>)>> {
     let mut stmt = p.db.prepare(
-        "SELECT title,paragraphs_json FROM spine_items WHERE book_id=? ORDER BY ordinal",
+        "SELECT title,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=? ORDER BY ordinal",
     )?;
     let mut rows = stmt.query([id])?;
     let mut result = Vec::new();
@@ -666,7 +666,7 @@ fn epub_repeated_illustrations_preserve_reader_fts_and_note_positions() -> Resul
     )?;
     let id = import(&mut p, &path, Mode::Copy)?;
     let html: String = p.db.query_row(
-        "SELECT html FROM spine_items WHERE book_id=? AND ordinal=0",
+        "SELECT coalesce(html,ps_inflate(html_blob)) FROM spine_items WHERE book_id=? AND ordinal=0",
         [&id],
         |r| r.get(0),
     )?;
@@ -682,7 +682,7 @@ fn epub_repeated_illustrations_preserve_reader_fts_and_note_positions() -> Resul
     let mut source = fs::File::open(&path)?;
     ps_importer::repair_epub_images(&p, &id, &mut source)?;
     let repaired: String = p.db.query_row(
-        "SELECT html FROM spine_items WHERE book_id=? AND ordinal=0",
+        "SELECT coalesce(html,ps_inflate(html_blob)) FROM spine_items WHERE book_id=? AND ordinal=0",
         [&id],
         |r| r.get(0),
     )?;
@@ -708,7 +708,7 @@ fn epub_repeated_illustrations_preserve_reader_fts_and_note_positions() -> Resul
         expected
     );
     let indexed = p.db.prepare(
-        "SELECT paragraph,body FROM chapter_fts WHERE book_id=? AND ordinal=0 ORDER BY paragraph",
+        "SELECT paragraph,json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||m.paragraph||']') FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=? AND ordinal=0 ORDER BY paragraph",
     )?.query_map([&id], |r| Ok((r.get::<_,usize>(0)?, r.get::<_,String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(
@@ -765,9 +765,11 @@ fn epub_repair_keeps_sparse_bindings_for_repeated_images() -> Result<()> {
     )?;
     let id = import(&mut p, &path, Mode::Copy)?;
     let read_html = || {
-        p.db.query_row("SELECT html FROM spine_items WHERE book_id=?", [&id], |r| {
-            r.get::<_, String>(0)
-        })
+        p.db.query_row(
+            "SELECT coalesce(html,ps_inflate(html_blob)) FROM spine_items WHERE book_id=?",
+            [&id],
+            |r| r.get::<_, String>(0),
+        )
     };
     let html = read_html()?;
     assert_eq!(html.matches("psimg:1").count(), 2);
@@ -999,7 +1001,7 @@ fn zipped_epub_recovers_html_entities_inline_runs_and_svg() -> Result<()> {
         ["你好世界！", "A\u{a0}B — “C”", "Next ©", "", ""]
     );
     let (html, href): (String, String) = p.db.query_row(
-        "SELECT s.html,i.href FROM spine_items s JOIN spine_images i ON i.spine_id=s.id WHERE s.book_id=?",
+        "SELECT coalesce(s.html,ps_inflate(s.html_blob)),i.href FROM spine_items s JOIN spine_images i ON i.spine_id=s.id WHERE s.book_id=?",
         [&id], |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     assert_eq!(href, "./O/art.png");
@@ -1098,7 +1100,7 @@ fn sparse_xml_and_image_only_front_page_keep_their_spine_positions() -> Result<(
     assert_eq!(rows[0].1, ["", ""]);
     assert_eq!(rows[1].1, ["Readable"]);
     let html: String = p.db.query_row(
-        "SELECT html FROM spine_items WHERE book_id=? AND ordinal=0",
+        "SELECT coalesce(html,ps_inflate(html_blob)) FROM spine_items WHERE book_id=? AND ordinal=0",
         [&id],
         |r| r.get(0),
     )?;
@@ -1702,7 +1704,7 @@ fn deferred_restore_reinstates_a_released_missing_book() -> Result<()> {
     let ready: bool = p.db.query_row(
         "SELECT availability='ready' AND local_file_released=0 AND storage_mode='link'
          AND EXISTS(SELECT 1 FROM pending_fts_index WHERE book_id=?1 AND next_ordinal=0)
-         AND NOT EXISTS(SELECT 1 FROM chapter_fts WHERE book_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=?1)
          FROM local_books WHERE id=?1",
         [&id],
         |row| row.get(0),
@@ -1767,7 +1769,7 @@ fn deferred_import_queues_the_spine_and_inline_restore_clears_the_queue() -> Res
     let id = import_with_options(&mut p, &path, options)?.unwrap();
     let counts = |p: &Partition, book: &str| {
         p.db.query_row(
-            "SELECT (SELECT count(*) FROM chapter_fts WHERE book_id=?1),
+            "SELECT (SELECT count(*) FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=?1),
                     (SELECT count(*) FROM pending_fts_index WHERE book_id=?1 AND next_ordinal=0 AND queued_at>0),
                     (SELECT local_file_released FROM local_books WHERE id=?1)",
             [book],
@@ -1854,5 +1856,51 @@ fn mixed_scan_reports_basenames_and_watch_is_explicit() -> Result<()> {
             .get::<_, usize>(0))?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn glyph_slots_masks_and_upgrade_keep_utf16_anchors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut p = Partition::open(dir.path(), "device")?;
+    let source = dir.path().join("glyph.epub");
+    let mut image = image::GrayImage::from_pixel(16, 16, image::Luma([255]));
+    for y in 0..16 {
+        image.put_pixel(8, y, image::Luma([0]));
+        image.put_pixel(9, y, image::Luma([128]));
+    }
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png)?;
+    let png = out.into_inner();
+    let mask = image::load_from_memory(&ps_importer::glyph_mask(&png)?)?.to_rgba8();
+    assert_eq!(mask.get_pixel(0, 0).0, [0, 0, 0, 0]);
+    assert_eq!(mask.get_pixel(8, 0).0, [0, 0, 0, 255]);
+    assert_eq!(mask.get_pixel(9, 0).0, [0, 0, 0, 127]);
+    fs::write(&source,pack(&[("book.opf",b"<package><manifest><item id='a' href='main.xhtml'/><item id='i' href='i.png' media-type='image/png'/></manifest><spine><itemref idref='a'/></spine></package>"),
+ ("main.xhtml","<html><body><p>𠮷甲<img class='gaiji' alt='乙' src='i.png'/>丙</p><figure><img src='i.png'/></figure><p><a href='#fn1'>1</a></p><a name='fn1'/><blockquote>引文</blockquote></body></html>".as_bytes()),("i.png",&png)])?)?;
+    let id = import(&mut p, &source, Mode::Link)?;
+    let check = || -> Result<()> {
+        let lines = ps_db::content::read_chapter_content(&p.db, &format!("{id}-0"))?.paragraphs;
+        assert_eq!(lines[0], "𠮷甲丙");
+        assert!(p.db.query_row("SELECT count(*)=2 AND sum(kind='glyph' AND offset_utf16=3 AND width=16 AND height=16 AND mime='image/png')=1 AND sum(kind='illustration' AND offset_utf16 IS NULL)=1 FROM spine_image_slots x JOIN spine_images i USING(spine_id)",[],|r|r.get::<_,bool>(0))?);
+        assert!(p.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM epub_notes WHERE body_text='引文')",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    };
+    check()?;
+    p.db.execute_batch(
+        "DELETE FROM spine_image_slots;UPDATE spine_images SET width=NULL;DELETE FROM epub_notes;",
+    )?;
+    p.db.execute("INSERT INTO marks(id,book_id,kind,locator_json,note,updated_at) VALUES('m',?,'note','{}','keep',0)",[&id])?;
+    ps_importer::upgrade_epub(&p, &id, &mut fs::File::open(&source)?)?;
+    check()?;
+    assert!(p.db.query_row(
+        "SELECT note='keep' AND locator_json='{}' FROM marks",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
     Ok(())
 }

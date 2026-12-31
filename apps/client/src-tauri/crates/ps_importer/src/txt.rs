@@ -319,7 +319,7 @@ fn marks(db: &Connection, book: &str, chapters: usize) -> Result<HashMap<usize, 
 pub(super) fn chapter_layout(db: &Connection, book: &str) -> Result<Vec<(usize, usize, String)>> {
     Ok(db
         .prepare(
-            "SELECT ordinal, json_array_length(paragraphs_json), coalesce(stable_chapter_key,href)
+            "SELECT ordinal, json_array_length(coalesce(paragraphs_json,ps_inflate(paragraphs_blob))), coalesce(stable_chapter_key,href)
          FROM spine_items WHERE book_id=? ORDER BY ordinal",
         )?
         .query_map([book], |r| {
@@ -372,11 +372,7 @@ pub fn reload_txt_encoding<T>(
     let layout = chapter_layout(&tx, book)?;
     ensure!(!layout.is_empty());
     let mut groups = marks(&tx, book, layout.len())?;
-    // book_id and ordinal are UNINDEXED in the FTS virtual table. Delete once,
-    // otherwise every chapter would trigger another full scan of the library.
-    tx.execute("DELETE FROM chapter_fts WHERE book_id=?", [book])?;
-    let mut index_line =
-        tx.prepare("INSERT INTO chapter_fts(book_id,ordinal,paragraph,body) VALUES(?,?,?,?)")?;
+    ps_db::clear_book_index(&tx, book)?;
     for (index, (ordinal, count, key)) in layout.into_iter().enumerate() {
         ensure!(ordinal == index && count > 0);
         let (title, lines) = chapters.chapter(count)?;
@@ -384,7 +380,7 @@ pub fn reload_txt_encoding<T>(
         let digest = format!("{:x}", Sha256::digest(&html));
         let clean = ps_reader_host::sanitize(&html);
         tx.execute(
-            "UPDATE spine_items SET title=?, html=?, paragraphs_json=?, content_digest=?,
+            "UPDATE spine_items SET title=?, html=?, paragraphs_json=?,paragraphs_blob=NULL,html_blob=NULL,content_codec='plain', content_digest=?,
              content_revision=content_revision+1 WHERE book_id=? AND ordinal=?",
             params![
                 title,
@@ -396,7 +392,7 @@ pub fn reload_txt_encoding<T>(
             ],
         )?;
         for (paragraph, line) in lines.iter().enumerate() {
-            index_line.execute(params![book, ordinal, paragraph, line])?;
+            ps_db::index_line(&tx, book, ordinal, paragraph, line)?;
         }
         tx.execute(
             "UPDATE bookmarks SET chapter_title=? WHERE book_id=? AND chapter_index=?",
@@ -425,13 +421,14 @@ pub fn reload_txt_encoding<T>(
             )?;
         }
     }
-    drop(index_line);
+
     chapters.finish()?;
     tx.execute(
         "UPDATE local_books SET txt_encoding=?, content_revision=content_revision+1 WHERE id=?",
         params![label, book],
     )?;
     let view = read_view()?;
+    ps_db::content::compact_book_content(&tx, book)?;
     tx.commit().context("commit TXT reload")?;
     Ok(view)
 }

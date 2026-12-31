@@ -13,6 +13,7 @@ import { readingPoint, readingPercent } from "./reading-progress";
 import type { ReaderChapter } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { observeReadingVisibility } from "./readingClock";
+import { ReadingSessionTracker, loadReadingIdleMinutes } from "./readingTracker";
 import type { ReaderPosition } from "./readerAnchor";
 import { commitDrag, createTurnQueue, type TurnDirection, type TurnResult } from "./pageTurn";
 import type { PageMotion } from "./pageMotion";
@@ -137,11 +138,12 @@ export function useReadingProgress(
   {
     ownerDialog,
     active = true,
+    paused = false,
     viewport,
-  }: ReaderScope & { viewport?: { current: ReaderViewport | null } } = {},
+  }: ReaderScope & { paused?: boolean; viewport?: { current: ReaderViewport | null } } = {},
 ) {
-  const start = useRef<number | null>(document.hidden || !active ? null : performance.now());
-  const accrued = useRef(0);
+  const tracker = useRef<ReadingSessionTracker | null>(null);
+  if (!tracker.current) tracker.current = new ReadingSessionTracker(loadReadingIdleMinutes());
   const pending = useRef<number | undefined>(undefined);
   const cancel = useCallback(() => {
     window.clearTimeout(pending.current);
@@ -188,13 +190,8 @@ export function useReadingProgress(
     }
     if (position) last.current = { chapter, ordinal: next, position, fraction };
     cancel();
-    const now = performance.now();
-    if (start.current !== null) {
-      accrued.current += Math.max(0, now - start.current);
-      start.current = now;
-    }
-    const seconds = Math.floor(accrued.current / 1000);
-    if (seconds >= 10) accrued.current -= seconds * 1000;
+    const intervals = final ? tracker.current!.pause() : tracker.current!.drain(false);
+    const totalSeconds = intervals.reduce((sum, item) => sum + item.creditedSeconds, 0);
     const finished =
       !!completed &&
       completed.index === chapter.index &&
@@ -212,48 +209,128 @@ export function useReadingProgress(
         finished || reader.book.isFinished,
       ),
       ...(completed ? { completedChapterKey: completed.key } : {}),
-      ...(seconds >= 10 ? { elapsedSeconds: seconds } : {}),
+      ...(intervals.length > 0 ? { intervals, elapsedSeconds: totalSeconds } : {}),
     });
   };
   const latest = useRef(() => commit(ordinal));
+  const latestFlushPaused = useRef(
+    (drained: readonly import("@/ports/types").ReadingInterval[]) => {
+      const live = viewport?.current;
+      const currentChapter = reader.chapters[ordinal];
+      const useLive =
+        live &&
+        live.placed !== false &&
+        currentChapter &&
+        (!live.chapterKey || live.chapterKey === currentChapter.key);
+      const point = last.current;
+      const chapter = useLive ? currentChapter : (point?.chapter ?? currentChapter);
+      if (!chapter) return;
+      const position = useLive ? live.snapshot() : point?.position;
+      const liveFraction = useLive ? live.fraction() : undefined;
+      const fraction =
+        liveFraction !== undefined && Number.isFinite(liveFraction)
+          ? liveFraction
+          : (point?.fraction ?? 0);
+      const totalSeconds = drained.reduce((sum, item) => sum + item.creditedSeconds, 0);
+      reader.onSaveProgress({
+        chapterIndex: chapter.index,
+        chapterKey: chapter.key,
+        chapterTitle: chapter.title,
+        ...readingPoint(chapter, position),
+        progressPercent: readingPercent(
+          useLive ? ordinal : (point?.ordinal ?? ordinal),
+          reader.chapters.length,
+          fraction,
+          reader.book.isFinished,
+        ),
+        intervals: drained,
+        elapsedSeconds: totalSeconds,
+      });
+    },
+  );
   useLayoutEffect(() => {
     latest.current = () => commit(ordinal);
+    latestFlushPaused.current = (drained) => {
+      const live = viewport?.current;
+      const currentChapter = reader.chapters[ordinal];
+      const useLive =
+        live &&
+        live.placed !== false &&
+        currentChapter &&
+        (!live.chapterKey || live.chapterKey === currentChapter.key);
+      const point = last.current;
+      const chapter = useLive ? currentChapter : (point?.chapter ?? currentChapter);
+      if (!chapter) return;
+      const position = useLive ? live.snapshot() : point?.position;
+      const liveFraction = useLive ? live.fraction() : undefined;
+      const fraction =
+        liveFraction !== undefined && Number.isFinite(liveFraction)
+          ? liveFraction
+          : (point?.fraction ?? 0);
+      const totalSeconds = drained.reduce((sum, item) => sum + item.creditedSeconds, 0);
+      reader.onSaveProgress({
+        chapterIndex: chapter.index,
+        chapterKey: chapter.key,
+        chapterTitle: chapter.title,
+        ...readingPoint(chapter, position),
+        progressPercent: readingPercent(
+          useLive ? ordinal : (point?.ordinal ?? ordinal),
+          reader.chapters.length,
+          fraction,
+          reader.book.isFinished,
+        ),
+        intervals: drained,
+        elapsedSeconds: totalSeconds,
+      });
+    };
   });
-  // A long chapter can take much longer than the interval below. Save after
-  // actual movement settles, with one write for a burst of turns or a fling.
-  const checkpoint = useCallback(() => {
-    cancel();
-    pending.current = window.setTimeout(() => latest.current(), 1200);
-  }, [cancel]);
+  const touchActivity = useCallback((readChars = 0) => {
+    tracker.current?.setIdleMinutes(loadReadingIdleMinutes());
+    tracker.current?.touchActivity(readChars);
+  }, []);
+  // Save after actual movement settles, with one write for a burst of turns or a fling.
+  const checkpoint = useCallback(
+    (readChars = 0) => {
+      touchActivity(readChars);
+      cancel();
+      pending.current = window.setTimeout(() => latest.current(), 1200);
+    },
+    [cancel, touchActivity],
+  );
   useLayoutEffect(() => cancel, [active, cancel]);
   useEffect(() => {
     const owner = ownerDialog?.current;
+    const isVisible = () =>
+      active && !paused && !document.hidden && (!ownerDialog || !!owner?.open);
     function sync(visible: boolean) {
-      if (!active || !visible || (ownerDialog && !owner?.open)) {
-        if (start.current !== null) {
-          accrued.current += Math.max(0, performance.now() - start.current);
-          start.current = null;
-          if (active) latest.current();
-        }
-      } else start.current ??= performance.now();
+      tracker.current?.setIdleMinutes(loadReadingIdleMinutes());
+      if (!active || paused || !visible || (ownerDialog && !owner?.open)) {
+        const drained = tracker.current?.pause() ?? [];
+        if (drained.length > 0 && active) latestFlushPaused.current(drained);
+      } else {
+        tracker.current?.resume();
+      }
     }
     const onToggle = () => sync(!document.hidden);
     onToggle();
     if (!active) return;
     owner?.addEventListener("toggle", onToggle);
     const unsubscribe = observeReadingVisibility(sync);
+    // Lightweight 30-second local checkpoint so abrupt kills never lose minutes of reading.
     const timer = window.setInterval(() => {
-      if (start.current !== null && !document.hidden) latest.current();
-    }, 300000);
+      if (isVisible()) latest.current();
+    }, 30_000);
     return () => {
       clearInterval(timer);
       owner?.removeEventListener("toggle", onToggle);
       unsubscribe();
     };
-  }, [active, ownerDialog]);
+  }, [active, paused, ownerDialog]);
   return {
     commit,
     checkpoint,
+    touchActivity,
+    liveSeconds: () => tracker.current?.liveSeconds() ?? 0,
     flush: () => commit(ordinal, undefined, undefined, undefined, true),
   };
 }

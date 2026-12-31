@@ -6,6 +6,9 @@ pub use archive::repair_epub_images;
 pub use archive::repair_publisher_styles;
 pub use publisher_fonts::publisher_font;
 mod epub_notes;
+mod images;
+pub use archive::upgrade_epub;
+pub use images::glyph_mask;
 mod md;
 mod mobi;
 mod plain;
@@ -68,7 +71,7 @@ struct Sink<'a> {
     db: &'a Connection,
     notes_only: bool,
     defer_fts: bool,
-    index_line: rusqlite::Statement<'a>,
+    compress: bool,
     id: &'a str,
     n: usize,
 }
@@ -86,10 +89,12 @@ impl<'a> Sink<'a> {
         Ok(Self {
             db,
             notes_only: false,
-            defer_fts,
-            index_line: db.prepare(
-                "INSERT INTO chapter_fts(book_id,ordinal,paragraph,body) VALUES(?,?,?,?)",
+            compress: db.query_row(
+                "SELECT format IN ('TXT','MD','EPUB','FIXED_EPUB') FROM local_books WHERE id=?",
+                [id],
+                |r| r.get(0),
             )?,
+            defer_fts,
             id,
             n: 0,
         })
@@ -117,6 +122,7 @@ impl<'a> Sink<'a> {
     ) -> Result<()> {
         ensure!(self.n < 100000);
         let digest = format!("{:x}", Sha256::digest(clean));
+        let spine = format!("{}-{}", self.id, self.n);
         self.db
             .prepare_cached(
                 "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,
@@ -124,24 +130,28 @@ impl<'a> Sink<'a> {
                  VALUES(?1,?2,?3,?4,?5,?6,?6,?3+1,?7,?8,?9)",
             )?
             .execute(params![
-                format!("{}-{}", self.id, self.n),
+                spine,
                 self.id,
                 self.n,
                 if comic { "comic_page" } else { "chapter" },
                 title,
                 key,
-                clean,
-                serde_json::to_string(lines)?,
+                (!self.compress).then_some(clean),
+                (!self.compress)
+                    .then(|| serde_json::to_string(lines))
+                    .transpose()?,
                 digest,
             ])?;
+        if self.compress {
+            ps_db::content::write_chapter_content(self.db, &spine, lines, Some(clean))?;
+        }
         if !self.defer_fts {
             // Empty comic pages have a spine entry but no searchable paragraphs.
             for (paragraph, line) in lines.iter().enumerate() {
                 if comic && line.trim().is_empty() {
                     continue;
                 }
-                self.index_line
-                    .execute(params![self.id, self.n, paragraph, line])?;
+                ps_db::index_line(self.db, self.id, self.n, paragraph, line)?;
             }
         }
         self.n += 1;
@@ -646,9 +656,7 @@ pub fn import_with_options(
             }
         }
         tx.execute("DELETE FROM cover_variants WHERE book_id=?", [&id])?;
-        // Both FTS keys are UNINDEXED. Only a full rebuild needs this scan.
-        // Single-chapter repairs still use ps_db::index_chapter in archive.rs.
-        tx.execute("DELETE FROM chapter_fts WHERE book_id=?", [&id])?;
+        // The spine FK cascades through fts_map into the contentless index.
         tx.execute("DELETE FROM spine_items WHERE book_id=?", [&id])?;
         // A missing book may still have its previous binding and source row.
         // Rebuild those in the same transaction without touching reader data.
@@ -696,6 +704,12 @@ pub fn import_with_options(
     };
     ensure!(sink.n > 0, "import_no_readable_content (no chapters)");
     restore::reanchor(&tx, &id, prior_marks)?;
+    if format == "EPUB" {
+        tx.execute(
+            "UPDATE spine_items SET content_version=2 WHERE book_id=?",
+            [&id],
+        )?;
+    }
     ps_db::reattach_reading_data(&tx, &id)?;
     if meta.cover.is_none() {
         for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
@@ -720,7 +734,6 @@ pub fn import_with_options(
             staged.push(file);
         }
     }
-    drop(sink);
     if !restoring {
         tx.execute("UPDATE local_books SET title=coalesce(nullif(?,''),title),author=?,description=?,publisher=?,language=?,isbn=?,cover_asset_id=CASE WHEN ? THEN id END,format=CASE WHEN ? THEN 'FIXED_EPUB' ELSE format END WHERE id=?",params![meta.title,meta.author,meta.description,meta.publisher,meta.language,meta.isbn,has_cover,meta.fixed,id])?;
     }
@@ -1289,7 +1302,7 @@ mod tests {
         sink.chapter("b", "b", "", &["  ".into(), "caption".into()], true)?;
         assert_eq!(sink.n, 2);
         let indexed: (usize, usize, usize) = p.db.query_row(
-            "SELECT count(*),min(ordinal),min(paragraph) FROM chapter_fts WHERE book_id='comic'",
+            "SELECT count(*),min(ordinal),min(paragraph) FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id='comic'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
@@ -1309,7 +1322,7 @@ mod tests {
         let id = import(&mut p, &source, Mode::Copy)?;
         let index = |p: &Partition| -> Result<Vec<(usize, usize, String)>> {
             let mut rows = p.db.prepare(
-                "SELECT ordinal,paragraph,body FROM chapter_fts WHERE book_id=? ORDER BY ordinal,paragraph",
+                "SELECT ordinal,paragraph,json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||m.paragraph||']') FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=? ORDER BY ordinal,paragraph",
             )?;
             Ok(rows
                 .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1318,10 +1331,10 @@ mod tests {
         let first = index(&p)?;
         assert_eq!(first.len(), 4);
         assert_eq!(first[3], (1, 1, "last paragraph".into()));
-        p.db.execute(
-            "INSERT INTO chapter_fts VALUES(?,99,0,'stale'),('other',0,0,'keep')",
-            [&id],
-        )?;
+        p.db.execute_batch("INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at) VALUES('other','local','other','other','TXT',0);
+        INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid) VALUES('other','other',0,'chapter','0',1)")?;
+        ps_db::index_chapter(&p.db, "other", 0, &["keep".into()])?;
+        ps_db::index_line(&p.db, &id, 0, 99, "stale")?;
         p.db.execute(
             "UPDATE local_books SET availability='missing' WHERE id=?",
             [&id],
@@ -1329,7 +1342,7 @@ mod tests {
         assert_eq!(import(&mut p, &source, Mode::Copy)?, id);
         assert_eq!(index(&p)?, first);
         let other: String = p.db.query_row(
-            "SELECT body FROM chapter_fts WHERE book_id='other'",
+            "SELECT json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||m.paragraph||']') FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id='other'",
             [],
             |r| r.get(0),
         )?;

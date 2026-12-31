@@ -145,6 +145,8 @@ interface HudProps {
   requestShare?: (destination: ShareRequest["destination"], quote: string) => boolean;
   openMemo: () => void;
   openFinis: () => void;
+  openTranslation?: () => void;
+  translationActive?: boolean;
   backTitle: string | undefined;
   goBack: () => void;
   clearHistory: () => void;
@@ -364,7 +366,9 @@ export function ReaderReturnChip({
     >
       <button type="button" title={backTitle} onClick={goBack}>
         <Icon name="arrow-left" size={15} />
-        返回原位置
+        <span className="max-w-[160px] truncate">
+          {backTitle ? `返回 · ${backTitle}` : "返回原位置"}
+        </span>
       </button>
       {clearHistory ? (
         <button type="button" onClick={clearHistory}>
@@ -445,6 +449,17 @@ export function ReaderHud(props: HudProps) {
             {chapter.title || book.title}
           </div>
         </div>
+        {!comic && props.openTranslation && (
+          <button
+            type="button"
+            className="ps-action-btn"
+            aria-label={props.translationActive ? "翻译设置（已开启）" : "沉浸式翻译"}
+            aria-pressed={props.translationActive}
+            onClick={props.openTranslation}
+          >
+            <Icon name="globe" size={19} />
+          </button>
+        )}
         <button
           type="button"
           className="ps-action-btn"

@@ -63,6 +63,7 @@ enum Lane {
     Remove,
     Sync,
     Personal,
+    Maintenance,
     Remote,
     Local,
 }
@@ -101,6 +102,17 @@ fn personal_only(name: &str) -> bool {
             | "api_origin_get"
             | "api_origin_set"
             | "api_origin_probe"
+            | "storage_get_locations"
+            | "storage_pick_location"
+            | "storage_open_location"
+            | "translation_get_settings"
+            | "translation_save_settings"
+            | "translation_test"
+            | "dictionary_list"
+            | "dictionary_import"
+            | "dictionary_configure"
+            | "dictionary_remove"
+            | "dictionary_lookup"
     )
 }
 
@@ -135,7 +147,30 @@ fn lane(name: &str) -> Lane {
         | "api_origin_set"
         | "api_origin_probe"
         | "app_download_update"
-        | "app_install_update" => Lane::Personal,
+        | "app_install_update"
+        | "storage_get_locations"
+        | "storage_pick_location"
+        | "storage_open_location"
+        | "translation_get_settings"
+        | "translation_save_settings"
+        | "translation_test"
+        | "dictionary_list"
+        | "dictionary_import"
+        | "dictionary_configure"
+        | "dictionary_remove"
+        | "dictionary_lookup" => Lane::Personal,
+        "storage_get_usage"
+        | "storage_clear_cache"
+        | "stats_get_summary"
+        | "storage_compact"
+        | "storage_get_book_usage"
+        | "storage_release_book_cache"
+        | "library_export_book"
+        | "reader_get_images"
+        | "reader_save_image"
+        | "reader_upgrade_epub"
+        | "translation_start"
+        | "translation_clear_cache" => Lane::Maintenance,
         "auth_logout" | "auth_get_cached_session" | "reading_get_download_states" => Lane::Local,
         "app_check_update" | "export_notes_snapshot" => Lane::Remote,
         "backup_export_local" | "backup_import_local" => Lane::Sync,
@@ -420,6 +455,11 @@ impl State {
         ) {
             return self.oauth_command(name, args, app);
         }
+        if name == "storage_migrate" {
+            let ticket_id = crate::commands::text(args, "ticketId")?;
+            let mode = crate::commands::text(args, "mode")?;
+            return crate::v38_commands::storage_migrate(self, app, ticket_id, mode);
+        }
         let generation = self.drive_auth.before_lock(name, args)?;
         match lane_for(name, args) {
             // Enumeration requires the privacy epoch but no database or client lock.
@@ -440,6 +480,41 @@ impl State {
                 // queuing behind a file picker or an ongoing BYOS transfer.
                 let mut worker = self.local(|client| client.worker(false))?;
                 worker.execute(name, args, app)
+            }
+            Lane::Maintenance => {
+                let mut worker = self.local(|client| {
+                    let mut w = client.worker(true)?;
+                    if name == "stats_get_summary" {
+                        for (k, v) in &client.sessions.resources {
+                            if k.starts_with("cover:") {
+                                w.sessions.resources.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    Ok(w)
+                })?;
+                let result = worker.execute(name, args, app);
+                if name == "reader_get_images" && !worker.sessions.is_empty() {
+                    let _ = self.local(|client| {
+                        for (key, token) in worker.sessions.resources {
+                            if result.is_err() {
+                                client.host.close(&token);
+                            } else if let Some(old) = client.sessions.insert(key, token) {
+                                client.host.close(&old);
+                            }
+                        }
+                        Ok(())
+                    });
+                } else if result.is_ok()
+                    && matches!(name, "reader_upgrade_epub" | "storage_release_book_cache")
+                    && let Some(book_id) = args["bookId"].as_str()
+                {
+                    let _ = self.local(|client| {
+                        client.close_book(book_id);
+                        Ok(())
+                    });
+                }
+                result
             }
             Lane::Remote if name == "export_notes_snapshot" => {
                 self.run_remote(|worker| worker.execute(name, args, app))

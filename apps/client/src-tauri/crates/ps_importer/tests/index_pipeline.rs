@@ -273,7 +273,7 @@ Final paragraph here.
 
     let rows: Vec<(String, String)> = p
         .db
-        .prepare("SELECT title, paragraphs_json FROM spine_items WHERE book_id=? ORDER BY ordinal")?
+        .prepare("SELECT title, coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=? ORDER BY ordinal")?
         .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     assert_eq!(rows.len(), 2);

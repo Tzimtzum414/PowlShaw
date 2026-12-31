@@ -47,7 +47,11 @@ pub(super) fn save(p: &Partition, book: &str, input: &V) -> Result<()> {
     let point = locator(input)?;
     let percent = input["progressPercent"].as_f64();
     ensure!(percent.is_none_or(|v| (0.0..=100.0).contains(&v)));
-    let mut left = input["elapsedSeconds"].as_u64().unwrap_or(0).min(86400);
+    let mut left = if input.get("intervals").is_some() {
+        0
+    } else {
+        input["elapsedSeconds"].as_u64().unwrap_or(0).min(86400)
+    };
     let end = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
     let mut intervals = Vec::with_capacity(left.div_ceil(300) as usize);
     while left > 0 {
@@ -62,8 +66,10 @@ pub(super) fn save(p: &Partition, book: &str, input: &V) -> Result<()> {
     if let Some(k) = input["completedChapterKey"].as_str() {
         p.complete_chapter(book, k)?;
     }
-    for (session, start, seconds) in intervals {
-        p.record_session(&session, book, start, seconds)?;
+    if !ps_db::record_intervals(&tx, book, input, "pending")? {
+        for (session, start, seconds) in intervals {
+            p.record_session(&session, book, start, seconds)?;
+        }
     }
     tx.commit()?;
     Ok(())

@@ -16,7 +16,12 @@ use std::{
 };
 #[cfg(target_os = "android")]
 use tauri::AppHandle;
+pub(crate) mod illustrations;
 mod positions;
+#[allow(unused_imports)]
+pub(crate) use illustrations::{list_book_images, upgrade_epub};
+mod stats;
+pub(crate) use stats::stats_archive;
 mod publisher;
 mod window;
 
@@ -311,7 +316,7 @@ fn repair_candidate(
         p.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM spine_items WHERE book_id=?1
          AND ordinal BETWEEN coalesce(?2,0) AND coalesce(?2,9223372036854775807)
-         AND instr(html,'<img')>0 AND instr(html,'psimg:')=0)",
+         AND instr(coalesce(html,ps_inflate(html_blob)),'<img')>0 AND instr(coalesce(html,ps_inflate(html_blob)),'psimg:')=0)",
         )?
         .query_row(params![book, chapter], |row| row.get(0))?;
     if !needed {
@@ -336,6 +341,7 @@ impl Client {
             format!("cover:{book}"),
             format!("chapters:{book}"),
             format!("pages:{book}"),
+            format!("gallery:{book}"),
         ] {
             if let Some(t) = self.sessions.remove(&k) {
                 self.host.close(&t)
@@ -444,6 +450,14 @@ impl Client {
             let _ = ps_importer::repair_epub_images(p, book, &mut archive);
         }
 
+        if p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") {
+            let _ = illustrations::schedule(
+                p,
+                book,
+                #[cfg(target_os = "android")]
+                app,
+            );
+        }
         let mut pages: HashMap<String, Loader> = HashMap::new();
         let mut source = None;
         let mut mobi_binding = None;
@@ -485,9 +499,9 @@ impl Client {
         };
         let mut st = p.db.prepare_cached(
             "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),
-                    coalesce(html,''),coalesce(paragraphs_json,'[]'),kind,href,id,
+                    coalesce(html,ps_inflate(html_blob),''),coalesce(paragraphs_json,ps_inflate(paragraphs_blob),'[]'),kind,href,id,
                     (SELECT relative_path FROM assets a WHERE a.id=spine_items.asset_id
-                      AND a.book_id=spine_items.book_id AND a.kind='illustration' AND a.state='ready')
+                      AND a.book_id=spine_items.book_id AND a.kind='illustration' AND a.state='ready'),width,height
              FROM spine_items WHERE book_id=?1
              AND ordinal BETWEEN coalesce(?2,0) AND coalesce(?2,9223372036854775807)
              ORDER BY ordinal",
@@ -550,6 +564,19 @@ impl Client {
                 }
             }
             let stored = row.get_ref(4)?.as_str()?;
+            let slots = illustrations::slots(p, row.get_ref(7)?.as_str()?)?;
+            if html.is_empty() && matches!(format.as_str(), "TXT" | "MD") {
+                for line in serde_json::from_str::<Vec<String>>(stored)? {
+                    html.push_str("<p>");
+                    html.push_str(
+                        &line
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;"),
+                    );
+                    html.push_str("</p>");
+                }
+            }
             let mut images = Vec::new();
             if !comic && assets.is_empty() && html.contains("psimg:") {
                 // Text-first co-reading commits may expose a chapter before its
@@ -557,7 +584,9 @@ impl Client {
                 // reader keeps the chapter text and never opens a dead loader.
                 html = ps_reader_host::sanitize_images(&html, |_| None);
             }
-            let mut lines = if assets.is_empty() {
+            let mut lines = if !slots.is_empty() {
+                serde_json::from_str(stored)?
+            } else if assets.is_empty() {
                 text_lines(stored, &html)
             } else {
                 // Older co-reading caches retained img tags without src.
@@ -597,11 +626,16 @@ impl Client {
                 lines.push(String::new());
             }
             let mut chapter = chapter_dto(row, html, lines)?;
+            illustrations::attach(&mut chapter, &mut pages, index, slots)?;
             if comic {
+                chapter["paragraphs"][0]["imageKind"] = json!("fixed-page");
+                chapter["paragraphs"][0]["imageWidth"] = json!(row.get::<_, Option<u32>>(9)?);
+                chapter["paragraphs"][0]["imageHeight"] = json!(row.get::<_, Option<u32>>(10)?);
                 chapter["imageUrl"] = json!(true);
                 chapter["paragraphs"][0]["imageUrl"] = json!(format!("item{index}"));
             }
             for (position, n) in images {
+                chapter["paragraphs"][position]["imageKind"] = json!("illustration");
                 chapter["paragraphs"][position]["imageUrl"] = json!(format!("image{index}_{n}"));
             }
             if p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") {
@@ -644,6 +678,15 @@ impl Client {
                     }
                 }
                 for para in ch["paragraphs"].as_array_mut().unwrap() {
+                    if let Some(slots) = para.get_mut("inlineImages").and_then(V::as_array_mut) {
+                        for slot in slots {
+                            for field in ["url", "maskUrl"] {
+                                if let Some(key) = slot[field].as_str() {
+                                    slot[field] = json!(url(&token, key));
+                                }
+                            }
+                        }
+                    }
                     if let Some(key) = para["imageUrl"].as_str() {
                         para["imageUrl"] = json!(url(&token, key))
                     }
@@ -980,41 +1023,30 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
             }
             return Ok(json!(positions::toggle(p, b, i)?));
         }
-        "stats_get_summary" => {
-            let mut days = BTreeMap::<String, (u64, BTreeSet<String>)>::new();
-            let mut other_devices = 0;
-            let mut finished = 0;
-            let mut notes = 0;
-            for p in c.parts() {
-                if p.scope != "device" {
-                    other_devices += reading_sync::additional_seconds(p)?;
-                }
-                if p.scope == "device" {
-                    let (complete_count, owned) = p.stats_counts()?;
-                    finished += complete_count;
-                    notes += owned;
-                } else {
-                    // Account notes may have to be filtered even after the SQL read.
-                    finished += p.books()?.iter().filter(|b| b.is_finished).count();
-                    notes += marks(c, p, None)?.len();
-                }
-                for (date, seconds, book) in p.daily_reading_stats()? {
-                    let day = days.entry(date).or_default();
-                    day.0 += seconds;
-                    day.1.insert(book);
-                }
-            }
-            let month = &now()[..7];
-            return Ok(
-                json!({"finishedCount":finished,"notesCount":notes,"totalMinutes":(other_devices + days.values().map(|d|d.0).sum::<u64>())/60,"monthActiveDays":days.keys().filter(|k|k.starts_with(month)).count(),"days":days.iter().map(|(date,(secs,books))|json!({"date":date,"minutes":secs/60,"booksRead":books})).collect::<Vec<_>>()}),
-            );
-        }
+        "stats_get_summary" => return stats_archive(c, None, None, None),
         "storage_get_usage" | "storage_clear_cache" => {
             return storage::usage(c, name == "storage_clear_cache", a, None);
         }
         _ => anyhow::bail!("command"),
     }
     Ok(V::Array(out))
+}
+
+#[cfg(all(test, desktop))]
+fn test_client(root: &Path) -> Result<Client> {
+    let personal = Partition::open(&root.join("personal"), "device")?;
+    crate::commands::prepare(&personal)?;
+    Ok(Client {
+        root: root.to_owned(),
+        personal,
+        account: None,
+        vault: ps_keystore::native::SystemStore,
+        host: Default::default(),
+        sessions: Default::default(),
+        reconciler: Default::default(),
+        epoch: Default::default(),
+        verified: false,
+    })
 }
 
 #[cfg(test)]

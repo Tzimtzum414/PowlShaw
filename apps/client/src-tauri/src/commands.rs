@@ -671,6 +671,59 @@ impl Client {
                 let cache: Option<std::path::PathBuf> = None;
                 reader::storage::usage(self, name == "storage_clear_cache", a, cache.as_deref())
             }
+            "storage_get_locations" => crate::v38_commands::storage_get_locations(self, app),
+            "storage_pick_location" => {
+                crate::v38_commands::storage_pick_location(app, text(a, "kind")?)
+            }
+            "storage_open_location" => {
+                crate::v38_commands::storage_open_location(self, app, text(a, "locationId")?)
+            }
+            "storage_compact" => crate::v38_commands::storage_compact(
+                self,
+                a["scope"].as_str().unwrap_or("all"),
+                app,
+            ),
+            "storage_get_book_usage" => {
+                crate::v38_commands::storage_get_book_usage(self, text(a, "bookId")?)
+            }
+            "storage_release_book_cache" => {
+                let cats: Vec<String> = serde_json::from_value(a["categories"].clone())?;
+                crate::v38_commands::storage_release_book_cache(
+                    self,
+                    text(a, "bookId")?,
+                    &cats,
+                    app,
+                )
+            }
+            "library_export_book" => crate::v38_commands::library_export_book(
+                self,
+                app,
+                text(a, "bookId")?,
+                text(a, "format")?,
+                text(a, "destination")?,
+            ),
+            "reader_get_images" => crate::v38_commands::reader_get_images(self, text(a, "bookId")?),
+            "reader_save_image" => crate::v38_commands::reader_save_image(
+                self,
+                app,
+                text(a, "bookId")?,
+                text(a, "imageId")?,
+            ),
+            "reader_upgrade_epub" => {
+                crate::v38_commands::reader_upgrade_epub(self, text(a, "bookId")?)
+            }
+            "translation_get_settings" => crate::v38_commands::translation_get_settings(self),
+            "translation_save_settings" => crate::v38_commands::translation_save_settings(self, a),
+            "translation_test" => crate::v38_commands::translation_test(self, a),
+            "translation_start" => crate::v38_commands::translation_start(self, app, &a["request"]),
+            "translation_clear_cache" => crate::v38_commands::translation_clear_cache(self, a),
+            "dictionary_list" => crate::v38_commands::dictionary_list(self),
+            "dictionary_import" => crate::v38_commands::dictionary_import(self, app, &a["source"]),
+            "dictionary_configure" => crate::v38_commands::dictionary_configure(self, &a["items"]),
+            "dictionary_remove" => {
+                crate::v38_commands::dictionary_remove(self, text(a, "dictionaryId")?)
+            }
+            "dictionary_lookup" => crate::v38_commands::dictionary_lookup(self, a),
             n if n.starts_with("reader_")
                 || n.starts_with("stats_")
                 || n.starts_with("storage_") =>

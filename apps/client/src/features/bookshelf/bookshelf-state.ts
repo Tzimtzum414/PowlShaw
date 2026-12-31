@@ -1,4 +1,9 @@
 import type { ShelfBook } from "@/ports/types";
+import {
+  AuthorFacetIndex,
+  bookMatchesAuthorFacet,
+  extractCanonicalAuthors,
+} from "./authorNormalize";
 
 export const FILTERS = [
   ["all", "全部"],
@@ -51,8 +56,7 @@ export function saveShelfPreferences({ viewMode, sortBy, filter }: ShelfPreferen
 }
 
 export function authorIsKnown(book: ShelfBook) {
-  const author = book.author.trim();
-  return Boolean(author) && author !== "未知作者" && author !== "Unknown author";
+  return extractCanonicalAuthors(book.author).length > 0;
 }
 
 export function formatBookLabel(book: ShelfBook) {
@@ -76,10 +80,32 @@ export interface ShelfFacets {
   readonly format: string;
 }
 
+const zhCollator = new Intl.Collator("zh-CN");
+
+interface IndexedBook {
+  readonly book: ShelfBook;
+  readonly searchBlob: string;
+  readonly formatLabel: string;
+}
+
+const indexedShelfCache = new WeakMap<readonly ShelfBook[], readonly IndexedBook[]>();
+
+function getIndexedBooks(books: readonly ShelfBook[]): readonly IndexedBook[] {
+  const cached = indexedShelfCache.get(books);
+  if (cached) return cached;
+  const built = books.map((book) => ({
+    book,
+    searchBlob: `${book.title}\n${book.author}\n${book.description ?? ""}`.toLowerCase(),
+    formatLabel: formatBookLabel(book),
+  }));
+  indexedShelfCache.set(books, built);
+  return built;
+}
+
 function facetOptions(counts: Map<string, number>, selected: string) {
   if (selected && !counts.has(selected)) counts.set(selected, 0);
   return Array.from(counts, ([label, count]) => ({ label, count })).sort((a, b) =>
-    a.label.localeCompare(b.label, "zh-CN"),
+    zhCollator.compare(a.label, b.label),
   );
 }
 
@@ -92,33 +118,31 @@ export function buildShelfResults(
 ) {
   const query = searchQuery.trim().toLowerCase();
   const group = !isCoreFilter(filter);
-  const authors = new Map<string, number>();
+  const authorIndex = new AuthorFacetIndex();
   const formats = new Map<string, number>();
-  const matches = books.filter((book) => {
-    if (book.coReadingTakenDown) return false;
-    if (filter === "reading" && (book.isFinished || !(book.progressPercent > 0))) return false;
-    if (filter === "coreading" && book.origin !== "coreading") return false;
-    if (filter === "finished" && !book.isFinished) return false;
-    if (group && !book.groupIds.includes(filter)) return false;
-    if (
-      query &&
-      ![book.title, book.author, book.description ?? ""].some((value) =>
-        value.toLowerCase().includes(query),
-      )
-    ) {
-      return false;
+  const indexed = getIndexedBooks(books);
+  const matches: ShelfBook[] = [];
+  for (const item of indexed) {
+    const { book } = item;
+    if (book.coReadingTakenDown) continue;
+    if (filter === "reading" && (book.isFinished || !(book.progressPercent > 0))) continue;
+    if (filter === "coreading" && book.origin !== "coreading") continue;
+    if (filter === "finished" && !book.isFinished) continue;
+    if (group && !book.groupIds.includes(filter)) continue;
+    if (query && !item.searchBlob.includes(query)) continue;
+    if (!facets) {
+      matches.push(book);
+      continue;
     }
-    if (!facets) return true;
 
     // Count alternatives under the opposite facet, before sorting or paging.
-    const author = authorIsKnown(book) ? book.author.trim() : "作者不详";
-    const format = formatBookLabel(book);
-    const authorMatches = !facets.author || facets.author === author;
+    const format = item.formatLabel;
+    const authorMatches = bookMatchesAuthorFacet(book.author, facets.author);
     const formatMatches = !facets.format || facets.format === format;
-    if (formatMatches) authors.set(author, (authors.get(author) ?? 0) + 1);
+    if (formatMatches) authorIndex.addBook(book.author);
     if (authorMatches) formats.set(format, (formats.get(format) ?? 0) + 1);
-    return authorMatches && formatMatches;
-  });
+    if (authorMatches && formatMatches) matches.push(book);
+  }
 
   matches.sort((a, b) => {
     if (sortBy === "recent") {
@@ -126,11 +150,11 @@ export function buildShelfResults(
     }
     if (sortBy === "added") return b.importedAt.localeCompare(a.importedAt);
     if (sortBy === "progress") return b.progressPercent - a.progressPercent;
-    return a.title.localeCompare(b.title, "zh-CN");
+    return zhCollator.compare(a.title, b.title);
   });
   return {
     matches,
-    authors: facetOptions(authors, facets?.author ?? ""),
+    authors: authorIndex.toOptions(facets?.author ?? ""),
     formats: facetOptions(formats, facets?.format ?? ""),
   };
 }

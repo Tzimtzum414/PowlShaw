@@ -2682,10 +2682,6 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
             )?;
             tx.execute("DELETE FROM spine_items WHERE book_id=?", [&reference])?;
             tx.execute(
-                "DELETE FROM chapter_fts WHERE rowid IN (SELECT id FROM chapter_fts_content WHERE c0=?)",
-                [&reference],
-            )?;
-            tx.execute(
                 "UPDATE local_books SET description=?,cover_asset_id=NULL WHERE id=?",
                 params![info["description"].as_str(), reference],
             )?;
@@ -2695,8 +2691,14 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                 let lines = reader::plain(&html);
                 let title = text(chapter, "title")?;
                 tx.execute(
-                    "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,fts_rowid,html,paragraphs_json) VALUES(?1,?2,?3,?7,?4,?1,?1,?3+1,?5,?6)",
-                    params![format!("{reference}-{ordinal}"), reference, ordinal, title, html, serde_json::to_string(&lines)?, if comic {"comic_page"} else {"chapter"}],
+                    "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,fts_rowid) VALUES(?1,?2,?3,?5,?4,?1,?1,?3+1)",
+                    params![format!("{reference}-{ordinal}"), reference, ordinal, title, if comic {"comic_page"} else {"chapter"}],
+                )?;
+                ps_db::content::write_chapter_content(
+                    &tx,
+                    &format!("{reference}-{ordinal}"),
+                    &lines,
+                    Some(&html),
                 )?;
                 ps_db::index_chapter(&tx, &reference, ordinal, &lines)?;
             }

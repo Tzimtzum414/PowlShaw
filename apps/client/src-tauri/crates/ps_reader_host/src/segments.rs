@@ -1,12 +1,28 @@
 //! One coordinate system for indexed text, inline notes and the reader.
-//! Keep ruby pronunciation out of the selectable text and count each bound
-//! image as one paragraph, even when it repeats an earlier asset.
+//! Ruby readings and inline pictures consume no text offsets. Standalone
+//! pictures keep a paragraph per occurrence, including repeated assets.
 use ego_tree::iter::Edge;
 use scraper::Node;
 
 pub fn illustrated_lines(html: &str) -> Vec<(String, Option<usize>)> {
+    classified_lines(html, |_, _| false).lines
+}
+
+#[derive(Debug)]
+pub struct ImageSlot {
+    pub occurrence: usize,
+    pub image: usize,
+    pub paragraph: usize,
+    pub offset_utf16: Option<usize>,
+}
+pub struct Segments {
+    pub lines: Vec<(String, Option<usize>)>,
+    pub slots: Vec<ImageSlot>,
+}
+pub fn classified_lines(html: &str, mut inline: impl FnMut(usize, usize) -> bool) -> Segments {
     let fragment = scraper::Html::parse_fragment(html);
     let mut lines = Lines::default();
+    let mut slots = Vec::new();
     for edge in fragment.root_element().traverse() {
         match edge {
             Edge::Open(n) => match n.value() {
@@ -17,8 +33,22 @@ pub fn illustrated_lines(html: &str) -> Vec<(String, Option<usize>)> {
                         && lines.skip == 0
                         && let Some(i) = e.attr("src").and_then(super::image_index)
                     {
-                        lines.flush();
-                        lines.out.push((String::new(), Some(i)));
+                        let occurrence = slots.len();
+                        let offset_utf16 = if inline(occurrence, i) {
+                            Some(lines.buf.trim_start().encode_utf16().count())
+                        } else {
+                            lines.flush();
+                            None
+                        };
+                        slots.push(ImageSlot {
+                            occurrence,
+                            image: i,
+                            paragraph: lines.out.len(),
+                            offset_utf16,
+                        });
+                        if offset_utf16.is_none() {
+                            lines.out.push((String::new(), Some(i)));
+                        }
                     }
                 }
                 _ => {}
@@ -30,7 +60,10 @@ pub fn illustrated_lines(html: &str) -> Vec<(String, Option<usize>)> {
             }
         }
     }
-    lines.finish()
+    Segments {
+        lines: lines.finish(),
+        slots,
+    }
 }
 
 fn is_block(tag: &str) -> bool {

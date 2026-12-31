@@ -749,6 +749,8 @@ export function App() {
   const [cloudSyncSection, setCloudSyncSection] = useState<CloudSyncFocusTarget>("overview");
   const reconcileSync = useRef<() => void>(() => {});
   const [openSettingsNonce, setOpenSettingsNonce] = useState(0);
+  const [openSettingsTarget, setOpenSettingsTarget] =
+    useState<import("@/features/profile/ProfileDashboardView").SettingsPage>("settings");
   const [systemTheme, setSystemTheme] = useState<"light" | "dark">(() =>
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches
       ? "dark"
@@ -1264,6 +1266,7 @@ export function App() {
     onNotify: notify,
     onOpenExternalUrl: (url) => port.openExternalUrl(url),
     enabled: appLockLoaded === "ready" && !isAppLocked,
+    readingActive: Boolean(openTarget),
   });
   const updateControls = {
     updatePrefs: updater.prefs,
@@ -2029,10 +2032,17 @@ export function App() {
     statsRead.current.dirty = true;
     if (profileVisible.current) void refreshStats();
   }, [refreshStats]);
+  const refreshStorage = useCallback(() => {
+    void read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage);
+  }, [port, read]);
+
   useEffect(() => {
     profileVisible.current = activeTab === "profile" && !openBookId;
-    if (profileVisible.current) void refreshStats();
-  }, [activeTab, openBookId, refreshStats, accountVersion]);
+    if (profileVisible.current) {
+      void refreshStats();
+      refreshStorage();
+    }
+  }, [activeTab, openBookId, refreshStats, refreshStorage, accountVersion]);
 
   const refreshPartition = useCallback(
     async (dirty = false) => {
@@ -2047,15 +2057,13 @@ export function App() {
         refreshShelf(dirty),
         refreshMarks(),
         refreshStats(),
-        read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage),
+        ...(profileVisible.current
+          ? [read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage)]
+          : []),
       ]);
     },
     [port, read, refreshMarks, refreshShelf, refreshStats, invalidateStats],
   );
-
-  const refreshStorage = useCallback(() => {
-    void read("storage", "存储用量刷新失败", () => port.getStorageUsage(), setStorage);
-  }, [port, read]);
   const refreshAllLocal = useCallback(
     async function reloadLocal(launch = false): Promise<void> {
       // Local preferences and the lock must not wait for session verification.
@@ -4585,6 +4593,18 @@ export function App() {
           return bookType.patchBookTypography(patch);
         },
         bookTypographyError: bookType.bookTypographyError,
+        onOpenTranslationSettings: () => {
+          leaveReader(() => {
+            setOpenSettingsTarget("translation");
+            selectTab("profile", () => setOpenSettingsNonce((n) => n + 1));
+          });
+        },
+        onOpenDictionarySettings: () => {
+          leaveReader(() => {
+            setOpenSettingsTarget("dictionaries");
+            selectTab("profile", () => setOpenSettingsNonce((n) => n + 1));
+          });
+        },
         onReselectOriginal: async () => {
           const current = reader.current;
           if (!current || current.book.id !== activeBook.id || activeBook.origin !== "local")
@@ -5181,6 +5201,10 @@ export function App() {
                     });
                   }}
                   openSettingsNonce={openSettingsNonce}
+                  openSettingsTarget={openSettingsTarget}
+                  onOpenBook={(book) => {
+                    void openBook(book);
+                  }}
                   openCloudSyncNonce={openCloudSyncNonce}
                   cloudSyncSection={cloudSyncSection}
                   onCloudSyncOpened={() => setOpenCloudSyncNonce(0)}
@@ -5359,8 +5383,8 @@ export function App() {
                   onOpenExternalUrl={(url) => port.openExternalUrl(url)}
                   onDownloadUpdate={(url) => port.openExternalUrl(url)}
                   onIgnoreUpdateVersion={(ver) => void updater.ignoreVersion(ver)}
-                  onClearCache={async (clearIncompleteTransfers = false) => {
-                    const usage = await port.clearCache(clearIncompleteTransfers);
+                  onClearCache={async (clearIncompleteTransfers = false, categories) => {
+                    const usage = await port.clearCache(clearIncompleteTransfers, categories);
                     if (sameView()) {
                       requests.current.delete("storage");
                       setStorage(usage);

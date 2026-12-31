@@ -190,6 +190,7 @@ jobs:
             fi
             echo "::warning::Retrying iOS init with a clean project"
           done
+          run_logged "iOS simulator Rust compilation check" cargo check --manifest-path apps/client/src-tauri/Cargo.toml --target aarch64-apple-ios-sim --lib
           run_logged "tauri ios build" pnpm --filter @powlshaw/client tauri ios build --ci --no-sign --target aarch64
           mkdir -p "${RUNNER_TEMP}/ios-out"
           ipa="${RUNNER_TEMP}/ios-out/PowlShaw-v${VERSION}-ios-unsigned.ipa"

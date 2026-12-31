@@ -285,7 +285,8 @@ pub(crate) fn save_account(
         params![now, key],
     )?;
     let seconds = input["elapsedSeconds"].as_u64().unwrap_or(0).min(86400);
-    if seconds > 0 {
+    if !ps_db::record_intervals(&tx, key, input, &format!("reading:{}", b.revision))? && seconds > 0
+    {
         record_time(p, &b, now / 1000, seconds as i64)?;
     }
     let _gate = b.guard(p, access)?;
@@ -432,9 +433,9 @@ fn seal_time(p: &Partition, b: &Book, access: &SyncAccess) -> Result<()> {
     }
     let rows = tx
         .prepare(
-            "SELECT id,started_at/1000,ended_at/1000 FROM reading_sessions
+            "SELECT id,started_at/1000,started_at/1000+credited_seconds FROM reading_sessions
         WHERE book_id=? AND scope_key=? AND sync_state IN ('pending',?)
-        AND started_at>=0 AND ended_at-started_at BETWEEN 1000 AND 300000
+        AND started_at>=0 AND credited_seconds BETWEEN 1 AND 300
         ORDER BY started_at,id LIMIT 300",
         )?
         .query_map(
@@ -580,14 +581,18 @@ fn merge(p: &Partition, b: &Book, snapshot: &V) -> Result<()> {
 
 // Do not invent session dates on device B or upload synthetic sessions.
 // Use the larger per-book total until pending intervals have been reconciled.
+#[cfg(test)]
 pub(crate) fn additional_seconds(p: &Partition) -> Result<u64> {
+    additional_seconds_for(p, None)
+}
+pub(crate) fn additional_seconds_for(p: &Partition, book: Option<&str>) -> Result<u64> {
     Ok(p.db.query_row("WITH local AS (
         SELECT book_id,sum(credited_seconds) AS seconds FROM reading_sessions GROUP BY book_id)
         SELECT coalesce(sum(max(0,json_extract(c.checkpoint_json,'$.seconds')-coalesce(l.seconds,0))),0)
         FROM local_books b JOIN sync_cursors c ON c.channel='powlshaw' AND c.stream_ref='reading:'||b.id
         AND c.epoch=b.installed_revision LEFT JOIN local l ON l.book_id=b.id
-        WHERE b.source_kind='reading_book' AND b.status<>'taken_down' AND b.enrolled=1 AND b.availability='ready'",
-        [],|r|r.get(0))?)
+        WHERE b.source_kind='reading_book' AND b.status<>'taken_down' AND b.enrolled=1 AND b.availability='ready' AND (?1 IS NULL OR b.id=?1)",
+        [book],|r|r.get(0))?)
 }
 
 fn ack(p: &Partition, b: &Book, route: &str, body: &V, reply: &V) -> Result<()> {
@@ -671,7 +676,7 @@ fn import_marks(p: &Partition, b: &Book, state: &V, page: &V) -> Result<()> {
         )?;
         ensure!(p.db.execute("INSERT INTO bookmarks(id,book_id,chapter_index,chapter_key,chapter_title,excerpt,created_at)
             SELECT ?,book_id,ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),
-              coalesce(substr(json_extract(paragraphs_json,'$['||?||']'),1,120),''),?
+              coalesce(substr(json_extract(coalesce(paragraphs_json,ps_inflate(paragraphs_blob)),'$['||?||']'),1,120),''),?
             FROM spine_items WHERE book_id=? AND ordinal=?",
             params![key,para,created,b.key,idx])?==1);
     }
@@ -1157,6 +1162,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn interval_replay_does_not_add_elapsed_or_resend_long_spans() -> Result<()> {
+        let (_dir, p, b) = fixture()?;
+        ps_db::content::compact_book_content(&p.db, &b.key)?;
+        let mut page = input();
+        page["intervals"] = json!([{"sessionId":"session","segmentIndex":0,"startedAtMs":57541000,"endedAtMs":58142000,"creditedSeconds":601,"utcOffsetMin":480,"localDay":"1970-01-01","readChars":101}]);
+        save(&p, &b.key, &page)?;
+        save(&p, &b.key, &page)?;
+        assert_eq!(p.progress(&b.key)?.credited_seconds, 601);
+        seal_time(&p, &b, &SyncAccess::default())?;
+        let batch = pending(&p, &b, TIME, 1)?.pop().unwrap();
+        assert_eq!(batch["spans"], json!([{"startSec":57541,"endSec":58142}]));
+        assert!(p.db.query_row(
+            "SELECT sum(read_chars)=101 AND count(DISTINCT local_day)=2 FROM reading_sessions",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    }
     #[test]
     fn partial_time_survives_position_sync_and_replays_after_sealing() -> Result<()> {
         let (_dir, p, b) = fixture()?;

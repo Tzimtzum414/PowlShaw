@@ -1,0 +1,142 @@
+import { useEffect, useMemo, useState } from "react";
+import { EmptyPlate } from "@/components/primitives";
+import { getClientPort } from "@/ports/client-port";
+import type { BookImageItem, ReaderChapter } from "@/ports/types";
+
+export interface BookImageGalleryProps {
+  readonly bookId: string;
+  readonly chapters: readonly ReaderChapter[];
+  readonly onJumpToImage: (chapterIndex: number, paragraphIndex: number) => void;
+  readonly onPreviewImage?: (src: string, alt: string) => void;
+}
+
+export function BookImageGallery({
+  bookId,
+  chapters,
+  onJumpToImage,
+  onPreviewImage,
+}: BookImageGalleryProps) {
+  const port = getClientPort();
+  const hasNativeGallery = Boolean(port.listBookImages);
+  const [nativeImages, setNativeImages] = useState<readonly BookImageItem[] | null>(null);
+  const [loading, setLoading] = useState(hasNativeGallery);
+  const [visibleCount, setVisibleCount] = useState(30);
+
+  useEffect(() => {
+    setVisibleCount(30);
+    if (!port.listBookImages) {
+      setNativeImages(null);
+      setLoading(false);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    void port
+      .listBookImages(bookId)
+      .then((list) => {
+        if (active) setNativeImages(list);
+      })
+      .catch(() => {
+        if (active) setNativeImages(null);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [bookId, port]);
+
+  const shouldScanFallback = !loading && nativeImages === null;
+  const fallbackImages = useMemo<BookImageItem[]>(() => {
+    if (!shouldScanFallback) return [];
+    const out: BookImageItem[] = [];
+    for (const ch of chapters) {
+      if (ch.deferred) continue;
+      for (const para of ch.paragraphs) {
+        if (!para.imageUrl) continue;
+        if (para.imageKind === "glyph" || para.imageKind === "note-icon") continue;
+        out.push({
+          id: `${ch.key}-${para.index}`,
+          chapterIndex: ch.index,
+          chapterKey: ch.key,
+          chapterTitle: ch.title,
+          paragraphIndex: para.index,
+          imageOrdinal: out.length,
+          url: para.imageUrl,
+          width: para.imageWidth ?? null,
+          height: para.imageHeight ?? null,
+          alt: para.imageAlt ?? "",
+        });
+      }
+    }
+    return out;
+  }, [chapters, shouldScanFallback]);
+
+  const images = nativeImages && nativeImages.length > 0 ? nativeImages : fallbackImages;
+  const visibleImages = useMemo(() => images.slice(0, visibleCount), [images, visibleCount]);
+
+  if (loading && images.length === 0) {
+    return (
+      <p
+        className="ps-ui-label py-6 text-center text-[13px] text-[var(--ink-secondary)]"
+        role="status"
+      >
+        正在整理全书插图…
+      </p>
+    );
+  }
+
+  if (images.length === 0) {
+    return <EmptyPlate title="本书没有插图" description="当前书目中未检测到可浏览的插图。" />;
+  }
+
+  return (
+    <div className="flex flex-col gap-3 pb-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        {visibleImages.map((item) => (
+          <figure
+            key={item.id}
+            className="m-0 flex flex-col overflow-hidden rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-page)]"
+          >
+            <button
+              type="button"
+              className="flex aspect-[4/3] w-full cursor-pointer items-center justify-center overflow-hidden border-0 bg-[var(--bg-whisper)] p-1"
+              onClick={() =>
+                onPreviewImage
+                  ? onPreviewImage(item.url, item.alt || item.chapterTitle)
+                  : onJumpToImage(item.chapterIndex, item.paragraphIndex)
+              }
+            >
+              <img
+                src={item.url}
+                alt={item.alt || item.chapterTitle}
+                loading="lazy"
+                decoding="async"
+                className="max-h-full max-w-full object-contain"
+              />
+            </button>
+            <button
+              type="button"
+              className="ps-ui-label min-h-[38px] truncate border-0 border-t border-[var(--border-hair)] bg-transparent px-2 py-1.5 text-left text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+              title={`前往 ${item.chapterTitle}`}
+              onClick={() => onJumpToImage(item.chapterIndex, item.paragraphIndex)}
+            >
+              {item.chapterTitle || `第 ${item.chapterIndex + 1} 章`}
+            </button>
+          </figure>
+        ))}
+      </div>
+      {visibleCount < images.length && (
+        <button
+          type="button"
+          className="ps-choice mx-auto min-h-[44px]"
+          data-local="true"
+          onClick={() => setVisibleCount((c) => c + 36)}
+        >
+          加载更多插图（剩余 {images.length - visibleCount} 张）
+        </button>
+      )}
+    </div>
+  );
+}

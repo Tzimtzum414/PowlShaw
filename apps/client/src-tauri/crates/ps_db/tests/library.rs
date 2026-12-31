@@ -47,10 +47,7 @@ fn personal_delete_only_cleans_the_selected_book_with_a_live_reader() -> Result<
     index_chapter(&p.db, "a", 0, &["needle one".into(), "needle two".into()])?;
     index_chapter(&p.db, "b", 0, &["needle keep".into()])?;
     // Direct importer-style inserts need not be contiguous with other paragraphs.
-    p.db.execute(
-        "INSERT INTO chapter_fts(book_id,ordinal,paragraph,body) VALUES('a',0,2,'needle three')",
-        [],
-    )?;
+    ps_db::index_line(&p.db, "a", 0, 2, "needle three")?;
     assert_eq!(p.search(None, "needle")?.len(), 4);
 
     let reader = rusqlite::Connection::open(p.dir.join("library.sqlite"))?;
@@ -65,7 +62,7 @@ fn personal_delete_only_cleans_the_selected_book_with_a_live_reader() -> Result<
     assert!(p.dir.join("originals/old").exists());
     assert!(p.db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM local_books WHERE id='a')
-            AND NOT EXISTS(SELECT 1 FROM chapter_fts WHERE book_id='a')
+            AND NOT EXISTS(SELECT 1 FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id='a')
             AND NOT EXISTS(SELECT 1 FROM preferences WHERE target_id='a')
             AND NOT EXISTS(SELECT 1 FROM quarantine WHERE book_id='a')
             AND NOT EXISTS(SELECT 1 FROM pending_unlinks WHERE book_id='a')
@@ -353,52 +350,33 @@ fn both_partitions_upgrade_and_use_the_fts_book_ordinal_index() -> Result<()> {
              VALUES('a',?1,'a','A','TXT',1),('b',?1,'b','B','TXT',1)",
             [kind],
         )?;
+        p.db.execute_batch("INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid)
+         VALUES('s0','a',0,'chapter','0',1),('s1','a',1,'chapter','1',2),('s2','b',0,'chapter','2',1)")?;
+        let plan=p.db.prepare("EXPLAIN QUERY PLAN DELETE FROM fts_map WHERE spine_id=(SELECT id FROM spine_items WHERE book_id=? AND ordinal=?)")?.query_map(("a",0),|r|r.get(3))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        assert!(
+            plan.iter().any(|s| s.contains("sqlite_autoindex_fts_map")),
+            "{plan:?}"
+        );
         index_chapter(&p.db, "a", 0, &["old".into(), "also old".into()])?;
         index_chapter(&p.db, "a", 1, &["next".into()])?;
         index_chapter(&p.db, "b", 0, &["other".into()])?;
-
-        // Simulate V3 before the composite index, including the personal-only index.
-        p.db.execute_batch(
-            "DROP INDEX idx_chapter_fts_book_ordinal;
-             DROP TRIGGER drop_book_index;
-             CREATE TRIGGER drop_book_index AFTER DELETE ON local_books
-             BEGIN DELETE FROM chapter_fts WHERE book_id=OLD.id; END;",
-        )?;
-        if scope == "device" {
-            p.db.execute_batch("CREATE INDEX idx_chapter_fts_book ON chapter_fts_content(c0)")?;
-        }
         initialize(&p.db, scope)?;
-        assert!(p.db.query_row(
-            "SELECT user_version=3 AND EXISTS(SELECT 1 FROM sqlite_schema
-                WHERE name='drop_book_index' AND instr(sql,'chapter_fts_content')>0)
-             FROM pragma_user_version",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?);
-        let plan =
-            p.db.prepare(
-                "EXPLAIN QUERY PLAN DELETE FROM chapter_fts WHERE rowid IN
-                   (SELECT id FROM chapter_fts_content WHERE c0=?1 AND c1=?2)",
-            )?
-            .query_map(("a", 0), |r| r.get(3))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        let lookup = "idx_chapter_fts_book_ordinal (c0=? AND c1=?)";
-        assert!(
-            plan.iter().any(|line| line.contains(lookup)),
-            "{scope}: {plan:?}"
-        );
         index_chapter(&p.db, "a", 0, &["new".into()])?;
         assert!(p.db.query_row(
-            "SELECT count(*)=3 AND sum(book_id='a' AND ordinal=0 AND body='new')=1
-                AND sum(book_id='a' AND ordinal=1 AND body='next')=1 FROM chapter_fts",
+            "SELECT count(*)=3 AND sum(body IS NULL)=3 FROM chapter_fts",
             [],
-            |r| r.get::<_, bool>(0),
+            |r| r.get::<_, bool>(0)
+        )?);
+        assert!(p.db.query_row(
+            "SELECT count(*)=1 FROM chapter_fts WHERE chapter_fts MATCH 'new'",
+            [],
+            |r| r.get::<_, bool>(0)
         )?);
         p.delete_book("a")?;
         assert!(p.db.query_row(
-            "SELECT count(*)=1 AND book_id='b' AND body='other' FROM chapter_fts",
+            "SELECT count(*)=1 AND min(spine_id)='s2' FROM fts_map",
             [],
-            |r| r.get::<_, bool>(0),
+            |r| r.get::<_, bool>(0)
         )?);
     }
     Ok(())
@@ -641,7 +619,7 @@ fn failed_final_chunk_restores_secure_delete_and_can_retry() -> Result<()> {
     assert!(p.has_pending_purges()?);
     assert!(p.dir.join("originals/a").exists());
     assert!(p.db.query_row(
-        "SELECT count(*)=130 FROM chapter_fts WHERE book_id='a'",
+        "SELECT count(*)=130 FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id='a'",
         [],
         |r| r.get::<_, bool>(0),
     )?);
@@ -985,6 +963,7 @@ fn flush_before_reimport_only_finishes_the_requested_book() -> Result<()> {
         "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
          VALUES('first','local','first','First','TXT',1),('b','local','b','Book','TXT',1);",
     )?;
+    p.db.execute_batch("INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid) VALUES('sb','b',0,'chapter','0',1)")?;
     index_chapter(&p.db, "b", 0, &vec!["old".into(); 513])?;
     p.stage_remove_books(&["first", "b"], RemoveMode::RemoveEntry)?;
     p.queue_deferred_fts("b")?;

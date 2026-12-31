@@ -113,6 +113,18 @@ class ClearShareCacheArgs {
     var scopeKey: String? = null
 }
 
+@InvokeArg
+class ShareFileArgs {
+    lateinit var path: String
+    var filename: String? = null
+    var mimeType: String? = null
+}
+
+@InvokeArg
+class StorageGrantArgs {
+    lateinit var uri: String
+}
+
 internal fun safeTop(statusVisible: Boolean, status: Int, cutout: Int, caption: Int): Int =
     maxOf(if (statusVisible) status else 0, cutout, caption)
 
@@ -260,6 +272,7 @@ class PickArgs {
     var folder = false
     var multiple = true
     var persist = false
+    var allFiles = false
 }
 
 internal object SafFolderFilter {
@@ -1026,7 +1039,14 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         if (!directory.exists()) return true
         var success = true
         for (file in checkNotNull(directory.listFiles())) {
-            val tags = cachedPngName.matchEntire(file.name)?.groupValues ?: continue
+            val pngTags = cachedPngName.matchEntire(file.name)?.groupValues
+            val bookTags = if (pngTags == null && file.name.startsWith("psbook-")) {
+                val parts = file.name.removePrefix("psbook-").split('.', limit = 4)
+                if (parts.size >= 3) listOf(file.name, parts[0], parts[1]) else null
+            } else {
+                null
+            }
+            val tags = pngTags ?: bookTags ?: continue
             if (book != null && tags[1] != book || scope != null && tags[2] != scope) continue
             if (before != null && file.lastModified() >= before) continue
             // FileProvider canonicalizes paths. Never revoke a different book via a link.
@@ -1396,6 +1416,179 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }.start()
     }
 
+    private fun resolveStagedShareFile(rawPath: String): File? {
+        val file = File(rawPath).canonicalFile
+        val shareRoot = File(appContext.cacheDir, "share").canonicalFile
+        if (!file.isFile) return null
+        val rootPrefix = shareRoot.path + File.separator
+        if (!file.path.startsWith(rootPrefix)) return null
+        return file
+    }
+
+    @Command
+    fun shareFile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ShareFileArgs::class.java)
+            val staged = resolveStagedShareFile(args.path)
+                ?: return invoke.reject("Share file unavailable")
+            val displayName = args.filename?.takeIf { it.isNotBlank() } ?: staged.name
+            val mime = args.mimeType?.takeIf { it.isNotBlank() } ?: when (staged.extension.lowercase()) {
+                "epub" -> "application/epub+zip"
+                "txt" -> "text/plain"
+                "md" -> "text/markdown"
+                "cbz", "zip" -> "application/zip"
+                "mobi" -> "application/x-mobipocket-ebook"
+                "azw3" -> "application/vnd.amazon.ebook"
+                else -> "application/octet-stream"
+            }
+            val uri = FileProvider.getUriForFile(appContext, shareAuthority, staged, displayName)
+            mainHandler.post {
+                val activity = activeHost() ?: return@post invoke.reject("Activity unavailable")
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_TITLE, displayName)
+                    clipData = ClipData.newRawUri(displayName, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                try {
+                    activity.startActivity(Intent.createChooser(send, "分享电子书"))
+                    invoke.resolve(JSObject().apply {
+                        put("opened", true)
+                        put("shared", true)
+                    })
+                } catch (_: Exception) {
+                    runCatching { staged.delete() }
+                    invoke.reject("Share sheet unavailable")
+                }
+            }
+        } catch (_: Exception) {
+            invoke.reject("Share file failed")
+        }
+    }
+
+    @Command
+    fun saveExportFile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ShareFileArgs::class.java)
+            val staged = resolveStagedShareFile(args.path)
+                ?: return invoke.reject("Export file unavailable")
+            val displayName = args.filename?.takeIf { it.isNotBlank() } ?: staged.name
+            val mime = args.mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = mime
+                putExtra(Intent.EXTRA_TITLE, displayName)
+            }
+            startActivityForResult(invoke, intent, "exportDocumentDone")
+        } catch (_: Exception) {
+            invoke.reject("Export unavailable")
+        }
+    }
+
+    @ActivityCallback
+    fun exportDocumentDone(invoke: Invoke, result: ActivityResult) {
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null || uri.scheme != "content") {
+            return invoke.resolve(JSObject().apply {
+                put("exported", false)
+                put("cancelled", true)
+            })
+        }
+        val args = invoke.parseArgs(ShareFileArgs::class.java)
+        val staged = resolveStagedShareFile(args.path)
+            ?: return invoke.reject("Export file unavailable")
+        Thread {
+            val resolver = appContext.contentResolver
+            var created = false
+            try {
+                // Only write into a freshly created empty document; never truncate or unlink existing files.
+                checkNotNull(resolver.openFileDescriptor(uri, "rw")).use { fd ->
+                    check(fd.statSize == 0L)
+                    created = true
+                    ParcelFileDescriptor.AutoCloseOutputStream(fd).use { out ->
+                        val size = staged.length()
+                        check(size > 0L && staged.inputStream().use { it.copyTo(out) } == size)
+                        out.flush()
+                        out.fd.sync()
+                        check(fd.statSize == size)
+                    }
+                }
+                invoke.resolve(JSObject().apply {
+                    put("exported", true)
+                    put("cancelled", false)
+                    put("filename", args.filename ?: staged.name)
+                })
+            } catch (_: Exception) {
+                if (created) runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+                invoke.reject("Export write failed")
+            }
+        }.start()
+    }
+
+    @Command
+    fun pickStorageTree(invoke: Invoke) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+            )
+        }
+        mainHandler.post {
+            if (activeHost() == null) return@post invoke.reject("Activity unavailable")
+            try {
+                startActivityForResult(invoke, intent, "storageTreePicked")
+            } catch (_: Exception) {
+                invoke.reject("Folder picker unavailable")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun storageTreePicked(invoke: Invoke, result: ActivityResult) {
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null) {
+            return invoke.resolve(JSObject().apply { put("cancelled", true) })
+        }
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val persisted = try {
+            appContext.contentResolver.takePersistableUriPermission(uri, flags)
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
+        invoke.resolve(JSObject().apply {
+            put("cancelled", false)
+            put("uri", uri.toString())
+            put("persisted", persisted)
+            put("displayName", uri.lastPathSegment ?: uri.toString())
+        })
+    }
+
+    @Command
+    fun checkStorageGrant(invoke: Invoke) {
+        val uriStr = invoke.parseArgs(StorageGrantArgs::class.java).uri
+        val granted = appContext.contentResolver.persistedUriPermissions.any {
+            it.uri.toString() == uriStr && it.isReadPermission && it.isWritePermission
+        }
+        invoke.resolve(JSObject().apply { put("granted", granted) })
+    }
+
+    @Command
+    fun releaseStorageGrant(invoke: Invoke) {
+        val uriStr = invoke.parseArgs(StorageGrantArgs::class.java).uri
+        runCatching {
+            val uri = Uri.parse(uriStr)
+            appContext.contentResolver.releasePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        invoke.resolve(JSObject().apply { put("released", true) })
+    }
+
     @Command
     fun pick(invoke: Invoke) {
         val args = invoke.parseArgs(PickArgs::class.java)
@@ -1634,7 +1827,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
         }.orEmpty().ifEmpty { sequenceOf(intent.data) }
         if (args.folder) {
             // ACTION_OPEN_DOCUMENT_TREE returns one tree grant, shared by all descendants.
-            return readFolder(intent.data ?: items.firstOrNull(), args.persist, signal)
+            return readFolder(intent.data ?: items.firstOrNull(), args.persist, args.allFiles, signal)
         }
 
         // Explicit selections are unfiltered and uncapped. Rust reports failures per item.
@@ -1676,7 +1869,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
     private fun Cursor.nonNegativeLong(index: Int): Long? =
         if (index < 0 || isNull(index)) null else getLong(index).takeIf { it >= 0L }
 
-    private fun readFolder(tree: Uri?, persist: Boolean, signal: CancellationSignal): Selection {
+    private fun readFolder(tree: Uri?, persist: Boolean, allFiles: Boolean, signal: CancellationSignal): Selection {
         val files = JSONArray()
         var skipped = 0
         var truncated = false
@@ -1736,7 +1929,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                         queue.enqueue(frame, documentId(), rawName)
                         continue
                     }
-                    if (!SafFolderFilter.isSupportedEbook(rawName, mime)) continue
+                    if (!allFiles && !SafFolderFilter.isSupportedEbook(rawName, mime)) continue
                     if (SafFolderFilter.atFileLimit(files.length())) {
                         truncated = true
                         break
@@ -1747,7 +1940,7 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
                         continue
                     }
                     val doc = DocumentsContract.buildDocumentUriUsingTree(tree, documentId())
-                    val name = SafFolderFilter.sanitizeFileName(rawName, mime)
+                    val name = if (allFiles) SafFolderFilter.sanitizeFileName(rawName) else SafFolderFilter.sanitizeFileName(rawName, mime)
                     files.put(selectedFile(doc, name, persisted).apply {
                         frame.topSubfolder?.let { put("subfolder", it) }
                         size?.let { put("size", it) }

@@ -43,6 +43,8 @@ import { useBackHandler } from "@/ports/client-port";
 import type { ReaderChapter, ReaderHighlightMark, SearchHit } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { PinnedReaderPane, type ReaderPaneMode } from "./PinnedReaderPane";
+import { ReaderDictionaryPanel } from "./ReaderDictionaryPanel";
+import { BookImageGallery } from "./BookImageGallery";
 
 export type PinnablePanel = "toc" | "notes" | { paragraphs: readonly number[]; chapterKey: string };
 export type SidePanel =
@@ -60,6 +62,7 @@ type Props = {
   openBubble: (bubble: Bubble) => void;
   returnActions: { backTitle: string | undefined; goBack: () => void; clearHistory: () => void };
   openExcerpt: (mark: ReaderHighlightMark) => void;
+  onPreviewImage?: (src: string, alt: string) => void;
 };
 type Subject = Pick<Props, "reader" | "chapter" | "jump">;
 type Bubble = UnifiedReaderViewProps["coReadingBubbles"][number];
@@ -106,11 +109,7 @@ function Tabs({
   select: (second: boolean) => void;
 }) {
   return (
-    <div
-      className="mb-3 flex min-h-11 border-b border-[var(--border-hair)]"
-      role="tablist"
-      aria-label="抽屉标签"
-    >
+    <div className="reader-tabs-track mb-3 flex min-h-11" role="tablist" aria-label="抽屉标签">
       {labels.map((label, index) => {
         const selected = Number(second) === index;
         return (
@@ -317,8 +316,11 @@ function Contents({
   jump,
   paneMode,
   returnActions,
-}: Subject & Pick<Props, "paneMode" | "returnActions">) {
-  const [bookmarks, setBookmarks] = useState(false);
+  onPreviewImage,
+}: Subject & Pick<Props, "paneMode" | "returnActions" | "onPreviewImage">) {
+  const [tocTab, setTocTab] = useState<"chapters" | "bookmarks" | "images">("chapters");
+  const bookmarks = tocTab === "bookmarks";
+  const imagesTab = tocTab === "images";
   const [reverse, setReverse] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
@@ -378,12 +380,43 @@ function Contents({
             </button>
           </div>
         )}
-        <Tabs
-          labels={[`章节 · ${reader.chapters.length}`, `书签 · ${markers.bookmarks.length}`]}
-          second={bookmarks}
-          select={setBookmarks}
-        />
-        {!bookmarks && (
+        <div className="reader-tabs-track mb-3 flex min-h-11" role="tablist" aria-label="目录分栏">
+          {(
+            [
+              ["chapters", `章节 · ${reader.chapters.length}`],
+              ["bookmarks", `书签 · ${markers.bookmarks.length}`],
+              ["images", "插图"],
+            ] as const
+          ).map(([key, label], index, list) => (
+            <button
+              type="button"
+              key={key}
+              role="tab"
+              aria-selected={tocTab === key}
+              tabIndex={tocTab === key ? 0 : -1}
+              className="reader-tab"
+              onKeyDown={(e) => {
+                const move: Record<string, number> = {
+                  ArrowLeft: (index + list.length - 1) % list.length,
+                  ArrowRight: (index + 1) % list.length,
+                  Home: 0,
+                  End: list.length - 1,
+                };
+                const nextIdx = move[e.key];
+                if (nextIdx === undefined) return;
+                e.preventDefault();
+                setTocTab(list[nextIdx]![0]);
+                e.currentTarget.parentElement
+                  ?.querySelectorAll<HTMLButtonElement>('button[role="tab"]')
+                  [nextIdx]?.focus();
+              }}
+              onClick={() => setTocTab(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {tocTab === "chapters" && (
           <div className="reader-toc-tools">
             <button
               type="button"
@@ -414,7 +447,16 @@ function Contents({
           </div>
         )}
       </div>
-      {bookmarks ? (
+      {imagesTab ? (
+        <BookImageGallery
+          bookId={reader.book.id}
+          chapters={reader.chapters}
+          onJumpToImage={(chapterIndex, paragraphIndex) =>
+            jump({ chapterIndex, paragraphIndex, startUtf16: 0 })
+          }
+          {...(onPreviewImage ? { onPreviewImage } : {})}
+        />
+      ) : bookmarks ? (
         <>
           {!markers.bookmarks.length && <p>还没有书签</p>}
           {markers.bookmarks.map((b) => (
@@ -651,19 +693,14 @@ function BookSearch({
     <>
       {lookup ? (
         <div className="mb-4">
-          <h3 className="ps-display-title break-words text-lg">{term}</h3>
-          {reader.onOpenSystemLookup && (
-            <Submit
-              reader={reader}
-              run={async () => {
-                if (!(await reader.onOpenSystemLookup?.(term)))
-                  reader.onNotify("当前设备无法打开系统词典");
-              }}
-            >
-              使用系统词典查词
-            </Submit>
-          )}
-          <h3 className="mt-5">此前出现</h3>
+          <ReaderDictionaryPanel
+            term={term}
+            onSelectTerm={(next) => setQuery(next)}
+            onOpenSystemLookup={reader.onOpenSystemLookup}
+            onOpenDictionarySettings={reader.onOpenDictionarySettings}
+            onNotify={reader.onNotify}
+          />
+          <h3 className="mt-4">本书此前出现</h3>
         </div>
       ) : (
         <div role="search" className="reader-search-sticky">

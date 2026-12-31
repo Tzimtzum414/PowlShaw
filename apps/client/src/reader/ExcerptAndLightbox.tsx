@@ -1716,12 +1716,23 @@ export function ImageLightbox({
   alt,
   initialScale = 1,
   gesture,
+  canSave = true,
+  onSavePng,
+  onNotify,
   onClose,
 }: Readonly<{
   src: string | null;
   alt?: string;
   initialScale?: number;
   gesture?: import("./ReaderNavigation").ImagePinch;
+  canSave?: boolean;
+  onSavePng?:
+    | ((
+        filename: string,
+        base64Png: string,
+      ) => Promise<boolean | { saved: boolean; path?: string }>)
+    | undefined;
+  onNotify?: ((message: string, tone?: "neutral" | "success" | "error") => void) | undefined;
   onClose: () => void;
 }>) {
   const [scale, setScale] = useState(initialScale);
@@ -1895,14 +1906,43 @@ export function ImageLightbox({
           >
             <Icon name="zoom-in" size={17} />
           </button>
-          <a
-            href={src}
-            download="powlshaw-illustration.png"
-            aria-label="保存原图"
-            className={lightboxControl}
-          >
-            <Icon name="download" size={17} />
-          </a>
+          {canSave && (
+            <button
+              type="button"
+              aria-label="保存原图"
+              className={lightboxControl}
+              onClick={async () => {
+                const img = imageRef.current;
+                if (isTauriRuntime() && onSavePng && img && img.naturalWidth > 0) {
+                  try {
+                    const canvas = document.createElement("canvas");
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
+                    const ctx = canvas.getContext("2d");
+                    if (ctx) {
+                      ctx.drawImage(img, 0, 0);
+                      const base64 = canvas.toDataURL("image/png").split(",")[1];
+                      if (base64) {
+                        const res = await onSavePng("powlshaw-illustration.png", base64);
+                        const ok = typeof res === "boolean" ? res : res.saved;
+                        if (ok) onNotify?.("已保存插图", "success");
+                        return;
+                      }
+                    }
+                  } catch {
+                    onNotify?.("保存插图失败，请稍后重试", "error");
+                    return;
+                  }
+                }
+                const link = document.createElement("a");
+                link.href = src;
+                link.download = "powlshaw-illustration.png";
+                link.click();
+              }}
+            >
+              <Icon name="download" size={17} />
+            </button>
+          )}
           <button
             ref={closeRef}
             type="button"

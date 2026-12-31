@@ -1,0 +1,1146 @@
+//! v3.8.0 IPC glue: storage locations & compaction, book file export, reader images & EPUB upgrade,
+//! immersive API translation, and offline dictionaries.
+use crate::{
+    State,
+    commands::{self, Client, text},
+    dictionary, export, jobs, native, reader, storage_loc, translation,
+};
+use anyhow::{Context, Result, ensure};
+use ps_db::Partition;
+use ps_keystore::KeyStore;
+use serde_json::{Value as V, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager};
+
+struct PickTicket {
+    kind: String,
+    locator: String,
+    display_name: String,
+    created: Instant,
+}
+
+static PICK_TICKETS: LazyLock<Mutex<HashMap<String, PickTicket>>> = LazyLock::new(Default::default);
+
+fn prune_tickets(map: &mut HashMap<String, PickTicket>) {
+    map.retain(|_, t| t.created.elapsed() < Duration::from_secs(1800));
+    while map.len() > 32 {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, t)| t.created)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+fn dir_size(path: &Path, depth: usize) -> u64 {
+    if depth > 8 {
+        return 0;
+    }
+    let Ok(meta) = path.symlink_metadata() else {
+        return 0;
+    };
+    if meta.is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| dir_size(&entry.path(), depth + 1))
+        .sum()
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !out.ends_with([' ', '\n']) {
+                    out.push(' ');
+                }
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn translation_error_message(code: &str) -> &'static str {
+    match code {
+        "authentication_failed" => "密钥无效或无访问权限，请核对接口密钥。",
+        "model_not_found" => "模型名称不存在或当前账号无权访问。",
+        "rate_limited" => "接口触发限流，请稍后再试。",
+        "timeout" => "请求超时，请检查网络连接或代理设置。",
+        "network_or_proxy_error" => "网络连接失败，请检查接口地址与代理设置。",
+        "invalid_endpoint" => "接口地址无效，请填写有效的 HTTPS 地址。",
+        "invalid_profile" => "接口参数不完整，请检查地址与模型名称。",
+        "provider_error" => "翻译服务返回错误，请稍后重试。",
+        "keystore_error" => "无法读取本机系统密钥链，请重试。",
+        _ => "连接失败，请核对接口地址、模型和密钥。",
+    }
+}
+
+fn default_preset_name(id: &str) -> &str {
+    match id {
+        "openai" => "OpenAI",
+        "deepseek" => "DeepSeek",
+        "gemini" => "Gemini",
+        "siliconflow" => "硅基流动",
+        "deepl" | "deepl-free" | "deepl-pro" => "DeepL",
+        "custom" => "自定义接口",
+        _ => id,
+    }
+}
+
+fn slice_utf16(text: &str, start: usize, end: usize) -> Option<String> {
+    let total_utf16: usize = text.chars().map(char::len_utf16).sum();
+    if start >= end || end > total_utf16 {
+        return None;
+    }
+    let mut utf16_pos = 0usize;
+    let mut byte_start = None;
+    let mut byte_end = None;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16_pos == start {
+            byte_start = Some(byte_idx);
+        }
+        if utf16_pos == end {
+            byte_end = Some(byte_idx);
+            break;
+        }
+        utf16_pos += ch.len_utf16();
+    }
+    if utf16_pos == end {
+        byte_end = Some(text.len());
+    }
+    let (s, e) = (byte_start?, byte_end?);
+    Some(text[s..e].to_owned())
+}
+
+fn build_profile_from_json(
+    item: &V,
+    target_lang: &str,
+    concurrency: usize,
+) -> Result<translation::Profile> {
+    let id = item["id"].as_str().context("invalid_profile")?.trim();
+    let kind = item["kind"].as_str().unwrap_or("openai_compatible");
+    let protocol = if kind == "deepl" {
+        "deepl"
+    } else {
+        "openai-compatible"
+    };
+    let base_url = item["baseUrl"].as_str().unwrap_or_default().trim();
+    let model = item["model"].as_str().unwrap_or_default().trim();
+    Ok(translation::Profile {
+        id: id.to_owned(),
+        name: item["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_preset_name(id))
+            .to_owned(),
+        protocol: protocol.to_owned(),
+        preset_id: item["presetId"].as_str().map(str::to_owned),
+        base_url: base_url.to_owned(),
+        model: model.to_owned(),
+        system_prompt: item["systemPrompt"].as_str().unwrap_or_default().to_owned(),
+        temperature: item["temperature"].as_f64().unwrap_or(0.2) as f32,
+        concurrency: concurrency.clamp(1, 4),
+        target_language: target_lang.to_owned(),
+        allow_local: item
+            .get("allowLocal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+pub(crate) fn storage_get_locations(c: &Client, app: &AppHandle) -> Result<V> {
+    storage_loc::ensure_schema(&c.personal.db)?;
+    let default_root = native::default_data_root(app)?;
+    let is_default = c
+        .root
+        .canonicalize()
+        .ok()
+        .zip(default_root.canonicalize().ok())
+        .map_or(c.root == default_root, |(a, b)| a == b);
+    let root_name = c
+        .root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("应用数据目录")
+        .to_owned();
+    let root_backend = if cfg!(target_os = "ios") {
+        "ios_sandbox"
+    } else {
+        "local_fs"
+    };
+    let now_ms = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let mut items = vec![json!({
+        "id": "data_root",
+        "kind": "data_root",
+        "backend": root_backend,
+        "displayName": if is_default { "默认数据目录".to_owned() } else { root_name },
+        "locator": c.root.to_string_lossy(),
+        "state": "ready",
+        "isDefault": is_default,
+        "updatedAt": now_ms
+    })];
+    for loc in storage_loc::list(&c.personal.db)? {
+        if loc.kind == "personal" {
+            continue;
+        }
+        let (kind, backend, state) = if loc.kind == "saf" {
+            let ok = native::check_storage_grant(app, &loc.uri);
+            (
+                "books_dir",
+                "android_saf",
+                if ok { "ready" } else { "permission_lost" },
+            )
+        } else {
+            let ok = Path::new(&loc.uri).is_dir();
+            (
+                "books_dir",
+                "local_fs",
+                if ok { "ready" } else { "missing" },
+            )
+        };
+        items.push(json!({
+            "id": loc.id,
+            "kind": kind,
+            "backend": backend,
+            "displayName": loc.display_name,
+            "locator": loc.uri,
+            "state": state,
+            "isDefault": false,
+            "updatedAt": now_ms
+        }));
+    }
+    Ok(V::Array(items))
+}
+
+pub(crate) fn storage_pick_location(app: &AppHandle, kind: &str) -> Result<V> {
+    ensure!(
+        matches!(kind, "data_root" | "books_dir" | "backup_dir"),
+        "invalid_location_kind"
+    );
+    let Some((locator, display_name)) = native::pick_directory(app, kind)? else {
+        return Ok(V::Null);
+    };
+    let ticket_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut map = PICK_TICKETS.lock().unwrap_or_else(|p| p.into_inner());
+        prune_tickets(&mut map);
+        map.insert(
+            ticket_id.clone(),
+            PickTicket {
+                kind: kind.to_owned(),
+                locator: locator.clone(),
+                display_name: display_name.clone(),
+                created: Instant::now(),
+            },
+        );
+    }
+    Ok(json!({
+        "ticketId": ticket_id,
+        "displayName": display_name,
+        "locator": locator,
+        "availableBytes": null
+    }))
+}
+
+pub(crate) fn storage_open_location(c: &Client, _app: &AppHandle, location_id: &str) -> Result<V> {
+    if location_id == "data_root" {
+        native::open_directory(&c.root)?;
+        return Ok(V::Null);
+    }
+    storage_loc::ensure_schema(&c.personal.db)?;
+    let loc = storage_loc::list(&c.personal.db)?
+        .into_iter()
+        .find(|item| item.id == location_id)
+        .context("location_not_found")?;
+    if loc.kind != "saf" {
+        native::open_directory(Path::new(&loc.uri))?;
+    }
+    Ok(V::Null)
+}
+
+pub(crate) fn storage_migrate(
+    state: &State,
+    app: &AppHandle,
+    ticket_id: &str,
+    mode: &str,
+) -> Result<V> {
+    ensure!(matches!(mode, "move" | "copy"), "invalid_mode");
+    let ticket = {
+        let mut map = PICK_TICKETS.lock().unwrap_or_else(|p| p.into_inner());
+        prune_tickets(&mut map);
+        map.remove(ticket_id).context("ticket_not_found")?
+    };
+
+    if ticket.kind == "books_dir" {
+        state.local(|c| {
+            storage_loc::ensure_schema(&c.personal.db)?;
+            let kind = if cfg!(target_os = "android") && ticket.locator.starts_with("content://") {
+                "saf"
+            } else {
+                "library"
+            };
+            storage_loc::save(
+                &c.personal.db,
+                &storage_loc::Location {
+                    id: "books_dir".into(),
+                    kind: kind.into(),
+                    uri: ticket.locator.clone(),
+                    display_name: ticket.display_name.clone(),
+                    enabled: true,
+                },
+            )
+        })?;
+        let job = jobs::JOBS.start(Some(app.clone()), "done", 1, None)?;
+        job.mark_committed();
+        job.progress("done", 1, 1);
+        job.finish(Ok(json!({ "linked": true, "kind": "books_dir" })));
+        return Ok(json!({ "jobId": job.id }));
+    }
+
+    ensure!(
+        cfg!(desktop) && ticket.kind == "data_root",
+        "storage_location_unsupported"
+    );
+    let default_root = native::default_data_root(app)?;
+    let target = PathBuf::from(&ticket.locator);
+    let cleanup = mode == "move";
+    let job = jobs::JOBS.start(Some(app.clone()), "prepare", 0, None)?;
+    let job_id = job.id.clone();
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        let state = app_clone.state::<State>();
+        let outcome: Result<V> = (|| {
+            // Quiesce import & BYOS lanes before taking exclusive ownership of State.client.
+            let _imports_guard = state
+                .imports
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("migration_busy"))?;
+            let _sync_guard = state
+                .sync
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("migration_busy"))?;
+            let mut guard = state.client.lock().map_err(|_| anyhow::anyhow!("locked"))?;
+            let old_client = guard.as_ref().context("client_unavailable")?;
+            // Ensure no other SQLite writer holds WAL pages before closing handles.
+            for p in old_client.parts() {
+                let busy: i64 =
+                    p.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                ensure!(busy == 0, "migration_busy");
+            }
+            let old_client = guard.take().context("client_unavailable")?;
+            let old_root = old_client.root.clone();
+            old_client
+                .host
+                .close_many(old_client.sessions.values().map(String::as_str));
+            drop(old_client);
+
+            // Stage, verify and switch bootstrap WITHOUT deleting source files yet.
+            let migrate_result = storage_loc::migrate::migrate(
+                &default_root,
+                &old_root,
+                &target,
+                false,
+                &job.cancel,
+                |phase, done, total| job.progress(phase, done, total),
+            );
+
+            match migrate_result {
+                Ok(report) => {
+                    // Validate that the new destination opens cleanly before any cleanup.
+                    let reopened = Client::open(&app_clone, state.host.clone()).map(|mut next| {
+                        next.sessions.fonts = state.fonts.clone();
+                        next
+                    });
+                    match reopened {
+                        Ok(client) => {
+                            job.mark_committed();
+                            *guard = Some(client);
+                            *state.personal_only.lock().unwrap() = false;
+                            drop(guard);
+                            let mut old_removed = false;
+                            if cleanup && old_root != target {
+                                // Best-effort cleanup of old personal/accounts directories only after
+                                // the new client is verified live. Keep storage-root.json in default_root.
+                                let mut all_ok = true;
+                                for sub in ["personal", "accounts"] {
+                                    let p = old_root.join(sub);
+                                    if p.exists() && std::fs::remove_dir_all(&p).is_err() {
+                                        all_ok = false;
+                                    }
+                                }
+                                old_removed = all_ok;
+                            }
+                            Ok(json!({
+                                "files": report.files,
+                                "bytes": report.bytes,
+                                "oldRemoved": old_removed,
+                                "root": target.to_string_lossy()
+                            }))
+                        }
+                        Err(open_err) => {
+                            // Roll back bootstrap pointer to old_root and restore the original Client.
+                            let _ = storage_loc::bootstrap::save(
+                                &default_root,
+                                &storage_loc::bootstrap::Roots {
+                                    root: old_root.clone(),
+                                    last_known_good: old_root,
+                                },
+                            );
+                            if let Ok(mut restored) = Client::open(&app_clone, state.host.clone()) {
+                                restored.sessions.fonts = state.fonts.clone();
+                                *guard = Some(restored);
+                                *state.personal_only.lock().unwrap() = false;
+                            }
+                            Err(open_err)
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut restored) = Client::open(&app_clone, state.host.clone()) {
+                        restored.sessions.fonts = state.fonts.clone();
+                        *guard = Some(restored);
+                        *state.personal_only.lock().unwrap() = false;
+                    }
+                    Err(err)
+                }
+            }
+        })();
+        match outcome {
+            Ok(val) => job.finish(Ok(val)),
+            Err(err) => {
+                let code = crate::safe_api_code(&err.to_string())
+                    .unwrap_or_else(|| "storage_migrate_failed".into());
+                job.finish(Err(&code));
+            }
+        }
+    });
+    Ok(json!({ "jobId": job_id }))
+}
+
+pub(crate) fn storage_compact(c: &mut Client, scope: &str, app: &AppHandle) -> Result<V> {
+    #[cfg(target_os = "android")]
+    let cache = app.path().cache_dir().ok();
+    #[cfg(not(target_os = "android"))]
+    let cache: Option<PathBuf> = {
+        let _ = app;
+        None
+    };
+    reader::storage::compact_storage(c, scope, cache.as_deref())
+}
+
+pub(crate) fn storage_get_book_usage(c: &Client, book_id: &str) -> Result<V> {
+    reader::storage::book_usage(c, book_id)
+}
+
+pub(crate) fn storage_release_book_cache(
+    c: &mut Client,
+    book_id: &str,
+    categories: &[String],
+    app: &AppHandle,
+) -> Result<V> {
+    let mut res = reader::storage::release_book_cache(c, book_id, categories)?;
+    let job = jobs::JOBS.start(Some(app.clone()), "release", 1, None)?;
+    job.mark_committed();
+    job.progress("release", 1, 1);
+    job.finish(Ok(res.clone()));
+    res["jobId"] = json!(job.id);
+    Ok(res)
+}
+
+pub(crate) fn library_export_book(
+    c: &Client,
+    app: &AppHandle,
+    book_id: &str,
+    format: &str,
+    destination: &str,
+) -> Result<V> {
+    ensure!(
+        matches!(format, "original" | "epub" | "txt"),
+        "invalid_format"
+    );
+    ensure!(
+        matches!(destination, "share" | "save"),
+        "invalid_destination"
+    );
+    let p = c.part(book_id)?;
+    let (title, book_ref): (String, String) =
+        p.db.query_row(
+            "SELECT title,coalesce(remote_ref,id) FROM local_books WHERE id=?",
+            [book_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .context("book_unavailable")?;
+    let scope_key = p.scope.strip_prefix("acct:").map(str::to_owned);
+    let book_key = (p.scope != "device").then_some(book_ref);
+    let temp = match format {
+        "original" => {
+            #[cfg(target_os = "ios")]
+            let mut access = native::ScopedAccess::new(app);
+            export::resolver::OriginalFileResolver {
+                db: &p.db,
+                root: &p.dir,
+            }
+            .prepare_with(book_id, |uri| {
+                #[cfg(target_os = "android")]
+                if uri.starts_with("content://") {
+                    return native::descriptor(app, uri, "r");
+                }
+                #[cfg(target_os = "ios")]
+                if uri.starts_with("file://") {
+                    let mut opts = tauri_plugin_fs::OpenOptions::new();
+                    opts.read(true);
+                    return access.open(tauri_plugin_fs::FilePath::Url(uri.parse()?), opts);
+                }
+                let path = Path::new(uri);
+                ensure!(
+                    path.is_absolute() && path.is_file() && !path.is_symlink(),
+                    "original_missing"
+                );
+                Ok(std::fs::File::open(path)?)
+            })?
+        }
+        "epub" => export::epub_pack::pack(&p.db, &p.dir, book_id, export::epub_pack::Format::Epub)?,
+        "txt" => export::epub_pack::pack(&p.db, &p.dir, book_id, export::epub_pack::Format::Txt)?,
+        _ => unreachable!(),
+    };
+    let state = app.state::<State>();
+    let epoch = state
+        .privacy
+        .lock()
+        .ok()
+        .and_then(|mut a| a.resource_epoch())
+        .context("app_locked")?;
+    let ext = temp
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or(match format {
+            "txt" => "txt",
+            _ => "epub",
+        })
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "epub" => "application/epub+zip",
+        "txt" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "cbz" | "zip" => "application/zip",
+        "mobi" => "application/x-mobipocket-ebook",
+        "azw3" => "application/vnd.amazon.ebook",
+        _ => "application/octet-stream",
+    };
+    let filename = format!("{title}.{ext}");
+    native::deliver_book_export(
+        app,
+        temp.as_ref(),
+        &filename,
+        mime,
+        destination,
+        book_key.as_deref(),
+        scope_key.as_deref(),
+        || {
+            let current_epoch = state
+                .privacy
+                .lock()
+                .ok()
+                .and_then(|mut a| a.resource_epoch());
+            ensure!(current_epoch == Some(epoch), "app_locked");
+            state.local(|client| {
+                let _ = client.part(book_id)?;
+                Ok(())
+            })
+        },
+    )
+}
+
+pub(crate) fn reader_get_images(c: &mut Client, book_id: &str) -> Result<V> {
+    reader::illustrations::list_book_images(c, book_id)
+}
+
+pub(crate) fn reader_save_image(
+    c: &mut Client,
+    app: &AppHandle,
+    book_id: &str,
+    image_id: &str,
+) -> Result<V> {
+    let p = c.part(book_id)?;
+    let book_ref: String =
+        p.db.query_row(
+            "SELECT coalesce(remote_ref,id) FROM local_books WHERE id=?",
+            [book_id],
+            |r| r.get(0),
+        )
+        .context("book_unavailable")?;
+    let scope_key = p.scope.strip_prefix("acct:").map(str::to_owned);
+    let book_key = (p.scope != "device").then_some(book_ref);
+    let (mime, bytes) = reader::illustrations::read_book_image(c, book_id, image_id)?;
+    let state = app.state::<State>();
+    let epoch = state
+        .privacy
+        .lock()
+        .ok()
+        .and_then(|mut a| a.resource_epoch())
+        .context("app_locked")?;
+    let ext = match mime.as_str() {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let filename = format!("powlshaw-illustration.{ext}");
+    native::save_image_bytes(
+        app,
+        &filename,
+        &bytes,
+        &mime,
+        book_key.as_deref(),
+        scope_key.as_deref(),
+        || {
+            let current_epoch = state
+                .privacy
+                .lock()
+                .ok()
+                .and_then(|mut a| a.resource_epoch());
+            ensure!(current_epoch == Some(epoch), "app_locked");
+            state.local(|client| {
+                let _ = client.part(book_id)?;
+                Ok(())
+            })
+        },
+    )
+}
+
+pub(crate) fn reader_upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
+    reader::illustrations::upgrade_epub(c, book_id)
+}
+
+pub(crate) fn translation_get_settings(c: &Client) -> Result<V> {
+    translation::ensure_schema(&c.personal.db)?;
+    let raw_profiles = translation::profiles(&c.personal.db, &c.vault)?;
+    let prefs = commands::get(
+        &c.personal,
+        "translation_prefs",
+        json!({"targetLang": "zh-CN", "concurrency": 2}),
+    )?;
+    let target_lang = prefs["targetLang"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zh-CN")
+        .to_owned();
+    let concurrency = prefs["concurrency"].as_u64().unwrap_or(2).clamp(1, 4);
+    let mut active_id: Option<String> = None;
+    let mut providers = Vec::with_capacity(raw_profiles.len());
+    for item in raw_profiles {
+        let id = item["id"].as_str().unwrap_or_default().to_owned();
+        if item["active"] == true {
+            active_id = Some(id.clone());
+        }
+        let kind = if item["protocol"].as_str() == Some("deepl") {
+            "deepl"
+        } else {
+            "openai_compatible"
+        };
+        let name = item["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_preset_name(&id))
+            .to_owned();
+        let mut obj = json!({
+            "id": id,
+            "name": name,
+            "kind": kind,
+            "presetId": item["presetId"].as_str().unwrap_or(&id),
+            "baseUrl": item["baseUrl"].as_str().unwrap_or_default(),
+            "model": item["model"].as_str().unwrap_or_default(),
+            "hasApiKey": item["hasApiKey"] == true
+        });
+        if let Some(prompt) = item["systemPrompt"].as_str().filter(|s| !s.is_empty()) {
+            obj["systemPrompt"] = json!(prompt);
+        }
+        if let Some(temp) = item["temperature"].as_f64() {
+            obj["temperature"] = json!(temp);
+        }
+        providers.push(obj);
+    }
+    if active_id.is_none() {
+        active_id = providers
+            .first()
+            .and_then(|p| p["id"].as_str())
+            .map(str::to_owned);
+    }
+    Ok(json!({
+        "activeProviderId": active_id,
+        "targetLang": target_lang,
+        "concurrency": concurrency,
+        "providers": providers
+    }))
+}
+
+pub(crate) fn translation_save_settings(c: &mut Client, args: &V) -> Result<V> {
+    translation::ensure_schema(&c.personal.db)?;
+    let settings = &args["settings"];
+    let target_lang = settings["targetLang"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zh-CN");
+    let concurrency = settings["concurrency"].as_u64().unwrap_or(2).clamp(1, 4) as usize;
+    let active_id = settings["activeProviderId"].as_str();
+    let api_key = args.get("apiKey").and_then(|v| v.as_str());
+    let clear_key = args
+        .get("clearKey")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let key_provider_id = args
+        .get("keyProviderId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let providers = settings["providers"]
+        .as_array()
+        .context("invalid_settings")?;
+    ensure!(
+        !providers.is_empty() && providers.len() <= 32,
+        "invalid_settings"
+    );
+
+    let key_target_id = if api_key.is_some() || clear_key {
+        let target = key_provider_id.or(active_id).context("invalid_settings")?;
+        ensure!(
+            providers
+                .iter()
+                .filter(|p| p["id"].as_str() == Some(target))
+                .count()
+                == 1,
+            "invalid_settings"
+        );
+        Some(target)
+    } else {
+        None
+    };
+
+    for item in providers {
+        let profile = build_profile_from_json(item, target_lang, concurrency)?;
+        let key_update = if Some(profile.id.as_str()) == key_target_id {
+            if clear_key { Some("") } else { api_key }
+        } else {
+            None
+        };
+        translation::save_profile(&c.personal.db, &mut c.vault, &profile, key_update)?;
+    }
+    if let Some(id) = active_id
+        && !id.is_empty()
+    {
+        translation::select_profile(&c.personal.db, id)?;
+    }
+    commands::set(
+        &c.personal,
+        "translation_prefs",
+        &json!({ "targetLang": target_lang, "concurrency": concurrency }),
+    )?;
+    translation_get_settings(c)
+}
+
+fn load_translation_profile(c: &Client, provider_id: &str) -> Result<translation::Profile> {
+    translation::ensure_schema(&c.personal.db)?;
+    let raw: String = c
+        .personal
+        .db
+        .query_row(
+            "SELECT config FROM translation_profiles WHERE id=?1",
+            [provider_id],
+            |r| r.get(0),
+        )
+        .context("profile_not_found")?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+struct OverlayStore<'a, S: KeyStore> {
+    base: &'a S,
+    override_key: Option<String>,
+}
+
+impl<S: KeyStore> KeyStore for OverlayStore<'_, S> {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        if let Some(val) = &self.override_key {
+            return Ok(Some(val.clone()));
+        }
+        self.base.get(key)
+    }
+    fn set(&mut self, _key: &str, _value: &str) -> Result<()> {
+        anyhow::bail!("read_only")
+    }
+    fn remove(&mut self, _key: &str) -> Result<()> {
+        anyhow::bail!("read_only")
+    }
+}
+
+pub(crate) fn translation_test(c: &Client, args: &V) -> Result<V> {
+    let started = Instant::now();
+    let provider_id = text(args, "providerId")?;
+    let draft_key = args
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let profile = if let Some(draft) = args.get("draft").filter(|v| v.is_object()) {
+        let target_lang = draft["targetLang"].as_str().unwrap_or("zh-CN");
+        let concurrency = draft["concurrency"].as_u64().unwrap_or(2) as usize;
+        match build_profile_from_json(draft, target_lang, concurrency) {
+            Ok(p) => p,
+            Err(_) => {
+                return Ok(json!({
+                    "ok": false,
+                    "latencyMs": started.elapsed().as_millis() as u64,
+                    "errorCode": "invalid_profile",
+                    "message": translation_error_message("invalid_profile")
+                }));
+            }
+        }
+    } else {
+        match load_translation_profile(c, provider_id) {
+            Ok(p) => p,
+            Err(_) => {
+                return Ok(json!({
+                    "ok": false,
+                    "latencyMs": started.elapsed().as_millis() as u64,
+                    "errorCode": "profile_not_found",
+                    "message": "请先保存翻译接口配置后再测试连接。"
+                }));
+            }
+        }
+    };
+    let store = OverlayStore {
+        base: &c.vault,
+        override_key: draft_key,
+    };
+    match translation::test_provider_sample(&profile, &store) {
+        Ok(sample) => Ok(json!({
+            "ok": true,
+            "latencyMs": started.elapsed().as_millis() as u64,
+            "sample": sample.trim(),
+            "message": "连接成功"
+        })),
+        Err(err) => {
+            let code =
+                crate::safe_api_code(&err.to_string()).unwrap_or_else(|| "provider_error".into());
+            Ok(json!({
+                "ok": false,
+                "latencyMs": started.elapsed().as_millis() as u64,
+                "errorCode": code,
+                "message": translation_error_message(&code)
+            }))
+        }
+    }
+}
+
+pub(crate) fn translation_start(c: &Client, app: &AppHandle, req_val: &V) -> Result<V> {
+    let book_id = text(req_val, "bookId")?.to_owned();
+    let chapter_key = text(req_val, "chapterKey")?.to_owned();
+    let provider_id = text(req_val, "providerId")?;
+    let target_lang = text(req_val, "targetLang")?.to_owned();
+    let mode = text(req_val, "mode")?.to_owned();
+    let generation = req_val["generation"].as_u64().context("generation")?;
+    let p = c.part(&book_id)?;
+    let book_ref: String =
+        p.db.query_row(
+            "SELECT coalesce(remote_ref,id) FROM local_books WHERE id=?",
+            [&book_id],
+            |r| r.get(0),
+        )
+        .context("book_unavailable")?;
+    let profile = load_translation_profile(c, provider_id)?;
+
+    let spine_id: String = p
+        .db
+        .query_row(
+            "SELECT id FROM spine_items WHERE book_id=?1 AND (stable_chapter_key=?2 OR href=?2 OR id=?2) ORDER BY ordinal LIMIT 1",
+            rusqlite::params![&book_id, &chapter_key],
+            |r| r.get(0),
+        )
+        .context("chapter_not_found")?;
+    let content = ps_db::content::read_chapter_content(&p.db, &spine_id)?;
+    let mut paragraphs = Vec::new();
+    match mode.as_str() {
+        "selection" => {
+            let sel = req_val
+                .get("selection")
+                .filter(|v| v.is_object())
+                .context("invalid_selection")?;
+            let idx = sel["paragraphIndex"]
+                .as_u64()
+                .context("invalid_selection")? as usize;
+            let start = sel["startUtf16"].as_u64().context("invalid_selection")? as usize;
+            let end = sel["endUtf16"].as_u64().context("invalid_selection")? as usize;
+            let para = content.paragraphs.get(idx).context("invalid_selection")?;
+            let slice = slice_utf16(para, start, end).context("invalid_selection")?;
+            ensure!(!slice.trim().is_empty(), "empty_translation_request");
+            paragraphs.push(translation::Paragraph {
+                paragraph_index: idx as u32,
+                text: slice,
+            });
+        }
+        "visible" | "retry" => {
+            let indices = req_val["paragraphs"]
+                .as_array()
+                .context("invalid_request")?;
+            for raw_idx in indices.iter().take(512) {
+                let Some(idx) = raw_idx.as_u64() else {
+                    continue;
+                };
+                if let Some(para) = content.paragraphs.get(idx as usize)
+                    && !para.trim().is_empty()
+                {
+                    paragraphs.push(translation::Paragraph {
+                        paragraph_index: idx as u32,
+                        text: para.clone(),
+                    });
+                }
+            }
+        }
+        _ => anyhow::bail!("invalid_request"),
+    }
+    ensure!(!paragraphs.is_empty(), "empty_translation_request");
+
+    let state = app.state::<State>();
+    let privacy_epoch = state
+        .privacy
+        .lock()
+        .ok()
+        .and_then(|mut a| a.resource_epoch())
+        .context("app_locked")?;
+    let reconciler = c.reconciler.clone();
+    let is_account = p.scope != "device";
+
+    let request = translation::Request {
+        generation,
+        mode,
+        book_id: book_id.clone(),
+        chapter_key,
+        target_language: target_lang,
+        paragraphs,
+    };
+    let job = translation::start(Some(app.clone()), &p.scope, &request)?;
+    let job_id = job.id.clone();
+    let dir = p.dir.clone();
+    let scope = p.scope.clone();
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        let setup: Result<()> = (|| {
+            let partition = Partition::attach(&dir, &scope)?;
+            translation::ensure_schema(&partition.db)?;
+            let vault = native::vault(&app_clone);
+            let allow = || -> Result<()> {
+                let st = app_clone.state::<State>();
+                let current_epoch = st.privacy.lock().ok().and_then(|mut a| a.resource_epoch());
+                ensure!(current_epoch == Some(privacy_epoch), "app_locked");
+                if is_account {
+                    let gate = reconciler.lock().map_err(|_| anyhow::anyhow!("locked"))?;
+                    ensure!(
+                        !gate.denied(&book_id) && !gate.denied(&book_ref),
+                        "book_taken_down"
+                    );
+                    drop(gate);
+                    let same_session = st
+                        .client
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref()
+                                .map(|c| std::sync::Arc::ptr_eq(&c.reconciler, &reconciler))
+                        })
+                        .unwrap_or(false);
+                    ensure!(same_session, "session_changed");
+                }
+                Ok(())
+            };
+            let _ = translation::run_guarded(
+                &partition.db,
+                &vault,
+                &profile,
+                &request,
+                &job,
+                &app_clone,
+                allow,
+            );
+            Ok(())
+        })();
+        if let Err(err) = setup {
+            let code = crate::safe_api_code(&err.to_string())
+                .unwrap_or_else(|| "translation_failed".into());
+            job.finish(Err(&code));
+        }
+    });
+    Ok(json!({ "jobId": job_id }))
+}
+
+pub(crate) fn translation_clear_cache(c: &Client, args: &V) -> Result<V> {
+    let book_id = args.get("bookId").and_then(|v| v.as_str());
+    let provider_id = args.get("providerId").and_then(|v| v.as_str());
+    let mut removed = 0usize;
+    for p in c.parts() {
+        translation::ensure_schema(&p.db)?;
+        removed += translation::clear_cache(&p.db, book_id, provider_id)?;
+    }
+    Ok(json!({ "removed": removed }))
+}
+
+pub(crate) fn dictionary_list(c: &Client) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    let rows = {
+        let mut q = c.personal.db.prepare(
+            "SELECT id,name,format,relative_path,enabled,sort_order,word_count,created_at
+             FROM dictionaries ORDER BY sort_order,id",
+        )?;
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let items = rows
+        .into_iter()
+        .map(
+            |(id, name, raw_fmt, rel, enabled, sort_order, word_count, created_at)| {
+                let format = match raw_fmt.as_str() {
+                    "stardict" => "stardict",
+                    "mdict" => "mdict",
+                    "json" => "json",
+                    _ => "tsv",
+                };
+                let byte_size = dir_size(&c.personal.dir.join(&rel), 0);
+                json!({
+                    "id": id,
+                    "name": name,
+                    "format": format,
+                    "byteSize": byte_size,
+                    "entryCount": word_count,
+                    "enabled": enabled,
+                    "sortOrder": sort_order,
+                    "state": "ready",
+                    "importedAt": created_at
+                })
+            },
+        )
+        .collect();
+    Ok(V::Array(items))
+}
+
+pub(crate) fn dictionary_import(c: &Client, app: &AppHandle, source: &V) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    let folder = source.as_str() == Some("folder");
+    let tmp_root = c.personal.dir.join("tmp");
+    std::fs::create_dir_all(&tmp_root)?;
+    let stage = tempfile::tempdir_in(&tmp_root)?;
+    let Some((paths, name)) = native::pick_dictionary_sources(app, folder, stage.path())? else {
+        return Ok(json!({ "imported": 0, "cancelled": true }));
+    };
+    let id = dictionary::import(&c.personal.db, &c.personal.dir, &paths, &name)?;
+    let list = dictionary_list(c)?;
+    if let Some(found) = list
+        .as_array()
+        .and_then(|arr| arr.iter().find(|item| item["id"] == id))
+    {
+        return Ok(found.clone());
+    }
+    Ok(json!({ "imported": 1 }))
+}
+
+pub(crate) fn dictionary_configure(c: &Client, items_val: &V) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    let items = items_val.as_array().context("invalid_items")?;
+    let mut parsed: Vec<(String, bool, i64)> = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item["id"].as_str().context("invalid_id")?.to_owned();
+        let enabled = item["enabled"].as_bool().unwrap_or(true);
+        let sort_order = item["sortOrder"].as_i64().unwrap_or(0);
+        parsed.push((id, enabled, sort_order));
+    }
+    dictionary::configure(&c.personal.db, &parsed)?;
+    dictionary_list(c)
+}
+
+pub(crate) fn dictionary_remove(c: &Client, dictionary_id: &str) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    dictionary::remove(&c.personal.db, &c.personal.dir, dictionary_id)?;
+    Ok(V::Null)
+}
+
+pub(crate) fn dictionary_lookup(c: &Client, args: &V) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    let term = text(args, "term")?.trim();
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16)
+        .clamp(1, 64) as usize;
+    let raw = dictionary::lookup(&c.personal.db, &c.personal.dir, term)?;
+    let folded_term = term.to_lowercase();
+    let entries: Vec<V> = raw["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(limit)
+        .map(|item| {
+            let headword = item["word"].as_str().unwrap_or(term);
+            let html = item["html"].as_str().unwrap_or_default();
+            let matched_lemma = if headword.to_lowercase() != folded_term {
+                Some(headword)
+            } else {
+                None
+            };
+            json!({
+                "dictionaryId": item["dictionaryId"],
+                "dictionaryName": item["name"],
+                "headword": headword,
+                "matchedLemma": matched_lemma,
+                "definitionHtml": html,
+                "definitionText": strip_html_tags(html)
+            })
+        })
+        .collect();
+    Ok(json!({
+        "term": term,
+        "entries": entries,
+        "suggestions": raw["suggestions"]
+    }))
+}

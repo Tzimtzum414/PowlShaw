@@ -115,6 +115,18 @@ export interface TextLocator {
   readonly offsetUtf16: number;
 }
 
+export interface ReadingInterval {
+  readonly sessionId: string;
+  readonly segmentIndex: number;
+  readonly startedAtMs: number;
+  readonly endedAtMs: number;
+  readonly creditedSeconds: number;
+  readonly localDay: string;
+  readonly utcOffsetMin: number;
+  readonly timezoneId?: string;
+  readonly readChars?: number;
+}
+
 export interface ReadingProgress {
   readonly chapterIndex: number;
   readonly chapterKey: string;
@@ -124,6 +136,7 @@ export interface ReadingProgress {
   readonly progressPercent: number;
   readonly completedChapterKey?: string;
   readonly elapsedSeconds?: number;
+  readonly intervals?: readonly ReadingInterval[];
 }
 
 export interface BookmarkInput {
@@ -233,6 +246,20 @@ export interface ReloadedTxt {
   readonly bookmarks: readonly ReaderBookmark[];
 }
 
+export type ImageKind =
+  "illustration" | "glyph" | "inline" | "formula" | "note-icon" | "fixed-page";
+
+export interface InlineImageSlot {
+  readonly occurrence: number;
+  readonly offsetUtf16: number;
+  readonly url: string;
+  readonly maskUrl?: string | null;
+  readonly kind: ImageKind;
+  readonly width?: number | null;
+  readonly height?: number | null;
+  readonly alt?: string;
+}
+
 export interface ReaderParagraph {
   readonly index: number;
   readonly id: string;
@@ -241,6 +268,11 @@ export interface ReaderParagraph {
   readonly footnotes?: readonly ReaderInlineNote[];
   readonly imageUrl?: string;
   readonly imageAlt?: string;
+  readonly imageWidth?: number | null;
+  readonly imageHeight?: number | null;
+  readonly imageKind?: ImageKind;
+  readonly isCaption?: boolean;
+  readonly inlineImages?: readonly InlineImageSlot[];
 }
 
 export interface MarkSpan {
@@ -758,6 +790,8 @@ export interface AppUpdateInfo {
   readonly sha256?: string | null;
   readonly canInAppDownload?: boolean;
   readonly canDirectInstall?: boolean;
+  readonly isFallback?: boolean;
+  readonly errorCode?: string | null;
 }
 
 export interface AppUpdatePrefs {
@@ -765,6 +799,11 @@ export interface AppUpdatePrefs {
   readonly autoUpdateEnabled: boolean;
   readonly checkIntervalHours: number;
   readonly lastCheckedAtMs: number;
+  readonly lastAttemptAtMs?: number;
+  readonly lastSuccessAtMs?: number;
+  readonly consecutiveFailures?: number;
+  readonly lastErrorCode?: string | null;
+  readonly nextRetryAtMs?: number;
   readonly ignoredVersion: string | null;
   readonly lastDownloadedVersion: string | null;
   readonly lastDownloadedFileName: string | null;
@@ -904,14 +943,36 @@ export interface InboxMessage {
 export interface ReadingDayStat {
   readonly date: string;
   readonly minutes: number;
+  readonly seconds?: number;
   readonly booksRead: readonly string[];
+  readonly bookSeconds?: Readonly<Record<string, number>>;
+}
+
+export interface ReadingBookStat {
+  readonly bookId: string;
+  readonly title: string;
+  readonly author?: string;
+  readonly totalSeconds: number;
+  readonly activeDays: number;
+  readonly readChars?: number;
+  readonly charsPerMinute?: number | null;
+  readonly isFinished?: boolean;
+  readonly completedAt?: string | null;
+  readonly coverUrl?: string | null;
 }
 
 export interface ReadingStatsSummary {
   readonly totalMinutes: number;
+  readonly totalSeconds?: number;
+  readonly todaySeconds?: number;
   readonly monthActiveDays: number;
   readonly finishedCount: number;
   readonly notesCount: number;
+  readonly streakDays?: number;
+  readonly longestStreakDays?: number;
+  readonly hourlyDistribution?: readonly number[];
+  readonly bookStats?: readonly ReadingBookStat[];
+  readonly undatedRemoteSeconds?: number;
   readonly days: readonly ReadingDayStat[];
 }
 
@@ -1237,18 +1298,171 @@ export type NotesSnapshotResult =
   | { status: "cancelled"; cancelled: true };
 export interface StorageUsageBreakdown {
   readonly notesAndDbBytes?: number;
+  readonly localParsedTextBytes?: number;
+  readonly dbOverheadBytes?: number;
+  readonly unclassifiedBytes?: number;
   readonly importedFontsBytes?: number;
+  readonly dictionariesBytes?: number;
+  readonly translationCacheBytes?: number;
   readonly netCacheBytes?: number;
   readonly tempFilesBytes?: number;
+  readonly pendingInstallerBytes?: number;
   readonly oldInstallersBytes?: number;
   readonly incompleteTransfersBytes?: number;
   readonly safeCleanableBytes?: number;
+  readonly reclaimableDbBytes?: number;
   readonly totalDiskBytes?: number;
   readonly freedBytes?: number;
   readonly localBooksBytes: number;
   readonly coReadingCacheBytes: number;
   readonly coverThumbnailsBytes: number;
   readonly ftsIndexBytes: number;
+}
+
+export interface StorageLocationItem {
+  readonly id: string;
+  readonly kind: "data_root" | "books_dir" | "backup_dir";
+  readonly backend: "local_fs" | "android_saf" | "ios_sandbox";
+  readonly displayName: string;
+  readonly locator: string;
+  readonly state: "ready" | "permission_lost" | "missing" | "migrating";
+  readonly isDefault?: boolean;
+  readonly updatedAt: number;
+}
+
+export interface LocationPickTicket {
+  readonly ticketId: string;
+  readonly displayName: string;
+  readonly locator: string;
+  readonly availableBytes?: number | null;
+}
+
+export interface BookStorageUsage {
+  readonly bookId: string;
+  readonly originalBytes: number;
+  readonly textBytes: number;
+  readonly imageBytes: number;
+  readonly indexBytes: number;
+  readonly cacheBytes: number;
+  readonly reclaimableBytes: number;
+  readonly indexEstimated: boolean;
+}
+
+export interface JobRef {
+  readonly jobId: string;
+}
+
+export interface JobSnapshot {
+  readonly jobId: string;
+  readonly state: "queued" | "running" | "done" | "failed" | "cancelled";
+  readonly phase: string;
+  readonly completed: number;
+  readonly total?: number;
+  readonly errorCode?: string | null;
+  readonly result?: Record<string, unknown> | null;
+}
+
+export type BookExportFormat = "original" | "epub" | "txt";
+export type BookExportDestination = "share" | "save";
+
+export interface BookImageItem {
+  readonly id: string;
+  readonly chapterIndex: number;
+  readonly chapterKey: string;
+  readonly chapterTitle: string;
+  readonly paragraphIndex: number;
+  readonly imageOrdinal: number;
+  readonly url: string;
+  readonly width?: number | null;
+  readonly height?: number | null;
+  readonly alt?: string;
+}
+
+export type TranslationProviderKind = "openai_compatible" | "deepl";
+export type TranslationDisplayMode = "off" | "bilingual" | "translation_only";
+
+export interface TranslationProviderProfile {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: TranslationProviderKind;
+  readonly presetId?: string;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly systemPrompt?: string;
+  readonly temperature?: number;
+  readonly hasApiKey: boolean;
+}
+
+export interface TranslationSettings {
+  readonly activeProviderId: string | null;
+  readonly targetLang: string;
+  readonly concurrency: number;
+  readonly providers: readonly TranslationProviderProfile[];
+}
+
+export interface TranslationRequest {
+  readonly bookId: string;
+  readonly chapterKey: string;
+  readonly providerId: string;
+  readonly targetLang: string;
+  readonly mode: "selection" | "visible" | "retry";
+  readonly paragraphs: readonly number[];
+  readonly selection?: {
+    readonly paragraphIndex: number;
+    readonly startUtf16: number;
+    readonly endUtf16: number;
+  };
+  readonly generation: number;
+}
+
+export interface TranslationDeltaEvent {
+  readonly jobId: string;
+  readonly generation: number;
+  readonly bookId: string;
+  readonly chapterKey: string;
+  readonly paragraphIndex: number;
+  readonly text: string;
+  readonly done: boolean;
+  readonly cached?: boolean;
+  readonly error?: string | null;
+}
+
+export interface TranslationTestResult {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly sample?: string;
+  readonly errorCode?: string;
+  readonly message: string;
+}
+
+export type DictionaryFormat = "stardict" | "mdict" | "tsv" | "json";
+
+export interface DictionaryInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly format: DictionaryFormat;
+  readonly language?: string;
+  readonly byteSize: number;
+  readonly entryCount: number;
+  readonly enabled: boolean;
+  readonly sortOrder: number;
+  readonly state: "ready" | "indexing" | "error";
+  readonly importedAt: number;
+}
+
+export interface DictionaryEntryResult {
+  readonly dictionaryId: string;
+  readonly dictionaryName: string;
+  readonly headword: string;
+  readonly matchedLemma?: string | null;
+  readonly definitionHtml: string;
+  readonly definitionText: string;
+}
+
+export interface DictionaryLookupResponse {
+  readonly term: string;
+  readonly entries: readonly DictionaryEntryResult[];
+  readonly suggestions: readonly string[];
 }
 
 export type AppLockState = "hidden" | "visible" | "idle";

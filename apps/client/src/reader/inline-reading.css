@@ -63,7 +63,84 @@
   text-decoration: line-through;
 }
 .reader-paragraph[data-quoted] {
-  padding-inline-start: 1.5em;
+  padding-inline: 1.05em 0.35em;
+  padding-block: 0.25em;
+  margin-block: 0.65em 0.95em;
+  border-inline-start: 2px solid
+    color-mix(in oklab, var(--accent-vermilion) 52%, var(--border-hair));
+  color: color-mix(in oklab, var(--ink-primary) 88%, var(--ink-secondary));
+}
+.reader-paragraph[data-quoted] > p {
+  font-family: var(--font-marginalia), var(--ps-reader-font);
+}
+.reader-paragraph[data-epigraph] {
+  padding-inline: 1.2em;
+  margin-block: 0.7em 1em;
+  color: var(--ink-secondary);
+}
+.reader-paragraph[data-caption] > p {
+  text-indent: 0;
+  text-align: center;
+  font: 400 0.86em/1.6 var(--font-marginalia);
+  color: var(--ink-secondary);
+}
+
+/* 行内生僻字与行内小图：保持正文流不换行，透明遮罩随 10 套阅读纸和纯黑 DK2 墨色变化 */
+.reader-inline-glyph {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  vertical-align: -0.14em;
+  margin-inline: 0.04em;
+  line-height: 1;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+.reader-inline-glyph--masked {
+  background-color: currentColor;
+  -webkit-mask-image: var(--ps-glyph-mask);
+  mask-image: var(--ps-glyph-mask);
+  -webkit-mask-mode: alpha;
+  mask-mode: alpha;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+}
+.reader-inline-glyph--img {
+  object-fit: contain;
+}
+.reader-inline-glyph--blend {
+  mix-blend-mode: multiply;
+}
+[data-reading-dark="true"] .reader-inline-glyph--blend {
+  filter: invert(1) contrast(1.08);
+  mix-blend-mode: screen;
+}
+.reader-inline-image {
+  display: inline-block;
+  height: 1.15em;
+  width: auto;
+  max-width: 100%;
+  vertical-align: -0.18em;
+  margin-inline: 0.12em;
+  object-fit: contain;
+}
+.reader-inline-formula {
+  display: inline-block;
+  height: auto;
+  max-height: 2.2em;
+  max-width: 100%;
+  vertical-align: middle;
+  margin-inline: 0.15em;
+  object-fit: contain;
+}
+[data-reading-dark="true"] .reader-inline-formula--blend {
+  filter: invert(1) hue-rotate(180deg);
+  mix-blend-mode: screen;
 }
 .reader-track .reader-subhead {
   font-size: 1.12em;
@@ -186,15 +263,23 @@
   z-index: 80;
   margin: 0;
   overflow: hidden;
-  padding: 8px 16px;
+  padding: 10px 14px 8px;
   border: 1px solid var(--border-control);
-  border-inline-start: 2px solid var(--accent-vermilion);
+  border-inline-start: 2.5px solid var(--accent-vermilion);
   border-radius: var(--ps-radius-float, 12px);
   overscroll-behavior: contain;
   background: var(--bg-sheet);
   color: var(--ink-primary);
   box-shadow: var(--ps-shadow-float);
-  font: 400 15px/1.8 var(--font-marginalia);
+  font: 400 14.5px/1.78 var(--font-marginalia);
+}
+.inline-note-popover[data-compact] {
+  padding: 9px 13px 6px;
+}
+.inline-note-popover[data-sheet] {
+  border-inline-start-width: 1px;
+  border-top: 2px solid var(--accent-vermilion);
+  border-radius: var(--ps-radius-drawer, 16px) var(--ps-radius-drawer, 16px) 0 0;
 }
 
 .inline-note-head {
@@ -284,4 +369,103 @@
   .reader-canvas[data-gesture-hint]::after {
     transition: opacity 160ms ease-out;
   }
+}
+
+/* 沉浸式翻译译文层（破晓素纸层次，data-ps-skip 隔离原文坐标） */
+.reader-orig-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.reader-translation-block {
+  margin-block: 0.42em 0.18em;
+  padding-inline-start: 0.85em;
+  border-inline-start: 1.5px solid color-mix(in oklab, var(--ink-secondary) 32%, transparent);
+  color: var(--ink-secondary);
+  font-size: 0.94em;
+  line-height: inherit;
+}
+.reader-translation-block[data-mode="translation_only"] {
+  margin-block: 0;
+  padding-inline-start: 0;
+  border-inline-start: 0;
+  color: var(--ink-primary);
+  font-size: 1em;
+}
+.reader-translation-text {
+  margin: 0;
+  text-indent: var(--type-indent, 2em);
+  white-space: pre-wrap;
+}
+.reader-translation-block[data-mode="bilingual"] .reader-translation-text {
+  text-indent: 0;
+}
+.reader-translation-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 12px/1.5 var(--font-ui);
+  color: var(--ink-muted);
+}
+.reader-translation-retry {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--ps-radius-control);
+  background: transparent;
+  color: var(--accent-vermilion-ink);
+  font: 500 12.5px/1.4 var(--font-ui);
+  cursor: pointer;
+}
+.reader-translation-inline {
+  display: inline;
+}
+
+/* 书签角标丝带（44×44 无裁切触控热区，视觉丝带绘制于内部 span） */
+.reader-bookmark-ribbon {
+  position: absolute;
+  top: var(--ps-safe-top, 0px);
+  right: calc(var(--reader-right, 0px) + 6px);
+  z-index: 10;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.reader-bookmark-ribbon > span {
+  display: block;
+  width: 12px;
+  height: 26px;
+  background: var(--accent-vermilion);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 76%, 0 100%);
+  opacity: 0.9;
+}
+
+.reader-remaining-time {
+  margin-inline-end: auto;
+  color: var(--ink-muted);
+}
+.reader-tabs-track {
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border-hair);
+  border-radius: var(--ps-radius-control);
+  background: var(--bg-whisper);
+}
+.reader-dict-entry p {
+  margin: 0.35em 0;
+}
+.reader-dict-entry ul,
+.reader-dict-entry ol {
+  margin: 0.35em 0;
+  padding-inline-start: 1.25em;
 }

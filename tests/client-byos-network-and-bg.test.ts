@@ -249,6 +249,7 @@ const panels = [
   "SyncProgressPanel",
   "ProfileDashboardView",
   "SettingsSheets",
+  "StorageManagerPanel",
 ] as const;
 type Panel = (typeof panels)[number];
 
@@ -404,7 +405,7 @@ describe("profile source contracts", () => {
 
   it("explains recursive scanning and preserves books and files when a watch ends", () => {
     check(
-      "SettingsSheets",
+      "StorageManagerPanel",
       /递归扫描全部子文件夹.*?跳过隐藏文件和非书籍文件/,
       /停止监听只会停止自动扫描，不会删除已导入的书籍或磁盘文件/,
       /aria-label=\{"停止监听 " \+ root\.path\}.*?onRemoveWatchRoot\(root\.id\).*?> 停止监听 <\/button>/,

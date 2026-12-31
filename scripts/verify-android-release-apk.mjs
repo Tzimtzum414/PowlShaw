@@ -17,6 +17,8 @@ const required = [
   "SavePngArgs",
   "ClearShareCacheArgs",
   "BackupArgs",
+  "ShareFileArgs",
+  "StorageGrantArgs",
 ].map((name) => "Lcom/powlshaw/app/" + name + ";");
 required.push("Lapp/tauri/plugin/PluginManager;");
 const page = 16384;

@@ -6,7 +6,7 @@ import { Choices, SectionHeading } from "./ProfileShared";
 import {
   booksForDay,
   buildArchive,
-  duration,
+  durationFromSeconds,
   localMonth,
   stepPeriod,
   type ArchivePeriod,
@@ -16,6 +16,11 @@ import {
 const ReadingReportModal = lazy(() =>
   import("./ReadingReportModal").then(({ ReadingReportModal }) => ({
     default: ReadingReportModal,
+  })),
+);
+const ReadingArchiveSheet = lazy(() =>
+  import("./ReadingArchiveSheet").then(({ ReadingArchiveSheet }) => ({
+    default: ReadingArchiveSheet,
   })),
 );
 
@@ -36,7 +41,7 @@ export function ArchiveControls({ archive, onPeriod }: Controls) {
           ["year", "年"],
           ["all", "全部"],
         ]}
-        value={period.scope}
+        value={period.scope === "week" ? "month" : period.scope}
         onChange={(scope) => onPeriod({ ...period, scope })}
       />
       {period.scope === "all" ? (
@@ -84,9 +89,37 @@ const metricNumberStyle = {
   fontFeatureSettings: '"zero" 0',
 };
 
+function HeroDuration({ seconds }: { seconds: number }) {
+  const safe = Math.max(0, Math.round(seconds));
+  if (safe > 0 && safe < 60) {
+    return (
+      <span className="max-w-full">
+        {safe}
+        <small style={{ fontFamily: "var(--font-ui)" }}>秒</small>
+      </span>
+    );
+  }
+  const mins = Math.floor(safe / 60);
+  return (
+    <>
+      {mins >= 60 && (
+        <span className="max-w-full">
+          {Math.floor(mins / 60)}
+          <small style={{ fontFamily: "var(--font-ui)" }}>时</small>
+        </span>
+      )}
+      <span className="max-w-full">
+        {mins % 60}
+        <small style={{ fontFamily: "var(--font-ui)" }}>分</small>
+      </span>
+    </>
+  );
+}
+
 export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
-  const { minutes, activeDays, ranking } = archive;
+  const { seconds, activeDays, ranking } = archive;
   const allTime = archive.period.scope === "all";
+  const avgSec = activeDays > 0 ? Math.round(seconds / activeDays) : 0;
   return (
     <dl
       className="profile-metrics border-y border-[var(--border-hair)]"
@@ -95,16 +128,7 @@ export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
       <div className="profile-metric-hero">
         <dt>阅读时长</dt>
         <dd style={metricNumberStyle}>
-          {minutes >= 60 && (
-            <span className="max-w-full">
-              {Math.floor(minutes / 60)}
-              <small style={{ fontFamily: "var(--font-ui)" }}>时</small>
-            </span>
-          )}
-          <span className="max-w-full">
-            {minutes % 60}
-            <small style={{ fontFamily: "var(--font-ui)" }}>分</small>
-          </span>
+          <HeroDuration seconds={seconds} />
         </dd>
       </div>
       <div>
@@ -120,10 +144,7 @@ export function ArchiveSummary({ archive }: { archive: ReadingArchive }) {
         <div>
           <dt title="按有阅读记录的天数计算">日均时长</dt>
           <dd style={metricNumberStyle}>
-            <span className="max-w-full">
-              {activeDays ? Math.round(minutes / activeDays) : 0}
-              <small style={{ fontFamily: "var(--font-ui)" }}>分</small>
-            </span>
+            <HeroDuration seconds={avgSec} />
           </dd>
         </div>
       )}
@@ -149,6 +170,7 @@ export function ArchiveBreakdown({ archive, onPeriod }: Controls) {
     <div className="profile-breakdown">
       {records.map((item) => (
         <button
+          type="button"
           key={item.number}
           onClick={() =>
             onPeriod(
@@ -161,8 +183,8 @@ export function ArchiveBreakdown({ archive, onPeriod }: Controls) {
           <span>
             {item.number} {annual ? "月" : "年"}
           </span>
-          <span className="profile-hint">
-            {item.days} 天 · {duration(item.minutes)}
+          <span className="profile-hint ps-tabular">
+            {item.days} 天 · {durationFromSeconds(item.seconds)}
           </span>
           <Icon name="chevron-right" size={13} />
         </button>
@@ -173,6 +195,7 @@ export function ArchiveBreakdown({ archive, onPeriod }: Controls) {
 
 type Props = Pick<ProfileDashboardViewProps, "stats" | "books" | "onNotify"> & {
   onNotes: () => void;
+  onOpenBook?: (book: ProfileDashboardViewProps["books"][number]) => void;
   savePng: ProfileDashboardViewProps["onSavePng"];
 };
 
@@ -199,11 +222,14 @@ function DayBooks({ stats, books, date }: CalendarData & { date: string }) {
         {(expanded ? entries : entries.slice(0, previewCount)).map((entry) => (
           <li key={entry.key}>
             {entry.coverUrl && <DayCover src={entry.coverUrl} />}
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               {entry.title}
-              {(entry.author || entry.isFinished) && (
+              {(entry.author || entry.isFinished || (entry.seconds ?? 0) > 0) && (
                 <div className="profile-hint flex flex-wrap items-center gap-x-2 gap-y-1">
                   {entry.author && <span>{entry.author}</span>}
+                  {(entry.seconds ?? 0) > 0 && (
+                    <span className="ps-tabular">{durationFromSeconds(entry.seconds ?? 0)}</span>
+                  )}
                   {entry.isFinished && <span className="profile-day-finished">已读完</span>}
                 </div>
               )}
@@ -255,7 +281,7 @@ function MonthGrid({ archive, stats, books }: CalendarData & { archive: ReadingA
               type="button"
               key={cell.date}
               style={cell.day === 1 ? { gridColumnStart: archive.firstWeekday + 1 } : undefined}
-              aria-label={`${archive.title} ${cell.day} 日，阅读 ${cell.minutes} 分钟`}
+              aria-label={`${archive.title} ${cell.day} 日，阅读 ${durationFromSeconds(cell.seconds)}`}
               aria-current={isToday ? "date" : undefined}
               aria-expanded={selected === cell.day}
               onClick={() => setSelected(selected === cell.day ? null : cell.day)}
@@ -274,15 +300,15 @@ function MonthGrid({ archive, stats, books }: CalendarData & { archive: ReadingA
             <time dateTime={detail.date}>
               {archive.period.month} 月 {detail.day} 日
             </time>
-            <span>
-              阅读 {detail.minutes} 分钟 · {detail.books.length} 本
+            <span className="ps-tabular">
+              阅读 {durationFromSeconds(detail.seconds)} · {detail.books.length} 本
             </span>
           </div>
           {detail.books.length ? (
             <DayBooks key={detail.date} date={detail.date} stats={stats} books={books} />
           ) : (
             <p className="profile-hint mt-1" role="status">
-              {detail.minutes ? "当天未记录书名" : "当天没有阅读记录"}
+              {detail.seconds > 0 ? "当天未记录书名" : "当天没有阅读记录"}
             </p>
           )}
         </div>
@@ -291,15 +317,44 @@ function MonthGrid({ archive, stats, books }: CalendarData & { archive: ReadingA
   );
 }
 
-export function ReadingCalendarCard({ stats, books, onNotes, savePng, onNotify }: Props) {
+export function ReadingCalendarCard({
+  stats,
+  books,
+  onNotes,
+  onOpenBook,
+  savePng,
+  onNotify,
+}: Props) {
   const [period, setPeriod] = useState<ArchivePeriod>(() => localMonth());
   const [report, setReport] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
   const archive = useMemo(() => buildArchive(stats, books, period), [books, stats, period]);
   const controls = { archive, onPeriod: setPeriod };
   return (
     <>
       <PaperCard className="profile-section profile-archive">
-        <SectionHeading title="阅读档案" />
+        <SectionHeading
+          title="阅读档案"
+          action={
+            <button
+              type="button"
+              className="profile-link ps-tap-44"
+              aria-haspopup="dialog"
+              onClick={() => setDetailOpen(true)}
+            >
+              <span>完整档案</span>
+              <Icon name="chevron-right" size={14} />
+            </button>
+          }
+        />
+        {(archive.todaySeconds > 0 || archive.streakDays > 0) && (
+          <div className="profile-archive-strip">
+            <span className="ps-tabular">今日 {durationFromSeconds(archive.todaySeconds)}</span>
+            {archive.streakDays > 0 && (
+              <span className="ps-tabular">已连续 {archive.streakDays} 天</span>
+            )}
+          </div>
+        )}
         <ArchiveControls {...controls} />
         <ArchiveSummary archive={archive} />
         {period.scope === "month" ? (
@@ -311,6 +366,11 @@ export function ReadingCalendarCard({ stats, books, onNotes, savePng, onNotify }
           <span>累计读完 {stats.finishedCount} 本</span>
           <span>全部笔记 {stats.notesCount} 条</span>
         </div>
+        {archive.undatedRemoteSeconds > 0 && (
+          <p className="profile-hint mt-1 text-center text-[11.5px]">
+            另含共读无日期历史 {durationFromSeconds(archive.undatedRemoteSeconds)}
+          </p>
+        )}
         <div className="profile-archive-actions">
           <button type="button" onClick={onNotes} aria-haspopup="dialog">
             <Icon name="pen-line" size={16} />
@@ -322,6 +382,32 @@ export function ReadingCalendarCard({ stats, books, onNotes, savePng, onNotify }
           </button>
         </div>
       </PaperCard>
+      {detailOpen && (
+        <Suspense
+          fallback={
+            <p role="status" className="profile-hint">
+              正在打开阅读档案…
+            </p>
+          }
+        >
+          <ReadingArchiveSheet
+            open={detailOpen}
+            stats={stats}
+            books={books}
+            period={period}
+            onPeriod={setPeriod}
+            onOpenBook={onOpenBook}
+            onOpenReport={() => {
+              setDetailOpen(false);
+              setReport(true);
+            }}
+            onClose={() => {
+              setDetailOpen(false);
+              setPeriod((cur) => (cur.scope === "week" ? { ...cur, scope: "month" } : cur));
+            }}
+          />
+        </Suspense>
+      )}
       {report && (
         <Suspense
           fallback={

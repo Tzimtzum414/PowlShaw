@@ -27,7 +27,7 @@ impl Definitions {
             self.current = Some(id.to_owned());
             self.bodies
                 .entry(id.to_owned())
-                .or_insert_with(|| body.trim().chars().take(4096).collect());
+                .or_insert_with(|| body.trim().chars().take(16384).collect());
         } else if let Some(body) = self
             .current
             .as_ref()
@@ -38,7 +38,7 @@ impl Definitions {
                 if !body.is_empty() {
                     body.push_str(if self.blank { "\n\n" } else { "\n" });
                 }
-                body.extend(trimmed.chars().take(4096));
+                body.extend(trimmed.chars().take(16384));
             }
         } else {
             self.current = None;
@@ -56,7 +56,7 @@ fn definition(line: &str) -> Option<(&str, &str)> {
 pub(super) fn extract(sink: &Sink, raw: &Definitions) -> Result<()> {
     let re = regex::Regex::new(r"\[\^([^\]\s]{1,256})\]")?;
     let mut chapters = sink.db.prepare(
-        "SELECT ordinal,paragraphs_json FROM spine_items WHERE book_id=? ORDER BY ordinal",
+        "SELECT ordinal,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=? ORDER BY ordinal",
     )?;
     let mut defs = HashMap::new();
     for pass in 0..2 {
@@ -86,14 +86,14 @@ pub(super) fn extract(sink: &Sink, raw: &Definitions) -> Result<()> {
                                     (
                                         chapter,
                                         paragraph,
-                                        body.chars().take(4096).collect::<String>(),
+                                        body.chars().take(16384).collect::<String>(),
                                     )
                                 });
                             }
                         }
                     } else if definition(line).is_none() {
                         for cap in re.captures_iter(line) {
-                            if ordinal >= 128 {
+                            if ordinal >= 1024 {
                                 break;
                             }
                             let Some((target, p, body)) = defs.get(&cap[1]) else {

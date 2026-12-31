@@ -644,7 +644,11 @@
   cursor: default;
 }
 .ps-editorial-chip[aria-pressed="true"] {
-  box-shadow: inset 0 -2px currentColor;
+  background: var(--bg-sheet);
+  border-color: var(--border-control);
+  box-shadow: var(--ps-segment-shadow);
+  color: var(--ink-primary);
+  font-weight: 600;
 }
 
 .ps-space {

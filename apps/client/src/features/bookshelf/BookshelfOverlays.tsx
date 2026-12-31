@@ -52,6 +52,9 @@ export function BookshelfOverlays({
   onEditMetadata,
   onManageGroups,
   onSubmitToCoReading,
+  onShareBookFile,
+  onSaveBookFile,
+  onUpgradeEpub,
   onDownload,
   onRelink,
   onToggleFinished,
@@ -95,6 +98,9 @@ export function BookshelfOverlays({
     onEditMetadata: () => void;
     onManageGroups: () => void;
     onSubmitToCoReading?: (book: ShelfBook) => void;
+    onShareBookFile?: (book: ShelfBook) => Promise<void> | void;
+    onSaveBookFile?: (book: ShelfBook) => Promise<void> | void;
+    onUpgradeEpub?: (book: ShelfBook) => Promise<void> | void;
     onDownload: (book: ShelfBook) => Promise<void>;
     onRelink: (book: ShelfBook) => Promise<void>;
     onToggleFinished: (book: ShelfBook) => Promise<void>;
@@ -119,6 +125,9 @@ export function BookshelfOverlays({
     onEditMetadata,
     onManageGroups,
     ...(onSubmitToCoReading ? { onSubmitToCoReading: () => onSubmitToCoReading(book) } : {}),
+    ...(onShareBookFile ? { onShareBookFile: () => onShareBookFile(book) } : {}),
+    ...(onSaveBookFile ? { onSaveBookFile: () => onSaveBookFile(book) } : {}),
+    ...(onUpgradeEpub ? { onUpgradeEpub: () => onUpgradeEpub(book) } : {}),
     onDownload: () => onDownload(book),
     onRelink: () => onRelink(book),
     onToggleFinished: () => onToggleFinished(book),

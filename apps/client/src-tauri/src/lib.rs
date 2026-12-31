@@ -1,4 +1,7 @@
 mod commands;
+pub(crate) mod dictionary;
+pub(crate) mod export;
+pub(crate) mod jobs;
 mod library_ops;
 mod media;
 mod native;
@@ -7,9 +10,12 @@ mod reader;
 mod reading_sync;
 mod remote;
 mod runtime;
+pub(crate) mod storage_loc;
 mod sync;
 mod system_fonts;
+pub(crate) mod translation;
 mod updater;
+mod v38_commands;
 use ps_reader_host::ReaderHost;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -97,6 +103,22 @@ fn request_error_code(name: &str, error: &anyhow::Error) -> String {
             || cause.to_string().contains("credential")
     }) {
         return "vault_error".into();
+    }
+    if (name.starts_with("storage_")
+        || name.starts_with("translation_")
+        || name.starts_with("dictionary_")
+        || matches!(
+            name,
+            "library_export_book"
+                | "reader_get_images"
+                | "reader_save_image"
+                | "reader_upgrade_epub"
+                | "job_get_status"
+                | "job_cancel"
+        ))
+        && let Some(code) = safe_api_code(&error.to_string())
+    {
+        return code;
     }
     format!("{name}_failed")
 }
@@ -208,6 +230,18 @@ async fn dispatch(
         if name == "app_cancel_update_download" {
             return updater::cancel_active();
         }
+        if name == "job_get_status" {
+            let job_id = args["jobId"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid_input"))?;
+            return jobs::JOBS.status_snapshot(&app, job_id);
+        }
+        if name == "job_cancel" {
+            let job_id = args["jobId"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid_input"))?;
+            return Ok(Value::Bool(jobs::JOBS.job_cancel(job_id)));
+        }
         if matches!(name, "volume_turn_set" | "selection_menu_set") {
             let enabled = args["enabled"]
                 .as_bool()
@@ -309,7 +343,9 @@ pub fn run() {
                         for (k, v) in r.headers {
                             response = response.header(k, v)
                         }
-                        if r.body.mime.starts_with("font/") {
+                        if r.body.mime.starts_with("font/")
+                            || request.uri().path().contains("/glyph_mask_")
+                        {
                             response = response.header("Access-Control-Allow-Origin", "*");
                         }
                         response

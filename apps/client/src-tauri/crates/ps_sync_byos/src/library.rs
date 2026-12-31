@@ -436,6 +436,27 @@ fn typography_row(db: &Connection) -> Result<Option<Value>> {
 
 fn normalize(db: &Connection, table: &str, row: &mut Value) -> Result<bool> {
     Ok(match table {
+        // Adding nullable v4 metadata must not manufacture an edit for every
+        // session captured by v3. New segments retain all their portable fields.
+        "reading_sessions"
+            if row["session_id"].is_null()
+                && row["local_day"].is_null()
+                && row["read_chars"] == 0 =>
+        {
+            if let Some(fields) = row.as_object_mut() {
+                for key in [
+                    "session_id",
+                    "segment_index",
+                    "local_day",
+                    "utc_offset_min",
+                    "timezone_id",
+                    "read_chars",
+                ] {
+                    fields.remove(key);
+                }
+            }
+            true
+        }
         "marks" => row["owned"] == 1,
         "preferences" if typography::sparse(row) => typography::portable(db, row)?,
         "preferences" => row["key"] != "golden_metadata" && !is_typography(row),

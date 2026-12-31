@@ -224,7 +224,7 @@ impl Partition {
 
     pub fn daily_reading_stats(&self) -> Result<Vec<(String, u64, String)>> {
         let mut st = self.db.prepare_cached(
-            "SELECT date(started_at/1000,'unixepoch','localtime') AS d,
+            "SELECT coalesce(local_day,date(started_at/1000,'unixepoch','localtime')) AS d,
                     coalesce(sum(credited_seconds),0),
                     coalesce(book_id,'') AS bid
              FROM reading_sessions

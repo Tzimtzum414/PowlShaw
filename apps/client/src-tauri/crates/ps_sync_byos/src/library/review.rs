@@ -141,7 +141,7 @@ fn matches_text(db: &Connection, row: &Value, loc: &Value) -> Result<bool> {
     if loc.get("spans").is_some() {
         let lines = db
             .prepare_cached(
-                "SELECT paragraphs_json FROM spine_items
+                "SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items
             WHERE book_id=?1 AND ordinal=?2 AND stable_chapter_key=?3 AND kind='chapter'",
             )?
             .query_row(params![book, ch, key], |r| r.get::<_, Option<String>>(0))
@@ -152,7 +152,7 @@ fn matches_text(db: &Connection, row: &Value, loc: &Value) -> Result<bool> {
             lines.is_some_and(|lines| ps_importer::verify_mark_spans(loc, quote, &lines).is_some())
         );
     }
-    let text=db.prepare_cached("SELECT CASE WHEN json_valid(paragraphs_json) THEN json_extract(paragraphs_json,?4) END
+    let text=db.prepare_cached("SELECT CASE WHEN json_valid(coalesce(paragraphs_json,ps_inflate(paragraphs_blob))) THEN json_extract(coalesce(paragraphs_json,ps_inflate(paragraphs_blob)),?4) END
        FROM spine_items WHERE book_id=?1 AND ordinal=?2 AND stable_chapter_key=?3 AND kind='chapter'")?
        .query_row(params![book,ch,key,format!("$[{para}]")],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
     Ok(text.is_some_and(|line| {

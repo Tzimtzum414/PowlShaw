@@ -7,6 +7,9 @@ export type BookActionHandlers = Readonly<{
   onManageGroups: () => void;
   onSubmitToCoReading?: () => void;
   hideSubmitToCoReading?: boolean;
+  onShareBookFile?: () => Promise<void> | void;
+  onSaveBookFile?: () => Promise<void> | void;
+  onUpgradeEpub?: () => Promise<void> | void;
   onDownload: () => Promise<void>;
   onRelink: () => void;
   onToggleFinished: () => void;
@@ -132,6 +135,9 @@ export function BookActions({
   onManageGroups,
   onSubmitToCoReading,
   hideSubmitToCoReading,
+  onShareBookFile,
+  onSaveBookFile,
+  onUpgradeEpub,
   onDownload,
   onRelink,
   onToggleFinished,
@@ -146,6 +152,10 @@ export function BookActions({
     downloadStates?: Readonly<Record<string, CoReadingDownloadProgress>>;
   }>) {
   const coreading = book.origin === "coreading";
+  const canShareFile =
+    !book.coReadingTakenDown &&
+    (coreading ? book.offlineReady : !book.localFileReleased && book.bindingStatus === "ready");
+  const isEpub = book.format === "EPUB" || book.format === "FIXED_EPUB";
   const canSubmitCoReading = isCoReadingSubmissionEligible(book) && Boolean(onSubmitToCoReading);
   const showCoReadingFormatHint =
     !coreading && !isCoReadingSubmissionEligible(book) && Boolean(onSubmitToCoReading);
@@ -170,6 +180,21 @@ export function BookActions({
       ) : null}
       <ActionRow label="编辑书籍信息" onClick={onEditMetadata} />
       <ActionRow label="管理分组" onClick={onManageGroups} />
+      {canShareFile && onShareBookFile && (
+        <ActionRow
+          label={coreading ? "分享电子书（导出 EPUB）" : "分享电子书文件"}
+          onClick={() => void onShareBookFile()}
+        />
+      )}
+      {canShareFile && onSaveBookFile && (
+        <ActionRow
+          label={coreading ? "另存为 EPUB" : "另存电子书副本"}
+          onClick={() => void onSaveBookFile()}
+        />
+      )}
+      {!coreading && isEpub && onUpgradeEpub && (
+        <ActionRow label="重新解析排版与注释" onClick={() => void onUpgradeEpub()} />
+      )}
       {coreading && (
         <AsyncActionButton
           action={onDownload}

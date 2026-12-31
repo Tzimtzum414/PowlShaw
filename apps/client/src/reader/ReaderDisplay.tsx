@@ -23,6 +23,8 @@ export function useReaderDisplay(chrome: ReaderChrome) {
     if (savedFolio === "on") setFolioMode(folioMode);
   }, [savedFolio, folioMode, setFolioMode]);
   const time = useFlag("time", false);
+  const remainingTime = useFlag("remaining_time", false);
+  const smartGlyph = useFlag("smart_glyph", true);
   const line = useFlag("line", false);
   const quickHighlight = useFlag("quick_highlight", false);
   const [zone, setZone] = useLocalChoice(
@@ -38,6 +40,8 @@ export function useReaderDisplay(chrome: ReaderChrome) {
     folioMode,
     setFolioMode,
     time,
+    remainingTime,
+    smartGlyph,
     line,
     quickHighlight,
     zone,
@@ -45,6 +49,7 @@ export function useReaderDisplay(chrome: ReaderChrome) {
     chrome,
     showHeader: header.enabled && !focused,
     showTime: time.enabled && !focused,
+    showRemainingTime: remainingTime.enabled && !focused,
     select(next: "标准" | "专注") {
       focus.set(next === "专注");
     },
@@ -93,9 +98,19 @@ export function DisplayOptions({ display }: { display: ReaderDisplay }) {
       </div>
       <WarmSwitch label="时间" checked={display.time.enabled} onCheckedChange={display.time.set} />
       <WarmSwitch
+        label="底角预计剩余时间"
+        checked={display.remainingTime.enabled}
+        onCheckedChange={display.remainingTime.set}
+      />
+      <WarmSwitch
         label="进度细线"
         checked={display.line.enabled}
         onCheckedChange={display.line.set}
+      />
+      <WarmSwitch
+        label="生僻字图片随正文着色"
+        checked={display.smartGlyph.enabled}
+        onCheckedChange={display.smartGlyph.set}
       />
       <WarmSwitch
         label="快速划线（选字后立即按上次样式落笔）"

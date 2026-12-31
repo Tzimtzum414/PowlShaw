@@ -108,7 +108,8 @@ fn styles_and_verified_repair_preserve_every_anchor() -> Result<()> {
     ] {
         assert!(!manifest.contains(s))
     }
-    let html = read("SELECT html FROM spine_items WHERE ordinal=0")?;
+    let html =
+        read("SELECT coalesce(html,ps_inflate(html_blob)) FROM spine_items WHERE ordinal=0")?;
     assert!(html.contains("<ruby>") && !html.contains("bad()") && !html.contains("style="));
     let b: Value = serde_json::from_str(&read(
         "SELECT presentation FROM publisher_chapters JOIN spine_items ON spine_id=id WHERE ordinal=1",
@@ -132,7 +133,7 @@ fn styles_and_verified_repair_preserve_every_anchor() -> Result<()> {
     }
     let snapshot = || {
         read(
-            "SELECT json_array((SELECT group_concat(rowid||body) FROM chapter_fts),(SELECT group_concat(id||paragraphs_json||html) FROM spine_items),(SELECT group_concat(id||book_id||locator_json||note) FROM marks),(SELECT chapter_key||excerpt FROM bookmarks),(SELECT current_locator FROM reading_progress),(SELECT credited_seconds FROM reading_sessions))",
+            "SELECT json_array((SELECT group_concat(id||spine_id||paragraph) FROM fts_map),(SELECT group_concat(id||coalesce(paragraphs_json,ps_inflate(paragraphs_blob))||coalesce(html,ps_inflate(html_blob))) FROM spine_items),(SELECT group_concat(id||book_id||locator_json||note) FROM marks),(SELECT chapter_key||excerpt FROM bookmarks),(SELECT current_locator FROM reading_progress),(SELECT credited_seconds FROM reading_sessions))",
         )
     };
     let before = snapshot()?;

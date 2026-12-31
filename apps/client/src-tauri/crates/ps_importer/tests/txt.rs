@@ -11,7 +11,7 @@ fn reload(p: &Partition, id: &str, label: &str) -> Result<()> {
 
 fn body(p: &Partition, id: &str) -> Result<String> {
     Ok(p.db.query_row(
-        "SELECT json_extract(paragraphs_json,'$[1]') FROM spine_items WHERE book_id=? AND ordinal=1",
+        "SELECT json_extract(coalesce(paragraphs_json,ps_inflate(paragraphs_blob)),'$[1]') FROM spine_items WHERE book_id=? AND ordinal=1",
         [id], |row| row.get(0),
     )?)
 }
@@ -88,7 +88,7 @@ fn txt_reloads_original_bytes_without_replacing_reader_state() -> Result<()> {
         assert!(p.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM bookmarks b JOIN spine_items s ON b.book_id=s.book_id
              AND b.chapter_key=s.stable_chapter_key WHERE b.id='b' AND b.excerpt='my excerpt'
-             AND s.id=? AND b.created_at=1234 AND s.html LIKE '%&lt;tag%')",
+             AND s.id=? AND b.created_at=1234 AND s.html IS NULL AND s.html_blob IS NULL AND ps_inflate(s.paragraphs_blob) LIKE '%<tag>%')",
             [format!("{id}-1")],
             |r| r.get::<_, bool>(0),
         )?);

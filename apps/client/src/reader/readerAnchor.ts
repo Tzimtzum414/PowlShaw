@@ -257,11 +257,43 @@ function dropFrameIndex(container: HTMLElement) {
   frameIndexes.delete(container);
 }
 
+function isSkippedNode(node: Node | null): boolean {
+  if (!node) return false;
+  const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  return Boolean(el?.closest?.("[data-ps-skip]"));
+}
+
+function hasRelevantMutations(records: readonly MutationRecord[]): boolean {
+  for (const record of records) {
+    if (isSkippedNode(record.target)) continue;
+    if (record.type === "childList") {
+      let relevant = false;
+      for (const n of record.addedNodes) {
+        if (!isSkippedNode(n)) {
+          relevant = true;
+          break;
+        }
+      }
+      if (!relevant) {
+        for (const n of record.removedNodes) {
+          if (!isSkippedNode(n)) {
+            relevant = true;
+            break;
+          }
+        }
+      }
+      if (!relevant) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function frameIndex(container: HTMLElement) {
   const known = frameIndexes.get(container);
   // React can replace marks and restore a position in the same layout pass,
   // before the mutation observer's callback has run.
-  if (known && !known.observer?.takeRecords().length) return known;
+  if (known && !hasRelevantMutations(known.observer?.takeRecords() ?? [])) return known;
   if (known) dropFrameIndex(container);
   const index: FrameIndex = {
     ordered: [],
@@ -280,7 +312,9 @@ function frameIndex(container: HTMLElement) {
       index.inFlow = false;
   }
   if (typeof MutationObserver !== "undefined") {
-    index.observer = new MutationObserver(() => dropFrameIndex(container));
+    index.observer = new MutationObserver((records) => {
+      if (hasRelevantMutations(records)) dropFrameIndex(container);
+    });
     index.observer.observe(container, {
       subtree: true,
       childList: true,

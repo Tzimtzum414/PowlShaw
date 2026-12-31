@@ -1,5 +1,5 @@
 use crate::{commands::Client, updater};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, path::Path};
 
@@ -7,6 +7,13 @@ const DAY: u64 = 86400;
 #[derive(Default)]
 struct Usage {
     local: u64,
+    text: u64,
+    overhead: u64,
+    unknown: u64,
+    dictionary: u64,
+    translation: u64,
+    pending: u64,
+    reclaim: u64,
     reading: u64,
     db: u64,
     fonts: u64,
@@ -61,6 +68,7 @@ struct Scan {
     installer: Option<String>,
     clean: bool,
     transfers: bool,
+    categories: Option<HashSet<String>>,
 }
 impl Scan {
     fn load(
@@ -80,6 +88,7 @@ impl Scan {
         };
         let scan = Self {
             clean,
+            categories: None,
             transfers,
             installer,
             originals: paths(
@@ -132,6 +141,8 @@ impl Scan {
         let (bucket, eligible) = match dir {
             "originals" if self.originals.contains(&rel) => (&mut usage.local, false),
             "reading" => (&mut usage.reading, false),
+            "dictionaries" | "dictionary" => (&mut usage.dictionary, false),
+            "updates" if self.installer.as_deref() == Some(filename) => (&mut usage.pending, false),
             "fonts" => (&mut usage.fonts, false),
             "covers" => (&mut usage.covers, self.variants.contains(&rel)),
             "net-cache" => (&mut usage.network, true),
@@ -153,10 +164,33 @@ impl Scan {
                     && crate::sync::management::active_control().is_none(),
             ),
             "" if filename.starts_with(".tmp") => (&mut usage.temp, age >= DAY),
-            _ => (&mut usage.db, false),
+            "" if matches!(
+                filename,
+                "library.sqlite"
+                    | "account.sqlite"
+                    | "library.sqlite-wal"
+                    | "account.sqlite-wal"
+                    | "library.sqlite-shm"
+                    | "account.sqlite-shm"
+            ) =>
+            {
+                (&mut usage.overhead, false)
+            }
+            _ => (&mut usage.unknown, false),
         };
         let eligible = eligible && !self.protected.contains(&rel);
-        if eligible && self.clean && fs::remove_file(path).is_ok() {
+        let category = match dir {
+            "covers" => "coverThumbnails",
+            "net-cache" => "netCache",
+            "updates" => "oldInstallers",
+            "transfers" => "incompleteTransfers",
+            _ => "tempFiles",
+        };
+        if eligible
+            && self.clean
+            && selected(&self.categories, category)
+            && fs::remove_file(path).is_ok()
+        {
             usage.freed += size;
             if dir == "covers" {
                 self.removed_variants.push(rel);
@@ -171,27 +205,111 @@ impl Scan {
         Ok(())
     }
 }
+
+fn selected(categories: &Option<HashSet<String>>, name: &str) -> bool {
+    let alias = match name {
+        "coverThumbnails" => Some("covers"),
+        "netCache" => Some("network"),
+        "tempFiles" => Some("temp"),
+        "oldInstallers" => Some("installers"),
+        "translationCache" => Some("translation"),
+        "incompleteTransfers" => Some("transfers"),
+        _ => None,
+    };
+    categories.as_ref().is_none_or(|c| {
+        c.contains(name)
+            || c.contains(&format!("{name}Bytes"))
+            || alias.is_some_and(|short| c.contains(short))
+    })
+}
+fn database(p: &ps_db::Partition, u: &mut Usage) -> Result<()> {
+    let db = &p.db;
+    u.safe += db.query_row(
+        "SELECT (SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM remote_cache)
+        +(SELECT coalesce(sum(length(CAST(translated_text AS BLOB))),0) FROM translation_cache)",
+        [],
+        |r| r.get::<_, u64>(0),
+    )?;
+    u.reclaim += db.query_row(
+        "SELECT freelist_count*page_size FROM pragma_freelist_count,pragma_page_size",
+        [],
+        |r| r.get::<_, u64>(0),
+    )?;
+    // dbstat accounts for overflow pages and indexes. The remaining physical
+    // files include WAL frames, shared memory, freelist and pointer maps.
+    let mut st=db.prepare("SELECT coalesce(s.tbl_name,d.name),sum(d.pgsize) FROM dbstat d LEFT JOIN sqlite_schema s ON s.name=d.name WHERE d.aggregate=1 GROUP BY 1")?;
+    let mut rows = st.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let bytes = row.get::<_, u64>(1)?.min(u.overhead);
+        let bucket = match name.as_str() {
+            "fts_map" => &mut u.fts,
+            n if n.starts_with("chapter_fts_") => &mut u.fts,
+            "spine_items" | "spine_images" | "spine_image_slots" | "epub_notes"
+            | "publisher_books" | "publisher_fonts" | "publisher_chapters" => {
+                if p.scope == "device" {
+                    &mut u.text
+                } else {
+                    &mut u.reading
+                }
+            }
+            "translation_cache" => &mut u.translation,
+            "dictionaries" => &mut u.dictionary,
+            "remote_cache" => &mut u.network,
+            "cover_variants" => &mut u.covers,
+            "marks"
+            | "bookmarks"
+            | "preferences"
+            | "reading_progress"
+            | "reading_sessions"
+            | "chapter_completions"
+            | "local_books"
+            | "file_bindings"
+            | "shelves"
+            | "shelf_books"
+            | "book_metadata_overrides"
+            | "assets"
+            | "client_settings"
+            | "detached_mark_links"
+            | "detached_bookmarks"
+            | "detached_progress"
+            | "mark_tombstones"
+            | "translation_profiles"
+            | "translation_book_settings"
+            | "storage_locations"
+            | "maintenance_jobs" => &mut u.db,
+            "sqlite_schema" => continue,
+            _ => &mut u.unknown,
+        };
+        *bucket += bytes;
+        u.overhead -= bytes;
+    }
+    Ok(())
+}
 pub(crate) fn usage(c: &Client, clean: bool, args: &Value, cache: Option<&Path>) -> Result<Value> {
+    let categories: Option<HashSet<String>> = serde_json::from_value(args["categories"].clone())?;
     let mut u = Usage::default();
     let installer = updater::UpdatePrefs::load(&c.personal)?.last_downloaded_file_name;
     for p in c.parts() {
         if clean {
-            p.db.execute("DELETE FROM remote_cache", [])?;
-            p.db.execute_batch("PRAGMA shrink_memory;")?;
+            if selected(&categories, "netCache") {
+                p.db.execute("DELETE FROM remote_cache", [])?;
+            }
+            if selected(&categories, "translationCache") {
+                p.db.execute("DELETE FROM translation_cache", [])?;
+            }
         }
         let mut scan = Scan::load(
             p,
             installer.clone(),
             clean,
-            args["clearIncompleteTransfers"] == true,
+            args["clearIncompleteTransfers"] == true
+                || categories.is_some() && selected(&categories, "incompleteTransfers"),
         )?;
+        scan.categories = categories.clone();
         let walked = scan.walk(&p.dir, &p.dir, &mut u, 0);
-        // Account for successful unlinks even if a later directory failed.
         if !scan.removed_variants.is_empty() {
-            p.db.execute(
-                "DELETE FROM cover_variants WHERE relative_path IN (SELECT value FROM json_each(?))",
-                [serde_json::to_string(&scan.removed_variants)?],
-            )?;
+            p.db.execute("DELETE FROM cover_variants WHERE relative_path IN (SELECT value FROM json_each(?))",[serde_json::to_string(&scan.removed_variants)?])?;
         }
         walked?;
         if p.scope == "device"
@@ -201,32 +319,199 @@ pub(crate) fn usage(c: &Client, clean: bool, args: &Value, cache: Option<&Path>)
                 scan.walk(cache, &cache.join(dir), &mut u, 0)?;
             }
         }
-        u.fts += p.db.query_row(
-            "SELECT coalesce(sum(length(block)),0) FROM chapter_fts_data",
-            [],
-            |r| r.get::<_, u64>(0),
-        )?;
-        if p.scope != "device" {
-            u.reading += p.db.query_row(
-                "SELECT coalesce(sum(length(CAST(paragraphs_json AS BLOB))),0) FROM spine_items",
-                [],
-                |r| r.get::<_, u64>(0),
-            )?;
+        if clean {
+            u.freed += ps_db::maintenance::reclaim_pages(&p.db)?;
+        } else {
+            database(p, &mut u)?;
         }
     }
-    let classified = u.local
-        + u.reading
-        + u.fonts
-        + u.covers
-        + u.network
-        + u.temp
-        + u.installers
-        + u.transfers
-        + u.fts;
+    if clean {
+        let mut after = usage(c, false, args, cache)?;
+        after["freedBytes"] = json!(u.freed);
+        return Ok(after);
+    }
     Ok(
-        json!({"localBooksBytes":u.local,"coReadingCacheBytes":u.reading,"notesAndDbBytes":u.total.saturating_sub(classified),
-        "importedFontsBytes":u.fonts,"coverThumbnailsBytes":u.covers,"netCacheBytes":u.network,"tempFilesBytes":u.temp,
-        "oldInstallersBytes":u.installers,"incompleteTransfersBytes":u.transfers,"ftsIndexBytes":u.fts,
-        "safeCleanableBytes":u.safe,"totalDiskBytes":u.total,"freedBytes":u.freed}),
+        json!({"localBooksBytes":u.local,"localParsedTextBytes":u.text,"coReadingCacheBytes":u.reading,"notesAndDbBytes":u.db,
+ "dbOverheadBytes":u.overhead,"unclassifiedBytes":u.unknown,"dictionariesBytes":u.dictionary,"translationCacheBytes":u.translation,"pendingInstallerBytes":u.pending,"reclaimableDbBytes":u.reclaim,
+ "importedFontsBytes":u.fonts,"coverThumbnailsBytes":u.covers,"netCacheBytes":u.network,"tempFilesBytes":u.temp,
+ "oldInstallersBytes":u.installers,"incompleteTransfersBytes":u.transfers,"ftsIndexBytes":u.fts,
+ "safeCleanableBytes":u.safe,"totalDiskBytes":u.total,"freedBytes":u.freed}),
     )
+}
+
+pub(crate) fn compact_storage(c: &mut Client, scope: &str, cache: Option<&Path>) -> Result<Value> {
+    let before = usage(c, false, &Value::Null, cache)?["totalDiskBytes"]
+        .as_u64()
+        .unwrap_or_default();
+    let mut count = 0;
+    let mut matched = false;
+    for p in c.parts() {
+        if scope == "all" || scope == p.scope || scope == super::partition_name(p) {
+            matched = true;
+            count += ps_db::maintenance::compact_partition(p)?;
+        }
+    }
+    ensure!(matched, "invalid scope");
+    let mut after = usage(c, false, &Value::Null, cache)?;
+    after["freedBytes"] =
+        json!(before.saturating_sub(after["totalDiskBytes"].as_u64().unwrap_or(before)));
+    after["compactedChapters"] = json!(count);
+    Ok(after)
+}
+
+#[allow(dead_code)]
+pub(crate) fn book_usage(c: &Client, book_id: &str) -> Result<Value> {
+    let p = c.part(book_id)?;
+    let db = &p.db;
+    let bytes = |sql: &str| -> Result<u64> { Ok(db.query_row(sql, [book_id], |r| r.get(0))?) };
+    let text = bytes(
+        "SELECT coalesce(sum(coalesce(length(paragraphs_blob),length(CAST(paragraphs_json AS BLOB)),0)+coalesce(length(html_blob),length(CAST(html AS BLOB)),0)),0) FROM spine_items WHERE book_id=?",
+    )?;
+    let index = bytes(
+        "SELECT coalesce((SELECT sum(pgsize) FROM dbstat WHERE aggregate=1 AND (name GLOB 'chapter_fts_*' OR name='fts_map' OR name GLOB 'sqlite_autoindex_fts_map_*'))*count(*)/(SELECT count(*) FROM fts_map),0) FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=?",
+    )?;
+    let translations = bytes(
+        "SELECT coalesce(sum(length(CAST(translated_text AS BLOB))),0) FROM translation_cache WHERE book_id=?",
+    )?;
+    let network=bytes("SELECT coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM remote_cache
+        WHERE root_ref IN (SELECT coalesce(remote_ref,id) FROM local_books WHERE id=?1) OR root_ref=?1")?;
+    let mut cache = translations + network;
+    let mut original = 0;
+    let mut images = 0;
+    let mut st=db.prepare("SELECT relative_path,kind FROM assets WHERE book_id=?1 AND state='ready' UNION SELECT relative_path,'cover' FROM cover_variants WHERE book_id=?1")?;
+    let mut rows = st.query([book_id])?;
+    while let Some(r) = rows.next()? {
+        if let Ok(path) = super::confined(&p.dir, r.get_ref(0)?.as_str()?) {
+            let size = path.metadata()?.len();
+            match r.get_ref(1)?.as_str()? {
+                "source_book" => original += size,
+                "illustration" => images += size,
+                _ => cache += size,
+            }
+        }
+    }
+    let reclaimable = index
+        + translations
+        + network
+        + if p.scope == "device" {
+            0
+        } else {
+            text + images
+        };
+    Ok(json!({
+        "bookId":book_id, "originalBytes":original, "textBytes":text,
+        "imageBytes":images, "indexBytes":index, "cacheBytes":cache,
+        "reclaimableBytes":reclaimable, "indexEstimated":true
+    }))
+}
+
+#[allow(dead_code)]
+pub(crate) fn release_book_cache(
+    c: &mut Client,
+    book_id: &str,
+    categories: &[String],
+) -> Result<Value> {
+    let has = |s: &str| {
+        categories
+            .iter()
+            .any(|x| x.strip_suffix("Bytes").unwrap_or(x) == s)
+    };
+    let before = book_usage(c, book_id)?;
+    let p = c.part(book_id)?;
+    let account = p.scope != "device";
+    let media = account && (has("images") || has("image"));
+    let comic: bool = p.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM spine_items WHERE book_id=? AND kind='comic_page')",
+        [book_id],
+        |r| r.get(0),
+    )?;
+    let release = account && (has("coReadingCache") || has("text") || media && comic);
+    let cache = has("cache") || release;
+    let free_index = release || has("index") || has("ftsIndex");
+    ensure!(
+        free_index
+            || media
+            || cache
+            || has("netCache")
+            || has("translationCache")
+            || has("translation"),
+        "no applicable cache category"
+    );
+    let tx = rusqlite::Transaction::new_unchecked(&p.db, rusqlite::TransactionBehavior::Immediate)?;
+    if cache || has("netCache") {
+        tx.execute("DELETE FROM remote_cache WHERE root_ref IN (SELECT coalesce(remote_ref,id) FROM local_books WHERE id=?1) OR root_ref=?1",[book_id])?;
+    }
+    if cache || has("translationCache") || has("translation") {
+        tx.execute("DELETE FROM translation_cache WHERE book_id=?", [book_id])?;
+    }
+    if free_index {
+        ps_db::clear_book_index(&tx, book_id)?;
+        tx.execute("DELETE FROM pending_fts_index WHERE book_id=?", [book_id])?;
+    }
+    if release || media {
+        tx.execute("INSERT OR IGNORE INTO pending_unlinks SELECT book_id,relative_path FROM assets WHERE book_id=? AND kind='illustration' AND relative_path LIKE 'reading/%'",[book_id])?;
+        tx.execute(
+            "DELETE FROM assets WHERE book_id=? AND kind='illustration'",
+            [book_id],
+        )?;
+    }
+    if release {
+        tx.execute("DELETE FROM spine_items WHERE book_id=?", [book_id])?;
+        tx.execute(
+            "UPDATE local_books SET availability='missing' WHERE id=? AND status!='taken_down'",
+            [book_id],
+        )?;
+    }
+    c.ensure_readable(p, book_id)?;
+    tx.commit()?;
+    c.close_book(book_id);
+    let p = c.part(book_id)?;
+    if release || media {
+        p.finish_cleanup()?;
+    }
+    let freed_pages = ps_db::maintenance::reclaim_pages(&p.db)?;
+    let after = book_usage(c, book_id)?;
+    let freed_images = before["imageBytes"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_sub(after["imageBytes"].as_u64().unwrap_or_default());
+    Ok(
+        json!({"bookId":book_id,"before":before,"after":after,"released":true,"freedBytes":freed_images+freed_pages}),
+    )
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn release_concluded_book_cache_keeps_bookmarks_marks_and_time() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut c = super::test_client(root.path())?;
+    let p = ps_db::Partition::open(&root.path().join("acct"), "acct:alice")?;
+    crate::commands::prepare(&p)?;
+    p.db.execute_batch("INSERT INTO local_books(id,source_kind,remote_ref,stable_identity,title,format,created_at,enrolled,status)
+ VALUES('b','reading_book','ref','reading:book','book','COREADING',0,1,'concluded');
+ INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid) VALUES('a','b',0,'chapter','a',1);
+ INSERT INTO marks(id,book_id,kind,note,updated_at) VALUES('m','b','note','keep',0),('h','b','highlight','highlight',0);
+ INSERT INTO bookmarks VALUES('k','b',0,'a','A','excerpt',0);
+ INSERT INTO assets(id,book_id,kind,relative_path,size,digest,mime,state) VALUES('img','b','illustration','reading/sample',4,'d','image/png','ready');")?;
+    fs::write(p.dir.join("reading/sample"), b"test")?;
+    let lines = vec!["needle".to_owned()];
+    ps_db::content::write_chapter_content(&p.db, "a", &lines, Some("<p>needle</p>"))?;
+    ps_db::index_chapter(&p.db, "b", 0, &lines)?;
+    p.record_session("s", "b", 1000, 59)?;
+    c.account = Some(p);
+    assert_eq!(book_usage(&c, "b")?["imageBytes"], 4);
+    let result = release_book_cache(&mut c, "b", &["coReadingCache".into()])?;
+    assert_eq!(result["after"]["textBytes"], 0);
+    let p = c.account.as_ref().unwrap();
+    assert!(!p.dir.join("reading/sample").exists());
+    assert!(p.db.query_row(
+        "SELECT (SELECT count(*) FROM marks)=2 AND (SELECT count(*) FROM bookmarks)=1
+ AND (SELECT credited_seconds FROM reading_sessions)=59 AND NOT EXISTS(SELECT 1 FROM fts_map)
+ AND (SELECT status='concluded' AND enrolled=1 FROM local_books)",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
+    p.record_denied_book("ref", None, "taken_down")?;
+    assert!(book_usage(&c, "b").is_err());
+    Ok(())
 }

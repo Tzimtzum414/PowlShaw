@@ -166,15 +166,27 @@ pub fn vault(_app: &AppHandle) -> Vault {
     ps_keystore::native::SystemStore
 }
 
-pub fn init(app: &AppHandle) -> Result<(PathBuf, Vault)> {
+pub fn default_data_root(app: &AppHandle) -> Result<PathBuf> {
     #[cfg(mobile)]
-    let root = PathBuf::from(
-        call(app, "root", json!({}))?["path"]
-            .as_str()
-            .context("storage")?,
-    );
+    {
+        Ok(PathBuf::from(
+            call(app, "root", json!({}))?["path"]
+                .as_str()
+                .context("storage")?,
+        ))
+    }
     #[cfg(desktop)]
-    let root = app.path().app_local_data_dir()?;
+    {
+        Ok(app.path().app_local_data_dir()?)
+    }
+}
+
+pub fn init(app: &AppHandle) -> Result<(PathBuf, Vault)> {
+    let default_root = default_data_root(app)?;
+    #[cfg(desktop)]
+    let root = crate::storage_loc::bootstrap::resolve(&default_root);
+    #[cfg(mobile)]
+    let root = default_root;
     let mut vault = vault(app);
     let mut migrate = |path: PathBuf, scope: &str, keys: Vec<String>| -> Result<()> {
         if path.try_exists()? {
@@ -1948,6 +1960,547 @@ pub fn save_png_scoped(
         out.write_all(&bytes)?;
         out.sync_all()?;
         Ok(json!({"saved":true,"path":path}))
+    }
+}
+
+pub fn open_directory(path: &Path) -> Result<()> {
+    #[cfg(desktop)]
+    {
+        ensure!(path.is_dir() && !path.is_symlink(), "invalid_location");
+        #[cfg(target_os = "windows")]
+        let status = std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| true)?;
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .status()
+            .map(|s| s.success())?;
+        #[cfg(target_os = "linux")]
+        let status = std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map(|s| s.success())?;
+        ensure!(status, "open_directory_failed");
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+pub fn pick_directory(app: &AppHandle, kind: &str) -> Result<Option<(String, String)>> {
+    #[cfg(desktop)]
+    {
+        let _ = kind;
+        let Some(picked) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let path = picked.into_path()?;
+        let display = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_str().unwrap_or("目录"))
+            .to_owned();
+        Ok(Some((path.to_string_lossy().into_owned(), display)))
+    }
+    #[cfg(target_os = "android")]
+    {
+        ensure!(kind == "books_dir", "storage_location_unsupported");
+        let res = call(app, "pickStorageTree", json!({}))?;
+        if res["cancelled"] == true {
+            return Ok(None);
+        }
+        let uri = res["uri"].as_str().context("invalid_location")?.to_owned();
+        let display = res["displayName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("外部书库目录")
+            .to_owned();
+        Ok(Some((uri, display)))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (app, kind);
+        Ok(None)
+    }
+}
+
+pub fn check_storage_grant(app: &AppHandle, uri: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        call(app, "checkStorageGrant", json!({"uri": uri}))
+            .ok()
+            .and_then(|v| v["granted"].as_bool())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        let path = Path::new(uri);
+        path.is_dir() && !path.is_symlink()
+    }
+}
+
+fn safe_export_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return "book.epub".into();
+    }
+    let (stem, ext) = match trimmed.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 16 && e.is_ascii() => {
+            (s, Some(e))
+        }
+        _ => (trimmed, None),
+    };
+    let mut out = String::new();
+    for ch in stem.chars() {
+        if out.len() + ch.len_utf8() > 110 {
+            break;
+        }
+        out.push(ch);
+    }
+    let out = out.trim_end_matches(['.', ' ']);
+    let base = if out.is_empty() { "book" } else { out };
+    match ext {
+        Some(ext) => format!("{base}.{ext}"),
+        None => base.to_owned(),
+    }
+}
+
+#[cfg(mobile)]
+fn share_tag(raw: Option<&str>) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => {
+            let hash = Sha256::digest(value.as_bytes());
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash)
+        }
+        None => "~".into(),
+    }
+}
+
+#[cfg(mobile)]
+fn stage_in_mobile_share_cache(
+    app: &AppHandle,
+    source: &Path,
+    filename: &str,
+    book_key: Option<&str>,
+    scope_key: Option<&str>,
+) -> Result<PathBuf> {
+    let cache = app.path().cache_dir()?;
+    let share_dir = cache.join("share");
+    std::fs::create_dir_all(&share_dir)?;
+    let safe_name = safe_export_filename(filename);
+    let ext = Path::new(&safe_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    let unique = format!(
+        "psbook-{}.{}.{}.{}",
+        share_tag(book_key),
+        share_tag(scope_key),
+        uuid::Uuid::new_v4().simple(),
+        ext
+    );
+    let dest = share_dir.join(unique);
+    std::fs::copy(source, &dest)?;
+    Ok(dest)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_book_export(
+    app: &AppHandle,
+    source: &Path,
+    filename: &str,
+    mime: &str,
+    destination: &str,
+    book_key: Option<&str>,
+    scope_key: Option<&str>,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<V> {
+    let safe_name = safe_export_filename(filename);
+    #[cfg(target_os = "android")]
+    {
+        recheck()?;
+        let staged = stage_in_mobile_share_cache(app, source, &safe_name, book_key, scope_key)?;
+        let staged_str = staged.to_string_lossy().into_owned();
+        if destination == "share" {
+            let res = call(
+                app,
+                "shareFile",
+                json!({"path": staged_str, "filename": safe_name, "mimeType": mime}),
+            );
+            let Ok(res) = res else {
+                let _ = std::fs::remove_file(&staged);
+                return Err(res.unwrap_err());
+            };
+            let shared = res["shared"] == true || res["opened"] == true;
+            if !shared {
+                let _ = std::fs::remove_file(&staged);
+            }
+            return Ok(json!({
+                "exported": shared,
+                "cancelled": !shared,
+                "filename": safe_name
+            }));
+        }
+        let res = call(
+            app,
+            "saveExportFile",
+            json!({"path": staged_str, "filename": safe_name, "mimeType": mime}),
+        );
+        let _ = std::fs::remove_file(&staged);
+        let res = res?;
+        return Ok(json!({
+            "exported": res["exported"] == true,
+            "cancelled": res["cancelled"] == true,
+            "filename": res["filename"].as_str().unwrap_or(&safe_name)
+        }));
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = mime;
+        recheck()?;
+        let staged = stage_in_mobile_share_cache(app, source, &safe_name, book_key, scope_key)?;
+        let staged_str = staged.to_string_lossy().into_owned();
+        let method = if destination == "share" {
+            "shareFile"
+        } else {
+            "exportDocument"
+        };
+        let res = call(
+            app,
+            method,
+            json!({"path": staged_str, "filename": safe_name}),
+        );
+        let _ = std::fs::remove_file(&staged);
+        let res = res?;
+        return Ok(json!({
+            "exported": res["exported"] == true,
+            "cancelled": res["cancelled"] == true,
+            "filename": res["filename"].as_str().unwrap_or(&safe_name)
+        }));
+    }
+    #[cfg(desktop)]
+    {
+        let _ = (mime, destination, book_key, scope_key);
+        let ext = Path::new(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("epub");
+        let Some(target) = app
+            .dialog()
+            .file()
+            .add_filter(ext.to_ascii_uppercase(), &[ext])
+            .set_file_name(&safe_name)
+            .blocking_save_file()
+        else {
+            return Ok(json!({"exported": false, "cancelled": true}));
+        };
+        recheck()?;
+        let mut dest = target.into_path()?;
+        if dest.extension().is_none() {
+            dest.set_extension(ext);
+        }
+        std::fs::copy(source, &dest)?;
+        let path_str = dest.to_string_lossy().into_owned();
+        let out_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&safe_name)
+            .to_owned();
+        Ok(json!({
+            "exported": true,
+            "cancelled": false,
+            "filename": out_name,
+            "path": path_str
+        }))
+    }
+}
+
+pub fn save_image_bytes(
+    app: &AppHandle,
+    filename: &str,
+    bytes: &[u8],
+    mime: &str,
+    book_key: Option<&str>,
+    scope_key: Option<&str>,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<V> {
+    let safe_name = safe_export_filename(filename);
+    #[cfg(mobile)]
+    {
+        recheck()?;
+        let cache = app.path().cache_dir()?;
+        let share_dir = cache.join("share");
+        std::fs::create_dir_all(&share_dir)?;
+        let ext = Path::new(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png");
+        let staged = share_dir.join(format!(
+            "psbook-{}.{}.{}.{}",
+            share_tag(book_key),
+            share_tag(scope_key),
+            uuid::Uuid::new_v4().simple(),
+            ext
+        ));
+        std::fs::write(&staged, bytes)?;
+        let staged_str = staged.to_string_lossy().into_owned();
+        #[cfg(target_os = "android")]
+        let res = call(
+            app,
+            "saveExportFile",
+            json!({"path": staged_str, "filename": safe_name, "mimeType": mime}),
+        );
+        #[cfg(target_os = "ios")]
+        let res = {
+            let _ = mime;
+            call(
+                app,
+                "exportDocument",
+                json!({"path": staged_str, "filename": safe_name}),
+            )
+        };
+        let _ = std::fs::remove_file(&staged);
+        let res = res?;
+        return Ok(json!({
+            "saved": res["exported"] == true,
+            "filename": res["filename"].as_str().unwrap_or(&safe_name)
+        }));
+    }
+    #[cfg(desktop)]
+    {
+        let _ = (mime, book_key, scope_key);
+        let ext = Path::new(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png");
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter(ext.to_ascii_uppercase(), &[ext])
+            .set_file_name(&safe_name)
+            .blocking_save_file()
+        else {
+            return Ok(json!({"saved": false}));
+        };
+        recheck()?;
+        let mut path = file.into_path()?;
+        if path.extension().is_none() {
+            path.set_extension(ext);
+        }
+        let mut out = File::create(&path)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        Ok(json!({
+            "saved": true,
+            "filename": path.file_name().and_then(|n| n.to_str()).unwrap_or(&safe_name),
+            "path": path.to_string_lossy().into_owned()
+        }))
+    }
+}
+
+#[cfg(mobile)]
+const MAX_DICT_STAGE_BYTES: u64 = 2 << 30;
+
+#[cfg(mobile)]
+fn copy_bounded(src: &mut impl std::io::Read, dest: &Path, remaining: &mut u64) -> Result<()> {
+    use std::io::Read;
+    let mut out = File::create_new(dest)?;
+    let written = std::io::copy(&mut src.take(remaining.saturating_add(1)), &mut out)?;
+    if written > *remaining {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
+        anyhow::bail!("dictionary_too_large");
+    }
+    *remaining -= written;
+    out.sync_all()?;
+    Ok(())
+}
+
+pub fn pick_dictionary_sources(
+    app: &AppHandle,
+    folder: bool,
+    stage_dir: &Path,
+) -> Result<Option<(Vec<PathBuf>, String)>> {
+    #[cfg(desktop)]
+    {
+        let _ = stage_dir;
+        if folder {
+            let Some(picked) = app.dialog().file().blocking_pick_folder() else {
+                return Ok(None);
+            };
+            let path = picked.into_path()?;
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("离线词典")
+                .to_owned();
+            return Ok(Some((vec![path], name)));
+        }
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter(
+                "词典文件",
+                &[
+                    "ifo", "idx", "dict", "dz", "mdx", "mdd", "zip", "tsv", "json", "jsonl", "txt",
+                ],
+            )
+            .blocking_pick_files()
+        else {
+            return Ok(None);
+        };
+        if picked.is_empty() {
+            return Ok(None);
+        }
+        let mut paths = Vec::with_capacity(picked.len());
+        for item in picked {
+            paths.push(item.into_path()?);
+        }
+        let name = paths
+            .iter()
+            .find(|p| {
+                matches!(
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("ifo" | "mdx" | "zip" | "tsv" | "json" | "jsonl" | "txt")
+                )
+            })
+            .or_else(|| paths.first())
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("离线词典")
+            .to_owned();
+        Ok(Some((paths, name)))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let res = call(
+            app,
+            "pick",
+            json!({"folder": folder, "multiple": !folder, "persist": false, "allFiles": folder}),
+        )?;
+        let Some(files) = res["files"].as_array() else {
+            return Ok(None);
+        };
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let mut remaining = MAX_DICT_STAGE_BYTES;
+        let mut staged = Vec::new();
+        for item in files.iter().take(512) {
+            let Some(uri) = item["uri"].as_str() else {
+                continue;
+            };
+            let raw_name = item["name"].as_str().unwrap_or("dict.bin");
+            let safe_name = safe_export_filename(raw_name);
+            let mut src = descriptor(app, uri, "r")?;
+            let dest = stage_dir.join(&safe_name);
+            copy_bounded(&mut src, &dest, &mut remaining)?;
+            staged.push(dest);
+        }
+        if staged.is_empty() {
+            return Ok(None);
+        }
+        let name = res["rootName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                staged
+                    .iter()
+                    .find(|p| {
+                        matches!(
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_lowercase)
+                                .as_deref(),
+                            Some("ifo" | "mdx" | "zip" | "tsv" | "json" | "jsonl" | "txt")
+                        )
+                    })
+                    .or_else(|| staged.first())
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "离线词典".into());
+        Ok(Some((staged, name)))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        // tauri-plugin-dialog only provides blocking_pick_folder on desktop.
+        ensure!(!folder, "import_directory_unsupported");
+        let Some(picked) = app.dialog().file().blocking_pick_files() else {
+            return Ok(None);
+        };
+        if picked.is_empty() {
+            return Ok(None);
+        }
+        let mut remaining = MAX_DICT_STAGE_BYTES;
+        let mut staged = Vec::new();
+        for item in picked.into_iter().take(512) {
+            let raw_name = item
+                .to_string()
+                .rsplit('/')
+                .next()
+                .unwrap_or("dict.bin")
+                .to_owned();
+            let decoded = percent_encoding::percent_decode_str(&raw_name)
+                .decode_utf8_lossy()
+                .into_owned();
+            let dest = stage_dir.join(safe_export_filename(&decoded));
+            let mut access = ScopedAccess::new(app);
+            let mut opts = tauri_plugin_fs::OpenOptions::new();
+            opts.read(true);
+            {
+                let mut src = access.open(item, opts)?;
+                copy_bounded(&mut src, &dest, &mut remaining)?;
+            }
+            drop(access);
+            staged.push(dest);
+        }
+        if staged.is_empty() {
+            return Ok(None);
+        }
+        let name = staged
+            .iter()
+            .find(|p| {
+                matches!(
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("ifo" | "mdx" | "zip" | "tsv" | "json" | "jsonl" | "txt")
+                )
+            })
+            .or_else(|| staged.first())
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("离线词典")
+            .to_owned();
+        Ok(Some((staged, name)))
     }
 }
 

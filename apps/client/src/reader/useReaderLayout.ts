@@ -44,6 +44,7 @@ type LayoutOptions = {
   onPrefetch: (delta: -1 | 1) => boolean | Promise<boolean>;
   onPlaced: () => void;
   onSettled: (snapshot: ReaderSettlement) => void;
+  onVisibleParagraph?: ((paragraphIndex: number) => void) | undefined;
   sampleCue: () => string | null;
   dismissCue: () => void;
 };
@@ -72,6 +73,7 @@ export function useReaderLayout({
   onPrefetch,
   onPlaced,
   onSettled,
+  onVisibleParagraph,
   sampleCue,
   dismissCue,
 }: LayoutOptions) {
@@ -79,6 +81,8 @@ export function useReaderLayout({
   const notify = useEffectEvent(onPositionChange);
   const notifyPlaced = useEffectEvent(onPlaced);
   const publish = useEffectEvent(onSettled);
+  const notifyVisibleParagraph = useEffectEvent((idx: number) => onVisibleParagraph?.(idx));
+  const lastReportedPara = useRef<number | null>(null);
   const sample = useEffectEvent(sampleCue);
   const dismiss = useEffectEvent(dismissCue);
   const inputs = useEffectEvent(() => ({
@@ -293,6 +297,14 @@ export function useReaderLayout({
       if (captured) {
         anchor.current = captured;
         lastCaptured.current = captured;
+        if (
+          typeof captured.paragraphIndex === "number" &&
+          captured.paragraphIndex >= 0 &&
+          captured.paragraphIndex !== lastReportedPara.current
+        ) {
+          lastReportedPara.current = captured.paragraphIndex;
+          notifyVisibleParagraph(captured.paragraphIndex);
+        }
       }
     };
     function queueCapture() {

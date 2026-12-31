@@ -21,7 +21,7 @@ export function ShelfFacetSelect({
   onChange,
 }: Readonly<{
   label: string;
-  options: readonly { label: string; count: number }[];
+  options: readonly { key?: string; label: string; count: number }[];
   value: string;
   onChange: (value: string) => void;
 }>) {
@@ -34,11 +34,14 @@ export function ShelfFacetSelect({
       className="ps-ui-label min-h-[44px] min-w-[44px] max-w-[12rem] flex-1 basis-28 truncate rounded-[5px] border-0 bg-transparent px-1 text-[13px] font-medium text-[var(--ink-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-primary)]"
     >
       <option value="">全部{label}</option>
-      {options.map(({ label, count }) => (
-        <option key={label} value={label}>
-          {label}（{count} 本）
-        </option>
-      ))}
+      {options.map(({ key, label: itemLabel, count }) => {
+        const optionValue = key ?? itemLabel;
+        return (
+          <option key={optionValue} value={optionValue}>
+            {itemLabel}（{count} 本）
+          </option>
+        );
+      })}
     </select>
   );
 }

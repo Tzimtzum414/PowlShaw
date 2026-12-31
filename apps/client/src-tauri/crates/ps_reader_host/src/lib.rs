@@ -292,7 +292,7 @@ pub fn image_index(src: &str) -> Option<usize> {
 }
 
 mod segments;
-pub use segments::illustrated_lines;
+pub use segments::{ImageSlot, Segments, classified_lines, illustrated_lines};
 pub fn sanitize(html: &str) -> String {
     ammonia::Builder::default()
         .url_schemes(HashSet::new())

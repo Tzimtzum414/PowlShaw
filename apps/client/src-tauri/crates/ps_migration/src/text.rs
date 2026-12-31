@@ -94,7 +94,7 @@ fn recover(db: &Connection, dir: &Path, scope: &str) -> Result<()> {
         WHERE s.kind='chapter' AND b.availability='ready' AND b.status!='taken_down'
         AND (b.source_kind IN ('local','personal_cloud') OR (b.source_kind='reading_book' AND b.enrolled=1 AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id)))
         AND NOT EXISTS(SELECT 1 FROM quarantine q WHERE q.book_id=b.id)
-        AND CASE WHEN json_valid(s.paragraphs_json) THEN json_array_length(s.paragraphs_json)=0 ELSE 1 END
+        AND s.paragraphs_blob IS NULL AND CASE WHEN json_valid(s.paragraphs_json) THEN json_array_length(s.paragraphs_json)=0 ELSE 1 END
         ORDER BY s.book_id,s.ordinal")?
         .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -187,17 +187,19 @@ pub(super) fn repair(db: &Connection, dir: &Path, scope: &str) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON")?;
     let tx = db.unchecked_transaction()?;
     recover(&tx, dir, scope)?;
-    tx.execute_batch("WITH indexed AS MATERIALIZED (
-        SELECT DISTINCT book_id,ordinal FROM chapter_fts
-      )
-      INSERT INTO chapter_fts(book_id,ordinal,paragraph,body)
-      SELECT s.book_id,s.ordinal,j.key,j.value FROM spine_items s JOIN local_books b ON b.id=s.book_id
-        LEFT JOIN indexed i ON i.book_id=s.book_id AND i.ordinal=s.ordinal
-        JOIN json_each(CASE WHEN json_valid(s.paragraphs_json) THEN s.paragraphs_json ELSE '[]' END) j
-      WHERE s.kind='chapter' AND j.type='text' AND typeof(j.key)='integer' AND i.book_id IS NULL
+    ps_db::content::register(&tx)?;
+    let items=tx.prepare("SELECT s.id,s.book_id,s.ordinal FROM spine_items s JOIN local_books b ON b.id=s.book_id
+      WHERE s.kind='chapter' AND NOT EXISTS(SELECT 1 FROM fts_map WHERE spine_id=s.id)
         AND b.availability='ready' AND b.status!='taken_down'
         AND (b.source_kind IN ('local','personal_cloud') OR (b.source_kind='reading_book' AND b.enrolled=1 AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id)))
-        AND NOT EXISTS(SELECT 1 FROM quarantine q WHERE q.book_id=b.id);")?;
+        AND NOT EXISTS(SELECT 1 FROM quarantine q WHERE q.book_id=b.id)")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,usize>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, book, ordinal) in items {
+        let ch = ps_db::content::read_chapter_content(&tx, &id)?;
+        ps_db::index_chapter_fresh(&tx, &book, ordinal, &ch.paragraphs)?;
+        if !ch.paragraphs.is_empty() {
+            ps_db::content::write_chapter_content(&tx, &id, &ch.paragraphs, ch.html.as_deref())?;
+        }
+    }
     if scope == "device" {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS client_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
            INSERT OR IGNORE INTO client_settings(key,value)

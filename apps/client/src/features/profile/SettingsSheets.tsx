@@ -8,6 +8,9 @@ import {
   sampleSentence,
 } from "../../lib/local-fonts";
 import { ConfirmDialog, useConfirmIntent } from "../../components/ConfirmDialog";
+import { StorageManagerPanel } from "./StorageManagerPanel";
+import { TranslationSettingsPanel } from "./TranslationSettingsPanel";
+import { DictionaryManagerPanel } from "./DictionaryManagerPanel";
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EmptyPlate, Icon, MoonWindowAvatar, Stamp, WarmDrawer } from "@/components/primitives";
@@ -355,10 +358,18 @@ function About({
       },
     );
   }
+  const lastSuccess = updatePrefs?.lastSuccessAtMs
+    ? formatTime(new Date(updatePrefs.lastSuccessAtMs).toISOString())
+    : null;
+  const lastError = updatePrefs?.lastErrorCode;
   return (
     <div className="profile-stack">
       <div className="profile-version">
         <h3 className="ps-display-title text-[19px]">{currentVersion(updateInfo)}</h3>
+        <p className="profile-hint m-0 ps-tabular">
+          {lastSuccess ? `上次检查：${lastSuccess}` : "尚未成功检查更新"}
+          {lastError ? " · 上次检查未能连通服务器" : ""}
+        </p>
         {onCheckUpdate && (
           <button
             className="profile-button"
@@ -708,166 +719,20 @@ function totalUsage(storage: Dashboard["storage"]) {
       storage.ftsIndexBytes
   );
 }
-function Storage({
-  storage,
-  watchRoots,
-  onAddWatchRoot,
-  onRemoveWatchRoot,
-  onClearCache,
-}: Pick<
-  Dashboard,
-  "storage" | "watchRoots" | "onAddWatchRoot" | "onRemoveWatchRoot" | "onClearCache"
->) {
-  const { run, status, busy } = useProfileAction();
-  const groups = [
-    [
-      "书籍与个人数据（绝不自动删）",
-      [
-        ["本地电子书", storage.localBooksBytes],
-        ["共读离线正文", storage.coReadingCacheBytes],
-        ["笔记与数据库", storage.notesAndDbBytes],
-        ["导入的字体", storage.importedFontsBytes],
-      ],
-    ],
-    [
-      "可清理缓存",
-      [
-        ["封面缩略图", storage.coverThumbnailsBytes],
-        ["社区与共读列表", storage.netCacheBytes],
-        ["临时文件与分享缓存", storage.tempFilesBytes],
-        ["旧安装包", storage.oldInstallersBytes],
-      ],
-    ],
-    [
-      "其他",
-      [
-        ["未完成下载", storage.incompleteTransfersBytes],
-        ["全文索引", storage.ftsIndexBytes],
-      ],
-    ],
-  ] as const;
-  function clean(transfers: boolean) {
-    void run(
-      "正在清理…",
-      (usage) => ({
-        state: "success",
-        message:
-          usage.freedBytes == null
-            ? "清理完成，书籍和笔记均已保留。"
-            : "已释放 " + formatBytes(usage.freedBytes) + "，书籍和笔记均已保留。",
-      }),
-      "清理失败，请重试。",
-      () => onClearCache(transfers),
-    );
-  }
-  return (
-    <div className="profile-stack">
-      <div className="ps-storage-summary">
-        <div>
-          <p className="profile-hint">总磁盘占用</p>
-          <strong>{formatBytes(totalUsage(storage))}</strong>
-        </div>
-        <div>
-          <p className="profile-hint">可安全清理</p>
-          <strong>
-            {storage.safeCleanableBytes == null
-              ? "未统计"
-              : formatBytes(storage.safeCleanableBytes)}
-          </strong>
-        </div>
-        <button
-          className="profile-button"
-          data-tone="accent"
-          disabled={busy || storage.safeCleanableBytes === 0}
-          onClick={() => clean(false)}
-        >
-          清理缓存
-        </button>
-      </div>
-      {status}
-      {groups.map(([title, items]) => (
-        <SettingsGroup key={title} title={title}>
-          <dl>
-            {items.map(([label, bytes]) => (
-              <div
-                className="flex min-h-12 items-center justify-between gap-2 border-t border-[var(--border-hair)] py-1.5 first:border-t-0"
-                key={label}
-              >
-                <dt>{label}</dt>
-                <dd className="tabular-nums">{bytes == null ? "未统计" : formatBytes(bytes)}</dd>
-              </div>
-            ))}
-          </dl>
-          {title === "其他" && (
-            <>
-              <p className="profile-hint">
-                仅清理至少 7 天未更新的下载。同步期间保留断点。此操作也会清理可安全清理的缓存。
-              </p>
-              <button
-                className="profile-link min-h-[44px]"
-                disabled={busy || !storage.incompleteTransfersBytes}
-                onClick={() => clean(true)}
-              >
-                清理过期的未完成下载
-              </button>
-            </>
-          )}
-        </SettingsGroup>
-      ))}
-      {nativePlatform() === "desktop" && (
-        <>
-          <div className="flex items-center justify-between gap-3">
-            <h3 className="ps-display-title">监听文件夹</h3>
-            <button
-              className="profile-link ps-tap-44 min-h-[44px] min-w-[44px]"
-              disabled={busy}
-              aria-busy={busy}
-              onClick={() =>
-                void run("正在选择文件夹…", "", "无法添加文件夹，请检查访问权限。", onAddWatchRoot)
-              }
-            >
-              添加文件夹
-            </button>
-          </div>
-          <p className="profile-hint mt-2">
-            会递归扫描全部子文件夹中的支持电子书格式，自动跳过隐藏文件和非书籍文件。停止监听只会停止自动扫描，不会删除已导入的书籍或磁盘文件。
-          </p>
-          {!watchRoots.length && (
-            <p className="profile-hint">在电脑上添加书库文件夹后，PowlShaw 会自动发现新书。</p>
-          )}
-          <div className="border-y border-[var(--border-hair)]">
-            {watchRoots.map((root) => (
-              <div
-                key={root.id}
-                className="border-t border-[var(--border-hair)] py-3 first:border-t-0"
-              >
-                <p>{root.path}</p>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="profile-hint">
-                    {root.bookCount} 本
-                    {root.lastScannedAt && " · " + formatTime(root.lastScannedAt)}
-                  </span>
-                  <button
-                    className="profile-link ps-tap-44 min-h-[44px] min-w-[44px]"
-                    disabled={busy}
-                    aria-busy={busy}
-                    aria-label={"停止监听 " + root.path}
-                    onClick={() =>
-                      void run("正在移除…", "已停止监听文件夹", "移除失败，请重试。", () =>
-                        onRemoveWatchRoot(root.id),
-                      )
-                    }
-                  >
-                    停止监听
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  );
+function Storage(
+  props: Pick<
+    Dashboard,
+    | "storage"
+    | "books"
+    | "watchRoots"
+    | "onAddWatchRoot"
+    | "onRemoveWatchRoot"
+    | "onClearCache"
+    | "onRefreshStorage"
+    | "onNotify"
+  >,
+) {
+  return <StorageManagerPanel {...props} />;
 }
 
 function Privacy({ appLock, onSaveAppLock }: Pick<Dashboard, "appLock" | "onSaveAppLock">) {
@@ -1673,6 +1538,20 @@ function SettingsIndex({
   const used = totalUsage(storage);
   return (
     <div className="profile-stack">
+      <SettingsGroup title="阅读工具">
+        <ProfileRow
+          title={titles.translation}
+          hint="配置 OpenAI 兼容或 DeepL 接口，支持双语与仅看译文"
+          icon="globe"
+          onClick={() => onOpen("translation")}
+        />
+        <ProfileRow
+          title={titles.dictionaries}
+          hint="导入 StarDict、MDict 与词表进行离线查词"
+          icon="book-open"
+          onClick={() => onOpen("dictionaries")}
+        />
+      </SettingsGroup>
       <SettingsGroup title="备份与存储">
         <ProfileRow
           title={titles.backup}
@@ -1742,7 +1621,9 @@ export function SettingsSheets({
     page === "restore" ||
     page === "storage" ||
     page === "privacy" ||
-    page === "about";
+    page === "about" ||
+    page === "translation" ||
+    page === "dictionaries";
   const goBack = isSubpage ? () => onOpen("settings") : onClose;
   useBackHandler(true, goBack);
 
@@ -1781,6 +1662,8 @@ export function SettingsSheets({
         />
       )}
       {page === "fonts" && <FontManager {...props} />}
+      {page === "translation" && <TranslationSettingsPanel onNotify={props.onNotify} />}
+      {page === "dictionaries" && <DictionaryManagerPanel onNotify={props.onNotify} />}
     </WarmDrawer>
   );
 }

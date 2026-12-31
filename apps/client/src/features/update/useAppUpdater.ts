@@ -7,6 +7,11 @@ export const DEFAULT_UPDATE_PREFS: AppUpdatePrefs = {
   autoUpdateEnabled: false,
   checkIntervalHours: 6,
   lastCheckedAtMs: 0,
+  lastAttemptAtMs: 0,
+  lastSuccessAtMs: 0,
+  consecutiveFailures: 0,
+  lastErrorCode: null,
+  nextRetryAtMs: 0,
   ignoredVersion: null,
   lastDownloadedVersion: null,
   lastDownloadedFileName: null,
@@ -15,6 +20,8 @@ export const DEFAULT_UPDATE_PREFS: AppUpdatePrefs = {
 };
 
 const STORAGE_KEY = "ps_v3_app_update_prefs";
+// Backoff ladder after network/origin failures: 5 min -> 30 min -> 2 hours.
+const RETRY_BACKOFF_MS = [5 * 60_000, 30 * 60_000, 2 * 3_600_000] as const;
 
 interface Transfer {
   version: string;
@@ -26,17 +33,41 @@ export interface AppUpdaterOptions {
   onNotify: (message: string) => void;
   onOpenExternalUrl: (url: string) => void | Promise<void>;
   enabled?: boolean;
+  /** True while the user is actively reading a book so automatic updates defer full modals. */
+  readingActive?: boolean;
+}
+
+function nextBackoffMs(failures: number): number {
+  const index = Math.min(Math.max(0, failures - 1), RETRY_BACKOFF_MS.length - 1);
+  return RETRY_BACKOFF_MS[index]!;
+}
+
+export function isAutoCheckDue(prefs: AppUpdatePrefs, now = Date.now()): boolean {
+  if (!prefs.autoCheckOnLaunch) return false;
+  const retryAt = prefs.nextRetryAtMs ?? 0;
+  if (retryAt > 0 && now < retryAt) return false;
+  const lastSuccess =
+    (prefs.lastSuccessAtMs ?? 0) > 0 ? prefs.lastSuccessAtMs! : (prefs.lastCheckedAtMs ?? 0);
+  if (lastSuccess <= 0) return true;
+  const hours =
+    prefs.checkIntervalHours > 0
+      ? prefs.checkIntervalHours
+      : DEFAULT_UPDATE_PREFS.checkIntervalHours;
+  const elapsed = now - lastSuccess;
+  return elapsed < 0 || elapsed >= hours * 3_600_000;
 }
 
 async function loadPrefs(port: ClientPort): Promise<AppUpdatePrefs> {
   try {
-    if (port.getAppUpdatePrefs) return await port.getAppUpdatePrefs();
+    if (port.getAppUpdatePrefs) {
+      const loaded = await port.getAppUpdatePrefs();
+      return { ...DEFAULT_UPDATE_PREFS, ...loaded };
+    }
   } catch {
     // The browser can still remember the reader's choices.
   }
   try {
     const saved: Partial<AppUpdatePrefs> = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
-    // Browser storage cannot establish that a local package was verified.
     return {
       ...DEFAULT_UPDATE_PREFS,
       autoCheckOnLaunch: saved.autoCheckOnLaunch !== false,
@@ -46,6 +77,11 @@ async function loadPrefs(port: ClientPort): Promise<AppUpdatePrefs> {
           ? saved.checkIntervalHours
           : DEFAULT_UPDATE_PREFS.checkIntervalHours,
       lastCheckedAtMs: Number(saved.lastCheckedAtMs) || 0,
+      lastAttemptAtMs: Number(saved.lastAttemptAtMs) || 0,
+      lastSuccessAtMs: Number(saved.lastSuccessAtMs) || 0,
+      consecutiveFailures: Number(saved.consecutiveFailures) || 0,
+      lastErrorCode: typeof saved.lastErrorCode === "string" ? saved.lastErrorCode : null,
+      nextRetryAtMs: Number(saved.nextRetryAtMs) || 0,
       ignoredVersion: typeof saved.ignoredVersion === "string" ? saved.ignoredVersion : null,
     };
   } catch {
@@ -80,10 +116,12 @@ export function useAppUpdater({
   onNotify,
   onOpenExternalUrl,
   enabled = true,
+  readingActive = false,
 }: AppUpdaterOptions) {
   const [info, setInfo] = useState<AppUpdateInfo | null>(null);
   const [prefs, setPrefs] = useState(DEFAULT_UPDATE_PREFS);
   const [modalOpen, setModalOpen] = useState(false);
+  const [deferredModal, setDeferredModal] = useState(false);
   const [checking, setChecking] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<AppUpdateDownloadProgress | null>(null);
   const [installNeedsPermission, setInstallNeedsPermission] = useState(false);
@@ -91,12 +129,22 @@ export function useAppUpdater({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const currentPrefs = useRef(prefs);
+  const readingActiveRef = useRef(readingActive);
   const loading = useRef<Promise<void> | null>(null);
   const saving = useRef(Promise.resolve());
   const checkActive = useRef(false);
   const installActive = useRef(false);
   const transfer = useRef<Transfer | null>(null);
   const remindedVersion = useRef<string | null>(null);
+
+  useEffect(() => {
+    readingActiveRef.current = readingActive;
+    // Once the reader exits the book, surface a deferred update prompt gently.
+    if (!readingActive && deferredModal && info?.hasUpdate) {
+      setDeferredModal(false);
+      setModalOpen(true);
+    }
+  }, [deferredModal, info?.hasUpdate, readingActive]);
 
   useEffect(() => {
     const pending = loadPrefs(port).then((value) => {
@@ -113,7 +161,6 @@ export function useAppUpdater({
       } else if (progress.phase === "downloading" || progress.phase === "verifying") {
         setDownloadProgress(progress);
       }
-      // Only the completed download command can confirm the file and its digest.
     });
     return () => {
       unsubscribe?.();
@@ -128,7 +175,6 @@ export function useAppUpdater({
     const next = { ...currentPrefs.current, ...patch };
     currentPrefs.current = next;
     setPrefs(next);
-    // Serialize writes so rapid switches and a completed download cannot undo each other.
     saving.current = saving.current.then(async () => {
       try {
         if (port.saveAppUpdatePrefs) {
@@ -223,7 +269,6 @@ export function useAppUpdater({
         onNotify("更新已下载，可安装新版本");
       }
     } catch {
-      // The native command may reject before the cancellation response arrives.
       if (job.cancellation && (await job.cancellation)) return;
       if (transfer.current !== job) return;
       setDownloadFallback(true);
@@ -284,6 +329,16 @@ export function useAppUpdater({
     await openLink(info.downloadUrl ?? info.releaseUrl);
   }
 
+  async function recordFailure(now: number, code: string) {
+    const failures = (currentPrefs.current.consecutiveFailures ?? 0) + 1;
+    await updatePrefs({
+      lastAttemptAtMs: now,
+      consecutiveFailures: failures,
+      lastErrorCode: code,
+      nextRetryAtMs: now + nextBackoffMs(failures),
+    });
+  }
+
   async function checkForUpdate(manual: boolean): Promise<AppUpdateInfo | null> {
     const pending = loading.current;
     await pending;
@@ -293,13 +348,7 @@ export function useAppUpdater({
     const options = currentPrefs.current;
     const now = Date.now();
     if (!manual) {
-      if (!enabled || !options.autoCheckOnLaunch) return null;
-      const elapsed = now - options.lastCheckedAtMs;
-      const hours =
-        options.checkIntervalHours > 0
-          ? options.checkIntervalHours
-          : DEFAULT_UPDATE_PREFS.checkIntervalHours;
-      if (options.lastCheckedAtMs > 0 && elapsed >= 0 && elapsed < hours * 3_600_000) return null;
+      if (!enabled || !isAutoCheckDue(options, now)) return null;
     }
     if (transfer.current) {
       if (manual) setModalOpen(true);
@@ -308,20 +357,45 @@ export function useAppUpdater({
     checkActive.current = true;
     setChecking(true);
     setErrorMessage(null);
-    void updatePrefs({ lastCheckedAtMs: now });
+    // Never advance lastCheckedAtMs before a confirmed response so failed checks use backoff instead of 6h cooldown.
     try {
       const release = await port.checkForAppUpdate(manual);
       if (pending !== loading.current) return null;
       if (release.status === "unavailable") {
-        if (manual) report("未能获取版本信息，请稍后重试");
+        await recordFailure(now, release.errorCode ?? "version_unavailable");
+        if (manual) report("未能获取版本信息，请检查网络后重试");
         return release;
       }
+      const hadFailure =
+        (currentPrefs.current.consecutiveFailures ?? 0) > 0 ||
+        Boolean(currentPrefs.current.lastErrorCode) ||
+        (currentPrefs.current.nextRetryAtMs ?? 0) > 0;
+      const successPatch: Partial<AppUpdatePrefs> = hadFailure
+        ? {
+            lastCheckedAtMs: now,
+            lastAttemptAtMs: now,
+            lastSuccessAtMs: now,
+            consecutiveFailures: 0,
+            lastErrorCode: null,
+            nextRetryAtMs: 0,
+          }
+        : { lastCheckedAtMs: now };
+      currentPrefs.current = {
+        ...currentPrefs.current,
+        lastAttemptAtMs: now,
+        lastSuccessAtMs: now,
+        consecutiveFailures: 0,
+        lastErrorCode: null,
+        nextRetryAtMs: 0,
+      };
+      await updatePrefs(successPatch);
       setInfo(release);
       setDownloadProgress(null);
       setInstallNeedsPermission(false);
       setDownloadFallback(false);
       if (!release.hasUpdate) {
         setModalOpen(false);
+        setDeferredModal(false);
         if (manual) onNotify("已是最新版本");
         return release;
       }
@@ -331,14 +405,23 @@ export function useAppUpdater({
         release.latestVersion === remindedVersion.current;
       if (manual || !dismissed) {
         remindedVersion.current = null;
-        setModalOpen(true);
+        if (!manual && readingActiveRef.current) {
+          setDeferredModal(true);
+          onNotify(`发现新版本 v${release.latestVersion}，退出阅读后可查看更新`);
+        } else {
+          setDeferredModal(false);
+          setModalOpen(true);
+        }
         if (latest.autoUpdateEnabled && port.downloadAppUpdate && downloadInput(release)) {
           void startDownload(release);
         }
       }
       return release;
     } catch {
-      if (manual && pending === loading.current) report("检查更新失败，请稍后重试");
+      if (pending === loading.current) {
+        await recordFailure(now, "network_error");
+        if (manual) report("检查更新失败，请检查网络连接后重试");
+      }
       return null;
     } finally {
       if (pending === loading.current) {
@@ -352,26 +435,74 @@ export function useAppUpdater({
   useEffect(() => {
     check.current = checkForUpdate;
   });
+
+  // Schedule exact retry timer when exponential backoff (5m -> 30m -> 2h) is active.
+  useEffect(() => {
+    if (!enabled || !prefs.autoCheckOnLaunch) return;
+    const retryAt = prefs.nextRetryAtMs ?? 0;
+    if (retryAt <= 0) return;
+    const delay = Math.max(2500, retryAt - Date.now());
+    if (delay > 3 * 3_600_000) return;
+    const retryTimer = window.setTimeout(() => {
+      if (typeof document === "undefined" || !document.hidden) void check.current(false);
+    }, delay);
+    return () => window.clearTimeout(retryTimer);
+  }, [enabled, prefs.autoCheckOnLaunch, prefs.nextRetryAtMs]);
+
   useEffect(() => {
     if (!enabled) return;
-    const timer = window.setTimeout(() => void check.current(false), 2500);
-    return () => window.clearTimeout(timer);
+    const initial = window.setTimeout(() => void check.current(false), 2500);
+    const periodic =
+      typeof window.setInterval === "function"
+        ? window.setInterval(() => {
+            if (typeof document === "undefined" || !document.hidden) void check.current(false);
+          }, 30 * 60_000)
+        : null;
+    const onResume = () => {
+      if (typeof document === "undefined" || !document.hidden) void check.current(false);
+    };
+    const onOnline = () => {
+      if (typeof document === "undefined" || !document.hidden) void check.current(false);
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onResume);
+    }
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("focus", onResume);
+      window.addEventListener("online", onOnline);
+    }
+    return () => {
+      window.clearTimeout(initial);
+      if (periodic !== null && typeof window.clearInterval === "function") {
+        window.clearInterval(periodic);
+      }
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onResume);
+      }
+      if (typeof window.removeEventListener === "function") {
+        window.removeEventListener("focus", onResume);
+        window.removeEventListener("online", onOnline);
+      }
+    };
   }, [enabled, port]);
 
   async function ignoreVersion(version: string): Promise<void> {
     setModalOpen(false);
+    setDeferredModal(false);
     await updatePrefs({ ignoredVersion: version });
   }
 
   function remindLater() {
     remindedVersion.current = info?.latestVersion ?? null;
     setModalOpen(false);
+    setDeferredModal(false);
   }
 
   return {
     info,
     prefs,
     modalOpen,
+    deferredModal,
     setModalOpen,
     checking,
     downloadProgress,

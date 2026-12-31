@@ -31,8 +31,22 @@ import type {
   AppUpdateInstallResult,
   AppUpdatePrefs,
   AppearancePrefs,
+  BookExportDestination,
+  BookExportFormat,
+  BookImageItem,
   BookJourneySummary,
+  BookStorageUsage,
+  DictionaryInfo,
+  DictionaryLookupResponse,
   ExportCoverAsset,
+  JobRef,
+  JobSnapshot,
+  LocationPickTicket,
+  StorageLocationItem,
+  TranslationDeltaEvent,
+  TranslationRequest,
+  TranslationSettings,
+  TranslationTestResult,
   BookRemoveDiskResult,
   BookRemoveMode,
   BookRemoveOptions,
@@ -621,7 +635,79 @@ export interface ClientPort {
   exportNotes(markdown: string): Promise<NotesExportResult>;
   exportNotesMarkdown(markdown: string): Promise<NotesExportResult>;
   getStorageUsage(): Promise<StorageUsageBreakdown>;
-  clearCache(clearIncompleteTransfers?: boolean): Promise<StorageUsageBreakdown>;
+  clearCache(
+    clearIncompleteTransfers?: boolean,
+    categories?: readonly string[],
+  ): Promise<StorageUsageBreakdown>;
+  getStorageLocations?(): Promise<readonly StorageLocationItem[]>;
+  pickStorageLocation?(
+    kind: "data_root" | "books_dir" | "backup_dir",
+  ): Promise<LocationPickTicket | null>;
+  openStorageLocation?(locationId: string): Promise<void>;
+  migrateStorageLocation?(ticketId: string, mode: "move" | "copy"): Promise<JobRef>;
+  compactStorage?(
+    scope?: "all" | "personal" | "account",
+  ): Promise<{ readonly freedBytes?: number; readonly jobId?: string }>;
+  getBookStorageUsage?(bookId: string): Promise<BookStorageUsage>;
+  releaseBookCache?(bookId: string, categories: readonly string[]): Promise<JobRef>;
+  exportBook?(
+    bookId: string,
+    format: BookExportFormat,
+    destination: BookExportDestination,
+  ): Promise<{
+    readonly exported: boolean;
+    readonly filename?: string;
+    readonly path?: string;
+    readonly cancelled?: boolean;
+  }>;
+  listBookImages?(bookId: string): Promise<readonly BookImageItem[]>;
+  saveReaderImage?(
+    bookId: string,
+    imageId: string,
+  ): Promise<{ readonly saved: boolean; readonly filename?: string }>;
+  upgradeEpub?(bookId: string): Promise<{
+    readonly upgraded: boolean;
+    readonly notesCount?: number;
+    readonly glyphsCount?: number;
+  }>;
+  getTranslationSettings?(): Promise<TranslationSettings>;
+  saveTranslationSettings?(
+    settings: TranslationSettings,
+    apiKey?: string,
+    clearKey?: boolean,
+    keyProviderId?: string,
+  ): Promise<TranslationSettings>;
+  testTranslationProvider?(
+    providerId: string,
+    draft?: Record<string, unknown>,
+    apiKey?: string,
+  ): Promise<TranslationTestResult>;
+  startTranslation?(request: TranslationRequest): Promise<JobRef>;
+  clearTranslationCache?(
+    bookId?: string,
+    providerId?: string,
+  ): Promise<{ readonly removed: number }>;
+  onTranslationDelta?(listener: (event: TranslationDeltaEvent) => void): () => void;
+  listDictionaries?(): Promise<readonly DictionaryInfo[]>;
+  importDictionary?(
+    source: "file" | "folder",
+  ): Promise<DictionaryInfo | { readonly imported: number; readonly cancelled?: boolean }>;
+  configureDictionaries?(
+    items: readonly {
+      readonly id: string;
+      readonly enabled: boolean;
+      readonly sortOrder: number;
+    }[],
+  ): Promise<readonly DictionaryInfo[]>;
+  removeDictionary?(dictionaryId: string): Promise<void>;
+  lookupDictionary?(
+    term: string,
+    language?: string,
+    limit?: number,
+  ): Promise<DictionaryLookupResponse>;
+  getJobStatus?(jobId: string): Promise<JobSnapshot | null>;
+  cancelJob?(jobId: string): Promise<boolean>;
+  onJobProgress?(listener: (snapshot: JobSnapshot) => void): () => void;
   exportNotesSnapshot?(snapshot: NotesSnapshot): Promise<NotesSnapshotResult>;
   getAppLockConfig(): Promise<AppLockConfig>;
   saveAppLockConfig(config: AppLockConfig, newPin?: string): Promise<AppLockConfig>;
@@ -648,7 +734,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.7.0";
+const CURRENT_APP_VERSION = "3.8.0";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -2295,22 +2381,54 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
       lsSetStrict("books", books);
 
       const book = books.find((b) => b.id === params.bookId);
-      if (book && params.elapsedSeconds) recordPreviewTime(book, params.elapsedSeconds, now);
-      if (params.elapsedSeconds && params.elapsedSeconds >= 10) {
-        const today = now.slice(0, 10);
-        const days = lsGet<{ date: string; minutes: number; booksRead: string[] }[]>(
-          "stats_days",
-          [],
-        );
+      const intervals = params.intervals ?? [];
+      const totalAddedSec =
+        intervals.length > 0
+          ? intervals.reduce((sum, item) => sum + Math.max(0, item.creditedSeconds), 0)
+          : Math.max(0, params.elapsedSeconds ?? 0);
+      if (book && totalAddedSec > 0) recordPreviewTime(book, totalAddedSec, now);
+      if (totalAddedSec > 0) {
+        const localDate = (ms: number) => {
+          const d = new Date(ms);
+          return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        };
+        const days = lsGet<
+          {
+            date: string;
+            minutes: number;
+            seconds?: number;
+            booksRead: string[];
+            bookSeconds?: Record<string, number>;
+          }[]
+        >("stats_days", []);
         const bookTitle = book?.title ?? "";
-        const existing = days.find((d) => d.date === today);
-        const addMin = Math.max(1, Math.round(params.elapsedSeconds / 60));
-        if (existing) {
-          existing.minutes += addMin;
-          if (bookTitle && !existing.booksRead.includes(bookTitle))
-            existing.booksRead.push(bookTitle);
-        } else {
-          days.push({ date: today, minutes: addMin, booksRead: bookTitle ? [bookTitle] : [] });
+        const slices =
+          intervals.length > 0
+            ? intervals.map((item) => ({ day: item.localDay, sec: item.creditedSeconds }))
+            : [{ day: localDate(Date.now()), sec: totalAddedSec }];
+        for (const slice of slices) {
+          if (slice.sec <= 0) continue;
+          const existing = days.find((d) => d.date === slice.day);
+          if (existing) {
+            const nextSec = (existing.seconds ?? existing.minutes * 60) + slice.sec;
+            existing.seconds = nextSec;
+            existing.minutes = Math.floor(nextSec / 60);
+            if (bookTitle) {
+              if (!existing.booksRead.includes(bookTitle)) existing.booksRead.push(bookTitle);
+              existing.bookSeconds = {
+                ...(existing.bookSeconds ?? {}),
+                [bookTitle]: (existing.bookSeconds?.[bookTitle] ?? 0) + slice.sec,
+              };
+            }
+          } else {
+            days.push({
+              date: slice.day,
+              seconds: slice.sec,
+              minutes: Math.floor(slice.sec / 60),
+              booksRead: bookTitle ? [bookTitle] : [],
+              ...(bookTitle ? { bookSeconds: { [bookTitle]: slice.sec } } : {}),
+            });
+          }
         }
         lsSetStrict("stats_days", days);
       }
@@ -4074,9 +4192,70 @@ function createTauriClientAdapter(): ClientPort {
     exportNotesMarkdown: exportNotes,
     exportLocalBackup,
     getStorageUsage: () => tauriInvoke("storage_get_usage"),
-    clearCache: mutation((clearIncompleteTransfers = false) =>
-      tauriInvoke("storage_clear_cache", { clearIncompleteTransfers }),
+    clearCache: mutation((clearIncompleteTransfers = false, categories) =>
+      tauriInvoke("storage_clear_cache", {
+        clearIncompleteTransfers,
+        ...(categories ? { categories } : {}),
+      }),
     ),
+    getStorageLocations: () => tauriInvoke("storage_get_locations"),
+    pickStorageLocation: (kind) => tauriInvoke("storage_pick_location", { kind }),
+    openStorageLocation: (locationId) => tauriInvoke("storage_open_location", { locationId }),
+    migrateStorageLocation: mutation((ticketId, mode) =>
+      tauriInvoke("storage_migrate", { ticketId, mode }),
+    ),
+    compactStorage: mutation((scope = "all") => tauriInvoke("storage_compact", { scope })),
+    getBookStorageUsage: (bookId) => tauriInvoke("storage_get_book_usage", { bookId }),
+    releaseBookCache: mutation((bookId, categories) =>
+      tauriInvoke("storage_release_book_cache", { bookId, categories }),
+    ),
+    exportBook: (bookId, format, destination) =>
+      tauriInvoke("library_export_book", { bookId, format, destination }),
+    listBookImages: (bookId) => tauriInvoke("reader_get_images", { bookId }),
+    saveReaderImage: (bookId, imageId) => tauriInvoke("reader_save_image", { bookId, imageId }),
+    upgradeEpub: mutation((bookId) => tauriInvoke("reader_upgrade_epub", { bookId })),
+    getTranslationSettings: () => tauriInvoke("translation_get_settings"),
+    saveTranslationSettings: (settings, apiKey, clearKey, keyProviderId) =>
+      tauriInvoke("translation_save_settings", {
+        settings,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+        ...(clearKey !== undefined ? { clearKey } : {}),
+        ...(keyProviderId !== undefined ? { keyProviderId } : {}),
+      }),
+    testTranslationProvider: (providerId, draft, apiKey) =>
+      tauriInvoke("translation_test", {
+        providerId,
+        ...(draft !== undefined ? { draft } : {}),
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      }),
+    startTranslation: (request) => tauriInvoke("translation_start", { request }),
+    clearTranslationCache: (bookId, providerId) =>
+      tauriInvoke("translation_clear_cache", {
+        ...(bookId ? { bookId } : {}),
+        ...(providerId ? { providerId } : {}),
+      }),
+    onTranslationDelta: (listener) =>
+      subscribeProgress(listener, (listen, receive) =>
+        listen<TranslationDeltaEvent>("ps-translation-delta", receive),
+      ),
+    listDictionaries: () => tauriInvoke("dictionary_list"),
+    importDictionary: mutation((source) => tauriInvoke("dictionary_import", { source })),
+    configureDictionaries: (items) => tauriInvoke("dictionary_configure", { items }),
+    removeDictionary: mutation((dictionaryId) =>
+      tauriInvoke("dictionary_remove", { dictionaryId }),
+    ),
+    lookupDictionary: (term, language, limit = 16) =>
+      tauriInvoke("dictionary_lookup", {
+        term,
+        ...(language ? { language } : {}),
+        limit,
+      }),
+    getJobStatus: (jobId) => tauriInvoke("job_get_status", { jobId }),
+    cancelJob: (jobId) => tauriInvoke("job_cancel", { jobId }),
+    onJobProgress: (listener) =>
+      subscribeProgress(listener, (listen, receive) =>
+        listen<JobSnapshot>("ps-job-progress", receive),
+      ),
     exportNotesSnapshot: ({ records, format, fields, public: shared = false }) =>
       tauriInvoke("export_notes_snapshot", { records, format, fields, public: shared }),
     getAppLockConfig: async () =>

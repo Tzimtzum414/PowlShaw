@@ -47,6 +47,11 @@ private struct ShareScope: Decodable {
 private struct BackupRequest: Decodable {
     let path: String
 }
+private struct FileShareRequest: Decodable {
+    let path: String
+    let filename: String?
+    let mimeType: String?
+}
 
 // The sheet retains this reply through its completion handler, never the other way around.
 private final class PngShareReply: NSObject, UIAdaptivePresentationControllerDelegate {
@@ -107,6 +112,7 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
     private var keyboard: CGRect = .null
     private var openingUrl = false
     private var pendingBackup: Invoke?
+    private var pendingExportFilename: String?
     private weak var activeShare: PngShareReply?
     // Clear can arrive on a plugin thread while UIKit is constructing the sheet.
     private let shareLock = NSLock()
@@ -510,17 +516,117 @@ final class SystemChromePlugin: Plugin, UIDocumentPickerDelegate {
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        defer { pendingBackup = nil }
+        let filename = pendingExportFilename
+        defer {
+            pendingBackup = nil
+            pendingExportFilename = nil
+        }
         guard !urls.isEmpty else {
-            pendingBackup?.reject("Backup export failed")
+            pendingBackup?.reject("Export failed")
             return
         }
-        pendingBackup?.resolve()
+        if let filename = filename {
+            pendingBackup?.resolve([
+                "exported": true,
+                "cancelled": false,
+                "filename": filename,
+            ])
+        } else {
+            pendingBackup?.resolve()
+        }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        pendingBackup?.reject("Backup export cancelled")
+        let isDocExport = pendingExportFilename != nil
+        let invoke = pendingBackup
         pendingBackup = nil
+        pendingExportFilename = nil
+        if isDocExport {
+            invoke?.resolve(["exported": false, "cancelled": true])
+        } else {
+            invoke?.reject("Backup export cancelled")
+        }
+    }
+
+    private func stagedShareUrl(_ rawPath: String) throws -> URL? {
+        let source = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
+        let shareRoot = try FileManager.default
+            .url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("share", isDirectory: true)
+        let prefix = shareRoot.path.hasSuffix("/") ? shareRoot.path : shareRoot.path + "/"
+        guard source.path.hasPrefix(prefix) else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDir),
+              !isDir.boolValue,
+              FileManager.default.isReadableFile(atPath: source.path) else {
+            return nil
+        }
+        return source
+    }
+
+    @objc func shareFile(_ invoke: Invoke) throws {
+        let request = try invoke.parseArgs(FileShareRequest.self)
+        guard let source = try stagedShareUrl(request.path) else {
+            invoke.reject("Share file unavailable")
+            return
+        }
+        let filename = request.filename ?? source.lastPathComponent
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, UIApplication.shared.applicationState == .active,
+                  let presenter = self.web?.window?.rootViewController,
+                  !presenter.isBeingDismissed, presenter.presentedViewController == nil,
+                  let sourceView = presenter.viewIfLoaded, sourceView.window != nil else {
+                invoke.reject("Share sheet unavailable")
+                return
+            }
+            let sheet = UIActivityViewController(activityItems: [source], applicationActivities: nil)
+            if let popover = sheet.popoverPresentationController {
+                popover.sourceView = sourceView
+                popover.sourceRect = CGRect(x: sourceView.bounds.midX, y: sourceView.bounds.midY, width: 1, height: 1)
+                popover.permittedArrowDirections = []
+            }
+            sheet.completionWithItemsHandler = { _, completed, _, error in
+                DispatchQueue.main.async {
+                    if let error = error {
+                        invoke.reject(error.localizedDescription)
+                    } else {
+                        invoke.resolve([
+                            "exported": completed,
+                            "cancelled": !completed,
+                            "filename": filename,
+                        ])
+                    }
+                }
+            }
+            presenter.present(sheet, animated: true)
+        }
+    }
+
+    @objc func exportDocument(_ invoke: Invoke) throws {
+        let request = try invoke.parseArgs(FileShareRequest.self)
+        guard let source = try stagedShareUrl(request.path) else {
+            invoke.reject("Export file unavailable")
+            return
+        }
+        DispatchQueue.main.async {
+            guard self.pendingBackup == nil, let presenter = self.web?.window?.rootViewController,
+                  presenter.presentedViewController == nil else {
+                invoke.reject("Document picker unavailable")
+                return
+            }
+            let picker: UIDocumentPickerViewController
+            if #available(iOS 14.0, *) {
+                picker = UIDocumentPickerViewController(forExporting: [source], asCopy: true)
+            } else {
+                picker = UIDocumentPickerViewController(url: source, in: .exportToService)
+            }
+            self.pendingBackup = invoke
+            self.pendingExportFilename = request.filename ?? source.lastPathComponent
+            picker.delegate = self
+            picker.modalPresentationStyle = .fullScreen
+            presenter.present(picker, animated: true)
+        }
     }
 
     @objc func vault(_ invoke: Invoke) throws {

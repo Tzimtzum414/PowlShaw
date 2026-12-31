@@ -16,7 +16,7 @@ fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
             id TEXT PRIMARY KEY, book TEXT NOT NULL, version INTEGER NOT NULL, chars INTEGER NOT NULL
          ) WITHOUT ROWID;
          CREATE TEMP TRIGGER IF NOT EXISTS reader_counts_update
-         AFTER UPDATE OF id,kind,html,paragraphs_json ON main.spine_items
+         AFTER UPDATE OF id,kind,html,paragraphs_json,paragraphs_blob,plain_chars ON main.spine_items
          BEGIN DELETE FROM reader_counts WHERE id=old.id; END;
          CREATE TEMP TRIGGER IF NOT EXISTS reader_counts_insert AFTER INSERT ON main.spine_items
          BEGIN DELETE FROM reader_counts WHERE id=new.id; END;
@@ -30,7 +30,7 @@ fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
     tx.prepare_cached(
         "INSERT INTO temp.reader_counts(id,book,version,chars)
          SELECT id,book_id,?2,CASE WHEN kind='comic_page' THEN 0
-                 WHEN json_valid(paragraphs_json) THEN
+                 WHEN plain_chars IS NOT NULL THEN plain_chars WHEN json_valid(paragraphs_json) THEN
                     (SELECT coalesce(sum(length(value)),0) FROM json_each(paragraphs_json))
                  ELSE length(coalesce(html,'')) END
          FROM spine_items s WHERE book_id=?1

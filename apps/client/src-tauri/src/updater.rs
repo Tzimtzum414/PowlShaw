@@ -93,7 +93,7 @@ fn safe_asset_name(name: &str) -> bool {
         && matches!(ext, "apk" | "ipa" | "exe" | "zip" | "deb")
 }
 
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             !(v4.is_loopback()
@@ -115,7 +115,7 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn public_https(url: &Url) -> bool {
+pub(crate) fn public_https(url: &Url) -> bool {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
@@ -209,18 +209,54 @@ fn resolve_asset(value: &V, origin: &str) -> Option<String> {
     initial_url(&url, origin).map(|_| url)
 }
 
+fn platform_extension(platform: &str) -> Option<&'static str> {
+    match platform {
+        "android" => Some(".apk"),
+        "ios" => Some(".ipa"),
+        "windows" => Some(".exe"),
+        "macos-arm64" | "macos-x64" => Some(".zip"),
+        "linux" => Some(".deb"),
+        _ => None,
+    }
+}
+
+fn matches_asset(url: &Url, version: &str, platform: &str) -> bool {
+    let Some(ext) = platform_extension(platform) else {
+        return false;
+    };
+    if url.query().is_some() {
+        return false;
+    }
+    let path = url.path();
+    path == format!("{DOWNLOAD_ROOT}app-v{version}/{platform}")
+        || (path.starts_with(&format!("{GITHUB_ROOT}{version}/"))
+            && if platform.starts_with("macos-") {
+                path.ends_with(&format!("-{platform}.zip"))
+            } else {
+                path.ends_with(ext)
+            })
+}
+
 pub fn parse_update_info(payload: &V, current: &str, origin: &str) -> V {
     parse_for_platform(payload, current, origin, update_asset_platform())
 }
 
 fn parse_for_platform(p: &V, current: &str, origin: &str, platform: &str) -> V {
     let latest = p["latestVersion"].as_str().unwrap_or_default();
+    let fallback = p["source"] == "fallback";
+    let release_root = "https://github.com/Tzimtzum414/PowlShaw/releases";
+    let trusted_page = p["releaseUrl"].as_str().is_some_and(|url| {
+        url == release_root
+            || url == format!("{release_root}/latest")
+            || url == format!("{release_root}/tag/app-v{latest}")
+            || url == "https://powlshaw.com/app"
+    });
     let versions = version_parts(latest).zip(version_parts(current));
     let asset = &p["platformAssets"][platform];
     let sha = &asset["sha256"];
     let valid = p["unavailable"] != true
         && p["status"] != "unavailable"
-        && matches!(p["source"].as_str(), Some("github" | "atom"))
+        && (matches!(p["source"].as_str(), Some("github" | "atom")) || fallback && trusted_page)
         && versions.is_some()
         && p["tagName"] == format!("app-v{latest}")
         && p["title"].as_str().is_some_and(|s| !s.trim().is_empty())
@@ -233,7 +269,7 @@ fn parse_for_platform(p: &V, current: &str, origin: &str, platform: &str) -> V {
 
     let mut info = json!({
         "status": "unavailable", "currentVersion": current, "latestVersion": "",
-        "hasUpdate": false, "tagName": "", "title": "", "notesSummary": [],
+        "hasUpdate": false, "isFallback": false, "tagName": "", "title": "", "notesSummary": [],
         "publishedAt": null, "downloadUrl": null, "releaseUrl": null,
         "platform": platform, "fileName": null, "byteSize": null, "sha256": null,
         "canInAppDownload": false, "canDirectInstall": matches!(platform, "windows" | "android"),
@@ -242,8 +278,17 @@ fn parse_for_platform(p: &V, current: &str, origin: &str, platform: &str) -> V {
         return info;
     }
 
-    let mut download =
-        resolve_asset(&asset["directUrl"], origin).or_else(|| resolve_asset(&asset["url"], origin));
+    info["isFallback"] = json!(fallback);
+    let extension = platform_extension(platform).unwrap_or_default();
+    let platform_url = |value: &V| {
+        resolve_asset(value, origin).filter(|raw| {
+            let Some(url) = initial_url(raw, origin) else {
+                return false;
+            };
+            matches_asset(&url, latest, platform)
+        })
+    };
+    let mut download = platform_url(&asset["directUrl"]).or_else(|| platform_url(&asset["url"]));
     let mut size = asset["byteSize"].as_u64();
     if let Some((direct, url, bytes)) = match platform {
         "android" => Some((
@@ -255,8 +300,8 @@ fn parse_for_platform(p: &V, current: &str, origin: &str, platform: &str) -> V {
         _ => None,
     } {
         download = download
-            .or_else(|| resolve_asset(&p[direct], origin))
-            .or_else(|| resolve_asset(&p[url], origin));
+            .or_else(|| platform_url(&p[direct]))
+            .or_else(|| platform_url(&p[url]));
         size = size.or_else(|| p[bytes].as_u64());
     }
     let has_update = versions.is_some_and(|(new, old)| new > old);
@@ -274,7 +319,7 @@ fn parse_for_platform(p: &V, current: &str, origin: &str, platform: &str) -> V {
     info["publishedAt"] = json!(p["publishedAt"].as_str());
     let file_name = asset["fileName"]
         .as_str()
-        .filter(|s| safe_asset_name(s))
+        .filter(|s| safe_asset_name(s) && s.ends_with(extension))
         .or_else(|| {
             download
                 .as_deref()?
@@ -285,7 +330,11 @@ fn parse_for_platform(p: &V, current: &str, origin: &str, platform: &str) -> V {
     info["fileName"] = json!(file_name);
     info["byteSize"] = json!(size);
     info["sha256"] = sha.clone();
-    info["canInAppDownload"] = json!(download.is_some() && platform != "ios");
+    info["canInAppDownload"] = json!(
+        download.is_some()
+            && platform != "ios"
+            && size.is_none_or(|bytes| (1..=MAX_BYTES).contains(&bytes))
+    );
     info["downloadUrl"] = json!(download);
     info
 }
@@ -297,6 +346,11 @@ pub struct UpdatePrefs {
     pub auto_update_enabled: bool,
     pub check_interval_hours: u32,
     pub last_checked_at_ms: i64,
+    pub last_attempt_at_ms: i64,
+    pub last_success_at_ms: i64,
+    pub consecutive_failures: u32,
+    pub last_error_code: Option<String>,
+    pub next_retry_at_ms: i64,
     pub ignored_version: Option<String>,
     pub last_downloaded_version: Option<String>,
     pub last_downloaded_file_name: Option<String>,
@@ -311,6 +365,11 @@ impl Default for UpdatePrefs {
             auto_update_enabled: false,
             check_interval_hours: 6,
             last_checked_at_ms: 0,
+            last_attempt_at_ms: 0,
+            last_success_at_ms: 0,
+            consecutive_failures: 0,
+            last_error_code: None,
+            next_retry_at_ms: 0,
             ignored_version: None,
             last_downloaded_version: None,
             last_downloaded_file_name: None,
@@ -347,6 +406,58 @@ impl UpdatePrefs {
         }
         if let Some(ms) = patch["lastCheckedAtMs"].as_i64().filter(|&ms| ms >= 0) {
             self.last_checked_at_ms = ms;
+        }
+        if let Some(ms) = patch["lastAttemptAtMs"]
+            .as_i64()
+            .filter(|&ms| ms >= self.last_attempt_at_ms)
+        {
+            self.last_attempt_at_ms = ms;
+        } else if patch.get("lastAttemptAtMs").is_some() {
+            return;
+        }
+        if let Some(ms) = patch["lastSuccessAtMs"]
+            .as_i64()
+            .filter(|&ms| ms >= self.last_success_at_ms)
+        {
+            self.last_success_at_ms = ms;
+            self.last_attempt_at_ms = self.last_attempt_at_ms.max(ms);
+            if ms == self.last_attempt_at_ms {
+                self.last_checked_at_ms = ms;
+                self.consecutive_failures = 0;
+                self.last_error_code = None;
+                self.next_retry_at_ms = 0;
+            }
+        }
+        if let Some(n) = patch["consecutiveFailures"].as_u64() {
+            self.consecutive_failures = n.min(u32::MAX as u64) as u32;
+        }
+        match patch.get("lastErrorCode") {
+            Some(V::Null) => self.last_error_code = None,
+            Some(V::String(code)) => {
+                self.last_error_code =
+                    Some(crate::safe_api_code(code).unwrap_or_else(|| "update_failed".into()));
+                if patch.get("consecutiveFailures").is_none() {
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+        let minutes = match self.consecutive_failures {
+            0 => 0,
+            1 => 5,
+            2 => 30,
+            _ => 120,
+        };
+        if minutes == 0 {
+            self.next_retry_at_ms = 0;
+        } else if patch.get("lastErrorCode").is_some()
+            || patch.get("consecutiveFailures").is_some()
+            || patch.get("nextRetryAtMs").is_some()
+        {
+            self.next_retry_at_ms = patch["nextRetryAtMs"]
+                .as_i64()
+                .filter(|&ms| ms > self.last_attempt_at_ms)
+                .unwrap_or_else(|| self.last_attempt_at_ms.saturating_add(minutes * 60_000));
         }
         match patch.get("ignoredVersion") {
             Some(V::Null) => self.ignored_version = None,
@@ -558,6 +669,18 @@ impl DownloadInput<'_> {
         initial_url(self.download_url, origin)
             .ok_or_else(|| ApiError("invalid_download_url".into()).into())
     }
+
+    fn platform_url(&self, origin: &str, platform: &str) -> Result<Url> {
+        let url = self.validate(origin)?;
+        ensure!(
+            platform != "ios"
+                && self.byte_size != Some(0)
+                && matches_asset(&url, self.version, platform)
+                && platform_extension(platform).is_some_and(|ext| self.file_name.ends_with(ext)),
+            ApiError("invalid_download_url".into())
+        );
+        Ok(url)
+    }
 }
 
 struct Progress<'a> {
@@ -647,7 +770,9 @@ fn remove_old_installers(dir: &Path, saved: &Path) {
 
 fn download(c: &Client, progress: &mut Progress<'_>) -> Result<V> {
     let origin = remote::get_api_origin(c)?;
-    let url = progress.input.validate(&origin)?;
+    let url = progress
+        .input
+        .platform_url(&origin, update_asset_platform())?;
     let guard = DownloadGuard::begin()?;
     progress.emit("start", None, None);
     let mut prefs = UpdatePrefs::load(&c.personal)?;
@@ -883,7 +1008,7 @@ mod tests {
     #[test]
     fn untrusted_metadata_cannot_offer_an_update() {
         for (key, bad) in [
-            ("source", json!("fallback")),
+            ("source", json!("unknown")),
             ("latestVersion", json!("03.3.0")),
             ("tagName", json!("v3.3.0")),
             ("title", json!("  ")),
@@ -912,6 +1037,63 @@ mod tests {
     }
 
     #[test]
+    fn fallback_requires_official_page_and_matching_asset() {
+        let mut p = release();
+        p["source"] = json!("fallback");
+        p["releaseUrl"] = json!("https://github.com/Tzimtzum414/PowlShaw/releases/latest");
+        let parse = |p: &V| parse_for_platform(p, "3.1.0", ORIGIN, "windows");
+        let v = parse(&p);
+        assert_eq!(v["isFallback"], true);
+        assert_eq!(v["status"], "available");
+        assert_eq!(v["canInAppDownload"], false);
+        assert_eq!(v["releaseUrl"], p["releaseUrl"]);
+        for bad in [
+            GITHUB,
+            "/api/app/download/app-v3.3.0/android",
+            "/api/app/download/app-v3.1.0/windows",
+        ] {
+            p["platformAssets"]["windows"] = json!({"url":bad});
+            assert_eq!(parse(&p)["canInAppDownload"], false);
+        }
+        p["platformAssets"]["windows"] = json!({"url":GITHUB.replace(".apk",".exe")});
+        assert_eq!(parse(&p)["canInAppDownload"], true);
+        p["releaseUrl"] = json!("https://powlshaw.com/");
+        assert_eq!(parse(&p)["status"], "unavailable");
+        p["releaseUrl"] = json!("https://evil.example/app");
+        assert_eq!(parse(&p)["status"], "unavailable");
+    }
+
+    #[test]
+    fn fallback_ios_and_invalid_size_are_notification_only() {
+        let mut payload = release();
+        payload["source"] = json!("fallback");
+        payload["platformAssets"]["ios"] = json!({"url":GITHUB.replace(".apk",".ipa")});
+        payload["platformAssets"]["windows"] =
+            json!({"url":GITHUB.replace(".apk",".exe"),"byteSize":0});
+        for platform in ["ios", "windows"] {
+            let info = parse_for_platform(&payload, "3.2.0", ORIGIN, platform);
+            assert_eq!(info["status"], "available");
+            assert_eq!(info["isFallback"], true);
+            assert_eq!(info["canInAppDownload"], false);
+        }
+    }
+
+    #[test]
+    fn only_success_starts_cooldown() {
+        let mut prefs = UpdatePrefs::default();
+        for (at, min) in [(1, 5), (2, 30), (3, 120), (4, 120)] {
+            prefs.merge(&json!({"lastAttemptAtMs":at,"lastErrorCode":"network_error"}));
+            assert_eq!(prefs.next_retry_at_ms, at + min * 60_000);
+            assert_eq!(prefs.last_success_at_ms, 0);
+        }
+        prefs.merge(&json!({"lastAttemptAtMs":5,"lastSuccessAtMs":5}));
+        assert_eq!(prefs.last_success_at_ms, 5);
+        assert_eq!(prefs.consecutive_failures, 0);
+        assert_eq!(prefs.next_retry_at_ms, 0);
+        assert!(prefs.last_error_code.is_none());
+    }
+
+    #[test]
     fn initial_download_is_pinned_to_api_or_repository() {
         assert!(initial_url(GITHUB, ORIGIN).is_some());
         assert!(
@@ -934,6 +1116,29 @@ mod tests {
             assert!(initial_url(bad, ORIGIN).is_none());
         }
         assert!(initial_url("https://127.0.0.1/api/app/download/a", "https://127.0.0.1").is_none());
+    }
+
+    #[test]
+    fn download_revalidates_platform_version_and_architecture() -> Result<()> {
+        let mut input = DownloadInput {
+            version: "3.3.0",
+            download_url: GITHUB,
+            file_name: "app.apk",
+            sha256: None,
+            byte_size: None,
+        };
+        input.platform_url(ORIGIN, "android")?;
+        assert!(input.platform_url(ORIGIN, "windows").is_err());
+        assert!(input.platform_url(ORIGIN, "ios").is_err());
+        input.version = "3.4.0";
+        assert!(input.platform_url(ORIGIN, "android").is_err());
+        input.version = "3.3.0";
+        input.file_name = "app-macos-x64.zip";
+        let mac = GITHUB.replace("app.apk", input.file_name);
+        input.download_url = &mac;
+        input.platform_url(ORIGIN, "macos-x64")?;
+        assert!(input.platform_url(ORIGIN, "macos-arm64").is_err());
+        Ok(())
     }
 
     #[test]

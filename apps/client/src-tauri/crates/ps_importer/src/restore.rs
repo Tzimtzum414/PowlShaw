@@ -14,9 +14,9 @@ pub(super) struct PriorMark {
 pub(super) fn before_rebuild(db: &Connection, book: &str) -> Result<Vec<PriorMark>> {
     let mut st = db.prepare(
         "SELECT m.id,m.locator_json,m.quote,
-            CASE WHEN json_valid(s.paragraphs_json) AND json_type(m.locator_json,'$.paragraphIndex')='integer'
+            CASE WHEN json_valid(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob))) AND json_type(m.locator_json,'$.paragraphIndex')='integer'
                  AND json_extract(m.locator_json,'$.paragraphIndex')>=0
-            THEN json_extract(s.paragraphs_json,'$['||json_extract(m.locator_json,'$.paragraphIndex')||']') END
+            THEN json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||json_extract(m.locator_json,'$.paragraphIndex')||']') END
          FROM marks m LEFT JOIN spine_items s ON s.book_id=m.book_id AND s.ordinal=
               CASE WHEN json_valid(m.locator_json) THEN json_extract(m.locator_json,'$.chapterIndex') END
          WHERE m.book_id=? AND m.anchor_state='anchored' AND m.owned=1
@@ -131,9 +131,9 @@ pub(super) fn reanchor(db: &Connection, book: &str, prior: Vec<PriorMark>) -> Re
     for ((key, index), marks) in groups {
         let chapter: Option<(i64, String, String)> = db
             .query_row(
-                "SELECT ordinal,coalesce(stable_chapter_key,href),paragraphs_json FROM spine_items
+                "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items
              WHERE book_id=?1 AND ordinal=?2 AND (?3='' OR coalesce(stable_chapter_key,href)=?3)
-             AND paragraphs_json IS NOT NULL",
+             AND coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) IS NOT NULL",
                 params![book, index, key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

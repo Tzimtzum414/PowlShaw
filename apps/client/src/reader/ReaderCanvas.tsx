@@ -21,7 +21,14 @@ import {
 } from "react";
 import type { ReadingFontPreset } from "@/lib/v3-tokens";
 import { Icon } from "@/components/primitives";
-import type { ReaderChapter, ReaderParagraph, ReaderHighlightMark } from "@/ports/types";
+import type {
+  InlineImageSlot,
+  ReaderChapter,
+  ReaderParagraph,
+  ReaderHighlightMark,
+  TranslationDisplayMode,
+} from "@/ports/types";
+import type { ParagraphTranslationState } from "./useBookTranslation";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import {
   useRunningNotice,
@@ -97,7 +104,95 @@ type CanvasProps = {
   resumeCue?: boolean;
   onJumpFootnote?: ((chapter: number, paragraph: number) => void) | undefined;
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
+  translationMode?: TranslationDisplayMode;
+  translationVersion?: number;
+  translations?: ReadonlyMap<number, ParagraphTranslationState>;
+  onRetryTranslation?: ((paragraphIndex: number) => void) | undefined;
+  onVisibleParagraph?: ((paragraphIndex: number) => void) | undefined;
+  bookmarked?: boolean;
+  onToggleBookmark?: (() => void) | undefined;
+  readingCharsPerMinute?: number;
 };
+
+function renderInlineSlot(slot: InlineImageSlot, smartGlyph: boolean) {
+  if (slot.kind === "glyph") {
+    if (smartGlyph && slot.maskUrl) {
+      return (
+        <span
+          key={`slot-${slot.occurrence}`}
+          data-ps-skip="true"
+          role="img"
+          aria-label={slot.alt || "生僻字"}
+          className="reader-inline-glyph reader-inline-glyph--masked"
+          style={{ "--ps-glyph-mask": `url("${slot.maskUrl}")` } as CSSProperties}
+        />
+      );
+    }
+    return (
+      <img
+        key={`slot-${slot.occurrence}`}
+        data-ps-skip="true"
+        draggable={false}
+        src={slot.url}
+        alt={slot.alt || "生僻字"}
+        className={`reader-inline-glyph reader-inline-glyph--img${smartGlyph ? " reader-inline-glyph--blend" : ""}`}
+      />
+    );
+  }
+  if (slot.kind === "formula") {
+    return (
+      <img
+        key={`slot-${slot.occurrence}`}
+        data-ps-skip="true"
+        draggable={false}
+        src={slot.url}
+        alt={slot.alt || "公式"}
+        className={`reader-inline-formula${smartGlyph ? " reader-inline-formula--blend" : ""}`}
+      />
+    );
+  }
+  return (
+    <img
+      key={`slot-${slot.occurrence}`}
+      data-ps-skip="true"
+      draggable={false}
+      src={slot.url}
+      alt={slot.alt || ""}
+      className="reader-inline-image"
+    />
+  );
+}
+
+function injectInlineImages(
+  start: number,
+  end: number,
+  textLength: number,
+  sortedSlots: readonly InlineImageSlot[],
+  smartGlyph: boolean,
+  renderRange: (from: number, to: number) => ReactNode,
+): ReactNode {
+  if (!sortedSlots.length) return renderRange(start, end);
+  const isFinalSegment = end === textLength;
+  const nodes: ReactNode[] = [];
+  let cursor = start;
+  let injected = false;
+  for (const slot of sortedSlots) {
+    if (slot.offsetUtf16 < start) continue;
+    if (isFinalSegment ? slot.offsetUtf16 > end : slot.offsetUtf16 >= end) break;
+    injected = true;
+    const at = Math.max(cursor, Math.min(end, slot.offsetUtf16));
+    if (at > cursor) {
+      nodes.push(<Fragment key={`txt-${cursor}-${at}`}>{renderRange(cursor, at)}</Fragment>);
+    }
+    nodes.push(renderInlineSlot(slot, smartGlyph));
+    cursor = at;
+  }
+  if (!injected) return renderRange(start, end);
+  if (cursor < end) {
+    nodes.push(<Fragment key={`txt-${cursor}-${end}`}>{renderRange(cursor, end)}</Fragment>);
+  }
+  return nodes;
+}
 
 /** 注音写在属性里、由样式表显示：正文的文字节点不变，划线和续读的偏移也就不变。 */
 function renderInlineText(
@@ -207,6 +302,10 @@ const Paragraph = memo(function Paragraph({
   onOpenFootnote,
   bubbleCount,
   onDiscuss,
+  smartGlyph,
+  translationMode,
+  translation,
+  onRetryTranslation,
 }: Pick<CanvasProps, "onSelect" | "onImage"> & {
   para: ReaderParagraph;
   publisher: PublisherParagraph | undefined;
@@ -219,12 +318,25 @@ const Paragraph = memo(function Paragraph({
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
   bubbleCount: number;
   onDiscuss: (paragraphs: number[]) => void;
+  smartGlyph: boolean;
+  translationMode: TranslationDisplayMode;
+  translation?: ParagraphTranslationState | undefined;
+  onRetryTranslation?: ((paragraphIndex: number) => void) | undefined;
 }) {
   const [revealed, setRevealed] = useState(false);
   const noteId = useId();
   const anchors = useMemo(() => new Map<string, HTMLElement>(), []);
   const paint = useMarkPaint();
   const slices = useMemo(() => sliceParagraphWithMarks(para.text, marks), [para.text, marks]);
+  const sortedInlineSlots = useMemo(() => {
+    if (!para.inlineImages?.length) return [] as readonly InlineImageSlot[];
+    const maxLen = para.text.length;
+    return para.inlineImages
+      .filter(
+        (s) => Number.isInteger(s.offsetUtf16) && s.offsetUtf16 >= 0 && s.offsetUtf16 <= maxLen,
+      )
+      .sort((a, b) => a.offsetUtf16 - b.offsetUtf16 || a.occurrence - b.occurrence);
+  }, [para.inlineImages, para.text.length]);
   const hidden = para.hasHeimu && !revealed;
   const { segments, fallback } = useMemo(
     () =>
@@ -277,14 +389,22 @@ const Paragraph = memo(function Paragraph({
     : segments.map(({ start, end, notes }) => {
         const note = notes[0];
         const textCue = note && isNoteMarker(note) ? undefined : cue;
-        const parts =
+        const renderTextChunk = (from: number, to: number) =>
           !rich && !textCue && !publisher && slices.length === 1
-            ? renderSliceText(start, end, para.text.slice(start, end))
+            ? renderSliceText(from, to, para.text.slice(from, to))
             : renderInlineText(
                 para.text,
-                inlineGroups(start, end, rich, textCue, slices, publisher),
+                inlineGroups(from, to, rich, textCue, slices, publisher),
                 renderSliceText,
               );
+        const parts = injectInlineImages(
+          start,
+          end,
+          para.text.length,
+          sortedInlineSlots,
+          smartGlyph,
+          renderTextChunk,
+        );
         if (!note) return parts;
         anchored.add(note);
         return (
@@ -307,6 +427,13 @@ const Paragraph = memo(function Paragraph({
           </label>
         );
       });
+  const showTranslation =
+    translationMode !== "off" && !hidden && para.text.trim().length > 0 && Boolean(translation);
+  const hideOriginal =
+    translationMode === "translation_only" &&
+    showTranslation &&
+    Boolean(translation?.text) &&
+    !translation?.error;
   return (
     <section
       className="reader-paragraph"
@@ -318,6 +445,7 @@ const Paragraph = memo(function Paragraph({
       data-no-indent={noIndent || undefined}
       data-poetry={noIndent || undefined}
       data-quoted={rich?.quoted || undefined}
+      data-caption={para.isCaption || undefined}
     >
       {image && (
         <button
@@ -330,7 +458,13 @@ const Paragraph = memo(function Paragraph({
             onImage(image, para.imageAlt ?? "");
           }}
         >
-          <img draggable={false} src={image} alt={para.imageAlt ?? ""} />
+          <img
+            draggable={false}
+            src={image}
+            alt={para.imageAlt ?? ""}
+            width={para.imageWidth ?? undefined}
+            height={para.imageHeight ?? undefined}
+          />
         </button>
       )}
       <Line
@@ -342,7 +476,7 @@ const Paragraph = memo(function Paragraph({
         <span
           {...(para.hasHeimu
             ? {
-                className: "ps-heimu",
+                className: hideOriginal ? "ps-heimu reader-orig-hidden" : "ps-heimu",
                 role: "button",
                 tabIndex: 0,
                 "data-revealed": revealed,
@@ -357,10 +491,17 @@ const Paragraph = memo(function Paragraph({
                   }
                 },
               }
-            : {})}
+            : hideOriginal
+              ? { className: "reader-orig-hidden" }
+              : {})}
         >
           <span data-para-index={para.index}>{sourceContent}</span>
         </span>
+        {showTranslation && translation && translationMode === "translation_only" && (
+          <span className="reader-translation-inline" data-ps-skip="true">
+            {translation.text}
+          </span>
+        )}
         {!hidden &&
           [...anchored, ...fallback].map((note) => (
             <InlineNote
@@ -389,6 +530,36 @@ const Paragraph = memo(function Paragraph({
           />
         )}
       </Line>
+      {showTranslation &&
+        translation &&
+        (!hideOriginal || translation.error || !translation.text) && (
+          <div className="reader-translation-block" data-mode={translationMode} data-ps-skip="true">
+            {translation.error ? (
+              <span className="reader-translation-meta">
+                <span>{translation.error}</span>
+                {onRetryTranslation && (
+                  <button
+                    type="button"
+                    data-reader-interactive="true"
+                    className="reader-translation-retry"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onRetryTranslation(para.index);
+                    }}
+                  >
+                    重试
+                  </button>
+                )}
+              </span>
+            ) : translation.text ? (
+              <p className="reader-translation-text">{translation.text}</p>
+            ) : (
+              <span className="reader-translation-meta" role="status">
+                正在翻译…
+              </span>
+            )}
+          </div>
+        )}
     </section>
   );
 });
@@ -568,20 +739,37 @@ function RunningHeader({
     frame,
     display.showHeader && placed && !hudVisible && !obstructed,
   );
+  const chapterCharCount = useMemo(
+    () => chapter.wordCount || chapter.paragraphs.reduce((sum, p) => sum + p.text.trim().length, 0),
+    [chapter.paragraphs, chapter.wordCount],
+  );
+  const remainingMinutes = useMemo(() => {
+    if (!display.showRemainingTime || chapterCharCount <= 0) return null;
+    const remainingFraction = Math.max(0, 1 - fraction);
+    const remainingChars = chapterCharCount * remainingFraction;
+    return Math.max(1, Math.ceil(remainingChars / 320));
+  }, [chapterCharCount, display.showRemainingTime, fraction]);
   return (
     <>
       {placed && display.line.enabled && !hudVisible && (
         <ReaderFilament overallPercent={overallPercent} quiet />
       )}
-      {pages && display.folioMode !== "off" && !showFinis && (
+      {((pages && display.folioMode !== "off") || remainingMinutes !== null) && !showFinis && (
         <div
           className="reader-running reader-folio ps-ui-label ps-tabular"
           aria-hidden={hudVisible || !placed}
         >
-          {formatFolio(
-            display.folioMode,
-            pages,
-            display.folioMode === "chapter" && !paged ? scrolled * 100 : undefined,
+          {remainingMinutes !== null && (
+            <span className="reader-remaining-time">本章约余 {remainingMinutes} 分钟</span>
+          )}
+          {pages && display.folioMode !== "off" && (
+            <span>
+              {formatFolio(
+                display.folioMode,
+                pages,
+                display.folioMode === "chapter" && !paged ? scrolled * 100 : undefined,
+              )}
+            </span>
           )}
         </div>
       )}
@@ -832,6 +1020,13 @@ function ReadyReaderCanvas({
   resumeCue = false,
   onJumpFootnote,
   onOpenFootnote,
+  translationMode,
+  translationVersion = 0,
+  translations,
+  onRetryTranslation,
+  onVisibleParagraph,
+  bookmarked,
+  onToggleBookmark,
 }: CanvasProps & { fontSize: number }) {
   const { prefs, book, chapters } = reader;
   const chapter = useMemo(() => withDisplayParagraphs(sourceChapter), [sourceChapter]);
@@ -944,7 +1139,14 @@ function ReadyReaderCanvas({
       sampleCue: resume.sampleCue,
       dismissCue: resume.dismissCue,
       onPlaced,
-      onSettled: resume.reveal,
+      onVisibleParagraph,
+      onSettled: (snapshot) => {
+        resume.reveal(snapshot);
+        const paraIdx = snapshot.position?.paragraphIndex;
+        if (typeof paraIdx === "number" && paraIdx >= 0) {
+          onVisibleParagraph?.(paraIdx);
+        }
+      },
       typography: JSON.stringify([
         mode,
         standalone && !bubbleCountsByParagraph.size,
@@ -955,6 +1157,8 @@ function ReadyReaderCanvas({
         display.chrome.effective,
         display.showHeader,
         display.folioMode !== "off",
+        translationMode ?? "off",
+        translationVersion,
       ]),
     });
   useReadingFocus(frame, readingFocus, focusFrozen, paged, vertical, chapter);
@@ -985,6 +1189,8 @@ function ReadyReaderCanvas({
       ? first
       : undefined;
   const rich = useMemo(() => richChapter(chapter), [chapter]);
+  const smartGlyph = display.smartGlyph.enabled;
+  const activeTranslationMode = translationMode ?? "off";
   // A progress update should not rebuild every paragraph in a long chapter.
   const paragraphs = useMemo(
     () =>
@@ -1004,6 +1210,10 @@ function ReadyReaderCanvas({
           bubbleCount={bubbleCountsByParagraph.get(para.index) ?? 0}
           onJumpFootnote={onJumpFootnote}
           onOpenFootnote={onOpenFootnote}
+          smartGlyph={smartGlyph}
+          translationMode={activeTranslationMode}
+          translation={translations?.get(para.index)}
+          onRetryTranslation={onRetryTranslation}
         />
       )),
     [
@@ -1020,6 +1230,10 @@ function ReadyReaderCanvas({
       bubbleCountsByParagraph,
       onJumpFootnote,
       onOpenFootnote,
+      smartGlyph,
+      activeTranslationMode,
+      translations,
+      onRetryTranslation,
     ],
   );
 
@@ -1113,6 +1327,21 @@ function ReadyReaderCanvas({
             top: "var(--cue-y, var(--ps-safe-top, 0px))",
           }}
         />
+      )}
+      {placed && bookmarked && !hudVisible && !obstructed && onToggleBookmark && (
+        <button
+          type="button"
+          className="reader-bookmark-ribbon"
+          data-reader-interactive="true"
+          aria-label="已添加书签，点按移除"
+          title="移除当前书签"
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggleBookmark();
+          }}
+        >
+          <span aria-hidden="true" />
+        </button>
       )}
       <RunningHeader
         placed={placed}

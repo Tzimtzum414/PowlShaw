@@ -102,18 +102,6 @@ BEGIN
 END;
 CREATE TABLE IF NOT EXISTS golden_kv(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,revision INTEGER DEFAULT 1,updated_at INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS book_identity ON local_books(stable_identity);
-CREATE VIRTUAL TABLE IF NOT EXISTS chapter_fts USING fts5(book_id UNINDEXED,ordinal UNINDEXED,paragraph UNINDEXED,body,tokenize='trigram');
--- Reissuing an unchanged FTS5 option still rewrites the index configuration.
-INSERT INTO chapter_fts(chapter_fts,rank)
-SELECT 'secure-delete',1
-WHERE NOT EXISTS(SELECT 1 FROM chapter_fts_config WHERE k='secure-delete' AND v=1);
-CREATE TRIGGER IF NOT EXISTS drop_book_index AFTER DELETE ON local_books
-BEGIN
- DELETE FROM chapter_fts WHERE rowid IN
-   (SELECT id FROM chapter_fts_content WHERE c0=OLD.id);
-END;
-PRAGMA user_version=3;
-
 CREATE TABLE IF NOT EXISTS mark_tombstones(id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL) STRICT;
 CREATE TRIGGER IF NOT EXISTS remember_mark_delete AFTER DELETE ON marks
 WHEN OLD.scope_key='device' AND OLD.owned=1

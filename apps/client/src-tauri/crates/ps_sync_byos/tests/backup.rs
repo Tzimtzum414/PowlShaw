@@ -437,6 +437,24 @@ fn resolving_mark_applies_the_complete_selected_version() -> Result<()> {
 }
 
 #[test]
+fn backup_replay_preserves_v4_days_and_legacy_sessions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let src = Partition::open(&root.path().join("source"), "device")?;
+    src.db.execute_batch("INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at) VALUES('b','local','personal-book','Book','TXT',1)")?;
+    src.record_session("old", "b", 1000, 2)?;
+    let intervals = serde_json::json!({"intervals":[{"sessionId":"session","segmentIndex":0,"startedAtMs":57541000,"endedAtMs":57659000,"creditedSeconds":118,"utcOffsetMin":480,"localDay":"1970-01-01","readChars":101}]});
+    ps_db::record_intervals(&src.db, "b", &intervals, "pending")?;
+    let bytes = snapshot(&src)?;
+    let mut dst = Partition::open(&root.path().join("dst"), "device")?;
+    for _ in 0..2 {
+        let report = ps_sync_byos::restore_library_report(&mut dst, bytes.as_slice())?;
+        assert!(report.conflicts.is_empty());
+        assert!(dst.db.query_row("SELECT count(*)=3 AND sum(credited_seconds)=120 AND sum(read_chars)=101 AND count(DISTINCT local_day)=2 FROM reading_sessions",[],|r|r.get::<_,bool>(0))?);
+    }
+    Ok(())
+}
+
+#[test]
 fn personal_backup_round_trips_book_settings_without_account_or_device_tokens() -> Result<()> {
     let root = tempfile::tempdir()?;
     let src = Partition::open(&root.path().join("source"), "device")?;

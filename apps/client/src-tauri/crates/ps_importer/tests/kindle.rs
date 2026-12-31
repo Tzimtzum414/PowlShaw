@@ -182,7 +182,7 @@ fn image_only_kindle_books_reopen_referenced_records_without_exth() -> Result<()
         let keys =
             p.db.prepare(
                 "SELECT href FROM spine_items WHERE book_id=? AND kind='comic_page'
-             AND paragraphs_json='[]' ORDER BY ordinal",
+             AND coalesce(paragraphs_json,ps_inflate(paragraphs_blob))='[]' ORDER BY ordinal",
             )?
             .query_map([&id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -247,7 +247,7 @@ fn kindle_headings_pagebreaks_and_inline_text() -> Result<()> {
     std::fs::write(&path, uncompressed(&[a, b], 65001, false))?;
     let id = import(&mut p, &path, Mode::Link)?;
     let mut query = p.db.prepare(
-        "SELECT title,paragraphs_json FROM spine_items WHERE book_id=? ORDER BY ordinal",
+        "SELECT title,coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=? ORDER BY ordinal",
     )?;
     let mut rows = query.query([&id])?;
     for (title, lines) in [
@@ -275,7 +275,7 @@ fn kindle_long_run_splits_at_unicode_boundaries() -> Result<()> {
     std::fs::write(&path, uncompressed(&[text.as_bytes()], 65001, false))?;
     let book = import(&mut p, &path, Mode::Copy)?;
     let lines =
-        p.db.prepare("SELECT body FROM chapter_fts WHERE book_id=? ORDER BY ordinal")?
+        p.db.prepare("SELECT json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||m.paragraph||']') FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=? ORDER BY ordinal")?
             .query_map([book], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(lines.len(), 2);
@@ -296,7 +296,7 @@ fn short_text_length_keeps_multibyte_content_before_padding() -> Result<()> {
     std::fs::write(&path, bytes)?;
     let book = import(&mut p, &path, Mode::Link)?;
     let lines: String = p.db.query_row(
-        "SELECT paragraphs_json FROM spine_items WHERE book_id=?",
+        "SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) FROM spine_items WHERE book_id=?",
         [&book],
         |r| r.get(0),
     )?;
@@ -320,7 +320,7 @@ fn kindle_legacy_encodings_and_drm() -> Result<()> {
         std::fs::write(&path, uncompressed(&[&bytes], id, false))?;
         let book = import(&mut p, &path, Mode::Copy)?;
         let line: String = p.db.query_row(
-            "SELECT body FROM chapter_fts WHERE book_id=?",
+            "SELECT json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||m.paragraph||']') FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=?",
             [&book],
             |r| r.get(0),
         )?;

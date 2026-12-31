@@ -1,4 +1,6 @@
-import { useReaderDisplay, useReaderIdle, useReadingMinutes } from "./ReaderDisplay";
+import { useReaderDisplay, useReaderIdle } from "./ReaderDisplay";
+import { useBookTranslation } from "./useBookTranslation";
+import { ReaderTranslationSheet } from "./ReaderTranslationSheet";
 import { resolveFontAlias, sampleSentence, useReaderFont } from "../lib/local-fonts";
 import { useReaderChrome, type ReaderChrome, type ReaderChromeController } from "./useReaderChrome";
 import { useLocalChoice } from "@/lib/use-local-choice";
@@ -213,6 +215,8 @@ export interface UnifiedReaderViewProps {
   readonly onRemoveCustomFont?: (id: string) => Promise<void>;
   readonly onReloadWithEncoding?: (encoding: TxtEncoding) => Promise<void>;
   readonly onWithdrawBubble?: (bubbleId: string) => Promise<void>;
+  readonly onOpenTranslationSettings?: () => void;
+  readonly onOpenDictionarySettings?: () => void;
   readonly isDark: boolean;
   readonly interfacePaper?: InterfacePaper;
   readonly isLoggedIn: boolean;
@@ -714,7 +718,6 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     reader.onNotify,
   );
   const display = useReaderDisplay(chrome);
-  const minutes = useReadingMinutes();
   const displayedChapters = useMemo(() => {
     if (chapter === entry) return chapters;
     const result = chapters.slice();
@@ -793,6 +796,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   };
   const typePinned = panel === "typography" && pinType && canPin && !side;
   const modalPanel = !!panel && !typePinned;
+  const [translationSheetOpen, setTranslationSheetOpen] = useState(false);
+  const translation = useBookTranslation(book, chapter, reader.onNotify);
   const temporary = !!(
     pending ||
     modalPanel ||
@@ -800,6 +805,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     selection ||
     menu ||
     footnoteOpen ||
+    translationSheetOpen ||
+    translation.needsCoReadingConfirm ||
     sharing
   );
   const blocked = temporary || (!!side && !pinned);
@@ -858,7 +865,20 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   }, [blocked]);
   useLayoutEffect(() => () => clearBlocking(), []);
 
-  const { commit, checkpoint, flush } = useReadingProgress(controls, ordinal, { viewport });
+  const { commit, checkpoint, liveSeconds, flush } = useReadingProgress(controls, ordinal, {
+    viewport,
+    paused: blocked,
+  });
+  const minutes = useCallback(() => Math.floor(liveSeconds() / 60), [liveSeconds]);
+  const currentPoint = viewport.current?.snapshot();
+  const chapterBookmarked = Boolean(
+    bookmarkAtPosition(
+      reader,
+      chapter.index,
+      currentPoint?.paragraphIndex,
+      currentPoint?.startUtf16,
+    ),
+  );
   const hideHud = useCallback(() => {
     setHud(false);
     setMenu(false);
@@ -1684,6 +1704,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     <div
       ref={surface}
       data-reading-surface="true"
+      data-reading-dark={isDark ? "true" : undefined}
       data-pane-pinned={pinned || typePinned || undefined}
       data-type-pinned={typePinned || undefined}
       className="ps-reader-root fixed inset-0 z-40 overflow-hidden bg-[var(--bg-sheet)] text-[var(--ink-primary)]"
@@ -1761,6 +1782,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             onDiscuss={onDiscuss}
             onNext={() => step(1, false)}
             onTurn={turn}
+            translationMode={translation.mode}
+            translationVersion={translation.translationVersion}
+            translations={translation.translations}
+            onRetryTranslation={translation.retryParagraph}
+            onVisibleParagraph={translation.ensureAroundParagraph}
+            bookmarked={chapterBookmarked}
+            onToggleBookmark={bookmark}
             onFinish={() => {
               commit(ordinal, chapter);
               openFinis();
@@ -1835,6 +1863,11 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           requestShare={(destination, quote) => requestShare(null, destination, quote)}
           openMemo={memo}
           openFinis={openFinis}
+          openTranslation={() => {
+            setHud(false);
+            setTranslationSheetOpen(true);
+          }}
+          translationActive={translation.mode !== "off"}
           leave={leaveFromHud}
           bookmark={bookmark}
           {...returnActions}
@@ -1971,7 +2004,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             {...png}
           />
         ) : panel && typeof panel === "object" && "src" in panel ? (
-          <ImageLightbox {...panel} onClose={closePanel} />
+          <ImageLightbox
+            {...panel}
+            canSave={!book.coReadingTakenDown}
+            onSavePng={reader.onSavePng}
+            onNotify={reader.onNotify}
+            onClose={closePanel}
+          />
         ) : panel ? (
           <ReaderSideDrawers
             editsRef={editsRef}
@@ -1981,12 +2020,35 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             openBubble={openBubble}
             returnActions={returnActions}
             openExcerpt={openExcerpt}
+            onPreviewImage={(src, alt) => openImage(src, alt)}
             close={closePanel}
             jump={jump}
             openMemo={memo}
           />
         ) : null}
       </Suspense>
+      <ReaderTranslationSheet
+        open={translationSheetOpen}
+        mode={translation.mode}
+        targetLang={translation.targetLang}
+        isConfigured={translation.isConfigured}
+        providerName={translation.providerName}
+        isCoReading={book.origin === "coreading"}
+        onModeChange={translation.setMode}
+        onTargetLangChange={translation.setTargetLang}
+        onOpenSettings={reader.onOpenTranslationSettings}
+        onClose={() => setTranslationSheetOpen(false)}
+      />
+      {translation.needsCoReadingConfirm && (
+        <ConfirmDialog<"confirm">
+          title="使用自有接口翻译共读书"
+          message={`开启翻译后，你阅读到的章节段落会分批直接发送至你自行配置的接口${translation.providerName ? `（${translation.providerName}）` : ""}，不经过破晓服务器。确定开启吗？`}
+          cancelLabel="取消"
+          actions={[{ value: "confirm", label: "开启翻译", tone: "default" }]}
+          onChoose={() => translation.confirmCoReadingTranslation()}
+          onDismiss={translation.dismissCoReadingConfirm}
+        />
+      )}
       {shareTicket?.phase === "compose" && reader.onPublishShare && (
         <WarmDrawer
           key={shareTicket.id}

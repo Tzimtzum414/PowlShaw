@@ -90,7 +90,9 @@ export interface ReaderNoteLocation {
 
 export interface ProfileDashboardViewProps {
   readonly openSettingsNonce?: number;
+  readonly openSettingsTarget?: SettingsPage;
   readonly openCloudSyncNonce?: number;
+  readonly onOpenBook?: (book: ShelfBook) => void;
   readonly cloudSyncSection?: import("@/components/layout/BackgroundJobsPill").CloudSyncFocusTarget;
   readonly onCloudSyncOpened?: () => void;
   readonly session: UserSession | null;
@@ -192,7 +194,10 @@ export interface ProfileDashboardViewProps {
   readonly onImportBackup?: (request: LocalBackupRequest) => Promise<LocalBackupImportResult>;
   readonly backupPreviewLocal?: LocalBackupPreview | null;
   readonly restoreReviewed?: boolean;
-  readonly onClearCache: (clearIncompleteTransfers?: boolean) => Promise<StorageUsageBreakdown>;
+  readonly onClearCache: (
+    clearIncompleteTransfers?: boolean,
+    categories?: readonly string[],
+  ) => Promise<StorageUsageBreakdown>;
   readonly onSaveAppLock: (config: AppLockConfig, newPin?: string) => Promise<void>;
   readonly onAddWatchRoot: () => Promise<void>;
   readonly onRemoveWatchRoot: (id: string) => Promise<void>;
@@ -235,6 +240,8 @@ export function settingsTitles() {
   return {
     settings: "设置与系统",
     fonts: "本地阅读字体",
+    translation: "沉浸式翻译接口",
+    dictionaries: "离线词典管理",
     backup: "导出本地备份",
     restore: "从本地备份恢复",
     storage: "存储与缓存",
@@ -344,6 +351,16 @@ function AppearanceCard({
         title={settingsTitles().fonts}
         hint={customFonts?.length ? `已导入 ${customFonts.length} 款字体` : "从本机导入字体"}
         onClick={() => onOpen("fonts")}
+      />
+      <ProfileRow
+        title={settingsTitles().translation}
+        hint="导入 OpenAI 兼容或 DeepL 翻译接口"
+        onClick={() => onOpen("translation")}
+      />
+      <ProfileRow
+        title={settingsTitles().dictionaries}
+        hint="导入 StarDict、MDict 或词表用于离线查词"
+        onClick={() => onOpen("dictionaries")}
       />
     </PaperCard>
   );
@@ -498,9 +515,9 @@ function ProfileSession(props: ProfileDashboardViewProps) {
     const next = props.openSettingsNonce ?? 0;
     if (next > handledSettingsNonce.current) {
       handledSettingsNonce.current = next;
-      setPage("settings");
+      setPage(props.openSettingsTarget ?? "settings");
     }
-  }, [props.openSettingsNonce]);
+  }, [props.openSettingsNonce, props.openSettingsTarget]);
   const [cloudTarget, setCloudTarget] =
     useState<ProfileDashboardViewProps["cloudSyncSection"]>("overview");
   useEffect(() => {
@@ -543,6 +560,7 @@ function ProfileSession(props: ProfileDashboardViewProps) {
         <div className="profile-desk-primary min-w-0">
           <ReadingCalendarCard
             {...{ books, stats, onNotify }}
+            {...(props.onOpenBook ? { onOpenBook: props.onOpenBook } : {})}
             onNotes={() => setPage("notes")}
             savePng={savePng}
           />
