@@ -169,7 +169,7 @@ describe("deployment contracts", () => {
   it("keeps a bounded independent confirming pass for pending tags", async () => {
     const workflow = await format(read(".github/workflows/cache-drain.yml"), { parser: "yaml" });
     for (const part of [
-      'cron: "*/30 * * * *"',
+      'cron: "0 * * * *"',
       "workflow_dispatch:",
       "contents: read",
       "cancel-in-progress: false",

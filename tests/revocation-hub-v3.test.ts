@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Env, HibernatingSocket, HubState } from "../apps/revocation-hub/src/cloudflare-types";
 import worker, { RevocationHub } from "../apps/revocation-hub/src/index";
-import { RevocationHubCore } from "../apps/revocation-hub/src/hub";
+import { RevocationHubCore, SqliteRevisions } from "../apps/revocation-hub/src/hub";
 import {
   signPush,
   signSubscription,
@@ -61,13 +61,17 @@ class Socket {
   close() {}
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 // Keep Cloudflare's tags and SQLite across object re-instantiation. Only the socket
 // transport and 101 response are simulated. All auth, SQL and routing run unchanged.
 function fixture() {
   const db = new DatabaseSync(":memory:");
   const tags = new Map<string, HibernatingSocket[]>();
+  let accepted: HibernatingSocket;
   const state: HubState = {
     storage: {
       sql: {
@@ -78,6 +82,7 @@ function fixture() {
       },
     },
     acceptWebSocket(socket, labels) {
+      accepted = socket;
       if (labels.length > 10) throw new Error("too many tags");
       for (const label of labels) {
         if (!tags.has(label)) tags.set(label, []);
@@ -140,6 +145,9 @@ function fixture() {
     return ((await reply.json()) as { applied: boolean }).applied;
   }
   return {
+    hub,
+    state,
+    accepted: () => accepted,
     call,
     subscribe,
     connect,
@@ -205,7 +213,123 @@ it("persists monotone revisions through hibernation and reconciles only subscrib
   }
 });
 
+it.each([1006, 1005, 1004, 1015, 999, 5000])(
+  "never echoes a synthetic close code %i or logs the reason",
+  async (code) => {
+    const f = fixture();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await f.connect(await signSubscription(ticketKey, grant([event.bookRef])));
+      const peer = f.accepted();
+      vi.spyOn(peer, "close");
+      f.hub.webSocketClose(peer, code, "sensitive reason", false);
+      f.hub.webSocketError(peer);
+      f.hub.webSocketMessage(peer);
+      expect(peer.close).toHaveBeenCalledExactlyOnceWith();
+      expect(warn.mock.calls).toEqual([
+        [
+          {
+            scope: "revocation_hub",
+            handler: "webSocketClose",
+            outcome: "closed",
+            closeCode: code,
+            wasClean: false,
+          },
+        ],
+        [{ scope: "revocation_hub", handler: "webSocketError", outcome: "already_closed" }],
+        [{ scope: "revocation_hub", handler: "webSocketMessage", outcome: "already_closed" }],
+      ]);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it("contains throwing and reentrant close callbacks across all socket handlers", async () => {
+  const f = fixture();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const ticket = await signSubscription(ticketKey, grant([event.bookRef]));
+    for (const code of [1000, 1008, 1011]) {
+      await f.connect(ticket);
+      const socket = f.accepted();
+      const close = vi.spyOn(socket, "close").mockImplementation(() => {
+        f.hub.webSocketClose(socket, 1006, ticket, false);
+        throw Error(body);
+      });
+      if (code === 1008) f.hub.webSocketMessage(socket);
+      else if (code === 1011) f.hub.webSocketError(socket);
+      else f.hub.webSocketClose(socket, code, "done", true);
+      expect(close).toHaveBeenCalledExactlyOnceWith(code, expect.any(String));
+    }
+    expect(warn.mock.calls.filter(([e]) => e.outcome === "close_failed")).toHaveLength(3);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(ticket);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(event.bookRef);
+  } finally {
+    f.close();
+  }
+});
+
+it.each(["serializeAttachment", "replay"])(
+  "finishes upgrade and requests reconnect after %s failure",
+  async (handler) => {
+    const f = fixture();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const batch = handler === "serializeAttachment";
+      const books = batch ? Array.from({ length: 11 }, (_, i) => "ref-" + i) : [event.bookRef];
+      const ticket = await signSubscription(ticketKey, grant(books));
+      const fail = () => {
+        throw Error(ticket + body);
+      };
+      if (batch) vi.spyOn(Socket.prototype, "serializeAttachment").mockImplementationOnce(fail);
+      else vi.spyOn(SqliteRevisions.prototype, "current").mockImplementationOnce(fail);
+      const close = vi.spyOn(Socket.prototype, "close").mockImplementationOnce(fail);
+      await f.connect(ticket);
+      expect(close.mock.calls).toEqual([[1011, "Reconnect to reconcile"]]);
+      expect(warn.mock.calls).toEqual([
+        [
+          {
+            scope: "revocation_hub",
+            handler,
+            outcome: "close_failed",
+            bookBucket: batch ? "11-100" : "1-10",
+          },
+        ],
+      ]);
+      expect(await f.push(event)).toBe(true);
+      expect((await f.connect(ticket)).received[0]?.data).toEqual(event);
+    } finally {
+      f.close();
+    }
+  },
+);
+
+it("keeps subscription failures separate from failed SQLite writes", async () => {
+  const f = fixture();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    vi.spyOn(f.state, "acceptWebSocket").mockImplementationOnce(() => {
+      throw Error(body);
+    });
+    expect(
+      (await f.subscribe(await signSubscription(ticketKey, grant([event.bookRef])))).status,
+    ).toBe(503);
+    expect(warn.mock.calls).toEqual([
+      [{ scope: "revocation_hub", handler: "subscribe", outcome: "failed" }],
+    ]);
+    vi.spyOn(SqliteRevisions.prototype, "advance").mockImplementationOnce(() => {
+      throw Error("write failed");
+    });
+    await expect(f.push(event)).rejects.toThrow("write failed");
+    expect(await f.push(event)).toBe(true);
+  } finally {
+    f.close();
+  }
+});
+
 it("isolates a failed send without interrupting the next peer", () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
   const core = new RevocationHubCore({ advance: () => true, current: () => [event] });
   const peer = new Socket();
   const close = vi.fn();

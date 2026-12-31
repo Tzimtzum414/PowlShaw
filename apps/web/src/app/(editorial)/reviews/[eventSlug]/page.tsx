@@ -95,7 +95,8 @@ async function ReviewEventServerBody({
     getResolvedSiteCopyCached(),
     getOptionalServerActor(),
   ]);
-  const trackSlug = typeof query.track === "string" ? query.track : undefined;
+  const trackSlug =
+    typeof query.track === "string" && query.track.length > 0 ? query.track : undefined;
   const initialWorkSlug = typeof query.work === "string" ? query.work : undefined;
 
   // Two archived fifth-edition friendship works moved to the main edition. Their

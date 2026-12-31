@@ -35,7 +35,7 @@ import {
 
 import { cacheTag, cacheLife } from "next/cache";
 import { getDatabase } from "../db/index.ts";
-import { sanitizeCompiledCss } from "../../lib/server/workskin-sandbox.ts";
+import { sanitizeReadingCss } from "../../lib/server/workskin-sandbox.ts";
 import { loadPublicBadgesForRows, type PublicAccountBadge } from "../auth/public-badges.ts";
 import { loadPenProfileSlugs, withProfileLinks } from "../auth/profile-links.ts";
 import type { LibsqlClient } from "../db/index.ts";
@@ -47,6 +47,7 @@ import {
   audienceCanSee,
   bylineLabel,
   loadPublishedCatalogue,
+  loadPrimaryEvent,
   computeAdjacentNavigation,
   isActiveViewer,
   isoDay,
@@ -55,12 +56,12 @@ import {
   readNumber,
   readString,
   safeBylines,
-  sha256Hex,
   toChapterRow,
   toCommentRow,
   toWorkMarkRow,
   type WorksViewer,
 } from "./adjacent.ts";
+import { publicCommentRef as commentRef } from "./comment-ref.ts";
 
 const TOP_LEVEL_COMMENT_CAP = 100;
 const REPLY_CAP_PER_FLOOR = 50;
@@ -340,10 +341,6 @@ async function loadMarkSummary(
   };
 }
 
-function commentRef(commentId: string): string {
-  return `c-${sha256Hex(`comment:${commentId}`).slice(0, 16)}`;
-}
-
 async function loadCommentThreads(
   client: LibsqlClient,
   work: WorkRow,
@@ -486,7 +483,12 @@ export async function loadWorkReadingView(
   const workDto = toPublicWorkDto(publicWork);
   if (workDto === null) return null;
 
-  const credits = await loadWorkCredits(client, work.id);
+  const [credits, primaryEvent, chapter, compiledScopedCss] = await Promise.all([
+    loadWorkCredits(client, work.id),
+    loadPrimaryEvent(client, work.id),
+    loadToc(client, work, options.chapterSlug, viewer),
+    sanitizeReadingCss(work.compiled_scoped_css, { workId: work.id, workSlug: work.slug }),
+  ]);
   // D77: a signed byline links to the account homepage only when the pen is an
   // explicitly public pen of an active, published account. Otherwise the plain
   // pen name stands — no inferred identity, no dead link.
@@ -506,11 +508,11 @@ export async function loadWorkReadingView(
       : rawBylines;
   const typography = readTypography(work.typography_config_json);
   const rawCustomCssSource = toPublicCustomCssSource(work, bylines);
-  const chapter = await loadToc(client, work, options.chapterSlug, viewer);
   const [backlinks, adjacentNavigation, markSummary, comments] = await Promise.all([
-    computeBacklinks(client, { work, viewerMember: viewer }),
+    computeBacklinks(client, { work, viewerMember: viewer, primaryEvent }),
     computeAdjacentNavigation(client, {
       work,
+      primaryEvent,
       viewerMember: viewer,
       catalogue: options.useSharedCatalogue ? cachedPublishedCatalogue : loadPublishedCatalogue,
     }),
@@ -549,12 +551,7 @@ export async function loadWorkReadingView(
     colorSchemePolicy: work.color_scheme_policy,
     // Legacy rows may still embed authored comments or violate the current CSS
     // policy; revalidate the compiled artifact against this work's identity.
-    compiledScopedCss: work.compiled_scoped_css
-      ? sanitizeCompiledCss(work.compiled_scoped_css, {
-          workId: work.id,
-          workSlug: work.slug,
-        })
-      : "",
+    compiledScopedCss,
     rawCustomCssSource,
     typography,
     bylines,

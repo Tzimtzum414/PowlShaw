@@ -1,9 +1,7 @@
 import type { StudioChapterRecord } from "@/components/studio/draft-document";
 import "server-only";
 
-import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { connection } from "next/server";
 import {
   GRANT_KEYS,
   WORK_SELF_WITHDRAW_WINDOW_MINUTES,
@@ -16,7 +14,7 @@ import {
 } from "@powlshaw/contracts";
 import { eventAllowsIntake } from "@/server/events/lifecycle";
 import { getDatabase } from "@/server/db";
-import { getSessionActor, SESSION_COOKIE, type SessionActor } from "@/server/auth/session";
+import { getRequestActor, type SessionActor } from "@/server/auth/session";
 import { listInviteCodes, type InviteCodeRecord } from "@/server/auth/admin";
 import { listOwnClaims, type OwnPenNameClaim } from "@/server/auth/claims";
 import { parseClaimProofMeta } from "@/server/auth/claims";
@@ -59,12 +57,7 @@ function acceptsSubmissions(row: Row) {
 }
 
 export async function getOptionalServerActor(): Promise<SessionActor | null> {
-  await connection();
-  const cookieStore = await cookies();
-  const token = cookieStore.get(SESSION_COOKIE)?.value ?? null;
-  if (!token) return null;
-  const handle = await getDatabase();
-  return getSessionActor(handle.client, token);
+  return getRequestActor();
 }
 
 export async function requireDeskActor(nextPath = "/desk"): Promise<SessionActor> {

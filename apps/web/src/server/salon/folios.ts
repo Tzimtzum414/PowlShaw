@@ -691,10 +691,10 @@ async function hasAnyVisibleFolio(client: LibsqlClient, isMember: boolean): Prom
   const parts: SqlParts = { clauses: [], args: [] };
   pushVisibility(parts, "w", isMember);
   const result = await client.execute({
-    sql: `SELECT COUNT(*) AS total FROM works w WHERE ${parts.clauses.join(" AND ")}`,
+    sql: `SELECT 1 FROM works w WHERE ${parts.clauses.join(" AND ")} LIMIT 1`,
     args: parts.args,
   });
-  return readCount(rowValue(result.rows[0], "total")) > 0;
+  return result.rows.length > 0;
 }
 
 interface PageRow {
@@ -828,13 +828,16 @@ export async function loadSalonFoliosView(
   limit: number = SALON_FOLIOS_PAGE_LIMIT,
 ): Promise<SalonFoliosViewDto> {
   const isMember = viewer !== null;
-  const [page, motifs, echoes, hasAny] = await Promise.all([
+  const [page, motifs, echoes] = await Promise.all([
     loadPage(client, query, isMember, limit),
     loadMotifs(client, query, isMember),
     loadEchoes(client, isMember),
-    hasAnyVisibleFolio(client, isMember),
   ]);
-  const entries = await projectEntries(client, page.works, isMember);
+  // Even a filtered page uses the same visibility predicate as the existence probe.
+  const [entries, hasAny] = await Promise.all([
+    projectEntries(client, page.works, isMember),
+    page.works.length > 0 || hasAnyVisibleFolio(client, isMember),
+  ]);
   return { entries, motifs, echoes, nextCursor: page.nextCursor, hasAny };
 }
 
@@ -846,10 +849,8 @@ export async function loadSalonFoliosPreview(
 ): Promise<SalonFoliosPreview> {
   const isMember = viewer !== null;
   const query: SalonFoliosQuery = { ...DEFAULT_QUERY };
-  const [page, hasAny] = await Promise.all([
-    loadPage(client, query, isMember, limit),
-    hasAnyVisibleFolio(client, isMember),
-  ]);
+  const page = await loadPage(client, query, isMember, limit);
+  const hasAny = page.works.length > 0 || (await hasAnyVisibleFolio(client, isMember));
   return { entries: await projectEntries(client, page.works, isMember), hasAny };
 }
 
@@ -902,7 +903,23 @@ export async function getSalonFoliosView(
     const handle = await getDatabase();
     return loadSalonFoliosView(handle.client, viewer, query, limit);
   }
-  return getSalonFoliosViewCached(query, limit);
+  const cursor = decodeSalonFoliosCursor(query.cursor, query.sort);
+  return getSalonFoliosViewCached(
+    {
+      ...query,
+      view: "stream",
+      cursor: cursor
+        ? encodeSalonFoliosCursor(
+            cursor.sort,
+            cursor.sortValue,
+            cursor.id,
+            cursor.seed,
+            cursor.isPinned,
+          )
+        : null,
+    },
+    limit,
+  );
 }
 
 async function getSalonFoliosPreviewCached(limit: number): Promise<SalonFoliosPreview> {

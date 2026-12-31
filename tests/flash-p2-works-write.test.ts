@@ -568,9 +568,10 @@ describe("works publish", () => {
     const tags = outcome.cacheTags.map(String);
     expect(tags).toContain(cacheTag.work("p2-first-work"));
     expect(tags).toContain(cacheTag.author(owner.slug));
-    for (const tag of ["home", "prologue", "search-facets", "wander", "feed", "reviews-index"]) {
+    for (const tag of ["home", "search-facets", "wander", "feed", "reviews-index"]) {
       expect(tags).toContain(tag);
     }
+    expect(tags).not.toContain("prologue");
     expect(outcome.cacheTags.every(isCacheTag)).toBe(true);
 
     // P1-1: the work commit and the cache intent are one transaction.

@@ -22,6 +22,7 @@
 import {
   type EventCategory,
   type SalonChannel,
+  type SalonPostRow,
   type WorkBacklinksDto,
   type WorkRow,
 } from "@powlshaw/contracts";
@@ -32,8 +33,8 @@ import {
   isoDay,
   plainText,
   sha256Hex,
-  toEventRow,
-  toSalonPostRow,
+  loadPrimaryEvent,
+  type PrimaryWorkEvent,
   type WorksViewer,
 } from "./adjacent.ts";
 
@@ -41,18 +42,10 @@ const SALON_ECHO_CAP = 6;
 const SALON_EXCERPT_MAX = 120;
 
 export interface ComputeBacklinksOptions {
+  readonly primaryEvent?: PrimaryWorkEvent | null;
   readonly work: WorkRow;
   /** `null` for guests; only `status === "active"` counts as a member. */
   readonly viewerMember: WorksViewer | null;
-}
-
-interface VolumeRow {
-  readonly currentRound: boolean;
-  readonly eventId: string;
-  readonly slug: string;
-  readonly title: string;
-  readonly category: EventCategory;
-  readonly editionNumber: number | null;
 }
 
 function readReferencedWorkIds(raw: string): string[] {
@@ -69,29 +62,6 @@ function readReferencedWorkIds(raw: string): string[] {
 function volumeHref(category: EventCategory, slug: string, editionNumber: number | null): string {
   if (category === "powlshaw_main" && editionNumber !== null) return `/powlshaw/${editionNumber}`;
   return `/events/${slug}`;
-}
-
-async function loadVolume(client: LibsqlClient, workId: string): Promise<VolumeRow | null> {
-  const result = await client.execute({
-    sql: `SELECT e.*, (e.category='powlshaw_main' AND e.round_code IS NOT NULL AND EXISTS(SELECT 1 FROM events peer WHERE peer.category='powlshaw_main' AND peer.edition_number=e.edition_number AND peer.status<>'archived' AND peer.taken_down_at IS NULL)) AS current_round
-            FROM event_submissions es
-            JOIN events e ON e.id = es.event_id
-           WHERE es.work_id = ? AND e.taken_down_at IS NULL AND es.advancement_status <> 'withdrawn'
-           ORDER BY e.created_at DESC, e.id DESC
-           LIMIT 1`,
-    args: [workId],
-  });
-  const row = result.rows[0];
-  if (!row) return null;
-  const event = toEventRow(row);
-  return {
-    eventId: event.id,
-    slug: event.slug,
-    title: row["current_round"] ? event.title + "·" + event.round_code : event.title,
-    currentRound: !!row["current_round"],
-    category: event.category,
-    editionNumber: event.edition_number,
-  };
 }
 
 async function countEventReviews(
@@ -112,17 +82,18 @@ async function countEventReviews(
   return row === undefined ? 0 : Number(row.total ?? 0) || 0;
 }
 
-interface SalonEchoCandidate {
-  readonly postRef: string;
-  readonly channel: SalonChannel;
-  readonly title: string | null;
-  readonly excerpt: string;
-  readonly displayName: string;
-  readonly href: string;
-  readonly dateLabel: string;
-  readonly sortKey: string;
-  readonly sortId: string;
-}
+type SalonEchoCandidate = Pick<
+  SalonPostRow,
+  | "id"
+  | "channel"
+  | "title"
+  | "display_name"
+  | "created_at"
+  | "last_activity_at"
+  | "source_work_id"
+  | "referenced_work_ids_json"
+  | "body_html"
+>;
 
 function salonHref(channel: SalonChannel, postId: string): string {
   return channel === "threads" ? `/salon/threads/${postId}` : `/salon/notes#note-${postId}`;
@@ -144,48 +115,37 @@ async function loadSalonEchoes(
   viewer: WorksViewer | null,
 ): Promise<{ echoes: WorkBacklinksDto["salonEchoes"]; total: number }> {
   const result = await client.execute({
-    sql: `SELECT *
+    sql: `SELECT id, channel, title, display_name, created_at, last_activity_at,
+                 source_work_id, referenced_work_ids_json,
+                 COALESCE(NULLIF(body_html, ''), body_markdown) AS body_html
             FROM salon_posts
            WHERE deleted_at IS NULL
+             ${isActiveViewer(viewer) ? "" : "AND visibility = 'public'"}
              AND (source_work_id = ? OR referenced_work_ids_json LIKE ?)`,
     args: [work.id, `%${work.id}%`],
   });
 
-  const candidates: SalonEchoCandidate[] = [];
-  for (const raw of result.rows) {
-    const post = toSalonPostRow(raw);
-    const referenced = readReferencedWorkIds(post.referenced_work_ids_json);
-    if (post.source_work_id !== work.id && !referenced.includes(work.id)) continue;
-    // A guest must never see a members-only echo; the cap is applied after this.
-    if (post.visibility === "members_only" && !isActiveViewer(viewer)) continue;
-    const title = post.title === null ? null : plainText(post.title) || null;
-    candidates.push({
-      postRef: `s-${sha256Hex(`salon:${post.id}`).slice(0, 16)}`,
-      channel: post.channel,
-      title,
-      excerpt: excerptOf(post.body_html.length > 0 ? post.body_html : post.body_markdown),
-      displayName: post.display_name,
-      href: salonHref(post.channel, post.id),
-      dateLabel: isoDay(post.created_at) ?? "",
-      sortKey: post.last_activity_at,
-      sortId: post.id,
-    });
-  }
-
+  // LIKE is only a prefilter. Check exact ids before counting or applying the cap.
+  const candidates = (result.rows as unknown as SalonEchoCandidate[]).filter(
+    (post) =>
+      post.source_work_id === work.id ||
+      readReferencedWorkIds(post.referenced_work_ids_json).includes(work.id),
+  );
   candidates.sort((left, right) => {
-    if (left.sortKey !== right.sortKey) return left.sortKey > right.sortKey ? -1 : 1;
-    if (left.sortId !== right.sortId) return left.sortId > right.sortId ? -1 : 1;
+    if (left.last_activity_at !== right.last_activity_at)
+      return left.last_activity_at > right.last_activity_at ? -1 : 1;
+    if (left.id !== right.id) return left.id > right.id ? -1 : 1;
     return 0;
   });
 
-  const echoes = candidates.slice(0, SALON_ECHO_CAP).map((candidate) => ({
-    postRef: candidate.postRef,
-    channel: candidate.channel,
-    title: candidate.title,
-    excerpt: candidate.excerpt,
-    displayName: candidate.displayName,
-    href: candidate.href,
-    dateLabel: candidate.dateLabel,
+  const echoes = candidates.slice(0, SALON_ECHO_CAP).map((post) => ({
+    postRef: `s-${sha256Hex(`salon:${post.id}`).slice(0, 16)}`,
+    channel: post.channel,
+    title: post.title === null ? null : plainText(post.title) || null,
+    excerpt: excerptOf(post.body_html),
+    displayName: post.display_name,
+    href: salonHref(post.channel, post.id),
+    dateLabel: isoDay(post.created_at) ?? "",
   }));
   return { echoes, total: candidates.length };
 }
@@ -199,7 +159,10 @@ export async function computeBacklinks(
   options: ComputeBacklinksOptions,
 ): Promise<WorkBacklinksDto> {
   const { work, viewerMember } = options;
-  const volume = await loadVolume(client, work.id);
+  const volume =
+    options.primaryEvent === undefined
+      ? await loadPrimaryEvent(client, work.id)
+      : options.primaryEvent;
   const [eventReviewsCount, salon] = await Promise.all([
     volume === null ? Promise.resolve(0) : countEventReviews(client, volume.eventId, work.id),
     loadSalonEchoes(client, work, viewerMember),

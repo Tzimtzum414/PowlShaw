@@ -419,7 +419,19 @@ describe("deployment and upload guardrails", () => {
     ).toBeNull();
     const storage = new R2StorageProvider(config);
     await expect(storage.headObject("backups", "test")).resolves.toBeNull();
+    await expect(storage.getObject("backups", "test")).resolves.toBeNull();
+    await expect(storage.read("test")).rejects.toThrow("backups_disabled");
+    await expect(
+      storage.putObject("backups", "test", new Uint8Array(1), {
+        contentType: "application/octet-stream",
+      }),
+    ).rejects.toThrow("backups_disabled");
     await expect(storage.deleteObject("backups", "test")).rejects.toThrow("backups_disabled");
+    await expect(storage.signHeadUrl("backups", "test", 60)).rejects.toThrow("backups_disabled");
+    await expect(storage.signGetUrl("backups", "test", 60)).rejects.toThrow("backups_disabled");
+    await expect(storage.signPutUrl("backups", "test", { expiresInSeconds: 60 })).rejects.toThrow(
+      "backups_disabled",
+    );
   });
 
   it("requires an independent R2 verifier credential without requiring a backup write key", () => {

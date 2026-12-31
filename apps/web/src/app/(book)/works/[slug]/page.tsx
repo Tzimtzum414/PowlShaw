@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { WorkReadingClient } from "@/components/book/WorkReadingClient";
-import { resolveCachedPublicWorkMetadata, resolveWorkReadingPageBundle } from "../_loader";
+import { loadWorkMetadata, resolveWorkReadingPageBundle } from "../_loader";
 
 export const instant = false;
 
@@ -9,13 +9,14 @@ export async function generateMetadata({
   params,
 }: Readonly<{ params: Promise<{ slug: string }> }>): Promise<Metadata> {
   const { slug } = await params;
-  const meta = await resolveCachedPublicWorkMetadata(slug);
+  const meta = await loadWorkMetadata(slug);
   if (!meta) {
     return { robots: { index: false, follow: false } };
   }
   return {
     title: meta.title,
     description: meta.description,
+    authors: meta.authors,
     robots: { index: meta.allowRobotsIndex, follow: meta.allowRobotsIndex },
   };
 }

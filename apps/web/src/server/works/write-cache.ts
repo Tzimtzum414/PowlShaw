@@ -49,7 +49,7 @@ function dedupe(tags: readonly string[]): CacheTag[] {
  * The authoritative tag list for one work write.
  *
  * `work:<slug>` covers the reading page, every pen name owns a profile row,
- * and the five editorial surfaces (`home`, `prologue`, `search-facets`,
+ * and the four editorial surfaces (`home`, `search-facets`,
  * `wander`, `feed`) plus `reviews-index` re-render from any visibility change.
  * Event-bound writes add the event page and the per-event review index.
  */
@@ -57,7 +57,6 @@ export function buildWorkWriteTags(scope: WorkWriteCacheScope): CacheTag[] {
   const tags: string[] = [
     cacheTag.work(scope.workSlug),
     cacheTag.home(),
-    cacheTag.prologue(),
     cacheTag.searchFacets(),
     cacheTag.wander(),
     cacheTag.feed(),

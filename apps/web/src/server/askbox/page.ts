@@ -16,6 +16,7 @@ import {
 } from "./targets";
 import {
   FIELDS,
+  PUBLIC_FIELDS,
   FROM_ITEMS,
   operations,
   pendingCount,
@@ -29,7 +30,15 @@ import {
   type Reader,
 } from "./policy";
 
-async function letters(db: Reader, actor: string | null, input: BoxQuery, owner?: string) {
+type PublicTarget = Pick<DeliveryRow, "work_slug" | "event_slug" | "target_event_id">;
+
+async function letters(
+  db: Reader,
+  actor: string | null,
+  input: BoxQuery,
+  owner?: string,
+  onPublicTarget?: (target: PublicTarget) => void,
+) {
   const received = input.tab === "received",
     sent = input.tab === "sent";
   const conditions: string[] = [],
@@ -82,11 +91,11 @@ async function letters(db: Reader, actor: string | null, input: BoxQuery, owner?
  SELECT i.id,COALESCE(i.group_ref,i.id) AS ref,${sent || received ? "i.created_at" : "COALESCE(i.answered_at,i.created_at)"} AS at
  ${FROM_ITEMS} WHERE ${conditions.join(" AND ")}),
  page AS (SELECT ref,MAX(at) AS stamp FROM eligible GROUP BY ref ORDER BY stamp DESC,ref DESC LIMIT ? OFFSET ?)
- SELECT ${FIELDS} ${FROM_ITEMS} JOIN eligible x ON x.id=i.id JOIN page p ON p.ref=x.ref
+ SELECT ${sent || received ? FIELDS : PUBLIC_FIELDS} ${FROM_ITEMS} JOIN eligible x ON x.id=i.id JOIN page p ON p.ref=x.ref
  ORDER BY p.stamp DESC,p.ref DESC,i.answered_at,i.id`,
     args: [...args, PER_PAGE + 1, offset(input.page)],
   });
-  const rows = result.rows as unknown as DeliveryRow[];
+  const rows = result.rows as unknown as (DeliveryRow & { has_sender_author?: number })[];
   // Large coauthor groups must not exhaust SQLite's variable limit when resolving badges.
   const ids = rows.flatMap((r) => [
     r.is_anonymous ? null : r.sender_user_id,
@@ -122,6 +131,10 @@ async function letters(db: Reader, actor: string | null, input: BoxQuery, owner?
   }
   const groups = new Map<string, BoxGroup>();
   for (const row of rows) {
+    if (onPublicTarget) {
+      const { work_slug, event_slug, target_event_id } = row;
+      onPublicTarget({ work_slug, event_slug, target_event_id });
+    }
     const ref = row.group_ref ?? row.id;
     let group = groups.get(ref);
     if (!group) {
@@ -134,7 +147,7 @@ async function letters(db: Reader, actor: string | null, input: BoxQuery, owner?
           ? { name: "匿名读者" }
           : signature(
               row.sender_user_id,
-              row.sender_author_id || !badges.has(row.sender_user_id)
+              row.has_sender_author || row.sender_author_id || !badges.has(row.sender_user_id)
                 ? row.sender_display_name
                 : null,
             ),
@@ -197,7 +210,28 @@ export function askboxFinderDirectory(input: BoxQuery) {
   return input.event ? null : "people";
 }
 
+export function isDefaultAskboxListing(input: BoxQuery) {
+  return (
+    (input.tab === undefined || input.tab === "public") &&
+    !input.filter &&
+    !input.page &&
+    !input.searchPage &&
+    input.q === undefined &&
+    !input.profile &&
+    !input.work &&
+    !input.event &&
+    !input.ref &&
+    !input.item &&
+    input.mode !== "person"
+  );
+}
+
+export function loadGuestAskboxListing(db: Reader, onTarget: (target: PublicTarget) => void) {
+  return letters(db, null, {}, undefined, onTarget);
+}
+
 interface AskboxPrefetch {
+  readonly listing?: Awaited<ReturnType<typeof loadGuestAskboxListing>> | undefined;
   readonly peopleDirectory?: Awaited<ReturnType<typeof listAskboxPeople>>;
   readonly penDirectory?: Awaited<ReturnType<typeof listAskboxPens>>;
   readonly workCatalog?: Awaited<ReturnType<typeof listAskboxWorkCatalog>>;
@@ -229,7 +263,13 @@ export async function loadAskboxPage(
     ]);
   const preloadedWorks =
     directory === "works" && event
-      ? await listAskboxWorksByScope(client, actor, { kind: "event", eventSlug: event.slug })
+      ? await listAskboxWorksByScope(
+          client,
+          actor,
+          { kind: "event", eventSlug: event.slug },
+          undefined,
+          event,
+        )
       : undefined;
   const workCatalog = rawWorkCatalog
     ? {
@@ -273,6 +313,9 @@ export async function loadAskboxPage(
       more: Math.max(results.length, people.length) > PER_PAGE,
     };
   }
-  const data = await letters(client, actor, input, profile?.id);
+  const data =
+    guest?.listing && isDefaultAskboxListing(input)
+      ? guest.listing
+      : await letters(client, actor, input, profile?.id);
   return { ...page, ...data, missing: !!(input.ref || input.item) && !data.groups.length };
 }

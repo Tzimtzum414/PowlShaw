@@ -363,6 +363,9 @@ describe("tokens.ts", () => {
 
   it("uses only the Netlify connection IP before evaluating Cloudflare forwarding", () => {
     vi.stubEnv("PS_NETLIFY_ORIGIN", "1");
+    vi.stubEnv("PS_TRUST_CF_CONNECTING_IP", "1");
+    vi.stubEnv("PS_TRUST_PROXY_IP", "1");
+    vi.stubEnv("VERCEL", "1");
     try {
       const headers = new Headers({
         "x-vercel-forwarded-for": "203.0.113.1",
@@ -374,6 +377,30 @@ describe("tokens.ts", () => {
       expect(clientIpFromHeaders(headers)).toBe("203.0.113.4");
       headers.set("x-nf-client-connection-ip", "104.16.0.2");
       expect(clientIpFromHeaders(headers)).toBe("203.0.113.3");
+      headers.set("x-nf-client-connection-ip", "2001:DB8::7");
+      expect(clientIpFromHeaders(headers)).toBe("2001:db8::7");
+      for (const peer of ["2606:4700::1", "::ffff:104.16.0.2"]) {
+        headers.set("x-nf-client-connection-ip", peer);
+        headers.set("cf-connecting-ip", "2001:DB8::42");
+        expect(clientIpFromHeaders(headers)).toBe("2001:db8::42");
+        for (const visitor of ["203.0.113.3, 203.0.113.4", "bad", "2001:db8:::1", ""]) {
+          headers.set("cf-connecting-ip", visitor);
+          expect(clientIpFromHeaders(headers)).toBe(peer);
+        }
+      }
+      headers.set("cf-connecting-ip", "203.0.113.3");
+      for (const peer of [
+        "104.16.0.2, 203.0.113.1",
+        "203.0.113.1, 104.16.0.2",
+        "104.16.0.2:443",
+        "2606:4700:192.0.2.1::",
+        "2606:4700::1::2",
+        "2606:4700::1%eth0",
+        "bad",
+      ]) {
+        headers.set("x-nf-client-connection-ip", peer);
+        expect(clientIpFromHeaders(headers)).toBe("unknown");
+      }
     } finally {
       vi.unstubAllEnvs();
     }

@@ -1,14 +1,47 @@
-import postcss, {
-  type AtRule,
-  type ChildNode,
-  type Declaration,
-  type Root,
-  type Rule,
-} from "postcss";
-import selectorParser from "postcss-selector-parser";
-import sanitizeHtml from "sanitize-html";
+import { createRequire } from "node:module";
+import type { AtRule, ChildNode, Declaration, Root, Rule } from "postcss";
+import type postcss from "postcss";
+import type selectorParser from "postcss-selector-parser";
+import type sanitizeHtml from "sanitize-html";
 import type { CssSandboxWarningDto } from "@powlshaw/contracts";
 import { WORK_CUSTOM_CSS_MAX_BYTES } from "@powlshaw/contracts";
+
+// Publishing and editor previews have synchronous APIs. Defer their CJS
+// fallback until a non-empty document actually needs the corresponding parser.
+const requireWorkskin = createRequire(import.meta.url);
+type CssTools = { postcss: typeof postcss; selectorParser: typeof selectorParser };
+let loadedCssTools: CssTools | undefined;
+function cssTools(): CssTools {
+  return (loadedCssTools ??= {
+    postcss: requireWorkskin("postcss"),
+    selectorParser: requireWorkskin("postcss-selector-parser"),
+  });
+}
+
+function htmlSanitizer(): typeof sanitizeHtml {
+  return requireWorkskin("sanitize-html");
+}
+
+/** Async reader path keeps both parser packages out of an unskinned read. */
+export async function sanitizeReadingCss(
+  compiledCss: string,
+  options: SanitizeCompiledCssOptions,
+): Promise<string> {
+  if (!compiledCss.trim()) return "";
+  if (!loadedCssTools) {
+    try {
+      const [css, selectors] = await Promise.all([
+        import("postcss"),
+        import("postcss-selector-parser"),
+      ]);
+      loadedCssTools = { postcss: css.default, selectorParser: selectors.default };
+    } catch {
+      // A missing parser must never expose unvalidated styles.
+      return "";
+    }
+  }
+  return sanitizeCompiledCss(compiledCss, options);
+}
 
 /**
  * PostCSS `ws-` sandbox for reader-submitted work skins (V6 04 R3 / D75).
@@ -243,7 +276,7 @@ const rewriteSelector = (
   let alreadyScoped = false;
   let processor: ReturnType<typeof selectorParser>;
   try {
-    processor = selectorParser((root) => {
+    processor = cssTools().selectorParser((root) => {
       const [first, relation] = root.first?.nodes ?? [];
       // Accept a pre-scoped selector only when it starts by going *inside* the canvas.
       alreadyScoped =
@@ -568,6 +601,7 @@ const processRules = (root: Root, warnings: CssSandboxWarningDto[]): void => {
         // Keyframe frame selectors (`from`, `to`, `50%`) can never be nested.
         let nestedFrame = false;
         try {
+          const { selectorParser } = cssTools();
           selectorParser((selectorRoot) => {
             selectorRoot.walkNesting(() => {
               nestedFrame = true;
@@ -698,7 +732,7 @@ const appendReducedMotionFreeze = (
     `@media (prefers-reduced-motion: reduce){` +
     `.${WORKSKIN_SCOPE_CLASS} *, .${WORKSKIN_SCOPE_CLASS} *::before, .${WORKSKIN_SCOPE_CLASS} *::after` +
     `{animation:none !important;transition:none !important;scroll-behavior:auto !important;}}`;
-  root.append(postcss.parse(block));
+  root.append(cssTools().postcss.parse(block));
   void options;
 };
 
@@ -888,6 +922,7 @@ const compiledDeclarationIsAllowed = (
 const compiledSelectorIsAllowed = (selector: string): boolean => {
   let allowed = true;
   try {
+    const { selectorParser } = cssTools();
     selectorParser((selectorRoot) => {
       const [first, relation] = selectorRoot.first?.nodes ?? [];
       if (
@@ -1072,7 +1107,7 @@ export function sanitizeCompiledCss(
   const cleanedSource = stripCssComments(source);
   let root: Root;
   try {
-    root = postcss.parse(cleanedSource);
+    root = cssTools().postcss.parse(cleanedSource);
   } catch {
     return "";
   }
@@ -1104,7 +1139,7 @@ export function scopeWorkskinCss(
   const cleanedSource = stripCssComments(source);
   let root: Root;
   try {
-    root = postcss.parse(cleanedSource);
+    root = cssTools().postcss.parse(cleanedSource);
   } catch (error) {
     const line =
       typeof (error as { line?: unknown }).line === "number"
@@ -1289,7 +1324,7 @@ export function sanitizeWorkHtml(rawHtml: string, workSlug: string): WorkskinHtm
     warnings.push(makeWarning("html_event_handler", "stripped", "HTML 事件处理属性已剥离"));
   }
 
-  const cleaned = sanitizeHtml(source, {
+  const cleaned = htmlSanitizer()(source, {
     ...SANITIZE_HTML_OPTIONS,
     transformTags: {
       a: (tagName, attribs) => {
@@ -1352,7 +1387,8 @@ export function sanitizeWorkDocument(
 
 /** Plain text length used by the reading UI badge (CJK aware). */
 export function countWorkskinWords(html: string): number {
-  const text = sanitizeHtml(html, { allowedTags: [], allowedAttributes: {} })
+  if (!html) return 0;
+  const text = htmlSanitizer()(html, { allowedTags: [], allowedAttributes: {} })
     .replace(/\s+/g, "")
     .trim();
   if (!text) return 0;

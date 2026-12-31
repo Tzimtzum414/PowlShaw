@@ -1,7 +1,7 @@
 import { NextRequest } from "../apps/web/node_modules/next/server";
 import { proxy } from "../apps/web/src/proxy";
 import { readFileSync } from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   createMemoryDatabase,
   migrate,
@@ -10,6 +10,7 @@ import {
 } from "../packages/db/src/index";
 import { hashSessionToken } from "../apps/web/src/server/auth/session";
 import { evaluateGate, isFailClosedPath } from "../apps/web/src/server/proxy/gate";
+import { requestOriginDecision } from "../apps/web/src/server/http/origin";
 import {
   isRetiredLabSubpath,
   resolveV6StaticRedirect,
@@ -64,6 +65,10 @@ const TOKENS: Record<string, string> = {
 
 let handle: DatabaseHandle;
 let client: LibsqlClient;
+
+function statementSql(statement: string | { readonly sql: string }) {
+  return typeof statement === "string" ? statement : statement.sql;
+}
 
 async function run(sql: string, args: Array<string | number | null> = []): Promise<void> {
   await client.execute({ sql, args });
@@ -312,6 +317,66 @@ describe("internal signature primitives", () => {
 });
 
 describe("first-byte gate matrix (fixture-driven)", () => {
+  it("reads only guest visibility fields and joins a chapter only for a chapter path", async () => {
+    const execute = vi.spyOn(client, "execute");
+    try {
+      for (const [pathname, reason] of [
+        ["/works/w-pub", "work_public"],
+        ["/works/missing", "work_not_found_passthrough"],
+        ["/works/w-members", "work_members_only_guest"],
+        ["/works/w-draft", "work_unpublished"],
+        ["/works/w-review", "work_unpublished"],
+        ["/works/w-sealed", "work_unpublished"],
+        ["/works/w-pub/ch-draft", "chapter_unpublished"],
+        ["/works/w-pub/ch-pub", "work_public"],
+        ["/works/w-pub/missing", "work_public"],
+      ] as const) {
+        execute.mockClear();
+        const decision = await evaluateGate({
+          client,
+          pathname,
+          sessionToken: null,
+          nowSeconds: NOW,
+        });
+        expect(decision.reason).toBe(reason);
+        expect(execute).toHaveBeenCalledOnce();
+        const sql = statementSql(execute.mock.calls[0]![0]);
+        expect(sql).not.toMatch(/work_authors|draft_owner_user_id|claimed_by_user_id/i);
+        expect(/work_chapters/i.test(sql)).toBe(pathname.split("/").length === 4);
+      }
+    } finally {
+      execute.mockRestore();
+    }
+  });
+
+  it("checks guest reading metadata without viewer joins and keeps body access closed", async () => {
+    await run("UPDATE reading_books SET deleted_at=? WHERE id='b-open'", [ISO]);
+    const gate = (pathname: string, sessionToken: string | null = null) =>
+      evaluateGate({ client, pathname, sessionToken, nowSeconds: NOW });
+    const execute = vi.spyOn(client, "execute");
+    try {
+      for (const suffix of ["", "/essays", "/annotations"]) {
+        expect(await gate("/reading/b-concluded" + suffix)).toMatchObject({ kind: "pass" });
+        expect(await gate("/reading/b-open" + suffix)).toMatchObject({ status: 404 });
+        expect(await gate("/reading/b-down" + suffix)).toMatchObject({
+          status: 403,
+          reason: "reading_book_taken_down",
+        });
+      }
+      expect(execute).toHaveBeenCalledTimes(9);
+      for (const [stmt] of execute.mock.calls) {
+        expect(statementSql(stmt)).not.toMatch(/viewer|reading_enrollments/i);
+      }
+      expect(await gate("/reading/b-concluded/1")).toMatchObject({ status: 403 });
+      expect(await gate("/reading/b-open/essays/new")).toMatchObject({ kind: "redirect" });
+      expect(execute).toHaveBeenCalledTimes(9);
+      expect(await gate("/reading/b-open", TOKENS.member!)).toMatchObject({ kind: "pass" });
+    } finally {
+      execute.mockRestore();
+      await run("UPDATE reading_books SET deleted_at=NULL WHERE id='b-open'");
+    }
+  });
+
   it.each(["/salon/threads/new", "/salon/folios/new"])(
     "allows only members to use %s before post lookup",
     async (pathname) => {
@@ -443,6 +508,45 @@ describe("gate failure policy", () => {
     });
     expect(decision.kind).toBe("pass");
   });
+});
+
+it("skips origin header and allowlist reads on safe methods", () => {
+  const get = vi.fn(() => null);
+  for (const method of ["GET", "HEAD", "OPTIONS"]) {
+    expect(
+      requestOriginDecision({
+        method,
+        headers: { get },
+        nextUrl: new URL("https://powlshaw.com"),
+      }),
+    ).toEqual({ allowed: true });
+  }
+  expect(get).not.toHaveBeenCalled();
+});
+
+it("keeps mixed credential and CSRF checks ahead of self-authenticated routes", async () => {
+  for (const [method, path] of [
+    ["GET", "/feed.xml"],
+    ["HEAD", "/api/og"],
+    ["GET", "/api/internal/cron/events-tick"],
+    ["POST", "/api/internal/revalidate"],
+  ] as const) {
+    const response = await proxy(
+      new NextRequest("https://powlshaw.com" + path, {
+        method,
+        headers: { cookie: "ps_session=stale", authorization: "Bearer secret" },
+      }),
+    );
+    expect(response.status).toBe(401);
+  }
+  const rejected = await proxy(
+    new NextRequest("https://powlshaw.com/api/internal/revalidate", {
+      method: "POST",
+      headers: { authorization: "Bearer secret", "sec-fetch-site": "cross-site" },
+    }),
+  );
+  expect(rejected.status).toBe(403);
+  expect(rejected.headers.get("x-ps-origin")).toBe("sec_fetch_site");
 });
 
 it("rejects mixed credentials before cookie resolution and ignores device rows with web hashes", async () => {

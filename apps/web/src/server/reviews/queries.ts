@@ -550,10 +550,6 @@ async function loadSecondRows(
   return result.rows as unknown as SecondRow[];
 }
 
-function excerptFor(bodyMarkdown: string): string {
-  return extractReviewExcerpt(extractVisibleText(bodyMarkdown, "count"));
-}
-
 function cellFor(row: ReviewJoinRow, excerpt: string): ReviewMatrixCellDto {
   return {
     reviewRef: row.id,
@@ -655,16 +651,9 @@ function emptyView(event: EventDto): ReviewEventViewDto {
   };
 }
 
-/**
- * Per-event review view (`06 §3`). Both desktop matrix and mobile silk canvas
- * consume the same DTO; the server folds free-alias bodies before the review
- * deadline for a viewer who has not submitted that work.
- */
-export async function getReviewEventView(
-  client: LibsqlClient,
-  options: ReviewEventViewOptions,
-): Promise<(ReviewEventViewDto & { totalWorksInTrack?: number }) | null> {
-  const eventRow = await loadReviewEvent(client, options.eventSlug);
+/** Server-only edition scope. Keep internal ids out of the public review DTO. */
+export async function loadReviewWorkspace(client: LibsqlClient, eventSlug: string) {
+  const eventRow = await loadReviewEvent(client, eventSlug);
   if (eventRow === null) return null;
   if (eventRow.taken_down_at != null) return null;
   const event = toEventDto(eventRow as never);
@@ -679,30 +668,53 @@ export async function getReviewEventView(
         ? `${eventRow.title}·${trimmedRound}`
         : eventRow.title;
   }
-  const now = options.now ?? new Date();
-  const nowIso = now.toISOString();
-  const isBeforeReviewDeadline =
-    eventRow.review_deadline_at !== null && nowIso < eventRow.review_deadline_at;
   // The edition envelope is resolved by the shared closure helper: only the main
   // round and its companions (friendship / 外场) belong to the volume, never the
   // winter, summer or crisis rounds that happen to share `edition_number`.
 
   const tracksResult = await client.execute({
-    sql: `SELECT * FROM event_tracks
+    sql: `SELECT id, slug, name, track_variant, is_tea_room FROM event_tracks
            WHERE event_id IN (${sqlPlaceholders(scopedEventIds.length)})
            ORDER BY sort_order ASC, slug ASC`,
     args: scopedEventIds,
   });
   const tracksBySlug = new Map<string, TrackRow>();
   for (const track of tracksResult.rows as unknown as TrackRow[]) {
-    if (!tracksBySlug.has(track.slug)) tracksBySlug.set(track.slug, track);
+    if (!tracksBySlug.has(track.slug)) tracksBySlug.set(track.slug, { ...track });
   }
-  const tracks = [...tracksBySlug.values()];
+  return {
+    event,
+    eventId: eventRow.id,
+    scopedEventIds,
+    tracks: [...tracksBySlug.values()],
+    enablePassTicket: eventRow.enable_pass_ticket === 1,
+    reviewDeadline: eventRow.review_deadline_at,
+    reviewOpen: readEventLifecycle(eventRow as never).reviewOpen,
+  };
+}
+
+export type ReviewWorkspace = NonNullable<Awaited<ReturnType<typeof loadReviewWorkspace>>>;
+
+export async function getReviewEventView(
+  client: LibsqlClient,
+  options: ReviewEventViewOptions,
+): Promise<(ReviewEventViewDto & { totalWorksInTrack?: number }) | null> {
+  const workspace = await loadReviewWorkspace(client, options.eventSlug);
+  return workspace ? projectReviewEventView(client, workspace, options) : null;
+}
+
+export async function projectReviewEventView(
+  client: LibsqlClient,
+  workspace: ReviewWorkspace,
+  options: Omit<ReviewEventViewOptions, "eventSlug">,
+): Promise<ReviewEventViewDto & { totalWorksInTrack?: number }> {
+  const { event, scopedEventIds, tracks, reviewDeadline } = workspace;
   if (tracks.length === 0) return emptyView(event);
 
-  const lifecycle = readEventLifecycle(eventRow as never);
+  const nowIso = (options.now ?? new Date()).toISOString();
+  const isBeforeReviewDeadline = reviewDeadline !== null && nowIso < reviewDeadline;
   const [viewer, counts, workRows] = await Promise.all([
-    loadViewerContext(client, scopedEventIds, lifecycle.reviewOpen, options.actorId),
+    loadViewerContext(client, scopedEventIds, workspace.reviewOpen, options.actorId),
     client.execute({
       sql: `SELECT et.slug, SUM(r.submission_id IS NULL) AS free_count,
                    SUM(r.submission_id IS NOT NULL AND es.advancement_status <> 'withdrawn') AS work_count
@@ -854,7 +866,7 @@ export async function getReviewEventView(
         viewer,
         judgeBadges,
       );
-      if (entry !== null) teaRoomReviews.push(entry);
+      teaRoomReviews.push(entry);
       continue;
     }
 
@@ -900,31 +912,6 @@ export async function getReviewEventView(
 
     const workReviewRows = reviewsByTrackWork.get(work.id) ?? [];
     const cells: Record<string, ReviewMatrixCellDto> = {};
-    for (const reviewRow of workReviewRows) {
-      const trail = trailKeyFor(reviewRow, activeTrack.slug);
-      cells[trail] ??= cellFor(reviewRow, excerptFor(reviewRow.body_markdown));
-    }
-    const voteSummary = { passCount: 0, failCount: 0, abstainCount: 0 };
-    for (const cell of Object.values(cells)) {
-      if (cell.passVote === "pass") voteSummary.passCount += 1;
-      else if (cell.passVote === "fail") voteSummary.failCount += 1;
-      else if (cell.passVote === "abstain") voteSummary.abstainCount += 1;
-    }
-    matrixRows.push({
-      rowKey: `work:${work.slug}`,
-      entry: {
-        kind: "work",
-        indexLabel: String(index + 1),
-        workSlug: work.slug,
-        ...(raw["advancement_status"] === "withdrawn" ? { withdrawn: true } : {}),
-        trackVariant: activeTrack.track_variant,
-        title: work.title,
-        byline: bylines,
-      },
-      cellsByReviewerKey: cells,
-      voteSummary,
-    });
-
     const hotByParagraph = new Map<number, ReviewHotCitedParagraphDto>();
     const entries: ReviewEntryViewDto[] = [];
     for (const reviewRow of workReviewRows) {
@@ -947,8 +934,30 @@ export async function getReviewEventView(
         viewer,
         judgeBadges,
       );
-      if (entry !== null) entries.push(entry);
+      entries.push(entry);
+      const trail = trailKeyFor(reviewRow, activeTrack.slug);
+      cells[trail] ??= cellFor(reviewRow, entry.excerpt60To85);
     }
+    const voteSummary = { passCount: 0, failCount: 0, abstainCount: 0 };
+    for (const cell of Object.values(cells)) {
+      if (cell.passVote === "pass") voteSummary.passCount += 1;
+      else if (cell.passVote === "fail") voteSummary.failCount += 1;
+      else if (cell.passVote === "abstain") voteSummary.abstainCount += 1;
+    }
+    matrixRows.push({
+      rowKey: `work:${work.slug}`,
+      entry: {
+        kind: "work",
+        indexLabel: String(index + 1),
+        workSlug: work.slug,
+        ...(raw["advancement_status"] === "withdrawn" ? { withdrawn: true } : {}),
+        trackVariant: activeTrack.track_variant,
+        title: work.title,
+        byline: bylines,
+      },
+      cellsByReviewerKey: cells,
+      voteSummary,
+    });
     workGroups.push({
       groupKey: `work:${work.slug}`,
       work: {
@@ -993,7 +1002,7 @@ export async function getReviewEventView(
 
   return {
     event,
-    enablePassTicket: eventRow.enable_pass_ticket === 1,
+    enablePassTicket: workspace.enablePassTicket,
     isBeforeReviewDeadline,
     tracks: trackDtos,
     activeTrackSlug: activeTrack.slug,
@@ -1028,7 +1037,7 @@ function buildEntry(
   seconds: readonly SecondRow[] = [],
   viewer?: ViewerContext | null,
   badges?: ReadonlyMap<string, PublicAccountBadge>,
-): ReviewEntryViewDto | null {
+): ReviewEntryViewDto {
   const plain = extractVisibleText(row.body_markdown, "count");
   const outgoingDtos: {
     citationRef: string;
@@ -1109,8 +1118,9 @@ function buildEntry(
         : { slug: row.judge_author_slug, displayName: row.judge_author_name ?? "" },
     publishedDateLabel: row.created_at.slice(0, 10),
     bodyHtml: row.body_html,
-    excerpt60To85: excerptFor(row.body_markdown),
-    netWordCount: countNetWords(row.body_markdown),
+    excerpt60To85: extractReviewExcerpt(plain),
+    // The text-node overload avoids parsing decoded entities as markup again.
+    netWordCount: countNetWords({ type: "text", text: plain }),
     canVerticalShort: Array.from(plain.replace(/\s+/g, " ").trim()).length <= 36,
     passVote: row.pass_vote,
     isEditableByViewer: viewer?.myEditableReviewRefs.includes(row.id) === true,

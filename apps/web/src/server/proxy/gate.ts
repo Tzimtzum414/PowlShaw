@@ -2,7 +2,7 @@ import type { LibsqlClient } from "../../../../../packages/db/src/client";
 import { hashSessionToken } from "../auth/session";
 import { WORK_AUTHOR_SQL } from "../media/access";
 import { hasGrant, canPlanEvents } from "../auth/management.ts";
-import { readingBodySql, readingOverviewSql } from "../reading/permissions.ts";
+import { readingBodySql, readingOverviewSql, readingPublicSql } from "../reading/permissions.ts";
 import { FORBIDDEN_TARGET, LOGIN_FALLBACK } from "./internal-signature";
 
 export interface ProxyActor {
@@ -228,14 +228,25 @@ async function gateWorks(
   if (!slug) return pass(actor, "works_index");
   const chapterSlug = segments[2] && decodePathSegment(segments[2]);
   const client = await getClient();
-  const works = await client.execute({
-    sql: `SELECT w.visibility, c.visibility AS chapter_visibility,
-                 CASE WHEN w.visibility NOT IN ('published','members_only') OR c.visibility='draft'
-                      THEN ${WORK_AUTHOR_SQL} END AS is_author
-            FROM works w LEFT JOIN work_chapters c ON c.work_id=w.id AND c.slug=?
-           WHERE w.slug=? LIMIT 1`,
-    args: [actor?.id ?? null, actor?.id ?? null, chapterSlug || null, slug],
-  });
+  const works = await client.execute(
+    actor
+      ? {
+          sql: `SELECT w.visibility, c.visibility AS chapter_visibility,
+                       CASE WHEN w.visibility NOT IN ('published','members_only') OR c.visibility='draft'
+                            THEN ${WORK_AUTHOR_SQL} END AS is_author
+                  FROM works w LEFT JOIN work_chapters c ON c.work_id=w.id AND c.slug=?
+                 WHERE w.slug=? LIMIT 1`,
+          args: [actor.id, actor.id, chapterSlug || null, slug],
+        }
+      : chapterSlug
+        ? {
+            sql: `SELECT w.visibility, c.visibility AS chapter_visibility
+                    FROM works w LEFT JOIN work_chapters c ON c.work_id=w.id AND c.slug=?
+                   WHERE w.slug=? LIMIT 1`,
+            args: [chapterSlug, slug],
+          }
+        : { sql: "SELECT visibility FROM works WHERE slug=? LIMIT 1", args: [slug] },
+  );
   const work = works.rows[0];
   if (!work) return pass(actor, "work_not_found_passthrough");
   const visibility = work["visibility"];
@@ -390,13 +401,21 @@ async function gateReading(
       return loginRedirect(pathname, search, false);
     }
     const client = await getClient();
-    const overview = await client.execute({
-      sql: `SELECT b.status, ${readingOverviewSql()} AS can_view FROM reading_books b
-            LEFT JOIN users viewer ON viewer.id = ?
-            LEFT JOIN reading_enrollments enr ON enr.book_id=b.id AND enr.user_id=viewer.id
-            WHERE b.slug = ? LIMIT 1`,
-      args: [actor?.id ?? null, slug],
-    });
+    const overview = await client.execute(
+      actor
+        ? {
+            sql: `SELECT b.status, ${readingOverviewSql()} AS can_view FROM reading_books b
+                  LEFT JOIN users viewer ON viewer.id = ?
+                  LEFT JOIN reading_enrollments enr ON enr.book_id=b.id AND enr.user_id=viewer.id
+                  WHERE b.slug = ? LIMIT 1`,
+            args: [actor.id, slug],
+          }
+        : {
+            sql: `SELECT b.status, ${readingPublicSql()} AS can_view FROM reading_books b
+                  WHERE b.slug = ? LIMIT 1`,
+            args: [slug],
+          },
+    );
     const book = overview.rows[0];
     if (!book) return deny(404, "reading_book_not_found", { noindex: true });
     if (book["status"] === "taken_down") return forbidden("reading_book_taken_down");

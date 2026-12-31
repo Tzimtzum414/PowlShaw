@@ -42,7 +42,7 @@ import {
   toEventRow,
   toWorkRow,
 } from "../works/adjacent.ts";
-import { publicCommentRef } from "../works/comments.ts";
+import { publicCommentRef } from "../works/comment-ref.ts";
 import { loadWorkCreditsByWorkIds, type WorkCredit } from "../works/credits.ts";
 import { isPublicWorkSlug } from "../works/ids.ts";
 import { filterVisibleSalonQuotes, salonNoteHref } from "./salon.ts";
@@ -738,14 +738,15 @@ async function loadCover(client: LibsqlClient, nowMs: number): Promise<HomeCover
 export async function loadHomePageData(
   client: LibsqlClient,
   nowMs: number = Date.now(),
+  { includeChronicle = true }: { includeChronicle?: boolean } = {},
 ): Promise<HomePageViewDto> {
   const [cover, recentWorks, recentComments, chronicleEditions, chronicleSpecialYears, bulletins] =
     await Promise.all([
       loadCover(client, nowMs),
       loadRecentWorks(client),
       loadRecentComments(client),
-      loadChronicleEditions(client),
-      loadChronicleSpecialYears(client),
+      includeChronicle ? loadChronicleEditions(client) : [],
+      includeChronicle ? loadChronicleSpecialYears(client) : [],
       loadBulletins(client, new Date(nowMs).toISOString()),
     ]);
   return {
@@ -760,13 +761,13 @@ export async function loadHomePageData(
 }
 
 /** The cover and the archive rail share event invalidation. */
-async function getHomePageDataCached(): Promise<HomePageViewDto> {
+async function getHomePageDataCached(includeChronicle: boolean): Promise<HomePageViewDto> {
   "use cache";
   cacheLife("hours");
   cacheTag("home");
   cacheTag("events-index", "public-profiles");
   const handle = await getDatabase();
-  return loadHomePageData(handle.client);
+  return loadHomePageData(handle.client, Date.now(), { includeChronicle });
 }
 
 /**
@@ -778,7 +779,9 @@ async function getHomePageDataCached(): Promise<HomePageViewDto> {
  * `connection()` opts the page out of static generation; the proxy then mints a
  * per-request nonce for it and the data cache keeps serving `'home'` revalidations.
  */
-export async function getHomePageData(): Promise<HomePageViewDto> {
+export async function getHomePageData({
+  includeChronicle = true,
+}: { includeChronicle?: boolean } = {}): Promise<HomePageViewDto> {
   await connection();
-  return getHomePageDataCached();
+  return getHomePageDataCached(includeChronicle);
 }

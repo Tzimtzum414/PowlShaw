@@ -8,7 +8,7 @@ name: cache-drain
 # monitor this workflow and alert before the 2000-tag hard ceiling is reached.
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:

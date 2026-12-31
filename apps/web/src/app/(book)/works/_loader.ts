@@ -3,11 +3,17 @@ import "server-only";
 import { cacheLife, cacheTag } from "next/cache";
 import { cookies } from "next/headers";
 import { connection } from "next/server";
-import { CACHE_TAGS, isCacheTag, type WorkReadingViewDto } from "@powlshaw/contracts";
+import {
+  CACHE_TAGS,
+  formatVisibleDisplayName,
+  isCacheTag,
+  type WorkReadingViewDto,
+} from "@powlshaw/contracts";
 import { getDatabase } from "@/server/db";
 import { getSessionActor, opaqueAccountScope, SESSION_COOKIE } from "@/server/auth/session";
 import { tryDecodeURIComponent } from "@/server/http/percent-decode";
 import { canEditManuscript } from "@/server/works/manuscript-access";
+import { isPublicWorkSlug } from "@/server/works/ids";
 import { loadWorkReadingView } from "@/server/works/reading";
 
 async function loadCachedPublicWorkView(
@@ -163,18 +169,47 @@ export async function resolveWorkReadingPageView(
   return bundle?.view ?? null;
 }
 
+async function loadPublishedMetadataCached(slug: string) {
+  "use cache";
+  cacheLife("hours");
+  cacheTag(CACHE_TAGS.work(slug), CACHE_TAGS.publicProfiles());
+  const { client } = await getDatabase();
+  const { rows } = await client.execute({
+    sql: `SELECT w.title, w.subtitle_hook, w.allow_robots_index, a.display_name
+            FROM works w
+            LEFT JOIN work_authors wa ON wa.work_id = w.id
+            LEFT JOIN authors a ON a.id = wa.author_id AND a.claimed_by_user_id IS NOT NULL
+           WHERE w.slug = ? AND w.visibility = 'published'
+           ORDER BY wa.sort_order, wa.author_id`,
+    args: [slug],
+  });
+  const row = rows[0];
+  if (!row) return null;
+  const title = String(row["title"]);
+  return {
+    title,
+    description: String(row["subtitle_hook"] || title),
+    allowRobotsIndex: Number(row["allow_robots_index"]) === 1,
+    authors: rows.flatMap((credit) => {
+      const name = credit["display_name"];
+      return typeof name === "string" ? [{ name: formatVisibleDisplayName(name) }] : [];
+    }),
+  };
+}
+
+export async function loadWorkMetadata(routeSlug: string) {
+  const slug = tryDecodeURIComponent(routeSlug);
+  if (!slug || !isPublicWorkSlug(slug) || !isCacheTag(`work:${slug}`)) return null;
+  return loadPublishedMetadataCached(slug);
+}
+
 export async function resolveCachedPublicWorkMetadata(routeSlug: string): Promise<{
   readonly title: string;
   readonly description: string;
   readonly allowRobotsIndex: boolean;
 } | null> {
-  const slug = tryDecodeURIComponent(routeSlug);
-  if (slug === null) return null;
-  const view = await resolveCachedPublicWorkViewSafe(slug);
-  if (!view) return null;
-  return {
-    title: view.work.title,
-    description: view.work.subtitleHook || view.work.title,
-    allowRobotsIndex: view.work.allowRobotsIndex,
-  };
+  const meta = await loadWorkMetadata(routeSlug);
+  if (!meta) return null;
+  const { title, description, allowRobotsIndex } = meta;
+  return { title, description, allowRobotsIndex };
 }

@@ -3,6 +3,7 @@ import { cacheTag, type CacheTag } from "@powlshaw/contracts";
 
 import { withWriteTransaction } from "../auth/identity.ts";
 import { mergePendingTagsInTransaction } from "../cache/pending-tags.ts";
+import { sweepPendingRevocations } from "../reading/revocation-push.ts";
 import {
   clearChapterDocuments,
   rebuildWorkChapterSearchDocument,
@@ -122,6 +123,11 @@ export async function reindexPendingWorksInTransaction(
 
 const REINDEX_CHUNK_SIZE = 5;
 
+// The route already sweeps four after the tick. Advance the same durable
+// cursor by one extra page on backlog, keeping the half-hour budget at eight.
+const ROUTE_SWEEP_LIMIT = 4;
+const REVOCATIONS_PER_TICK = 8;
+
 /** Standalone drain used by `after()`; never called on a read path. */
 export async function reindexPendingWorks(
   client: LibsqlClient,
@@ -203,17 +209,31 @@ export async function runEventsTick(
   const nowIso = now.toISOString();
   const reindexLimit = Math.max(1, Math.min(options.reindexLimit ?? 50, 500));
 
-  // Check the reindex queue even when no events have outstanding deadlines.
+  // Probe both queues in the same read, including when no deadlines are due.
   const probe = await client.execute({
-    sql: `SELECT id, writing_deadline_at, review_deadline_at, cron_notified_flags, 0 AS stale
+    sql: `SELECT id, writing_deadline_at, review_deadline_at, cron_notified_flags, 'deadline' AS kind
             FROM events WHERE ${PENDING_DEADLINES}
           UNION ALL
-          SELECT NULL, NULL, NULL, 0, 1
-           WHERE EXISTS (SELECT 1 FROM works WHERE needs_search_reindex = 1)`,
+          SELECT NULL, NULL, NULL, 0, 'reindex'
+           WHERE EXISTS (SELECT 1 FROM works WHERE needs_search_reindex = 1)
+          UNION ALL
+          SELECT NULL, NULL, NULL, 0, 'revocations'
+           WHERE EXISTS (SELECT 1 FROM site_settings
+                          WHERE key > 'mobile.revocation.' AND key < 'mobile.revocation/'
+                          LIMIT 1 OFFSET ?)`,
+    args: [ROUTE_SWEEP_LIMIT],
   });
+  if (probe.rows.some((row) => row["kind"] === "revocations")) {
+    try {
+      await sweepPendingRevocations(client, { limit: REVOCATIONS_PER_TICK - ROUTE_SWEEP_LIMIT });
+    } catch {
+      // A failed push must not prevent reminders, indexing or the route's sweep.
+    }
+  }
   const hasWork = probe.rows.some(
     (row) =>
-      numberValue(row["stale"]) === 1 || dueReminders(row as unknown as DeadlineRow, now) !== 0,
+      row["kind"] === "reindex" ||
+      (row["kind"] === "deadline" && dueReminders(row as unknown as DeadlineRow, now) !== 0),
   );
   if (!hasWork) {
     return {

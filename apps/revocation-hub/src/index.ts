@@ -1,4 +1,5 @@
 import type { Env } from "./cloudflare-types";
+import { logHubEvent } from "./hub";
 import { encodeBooks, verifyPush, verifySubscription } from "./token";
 export { RevocationHub } from "./hub";
 
@@ -57,15 +58,20 @@ export default {
         )
           return reject(400);
       }
-      return hub().fetch(
-        new Request("https://hub/ws", {
-          headers: {
-            Upgrade: "websocket",
-            "X-Hub-Books": encodeBooks(grant.books),
-            "X-Hub-Cursors": JSON.stringify(cursors),
-          },
-        }),
-      );
+      try {
+        return await hub().fetch(
+          new Request("https://hub/ws", {
+            headers: {
+              Upgrade: "websocket",
+              "X-Hub-Books": encodeBooks(grant.books),
+              "X-Hub-Cursors": JSON.stringify(cursors),
+            },
+          }),
+        );
+      } catch {
+        logHubEvent({ handler: "subscribe", outcome: "failed" });
+        return reject(503);
+      }
     }
     if (pathname === "/internal/revoke" && request.method === "POST") {
       const signature = request.headers.get("X-Revocation-Signature");

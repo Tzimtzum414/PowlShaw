@@ -1,5 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
-import { handle, headWhitespace } from "./worker.mjs";
+import { buildStaticAssets } from "./build.mjs";
+import {
+  classifyStaticAsset,
+  handle,
+  headWhitespace,
+  isAnonymousHtmlCandidate,
+  rotateNonceResponse,
+} from "./worker.mjs";
 const root = "https://powlshaw.com";
 const asset = {
   url: "https://github.com/Tzimtzum414/PowlShaw/releases/download/app-v3.7.0/PowlShaw.exe",
@@ -9,6 +16,7 @@ const asset = {
   byteSize: 20,
 };
 const snapshot = {
+  staticAssets: buildStaticAssets(),
   manifest: { tagName: "app-v3.7.0", latestVersion: "3.7.0", platformAssets: { windows: asset } },
   files: { "/offline-shell.html": "shelf", "/offline-shell.js": "script" },
   html: "{{heading}} {{version}} {{links}}",
@@ -16,6 +24,438 @@ const snapshot = {
 const req = (p, init = {}) => new Request(root + p, { headers: { accept: "text/html" }, ...init });
 const blocked = async () =>
   new Response(null, { status: 402, headers: { "x-vercel-error": "DEPLOYMENT_DISABLED" } });
+const standby = "powlshaw-test.netlify.app";
+const assets = snapshot.staticAssets;
+const audio = Object.keys(assets).find((p) => p.startsWith("/audio/") && p.endsWith(".mp3"));
+
+describe("edge shield", () => {
+  it("blocks crawlers, probes and retired routes before either upstream", async () => {
+    const send = vi.fn(async () => new Response(null));
+    for (const agent of [
+      "MJ12bot",
+      "semrushbot",
+      "AhrefsBot",
+      "DotBot",
+      "BLEXBot",
+      "DataForSeoBot",
+      "Reflectionbot",
+    ]) {
+      const res = await handle(
+        req("/", { method: "HEAD", headers: { "user-agent": "crawler (" + agent + "/1)" } }),
+        snapshot,
+        send,
+      );
+      expect(res.status).toBe(403);
+      expect(res.headers.get("x-powlshaw-edge-block")).toBe("crawler");
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+    }
+    for (const path of [
+      "/wp-login.php",
+      "/WP-ADMIN",
+      "/wp-admin/edit.php",
+      "/xmlrpc.php",
+      "/.env",
+      "/%2eenv.local",
+      "/.git",
+      "/.git/config",
+      "/_lore-teaser",
+      "/_lore-teaser/demo",
+      "/api/media/lore",
+      "/api/media/lore/x",
+      "/Lab/test",
+      "/lab//deep/path",
+      "/lab%2fretired",
+    ]) {
+      const response = await handle(req(path), snapshot, send, undefined, standby);
+      expect(response.status).toBe(404);
+      expect(response.headers.get("x-powlshaw-edge-block")).toBe("path");
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+    }
+    expect(send).not.toHaveBeenCalled();
+    for (const path of [
+      "/lab",
+      "/lab/",
+      "/.well-known/acme-challenge/test",
+      "/labs/a",
+      "/api/media/lorex",
+      "/.environment",
+    ])
+      expect((await handle(req(path), snapshot, send)).status).toBe(200);
+    await handle(
+      req("/", { method: "POST", headers: { "user-agent": "MJ12bot" } }),
+      snapshot,
+      send,
+    );
+    expect(send).toHaveBeenCalledTimes(7);
+  });
+});
+
+describe("public assets", () => {
+  it("builds stable exact URL policies from the public tree", () => {
+    const paths = Object.keys(assets);
+    expect(paths).toEqual([...paths].sort());
+    expect(paths.some((p) => p.includes("/."))).toBe(false);
+    expect(assets["/sw.js"]).toBeUndefined();
+    expect(assets[audio]).toEqual({ ttl: 31536000, immutable: true, rangeSafe: true });
+    for (const path of [
+      "/brand-mark.svg",
+      "/manifest.webmanifest",
+      "/fonts/og-display-subset.ttf",
+      "/plates/tower/tower-alpha-day.webp",
+    ])
+      expect(assets[path]).toEqual({ ttl: 604800 });
+    for (const dir of ["/fonts/", "/textures/", "/plates/tower/tones/"]) {
+      const path = paths.find((p) => p.startsWith(dir) && /\.[a-f0-9]{6,}\./.test(p));
+      expect(assets[path]).toEqual({ ttl: 31536000, immutable: true });
+    }
+    for (const path of ["/offline-shell.html", "/offline-shell.js"])
+      expect(assets[path]).toEqual({ ttl: 3600 });
+    for (const path of [
+      "/sw.js",
+      "/_next/image",
+      "/api/file.js",
+      "/unknown.svg",
+      "/_next/static/file.php",
+      "/favicon.ico?q=1",
+      "/_next/static/a.js?v=1",
+    ])
+      expect(classifyStaticAsset(req(path), new URL(root + path), snapshot)).toBeNull();
+  });
+
+  it.each([undefined, standby])(
+    "sanitizes assets and caches only full successes via %s",
+    async (host) => {
+      const run = (request, send) => handle(request, snapshot, send, undefined, host);
+      const headers = Object.fromEntries(
+        [
+          "cookie",
+          "authorization",
+          "host",
+          "forwarded",
+          "x-forwarded-for",
+          "x-real-ip",
+          "x-vercel-id",
+          "x-nf-id",
+          "x-ps-internal-user",
+          "x-middleware-test",
+          "rsc",
+          "next-router-state-tree",
+          "next-action",
+          "purpose",
+          "sec-purpose",
+        ].map((name) => [name, "test"]),
+      );
+      for (const [path, ttl, browser] of [
+        ["/_next/static/chunks/123ab.js", 31536000, "public, max-age=31536000, immutable"],
+        [audio, 31536000, "public, max-age=31536000, immutable"],
+        ["/brand-mark.svg", 604800, "public, max-age=86400, stale-while-revalidate=604800"],
+        ["/offline-shell.js", 3600, "public, max-age=300"],
+      ]) {
+        const send = vi.fn(
+          async () =>
+            new Response(null, {
+              headers: {
+                "cache-control": ttl === 3600 ? "no-cache" : "public, max-age=0, must-revalidate",
+              },
+            }),
+        );
+        const res = await run(req(path, { method: "HEAD", headers }), send);
+        const [[forwarded, init]] = send.mock.calls;
+        expect(forwarded.url).toBe((host ? "https://" + host : root) + path);
+        expect([...forwarded.headers]).toEqual([]);
+        expect(init.cf).toEqual({
+          cacheEverything: true,
+          cacheTtlByStatus: { 200: ttl, "201-299": -1, "300-399": -1, "400-599": -1 },
+        });
+        expect(res.headers.get("cache-control")).toBe(browser);
+      }
+      const send = vi.fn(
+        async () =>
+          new Response("ab", { status: 206, headers: { "content-range": "bytes 0-1/4" } }),
+      );
+      expect((await run(req(audio, { headers: { range: "bytes=0-1" } }), send)).status).toBe(206);
+      expect(send.mock.calls[0][0].headers.get("range")).toBe("bytes=0-1");
+      expect(send.mock.calls[0][1].cf).toEqual({ cacheTtl: -1 });
+      const pass = vi.fn(
+        async () =>
+          new Response(null, {
+            headers: { "set-cookie": "example=1", "cache-control": "no-cache" },
+          }),
+      );
+      expect((await run(req("/favicon.ico"), pass)).headers.get("cache-control")).toBe("no-cache");
+      await run(req("/sw.js", { headers: { cookie: "example=1" } }), pass);
+      expect(pass.mock.calls[1][0].headers.has("cookie")).toBe(true);
+      expect(pass.mock.calls[1][1]?.cf.cacheEverything).toBeUndefined();
+      const failure = host ? async () => new Response(null, { status: 502 }) : blocked;
+      expect(await (await run(req("/offline-shell.js"), failure)).text()).toBe("script");
+    },
+  );
+});
+
+const old = "AbCdEf0123456789+/_-AB==";
+const csp = "content-security-policy";
+const optIn = "x-powlshaw-edge-cache";
+const state = "x-powlshaw-edge-html";
+const flight = (nonce) => JSON.stringify({ nonce }) + JSON.stringify(JSON.stringify({ nonce }));
+const policy = "script-src 'self' 'nonce-" + old + "'; style-src 'nonce-" + old + "'";
+const authorized = (nonce) =>
+  '<script nonce="' +
+  nonce +
+  '">' +
+  flight(nonce) +
+  "</script><style nonce='" +
+  nonce +
+  "'></style><link nonce=" +
+  nonce +
+  ">";
+const untouched = [
+  "<script>" + flight(old) + "</script>",
+  '<script data-nonce="' + old + '" nonce="other">' + flight(old) + "</script>",
+  '<span nonce="' + old + '">' + old + "</span>",
+  '<!-- hosting attribution <script nonce="' + old + '"></script> -->',
+  "<p title='<script nonce=\"" + old + "\">'>test</p>",
+].join("");
+function page(extra = {}, body = authorized(old) + untouched, status = 200) {
+  return new Response(body, {
+    status,
+    headers: {
+      [csp]: policy,
+      [optIn]: "public, max-age=120",
+      "content-type": "text/html; charset=utf-8",
+      etag: "old",
+      age: "10",
+      "last-modified": "yesterday",
+      ...extra,
+    },
+  });
+}
+function edge() {
+  const entries = new Map();
+  const cache = {
+    match: vi.fn(async (key) => entries.get(key.url)?.clone()),
+    put: vi.fn(async (key, response) => {
+      entries.set(key.url, response);
+    }),
+  };
+  const pending = [];
+  const send = vi.fn(async () => page());
+  const options = { cache, anonHtmlCache: true, waitUntil: (promise) => pending.push(promise) };
+  const run = (request = req("/"), host, overrides) =>
+    handle(request, snapshot, send, undefined, host, { ...options, ...overrides });
+  return { entries, cache, send, pending, run };
+}
+function checkPrivate(response) {
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  for (const name of [optIn, "x-ps-cached-at", "content-length", "last-modified", "age", "etag"])
+    expect(response.headers.has(name)).toBe(false);
+}
+describe("anonymous homepage", () => {
+  it("rotates both authorized markup and Flight properties on MISS and each HIT", async () => {
+    const { entries, run, send } = edge();
+    const seen = new Set([old]);
+    for (const action of ["MISS", "HIT", "HIT"]) {
+      const res = await run();
+      checkPrivate(res);
+      expect(res.headers.get(state)).toBe(action);
+      const nonce = /'nonce-([^']+)'/.exec(res.headers.get(csp))[1];
+      expect(atob(nonce)).toHaveLength(16);
+      expect(seen.has(nonce)).toBe(false);
+      seen.add(nonce);
+      expect(res.headers.get(csp)).toBe(policy.replaceAll(old, nonce));
+      expect(await res.text()).toBe(authorized(nonce) + untouched);
+    }
+    expect(send).toHaveBeenCalledOnce();
+    const [copy] = entries.values();
+    expect(copy.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(copy.headers.get(csp)).toBe(policy);
+    expect(await copy.text()).toBe(authorized(old) + untouched);
+  });
+
+  it("rewrites Flight properties split across arbitrary HTMLRewriter chunks only in authorized scripts", async () => {
+    const output = [];
+    vi.stubGlobal(
+      "HTMLRewriter",
+      class {
+        on(selector, handler) {
+          expect(selector).toBe("script, style, link");
+          this.handler = handler;
+          return this;
+        }
+        transform(res) {
+          for (const nonce of [old, null, "other"]) {
+            let end;
+            this.handler.element({
+              tagName: "script",
+              getAttribute: () => nonce,
+              setAttribute: (name, value) => output.push([name, value]),
+              onEndTag: (fn) => {
+                end = fn;
+              },
+            });
+            let result = "";
+            for (const char of [...flight(old), ""]) {
+              let text = char;
+              this.handler.text({
+                text,
+                lastInTextNode: char === "",
+                remove: () => {
+                  text = "";
+                },
+                replace: (value, options) => {
+                  expect(options.html).toBe(true);
+                  text = value;
+                },
+              });
+              result += text;
+            }
+            output.push(result);
+            end?.();
+          }
+          return res;
+        }
+      },
+    );
+    try {
+      const res = await rotateNonceResponse(page(), old);
+      const nonce = /'nonce-([^']+)'/.exec(res.headers.get(csp))[1];
+      expect(output).toEqual([["nonce", nonce], flight(nonce), flight(old), flight(old)]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("serves stale once per request and deduplicates clean refreshes, expiring after 300s", async () => {
+    const { run, send, entries, pending } = edge();
+    await run();
+    const [copy] = entries.values();
+    copy.headers.set("x-ps-cached-at", String(Date.now() - 121000));
+    let resolve;
+    send.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    for (let i = 0; i < 2; i++) {
+      const res = await run(
+        req("/", { headers: { accept: "text/html", "x-forwarded-host": "ignored" } }),
+      );
+      expect(res.headers.get(state)).toBe("STALE");
+      checkPrivate(res);
+      expect(await res.text()).not.toContain(authorized(old));
+    }
+    expect(pending).toHaveLength(1);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect([...send.mock.calls[1][0].headers]).toEqual([["accept", "text/html"]]);
+    const hash = "script-src 'sha256-" + "a".repeat(43) + "='";
+    resolve(page({ [csp]: hash }, "hash shell"));
+    await Promise.all(pending);
+    const res = await run();
+    expect(res.headers.get(state)).toBe("HIT");
+    checkPrivate(res);
+    expect(await res.text()).toBe("hash shell");
+    expect(res.headers.get(csp)).toBe(hash);
+    const [fresh] = entries.values();
+    fresh.headers.set("x-ps-cached-at", String(Date.now() - 301000));
+    expect((await run()).headers.get(state)).toBe("MISS");
+  });
+
+  it("partitions by release and standby and tolerates an unavailable cache", async () => {
+    const { run, entries, cache } = edge();
+    await run();
+    await run(req("/"), standby);
+    await run(req("/"), undefined, { cacheVersion: "deploy2" });
+    expect(entries.size).toBe(3);
+    cache.match.mockRejectedValueOnce(Error("cache unavailable"));
+    cache.put.mockRejectedValueOnce(Error("cache unavailable"));
+    const res = await run();
+    checkPrivate(res);
+    expect(await res.text()).not.toContain(authorized(old));
+  });
+
+  it("never probes the cache outside the anonymous HTML allowlist or leaks opt-in headers", async () => {
+    const { run, cache } = edge();
+    const requests = [
+      "/reading/1",
+      "/desk/",
+      "/login",
+      "/register",
+      "/inbox",
+      "/api/test",
+      "/_forbidden",
+      "/?x=1",
+    ].map((path) => req(path));
+    requests.push(req("/", { method: "HEAD" }), req("/", { method: "POST" }), new Request(root));
+    for (const [key, value] of [
+      ["cookie", ""],
+      ["cookie", "ps_session=x"],
+      ["cookie", "ps_logged_in=1"],
+      ["cookie", "theme=x"],
+      ["authorization", ""],
+      ["rsc", "1"],
+      ["next-action", "1"],
+      ["next-router-prefetch", "1"],
+      ["next-router-segment-prefetch", "1"],
+      ["next-router-state-tree", "[]"],
+      ["purpose", "prefetch"],
+      ["sec-purpose", "prefetch;prerender"],
+      ["accept", "text/html,text/x-component"],
+      ["range", "bytes=0-1"],
+      ["upgrade", "websocket"],
+    ])
+      requests.push(req("/", { headers: { accept: "text/html", [key]: value } }));
+    for (const request of requests) {
+      expect(isAnonymousHtmlCandidate(request)).toBe(false);
+      const res = await run(request);
+      expect(res.headers.has(optIn)).toBe(false);
+      expect(res.headers.has(state)).toBe(false);
+    }
+    expect((await run(req("/"), undefined, { anonHtmlCache: false })).headers.has(optIn)).toBe(
+      false,
+    );
+    expect(cache.match).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it("admits exactly 512 KiB and keeps the synthetic template URL private", async () => {
+    const { run, send, entries } = edge();
+    const shell = "x".repeat(512 * 1024);
+    send.mockResolvedValueOnce(page({ [csp]: "default-src 'self'" }, shell));
+    const res = await run();
+    expect(res.headers.get(state)).toBe("MISS");
+    expect(await res.text()).toHaveLength(shell.length);
+    const [key] = entries.keys();
+    expect((await run(new Request(key))).status).toBe(404);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("rejects untrusted, ambiguous, oversized and non-HTML responses without truncation", async () => {
+    const { run, send, cache } = edge();
+    const tooBig = "界".repeat(175000);
+    for (const response of [
+      page({}, "error", 503),
+      page({ "set-cookie": "test=1" }),
+      new Response("no opt-in", { headers: { [csp]: policy, "content-type": "text/html" } }),
+      page({ [optIn]: "private" }),
+      page({ "content-type": "text/x-component" }),
+      page({ [csp]: "" }),
+      page({ [csp]: "invalid" }),
+      page({ [csp]: "script-src 'nonce'" }),
+      page({ [csp]: "script-src 'nonce-short'" }),
+      page({ [csp]: policy + " 'nonce-" + "B".repeat(22) + "'" }),
+      page({}, tooBig),
+    ]) {
+      const expected = await response.clone().text();
+      send.mockResolvedValueOnce(response);
+      const res = await run();
+      expect(res.headers.has(optIn)).toBe(false);
+      expect(res.headers.has(state)).toBe(false);
+      expect(await res.text()).toBe(expected);
+    }
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+});
+
 describe("secondary origin", () => {
   it("drops only the standalone charset newline and leaves scripts and attribution intact", () => {
     const h = headWhitespace(),

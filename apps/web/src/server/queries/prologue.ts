@@ -31,12 +31,7 @@ const COPY_OVERRIDES_KEY = "site.copy_overrides";
 /** Hard ceiling from `01 §5.1` / `09 §2.1`; a corrupted setting may not bloat the page. */
 const EPIGRAPH_POOL_MAX = 200;
 
-async function readSettingJson(client: LibsqlClient, key: string): Promise<unknown> {
-  const result = await client.execute({
-    sql: "SELECT value_json FROM site_settings WHERE key = ? LIMIT 1",
-    args: [key],
-  });
-  const raw = result.rows[0]?.["value_json"];
+function parseSettingJson(raw: unknown): unknown {
   if (typeof raw !== "string") return null;
   try {
     return JSON.parse(raw) as unknown;
@@ -71,11 +66,16 @@ function sanitizeCopyOverrides(raw: unknown): CopyOverridesMap | null {
  * settings silently fall back to the frozen defaults (`D67` / `I-04`).
  */
 export async function loadPrologueData(client: LibsqlClient): Promise<ProloguePayloadDto> {
-  const [rawPool, rawAudio, rawOverrides] = await Promise.all([
-    readSettingJson(client, EPIGRAPH_POOL_KEY),
-    readSettingJson(client, AUDIO_ASSET_KEY),
-    readSettingJson(client, COPY_OVERRIDES_KEY),
-  ]);
+  const result = await client.execute({
+    sql: "SELECT key, value_json FROM site_settings WHERE key IN (?, ?) OR key = ?",
+    args: [EPIGRAPH_POOL_KEY, AUDIO_ASSET_KEY, COPY_OVERRIDES_KEY],
+  });
+  const settings = new Map(
+    result.rows.map((row) => [row["key"], parseSettingJson(row["value_json"])]),
+  );
+  const rawPool = settings.get(EPIGRAPH_POOL_KEY);
+  const rawAudio = settings.get(AUDIO_ASSET_KEY);
+  const rawOverrides = settings.get(COPY_OVERRIDES_KEY);
 
   const pool = siteSettingSchemas["prologue.epigraph_pool"].safeParse(rawPool);
   const epigraphPool =

@@ -12,6 +12,9 @@ import { getDatabase } from "@/server/db";
 import {
   getReviewEventView,
   getReviewsIndexView,
+  loadReviewWorkspace,
+  projectReviewEventView,
+  type ReviewWorkspace,
   type ReviewsIndexView,
 } from "@/server/reviews/queries";
 
@@ -107,22 +110,12 @@ export async function loadReviewsOverviewData(): Promise<ReviewsIndexView> {
   return getReviewsIndexCached();
 }
 
-async function loadPublicReviewEventViewCached(
-  eventSlug: string,
-  trackSlug?: string,
-): ReturnType<typeof getReviewEventView> {
-  "use cache";
+function tagReviewWorkspace(eventSlug: string, eventId?: string) {
   try {
     cacheTag(CACHE_TAGS.event(eventSlug), CACHE_TAGS.reviewsIndex(), CACHE_TAGS.publicProfiles());
   } catch {
     cacheTag(CACHE_TAGS.reviewsIndex(), CACHE_TAGS.publicProfiles());
   }
-  const handle = await getDatabase();
-  const idRes = await handle.client.execute({
-    sql: "SELECT id FROM events WHERE slug = ? LIMIT 1",
-    args: [eventSlug],
-  });
-  const eventId = idRes.rows[0]?.["id"];
   if (typeof eventId === "string" && eventId.length > 0) {
     try {
       cacheTag(CACHE_TAGS.reviews(eventId));
@@ -130,14 +123,39 @@ async function loadPublicReviewEventViewCached(
       // Ignore invalid legacy id formats
     }
   }
-  const view = await getReviewEventView(handle.client, {
-    eventSlug,
+}
+
+async function loadGuestReviewWorkspaceCached(eventSlug: string) {
+  "use cache";
+  const { client } = await getDatabase();
+  const workspace = await loadReviewWorkspace(client, eventSlug);
+  if (workspace?.event.status === "archived") cacheLife("days");
+  else cacheLife("hours");
+  tagReviewWorkspace(eventSlug, workspace?.eventId);
+  return workspace;
+}
+
+async function loadPublicReviewEventViewCached(
+  workspace: ReviewWorkspace,
+  trackSlug?: string,
+): ReturnType<typeof getReviewEventView> {
+  "use cache";
+  tagReviewWorkspace(workspace.event.slug, workspace.eventId);
+  const { client } = await getDatabase();
+  const view = await projectReviewEventView(client, workspace, {
     ...(trackSlug ? { trackSlug } : {}),
     page: { offset: 0, limit: REVIEWS_PAGE_BATCH_SIZE },
   });
   if (view?.event.status === "archived") cacheLife("days");
   else cacheLife("hours");
   return view;
+}
+
+async function loadGuestReviewEventView(eventSlug: string, requested?: string) {
+  const workspace = await loadGuestReviewWorkspaceCached(eventSlug);
+  if (!workspace) return null;
+  const trackSlug = workspace.tracks.find((track) => track.slug === requested)?.slug;
+  return loadPublicReviewEventViewCached(workspace, trackSlug);
 }
 
 export async function loadPaginatedReviewWorkGroups(options: {
@@ -238,7 +256,7 @@ export async function loadReviewEventPageBundle(options: {
         page: { offset: 0, limit: REVIEWS_PAGE_BATCH_SIZE },
         ...(options.trackSlug ? { trackSlug: options.trackSlug } : {}),
       })
-    : await loadPublicReviewEventViewCached(options.eventSlug, options.trackSlug);
+    : await loadGuestReviewEventView(options.eventSlug, options.trackSlug);
 
   if (!view) return null;
 

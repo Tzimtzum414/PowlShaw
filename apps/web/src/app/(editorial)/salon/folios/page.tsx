@@ -4,9 +4,13 @@ import { CACHE_TAGS } from "@powlshaw/contracts";
 import { getDatabase } from "@/server/db";
 import { folioCollectionPreview } from "@/server/salon/collections";
 import { connection } from "next/server";
-import { loadSalonFoliosPageData } from "@/app/(editorial)/salon/_data";
+import { loadSalonViewerContext } from "@/app/(editorial)/salon/_data";
 import { SalonFoliosBoard } from "@/components/salon/SalonFoliosBoard";
-import type { SalonFoliosSearchParams } from "@/server/salon/folios";
+import {
+  getSalonFoliosView,
+  parseSalonFoliosQuery,
+  type SalonFoliosSearchParams,
+} from "@/server/salon/folios";
 import { getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 
 export const instant = false;
@@ -67,15 +71,16 @@ async function SalonFoliosStream({ searchParams }: Readonly<SalonFoliosPageProps
     q: firstParam(sp.q),
     cursor: firstParam(sp.cursor),
   };
-  const { view, query, viewer } = await loadSalonFoliosPageData(raw);
-  const { items: collections, total: totalCollections } =
+  const query = parseSalonFoliosQuery(raw);
+  const viewer = await loadSalonViewerContext();
+  const [view, { items: collections, total: totalCollections }] = await Promise.all([
+    getSalonFoliosView(viewer.actor, query),
     viewer.actor === null
-      ? await getPublicFolioCollectionPreviewCached(FOLIOS_COLLECTIONS_PREVIEW_LIMIT)
-      : await folioCollectionPreview(
-          (await getDatabase()).client,
-          true,
-          FOLIOS_COLLECTIONS_PREVIEW_LIMIT,
-        );
+      ? getPublicFolioCollectionPreviewCached(FOLIOS_COLLECTIONS_PREVIEW_LIMIT)
+      : getDatabase().then(({ client }) =>
+          folioCollectionPreview(client, true, FOLIOS_COLLECTIONS_PREVIEW_LIMIT),
+        ),
+  ]);
   return (
     <SalonFoliosBoard
       collections={collections}

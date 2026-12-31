@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET, maxDuration } from "../apps/web/src/app/api/internal/cron/events-tick/route";
+import * as database from "../packages/db/src/client";
+import { createP2Database, readSiteSetting } from "./helpers/p2-db";
 
 const originalSecret = process.env["CRON_SECRET"];
 
@@ -17,7 +19,7 @@ describe("events-tick workflow contract (M12)", () => {
       "utf8",
     );
 
-    expect(workflow).toContain('cron: "*/10 * * * *"');
+    expect(workflow).toContain('cron: "*/30 * * * *"');
     expect(workflow).toContain("workflow_dispatch:");
     expect(workflow).toContain("contents: read");
     expect(workflow).toContain("group: events-tick");
@@ -38,6 +40,33 @@ describe("events-tick workflow contract (M12)", () => {
 });
 
 describe("events-tick route auth contract", () => {
+  it("advances the revocation cursor by eight rows on a backlogged half-hour tick", async () => {
+    const db = await createP2Database();
+    const getDatabase = vi.spyOn(database, "getDatabase").mockResolvedValue(db);
+    try {
+      // Invalid events stay queued and advance the cursor without network I/O.
+      for (let i = 1; i <= 9; i++) {
+        await db.client.execute({
+          sql: "INSERT INTO site_settings(key, value_json, updated_at) VALUES (?, '{}', '2001-01-01')",
+          args: ["mobile.revocation." + i],
+        });
+      }
+      process.env["CRON_SECRET"] = "test-tick";
+      const response = await GET(
+        new Request("https://powlshaw.test/api/internal/cron/events-tick", {
+          headers: { authorization: "Bearer test-tick" },
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(await readSiteSetting(db.client, "cleanup.revocation_cursor")).toBe(
+        "mobile.revocation.8",
+      );
+    } finally {
+      getDatabase.mockRestore();
+      db.client.close();
+    }
+  });
+
   it("pins the long-running tick duration", () => {
     expect(maxDuration).toBe(300);
   });

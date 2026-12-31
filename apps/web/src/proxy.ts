@@ -1,5 +1,4 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { getDatabase } from "../../../packages/db/src/client";
 import { evaluateGate, type ProxyDecision } from "./server/proxy/gate";
 import {
   isRetiredLabSubpath,
@@ -15,7 +14,13 @@ import {
   stripInternalHeaders,
   verifyInternalRewrite,
 } from "./server/proxy/internal-signature";
-import { buildCspPolicy, createCspNonce, shouldApplyHtmlNonceCsp } from "./lib/server/csp";
+import {
+  buildCspPolicy,
+  createCspNonce,
+  isHtmlNavigation,
+  isPrerenderedRoute,
+  shouldApplyHtmlNonceCsp,
+} from "./lib/server/csp";
 import { createForbiddenResponse } from "./server/http/forbidden-response";
 import { requestOriginDecision } from "./server/http/origin";
 
@@ -77,25 +82,35 @@ export function canonicalSpecimenWheelPath(pathname: string): string | null {
   return pathname === canonical ? null : canonical;
 }
 
+const EDGE_CACHE_HEADER = "X-PowlShaw-Edge-Cache";
+const PUBLIC_FEED = /^\/(?:feed\.xml|salon\/feed\.xml|authors\/[^/]+\/feed\.xml)$/;
+const PUBLIC_ASSET =
+  /^\/api\/(?:og|media\/prologue\/audio|people\/[^/]+\/avatar|media\/avatars\/[^/]+\/[^/]+)$/;
+
+function forwardedHeaders(request: NextRequest): Headers {
+  const headers = new Headers(request.headers);
+  stripInternalHeaders(headers);
+  headers.delete(EDGE_CACHE_HEADER);
+  return headers;
+}
+
 function nextWithHeaders(
   request: NextRequest,
   decision: Extract<ProxyDecision, { kind: "pass" }>,
 ): NextResponse {
-  const headers = new Headers(request.headers);
-  stripInternalHeaders(headers);
+  const headers = forwardedHeaders(request);
   const canonicalPath = canonicalSpecimenWheelPath(request.nextUrl.pathname);
   // Judge the CSP against the route that will actually render. The canonical
   // edition is a build-time prerendered route, so it must stay hash-only and
   // must not receive a nonce that its cached shell cannot carry.
   const effectivePathname = canonicalPath ?? request.nextUrl.pathname;
-  const csp = shouldApplyHtmlNonceCsp({
+  const navigation = {
     method: request.method,
     pathname: effectivePathname,
     search: request.nextUrl.search,
     headers: request.headers,
-  })
-    ? buildCspPolicy(createCspNonce())
-    : null;
+  };
+  const csp = shouldApplyHtmlNonceCsp(navigation) ? buildCspPolicy(createCspNonce()) : null;
   // Next only stamps the nonce onto per-request scripts when it finds the
   // policy on the *request* headers it is about to render.
   if (csp) headers.set("Content-Security-Policy", csp);
@@ -105,6 +120,22 @@ function nextWithHeaders(
       })
     : NextResponse.next({ request: { headers } });
   applyDecisionHeaders(response, decision);
+  if (
+    effectivePathname === "/" &&
+    request.method === "GET" &&
+    !request.nextUrl.search &&
+    decision.actor === null &&
+    !decision.clearCookies &&
+    decision.reason === "public" &&
+    !headers.has("cookie") &&
+    !headers.has("authorization") &&
+    !headers.has("rsc") &&
+    !headers.has("next-router-prefetch") &&
+    !headers.has("next-action") &&
+    (csp !== null || (isPrerenderedRoute(effectivePathname) && isHtmlNavigation(navigation)))
+  ) {
+    response.headers.set(EDGE_CACHE_HEADER, "public, max-age=120, swr=180");
+  }
   // Same policy on the response so the browser also hashes the static shell and
   // accepts the nonce-bearing dynamic scripts. This overwrites the frozen
   // next.config header for navigations.
@@ -130,8 +161,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   }
   // Public quote coordinates are always resolved against the live public text.
   if (request.method === "GET" && /^\/api\/works\/[^/]+\/quote-resolve$/.test(pathname)) {
-    const headers = new Headers(request.headers);
-    stripInternalHeaders(headers);
+    const headers = forwardedHeaders(request);
     headers.delete("cookie");
     headers.delete("authorization");
     const response = NextResponse.next({ request: { headers } });
@@ -184,8 +214,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
         nowSeconds,
       });
     if (!valid) return plain(404, { "x-ps-gate": "1", "cache-control": "private, no-store" });
-    const headers = new Headers(request.headers);
-    stripInternalHeaders(headers);
+    const headers = forwardedHeaders(request);
     const response = NextResponse.next({ request: { headers } });
     applyPrivateNoStore(response.headers);
     response.headers.set("x-ps-gate", "1");
@@ -196,11 +225,27 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     return plain(503, { "x-ps-gate": "1", "cache-control": "private, no-store" });
   }
 
+  // Feed and asset handlers enforce their own visibility. Internal handlers
+  // verify the bearer secret even when a browser sends only a session cookie.
+  const read = request.method === "GET" || request.method === "HEAD";
+  if (
+    (read && (PUBLIC_FEED.test(pathname) || PUBLIC_ASSET.test(pathname))) ||
+    (read && pathname === "/api/internal/cron/events-tick") ||
+    (request.method === "POST" && pathname === "/api/internal/revalidate")
+  ) {
+    const response = NextResponse.next({ request: { headers: forwardedHeaders(request) } });
+    response.headers.set("x-ps-gate", "1");
+    return response;
+  }
+
   const sessionToken = readRequestCookie(request.headers.get("cookie"), SESSION_COOKIE_NAME);
   let decision: ProxyDecision;
   try {
     decision = await evaluateGate({
-      getClient: async () => (await getDatabase()).client,
+      getClient: async () => {
+        const { getDatabase } = await import("../../../packages/db/src/client");
+        return (await getDatabase()).client;
+      },
       pathname,
       search,
       sessionToken,

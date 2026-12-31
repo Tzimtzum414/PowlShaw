@@ -12,7 +12,7 @@ import {
   type CurrentReadingNavItem,
   type EventNavigation,
 } from "./_lib/events-data";
-import { getOptionalServerActor } from "./desk/_data";
+import { getRequestActor } from "@/server/auth/session";
 import { getDatabase } from "@/server/db";
 import { loadPublicAccountBadges } from "@/server/auth/public-badges";
 
@@ -23,7 +23,7 @@ async function AccountHeader({
   navigation: EventNavigation;
   currentReadingBooks: readonly CurrentReadingNavItem[];
 }) {
-  const actor = await getOptionalServerActor();
+  const actor = await getRequestActor();
   if (!actor) {
     return <EditorialHeader navigation={navigation} currentReadingBooks={currentReadingBooks} />;
   }

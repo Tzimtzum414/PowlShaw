@@ -81,7 +81,11 @@ const config: NextConfig = {
     ],
   },
   // Keep Next build type-checking in a worker thread rather than spawning the tsc CLI.
-  experimental: { useTypeScriptCli: false, workerThreads: true },
+  experimental: {
+    useTypeScriptCli: false,
+    workerThreads: true,
+    serverActions: { allowedOrigins: ["powlshaw.com"] },
+  },
   poweredByHeader: false,
   async headers() {
     return [
@@ -93,7 +97,7 @@ const config: NextConfig = {
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           {
             key: "Permissions-Policy",
-            value: "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+            value: "camera=(), microphone=(), geolocation=()",
           },
           ...(productionHttps
             ? [{ key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains" }]

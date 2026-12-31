@@ -101,6 +101,7 @@ export function requestOriginDecision(request: {
   headers: { get(name: string): string | null };
   nextUrl: { protocol: string; host: string };
 }): OriginDecision {
+  if (SAFE_METHODS.has(request.method.toUpperCase())) return { allowed: true };
   return evaluateRequestOrigin({
     method: request.method,
     origin: request.headers.get("origin"),

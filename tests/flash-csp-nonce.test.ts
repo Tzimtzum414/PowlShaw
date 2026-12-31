@@ -209,6 +209,34 @@ describe("Phase 0 CSP template", () => {
     expect(policy).not.toMatch(/__PHASE0_CSP_[A-Z_]+__/);
   });
 
+  it("invalidates cached policy and normalized routes on in-place template edits", () => {
+    const routes = ["about/"];
+    const template = useTemplate(finalizedTemplate({ prerenderedRoutes: routes }));
+    const nonce = createCspNonce();
+    expect(isPrerenderedRoute("/about")).toBe(true);
+    const policy = buildCspPolicy(nonce);
+    expect(buildCspPolicy(nonce)).toBe(policy);
+    routes[0] = "/other";
+    expect(isPrerenderedRoute("/about")).toBe(false);
+    expect(isPrerenderedRoute("other/")).toBe(true);
+    routes.length = 0;
+    expect(isCspTemplateResolved(template)).toBe(false);
+    expect(() => buildCspPolicy(nonce)).toThrow(/Unpatched/);
+    template.prerenderedRoutes = ["/new"];
+    expect(isPrerenderedRoute("/new")).toBe(true);
+    expect(buildCspPolicy(nonce)).toBe(policy);
+    for (const key of ["policyPrefix", "scriptSrc", "policyRest"] as const) {
+      const original = template[key];
+      template[key] += " 'nonce-forged'";
+      expect(() => buildCspPolicy(nonce)).toThrow(/Invalid Phase 0/);
+      template[key] = original;
+      expect(buildCspPolicy(nonce)).toBe(policy);
+    }
+    template.scriptSrc = "script-src 'self' " + hash("replacement");
+    expect(buildCspPolicy(nonce)).toContain(hash("replacement"));
+    expect(buildCspPolicy(nonce)).not.toContain(hash("shell-a"));
+  });
+
   it("rejects script-src templates that would weaken or break the static shell", () => {
     const nonce = createCspNonce();
     const invalid = [
@@ -283,6 +311,11 @@ describe("Phase 0 CSP template", () => {
     vi.stubEnv("R2_ENDPOINT", "https://media-r2.example.com");
     const { default: config } = await import("../apps/web/next.config");
     const routes = await config.headers?.();
+    expect(config.experimental?.serverActions?.allowedOrigins).toEqual(["powlshaw.com"]);
+    expect(routes?.find(({ source }) => source === "/:path*")?.headers).toContainEqual({
+      key: "Permissions-Policy",
+      value: "camera=(), microphone=(), geolocation=()",
+    });
     const production = routes
       ?.find(({ source }) => source === "/:path*")
       ?.headers.find(({ key }) => key === "Content-Security-Policy")?.value;
@@ -636,6 +669,94 @@ describe("proxy nonce wiring", () => {
     const request = asNextRequest(requestFor(pathname, init));
     return proxy(request);
   }
+
+  it("bypasses session resolution only for exact feed, asset and bearer handler paths", async () => {
+    useTemplate();
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("INTERNAL_REWRITE_SECRET", SECRET);
+    const readPaths = [
+      "/feed.xml",
+      "/salon/feed.xml",
+      "/authors/name/feed.xml",
+      "/api/og",
+      "/api/media/prologue/audio",
+      "/api/people/name/avatar",
+      "/api/media/avatars/name/file.webp",
+      "/api/internal/cron/events-tick",
+    ];
+    const forged = {
+      cookie: "ps_session=invalid",
+      "x-ps-internal-user": "forged",
+      "x-ps-internal-rewrite": "forged",
+      "x-powlshaw-edge-cache": "forged",
+    };
+    for (const pathname of [...readPaths, "/api/internal/revalidate"]) {
+      const methods = pathname === "/api/internal/revalidate" ? ["POST"] : ["GET", "HEAD"];
+      for (const method of methods) {
+        const response = await responseFor(pathname, { method, headers: forged });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("x-ps-gate")).toBe("1");
+        expect(response.headers.has("content-security-policy")).toBe(false);
+        expect(response.headers.has("x-powlshaw-edge-cache")).toBe(false);
+        expect(response.headers.has("x-middleware-request-x-powlshaw-edge-cache")).toBe(false);
+        expect(response.headers.has("x-middleware-request-x-ps-internal-user")).toBe(false);
+        expect(response.headers.has("x-middleware-request-x-ps-internal-rewrite")).toBe(false);
+      }
+    }
+    const bearer = await responseFor("/api/internal/revalidate", {
+      method: "POST",
+      headers: { authorization: "Bearer token" },
+    });
+    expect(bearer.headers.get("x-middleware-request-authorization")).toBe("Bearer token");
+    expect(gate.evaluate).not.toHaveBeenCalled();
+    for (const pathname of readPaths) {
+      await responseFor(pathname + "/extra", { headers: forged });
+      await responseFor(pathname, { method: "POST", headers: forged });
+    }
+    await responseFor("/api/internal/cleanup-expired", { method: "POST" });
+    expect(gate.evaluate).toHaveBeenCalledTimes(readPaths.length * 2 + 1);
+  });
+
+  it("opts in only a public, credential-free root HTML GET for either CSP mode", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("INTERNAL_REWRITE_SECRET", SECRET);
+    const header = "x-powlshaw-edge-cache";
+    for (const prerenderedRoutes of [["/"], ["/about"]]) {
+      useTemplate(finalizedTemplate({ prerenderedRoutes }));
+      const response = await responseFor("/", { headers: { [header]: "forged" } });
+      expect(response.headers.get(header)).toBe("public, max-age=120, swr=180");
+      expect(response.headers.has("x-middleware-request-" + header)).toBe(false);
+      if (!prerenderedRoutes.includes("/")) {
+        expect(response.headers.get("cache-control")).toBe("private, no-store");
+      }
+      for (const init of [
+        { method: "HEAD" },
+        { method: "POST" },
+        { search: "?a=b" },
+        { headers: { cookie: "unrelated=1" } },
+        { headers: { authorization: "Bearer token" } },
+        { headers: { rsc: "1" } },
+        { headers: { "next-router-prefetch": "1" } },
+        { headers: { "next-action": "action" } },
+        { headers: { purpose: "prefetch" } },
+        { headers: { accept: "text/x-component" } },
+        { headers: { accept: "application/json" } },
+      ]) {
+        expect((await responseFor("/", init)).headers.has(header)).toBe(false);
+      }
+      for (const change of [
+        { actor: { id: "member" } },
+        { clearCookies: true },
+        { reason: "db_unavailable_public" },
+      ]) {
+        gate.evaluate.mockResolvedValueOnce({ ...passDecision, ...change });
+        expect((await responseFor("/")).headers.has(header)).toBe(false);
+      }
+      for (const path of ["/home", "/about", "/works/title", "/feed.xml", "/api/og"]) {
+        expect((await responseFor(path)).headers.has(header)).toBe(false);
+      }
+    }
+  });
 
   it("sends the same nonce on the request and response headers and pins private, no-store", async () => {
     useTemplate();

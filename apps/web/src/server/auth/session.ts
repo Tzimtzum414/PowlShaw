@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { cache } from "react";
 import type { LibsqlClient } from "../../../../../packages/db/src/client";
 import { tryDecodeURIComponent } from "../http/percent-decode.ts";
 
@@ -69,6 +70,17 @@ export async function getSessionActor(
     status: "active",
   };
 }
+
+/** Server Component reads only. Actions and handlers must call getSessionActor directly. */
+export const getRequestActor = cache(async (): Promise<SessionActor | null> => {
+  const { connection } = await import("next/server");
+  await connection();
+  const { cookies } = await import("next/headers");
+  const token = (await cookies()).get(SESSION_COOKIE)?.value;
+  if (!token) return null;
+  const { getDatabase } = await import("../../../../../packages/db/src/client");
+  return getSessionActor((await getDatabase()).client, token);
+});
 
 export async function resolveActor(
   client: LibsqlClient,

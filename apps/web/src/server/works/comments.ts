@@ -12,7 +12,7 @@ import type { LibsqlClient } from "../db";
 import { sanitizeCommentHtml } from "./comment-html";
 import { loadWorkCredits } from "./credits";
 import type { WorkCredit } from "./credits";
-import { sha256Hex } from "./adjacent";
+import { publicCommentRef } from "./comment-ref.ts";
 import { isPublicWorkSlug } from "./ids";
 
 /**
@@ -96,10 +96,7 @@ function toSafeComment(row: CommentRow, credits: readonly WorkCredit[]): Created
 
 const PUBLIC_COMMENT_REF_PATTERN = /^c-[0-9a-f]{16}$/;
 
-/** Must stay byte-for-byte identical to `commentRef` in `reading.ts` (D48). */
-export function publicCommentRef(commentId: string): string {
-  return `c-${sha256Hex(`comment:${commentId}`).slice(0, 16)}`;
-}
+export { publicCommentRef };
 
 /**
  * Maps the opaque `c-<hash>` ref back to the raw `comments.id`, but only inside

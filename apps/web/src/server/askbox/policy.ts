@@ -59,6 +59,17 @@ export const FROM_ITEMS = `FROM askbox_items i LEFT JOIN works w ON w.id=i.targe
 export const FIELDS = `i.*, w.slug AS work_slug,w.title AS work_title,w.visibility AS work_visibility,e.slug AS event_slug,e.title AS event_title,
  (${recipient(VIEWER)} AND ${UNMUTED}) AS is_recipient, (i.sender_user_id=${VIEWER} AND i.group_ref IS NOT NULL) AS is_sender,${TEAM} AS is_team`;
 
+// Public projection excludes edit sources and private delivery state. Mask the
+// entire anonymous signature in SQL before badge resolution or caching.
+export const PUBLIC_FIELDS = `i.id,i.group_ref,i.question_text,i.created_at,i.is_anonymous,
+ CASE WHEN i.is_anonymous=0 THEN i.sender_user_id END AS sender_user_id,
+ CASE WHEN i.is_anonymous=0 THEN i.sender_display_name END AS sender_display_name,
+ CASE WHEN i.is_anonymous=0 AND i.sender_author_id IS NOT NULL THEN 1 END AS has_sender_author,
+ i.allow_public,i.status,i.recipient_user_id,i.answered_by_id,i.answer_byline,i.answer_html,
+ i.answered_at,i.edited_at,i.is_listed,i.target_event_id,${TEAM} AS is_team,
+ w.slug AS work_slug,w.title AS work_title,w.visibility AS work_visibility,
+ e.slug AS event_slug,e.title AS event_title`;
+
 // One authorization decision for rendering controls and changing a row inside a write transaction.
 export function operations(item: DeliveryRow, viewer: string | null): BoxOperation[] {
   const result: BoxOperation[] = [];

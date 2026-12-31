@@ -281,21 +281,44 @@ export async function loadWorkBySlug(client: LibsqlClient, slug: string): Promis
   return row ? toWorkRow(row) : null;
 }
 
-function loadPrimaryEvent(client: LibsqlClient, workId: string): Promise<EventRow | null> {
-  return client
-    .execute({
-      sql: `SELECT e.*
-              FROM event_submissions es
-              JOIN events e ON e.id = es.event_id
-             WHERE es.work_id = ? AND e.taken_down_at IS NULL AND es.advancement_status <> 'withdrawn'
+export interface PrimaryWorkEvent {
+  readonly eventId: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly currentRound: boolean;
+  readonly category: EventRow["category"];
+  readonly editionNumber: number | null;
+}
+
+export async function loadPrimaryEvent(
+  client: LibsqlClient,
+  workId: string,
+): Promise<PrimaryWorkEvent | null> {
+  const result = await client.execute({
+    sql: `SELECT e.id, e.slug, e.title, e.category, e.edition_number, e.round_code,
+                 (e.category='powlshaw_main' AND e.round_code IS NOT NULL AND EXISTS(
+                   SELECT 1 FROM events peer WHERE peer.category='powlshaw_main'
+                     AND peer.edition_number=e.edition_number AND peer.status<>'archived'
+                     AND peer.taken_down_at IS NULL
+                 )) AS current_round
+            FROM event_submissions es
+            JOIN events e ON e.id = es.event_id
+           WHERE es.work_id = ? AND e.taken_down_at IS NULL AND es.advancement_status <> 'withdrawn'
            ORDER BY e.created_at DESC, e.id DESC
-             LIMIT 1`,
-      args: [workId],
-    })
-    .then((result) => {
-      const row = result.rows[0];
-      return row ? toEventRow(row) : null;
-    });
+           LIMIT 1`,
+    args: [workId],
+  });
+  const row = result.rows[0];
+  if (!row) return null;
+  const title = readString(row, "title");
+  return {
+    eventId: readString(row, "id"),
+    slug: readString(row, "slug"),
+    title: row["current_round"] ? title + "\u00b7" + readString(row, "round_code") : title,
+    currentRound: !!row["current_round"],
+    category: readString(row, "category") as EventRow["category"],
+    editionNumber: readNullableNumber(row, "edition_number"),
+  };
 }
 
 /** Blind review has been removed sitewide; events are never in a blind phase. */
@@ -403,6 +426,7 @@ function randomWorkHref(
 }
 
 export interface ComputeAdjacentOptions {
+  readonly primaryEvent?: PrimaryWorkEvent | null;
   readonly work: WorkRow;
   readonly viewerMember: WorksViewer | null;
   readonly catalogue?: typeof loadPublishedCatalogue | undefined;
@@ -425,11 +449,14 @@ export async function computeAdjacentNavigation(
   readonly randomWorkHref: string | null;
 }> {
   const { work, viewerMember } = options;
-  const event = await loadPrimaryEvent(client, work.id);
+  const event =
+    options.primaryEvent === undefined
+      ? await loadPrimaryEvent(client, work.id)
+      : options.primaryEvent;
   let previous: WorkRow | undefined;
   let next: WorkRow | undefined;
   if (event !== null) {
-    const candidates = await loadEventWorks(client, event.id, viewerMember);
+    const candidates = await loadEventWorks(client, event.eventId, viewerMember);
     const ordered = orderBySlug(candidates);
     const index = ordered.findIndex((candidate) => candidate.id === work.id);
     previous = index > 0 ? ordered[index - 1] : undefined;

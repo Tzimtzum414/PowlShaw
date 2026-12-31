@@ -75,22 +75,50 @@ export const PHASE0_CSP_TEMPLATE: CspTemplate = {
   policyPrefix: PHASE0_CSP_POLICY_PREFIX,
   scriptSrc: PHASE0_CSP_SCRIPT_SRC,
   policyRest: PHASE0_CSP_POLICY_REST,
-  prerenderedRoutes: parsePrerenderedRoutes(PHASE0_CSP_PRERENDERED_ROUTES),
+  prerenderedRoutes: Object.freeze(parsePrerenderedRoutes(PHASE0_CSP_PRERENDERED_ROUTES)),
 };
 
-export function isCspTemplateResolved(template: CspTemplate): boolean {
+// Keep a snapshot of the fields, since tests patch the exported object in place.
+interface PolicyState {
+  policyPrefix: string;
+  scriptSrc: string;
+  policyRest: string;
+  routes: Set<string>;
+  resolved: boolean;
+  noncePrefix?: string;
+}
+
+let lastPolicy: PolicyState | undefined;
+
+function policyState(template: CspTemplate): PolicyState {
+  const { policyPrefix, scriptSrc, policyRest } = template;
+  const routes = normalizedRoutes(template.prerenderedRoutes);
+  if (
+    lastPolicy &&
+    lastPolicy.policyPrefix === policyPrefix &&
+    lastPolicy.scriptSrc === scriptSrc &&
+    lastPolicy.policyRest === policyRest &&
+    lastPolicy.routes === routes
+  ) {
+    return lastPolicy;
+  }
   // `parsePrerenderedRoutes` collapses a surviving routes placeholder to an
   // empty list, and a finalized build always has at least one complete route
   // (plus `/feed.xml`), so an empty list means the token was never replaced.
   // Without this check a chunk whose three policy tokens were patched but whose
   // routes token survived would look "resolved" and mint nonces for on-demand
   // static pages again.
-  return (
-    !PLACEHOLDER_TOKEN.test(template.policyPrefix) &&
-    !PLACEHOLDER_TOKEN.test(template.scriptSrc) &&
-    !PLACEHOLDER_TOKEN.test(template.policyRest) &&
-    template.prerenderedRoutes.length > 0
-  );
+  const resolved =
+    !PLACEHOLDER_TOKEN.test(policyPrefix) &&
+    !PLACEHOLDER_TOKEN.test(scriptSrc) &&
+    !PLACEHOLDER_TOKEN.test(policyRest) &&
+    routes.size > 0;
+  lastPolicy = { policyPrefix, scriptSrc, policyRest, routes, resolved };
+  return lastPolicy;
+}
+
+export function isCspTemplateResolved(template: CspTemplate): boolean {
+  return policyState(template).resolved;
 }
 
 function normalizePathname(pathname: string): string {
@@ -99,17 +127,37 @@ function normalizePathname(pathname: string): string {
   return value;
 }
 
-/** Exact, normalized lookup in the frozen prerendered-route list. */
+let routeIndex:
+  { source: readonly string[]; snapshot: readonly string[]; paths: Set<string> } | undefined;
+
+/** Production lists are frozen. Also detect edits to mutable lists supplied by tests. */
+function normalizedRoutes(routes: readonly string[]): Set<string> {
+  const index = routeIndex;
+  if (
+    index?.source === routes &&
+    (index.snapshot === routes ||
+      (index.snapshot.length === routes.length &&
+        index.snapshot.every((route, i) => route === routes[i])))
+  ) {
+    return index.paths;
+  }
+  routeIndex = {
+    source: routes,
+    snapshot: Object.isFrozen(routes) ? routes : routes.slice(),
+    paths: new Set(routes.map(normalizePathname)),
+  };
+  return routeIndex.paths;
+}
+
 export function isPrerenderedRoute(
   pathname: string,
   routes: readonly string[] = PHASE0_CSP_TEMPLATE.prerenderedRoutes,
 ): boolean {
-  const normalized = normalizePathname(pathname);
-  return routes.some((route) => normalizePathname(route) === normalized);
+  return normalizedRoutes(routes).has(normalizePathname(pathname));
 }
 
-function assertTemplatePolicy(template: CspTemplate, scriptSrc: string): void {
-  if (!isCspTemplateResolved(template)) {
+function assertTemplatePolicy(template: PolicyState, scriptSrc: string): void {
+  if (!template.resolved) {
     throw new Error("Unpatched Phase 0 CSP template");
   }
   if (!HASHED_SCRIPT_SRC.test(scriptSrc)) {
@@ -155,18 +203,15 @@ export const PHASE0_CSP_STABLE_INLINE_SCRIPT_HASHES: readonly string[] = Object.
  */
 export function buildCspPolicy(nonce: string, template: CspTemplate = PHASE0_CSP_TEMPLATE): string {
   if (!NONCE_VALUE.test(nonce)) throw new Error("Invalid CSP nonce");
-  const scriptSrc = template.scriptSrc.trim();
-  assertTemplatePolicy(template, scriptSrc);
-  const stable = PHASE0_CSP_STABLE_INLINE_SCRIPT_HASHES.join(" ");
-  return (
-    template.policyPrefix +
-    scriptSrc +
-    (stable.length > 0 ? " " + stable : "") +
-    " 'nonce-" +
-    nonce +
-    "'" +
-    template.policyRest
-  );
+  const state = policyState(template);
+  if (!state.noncePrefix) {
+    const scriptSrc = state.scriptSrc.trim();
+    assertTemplatePolicy(state, scriptSrc);
+    const stable = PHASE0_CSP_STABLE_INLINE_SCRIPT_HASHES.join(" ");
+    state.noncePrefix =
+      state.policyPrefix + scriptSrc + (stable.length > 0 ? " " + stable : "") + " 'nonce-";
+  }
+  return state.noncePrefix + nonce + "'" + state.policyRest;
 }
 
 /** Base64 of a random UUID, exactly what Next's nonce parser expects. */
@@ -174,12 +219,16 @@ export function createCspNonce(): string {
   return Buffer.from(randomUUID()).toString("base64");
 }
 
-function isHtmlNavigation(request: CspRequestView): boolean {
+export function isHtmlNavigation(request: CspRequestView): boolean {
   const { pathname } = request;
   if (normalizePathname(pathname) === "/feed.xml") return false;
   const accept = request.headers.get("accept");
   // A real RSC/prefetch fetch asks for `text/x-component`; it is data, not a document.
   if (accept && /text\/x-component/i.test(accept)) return false;
+  const purpose = request.headers.get("purpose");
+  if (purpose && purpose.split(",").some((value) => value.trim().toLowerCase() === "prefetch")) {
+    return false;
+  }
   // `Sec-Fetch-Dest: document` is the browser's own navigation signal, used when
   // Accept is missing or generic (`*/*`) but the request is still a document load.
   const destination = request.headers.get("sec-fetch-dest")?.trim().toLowerCase();
@@ -216,10 +265,6 @@ export function shouldApplyHtmlNonceCsp(
   const headers = request.headers;
   if (headers.get("rsc") !== null) return false;
   if (headers.get("next-router-prefetch") !== null) return false;
-  const purpose = headers.get("purpose");
-  if (purpose && purpose.split(",").some((value) => value.trim().toLowerCase() === "prefetch")) {
-    return false;
-  }
   if (isPrerenderedRoute(pathname, template.prerenderedRoutes)) return false;
   return true;
 }

@@ -124,6 +124,8 @@ function parseIpv6(ip: string): bigint | null {
   if (!lower.includes(":")) return null;
   const doubleColonParts = lower.split("::");
   if (doubleColonParts.length > 2) return null;
+  // An embedded IPv4 address can only occupy the final 32 bits.
+  if (doubleColonParts.length === 2 && doubleColonParts[0]?.includes(".")) return null;
 
   const parseSegmentList = (raw: string): number[] | null => {
     if (raw.length === 0) return [];
@@ -194,14 +196,15 @@ export function isCloudflareProxyIp(ip: string): boolean {
 
 function normalizeCandidateIp(raw: string | null): string | null {
   if (!raw) return null;
-  const candidate = (raw.split(",")[0] ?? "").trim();
+  const candidate = raw.trim();
   if (!/^[0-9a-fA-F:.]{3,45}$/.test(candidate)) return null;
   if (parseIpv4(candidate) === null && parseIpv6(candidate) === null) return null;
   return candidate.toLowerCase();
 }
 
 /**
- * M14 — `x-vercel-forwarded-for` / `x-real-ip` are trustworthy only when the
+ * M14 — Netlify attests only `x-nf-client-connection-ip`. Elsewhere,
+ * `x-vercel-forwarded-for` / `x-real-ip` are trustworthy only when the
  * platform itself overwrites them. On Vercel that is `VERCEL=1`; a self-hosted
  * deployment behind its own proxy can opt in with `PS_TRUST_PROXY_IP=1` only
  * when that proxy strips client-supplied copies. Everywhere else the headers
@@ -218,23 +221,23 @@ export function isPlatformClientIpTrusted(): boolean {
 
 /**
  * IP only comes from trusted platform forwarding headers (01 §4 R5).
- * When the platform-attested peer IP is an official Cloudflare Proxy egress IP
- * (or `PS_TRUST_CF_CONNECTING_IP=1`), unwrap `cf-connecting-ip` so visitors
- * behind Cloudflare do not share one rate-limit bucket per edge node; direct
- * callers that spoof `cf-connecting-ip` are ignored. Anything malformed
+ * When the platform-attested peer IP is an official Cloudflare Proxy egress IP,
+ * unwrap `cf-connecting-ip` so visitors do not share one rate-limit bucket
+ * per edge node. Ignore the visitor header on direct requests. A malformed peer
  * collapses to a single bucket; the hash keeps addresses out of the limiter
  * table and out of logs.
  */
 export function clientIpFromHeaders(headers: Headers): string {
   if (!isPlatformClientIpTrusted()) return UNTRUSTED_CLIENT_IP;
-  // Only accept the connecting IP supplied by the configured hosting platform.
+  // Only Vercel's forwarded chain permits a list. Duplicate connection or
+  // visitor headers are ambiguous and must never nominate a trusted peer.
   const platformRaw =
     process.env.PS_NETLIFY_ORIGIN === "1"
       ? headers.get("x-nf-client-connection-ip")
-      : (headers.get("x-vercel-forwarded-for") ?? headers.get("x-real-ip"));
+      : (headers.get("x-vercel-forwarded-for")?.split(",", 1)[0] ?? headers.get("x-real-ip"));
   const platformIp = normalizeCandidateIp(platformRaw);
   if (!platformIp) return "unknown";
-  if (process.env.PS_TRUST_CF_CONNECTING_IP === "1" || isCloudflareProxyIp(platformIp)) {
+  if (isCloudflareProxyIp(platformIp)) {
     const cfIp = normalizeCandidateIp(headers.get("cf-connecting-ip"));
     if (cfIp) return cfIp;
   }

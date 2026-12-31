@@ -237,13 +237,17 @@ export async function listAskboxWorksByScope(
   actor: string | null,
   scope: { readonly kind: "event"; readonly eventSlug: string } | { readonly kind: "standalone" },
   limit = 400,
+  resolvedEvent?: NonNullable<Awaited<ReturnType<typeof eventTarget>>>,
 ): Promise<BoxWorkDirectoryItem[]> {
   const safeLimit = Math.max(1, Math.min(limit, 500));
   const visList = actor ? "'published','members_only'" : "'published'";
 
   let eventInfo: { id: string; slug: string; title: string } | null = null;
   if (scope.kind === "event") {
-    eventInfo = await eventTarget(db, scope.eventSlug);
+    eventInfo =
+      resolvedEvent?.slug === scope.eventSlug
+        ? resolvedEvent
+        : await eventTarget(db, scope.eventSlug);
     if (!eventInfo) return [];
   }
 

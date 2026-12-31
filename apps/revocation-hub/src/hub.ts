@@ -10,12 +10,57 @@ export interface RevisionStore {
 
 type Peer = Pick<WebSocket, "send" | "close">;
 
-function reconnect(peer: Peer) {
+type HubEvent = {
+  handler:
+    | "webSocketMessage"
+    | "webSocketClose"
+    | "webSocketError"
+    | "serializeAttachment"
+    | "replay"
+    | "deliver"
+    | "subscribe"
+    | "deserializeAttachment";
+  outcome: "failed" | "closed" | "already_closed" | "close_failed";
+  closeCode?: number;
+  wasClean?: boolean | undefined;
+  bookBucket?: "1-10" | "11-100" | undefined;
+};
+
+export function logHubEvent({ handler, outcome, closeCode, wasClean, bookBucket }: HubEvent) {
+  console.warn({
+    scope: "revocation_hub",
+    handler,
+    outcome,
+    ...(closeCode !== undefined && { closeCode }),
+    ...(wasClean !== undefined && { wasClean }),
+    ...(bookBucket && { bookBucket }),
+  });
+}
+
+// close() may synchronously trigger another callback or throw after a disconnect.
+const closing = new WeakSet<Peer>();
+export function safeClose(peer: Peer, code?: number, reason?: string): HubEvent["outcome"] {
+  if (closing.has(peer)) return "already_closed";
+  closing.add(peer);
   try {
-    peer.close(1011, "Reconnect to reconcile");
+    if (
+      code !== undefined &&
+      Number.isInteger(code) &&
+      code >= 1000 &&
+      code < 5000 &&
+      ![1004, 1005, 1006, 1015].includes(code)
+    )
+      peer.close(code, reason);
+    else peer.close();
+    return "closed";
   } catch {
-    // Already closed.
+    return "close_failed";
   }
+}
+
+function reconnect(peer: Peer, handler: HubEvent["handler"], bookBucket?: HubEvent["bookBucket"]) {
+  const outcome = safeClose(peer, 1011, "Reconnect to reconcile");
+  logHubEvent({ handler, outcome, bookBucket });
 }
 
 function deliver(peer: Peer, message: string) {
@@ -23,7 +68,7 @@ function deliver(peer: Peer, message: string) {
     peer.send(message);
   } catch {
     // A stale socket must not block the remaining subscribers. Reconnect replays the stored state.
-    reconnect(peer);
+    reconnect(peer, "deliver");
   }
 }
 
@@ -124,12 +169,12 @@ export class RevocationHub {
           ids.length > 1600 ||
           ids.length % id.length
         ) {
-          reconnect(socket);
+          reconnect(socket, "deserializeAttachment");
           continue;
         }
         matches = contains(ids, id);
       } catch {
-        reconnect(socket);
+        reconnect(socket, "deserializeAttachment");
         continue;
       }
       if (matches) yield socket;
@@ -150,30 +195,34 @@ export class RevocationHub {
     const ids = await Promise.all(books.map(fingerprint));
     const { 0: client, 1: server } = new WebSocketPair();
     // No await between acceptance and replay, or between a conditional write and fan-out.
-    if (ids.length <= 10) {
-      this.state.acceptWebSocket(server, ids.map(tag));
-    } else {
-      const packed = new Uint8Array(16 * ids.length);
-      ids.forEach((id, i) => packed.set(id, i * 16));
-      this.state.acceptWebSocket(server, ["batch"]);
-      server.serializeAttachment(packed);
+    const batch = ids.length > 10;
+    this.state.acceptWebSocket(server, batch ? ["batch"] : ids.map(tag));
+    let handler: HubEvent["handler"] = "serializeAttachment";
+    try {
+      if (batch) {
+        const packed = new Uint8Array(16 * ids.length);
+        ids.forEach((id, i) => packed.set(id, i * 16));
+        server.serializeAttachment(packed);
+      }
+      handler = "replay";
+      this.core.replay(server, books, cursors);
+    } catch {
+      // Once accepted, finish the upgrade and signal a retry through the socket.
+      reconnect(server, handler, batch ? "11-100" : "1-10");
     }
-    this.core.replay(server, books, cursors);
     return new Response(null, { status: 101, webSocket: client } as ResponseInit);
   }
 
   webSocketMessage(socket: HibernatingSocket) {
-    socket.close(1008, "Read-only subscription");
+    const outcome = safeClose(socket, 1008, "Read-only subscription");
+    if (outcome !== "closed") logHubEvent({ handler: "webSocketMessage", outcome });
   }
-  webSocketClose(socket: HibernatingSocket, code: number, reason: string) {
-    // Synthetic disconnect codes (notably 1006) cannot appear in a close frame.
-    if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
-      socket.close(code, reason);
-    } else {
-      socket.close();
-    }
+  webSocketClose(socket: HibernatingSocket, code: number, reason: string, wasClean?: boolean) {
+    const outcome = safeClose(socket, code, reason);
+    if (outcome !== "closed" || code !== 1000 || wasClean === false)
+      logHubEvent({ handler: "webSocketClose", outcome, closeCode: code, wasClean });
   }
   webSocketError(socket: HibernatingSocket) {
-    socket.close(1011, "Reconnect to reconcile");
+    reconnect(socket, "webSocketError");
   }
 }

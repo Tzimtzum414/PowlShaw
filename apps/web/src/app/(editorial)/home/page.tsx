@@ -261,7 +261,7 @@ async function getChronicleRowsCached(): Promise<{
 export default async function HomePage() {
   const [data, { mainChronicleRows, specialActivityRows }, siteCopy, p3Copy, navigation] =
     await Promise.all([
-      getHomePageData(),
+      getHomePageData({ includeChronicle: false }),
       getChronicleRowsCached(),
       getResolvedSiteCopyCached(),
       getResolvedExtraCopyCached("p3"),

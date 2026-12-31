@@ -165,44 +165,104 @@ export function headWhitespace() {
   };
 }
 
-// One upstream attempt, including non-idempotent requests. No cookies or bearer
-// tokens are sent to a redirect target by this Worker.
-export async function secondary(req, send, host) {
-  if (!/^[a-z0-9-]+\.netlify\.app$/.test(host)) return unavailable(req);
-  const u = new URL(req.url);
-  u.hostname = host;
+const crawler = /\b(?:MJ12bot|SemrushBot|AhrefsBot|DotBot|BLEXBot|DataForSeoBot|Reflectionbot)\b/i;
+const blockedPath =
+  /^\/(?:(?:wp-login\.php|xmlrpc\.php|\.env(?:\.[^/]*)?)$|(?:wp-admin|\.git|_lore-teaser|api\/media\/lore)(?:\/|$)|lab\/.+)/i;
+const htmlKeyPath = "/.powlshaw-edge/html";
+
+export function shouldBlockAtEdge(req, url = new URL(req.url)) {
+  if (["GET", "HEAD"].includes(req.method) && crawler.test(req.headers.get("user-agent") ?? ""))
+    return "crawler";
+  let path = url.pathname;
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // Check the literal prefix even for malformed escapes.
+  }
+  path = path.replace(/[\\/]+/g, "/").replace(/\/$/, "");
+  return path === htmlKeyPath || blockedPath.test(path) ? "path" : null;
+}
+
+export function classifyStaticAsset(req, url, data) {
+  const path = url.pathname;
+  if (
+    !["GET", "HEAD"].includes(req.method) ||
+    url.search ||
+    /^\/(?:sw\.js$|api(?:\/|$)|_next\/image(?:\/|$))/.test(path)
+  )
+    return null;
+  if (/^\/_next\/static\/[a-zA-Z0-9_./-]+\.(?:js|css|woff2|png|svg|webp|avif|ico|json)$/.test(path))
+    return { ttl: 31536000, immutable: true };
+  return data?.staticAssets && Object.hasOwn(data.staticAssets, path)
+    ? data.staticAssets[path]
+    : null;
+}
+
+function originRequest(req, url, asset) {
   const headers = new Headers(req.headers);
   for (const name of [...headers.keys()]) {
     if (
       /^(?:host$|forwarded$|x-forwarded-|x-real-ip$|x-vercel-|x-nf-|x-ps-internal-|x-middleware-)/i.test(
         name,
-      )
+      ) ||
+      (asset &&
+        /^(?:cookie$|authorization$|rsc$|next-router-|next-action$|purpose$|sec-purpose$)/i.test(
+          name,
+        ))
     )
       headers.delete(name);
   }
-  const immutable =
-    /^\/_next\/static\/[a-zA-Z0-9_./-]+\.(?:js|css|woff2|png|svg)$/.test(u.pathname) &&
-    ["GET", "HEAD"].includes(req.method) &&
-    !u.search;
-  if (immutable) {
-    headers.delete("authorization");
-    headers.delete("cookie");
-  }
-  const init = {
+  return new Request(url, {
     method: req.method,
     headers,
     redirect: "manual",
     ...(req.body ? { body: req.body, duplex: "half" } : {}),
-  };
-  const response = await send(new Request(u, init), {
-    cf: immutable
-      ? { cacheEverything: true, cacheTtlByStatus: { 200: 86400, "400-599": -1 } }
-      : { cacheTtl: -1 },
   });
+}
+
+async function fetchAsset(req, url, send, asset) {
+  const cf = req.headers.has("range")
+    ? { cacheTtl: -1 }
+    : {
+        cacheEverything: true,
+        cacheTtlByStatus: { 200: asset.ttl, "201-299": -1, "300-399": -1, "400-599": -1 },
+      };
+  const response = await send(originRequest(req, url, asset), { cf });
+  if (response.status !== 200 || response.headers.has("set-cookie")) return response;
+  const control = response.headers.get("cache-control") ?? "";
+  if (control && !/(?:^|,)\s*(?:max-age\s*=\s*0|no-cache)\s*(?:,|$)/i.test(control))
+    return response;
+  const copy = new Response(response.body, response);
+  copy.headers.set(
+    "Cache-Control",
+    asset.immutable
+      ? "public, max-age=31536000, immutable"
+      : asset.ttl === 3600
+        ? "public, max-age=300"
+        : "public, max-age=86400, stale-while-revalidate=604800",
+  );
+  return copy;
+}
+
+// One upstream attempt, including non-idempotent requests. No cookies or bearer
+// tokens are sent to a redirect target by this Worker.
+export async function secondary(
+  req,
+  send,
+  host,
+  asset = classifyStaticAsset(req, new URL(req.url)),
+) {
+  if (!/^[a-z0-9-]+\.netlify\.app$/.test(host)) return unavailable(req);
+  const u = new URL(req.url);
+  u.hostname = host;
+  const response = asset
+    ? await fetchAsset(req, u, send, asset)
+    : await send(originRequest(req, u), { cf: { cacheTtl: -1 } });
   if (
     req.method === "GET" &&
     response.status === 200 &&
     response.body &&
+    typeof HTMLRewriter !== "undefined" &&
     /^text\/html\b/i.test(response.headers.get("content-type") ?? "")
   ) {
     const handler = headWhitespace();
@@ -224,7 +284,251 @@ export async function secondary(req, send, host) {
   return response;
 }
 
-export async function handle(req, data, send = fetch, bucket, standby) {
+const htmlLimit = 512 * 1024;
+const cspHeader = "Content-Security-Policy";
+const cacheHeader = "X-PowlShaw-Edge-Cache";
+const timestampHeader = "X-PS-Cached-At";
+const excludedHeaders = [
+  "cookie",
+  "authorization",
+  "rsc",
+  "next-router-prefetch",
+  "next-router-segment-prefetch",
+  "next-router-state-tree",
+  "next-action",
+  "range",
+  "upgrade",
+];
+
+export function isAnonymousHtmlCandidate(req, url = new URL(req.url)) {
+  const accept = req.headers.get("accept") ?? "";
+  return (
+    req.method === "GET" &&
+    url.origin === origin &&
+    url.pathname === "/" &&
+    !url.search &&
+    /(?:^|,)\s*text\/html\s*(?:[,;]|$)/i.test(accept) &&
+    !/text\/x-component/i.test(accept) &&
+    !excludedHeaders.some((name) => req.headers.has(name)) &&
+    !["purpose", "sec-purpose"].some((name) => /\bprefetch\b/i.test(req.headers.get(name) ?? ""))
+  );
+}
+
+function stripInternal(headers) {
+  headers.delete(cacheHeader);
+  headers.delete(timestampHeader);
+}
+
+// undefined rejects the template. null denotes an enforced policy without a nonce.
+function templateNonce(response) {
+  const h = response.headers;
+  if (
+    response.status !== 200 ||
+    !/^text\/html(?:\s*;|$)/i.test(h.get("content-type") ?? "") ||
+    h.has("set-cookie") ||
+    !/^public\b/i.test(h.get(cacheHeader) ?? "") ||
+    Number(h.get("content-length")) > htmlLimit
+  )
+    return;
+  const csp = h.get(cspHeader);
+  if (!csp || !/(?:^|;)\s*(?:default-src|script-src(?:-elem)?)\s+[^;\s]/i.test(csp)) return;
+  let nonce = null;
+  for (const token of csp.split(/[\s;,]+/)) {
+    if (!/nonce-|^'nonce'?$/i.test(token)) continue;
+    const match = /^'nonce-([A-Za-z0-9+/_-]{22,128}={0,2})'$/.exec(token);
+    if (!match || (nonce && nonce !== match[1])) return;
+    nonce = match[1];
+  }
+  return nonce;
+}
+
+function flightText(text, oldNonce, nextNonce) {
+  for (const quote of ['"', '\\"']) {
+    const prefix = quote + "nonce" + quote + ":" + quote;
+    text = text.replaceAll(prefix + oldNonce + quote, prefix + nextNonce + quote);
+  }
+  return text;
+}
+
+function rewriteStream(response, oldNonce, nextNonce) {
+  let parts = null;
+  return new HTMLRewriter()
+    .on("script, style, link", {
+      element(el) {
+        if (el.getAttribute("nonce") !== oldNonce) return;
+        el.setAttribute("nonce", nextNonce);
+        if (el.tagName === "script") {
+          parts = [];
+          el.onEndTag(() => {
+            parts = null;
+          });
+        }
+      },
+      text(chunk) {
+        if (!parts) return;
+        // The document was bounded before admission. A Flight property can span any chunks.
+        parts.push(chunk.text);
+        if (!chunk.lastInTextNode) return chunk.remove();
+        chunk.replace(flightText(parts.join(""), oldNonce, nextNonce), { html: true });
+        parts = [];
+      },
+    })
+    .transform(response);
+}
+
+// Node-only fallback for the generated shell. Tokenize complete start tags, skipping
+// comments, quoted attributes and raw text so markup-like strings cannot acquire a nonce.
+function rewriteShell(html, oldNonce, nextNonce) {
+  const tag = /<!--[\s\S]*?-->|<![^>]*>|<([a-z][^\s/>]*)(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
+  const attr = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/gy;
+  let output = "",
+    offset = 0,
+    match;
+  while ((match = tag.exec(html))) {
+    if (!match[1]) continue;
+    const name = match[1].toLowerCase();
+    let authorized = false;
+    if (["link", "script", "style"].includes(name)) {
+      attr.lastIndex = 1 + name.length;
+      let a;
+      while ((a = attr.exec(match[0]))) {
+        if (a[1].toLowerCase() !== "nonce") continue;
+        if ((a[2] ?? a[3] ?? a[4]) === oldNonce) {
+          const start = match.index + a.index + a[0].indexOf(oldNonce);
+          output += html.slice(offset, start) + nextNonce;
+          offset = start + oldNonce.length;
+          authorized = true;
+        }
+        break;
+      }
+    }
+    if (
+      !/^(?:script|style|title|textarea|xmp|iframe|noembed|noframes|noscript|plaintext)$/.test(name)
+    )
+      continue;
+    const end = new RegExp("</" + name + "\\s*>", "gi");
+    end.lastIndex = tag.lastIndex;
+    const close = end.exec(html);
+    if (!close || name === "plaintext") break;
+    if (authorized && name === "script") {
+      output +=
+        html.slice(offset, tag.lastIndex) +
+        flightText(html.slice(tag.lastIndex, close.index), oldNonce, nextNonce);
+      offset = close.index;
+    }
+    tag.lastIndex = end.lastIndex;
+  }
+  return output + html.slice(offset);
+}
+
+export async function rotateNonceResponse(response, oldNonce) {
+  const headers = new Headers(response.headers);
+  stripInternal(headers);
+  for (const name of [
+    "Content-Length",
+    "ETag",
+    "Last-Modified",
+    "Age",
+    "CDN-Cache-Control",
+    "Cloudflare-CDN-Cache-Control",
+  ])
+    headers.delete(name);
+  headers.set("Cache-Control", "private, no-store");
+  if (oldNonce === null) return new Response(response.body, { headers });
+  const nextNonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  headers.set(
+    cspHeader,
+    headers.get(cspHeader).replaceAll("'nonce-" + oldNonce + "'", "'nonce-" + nextNonce + "'"),
+  );
+  const source = new Response(response.body, { headers });
+  if (typeof HTMLRewriter !== "undefined") return rewriteStream(source, oldNonce, nextNonce);
+  return new Response(rewriteShell(await source.text(), oldNonce, nextNonce), { headers });
+}
+
+// Probe a clone so oversized, chunked HTML can still pass through intact on a miss.
+async function readTemplate(response) {
+  const nonce = templateNonce(response);
+  if (nonce === undefined || !response.body) return null;
+  const reader = response.clone().body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > htmlLimit) {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  void response.body.cancel().catch(() => {});
+  const headers = new Headers(response.headers);
+  headers.delete("Content-Length");
+  headers.delete("Content-Encoding");
+  return { nonce, response: new Response(new Blob(chunks), { headers }) };
+}
+
+async function deliverTemplate(template, state) {
+  const result = await rotateNonceResponse(template.response, template.nonce);
+  result.headers.set("X-PowlShaw-Edge-Html", state);
+  return result;
+}
+
+const refreshing = new Set();
+async function cachedHomepage(data, send, standby, { cache, cacheVersion, waitUntil }) {
+  const url = new URL(htmlKeyPath, origin);
+  url.searchParams.set("version", cacheVersion || data.manifest?.tagName || "v1");
+  url.searchParams.set("upstream", standby || "primary");
+  url.searchParams.set("path", "/");
+  const key = new Request(url);
+  // Neither the fill nor a refresh can inherit personalized or routing headers.
+  const load = async (refresh) => {
+    const request = new Request(origin, { headers: { accept: "text/html" }, redirect: "manual" });
+    const result = await route(request, data, send, undefined, standby, {});
+    const template = await readTemplate(result);
+    if (!template) {
+      if (refresh) void result.body?.cancel().catch(() => {});
+      return result;
+    }
+    const copy = refresh ? template.response : template.response.clone();
+    copy.headers.delete("Age");
+    copy.headers.set(timestampHeader, String(Date.now()));
+    copy.headers.set("Cache-Control", "public, max-age=300");
+    try {
+      await cache.put(key, copy);
+    } catch {
+      // A full or unavailable cache must not interrupt delivery.
+    }
+    if (!refresh) return deliverTemplate(template, "MISS");
+  };
+
+  let template, age;
+  try {
+    const cached = await cache.match(key);
+    if (cached) {
+      age = Date.now() - Number(cached.headers.get(timestampHeader));
+      if (age >= 0 && age <= 300000) template = await readTemplate(cached);
+      // A tee's cancellation waits for the other reader, which may outlive this request.
+      if (!template) void cached.body?.cancel().catch(() => {});
+    }
+  } catch {
+    // Unusable cache entries are misses. Never return a pristine template.
+  }
+  if (!template) return load(false);
+  if (age <= 120000) return deliverTemplate(template, "HIT");
+  if (waitUntil && !refreshing.has(key.url)) {
+    refreshing.add(key.url);
+    waitUntil(
+      load(true)
+        .catch(() => {})
+        .finally(() => refreshing.delete(key.url)),
+    );
+  }
+  return deliverTemplate(template, "STALE");
+}
+
+async function route(req, data, send, bucket, standby, options) {
   const u = new URL(req.url),
     p = u.pathname;
   const read = req.method === "GET" || req.method === "HEAD";
@@ -239,17 +543,29 @@ export async function handle(req, data, send = fetch, bucket, standby) {
     return Response.redirect(u.href, 307);
   }
   if (u.origin !== origin) return send(req);
+  const block = shouldBlockAtEdge(req, u);
+  if (block)
+    return answer(req, null, "text/plain", block === "crawler" ? 403 : 404, {
+      "X-PowlShaw-Edge-Block": block,
+    });
+  if (options.anonHtmlCache && options.cache && isAnonymousHtmlCandidate(req, u))
+    return cachedHomepage(data, send, standby, options);
+  const staticAsset = classifyStaticAsset(req, u, data);
   const { manifest, files, html } = data;
   const app = p.match(/^\/api\/app\/download\/([^/]+)\/([a-z0-9-]+)$/);
   const key = app?.[2];
   const asset =
     key && Object.hasOwn(manifest.platformAssets, key) ? manifest.platformAssets[key] : null;
   const pinned = asset && app[1] === manifest.tagName;
-  const publicRead = read && !req.headers.has("authorization");
+  const publicRead = read && (staticAsset !== null || !req.headers.has("authorization"));
   if (!publicRead || (!pinned && p !== "/service-status")) {
     let result;
     try {
-      result = standby ? await secondary(req, send, standby) : await send(req);
+      result = standby
+        ? await secondary(req, send, standby, staticAsset)
+        : staticAsset
+          ? await fetchAsset(req, u, send, staticAsset)
+          : await send(req);
     } catch {
       // Preserve cached books and published downloads if the upstream is unreachable.
       if (!publicRead) return unavailable(req);
@@ -342,8 +658,22 @@ export async function handle(req, data, send = fetch, bucket, standby) {
     status === 503 ? { "Retry-After": "900" } : {},
   );
 }
+export async function handle(req, data, send = fetch, bucket, standby, options = {}) {
+  const response = await route(req, data, send, bucket, standby, options);
+  if (!response.headers.has(cacheHeader) && !response.headers.has(timestampHeader)) return response;
+  const copy = new Response(response.body, response);
+  stripInternal(copy.headers);
+  return copy;
+}
+
 export default {
-  fetch(request, env) {
-    return handle(request, globalThis.POWLSHAW_SNAPSHOT, fetch, env.RELEASES, env.SECONDARY_HOST);
+  fetch(request, env, ctx) {
+    const data = globalThis.POWLSHAW_SNAPSHOT;
+    return handle(request, data, fetch, env.RELEASES, env.SECONDARY_HOST, {
+      anonHtmlCache: env.ANON_HTML_CACHE === "1",
+      cache: globalThis.caches?.default,
+      waitUntil: ctx?.waitUntil?.bind(ctx),
+      cacheVersion: env.CACHE_VERSION || data.manifest?.tagName || "v1",
+    });
   },
 };

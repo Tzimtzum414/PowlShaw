@@ -1,4 +1,4 @@
-import { ViewTransition } from "react";
+import { cache, ViewTransition } from "react";
 import { getResolvedSiteCopyCached } from "@/lib/ui/site-copy-server";
 import type { Metadata } from "next";
 import { PROLOGUE_EPIGRAPH_INIT_SCRIPT, PROLOGUE_EPIGRAPH_LEAD } from "@powlshaw/contracts";
@@ -20,11 +20,10 @@ import { getPrologueCachedData } from "@/server/queries/prologue";
 
 export const instant = false;
 
+const resolvePrologue = cache(() => getPrologueCachedData().catch(() => null));
+
 export async function generateMetadata(): Promise<Metadata> {
-  const [data, catalog] = await Promise.all([
-    getPrologueCachedData().catch(() => null),
-    getResolvedSiteCopyCached(),
-  ]);
+  const [data, catalog] = await Promise.all([resolvePrologue(), getResolvedSiteCopyCached()]);
   const title = data
     ? `${data.copy.brandTitle} · ${data.copy.brandLatin}`
     : catalog.chrome.siteTitle;
@@ -66,7 +65,7 @@ function isSamePool(a: readonly string[], b: readonly string[]): boolean {
  * - Corner feather hidden soundtrack (`0.28` volume, `800ms` fade) stops on route exit.
  */
 export default async function ProloguePage() {
-  const liveData = await getPrologueCachedData().catch(() => null);
+  const liveData = await resolvePrologue();
   const copy = liveData?.copy ?? SITE_COPY.prologue;
 
   // Use admin-configured DB pool when customized (value-compared since `'use cache'` clones arrays);

@@ -1,5 +1,17 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { countNetWords, extractReviewExcerpt, extractVisibleText } from "@powlshaw/contracts";
+import { loadPrologueData } from "../apps/web/src/server/queries/prologue";
+import { loadSalonFoliosView, parseSalonFoliosQuery } from "../apps/web/src/server/salon/folios";
+import { loadWorkReadingView } from "../apps/web/src/server/works/reading";
+import { buildWorkWriteTags } from "../apps/web/src/server/works/write-cache";
+import { isDefaultAskboxListing, loadAskboxPage } from "../apps/web/src/server/askbox/page";
+import {
+  sanitizeCompiledCss,
+  sanitizeReadingCss,
+  scopeWorkskinCss,
+} from "../apps/web/src/lib/server/workskin-sandbox";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { getReviewEventView, getReviewsIndexView } from "../apps/web/src/server/reviews/queries";
 import { computeAdjacentNavigation, loadWorkBySlug } from "../apps/web/src/server/works/adjacent";
@@ -11,12 +23,23 @@ import {
   seedTrack,
   seedReview,
   seedSubmission,
+  seedSalonPost,
+  seedSiteSetting,
   seedWork,
+  seedWorkAuthor,
 } from "./helpers/p2-db";
 import { loadAllPublicBulletins, loadHomePageData } from "../apps/web/src/server/queries/home";
 import { loadWorksFeed } from "../apps/web/src/server/seo/feed";
 import { loadAuthorProfile } from "../apps/web/src/server/auth/author-profile";
 import { searchPublicGroups } from "../apps/web/src/server/queries/search";
+
+vi.mock("server-only", () => ({}));
+vi.mock("@/server/db", () => ({ getDatabase: async () => ({ client }) }));
+vi.mock("@/server/auth/session", () => ({}));
+vi.mock("@/server/http/percent-decode", () => import("../apps/web/src/server/http/percent-decode"));
+vi.mock("@/server/works/ids", () => import("../apps/web/src/server/works/ids"));
+vi.mock("@/server/works/manuscript-access", () => ({}));
+vi.mock("@/server/works/reading", () => ({ loadWorkReadingView: vi.fn() }));
 
 let client: Awaited<ReturnType<typeof createP2Database>>["client"];
 beforeEach(async () => {
@@ -43,6 +66,143 @@ function trace() {
       .map(([q]: [string | { sql: string }, ...unknown[]]) => (typeof q === "string" ? q : q.sql))
       .filter((q) => !q.startsWith("EXPLAIN") && pattern.test(q));
 }
+it("reads all prologue settings once and keeps ordinary work writes off the gate", async () => {
+  await seedSiteSetting(client, "prologue.audio_asset_key", "/audio/prologue/theme.mp3");
+  await seedSiteSetting(client, "prologue.epigraph_pool", ["one", "two"]);
+  const queries = trace();
+  expect(await loadPrologueData(client)).toMatchObject({
+    epigraphPool: ["one", "two"],
+    audioAssetKey: "/audio/prologue/theme.mp3",
+  });
+  const settings = queries(/FROM site_settings/);
+  expect(settings).toHaveLength(1);
+  expect(await plan(settings[0]!)).toContain("SEARCH site_settings");
+  const tags = buildWorkWriteTags({ workSlug: "sample" });
+  expect(tags).toContain("home");
+  expect(tags).not.toContain("prologue");
+});
+
+it("skips both chronicle queries only in the web home projection", async () => {
+  await seedEvent(client, { category: "special_event", status: "archived" });
+  const queries = trace();
+  const chronicle = /SELECT edition_number, title, created_at|GROUP BY event_year/;
+  const now = Date.UTC(2026, 11, 1);
+  const web = await loadHomePageData(client, now, { includeChronicle: false });
+  expect(queries(chronicle)).toHaveLength(0);
+  const full = await loadHomePageData(client, now);
+  expect(queries(chronicle)).toHaveLength(2);
+  expect(full.chronicleSpecialYears).toHaveLength(1);
+  expect(web).toEqual({ ...full, chronicleEditions: [], chronicleSpecialYears: [] });
+});
+
+it("infers folio existence from visible results and bounds empty-page probes", async () => {
+  await seedWork(client, { slug: "folio", visibility: "published" });
+  await client.execute("UPDATE works SET folio_listed = 1");
+  const queries = trace();
+  const probes = /SELECT (?:1|COUNT\(\*\) AS total) FROM works w WHERE w.folio_listed/;
+  const full = await loadSalonFoliosView(client, null, parseSalonFoliosQuery());
+  expect(full.entries).toHaveLength(1);
+  expect(full.hasAny).toBe(true);
+  expect(queries(probes)).toHaveLength(0);
+  const empty = await loadSalonFoliosView(client, null, parseSalonFoliosQuery({ motif: "other" }));
+  expect(empty.entries).toHaveLength(0);
+  expect(empty.hasAny).toBe(true);
+  expect(queries(probes)).toEqual([expect.stringMatching(/^SELECT 1 .*LIMIT 1$/)]);
+});
+
+it("loads only public metadata and claimed pen names without reading the body", async () => {
+  const webRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
+  vi.doMock(webRequire.resolve("next/cache"), () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
+  const { loadWorkMetadata } = await import("../apps/web/src/app/(book)/works/_loader");
+  const workId = await seedWork(client, {
+    slug: "paper",
+    subtitleHook: "hook",
+    allowRobotsIndex: 1,
+  });
+  const userId = await seedUser(client);
+  const signed = await seedAuthor(client, { displayName: "Signed", claimedByUserId: userId });
+  const unclaimed = await seedAuthor(client, { displayName: "Unclaimed" });
+  await seedWorkAuthor(client, { workId, authorId: signed });
+  await seedWorkAuthor(client, { workId, authorId: unclaimed, role: "coauthor", sortOrder: 1 });
+  await seedWork(client, { slug: "restricted", visibility: "members_only" });
+  const queries = trace();
+  expect(await loadWorkMetadata("%70aper")).toEqual({
+    title: "paper",
+    description: "hook",
+    authors: [{ name: "Signed" }],
+    allowRobotsIndex: true,
+  });
+  expect(await loadWorkMetadata("restricted")).toBeNull();
+  expect(await loadWorkMetadata("bad%")).toBeNull();
+  const reads = queries(/SELECT/);
+  expect(reads).toHaveLength(2);
+  for (const sql of reads)
+    expect(sql).not.toMatch(/\*|content_html|comments|work_marks|salon_posts/);
+});
+
+it("shares even a missing primary event and filters narrow salon backlinks in SQL", async () => {
+  const workId = await seedWork(client, { slug: "essay", visibility: "published" });
+  const userId = await seedUser(client);
+  for (const visibility of ["public", "members_only"] as const) {
+    await seedSalonPost(client, {
+      userId,
+      visibility,
+      referencedWorkIds: [workId],
+      bodyHtml: "",
+      bodyMarkdown: "fallback",
+    });
+  }
+  const queries = trace();
+  const guest = await loadWorkReadingView(client, { slug: "essay", viewer: null });
+  expect(guest?.backlinks.totalSalonEchoCount).toBe(1);
+  expect(guest?.backlinks.salonEchoes[0]?.excerpt).toBe("fallback");
+  expect(queries(/FROM event_submissions es\s+JOIN events e/)).toHaveLength(1);
+  const sql = queries(/FROM salon_posts/)[0]!;
+  expect(sql).not.toMatch(/SELECT\s+\*|source_ref_json/);
+  expect(sql).toContain("visibility = 'public'");
+  expect(sql).toContain("(source_work_id = ? OR referenced_work_ids_json LIKE ?)");
+  const member = await loadWorkReadingView(client, {
+    slug: "essay",
+    viewer: { id: userId, status: "active" },
+  });
+  expect(member?.backlinks.totalSalonEchoCount).toBe(2);
+});
+
+it("bypasses PostCSS for empty authored and compiled styles", async () => {
+  const webRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
+  const parser = vi.spyOn(webRequire("postcss"), "parse");
+  const options = { workId: "id", workSlug: "essay" };
+  expect(scopeWorkskinCss("  ", options)).toEqual({ css: "", warnings: [] });
+  expect(sanitizeCompiledCss("", options)).toBe("");
+  expect(await sanitizeReadingCss("  ", options)).toBe("");
+  expect(parser).not.toHaveBeenCalled();
+  const css = ".work-skin-canvas .ws-note { color: red }";
+  expect(await sanitizeReadingCss(css, options)).toContain(".ws-note");
+  const compiled = scopeWorkskinCss(".note { color: red }", options).css;
+  expect(parser).toHaveBeenCalled();
+  expect(await sanitizeReadingCss(compiled, options)).toBe(sanitizeCompiledCss(compiled, options));
+});
+
+it("keeps targeted Askbox pages out of the default listing and resolves an event once", async () => {
+  expect(isDefaultAskboxListing({ mode: "work" })).toBe(true);
+  for (const input of [
+    { q: "" },
+    { page: 2 },
+    { event: "event" },
+    { ref: "question" },
+    { tab: "sent" as const },
+  ]) {
+    expect(isDefaultAskboxListing(input)).toBe(false);
+  }
+  await seedEvent(client, { slug: "event" });
+  const queries = trace();
+  await loadAskboxPage(client, null, { event: "event" });
+  expect(queries(/SELECT id,slug,title FROM events WHERE slug/)).toHaveLength(1);
+  const sql = queries(/JOIN eligible x/)[0]!;
+  expect(sql).not.toMatch(/i\.\*|answer_markdown/);
+  expect(sql).toContain("CASE WHEN i.is_anonymous=0 THEN i.sender_user_id END");
+});
+
 it("streams home and RSS from the recent publication index and comments from the live date index", async () => {
   const queries = trace();
   await loadHomePageData(client);
@@ -170,7 +330,12 @@ it("materializes overview works once and fetches only page and target bodies wit
   for (const slug of ["aa", "bb", "cc"]) {
     const workId = await seedWork(client, { id: slug, slug, visibility: "published" });
     const submissionId = await seedSubmission(client, { eventId, trackId, workId });
-    await seedReview(client, { eventId, trackId, submissionId, bodyMarkdown: slug });
+    await seedReview(client, {
+      eventId,
+      trackId,
+      submissionId,
+      bodyMarkdown: slug + " &lt;word&gt; <details>hidden</details>",
+    });
   }
   const queries = trace();
   await getReviewsIndexView(client);
@@ -190,5 +355,12 @@ it("materializes overview works once and fetches only page and target bodies wit
     ["2", 1],
     ["3", 1],
   ]);
+  const body = "bb &lt;word&gt; <details>hidden</details>";
+  const excerpt = extractReviewExcerpt(extractVisibleText(body, "count"));
+  expect(view?.workGroups[0]?.reviews[0]).toMatchObject({
+    excerpt60To85: excerpt,
+    netWordCount: countNetWords(body),
+  });
+  expect(Object.values(view!.matrixRows[0]!.cellsByReviewerKey)[0]?.excerpt85).toBe(excerpt);
   expect(queries(/r.body_markdown/)[0]).toContain("r.submission_id IN");
 });
