@@ -368,7 +368,6 @@ pub fn run() {
             if let Err(error) = native::install_selection_menu(app.handle()) {
                 eprintln!("WebView2 selection menu: {error:#}");
             }
-            library_ops::ensure_background_workers(app.handle());
             runtime::foreground(app.handle());
             Ok(())
         })

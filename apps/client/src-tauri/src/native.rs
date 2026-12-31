@@ -188,63 +188,67 @@ pub fn init(app: &AppHandle) -> Result<(PathBuf, Vault)> {
     #[cfg(mobile)]
     let root = default_root;
     let mut vault = vault(app);
-    let mut migrate = |path: PathBuf, scope: &str, keys: Vec<String>| -> Result<()> {
-        if path.try_exists()? {
-            ensure!(path.is_file() && !path.is_symlink());
-            ps_migration::migrate(&path, scope, || {
-                let mut ok = true;
-                for key in keys {
-                    if vault.get(&key)?.is_some() {
-                        continue;
-                    }
-                    if let Some(token) = legacy(app, &key)? {
-                        if ps_keystore::parse_legacy(&format!("capacitor-storage_{key}"), &token)
-                            .is_err()
-                        {
-                            ok = false;
-                            continue;
-                        }
-                        ok &= ps_keystore::transfer(
-                            &mut vault,
-                            &format!("capacitor-storage_{key}"),
-                            &token,
-                        )?;
-                        continue;
-                    }
-                    if key.starts_with("device_token_") {
-                        ok = false
-                    }
-                }
-                Ok(ok)
-            })?;
-        }
-        Ok(())
-    };
-    migrate(
+    migrate_partition(
+        app,
+        &mut vault,
         root.join("personal/library.sqlite"),
         "device",
         ["gdrive", "onedrive", "webdav", "s3"]
             .map(|p| format!("byos_refresh_{p}"))
             .into(),
     )?;
-    let accounts = root.join("accounts");
-    if accounts.try_exists()? {
-        ensure!(!accounts.is_symlink());
-        for entry in std::fs::read_dir(accounts)? {
-            let entry = entry?;
-            let scope = entry.file_name().into_string().ok().context("scope")?;
-            if entry.file_type()?.is_dir() && ps_db::safe_key(&scope) {
-                migrate(
-                    entry.path().join("account.sqlite"),
-                    &format!("acct:{scope}"),
-                    vec![format!("device_token_{scope}")],
-                )?;
-            }
-        }
-    }
-    crate::media::prune_abandoned_drops(&root.join("personal"));
-    refresh_mobile_network_snapshot(app);
     Ok((root, vault))
+}
+
+// An inactive account must not delay or prevent opening the device lock.
+pub fn migrate_account(app: &AppHandle, root: &Path, vault: &mut Vault, scope: &str) -> Result<()> {
+    ensure!(ps_db::safe_key(scope));
+    let accounts = root.join("accounts");
+    let dir = accounts.join(scope);
+    ensure!(!accounts.is_symlink() && !dir.is_symlink());
+    migrate_partition(
+        app,
+        vault,
+        dir.join("account.sqlite"),
+        &format!("acct:{scope}"),
+        vec![format!("device_token_{scope}")],
+    )
+}
+
+fn migrate_partition(
+    app: &AppHandle,
+    vault: &mut Vault,
+    path: PathBuf,
+    scope: &str,
+    keys: Vec<String>,
+) -> Result<()> {
+    if path.try_exists()? {
+        ensure!(path.is_file() && !path.is_symlink());
+        ps_migration::migrate(&path, scope, || {
+            let mut ok = true;
+            for key in keys {
+                if vault.get(&key)?.is_some() {
+                    continue;
+                }
+                if let Some(token) = legacy(app, &key)? {
+                    if ps_keystore::parse_legacy(&format!("capacitor-storage_{key}"), &token)
+                        .is_err()
+                    {
+                        ok = false;
+                        continue;
+                    }
+                    ok &=
+                        ps_keystore::transfer(vault, &format!("capacitor-storage_{key}"), &token)?;
+                    continue;
+                }
+                if key.starts_with("device_token_") {
+                    ok = false
+                }
+            }
+            Ok(ok)
+        })?;
+    }
+    Ok(())
 }
 pub fn back_intercept(app: &AppHandle, enabled: bool) -> Result<V> {
     #[cfg(target_os = "android")]

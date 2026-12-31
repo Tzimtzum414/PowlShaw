@@ -24,8 +24,25 @@ fn v3_upgrade_preserves_index_only_text_and_notes_across_reopen() -> Result<()> 
  INSERT INTO epub_notes(spine_id,book_id,chapter_index,paragraph_index,ordinal,label,body_text,start_utf16,end_utf16) VALUES('a','b',0,0,0,'第','说明',0,1);
  INSERT INTO marks(id,book_id,kind,note,updated_at) VALUES('m','b','note','keep',0);")?;
     drop(db);
-    for _ in 0..2 {
-        let p = Partition::open(root.path(), "device")?;
+    for pass in 0..2 {
+        let mut p = Partition::open(root.path(), "device")?;
+        assert_eq!(p.pending_fts_count()?, usize::from(pass == 0));
+        let rows = |p: &Partition| {
+            p.db.query_row(
+                "SELECT (SELECT count(*) FROM fts_map),count(*) FROM chapter_fts",
+                [],
+                |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+            )
+        };
+        if pass == 0 {
+            assert_eq!(rows(&p)?, (0, 0));
+            assert_eq!(p.search(Some("b"), "needle")?[0].snippet, "第一段 needle");
+            assert!(p.search(None, "needle")?.is_empty());
+            assert_eq!(p.drain_pending_fts_chunk(1)?, (1, true));
+            while p.drain_pending_fts_chunk(16)?.1 {}
+        }
+        assert_eq!(rows(&p)?, (2, 2));
+        assert_eq!(p.pending_fts_count()?, 0);
         assert!(p.db.query_row("SELECT user_version=4 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('chapter_fts_content','idx_chapter_fts_book_ordinal')) AND (SELECT body_text FROM epub_notes)='说明' AND (SELECT note FROM marks)='keep' FROM pragma_user_version",[],|r|r.get::<_,bool>(0))?);
         assert_eq!(p.search(None, "needle")?[0].snippet, "第一段 needle");
         assert_eq!(p.search(None, "段")?.len(), 2);

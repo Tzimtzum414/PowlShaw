@@ -173,6 +173,25 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
         ensure!(db.pragma_query_value(None, key, |r| r.get::<_, i64>(0))? == 1);
     }
     ensure!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))? == "wal");
+    // Avoid taking a writer lock or replaying V3 repairs on a current database.
+    // Retain the repair path for older queue layouts and missing lookup indexes.
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 4 {
+        ensure!(
+            db.query_row(
+                "SELECT scope FROM partition_identity WHERE singleton=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )? == scope,
+            "partition mismatch"
+        );
+        if db.query_row(
+            "SELECT count(*)=3 AND EXISTS(SELECT 1 FROM pragma_table_info('pending_fts_index') WHERE name='next_paragraph')
+             FROM sqlite_schema WHERE name IN ('pending_book_purges','spine_completion_lookup','bookmarks_in_order')",
+            [], |r| r.get::<_,bool>(0),
+        )? {
+            return verify_fts_config(db);
+        }
+    }
     let tx = db.unchecked_transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS partition_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),scope TEXT NOT NULL) STRICT")?;
     tx.execute(
@@ -252,14 +271,19 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
         }
     }
     migration_v4::migrate(&tx)?;
+    verify_fts_config(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn verify_fts_config(db: &Connection) -> Result<()> {
     ensure!(
-        tx.query_row(
+        db.query_row(
             "SELECT v FROM chapter_fts_config WHERE k='secure-delete'",
             [],
             |r| r.get::<_, i64>(0)
         )? == 1
     );
-    tx.commit()?;
     Ok(())
 }
 
@@ -718,6 +742,21 @@ impl Partition {
         })
     }
     pub fn open(dir: &Path, scope: &str) -> Result<Self> {
+        Self::open_inner(dir, scope, false)
+    }
+
+    /// The shell schedules ordinary device file cleanup on its purge worker.
+    /// Never defer the copyright barrier or open account content through here.
+    pub fn open_personal_for_startup(dir: &Path) -> Result<Self> {
+        Self::open_inner(dir, "device", true)
+    }
+
+    pub fn finish_personal_unlinks(&self) -> Result<()> {
+        ensure!(self.scope == "device");
+        self.unlink_pending(None)
+    }
+
+    fn open_inner(dir: &Path, scope: &str, defer_unlinks: bool) -> Result<Self> {
         let personal = scope == "device";
         for sub in if personal {
             &["covers", "originals", "fonts"][..]
@@ -752,11 +791,11 @@ impl Partition {
         // connection's WAL. A durable denial also covers a prior busy checkpoint
         // after all rows and pending_unlinks had already been removed.
         let needs_cleanup: bool = p.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_unlinks u
-                WHERE NOT EXISTS(SELECT 1 FROM pending_book_purges p WHERE p.book_id=u.book_id))
+            "SELECT (NOT ?1 AND EXISTS(SELECT 1 FROM pending_unlinks u
+                WHERE NOT EXISTS(SELECT 1 FROM pending_book_purges p WHERE p.book_id=u.book_id)))
              OR EXISTS(SELECT 1 FROM local_books WHERE status='taken_down')
-             OR EXISTS(SELECT 1 FROM denied_books WHERE account_scope=? AND reason='taken_down')",
-            [&p.scope],
+             OR EXISTS(SELECT 1 FROM denied_books WHERE account_scope=?2 AND reason='taken_down')",
+            params![defer_unlinks, p.scope],
             |row| row.get(0),
         )?;
         if needs_cleanup {

@@ -137,7 +137,7 @@ fn lock_config(input: &V) -> V {
 impl Client {
     pub(crate) fn open_personal(app: &AppHandle, host: Arc<ReaderHost>) -> Result<Self> {
         let (root, vault) = native::init(app)?;
-        let personal = Partition::open(&root.join("personal"), "device")?;
+        let personal = Partition::open_personal_for_startup(&root.join("personal"))?;
         prepare(&personal)?;
         sync::management::load_and_apply_network_prefs(&personal);
         Ok(Self {
@@ -154,35 +154,34 @@ impl Client {
     }
 
     pub fn open(app: &AppHandle, host: Arc<ReaderHost>) -> Result<Self> {
-        let (root, vault) = native::init(app)?;
-        let personal = Partition::open(&root.join("personal"), "device")?;
-        prepare(&personal)?;
-        sync::management::load_and_apply_network_prefs(&personal);
-        let mut c = Self {
-            personal,
-            account: None,
-            vault,
-            root,
-            host,
-            sessions: Default::default(),
-            reconciler: Default::default(),
-            epoch: Arc::default(),
-            verified: false,
-        };
+        Self::open_personal(app, host)?.restore_account(app)
+    }
+
+    pub(crate) fn restore_account(self, app: &AppHandle) -> Result<Self> {
+        let mut c = self;
+        crate::media::prune_abandoned_drops(&c.personal.dir);
+        native::refresh_mobile_network_snapshot(app);
         // Only the last active legacy account may resume. An explicit V3 logout
         // persists null, overriding the old value even if the old key still exists.
         let legacy=c.personal.db.query_row("SELECT json_extract(value_json,'$.accountScope') FROM golden_kv WHERE key='state_v1' AND json_valid(value_json)",[],|r|r.get::<_,Option<String>>(0)).optional()?.flatten();
         if let Some(scope) = get(&c.personal, "scope", json!(legacy))?.as_str()
             && ps_db::safe_key(scope)
-            && c.vault
+        {
+            native::migrate_account(app, &c.root, &mut c.vault, scope)?;
+            if c.vault
                 .get(&format!("device_token_{scope}"))
                 .context("vault_error")?
                 .is_some_and(|token| !token.is_empty())
-        {
-            c.activate(scope)?;
+            {
+                c.activate(scope)?;
+            }
         }
         Ok(c)
     }
+    pub(crate) fn app_lock_config(&self) -> Result<V> {
+        Ok(lock_config(&get(&self.personal, "lock", defaults("lock"))?))
+    }
+
     pub fn parts(&self) -> impl Iterator<Item = &Partition> {
         std::iter::once(&self.personal).chain(self.account.as_ref())
     }
@@ -321,10 +320,12 @@ impl Client {
                 name,
                 "reader_load_window" | "reader_load_chapters" | "reader_search_fts"
             )
-            && p.is_book_fts_pending(book).unwrap_or(false)
+            && let Some(target) = self
+                .parts()
+                .find(|part| part.is_book_fts_pending(book).unwrap_or(false))
         {
-            let _ = p.prioritize_fts_book(book);
-            library_ops::wake_fts_worker(app, p.dir.clone());
+            let _ = target.prioritize_fts_book(book);
+            library_ops::wake_fts_worker(app);
         }
         let ids = || -> Result<Vec<&str>> {
             a["bookIds"]
@@ -396,7 +397,7 @@ impl Client {
             "library_import_bytes" => {
                 let batch = crate::media::import_files(&mut self.personal, &a["files"])?;
                 if !batch.ids.is_empty() {
-                    library_ops::wake_fts_worker(app, self.personal.dir.clone());
+                    library_ops::wake_fts_worker(app);
                 }
                 self.imported_books(&batch.ids, batch.failures)
             }
@@ -530,7 +531,7 @@ impl Client {
             "library_scan_folder_preview" => library_ops::scan_folder_preview(self, app),
             "library_commit_folder_scan" => library_ops::commit_folder_scan(self, app, a),
             "library_import_paths" => library_ops::import_paths(self, app, a),
-            "library_fts_status" => library_ops::fts_status(p),
+            "library_fts_status" => library_ops::fts_status(p, self.account.as_ref()),
             "library_import_picker" => library_ops::import_picker(self, app, a),
             "reading_submit_pick_file" => native::pick_coreading_source(app, &self.personal.dir),
             "library_import_folder" | "library_add_watch_root" | "library_relink_file" => {
@@ -730,10 +731,7 @@ impl Client {
             {
                 reader::execute(self, n, a)
             }
-            "applock_get_config" => {
-                let saved = get(p, "lock", defaults("lock"))?;
-                Ok(lock_config(&saved))
-            }
+            "applock_get_config" => self.app_lock_config(),
             "applock_save_config" => {
                 let mut config = lock_config(&a["config"]);
                 let old = self.vault.get("lock_pin")?;

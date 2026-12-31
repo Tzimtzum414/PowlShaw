@@ -4440,11 +4440,13 @@ fn execute_remote(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<
             // The credential and active partition must switch together. A late
             // response from an older sign-in cannot reactivate that account.
             let session = c.current(app, |c| {
+                crate::native::migrate_account(app, &c.root, &mut c.vault, scope)?;
                 c.vault
                     .set(&format!("device_token_{scope}"), token)
                     .context("vault_error")?;
                 c.clear_logout_marker(scope)?;
                 c.activate(scope)?;
+                crate::library_ops::wake_fts_worker(app);
                 set(
                     c.account.as_ref().context("account")?,
                     "device_expires_at",

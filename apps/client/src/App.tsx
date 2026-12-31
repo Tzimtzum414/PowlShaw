@@ -1,4 +1,5 @@
 import { ReaderDisplayName, publicReaderName } from "./reader/ReaderDisplayName";
+import { readStartupLock } from "./startupLock";
 import { createReaderChrome } from "./reader/useReaderChrome";
 import {
   Activity,
@@ -989,7 +990,9 @@ export function App() {
     coverThumbnailsBytes: 0,
     ftsIndexBytes: 0,
   });
-  const [appLockLoaded, setAppLockLoaded] = useState<"pending" | "ready" | "error">("pending");
+  const [appLockLoaded, setAppLockLoaded] = useState<"pending" | "slow" | "ready" | "error">(
+    "pending",
+  );
   const [appLock, setAppLock] = useState<AppLockConfig>({
     enabled: false,
     hasPin: false,
@@ -1131,17 +1134,18 @@ export function App() {
     const generation = ++appLockSaveRef.current.readGeneration;
     setAppLockLoaded("pending");
     try {
-      await lockEvents.current;
-      await appLockSaveRef.current.chain;
-      const config = await port.getAppLockConfig();
+      const config = await readStartupLock(
+        async () => {
+          await lockEvents.current;
+          await appLockSaveRef.current.chain;
+          return port.getAppLockConfig();
+        },
+        () => {
+          if (generation === appLockSaveRef.current.readGeneration)
+            setAppLockLoaded((current) => (current === "pending" ? "slow" : current));
+        },
+      );
       if (generation !== appLockSaveRef.current.readGeneration) return;
-      if (
-        typeof config.enabled !== "boolean" ||
-        typeof config.hasPin !== "boolean" ||
-        (config.enabled && !config.hasPin)
-      ) {
-        throw new Error("应用锁设置不完整");
-      }
       setAppLock(config);
       setIsAppLocked(config.enabled && config.hasPin);
       setBackgroundMaskActive(
@@ -4946,7 +4950,14 @@ export function App() {
             </button>
           </>
         ) : (
-          <p role="status">正在读取应用锁设置…</p>
+          <p role="status" className="relative text-center">
+            正在读取应用锁设置…
+            {appLockLoaded === "slow" && (
+              <span className="absolute top-full left-1/2 mt-4 w-[min(20rem,85vw)] -translate-x-1/2 text-sm">
+                首次升级书库可能需要一些时间，请保持应用开启。
+              </span>
+            )}
+          </p>
         )}
       </main>
     );

@@ -190,6 +190,7 @@ pub(super) fn repair(db: &Connection, dir: &Path, scope: &str) -> Result<()> {
     ps_db::content::register(&tx)?;
     let items=tx.prepare("SELECT s.id,s.book_id,s.ordinal FROM spine_items s JOIN local_books b ON b.id=s.book_id
       WHERE s.kind='chapter' AND NOT EXISTS(SELECT 1 FROM fts_map WHERE spine_id=s.id)
+        AND NOT EXISTS(SELECT 1 FROM pending_fts_index WHERE book_id=b.id)
         AND b.availability='ready' AND b.status!='taken_down'
         AND (b.source_kind IN ('local','personal_cloud') OR (b.source_kind='reading_book' AND b.enrolled=1 AND NOT EXISTS(SELECT 1 FROM denied_local_books d WHERE d.id=b.id)))
         AND NOT EXISTS(SELECT 1 FROM quarantine q WHERE q.book_id=b.id)")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,usize>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;

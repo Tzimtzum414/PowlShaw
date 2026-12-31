@@ -75,7 +75,6 @@ DROP TRIGGER IF EXISTS drop_book_index;
 DROP INDEX IF EXISTS idx_chapter_fts_book_ordinal;
 DROP INDEX IF EXISTS idx_chapter_fts_book;
 ALTER TABLE chapter_fts RENAME TO old_fts;
-CREATE INDEX old_lookup ON old_fts_content(c0,c1,c2);
 CREATE VIRTUAL TABLE chapter_fts USING fts5(body, content='', contentless_delete=1, tokenize='trigram');
 INSERT INTO chapter_fts(chapter_fts,rank) VALUES('secure-delete',1);
 CREATE TABLE fts_map(
@@ -85,13 +84,4 @@ CREATE TABLE fts_map(
 CREATE TRIGGER drop_fts_row AFTER DELETE ON fts_map BEGIN
  DELETE FROM chapter_fts WHERE rowid=OLD.id;
 END;
--- Recover old index-only chapters before dropping the last text copy.
-UPDATE spine_items AS s SET paragraphs_json=(
- SELECT json_group_array(body) FROM (SELECT body FROM old_fts_content c
- JOIN old_fts f ON f.rowid=c.id WHERE c.c0=s.book_id AND c.c1=s.ordinal ORDER BY c.c2)
-) WHERE paragraphs_json IS NULL AND EXISTS(SELECT 1 FROM old_fts_content WHERE c0=s.book_id AND c1=s.ordinal);
-INSERT OR IGNORE INTO fts_map(id,spine_id,paragraph)
- SELECT f.rowid,s.id,f.paragraph FROM old_fts f JOIN spine_items s ON s.book_id=f.book_id AND s.ordinal=f.ordinal;
-INSERT INTO chapter_fts(rowid,body) SELECT m.id,f.body FROM fts_map m JOIN old_fts f ON f.rowid=m.id;
-DROP TABLE old_fts;
-PRAGMA user_version=4;
+-- migration_v4.rs recovers any index-only chapters before retiring old_fts.

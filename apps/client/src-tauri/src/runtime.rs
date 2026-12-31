@@ -73,7 +73,11 @@ enum Lane {
 fn personal_only(name: &str) -> bool {
     matches!(
         name,
-        "byos_gdrive_cancel_auth"
+        "applock_get_config"
+            | "applock_verify_pin"
+            | "applock_save_config"
+            | "applock_set_state"
+            | "byos_gdrive_cancel_auth"
             | "byos_onedrive_auth_cancel"
             | "byos_network_changed"
             | "byos_diagnose_network"
@@ -276,14 +280,15 @@ impl State {
             self.ensure_personal(app)?;
             let config = self.local(|c| crate::commands::get(&c.personal, "lock", Value::Null))?;
             self.install_privacy(&config);
+            library_ops::ensure_background_workers(app);
         }
         Ok(())
     }
 
-    fn promote(&self, open: impl FnOnce() -> Result<Client>) -> Result<()> {
+    fn promote(&self, open: impl FnOnce() -> Result<Client>) -> Result<bool> {
         let _startup = self.startup.lock().unwrap();
         if self.client.lock().unwrap().is_some() && !*self.personal_only.lock().unwrap() {
-            return Ok(());
+            return Ok(false);
         }
         // Opening the account is fallible. Keep the device client usable until
         // a complete replacement exists, including throughout vault access.
@@ -298,17 +303,22 @@ impl State {
             old.host
                 .close_many(old.sessions.values().map(String::as_str));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn init(&self, app: &AppHandle) -> Result<()> {
-        self.promote(|| Client::open(app, self.host.clone()))?;
-        self.init_privacy(app)
+        // Setup/focus may arrive before the first IPC. Publish the personal
+        // client first, so lock IPC never queues behind account promotion.
+        self.init_privacy(app)?;
+        if self.promote(|| self.personal_worker()?.restore_account(app))? {
+            library_ops::ensure_background_workers(app);
+        }
+        Ok(())
     }
 
     // Capture only owned inputs under client. Opening a WAL connection, the
-    // picker and all work on the catalog happen after the guard is released.
-    fn font_worker(&self) -> Result<Client> {
+    // picker and account restoration happen after the guard is released.
+    fn personal_worker(&self) -> Result<Client> {
         let (root, dir, vault) =
             self.local(|c| Ok((c.root.clone(), c.personal.dir.clone(), c.vault.clone())))?;
         Ok(Client {
@@ -464,7 +474,7 @@ impl State {
         match lane_for(name, args) {
             // Enumeration requires the privacy epoch but no database or client lock.
             Lane::Fonts => crate::system_fonts::list(),
-            Lane::CustomFonts => self.font_worker()?.execute(name, args, app),
+            Lane::CustomFonts => self.personal_worker()?.execute(name, args, app),
             Lane::Media => self.run_media(name, args, |method, payload| {
                 native::deliver_png(app, method, payload)
             }),
@@ -659,6 +669,27 @@ pub fn foreground(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lock_commands_use_only_the_device_and_preserve_the_barrier() -> Result<()> {
+        let mut access = crate::privacy::Access::default();
+        for cmd in [
+            "applock_get_config",
+            "applock_verify_pin",
+            "applock_save_config",
+            "applock_set_state",
+        ] {
+            assert!(personal_only(cmd));
+            assert_eq!(lane(cmd), Lane::Local);
+            assert!(access.begin(cmd).is_err());
+        }
+        access.configure(&serde_json::json!({"enabled":true,"hasPin":true}), true);
+        assert!(access.begin("applock_get_config").is_ok());
+        assert!(access.begin("applock_verify_pin").is_ok());
+        assert!(access.begin("applock_save_config").is_err());
+        assert!(access.begin("library_fts_status").is_err());
+        Ok(())
+    }
+
     #[test]
     fn lock_uses_receipt_times_and_ignores_a_second_cold_install() -> Result<()> {
         use crate::privacy::Receipt;
@@ -899,7 +930,25 @@ mod concurrency_tests {
         };
         *state.client.lock().unwrap() = Some(open()?);
         *state.personal_only.lock().unwrap() = true;
-        let mut worker = state.font_worker()?;
+        {
+            // Simulate a concurrent promotion waiting on the OS account vault.
+            let _startup = state.startup.lock().unwrap();
+            let config = json!({"enabled":true,"hasPin":true,"idleLockSeconds":300});
+            state.local(|c| commands::set(&c.personal, "lock", &config))?;
+            state.install_privacy(&config);
+            let name = "applock_get_config";
+            let epoch = state.privacy.lock().unwrap().begin(name)?;
+            let mut result = state.local(|c| c.app_lock_config())?;
+            state
+                .privacy
+                .lock()
+                .unwrap()
+                .finish(name, epoch, &mut result)?;
+            assert_eq!(result["locked"], true);
+            assert_eq!(result["hasPin"], true);
+            assert!(!root.path().join("accounts").exists());
+        }
+        let mut worker = state.personal_worker()?;
         let font = crate::media::fonts(
             &mut worker,
             "fonts_import_custom",
@@ -912,7 +961,7 @@ mod concurrency_tests {
         assert_eq!(state.local(|c| Ok(c.personal.scope.clone()))?, "device");
         state.promote(open)?;
         assert!(!*state.personal_only.lock().unwrap());
-        let mut full = state.font_worker()?;
+        let mut full = state.personal_worker()?;
         assert_eq!(
             crate::media::fonts(&mut full, "fonts_list_custom", &json!({}))?[0],
             font

@@ -353,6 +353,7 @@ pub(crate) fn storage_migrate(
                 .sync
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("migration_busy"))?;
+            let _fts_pause = crate::library_ops::pause_fts_for_move();
             let mut guard = state.client.lock().map_err(|_| anyhow::anyhow!("locked"))?;
             let old_client = guard.as_ref().context("client_unavailable")?;
             // Ensure no other SQLite writer holds WAL pages before closing handles.
@@ -439,6 +440,7 @@ pub(crate) fn storage_migrate(
                 }
             }
         })();
+        crate::library_ops::ensure_background_workers(&app_clone);
         match outcome {
             Ok(val) => job.finish(Ok(val)),
             Err(err) => {

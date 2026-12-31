@@ -250,6 +250,24 @@ static PURGE_RUNNING: AtomicBool = AtomicBool::new(false);
 static PURGE_WAKE: AtomicBool = AtomicBool::new(false);
 static FTS_RUNNING: AtomicBool = AtomicBool::new(false);
 static FTS_WAKE: AtomicBool = AtomicBool::new(false);
+// A data-root move must not copy a live index or leave a writer on the old root.
+static FTS_CONNECTIONS: Mutex<()> = Mutex::new(());
+static FTS_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn pause_fts_for_move() -> impl Drop {
+    struct Pause {
+        _guard: MutexGuard<'static, ()>,
+    }
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            FTS_PAUSED.store(false, Ordering::Release);
+        }
+    }
+    FTS_PAUSED.store(true, Ordering::Release);
+    Pause {
+        _guard: lock(&FTS_CONNECTIONS),
+    }
+}
 static PURGE_TARGETS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 // Serialize only the start/exit handshake. An arriving wake either belongs to
@@ -310,6 +328,9 @@ fn drain_purges(targets: Vec<(PathBuf, String)>, mut sweep: impl FnMut(&Partitio
         .into_iter()
         .filter_map(|(dir, scope)| attach(&dir, &scope).ok())
         .collect();
+    if let Some(device) = partitions.iter().find(|p| p.scope == "device") {
+        let _ = retry_busy(|| device.finish_personal_unlinks());
+    }
     while let Some(mut p) = partitions.pop_front() {
         let more = retry_busy(|| {
             if !p.has_pending_purges()? {
@@ -376,8 +397,44 @@ pub fn wake_purge_worker(
     });
 }
 
+struct FtsTarget {
+    dir: PathBuf,
+    scope: String,
+    // Each active account starts with its own zero epoch. Deactivation
+    // increments the old epoch before publishing a replacement.
+    epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl FtsTarget {
+    fn current(&self) -> bool {
+        self.epoch
+            .as_ref()
+            .is_none_or(|epoch| epoch.load(Ordering::Acquire) == 0)
+    }
+
+    fn personal(dir: &std::path::Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            scope: "device".into(),
+            epoch: None,
+        }
+    }
+}
+
+fn fts_targets(client: &Client) -> Vec<FtsTarget> {
+    let mut targets = vec![FtsTarget::personal(&client.personal.dir)];
+    if let Some((dir, scope)) = account_target(client) {
+        targets.push(FtsTarget {
+            dir,
+            scope,
+            epoch: Some(client.epoch.clone()),
+        });
+    }
+    targets
+}
+
 fn index_books(
-    dir: &std::path::Path,
+    targets: &[FtsTarget],
     mut report: impl FnMut(usize, bool),
     mut retry_delay: impl FnMut(Duration),
 ) -> Result<()> {
@@ -385,22 +442,58 @@ fn index_books(
     let mut pending = 0;
     loop {
         let pass = (|| -> Result<()> {
-            let mut p = attach(dir, "device")?;
-            let count = retry_busy(|| p.pending_fts_count())?;
-            if count == 0 {
-                return Ok(());
+            let mut queues = VecDeque::new();
+            let mut failed = None;
+            let mut count = 0;
+            for target in targets.iter().filter(|t| t.current()) {
+                match attach(&target.dir, &target.scope).and_then(|p| {
+                    let n = retry_busy(|| p.pending_fts_count())?;
+                    Ok((p, n))
+                }) {
+                    Ok((p, n)) if n > 0 => {
+                        count += n;
+                        queues.push_back((target, p));
+                    }
+                    Ok(_) => {}
+                    Err(e) => failed = Some(e),
+                }
             }
-            pending = count;
-            report(pending, true);
+            if count > 0 {
+                pending = count;
+                report(pending, true);
+            }
             let mut last = Instant::now();
-            loop {
-                let (_, more) = retry_busy(|| p.drain_pending_fts_chunk(ps_db::MAX_PARAGRAPHS))?;
-                retried = false;
-                if !more {
+            // Round robin. A busy or closed account cannot strand device work.
+            while let Some((target, mut p)) = queues.pop_front() {
+                if FTS_WAKE.load(Ordering::Acquire) || FTS_PAUSED.load(Ordering::Acquire) {
+                    // The start/exit handshake will snapshot the new targets.
                     return Ok(());
                 }
-                if last.elapsed() >= PROGRESS_INTERVAL {
-                    pending = p.pending_fts_count().unwrap_or(pending);
+                if target.current() {
+                    match retry_busy(|| {
+                        if !target.current() {
+                            return Ok((0, false));
+                        }
+                        p.drain_pending_fts_chunk(ps_db::MAX_PARAGRAPHS)
+                    }) {
+                        Ok((_, more)) => {
+                            retried = false;
+                            if more {
+                                queues.push_back((target, p));
+                            }
+                        }
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                if queues.is_empty() {
+                    break;
+                }
+                if last.elapsed() >= PROGRESS_INTERVAL && failed.is_none() {
+                    pending = queues
+                        .iter()
+                        .filter(|(t, _)| t.current())
+                        .try_fold(0, |n, (_, p)| p.pending_fts_count().map(|m| n + m))
+                        .unwrap_or(pending);
                     report(pending, true);
                     last = Instant::now();
                 }
@@ -410,16 +503,18 @@ fn index_books(
                     .is_some_and(|op| op.kind == "import");
                 thread::sleep(Duration::from_millis(if importing { 120 } else { 20 }));
             }
+            failed.map_or(Ok(()), Err)
         })();
-        // The connection is gone. Keep the running slot (and any concurrent
-        // wake) while waiting for one delayed pass per busy streak.
         match pass {
             Err(e) if db_busy(&e) && !retried => {
                 retried = true;
                 retry_delay(Duration::from_millis(250));
             }
             result => {
-                if pending != 0 {
+                if (pending != 0 || result.is_ok())
+                    && !FTS_WAKE.load(Ordering::Acquire)
+                    && !FTS_PAUSED.load(Ordering::Acquire)
+                {
                     report(if result.is_ok() { 0 } else { pending }, false);
                 }
                 return result;
@@ -428,9 +523,17 @@ fn index_books(
     }
 }
 
-pub fn wake_fts_worker(app: &AppHandle, personal_dir: PathBuf) {
+pub fn wake_fts_worker(app: &AppHandle) {
     let app = app.clone();
     start_worker("library-fts", &FTS_RUNNING, &FTS_WAKE, move || {
+        let _connections = lock(&FTS_CONNECTIONS);
+        if FTS_PAUSED.load(Ordering::Acquire) {
+            return;
+        }
+        // Only copy paths and the session token under the foreground mutex.
+        let Ok(targets) = app.state::<State>().local(|c| Ok(fts_targets(c))) else {
+            return;
+        };
         let report = |pending, indexing| {
             let _ = app.emit_to(
                 "main",
@@ -438,7 +541,7 @@ pub fn wake_fts_worker(app: &AppHandle, personal_dir: PathBuf) {
                 json!({"pendingBooks": pending, "indexing": indexing}),
             );
         };
-        if let Err(error) = index_books(&personal_dir, report, thread::sleep) {
+        if let Err(error) = index_books(&targets, report, thread::sleep) {
             let reason = if db_busy(&error) {
                 "busy"
             } else {
@@ -449,9 +552,14 @@ pub fn wake_fts_worker(app: &AppHandle, personal_dir: PathBuf) {
     });
 }
 
-pub fn fts_status(p: &Partition) -> Result<V> {
+pub fn fts_status(p: &Partition, account: Option<&Partition>) -> Result<V> {
+    let pending = p.pending_fts_count()?
+        + account
+            .map(Partition::pending_fts_count)
+            .transpose()?
+            .unwrap_or(0);
     Ok(
-        json!({"pendingBooks": p.pending_fts_count()?, "indexing": FTS_RUNNING.load(Ordering::Acquire)}),
+        json!({"pendingBooks": pending, "indexing": pending > 0 && FTS_RUNNING.load(Ordering::Acquire)}),
     )
 }
 
@@ -470,9 +578,14 @@ pub fn ensure_background_workers(app: &AppHandle) {
     #[cfg(target_os = "android")]
     READER_APP.get_or_init(|| app.clone());
     let state = app.state::<State>();
-    if let Ok((dir, account)) = state.local(|c| Ok((c.personal.dir.clone(), account_target(c)))) {
-        wake_purge_worker(app, dir.clone(), account);
-        wake_fts_worker(app, dir);
+    if let Ok((dir, account, pending)) = state.local(|c| {
+        let pending = c.parts().any(|p| p.pending_fts_count().unwrap_or(1) > 0);
+        Ok((c.personal.dir.clone(), account_target(c), pending))
+    }) {
+        wake_purge_worker(app, dir, account);
+        if pending {
+            wake_fts_worker(app);
+        }
     }
 }
 
@@ -1179,7 +1292,7 @@ mod imports {
                 if batch.ids.len() == 1
                     && let Some(app) = op.app
                 {
-                    wake_fts_worker(app, p.dir.clone());
+                    wake_fts_worker(app);
                 }
                 if let (Some(groups), Some(name)) = (&mut groups, &file.subfolder) {
                     groups.assign(p, name, &book)?;
@@ -1213,7 +1326,7 @@ mod imports {
         if !batch.ids.is_empty()
             && let Some(app) = op.app
         {
-            wake_fts_worker(app, p.dir.clone());
+            wake_fts_worker(app);
         }
         Ok(batch)
     }
@@ -1441,7 +1554,7 @@ pub fn import_picker(worker: &mut Client, app: &AppHandle, args: &V) -> Result<V
         args["mode"] == "link",
         None,
     )?;
-    wake_fts_worker(app, worker.personal.dir.clone());
+    wake_fts_worker(app);
     worker.imported_books(&batch.ids, batch.failures)
 }
 
@@ -1714,6 +1827,69 @@ mod tests {
     }
 
     #[test]
+    fn active_partition_counts_and_logout_follow_the_index_worker() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let personal = Partition::open(&root.path().join("personal"), "device")?;
+        let account = Partition::open(&root.path().join("account"), "acct:test")?;
+        for (p, kind) in [(&personal, "local"), (&account, "reading_book")] {
+            p.db.execute("INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at,enrolled)
+                          VALUES('b',?,'b','Book','TXT',0,1)", [kind])?;
+            p.db.execute_batch(
+                r#"INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
+                                VALUES('a','b',0,'chapter','a',1,'["needle"]')"#,
+            )?;
+            p.queue_deferred_fts("b")?;
+        }
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let targets = [
+            FtsTarget::personal(&personal.dir),
+            FtsTarget {
+                dir: account.dir.clone(),
+                scope: account.scope.clone(),
+                epoch: Some(epoch.clone()),
+            },
+        ];
+        assert_eq!(fts_status(&personal, Some(&account))?["pendingBooks"], 2);
+        let mut reports = Vec::new();
+        index_books(
+            &targets,
+            |n, running| reports.push((n, running)),
+            thread::sleep,
+        )?;
+        assert_eq!(reports.first(), Some(&(2, true)));
+        assert_eq!(reports.last(), Some(&(0, false)));
+        assert_eq!(fts_status(&personal, Some(&account))?["pendingBooks"], 0);
+        for p in [&personal, &account] {
+            assert_eq!(p.search(None, "needle")?.len(), 1);
+        }
+
+        account.queue_deferred_fts("b")?;
+        index_books(
+            &targets,
+            |_, running| {
+                if running {
+                    epoch.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            thread::sleep,
+        )?;
+        assert_eq!(fts_status(&personal, None)?["pendingBooks"], 0);
+        assert_eq!(account.pending_fts_count()?, 1);
+        // A new login receives its own epoch. A denial before the next
+        // write must discard this job, without indexing any new text.
+        account.record_denied_book("b", None, "taken_down")?;
+        let next = FtsTarget {
+            dir: account.dir.clone(),
+            scope: account.scope.clone(),
+            epoch: Some(Arc::default()),
+        };
+        index_books(&[next], |_, _| {}, thread::sleep)?;
+        assert_eq!(account.pending_fts_count()?, 0);
+        assert!(account.search(None, "needle")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn exhausted_fts_attempts_retry_once_without_a_new_wake() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let p = Partition::open(dir.path(), "device")?;
@@ -1731,7 +1907,7 @@ mod tests {
         )?);
         let mut reports = Vec::new();
         index_books(
-            dir.path(),
+            &[FtsTarget::personal(dir.path())],
             |n, active| reports.push((n, active)),
             |delay| {
                 assert_eq!(delay, Duration::from_millis(250));
@@ -1760,11 +1936,11 @@ mod tests {
                 defer_fts: true,
             },
         )?;
-        assert_eq!(fts_status(&p)?["pendingBooks"], 1);
+        assert_eq!(fts_status(&p, None)?["pendingBooks"], 1);
         drop(p);
         let mut reports = Vec::new();
         index_books(
-            dir.path(),
+            &[FtsTarget::personal(dir.path())],
             |n, active| reports.push((n, active)),
             thread::sleep,
         )?;
