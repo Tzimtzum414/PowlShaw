@@ -1027,6 +1027,7 @@ export type ByosProxyMode = "system" | "direct" | "custom";
 export type ByosApiProxyMode = ByosProxyMode | "auto" | "inherit";
 
 export type DriveProvider = "gdrive" | "onedrive";
+export type DriveChoices = Pick<DriveFinishInput, "syncBookFiles" | "autoSyncOnLaunch">;
 export interface DriveFinishInput {
   code: string;
   nonce: string;
@@ -1408,6 +1409,7 @@ export interface ByosStatus {
   readonly syncBookFiles: boolean;
   readonly autoSyncOnLaunch?: boolean;
   readonly lastSyncAt: string | null;
+  readonly retryAt?: number;
   readonly latestAttempt?: {
     readonly outcome?: string;
     readonly finishedAt?: number | null;

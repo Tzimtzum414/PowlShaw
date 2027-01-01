@@ -7,17 +7,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArictiaButton, Icon } from "@/components/primitives";
 import {
-  EXCERPT_PALETTES,
   EXCERPT_STYLE_LIST,
-  renderExcerptCardPng,
+  renderExcerptPreview,
   saveOrDownloadBlob,
   type ExcerptCardStyle,
 } from "@/stats/exlibris-export";
-import {
-  MOBILE_EXCERPT,
-  mobileQuoteMetrics,
-  type MobileExcerptColumns,
-} from "@/stats/excerpt-layout";
+import type { MobileExcerptColumns } from "@/stats/excerpt-layout";
+
+const columnKey = "ps:mobile:excerpt:columns:v1";
+function initialColumns(): MobileExcerptColumns {
+  try {
+    const value = localStorage.getItem(columnKey);
+    if (value === "single" || value === "double") return value;
+  } catch {
+    // Storage may be disabled in a private WebView.
+  }
+  return "auto";
+}
 
 const COLUMN_OPTIONS = [
   { key: "auto", label: "自动" },
@@ -49,7 +55,8 @@ export function ExcerptCardModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsideRef = useRef(false);
   const [style, setStyle] = useState<ExcerptCardStyle>("washi");
-  const [columns, setColumns] = useState<MobileExcerptColumns>("auto");
+  const [zoomed, setZoomed] = useState(false);
+  const [columns, setColumns] = useState<MobileExcerptColumns>(initialColumns);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saved" | "cancelled" | "error">("idle");
 
   useEffect(() => {
@@ -67,35 +74,38 @@ export function ExcerptCardModal({
     };
   }, [onClose]);
 
-  const theme = EXCERPT_PALETTES[style];
-  const {
-    fontSize,
-    leading,
-    columns: columnCount,
-  } = useMemo(
-    () =>
-      mobileQuoteMetrics(quote, columns, (text, font) => {
-        if (typeof document === "undefined") return Infinity;
-        const ctx = document.createElement("canvas").getContext("2d");
-        if (!ctx) return Infinity;
-        ctx.font = font;
-        return ctx.measureText(text).width;
-      }),
-    [quote, columns],
+  const options = useMemo(
+    () => ({ style, columns, quote, bookTitle, author, ...(note ? { note } : {}) }),
+    [style, columns, quote, bookTitle, author, note],
   );
-  const twoColumns = columnCount === 2;
+  const [preview, setPreview] = useState<{
+    options: typeof options;
+    image?: { blob: Blob; url: string; truncated: boolean };
+  }>();
+  const current = preview?.options === options ? preview : undefined;
+  useEffect(() => {
+    let active = true;
+    let url: string | undefined;
+    void renderExcerptPreview(options)
+      .then(({ blob, truncated }) => {
+        if (!active) return;
+        url = URL.createObjectURL(blob);
+        setPreview({ options, image: { blob, url, truncated } });
+      })
+      .catch(() => {
+        if (active) setPreview({ options });
+      });
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [options]);
 
   const handleSave = async () => {
+    if (!current?.image) return;
     setSaveStatus("idle");
     try {
-      const blob = await renderExcerptCardPng({
-        style,
-        columns,
-        quote,
-        bookTitle,
-        author,
-        ...(note ? { note } : {}),
-      });
+      const { blob } = current.image;
       const outcome = await saveOrDownloadBlob(blob, `powlshaw-excerpt-${style}.png`, bookTitle);
       setSaveStatus(outcome === "saved" ? "saved" : "cancelled");
       window.setTimeout(() => setSaveStatus("idle"), 2000);
@@ -126,7 +136,7 @@ export function ExcerptCardModal({
       className="fixed inset-0 flex h-dvh w-screen items-end justify-center bg-transparent p-0 sm:items-center sm:p-4"
     >
       <div className="flex max-h-[90dvh] min-w-0 w-full max-w-[600px] flex-col border border-[var(--border-control)] bg-[var(--bg-page)] text-[var(--ink-primary)]">
-        <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[var(--border-hair)] px-4">
+        <header className="flex min-h-[48px] shrink-0 items-center justify-between border-b border-[var(--border-hair)] px-4">
           <h2 className="m-0 font-[family-name:var(--font-display-serif)] text-[16px] font-normal">
             生成书摘图
           </h2>
@@ -141,49 +151,34 @@ export function ExcerptCardModal({
         </header>
 
         <div className="ps-drawer-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain gap-4 p-4">
-          <div className="min-w-0 shrink-0 p-3 sm:p-5" style={{ backgroundColor: theme.bg }}>
-            <div
-              className="min-w-0 px-4 py-5 sm:px-7 sm:pt-6"
-              style={{
-                backgroundColor: theme.sheet,
-                borderTop: `2px solid ${theme.accent}`,
-                color: theme.ink,
-                overflowWrap: "anywhere",
-              }}
-            >
-              <p
-                className="m-0 whitespace-pre-wrap"
-                style={{
-                  fontFamily: '"Noto Serif SC", serif',
-                  fontSize,
-                  lineHeight: `${leading}px`,
-                  columnCount: twoColumns ? 2 : 1,
-                  columnGap: MOBILE_EXCERPT.gap,
-                  columnRule: twoColumns ? `1px solid ${theme.muted}38` : undefined,
-                }}
+          {current?.image ? (
+            <div className="min-w-0 shrink-0 overflow-x-auto">
+              <button
+                type="button"
+                aria-pressed={zoomed}
+                aria-label="放大书摘图"
+                aria-description={`《${bookTitle}》书摘图，${author || "佚名"}。\n${quote}${note ? "\n批注：" + note : ""}`}
+                onClick={() => setZoomed((value) => !value)}
+                className={
+                  zoomed
+                    ? "block w-[560px] cursor-zoom-out border-0 bg-transparent p-0"
+                    : "mx-auto block w-full max-w-[560px] cursor-zoom-in border-0 bg-transparent p-0"
+                }
               >
-                {quote.trim()}
-              </p>
-              {note?.trim() ? (
-                <p
-                  className="mt-[18px] mb-0 whitespace-pre-wrap pl-3 font-[family-name:var(--font-marginalia)] text-[13.5px] leading-[1.65]"
-                  style={{ borderLeft: `2px solid ${theme.accent}`, color: theme.muted }}
-                >
-                  {note.trim()}
-                </p>
-              ) : null}
-              <div
-                className="mt-5 flex min-w-0 flex-wrap items-center justify-between gap-2 pt-2"
-                style={{ color: theme.muted }}
-              >
-                <span className="min-w-0 max-w-full truncate ps-ui-micro">
-                  《{bookTitle}》 · {author || "佚名"}
-                </span>
-                <span className="ps-latin-eyebrow min-w-0">POWLSHAW · EST. 2017</span>
-              </div>
+                <img className="block h-auto w-full" src={current.image.url} alt="" />
+              </button>
             </div>
-          </div>
+          ) : (
+            <p role="status">
+              {current ? "预览生成失败，请重新选择风格重试。" : "正在生成书摘图…"}
+            </p>
+          )}
 
+          {current?.image?.truncated && (
+            <p role="status" className="m-0 ps-ui-micro text-[var(--ink-muted)]">
+              正文或批注过长，已在图中用省略号标出。
+            </p>
+          )}
           <div
             role="group"
             aria-label="列数"
@@ -196,7 +191,14 @@ export function ExcerptCardModal({
                   key={item.key}
                   type="button"
                   aria-pressed={columns === item.key}
-                  onClick={() => setColumns(item.key)}
+                  onClick={() => {
+                    setColumns(item.key);
+                    try {
+                      localStorage.setItem(columnKey, item.key);
+                    } catch {
+                      /* Session-only preference. */
+                    }
+                  }}
                   className="min-h-[44px] min-w-[44px] cursor-pointer px-1 ps-ui-micro"
                   style={choiceStyle(columns === item.key)}
                 >
@@ -230,7 +232,7 @@ export function ExcerptCardModal({
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hair)] bg-[var(--bg-sheet)] px-4 py-3"
           style={{ paddingBottom: "calc(12px + var(--safe-area-bottom, 0px))" }}
         >
-          <ArictiaButton tone="zone" onClick={() => void handleSave()}>
+          <ArictiaButton disabled={!current?.image} tone="zone" onClick={() => void handleSave()}>
             {saveStatus === "saved"
               ? "已保存书摘图"
               : saveStatus === "cancelled"

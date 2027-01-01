@@ -40,6 +40,7 @@ import {
   driveFailure,
   currentPreset,
   canSync,
+  syncFeedback,
   connectionName,
   connectionStatus,
   readConnection,
@@ -2079,10 +2080,11 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
     try {
       // The native start command launches the browser exactly once.
       const cleanClientId = customClientId?.trim() || undefined;
-      const { started, nonce, expiresAtMs } = await onStartGoogleDriveAuth(
-        provider,
-        cleanClientId ? { customClientId: cleanClientId } : undefined,
-      );
+      const { started, nonce, expiresAtMs } = await onStartGoogleDriveAuth(provider, {
+        syncBookFiles,
+        autoSyncOnLaunch,
+        ...(cleanClientId ? { customClientId: cleanClientId } : {}),
+      });
       if (id !== attemptId.current) {
         if (nonce) attempt.cancel(nonce);
         return;
@@ -2960,20 +2962,7 @@ export function ByosSyncSheet(props: Props) {
     await runCloudAction(
       action,
       "正在同步…",
-      (latest: ByosStatus | void) => {
-        if (wasCancelled) return { state: "neutral", message: "已取消同步。" };
-        if (!latest) return { state: "neutral", message: "请在同步记录中确认本次结果。" };
-        if (latest.conflicts.length) {
-          return { state: "neutral", message: "请核对两个版本，再继续同步。" };
-        }
-        if (latest.omittedBookFiles) {
-          return {
-            state: "neutral",
-            message: `有 ${latest.omittedBookFiles} 份原书文件未同步，请在「原书管理」查看。`,
-          };
-        }
-        return { state: "success", message: item ? "这本书已同步。" : "已与云盘同步。" };
-      },
+      (latest: ByosStatus | void) => syncFeedback(latest, wasCancelled, !!item),
       "同步失败，请检查网络和云盘配置后重试。",
       async () => {
         setSyncing(true);
@@ -3120,7 +3109,8 @@ export function ByosSyncSheet(props: Props) {
         const states = ids.map((id) => next.results?.find((r) => r.bookId === id)?.state);
         const confirmed = states.filter((state) => state === "confirmed").length;
         const pending = states.filter((state) => state === "pending").length;
-        const failed = ids.length - confirmed - pending;
+        const skipped = states.filter((state) => state === "skipped").length;
+        const failed = ids.length - confirmed - pending - skipped;
         if (confirmed === ids.length)
           return {
             state: "success",
@@ -3131,6 +3121,7 @@ export function ByosSyncSheet(props: Props) {
           message: [
             confirmed && "已删除 " + confirmed + " 本",
             pending && pending + " 本待确认，下次同步时重试",
+            skipped && skipped + " 本已取消，不会自动删除",
             failed && failed + " 本删除未完成，请检查后重试",
           ]
             .filter(Boolean)

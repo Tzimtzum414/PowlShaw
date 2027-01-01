@@ -47,7 +47,7 @@ import {
   pickSyncableTypographyOverride,
 } from "@powlshaw/contracts";
 import type { CloudSyncFocusTarget } from "@/components/layout/BackgroundJobsPill";
-import type { DriveProvider } from "@/ports/types";
+import type { DriveProvider, DriveChoices } from "@/ports/types";
 import { WishProvider } from "@/features/wishlist/WishProvider";
 import { ProgressQueue } from "@/reader/reading-progress";
 import { BookWindow } from "@/reader/book-window";
@@ -1238,7 +1238,7 @@ export function App() {
   }, []);
   const acceptCloudStatus = useCallback((next: ByosStatus) => {
     checkConflictsOnReturn.current = false;
-    readingSync.current.retryAt = retryDeadline(next.latestAttempt);
+    readingSync.current.retryAt = Math.max(next.retryAt ?? 0, retryDeadline(next.latestAttempt));
     setByos(withSyncPreference(next));
     setSyncConflict((previous) =>
       next.connected && next.conflicts.length
@@ -3603,14 +3603,17 @@ export function App() {
     [acceptCloudStatus, invalidateByosConnection, notify],
   );
   const onStartGoogleDriveAuth = useCallback(
-    async (provider: DriveProvider = "gdrive", options?: { customClientId?: string }) => {
+    async (
+      provider: DriveProvider = "gdrive",
+      options?: DriveChoices & { customClientId?: string },
+    ) => {
       if (accountVersion !== accountGeneration.current || changingSession.current)
         throw new Error("账号切换中，请稍后重试");
       invalidateByosConnection();
       const current = captureByosOwner();
       const { started, nonce, expiresAtMs } = await (provider === "onedrive"
-        ? port.startOneDriveAuth(options?.customClientId)
-        : port.startGoogleDriveAuth());
+        ? port.startOneDriveAuth(options?.customClientId, options)
+        : port.startGoogleDriveAuth(options));
       if (
         !started ||
         !nonce ||
@@ -3679,7 +3682,7 @@ export function App() {
       }
 
       // Retry sync independently of authorization. Never replay the connection.
-      await syncCloud().catch(() => {});
+      if (input.autoSyncOnLaunch) await syncCloud("auto_launch").catch(() => {});
     },
     [captureByosOwner, commitByosConnection, onCancelGoogleDriveAuth, port, syncCloud],
   );

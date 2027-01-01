@@ -586,10 +586,20 @@ const PENDING: &str = "WITH RECURSIVE lineage(hash) AS (
 )
 SELECT o.data,json_extract(o.data,'$.table')='preferences'
 FROM journal_ops o
-WHERE o.rowid>?2 AND json_extract(o.data,'$.table') IN (SELECT value FROM json_each(?3))
+WHERE o.rowid>?2 AND (CASE WHEN json_extract(o.data,'$.table')='preferences'
+    AND json_extract(o.data,'$.row.target_kind')='book' AND json_extract(o.data,'$.row.key')='shelf.removed'
+    THEN 'local_books' ELSE json_extract(o.data,'$.table') END) IN (SELECT value FROM json_each(?3))
     AND o.hash IN (SELECT hash FROM lineage)
     AND NOT EXISTS(SELECT 1 FROM journal_delivered d WHERE d.destination=?1 AND d.id=o.id)
 ORDER BY o.rowid";
+
+/// Shelf membership is a reading record stored in the preferences table.
+/// Keep this predicate aligned with PENDING, including tombstones.
+pub fn sync_row_enabled(tables: &[&str], table: &str, row: &Value) -> bool {
+    let shelf =
+        table == "preferences" && row["target_kind"] == "book" && row["key"] == "shelf.removed";
+    tables.contains(&if shelf { "local_books" } else { table })
+}
 
 pub struct Journal<'a>(&'a Connection);
 impl<'a> Journal<'a> {

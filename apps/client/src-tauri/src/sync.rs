@@ -656,11 +656,12 @@ pub(crate) fn start_auth(
     app: &AppHandle,
     generation: u64,
     provider: &str,
-    custom_client_id: Option<&str>,
+    args: &V,
 ) -> Result<V> {
     let state = app.state::<crate::State>();
     let auth = &state.drive_auth;
-    let options = sync_options(&load_status(&c.personal, &c.vault)?);
+    let options = configure_options(&load_status(&c.personal, &c.vault)?, args)?;
+    let custom_client_id = args["customClientId"].as_str();
     auth.check(generation)?;
     clear_pending(&c.personal)?;
     let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -1336,6 +1337,7 @@ fn journal_status(p: &ps_db::Partition, mut status: V) -> Result<V> {
         status["pendingExtensionOps"] = overview["pendingExtensionOperations"].clone();
         status["pendingDeletions"] = overview["pendingDeletions"].clone();
         status["latestAttempt"] = overview["latestAttempt"].clone();
+        status["retryAt"] = overview["retryAt"].clone();
         status["latestFailure"] = overview["latestFailure"].clone();
         status["deletionWarnings"] = overview["deletionWarnings"].clone();
     }
@@ -1982,6 +1984,44 @@ impl OriginalSelection<'_> {
     }
 }
 
+// The network may change after opening a large book. Recheck before each
+// object request without moving the SQLite connection onto chunk workers.
+#[derive(Debug)]
+struct TransferDeferred;
+impl std::fmt::Display for TransferDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("original transfer deferred")
+    }
+}
+impl std::error::Error for TransferDeferred {}
+
+struct TransferCloud<'a, C, F>(&'a C, F);
+impl<C: Cloud, F: Fn() -> bool> Cloud for TransferCloud<'_, C, F> {
+    fn needs_prune_guard(&self) -> bool {
+        self.0.needs_prune_guard()
+    }
+    fn has_new_barrier(&self, hash: &str) -> Result<bool> {
+        self.0.has_new_barrier(hash)
+    }
+    fn list(&self, key: &str) -> Result<Vec<String>> {
+        self.0.list(key)
+    }
+    fn collection(&self, key: &str) -> Result<()> {
+        self.0.collection(key)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.0.delete(key)
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        ensure!((self.1)(), TransferDeferred);
+        self.0.get(key)
+    }
+    fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
+        ensure!((self.1)(), TransferDeferred);
+        self.0.put_new(key, body)
+    }
+}
+
 fn sync_originals_controlled(
     p: &mut ps_db::Partition,
     open: impl Fn(&str) -> Result<std::fs::File>,
@@ -2006,6 +2046,29 @@ fn sync_originals_controlled(
     let mut downloaded_books = 0;
     let mut bytes_transferred = 0_u64;
     let books = originals(p)?;
+    let automatic = match selection {
+        OriginalSelection::All(args) if management::automatic_sync(args) => Some((
+            args["networkType"].as_str(),
+            management::get_network_prefs(p)?["mobileDataOriginals"] == true,
+        )),
+        _ => None,
+    };
+    let transfer = TransferCloud(remote, || {
+        automatic.is_none_or(|(hint, consent)| {
+            management::automatic_originals(
+                &ps_sync_byos::current_system_network_snapshot(),
+                hint,
+                consent,
+            )
+        })
+    });
+    let mut listed = None;
+    // A Depth:1 listing can contain an empty folder. Rotate a bounded
+    // sample of marker probes across full syncs, even across restarts.
+    const PROBE_LIMIT: u64 = 8;
+    let cursor_key = state_key(destination, "bookProbeCursor");
+    let start = get(p, &cursor_key, V::Null)?.as_u64().unwrap_or(0);
+    let mut directories = 0;
     if let Some(target) = only_book_id {
         ensure!(books.iter().any(|book| book.id == target), "unknown book");
     }
@@ -2036,7 +2099,35 @@ fn sync_originals_controlled(
         let completed = format!("uploaded:{destination}:{device}:{hash}");
         if !matches!(book.source, Source::Missing | Source::Released) {
             if only_book_id.is_none() && get(p, &completed, V::Null)? == true {
-                continue;
+                if !selection.permits_transfer(p)? {
+                    break;
+                }
+                // One listing per pass. Flat stores return objects, Depth:1
+                // returns directories. Probe an omission before invalidating.
+                if listed.is_none() {
+                    listed = Some(
+                        remote
+                            .list("vault/books/")?
+                            .into_iter()
+                            .collect::<std::collections::HashSet<_>>(),
+                    );
+                }
+                let marker = format!("{prefix}complete");
+                let keys = listed.as_ref().context("book listing")?;
+                if keys.contains(&marker) {
+                    continue;
+                }
+                if keys.contains(&prefix) {
+                    let index = directories;
+                    directories += 1;
+                    if !(start..start.saturating_add(PROBE_LIMIT)).contains(&index) {
+                        continue;
+                    }
+                }
+                if original_available(remote.get(&marker), identity)? {
+                    continue;
+                }
+                p.db.execute("DELETE FROM client_settings WHERE key=?", [&completed])?;
             }
             let Some(source) = verified_original(p, &book, &mut omissions, &open)? else {
                 continue;
@@ -2062,14 +2153,21 @@ fn sync_originals_controlled(
             if !selection.permits_transfer(p)? {
                 break;
             }
-            if !publish_original_controlled(
-                remote,
+            let published = publish_original_controlled(
+                &transfer,
                 &book,
                 source.path(),
                 tokens,
                 concurrency,
                 control,
-            )? {
+            );
+            if published
+                .as_ref()
+                .is_err_and(|e| e.is::<TransferDeferred>())
+            {
+                break;
+            }
+            if !published? {
                 deletions = deletions::reconcile(p, remote, destination)?;
                 if deletions.get(hash).is_some_and(Deletion::pending) {
                     omissions.add(&book, "cleanup_failed");
@@ -2123,7 +2221,8 @@ fn sync_originals_controlled(
                 size,
                 concurrency,
             };
-            match management::download_original_resumable(remote, &dest_tmp, &info, control) {
+            match management::download_original_resumable(&transfer, &dest_tmp, &info, control) {
+                Err(error) if error.is::<TransferDeferred>() => break,
                 Ok(()) => {}
                 Err(error) if error.is::<CloudObjectMissing>() => {
                     missing(&mut omissions)?;
@@ -2140,6 +2239,14 @@ fn sync_originals_controlled(
             downloaded_books += 1;
             bytes_transferred = bytes_transferred.saturating_add(size as u64);
         }
+    }
+    if only_book_id.is_none() && (directories > 0 || start > 0) {
+        let next = start.saturating_add(PROBE_LIMIT);
+        set(
+            p,
+            &cursor_key,
+            &json!(if next < directories { next } else { 0 }),
+        )?;
     }
     Ok(SyncOriginalsReport {
         omissions,
@@ -2288,7 +2395,7 @@ fn commit_sync_report(
         ..attempts::AttemptUpdate::success()
     };
     commit_attempt_success(p, attempt, update, (), partial)?;
-    status["latestAttempt"] = json!(attempts::list_attempts(p, Some(account), 1)?.pop());
+    status["latestAttempt"] = attempts::receipt(p, account, attempt)?;
     tx.commit()?;
     Ok(CommittedSync {
         status,
@@ -2361,6 +2468,14 @@ fn finish_failed_attempt(
         },
     );
     error
+}
+
+fn automatic_job_allowed(p: &ps_db::Partition, account: &str, args: &V) -> Result<bool> {
+    let mode = SyncPolicy::load(p)?.auto_sync_mode;
+    Ok(
+        (mode == "smart" || (mode == "launch" && args["trigger"] == "auto_launch"))
+            && attempts::retry_at(p, account)? <= now_ms(),
+    )
 }
 
 fn attempt_account_early(c: &Client) -> String {
@@ -2492,7 +2607,7 @@ fn delete_target(
     ids: &[String],
     early: Option<String>,
 ) -> Result<V> {
-    let _control = management::active_control().context("missing job")?;
+    management::active_control().context("missing job")?;
     let started_at = now();
     let started = std::time::Instant::now();
     let mut account = attempt_account_early(c);
@@ -2576,7 +2691,8 @@ fn delete_target(
     let partial = outcome != "success";
     let failure = results
         .iter()
-        .find_map(|row| row.get("failure").filter(|v| v.is_object()));
+        .filter_map(|row| row.get("failure").filter(|v| v.is_object()))
+        .max_by_key(|failure| failure["retryAfterSeconds"].as_u64().unwrap_or(0));
     let code = failure
         .and_then(|f| f["code"].as_str())
         .or((partial && outcome != "cancelled").then_some("unknown"));
@@ -2590,9 +2706,8 @@ fn delete_target(
             .unwrap_or_else(attempts::AttemptUpdate::success)
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if !_control.is_cancelled() {
-        management::committing(partial)?;
-    }
+    // The per-book receipts are final even if a stop raced the last sweep.
+    management::seal_deletion();
     attempts::finalize_result(&c.personal, &attempt, update, Ok(()))?;
     let _ = management::append_history_for_account(
         &c.personal,
@@ -2616,6 +2731,8 @@ fn delete_target(
             },
         },
     );
+    let mut inventory = inventory;
+    inventory["deletionOutcome"] = json!(outcome);
     Ok(inventory)
 }
 
@@ -2669,8 +2786,8 @@ fn delete_books(
             }
             Ok(match records.get(hash) {
                 Some(deletions::Deletion::Deleted(_)) => "confirmed",
-                _ if management::active_control().is_some_and(|c| c.is_cancelled()) => "skipped",
                 Some(record) if record.pending() => "pending",
+                _ if management::active_control().is_some_and(|c| c.is_cancelled()) => "skipped",
                 _ => "failed",
             })
         })();
@@ -2843,7 +2960,7 @@ fn flush_pending(
                 .filter(|s| !s.is_empty())
             {
                 let op: V = serde_json::from_slice(line)?;
-                if !tables.contains(&text(&op, "table")?) {
+                if !ps_sync_byos::sync_row_enabled(&tables, text(&op, "table")?, &op["row"]) {
                     p.db.execute(
                         "DELETE FROM byos_pending WHERE destination=? AND path=?",
                         params![destination, segment.path],
@@ -2891,8 +3008,15 @@ fn journal_keys(remote: &impl Cloud) -> Result<Vec<String>> {
     Ok(keys)
 }
 
-// Retain the original device prefix across repairs. This lets a fresh peer
-// distinguish the broken suffix of a retired stream from a real journal gap.
+// Keep the first repair compatible. Subsequent prefixes identify the exact
+// predecessor, without unbounded path growth or conflating sibling repairs.
+fn repair_key(stream: &str) -> String {
+    if repair_parent(stream).is_some() {
+        stream_id(stream, "repair")
+    } else {
+        stream.to_owned()
+    }
+}
 fn repair_parent(stream: &str) -> Option<&str> {
     let (parent, generation) = stream.rsplit_once("_r")?;
     (parent.len() == 65
@@ -2950,6 +3074,7 @@ fn drive_generation(
 ) -> Result<(String, Vec<String>)> {
     let keys = journal_keys(remote)?;
     let heads = local_journal_heads(&p.db, destination, stream)?;
+    let predecessor_end = heads.last().map_or(0, |h| h.0);
     let mut last = 0;
     // A marker also covers devices that only uploaded original files.
     let mut missing = false;
@@ -2986,7 +3111,7 @@ fn drive_generation(
 
     // Keep the account/folder namespace and old replay history. A new device
     // id starts a chain at 1 and resends the live lineage, including conflicts.
-    let parent = repair_parent(stream).unwrap_or(stream);
+    let parent = repair_key(stream);
     let next = format!("{parent}_r{}", Uuid::new_v4().simple());
     let tx = p.db.unchecked_transaction()?;
     tx.execute(
@@ -2997,6 +3122,13 @@ fn drive_generation(
         "DELETE FROM journal_delivered WHERE destination=?",
         [destination],
     )?;
+    // Keep exact predecessor ids and their final sequences. This also
+    // covers a second loss during repair, when no intermediate head survives.
+    let history_key = state_key(destination, "repairHistory");
+    let mut history: Vec<(String, u64)> = serde_json::from_value(get(p, &history_key, json!([]))?)?;
+    history.insert(0, (stream.to_owned(), predecessor_end));
+    history.truncate(128);
+    set(p, &history_key, &json!(history))?;
     set(p, &state_key(destination, "streamDevice"), &json!(next))?;
     set(p, &state_key(destination, "seq"), &json!(0))?;
     set(p, &state_key(destination, "lastDigest"), &V::Null)?;
@@ -3032,6 +3164,18 @@ fn transfer_listed(
     while stage_next(p, stream_device, destination, &mut cursor)? {
         flush_pending(p, remote, stream_device, destination, false)?;
     }
+    // A successor can span many segments. Publish evidence only after the
+    // entire lineage has drained, including rows deferred by policy.
+    if repair_parent(stream_device).is_some()
+        && journal.queued_for(destination)? == 0
+        && let Some((seq, digest)) = local_journal_heads(&p.db, destination, stream_device)?.pop()
+    {
+        let marker = format!("vault/journals/{stream_device}/repair-complete");
+        if object_if_present(remote.get(&marker))?.is_none() {
+            let history = get(p, &state_key(destination, "repairHistory"), json!([]))?;
+            remote.put_new(&marker, &serde_json::to_vec(&(seq, digest, history))?)?;
+        }
+    }
     let recovery_enabled = listing.is_some();
     let mut keys = match listing {
         Some(keys) => keys,
@@ -3044,13 +3188,13 @@ fn transfer_listed(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0)
     });
-    let mut repairs = std::collections::HashMap::<String, Vec<String>>::new();
+    let mut repairs = std::collections::HashSet::new();
+    let mut gaps = std::collections::HashMap::<String, u64>::new();
     let own_prefix = format!("vault/journals/{stream_device}/");
     for key in keys {
         if key.starts_with(&own_prefix) {
             continue;
         }
-        let mut repair = None;
         if let Some((device, name)) = key
             .strip_prefix("vault/journals/")
             .and_then(|s| s.split_once('/'))
@@ -3068,24 +3212,15 @@ fn transfer_listed(
                     params![device, scoped_device, epoch, seq, hash], |r|r.get::<_,bool>(0))?;
                 if recovery_enabled && epoch == "1" {
                     if seq == 1
-                        && let Some(parent) = repair_parent(device)
+                        && repair_parent(device).is_some()
+                        && ps_sync_byos::safe_cloud_path(&key)
                     {
-                        if known {
-                            repairs
-                                .entry(parent.to_owned())
-                                .or_default()
-                                .push(device.to_owned());
-                        } else {
-                            repair = Some((parent, device));
-                        }
+                        repairs.insert(device.to_owned());
                     }
-                    // Sequence ordering guarantees that a replacement's first
-                    // segment has passed replay before its predecessor is skipped.
-                    if !known && seq > 1 && repairs.get(repair_parent(device).unwrap_or(device))
-                        .is_some_and(|streams| streams.iter().any(|s| s != device))
-                        && !p.db.query_row(
+                    if !known && seq>1 && !p.db.query_row(
                             "SELECT EXISTS(SELECT 1 FROM journal_heads WHERE (device=? OR device=?) AND epoch=1 AND seq=?)",
                             params![device, scoped_device, seq-1], |r|r.get::<_,bool>(0))? {
+                        gaps.insert(device.to_owned(),seq);
                         continue;
                     }
                 }
@@ -3098,13 +3233,42 @@ fn transfer_listed(
         let tx = p.db.unchecked_transaction()?;
         journal.replay_in(&tx, &key, &bytes, Some(destination))?;
         tx.commit()?;
-        if let Some((parent, device)) = repair {
-            repairs
-                .entry(parent.to_owned())
-                .or_default()
-                .push(device.to_owned());
+    }
+    // A head alone cannot attest to a multi-segment repair. Verify the
+    // completion checkpoint and each direct link, never a sibling prefix.
+    for successor in repairs {
+        if gaps.is_empty() {
+            break;
+        }
+        let marker = format!("vault/journals/{successor}/repair-complete");
+        let Some(bytes) = object_if_present(remote.get(&marker))? else {
+            continue;
+        };
+        if bytes.len() > 32 * 1024 {
+            continue;
+        }
+        type Proof = (i64, String, Vec<(String, u64)>);
+        let Ok((seq, digest, history)) = serde_json::from_slice::<Proof>(&bytes) else {
+            continue;
+        };
+        let verified:bool = p.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal_heads WHERE device=? AND epoch=1 AND seq=? AND digest=?)",
+            params![journal_head_key(destination,&successor),seq,digest], |r|r.get(0))?;
+        if seq <= 0 || !verified {
+            continue;
+        }
+        let mut child = successor;
+        for (parent, end) in history {
+            if repair_parent(&child) != Some(repair_key(&parent).as_str()) {
+                break;
+            }
+            if gaps.get(&parent).is_some_and(|gap| *gap <= end) {
+                gaps.remove(&parent);
+            }
+            child = parent;
         }
     }
+    ensure!(gaps.is_empty(), ps_sync_byos::JournalIssue::JournalGap);
     journal.apply_for(&tables)?;
     Ok(())
 }
@@ -3257,6 +3421,70 @@ fn verify_extension_listing(
     Ok(())
 }
 
+// Retain incoming receipts as collision evidence. A missing head invalidates
+// only the current snapshot's delivery proof, once per disappearance.
+fn verify_received_heads(
+    p: &ps_db::Partition,
+    remote: &impl Cloud,
+    destination: &str,
+    stream: extensions::journal::ExtensionStream,
+    keys: &[String],
+    control: &SyncControl,
+    replayed: bool,
+) -> Result<()> {
+    let namespace = stream.namespace();
+    let mut stmt = p.db.prepare(
+        "SELECT writer, sequence, digest FROM ext_stream_checkpoint
+         WHERE destination=? AND stream=? AND direction='incoming' AND sequence>0",
+    )?;
+    let heads = stmt
+        .query_map(params![destination, namespace], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (writer, seq, digest) in heads {
+        control.check_cancelled()?;
+        let prefix = format!("{namespace}/{writer}/{seq:020}-");
+        let path = format!("{prefix}{digest}.json");
+        ensure!(
+            ps_sync_byos::safe_cloud_path(&path)
+                && extension_key(&path).is_some()
+                && digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "segment_invalid"
+        );
+        let slot = state_key(
+            destination,
+            &format!("missingExtension:{namespace}:{writer}"),
+        );
+        let retired = get(p, &slot, V::Null)?;
+        let index = keys.partition_point(|k| k < &prefix);
+        if let Some(key) = keys.get(index).filter(|k| k.starts_with(&prefix)) {
+            ensure!(key == &path, "journal_collision");
+            if !retired.is_null() {
+                p.db.execute("DELETE FROM client_settings WHERE key=?", [&slot])?;
+            }
+        } else if retired != path || replayed {
+            if let Some(bytes) = object_if_present(remote.get(&path))? {
+                ensure!(
+                    format!("{:x}", Sha256::digest(bytes)) == digest,
+                    "journal_collision"
+                );
+                continue;
+            }
+            let tx = p.db.unchecked_transaction()?;
+            extensions::journal::invalidate_confirmations(&p.db, destination, stream)?;
+            set(p, &slot, &json!(path))?;
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
+
 fn sync_extensions(
     p: &ps_db::Partition,
     remote: &impl Cloud,
@@ -3284,6 +3512,7 @@ fn sync_extensions(
     }
     let mut remote_keys = extension_listing(remote, control)?;
     verify_extension_listing(p, remote, destination, control, &mut remote_keys)?;
+    extensions::ensure_schema(&p.db)?;
     let mut writers = std::collections::HashMap::new();
     for (name, stream) in streams {
         control.check_cancelled()?;
@@ -3326,12 +3555,39 @@ fn sync_extensions(
         remote.collection(&format!("vault/extensions/v1/{name}/{current}/"))?;
         writers.insert(stream.namespace(), current);
     }
-    extensions::journal::capture_with_writers(
-        &p.db,
-        destination,
-        |stream| &writers[stream.namespace()],
-        policy,
+    let capture = || {
+        extensions::journal::capture_with_writers(
+            &p.db,
+            destination,
+            |stream| &writers[stream.namespace()],
+            policy,
+        )
+    };
+    // Protect unsent local edits before re-enabling a category. A locally
+    // replayed receipt cannot confirm delivery to a now missing directory.
+    let pending: bool = p.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ext_pending_apply WHERE destination=?)",
+        [destination],
+        |r| r.get(0),
     )?;
+    let replayed = if pending {
+        capture()?;
+        extensions::journal::replay_pending(&p.db, destination, policy)? > 0
+    } else {
+        false
+    };
+    for (_, stream) in streams {
+        verify_received_heads(
+            p,
+            remote,
+            destination,
+            stream,
+            &remote_keys,
+            control,
+            replayed,
+        )?;
+    }
+    capture()?;
     for (_, stream) in streams {
         let writer = writers[stream.namespace()].as_str();
         let mut verified_absent = None;
@@ -3372,7 +3628,6 @@ fn sync_extensions(
             extensions::journal::acknowledge(&p.db, destination, &segment)?;
         }
     }
-    extensions::journal::replay_pending(&p.db, destination, policy)?;
     let mut received = std::collections::HashMap::<(String, String), u64>::new();
     for key in remote_keys {
         control.check_cancelled()?;
@@ -3867,6 +4122,11 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
     let early_started_at = now();
     let early_started = std::time::Instant::now();
     let early_attempt = if let Some(id) = management::queued_attempt() {
+        let account = attempt_account_early(c);
+        ensure!(attempts::receipt(p, &account, &id).is_ok(), SyncCancelled);
+        if name == "byos_trigger_sync" && management::automatic_sync(a) {
+            ensure!(automatic_job_allowed(p, &account, a)?, SyncCancelled);
+        }
         Some(id)
     } else if let Some(trigger) = early_trigger {
         Some(management::begin_attempt_early(
@@ -4769,7 +5029,10 @@ mod tests {
 
     #[test]
     fn auth_start_exposes_only_the_nonce_and_deadline() -> Result<()> {
-        assert_eq!(crate::fields("byos_gdrive_start_auth"), Some([].as_slice()));
+        assert_eq!(
+            crate::fields("byos_gdrive_start_auth"),
+            Some(["syncBookFiles", "autoSyncOnLaunch"].as_slice())
+        );
         let created = 100;
         let expires_at_ms = pending_expiry(&json!({"createdAtMs":created}), created).unwrap();
         let start = ByosGdriveAuthStart {
@@ -4924,7 +5187,10 @@ mod tests {
         let root = tempfile::tempdir()?;
         let created = now_ms();
         let nonce = "resume0123456789";
-        let options = json!({"syncBookFiles":true,"autoSyncOnLaunch":false});
+        let options = configure_options(
+            &json!({"syncBookFiles":true,"autoSyncMode":"smart"}),
+            &json!({"syncBookFiles":false,"autoSyncOnLaunch":false}),
+        )?;
         {
             let p = ps_db::Partition::open(root.path(), "device")?;
             prepare(&p)?;
@@ -4945,7 +5211,7 @@ mod tests {
         assert_eq!(
             metadata,
             json!({"nonce":nonce,"expiresAtMs":created+300_000,
-            "syncBookFiles":true,"autoSyncOnLaunch":false})
+            "syncBookFiles":false,"autoSyncOnLaunch":false,"autoSyncMode":"off"})
         );
         assert_eq!(
             metadata,
@@ -5266,6 +5532,116 @@ mod tests {
             );
             Ok(())
         }
+    }
+
+    #[test]
+    fn incomplete_repair_must_not_hide_a_gap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(&root.path().join("writer"), "device")?;
+        prepare(&p)?;
+        let cloud = TestCloud::default();
+        let stream = stream_id("writer", "dest");
+        p.db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<201)
+             INSERT INTO marks(id,kind,note,updated_at) SELECT 'm'||i,'note','text',1 FROM n",
+        )?;
+        transfer_metadata(&p, &cloud, &stream, "dest")?;
+        cloud.0.borrow_mut().retain(|k, _| !k.contains("/1-2-"));
+        let (repair, _) = drive_generation(&p, &cloud, "dest", &stream)?;
+        assert!(stage_next(&p, &repair, "dest", &mut 0)?);
+        flush_pending(&p, &cloud, &repair, "dest", false)?;
+        let peer = ps_db::Partition::open(&root.path().join("peer"), "device")?;
+        prepare(&peer)?;
+        let receive =
+            || transfer_listed(&peer, &cloud, "peer", "dest", Some(journal_keys(&cloud)?));
+        let err = receive().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ps_sync_byos::JournalIssue>(),
+            Some(&ps_sync_byos::JournalIssue::JournalGap)
+        );
+        transfer_listed(&p, &cloud, &repair, "dest", Some(journal_keys(&cloud)?))?;
+        receive()?;
+        assert_eq!(
+            peer.db
+                .query_row("SELECT count(*) FROM marks", [], |r| r.get::<_, usize>(0))?,
+            201
+        );
+        // Lose the entire replacement while the original still has a hole.
+        cloud
+            .0
+            .borrow_mut()
+            .retain(|k, _| !k.starts_with(&format!("vault/journals/{repair}/")));
+        let (next, listing) = drive_generation(&p, &cloud, "dest", &repair)?;
+        transfer_listed(&p, &cloud, &next, "dest", Some(listing))?;
+        let fresh = ps_db::Partition::open(&root.path().join("fresh"), "device")?;
+        prepare(&fresh)?;
+        transfer_listed(&fresh, &cloud, "fresh", "dest", Some(journal_keys(&cloud)?))?;
+        assert_eq!(
+            fresh
+                .db
+                .query_row("SELECT count(*) FROM marks", [], |r| r.get::<_, usize>(0))?,
+            201
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repair_sibling_cannot_mask_a_newer_gap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(&root.path().join("a"), "device")?;
+        prepare(&p)?;
+        let cloud = TestCloud::default();
+        let mut stream = stream_id("local", "dest");
+        for seq in 1..=5 {
+            p.db.execute(
+                "INSERT INTO marks(id,kind,note,updated_at) VALUES(?,'note','test',1)",
+                [format!("m{seq}")],
+            )?;
+            transfer_metadata(&p, &cloud, &stream, "dest")?;
+            if seq <= 2 {
+                let prefix = format!("vault/journals/{stream}/1-{seq}-");
+                cloud
+                    .0
+                    .borrow_mut()
+                    .retain(|key, _| !key.starts_with(&prefix));
+                let (repair, listing) = drive_generation(&p, &cloud, "dest", &stream)?;
+                assert_ne!(repair, stream);
+                // Reproduce the old flattened R1/R2 naming as well. R1's
+                // first segment cannot vouch for any part of R2.
+                stream = if seq == 2 {
+                    format!(
+                        "{}_r{}",
+                        stream_id("local", "dest"),
+                        Uuid::new_v4().simple()
+                    )
+                } else {
+                    repair
+                };
+                transfer_listed(&p, &cloud, &stream, "dest", Some(listing))?;
+            }
+        }
+        let prefix = format!("vault/journals/{stream}/1-2-");
+        cloud
+            .0
+            .borrow_mut()
+            .retain(|key, _| !key.starts_with(&prefix));
+        let peer = ps_db::Partition::open(&root.path().join("peer"), "device")?;
+        prepare(&peer)?;
+        let err = transfer_listed(&peer, &cloud, "peer", "dest", Some(journal_keys(&cloud)?))
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ps_sync_byos::JournalIssue>(),
+            Some(&ps_sync_byos::JournalIssue::JournalGap)
+        );
+        let (next, listing) = drive_generation(&p, &cloud, "dest", &stream)?;
+        transfer_listed(&p, &cloud, &next, "dest", Some(listing))?;
+        transfer_listed(&peer, &cloud, "peer", "dest", Some(journal_keys(&cloud)?))?;
+        assert_eq!(
+            peer.db
+                .query_row("SELECT count(*) FROM marks", [], |r| r.get::<_, usize>(0))?,
+            5
+        );
+        Ok(())
     }
 
     #[test]
@@ -5688,6 +6064,278 @@ mod tests {
         set(&p, "device", &json!(device))?;
         set(&p, ORIGINALS_DESTINATION, &json!("dest"))?;
         Ok((p, id, status))
+    }
+
+    #[test]
+    fn shelf_removal_follows_reading_data_with_typography_off() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"original")?;
+        let (a, id, _) = original_fixture(&root.path().join("a"), &source, "a")?;
+        let b = ps_db::Partition::open(&root.path().join("b"), "device")?;
+        prepare(&b)?;
+        for p in [&a, &b] {
+            update_policy(p, empty(), &json!({"syncPreferences":false}))?;
+        }
+        let cloud = TestCloud::default();
+        let sync = || -> Result<()> {
+            transfer_metadata(&a, &cloud, "a", "dest")?;
+            transfer_metadata(&b, &cloud, "b", "dest")
+        };
+        sync()?;
+        a.db.execute("INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES('book',?,'shelf.removed','true'),('global','reader','size','16')", [&id])?;
+        sync()?;
+        let count = || {
+            b.db.query_row(
+                "SELECT count(*) FROM preferences WHERE key='shelf.removed' AND target_id=?",
+                [&id],
+                |r| r.get::<_, usize>(0),
+            )
+        };
+        assert_eq!(count()?, 1);
+        a.db.execute("DELETE FROM preferences WHERE key='shelf.removed'", [])?;
+        sync()?;
+        assert_eq!(count()?, 0);
+        assert!(
+            !cloud
+                .0
+                .borrow()
+                .values()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains("\"size\""))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_batch_does_not_resume_untouched_books_after_restart() -> Result<()> {
+        struct Stop(TestCloud, SyncControl, bool);
+        impl Cloud for Stop {
+            fn list(&self, key: &str) -> Result<Vec<String>> {
+                self.0.list(key)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.0.get(key)
+            }
+            fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
+                self.0.put_new(key, body)?;
+                if self.2 && key.ends_with(".pending") {
+                    self.1
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.0.delete(key)?;
+                if key.ends_with(".pending") {
+                    self.1
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+        for during_reservation in [false, true] {
+            let root = tempfile::tempdir()?;
+            let source = root.path().join("book.txt");
+            std::fs::write(&source, b"original")?;
+            let dir = root.path().join("a");
+            let (mut p, first, status) = original_fixture(&dir, &source, "a")?;
+            std::fs::write(&source, b"another")?;
+            let second = ps_importer::import(&mut p, &source, ps_importer::Mode::Copy)?;
+            let status = update_policy(&p, status, &json!({"syncConcurrency":1}))?;
+            let cloud = Stop(
+                TestCloud::default(),
+                SyncControl::default(),
+                during_reservation,
+            );
+            sync_originals(&mut p, |_| unreachable!(), &cloud, "a", "dest")?;
+            let result = ps_sync_byos::with_active_control(&cloud.1, || {
+                delete_books(&p, &cloud, "dest", &status, &[first, second])
+            })?;
+            let rows = result["results"].as_array().unwrap();
+            assert_eq!(
+                rows.iter().any(|r| r["state"] == "confirmed"),
+                !during_reservation
+            );
+            let skipped = rows
+                .iter()
+                .find(|r| r["state"] == "skipped")
+                .context("missing skipped")?["bookId"]
+                .as_str()
+                .unwrap();
+            drop(p);
+            let mut p = ps_db::Partition::open(&dir, "device")?;
+            prepare(&p)?;
+            sync_originals(&mut p, |_| unreachable!(), &cloud.0, "a", "dest")?;
+            assert!(
+                cloud
+                    .get(&format!("vault/books/{skipped}/complete"))
+                    .is_ok()
+            );
+            assert!(!deletions::load(&p, "dest")?.contains_key(skipped));
+            assert!(!cloud.list("")?.iter().any(|k| k.ends_with(".pending")));
+            if during_reservation {
+                assert_eq!(
+                    cloud
+                        .list("")?
+                        .iter()
+                        .filter(|k| k.ends_with("/complete"))
+                        .count(),
+                    2
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_original_directory_is_repaired_without_resetting_the_vault() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"original")?;
+        let (mut p, id, _) = original_fixture(&root.path().join("a"), &source, "a")?;
+        let cloud = TestCloud::default();
+        let sync = |p: &mut ps_db::Partition| {
+            sync_originals_controlled(
+                p,
+                |_| unreachable!(),
+                &cloud,
+                "a",
+                "dest",
+                OriginalSelection::All(&V::Null),
+                &SyncControl::default(),
+            )
+        };
+        assert_eq!(sync(&mut p)?.uploaded_books, 1);
+        assert_eq!(sync(&mut p)?.uploaded_books, 0);
+        let prefix = format!("vault/books/{id}/");
+        cloud
+            .0
+            .borrow_mut()
+            .retain(|key, _| !key.starts_with(&prefix));
+        assert_eq!(sync(&mut p)?.uploaded_books, 1);
+        assert_eq!(cloud.get(&format!("{prefix}0"))?, b"original");
+        assert_eq!(sync(&mut p)?.uploaded_books, 0);
+        // WebDAV Depth:1 and native drives can retain an empty book folder.
+        cloud
+            .0
+            .borrow_mut()
+            .retain(|key, _| !key.starts_with(&prefix));
+        cloud.0.borrow_mut().insert(prefix.clone(), Vec::new());
+        assert_eq!(sync(&mut p)?.uploaded_books, 1);
+        assert_eq!(sync(&mut p)?.uploaded_books, 0);
+        transfer_metadata(&p, &cloud, "a", "dest")?;
+        let mut fresh = ps_db::Partition::open(&root.path().join("fresh"), "device")?;
+        prepare(&fresh)?;
+        transfer_metadata(&fresh, &cloud, "fresh", "dest")?;
+        assert_eq!(sync(&mut fresh)?.downloaded_books, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn depth_one_inventory_rotates_without_reading_chunks() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct DepthOne(TestCloud, AtomicUsize);
+        impl Cloud for DepthOne {
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                let mut keys = self.0.list(prefix)?;
+                if prefix == "vault/books/" {
+                    keys.retain(|key| key.ends_with('/'));
+                }
+                Ok(keys)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                if key.starts_with("vault/books/") {
+                    ensure!(key.ends_with("/complete"), "unexpected chunk probe");
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                }
+                self.0.get(key)
+            }
+            fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
+                self.0.put_new(key, body)
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("device");
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"first")?;
+        let (mut p, _, _) = original_fixture(&dir, &source, "a")?;
+        for i in 1..10 {
+            std::fs::write(&source, format!("book {i}"))?;
+            ps_importer::import(&mut p, &source, ps_importer::Mode::Copy)?;
+        }
+        let cloud = DepthOne::default();
+        for book in originals(&p)? {
+            let (hash, _) = book_identity(&book.identity).unwrap();
+            set(&p, &format!("uploaded:dest:a:{hash}"), &json!(true))?;
+            cloud
+                .0
+                .0
+                .borrow_mut()
+                .insert(format!("vault/books/{hash}/"), vec![]);
+            cloud.put_new(
+                &format!("vault/books/{hash}/complete"),
+                book.identity.as_bytes(),
+            )?;
+        }
+        let run = |p: &mut ps_db::Partition| {
+            sync_originals_controlled(
+                p,
+                |_| unreachable!(),
+                &cloud,
+                "a",
+                "dest",
+                OriginalSelection::All(&V::Null),
+                &SyncControl::default(),
+            )
+        };
+        assert_eq!(run(&mut p)?.uploaded_books, 0);
+        assert_eq!(cloud.1.swap(0, Ordering::Relaxed), 8);
+        drop(p);
+        let mut reopened = ps_db::Partition::open(&dir, "device")?;
+        assert_eq!(run(&mut reopened)?.uploaded_books, 0);
+        assert_eq!(cloud.1.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_network_stops_chunks_and_allows_resume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("large.txt");
+        std::fs::write(&source, vec![b'a'; (2 << 20) + 1])?;
+        let hash = format!("{:x}", Sha256::digest(std::fs::read(&source)?));
+        let info = management::BookTransferInfo {
+            book_id: "a",
+            title: "book",
+            hash: &hash,
+            size: (2 << 20) + 1,
+            concurrency: 1,
+        };
+        let cloud = TestCloud::default();
+        let first = format!("vault/books/{hash}/0");
+        let limited = TransferCloud(&cloud, || !cloud.0.borrow().contains_key(&first));
+        let control = SyncControl::default();
+        let err =
+            management::upload_original_resumable(&limited, &source, &info, &control).unwrap_err();
+        assert!(err.is::<TransferDeferred>());
+        assert!(cloud.0.borrow().contains_key(&first));
+        assert!(
+            !cloud
+                .0
+                .borrow()
+                .contains_key(&format!("vault/books/{hash}/1"))
+        );
+        assert!(limited.get(&first).unwrap_err().is::<TransferDeferred>());
+        management::upload_original_resumable(&cloud, &source, &info, &control)?;
+        assert!(
+            cloud
+                .0
+                .borrow()
+                .contains_key(&format!("vault/books/{hash}/1"))
+        );
+        Ok(())
     }
 
     #[test]
@@ -6372,6 +7020,78 @@ mod tests {
     }
 
     #[test]
+    fn received_extension_loss_is_repaired_once_without_the_original_writer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cloud = TestCloud::default();
+        let open = |name: &str| -> Result<_> {
+            let p = ps_db::Partition::open(&root.path().join(name), "device")?;
+            prepare(&p)?;
+            extensions::ensure_schema(&p.db)?;
+            Ok(p)
+        };
+        let run = |p, writer| {
+            sync_extensions(
+                p,
+                &cloud,
+                "dest",
+                writer,
+                ExtensionPolicy::default(),
+                &SyncControl::default(),
+            )
+        };
+        let original = open("a")?;
+        extensions::habits::save_idle_minutes(&original.db, 5, false)?;
+        run(&original, "a")?;
+        let peer = open("b")?;
+        run(&peer, "b")?;
+        let deferred = open("deferred")?;
+        let paused = || {
+            sync_extensions(
+                &deferred,
+                &cloud,
+                "dest",
+                "deferred",
+                ExtensionPolicy {
+                    reading_habits: false,
+                    ..Default::default()
+                },
+                &SyncControl::default(),
+            )
+        };
+        paused()?;
+        cloud
+            .0
+            .borrow_mut()
+            .retain(|key, _| !key.starts_with("vault/extensions/v1/habits/"));
+        run(&peer, "b")?;
+        let after = cloud.list("")?;
+        run(&peer, "b")?;
+        assert_eq!(cloud.list("")?, after);
+        let fresh = open("c")?;
+        run(&fresh, "c")?;
+        assert_eq!(
+            extensions::habits::export_habits(&fresh.db)?.and_then(|h| h.idle_pause_minutes),
+            Some(5)
+        );
+        cloud
+            .0
+            .borrow_mut()
+            .retain(|key, _| !key.starts_with("vault/extensions/v1/habits/"));
+        paused()?;
+        assert!(extensions::habits::export_habits(&deferred.db)?.is_none());
+        run(&deferred, "deferred")?;
+        let reenabled = cloud.list("")?;
+        assert!(
+            reenabled
+                .iter()
+                .any(|k| k.starts_with("vault/extensions/v1/habits/deferred/"))
+        );
+        run(&deferred, "deferred")?;
+        assert_eq!(cloud.list("")?, reenabled);
+        Ok(())
+    }
+
+    #[test]
     fn extension_loss_rotates_only_affected_writer_and_checks_cached_digests() -> Result<()> {
         let root = tempfile::tempdir()?;
         let p = ps_db::Partition::open(root.path(), "device")?;
@@ -6562,7 +7282,13 @@ mod tests {
             .omissions
             .books
             .push(json!({"bookId":"one","reason":"remote_missing"}));
+        let queued = attempts::record_start(&p, "account", "unknown", "manual")?;
         let committed = commit_sync_report(&p, &attempt, "account", status, &report, true)?;
+        assert_eq!(committed.status["latestAttempt"]["attemptId"], attempt);
+        assert_eq!(
+            attempts::receipt(&p, "account", &queued)?["outcome"],
+            "running"
+        );
         assert!(committed.partial);
         assert_eq!(committed.status["pendingExtensionOps"], count - 1);
         assert_eq!(committed.status["latestAttempt"]["outcome"], "partial");

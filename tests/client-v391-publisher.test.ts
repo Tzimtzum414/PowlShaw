@@ -169,6 +169,29 @@ describe("publisher bridge and canvas", () => {
     expect(pages(before, 1, 7)).toBe(7);
     expect(pages(legacy(400), 0, 1)).toBe(7);
     expect(pages(after, 0, 1)).toBe(1);
+    const measured = (ordinal: number, publisherFaces: string) => {
+      const key = layoutFingerprint(
+        { clientWidth: 640, clientHeight: 800 },
+        {} as Parameters<typeof layoutFingerprint>[1],
+        false,
+        1,
+        {
+          publisher: {
+            ...before.publisher,
+            fonts: {
+              f0: local("publisher_f0").replace("a".repeat(32), (ordinal ? "b" : "a").repeat(32)),
+            },
+          },
+          publisherFaces,
+        },
+      );
+      return measureBookPages("same-faces", [control, before], ordinal, key, ordinal === 0 ? 5 : 7)
+        .chapterPages;
+    };
+    measured(0, "loaded");
+    expect(measured(1, "loaded")).toEqual([5, 7]);
+    expect(measured(0, "loaded")).toEqual([5, 7]);
+    expect(measured(0, "failed")[1]).not.toBe(7);
   });
 
   it("rejects bad ranges and slants without disabling other styles", () => {

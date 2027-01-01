@@ -266,6 +266,18 @@ pub fn finish_deletes_controlled(
     concurrency: usize,
     control: &SyncControl,
 ) -> Result<Vec<Result<Vec<String>>>> {
+    finish_deletes_tracked(remote, requests, concurrency, control, |_| {})
+}
+
+/// Notify the owner before each book's first destructive request. A reservation
+/// that never reached this point can be withdrawn without resuming the sweep.
+pub fn finish_deletes_tracked(
+    remote: &(impl Cloud + Sync),
+    requests: &[ReservedDelete<'_>],
+    concurrency: usize,
+    control: &SyncControl,
+    started: impl Fn(usize) + Sync,
+) -> Result<Vec<Result<Vec<String>>>> {
     let mut groups = Vec::<Vec<usize>>::new();
     let mut by_hash = BTreeMap::new();
     for (index, request) in requests.iter().enumerate() {
@@ -286,6 +298,8 @@ pub fn finish_deletes_controlled(
             control.check_cancelled()?;
             let ReservedDelete { hash, size, token } = requests[index];
             let result = finish_reserved_delete(remote, hash, token, control, || {
+                control.check_cancelled()?;
+                started(index);
                 sweep_controlled(remote, hash, size, control, per_book)
             });
             let _ = results[index].set(result);

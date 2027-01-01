@@ -1,4 +1,8 @@
-import { cloudError, syncStageLabel } from "../apps/client/src/features/profile/cloudPresets";
+import {
+  cloudError,
+  syncStageLabel,
+  syncFeedback,
+} from "../apps/client/src/features/profile/cloudPresets";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ReadingSync, retryDeadline } from "../apps/client/src/features/profile/readingSync";
@@ -143,6 +147,16 @@ it("passes the Android direct callback to Rust under a distinct OneDrive key", (
     "pendingOAuth[nonce] = PendingOAuth(url",
   ])
     expect(capture).toContain(check);
+});
+
+it("does not announce a successful sync when only deletion reconciliation failed", () => {
+  for (const single of [true, false]) {
+    const status = { conflicts: [], omittedBookFiles: 0, latestAttempt: { outcome: "partial" } };
+    expect(syncFeedback(status, false, single).state).toBe("neutral");
+    expect(
+      syncFeedback({ ...status, latestAttempt: { outcome: "success" } }, false, single).state,
+    ).toBe("success");
+  }
 });
 
 it("shows native failure codes and phases without assuming a repair command", () => {

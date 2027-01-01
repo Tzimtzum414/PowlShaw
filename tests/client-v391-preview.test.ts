@@ -358,6 +358,32 @@ describe("reader preview boundaries", () => {
     expect(opened).toContain(http + image);
   });
 
+  it("resolves a redacted body only after reveal in its live reader window", () => {
+    const { scope, controller } = fixture(http, true);
+    const note = {
+      id: "n",
+      label: "n",
+      body: "[黑幕]",
+      hasHeimu: true,
+      target: {
+        type: "text" as const,
+        chapterIndex: 1,
+        chapterKey: "c",
+        paragraphIndex: 2,
+        startUtf16: 0,
+        endUtf16: 4,
+        exact: "Term",
+      },
+    };
+    const render = (revealed: boolean) =>
+      renderToStaticMarkup(createElement(InlineNoteBody, { note, scope, revealed }));
+    expect(render(false)).not.toContain("Term");
+    expect(render(true)).toContain("Term, iv");
+    controller.abort();
+    expect(render(true)).toContain("未能定位");
+    expect(render(true)).not.toMatch(/Term|黑幕/);
+  });
+
   it("conceals the target's paragraph even without a note-level flag", () => {
     const { scope, controller } = fixture(http, true);
     const note = {

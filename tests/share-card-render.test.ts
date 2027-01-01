@@ -147,6 +147,39 @@ test("kinsoku, whole Latin tokens, widow pullback, indent and overflow", () => {
   }
 });
 
+test("bounded lines preserve clusters and keep punctuation with its word", () => {
+  const measure = (text: string) => Array.from(text).length;
+  const wrap = (text: string, width: number, maxLines?: number) =>
+    wrapKinsokuLines(measure, text, width, maxLines ? { maxLines } : {}).map((row) => row.text);
+  assert.deepEqual(wrap("甲乙丙丁 ，戊", 4), ["甲乙丙", "丁 ，戊"]);
+  assert.deepEqual(wrap("ABC。”", 4), ["AB", "C。”"]);
+  assert.deepEqual(wrap("ABCe\u0301FG", 4), ["ABC", "e\u0301FG"]);
+  assert.deepEqual(wrap("甲乙《书名》", 4, 1), ["甲乙…"]);
+  assert.deepEqual(wrap("甲乙\n\n后记", 4, 2), ["甲乙…"]);
+  assert.deepEqual(wrap("甲乙…", 4, 1), ["甲乙…"]);
+  assert.deepEqual(wrap("甲…\n乙", 4, 1), ["甲…"]);
+  assert.deepEqual(wrap("甲……\n乙", 4, 1), ["甲……"]);
+});
+
+test("E1 relaxes first-line indent only when it would strand punctuation", () => {
+  const measure = (text: string) => Array.from(text).length;
+  for (const text of ["《ABC》新", "ABC。下", "《书》，再"]) {
+    const rows = wrapKinsokuLines(measure, text, 5, { firstLineIndentPx: 2 });
+    assert.equal(rows[0]!.indentPx, 0);
+    assert.equal(rows.map((row) => row.text).join(""), text);
+    assert.ok(rows.every((row) => !/^[。，》]|《$/u.test(row.text)));
+    assert.ok(rows.every((row) => measure(row.text) + row.indentPx <= 5));
+  }
+  const normal = wrapKinsokuLines(measure, "序《ABC》", 5, { firstLineIndentPx: 2 });
+  assert.deepEqual(
+    normal.map((row) => [row.text, row.indentPx]),
+    [
+      ["序", 2],
+      ["《ABC》", 0],
+    ],
+  );
+});
+
 function recorder(glyphWidth?: (font: string) => number) {
   const labels: { text: string; x: number; y: number; font: string }[] = [];
   const images: [CanvasImageSource, number, number, number, number][] = [];

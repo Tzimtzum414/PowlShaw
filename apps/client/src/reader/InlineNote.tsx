@@ -22,6 +22,7 @@ import type {
 import { isGraphemeBoundary, isGraphemeRange, snapGraphemeEnd } from "@powlshaw/reader-core";
 import { inlineAnchorRect, type InlineCandidate } from "./inlineHitTest";
 import {
+  previewChapter,
   previewImage,
   previewTargetHidden,
   watchPreviewImage,
@@ -485,7 +486,35 @@ function excerpt(text: string): string {
   return text;
 }
 
-function previewContent(note: InlineFootnote) {
+function revealedParagraph(note: InlineFootnote, scope?: ReaderPreviewScope) {
+  const target = note.target;
+  if (!scope?.bookId || target?.type !== "text") return "";
+  const chapter = previewChapter(scope.chapters, target);
+  if (!chapter || ("bookId" in target && target.bookId !== scope.bookId)) return "";
+  const binding = scope.getPreviewWindow?.(chapter);
+  if (
+    !binding ||
+    binding.bookId !== scope.bookId ||
+    binding.chapterKey !== chapter.key ||
+    binding.chapterIndex !== chapter.index ||
+    binding.windowId !== chapter.windowId ||
+    binding.signal !== chapter.windowInvalidated ||
+    binding.signal.aborted
+  )
+    return "";
+  const line = chapter.paragraphs.find((p) => p.index === target.paragraphIndex);
+  if (
+    !line?.hasHeimu ||
+    !Number.isSafeInteger(target.startUtf16) ||
+    target.startUtf16 < 0 ||
+    target.startUtf16 > line.text.length
+  )
+    return "";
+  const start = Math.max(0, target.startUtf16 - 160);
+  return line.text.slice(start, start + 800).trim();
+}
+
+function previewContent(note: InlineFootnote, revealScope?: ReaderPreviewScope) {
   const kind = previewKind(note);
   const target = note.target;
   const runs = note.runs;
@@ -508,7 +537,14 @@ function previewContent(note: InlineFootnote) {
     : kind === "glossary"
       ? note.definition || target?.definition || body || ""
       : body || note.excerpt || target?.excerpt || exact || "";
-  const text = kind === "unavailable" || !full.trim() ? "" : location ? excerpt(full) : full;
+  // Do not offer an irreversibly redacted marker as copyable content.
+  const visible = full.trim() === spoiler ? revealedParagraph(note, revealScope) : full;
+  const text =
+    kind === "unavailable" || !visible.trim() || visible.trim() === spoiler
+      ? ""
+      : location
+        ? excerpt(visible)
+        : visible;
   const protectedText = [
     note.body,
     runText,
@@ -577,7 +613,7 @@ export function InlineNoteBody({
   note,
   scope,
   revealed = false,
-  content = previewContent(note),
+  content = previewContent(note, revealed ? scope : undefined),
 }: {
   note: InlineFootnote;
   scope?: ReaderPreviewScope | undefined;
@@ -712,9 +748,9 @@ export function InlineNote({
   const open = group.length > 0;
   const title = noteTitle(note, scope);
   const maskedTrigger = previewContent(primary).covered || hiddenTarget(primary, scope);
-  const content = open ? previewContent(note) : undefined;
   const [feedback, setFeedback] = useState("");
   const [revealedHeimu, setRevealedHeimu] = useState(false);
+  const content = open ? previewContent(note, revealedHeimu ? scope : undefined) : undefined;
   const covered = (content?.covered || hiddenTarget(note, scope)) && !revealedHeimu;
   const copyRequest = useRef(0);
   const bodyRef = useRef<HTMLDivElement>(null);

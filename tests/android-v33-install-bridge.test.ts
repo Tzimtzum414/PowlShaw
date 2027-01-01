@@ -360,6 +360,9 @@ describe("native ClientPort IPC", () => {
     const input = { code: "<REDACTED>", nonce, syncBookFiles: false };
     await port.byosGdriveStartAuth();
     await port.startGoogleDriveAuth();
+    const choices = { syncBookFiles: false, autoSyncOnLaunch: false };
+    await port.startGoogleDriveAuth(choices);
+    await port.startOneDriveAuth("custom", choices);
     await port.byosGdriveCancelAuth(nonce);
     await port.byosGdriveTakePendingCallback();
     invoke.mockResolvedValueOnce({ url: null });
@@ -368,6 +371,8 @@ describe("native ClientPort IPC", () => {
     expect(invoke.mock.calls).toStrictEqual([
       ["byos_gdrive_start_auth", undefined],
       ["byos_gdrive_start_auth", undefined],
+      ["byos_gdrive_start_auth", choices],
+      ["byos_onedrive_auth_start", { customClientId: "custom", ...choices }],
       ["byos_gdrive_cancel_auth", { nonce }],
       ["byos_gdrive_take_pending_callback", undefined],
       ["byos_gdrive_take_pending_callback", undefined],

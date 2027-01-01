@@ -2,14 +2,31 @@ import { describe, expect, it } from "vitest";
 import {
   MOBILE_EXCERPT,
   balanceCjkLines,
-  balanceMobileColumns,
   mobileExcerptGeometry,
+  mobileExcerptLines,
   mobileExcerptTypography,
   mobileQuoteMetrics,
   mobileQuoteRowLimit,
 } from "../apps/mobile/src/stats/excerpt-layout.ts";
 
 describe("mobile excerpt typography", () => {
+  it("previews the same bounded lines and trailing ellipsis that the PNG paints", () => {
+    const ctx = {
+      font: "",
+      measureText: (text: string) => ({ width: Array.from(text).length * 15 }),
+    };
+    const quote = "书".repeat(700);
+    for (const columns of ["auto", "single", "double"] as const) {
+      const layout = mobileExcerptLines(ctx, { quote, columns, note: "批注".repeat(120) });
+      const lines = [...layout.left, ...layout.right];
+      expect(lines.join("")).toMatch(/^书+…$/);
+      expect(lines.length).toBe(
+        mobileQuoteRowLimit(layout.leading, layout.noteLines.length) * layout.columns,
+      );
+      expect(layout.noteLines.at(-1)).toMatch(/…$/);
+    }
+    expect(mobileExcerptLines(ctx, { quote: "短句" }).left).toEqual(["短句"]);
+  });
   it("applies every size and leading threshold before column scaling", () => {
     const boundaries = [
       [60, 21, 1.78],
@@ -47,7 +64,7 @@ describe("mobile excerpt typography", () => {
     const quote = "甲乙丙";
     const atLimit = mobileQuoteMetrics(quote, "double", (text, font) => {
       expect(text).toBe(quote);
-      expect(font).toBe('400 20.16px "Noto Serif SC", serif');
+      expect(font).toBe('400 20.16px "Newsreader", "Source Han Serif SC", "Noto Serif SC", serif');
       return 220;
     });
     expect(atLimit).toEqual(mobileExcerptTypography(3, "single"));
@@ -57,23 +74,47 @@ describe("mobile excerpt typography", () => {
 });
 
 describe("mobile excerpt columns", () => {
-  const split = (weights: readonly number[]) => balanceMobileColumns(weights, (value) => value);
-
-  it("minimizes height difference without reordering or mutating rows", () => {
-    const rows = Object.freeze([2, 1, 2, 3, 2]);
-    expect(split(rows)).toEqual([
-      [2, 1, 2],
-      [3, 2],
-    ]);
-    expect(split([1, 1, 1, 1, 1]).map((part) => part.length)).toEqual([3, 2]);
-    expect(split([7, 2, 1, 3])).toEqual([[7], [2, 1, 3]]);
+  const ctx = {
+    font: "",
+    measureText: (text: string) => ({ width: Array.from(text).length * 20 }),
+  };
+  const split = (quote: string) => mobileExcerptLines(ctx, { quote, columns: "double" });
+  it("prefers a paragraph boundary and discards only the spacer at the split", () => {
+    for (const separator of ["\n", "\n\n"]) {
+      const card = split("甲".repeat(44) + separator + "乙".repeat(22));
+      expect(card.left.join("")).toBe("甲".repeat(44));
+      expect(card.right.join("")).toBe("乙".repeat(22));
+      expect(card.left.length).toBe(4);
+      expect(card.right.length).toBe(2);
+    }
+  });
+  it("does not charge a blank at the column break against the last visible verse", () => {
+    const stanza = (char: string) => Array(18).fill(char).join("\n");
+    const quote = stanza("甲") + "\n\n" + stanza("乙");
+    const card = split(quote);
+    expect(mobileQuoteRowLimit(card.leading, 0)).toBe(18);
+    expect(card.left).toEqual(Array(18).fill("甲"));
+    expect(card.right).toEqual(Array(18).fill("乙"));
+    expect(card.truncated).toBe(false);
+    const overflow = split(quote + "\n丙");
+    expect(overflow.right).toHaveLength(18);
+    expect(overflow.right.at(-1)).toBe("乙…");
+    expect(overflow.truncated).toBe(true);
   });
 
-  it("handles empty, singleton and heavily skewed columns", () => {
-    expect(split([])).toEqual([[], []]);
-    expect(split([3])).toEqual([[3], []]);
-    expect(split([500, 1, 1])).toEqual([[500], [1, 1]]);
-    expect(split([1, 1, 500])).toEqual([[1, 1], [500]]);
+  it("balances long prose, handles short quotes and respects the taller column budget", () => {
+    expect(split("").right).toEqual([]);
+    expect(split("短句").right).toEqual([]);
+    const long = split("文".repeat(110));
+    expect([long.left.length, long.right.length]).toEqual([5, 5]);
+    for (let n = 1; n <= 45; n++) {
+      const card = split("甲\n".repeat(n) + "\n" + "乙\n".repeat(45 - n));
+      expect(Math.max(card.left.length, card.right.length)).toBeLessThanOrEqual(
+        mobileQuoteRowLimit(card.leading, 0),
+      );
+      expect(card.right[0]).not.toBe("");
+      expect(card.left.at(-1)).not.toBe("");
+    }
   });
 });
 

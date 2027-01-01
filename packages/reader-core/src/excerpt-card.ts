@@ -54,26 +54,40 @@ export interface ExcerptCardE1Input {
 const fullLine = 100;
 const rowWeight = (row: WrappedExcerptLine) => (row.isSpacer ? 55 : fullLine);
 
-function splitQuoteRows(rows: WrappedExcerptLine[]) {
+export function splitQuoteRows(rows: WrappedExcerptLine[], maxRows = Infinity) {
   if (rows.length < 2) return;
-  const total = rows.reduce((sum, row) => sum + rowWeight(row), 0);
+  // Mobile allocates a full physical row per blank line and caps each column.
+  const weight = Number.isFinite(maxRows) ? () => fullLine : rowWeight;
+  const total = rows.reduce((sum, row) => sum + weight(row), 0);
   let height = 0;
   let cut = 1;
   let distance = Infinity;
+  let lineCut: number | undefined;
+  let lineDistance = Infinity;
   let paragraphCut: number | undefined;
   let paragraphDistance = Infinity;
   for (let i = 1; i < rows.length; i++) {
     const previous = rows[i - 1]!;
-    height += rowWeight(previous);
+    height += weight(previous);
     if (previous.isSpacer) continue;
 
     // A paragraph break consumes no space on either side of the cut.
     const row = rows[i]!;
-    const remaining = total - height - (row.isSpacer ? rowWeight(row) : 0);
+    const remaining = total - height - (row.isSpacer ? weight(row) : 0);
+    if (Math.max(height, remaining) > maxRows * fullLine) continue;
     const offset = Math.abs(height - remaining) / 2;
     if (offset < distance) {
       distance = offset;
       cut = i;
+    }
+    if (
+      row.paragraphStart &&
+      offset <= fullLine &&
+      offset < lineDistance &&
+      Math.min(height, remaining) * 2 >= Math.max(height, remaining)
+    ) {
+      lineCut = i;
+      lineDistance = offset;
     }
     if (row.isSpacer && offset <= 2 * fullLine && offset < paragraphDistance) {
       // On short quotes a nearby break can leave one column almost empty.
@@ -83,7 +97,7 @@ function splitQuoteRows(rows: WrappedExcerptLine[]) {
     }
   }
 
-  cut = paragraphCut ?? cut;
+  cut = paragraphCut ?? lineCut ?? cut;
   const left = rows.slice(0, cut);
   const right = rows.slice(rows[cut]!.isSpacer ? cut + 1 : cut);
   if (left.length && right.length) return [left, right] as const;

@@ -166,6 +166,10 @@ function loadChapterFonts(
       // anchor and defers it during scrolls or page turns.
       const ready = () => {
         if (!current()) return;
+        // The same font outcome across chapters can reuse measured pages.
+        article.dataset.publisherFaceMetrics = batch.length
+          ? JSON.stringify([[...loaded].sort(), [...failed].sort()])
+          : "";
         article.dataset.publisherFonts = "settled";
         article.dispatchEvent(
           new CustomEvent("ps-publisher-ready", {
@@ -183,6 +187,7 @@ function loadChapterFonts(
     if (frame !== undefined) cancelAnimationFrame(frame);
     for (const face of installed) fontSet.delete(face);
     delete article.dataset.publisherFonts;
+    delete article.dataset.publisherFaceMetrics;
   };
 }
 

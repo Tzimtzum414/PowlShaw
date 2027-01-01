@@ -1,3 +1,7 @@
+import {
+  splitQuoteRows,
+  wrapKinsokuLines,
+} from "../../../../packages/reader-core/src/excerpt-card.ts";
 export type MobileExcerptColumns = "auto" | "single" | "double";
 
 export interface MobileExcerptTypography {
@@ -19,7 +23,7 @@ export function mobileExcerptTypography(
 }
 
 export function mobileQuoteFont(size: number) {
-  return `400 ${size}px "Noto Serif SC", serif`;
+  return `400 ${size}px "Newsreader", "Source Han Serif SC", "Noto Serif SC", serif`;
 }
 
 export function mobileQuoteMetrics(
@@ -39,28 +43,6 @@ export function mobileQuoteMetrics(
     return mobileExcerptTypography(count, "single");
   }
   return metrics;
-}
-
-/** Only contiguous splits preserve reading order. Prefer the longer left column on ties. */
-export function balanceMobileColumns<T>(
-  rows: readonly T[],
-  weight: (row: T) => number,
-): [T[], T[]] {
-  if (rows.length < 2) return [rows.slice(), []];
-  const weights = rows.map(weight);
-  const total = weights.reduce((sum, value) => sum + value, 0);
-  let left = 0;
-  let best = 1;
-  let difference = Infinity;
-  for (let i = 1; i < rows.length; i++) {
-    left += weights[i - 1]!;
-    const delta = Math.abs(total - 2 * left);
-    if (delta <= difference) {
-      difference = delta;
-      best = i;
-    }
-  }
-  return [rows.slice(0, best), rows.slice(best)];
 }
 
 const width = 560;
@@ -99,90 +81,49 @@ export function mobileQuoteRowLimit(leading: number, noteRows: number) {
   return Math.floor((maxHeight - reserved) / leading);
 }
 
+/** The preview and PNG share the same measured line budget, including notes. */
+export function mobileExcerptLines(
+  ctx: TextMeasurer & { font: string },
+  options: { quote: string; note?: string | undefined; columns?: MobileExcerptColumns | undefined },
+) {
+  const { contentWidth, columnWidth } = MOBILE_EXCERPT;
+  const noteFont = '400 13.5px "Zhuque Fangsong", "Source Han Serif SC", "Noto Serif SC", serif';
+  ctx.font = noteFont;
+  const measure = (s: string) => ctx.measureText(s).width;
+  const notes = wrapKinsokuLines(measure, options.note ?? "", contentWidth - 14, { maxLines: 6 });
+  const noteLines = notes.map((row) => row.text);
+  const quote = options.quote.trim();
+  const { fontSize, leading, columns } = mobileQuoteMetrics(
+    quote,
+    options.columns,
+    (text, font) => {
+      ctx.font = font;
+      return ctx.measureText(text).width;
+    },
+  );
+  const font = mobileQuoteFont(fontSize);
+  ctx.font = font;
+  const rowsPerColumn = mobileQuoteRowLimit(leading, noteLines.length);
+  const limit = rowsPerColumn * columns;
+  const width = columns === 2 ? columnWidth : contentWidth;
+  let lines = wrapKinsokuLines(measure, quote, width, { maxLines: limit });
+  // A stanza break exactly between two full columns costs no painted row.
+  if (columns === 2 && lines[rowsPerColumn]?.isSpacer && lines.at(-1)?.truncated) {
+    lines = wrapKinsokuLines(measure, quote, width, { maxLines: limit + 1 });
+  }
+  const split = columns === 2 ? splitQuoteRows(lines, rowsPerColumn) : undefined;
+  const left = (split?.[0] ?? lines).map((row) => row.text);
+  const right = (split?.[1] ?? []).map((row) => row.text);
+  const truncated = !!(lines.at(-1)?.truncated || notes.at(-1)?.truncated);
+  return { left, right, truncated, noteLines, font, noteFont, leading, fontSize, columns };
+}
+
 interface TextMeasurer {
   measureText: (text: string) => { width: number };
 }
 
-const noStart = /^[，。、；：？！…—―·》」』）】〉〕”’.,;:!?)\]}%]/u;
-const noEnd = /[《「『（【〈〔“‘(\[{]$/u;
-const han = /^\p{Script=Han}\p{M}*$/u;
-const glyph = /.[\p{M}\p{Emoji_Modifier}]*(?:\u200d.[\p{M}\p{Emoji_Modifier}]*)*/gu;
-const latin = String.raw`(?:[\p{Script=Latin}\d]\p{M}*)+`;
-const token = new RegExp(`${latin}(?:['’]${latin})*|\\s+|${glyph.source}`, "gu");
-
-/** Wrap each paragraph independently, without requiring a browser or a native bridge. */
-export function balanceCjkLines(
-  ctx: TextMeasurer,
-  text: string,
-  maxWidth: number,
-  maxLines = 4,
-): string[] {
-  if (maxWidth <= 0 || maxLines < 1) return [];
-  const fits = (s: string) => ctx.measureText(s).width <= maxWidth;
-  const lines: string[] = [];
-  for (const paragraph of text.trim().split(/\r\n?|\n/u)) {
-    const tokens = paragraph.trim().match(token) ?? [];
-    const words = tokens.flatMap((word, i) => {
-      if (word.length === 1 || !word.trim()) return [word];
-      // Account for all attached marks (e.g. ABC。”) before splitting a word.
-      let from = i;
-      let to = i + 1;
-      while (from > 0 && (!tokens[from - 1]!.trim() || noEnd.test(tokens[from - 1]!))) from--;
-      while (to < tokens.length && (!tokens[to]!.trim() || noStart.test(tokens[to]!))) to++;
-      const group = tokens.slice(from, to).join("").trim();
-      return fits(group) ? [word] : (word.match(glyph) ?? []);
-    });
-    if (!words.length) {
-      if (lines.length && lines.at(-1) !== "") lines.push("");
-      continue;
-    }
-
-    let last = words.length - 1;
-    while (last > 0 && noStart.test(words[last]!)) last--;
-    let start = 0;
-    while (start < words.length) {
-      if (!words[start]!.trim()) {
-        start++;
-        continue;
-      }
-      if (lines.length >= maxLines) {
-        // A paragraph spacer may have consumed the final available row.
-        while (lines.at(-1) === "") lines.pop();
-        const tail = lines.pop()!.match(glyph) ?? [];
-        while (tail.length && (!fits(tail.join("") + "…") || noEnd.test(tail.at(-1)!))) {
-          tail.pop();
-        }
-        return [...lines, tail.join("").trimEnd() + "…"];
-      }
-
-      let end = start + 1;
-      let row = words[start]!;
-      while (end < words.length && fits(row + words[end]!)) row += words[end++]!;
-      if (end < words.length) {
-        const limit = end;
-        // Spaces disappear at a soft break, so test the visible neighbours.
-        while (end > start) {
-          const after = words[end]!.trim() || words[end + 1] || "";
-          const before = words[end - 1]!.trim() || words[end - 2] || "";
-          if (!noStart.test(after) && !noEnd.test(before)) break;
-          end--;
-        }
-        if (end === start) end = limit;
-        // Pull back one Han character, keeping any closing marks with the widow.
-        if (
-          end - start >= 4 &&
-          end === last &&
-          han.test(words[end]!) &&
-          han.test(words[end - 1]!) &&
-          !noEnd.test(words[end - 2]!) &&
-          fits(words.slice(end - 1).join(""))
-        ) {
-          end--;
-        }
-      }
-      lines.push(words.slice(start, end).join("").trimEnd());
-      start = end;
-    }
-  }
-  return lines;
+export function balanceCjkLines(ctx: TextMeasurer, text: string, maxWidth: number, maxLines = 4) {
+  return wrapKinsokuLines((s) => ctx.measureText(s).width, text, maxWidth, { maxLines }).map(
+    (row) => row.text,
+  );
 }

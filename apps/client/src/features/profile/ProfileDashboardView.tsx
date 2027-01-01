@@ -21,6 +21,7 @@ import type {
   ByosPolicyPatch,
   ByosCancelResult,
   DriveProvider,
+  DriveChoices,
   ByosSyncProgress,
   CustomReadingFont,
   FontBatchImportResult,
@@ -162,7 +163,7 @@ export interface ProfileDashboardViewProps {
   readonly onTestByosConnection?: (input: CloudConnection) => Promise<ByosConnectionTestResult>;
   readonly onStartGoogleDriveAuth?: (
     provider?: DriveProvider,
-    options?: { customClientId?: string },
+    options?: DriveChoices & { customClientId?: string },
   ) => Promise<{
     readonly started: boolean;
     readonly nonce: string;

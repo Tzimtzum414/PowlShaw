@@ -271,7 +271,8 @@ pub(super) fn queue_deferred(db: &Connection, tables: &[&str]) -> Result<()> {
         } else {
             source
         };
-        if !tables.contains(&table) {
+        if !tables.contains(&table) || (table == "preferences" && !tables.contains(&"local_books"))
+        {
             deferred.push(source);
         }
     }

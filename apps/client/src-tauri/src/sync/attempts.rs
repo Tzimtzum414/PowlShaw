@@ -82,12 +82,13 @@ pub(super) fn bind_account(p: &Partition, id: &str, account: &str) -> Result<()>
         !account.is_empty() && account.len() <= 256,
         "invalid account scope"
     );
-    p.db.execute(
+    let changed = p.db.execute(
         "UPDATE byos_sync_attempts SET account_id=?2,destination_id=?2
          WHERE attempt_id=?1 AND outcome='running' AND finished_at IS NULL
-           AND (account_id IS NULL OR account_id='unconfigured')",
+           AND coalesce(account_id,destination_id) IN (?2,'unconfigured')",
         params![id, account],
     )?;
+    ensure!(changed == 1, ps_sync_byos::SyncCancelled);
     Ok(())
 }
 
@@ -242,11 +243,25 @@ pub fn list_attempts(
     destination_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    query_attempts(p, destination_id, limit, false)
+    query_attempts(p, destination_id, limit, false, None)
 }
 
 pub(super) fn latest_failure(p: &Partition, destination_id: &str) -> Result<Option<Value>> {
-    Ok(query_attempts(p, Some(destination_id), 1, true)?.pop())
+    Ok(query_attempts(p, Some(destination_id), 1, true, None)?.pop())
+}
+
+pub(super) fn receipt(p: &Partition, account: &str, id: &str) -> Result<Value> {
+    query_attempts(p, Some(account), 1, false, Some(id))?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing attempt receipt"))
+}
+
+pub(super) fn retry_at(p: &Partition, account: &str) -> Result<i64> {
+    ensure_schema(&p.db)?;
+    Ok(p.db.query_row(
+        "SELECT coalesce(max(finished_at+1000*retry_after_seconds),0)
+        FROM byos_sync_attempts WHERE coalesce(account_id,destination_id)=? AND retry_after_seconds BETWEEN 1 AND 86400",
+        [account], |row| row.get(0))?)
 }
 
 fn query_attempts(
@@ -254,6 +269,7 @@ fn query_attempts(
     destination_id: Option<&str>,
     limit: usize,
     failures_only: bool,
+    attempt_id: Option<&str>,
 ) -> Result<Vec<Value>> {
     ensure_schema(&p.db)?;
     // Keep the destination predicate indexable. rowid breaks ties within a millisecond.
@@ -266,13 +282,13 @@ fn query_attempts(
         "SELECT attempt_id,destination_id,provider,trigger_kind,started_at,finished_at,
                 outcome,phase,error_code,http_status,retryable,upload_count,download_count,omitted_count,
                 retry_after_seconds
-         FROM byos_sync_attempts WHERE {scope}
+         FROM byos_sync_attempts WHERE {scope} AND (?4 IS NULL OR attempt_id=?4)
            AND (NOT ?2 OR outcome IN ('error','failed','interrupted')
                 OR (outcome='partial' AND error_code IS NOT NULL))
          ORDER BY started_at DESC,rowid DESC LIMIT ?3"
     ))?;
     let rows = stmt.query_map(
-        params![destination_id, failures_only, limit.min(LIMIT)],
+        params![destination_id, failures_only, limit.min(LIMIT),attempt_id],
         |row| {
             Ok(json!({
                 "attemptId": row.get::<_, String>(0)?,
@@ -306,6 +322,22 @@ mod tests {
             dir: Default::default(),
             scope: "device".into(),
         })
+    }
+
+    #[test]
+    fn queued_delete_cannot_follow_a_changed_account() -> Result<()> {
+        let p = partition()?;
+        let id = record_start(&p, "first", "unknown", "delete")?;
+        assert!(
+            bind_account(&p, &id, "second")
+                .unwrap_err()
+                .is::<ps_sync_byos::SyncCancelled>()
+        );
+        assert!(list_attempts(&p, Some("second"), 1)?.is_empty());
+        bind_account(&p, &id, "first")?;
+        bind_root(&p, &id, "first", "root")?;
+        assert_eq!(receipt(&p, "first", &id)?["destinationId"], "root");
+        Ok(())
     }
 
     #[test]

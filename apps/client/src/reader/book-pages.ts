@@ -77,7 +77,10 @@ function publisherKey(publisher: Chapter["publisher"]) {
   if (key === undefined) {
     // A legacy face can change metrics without changing the manifest or URL.
     const legacyFaces = "fontDescriptors" in publisher ? publisher.fontDescriptors : undefined;
-    key = digest(JSON.stringify([publisher.manifest, publisher.fonts, legacyFaces]));
+    // Native font URLs contain a one-window capability. Only the mounted
+    // refs affect metrics within this book and content revision.
+    const refs = Object.keys(publisher.fonts ?? {}).sort();
+    key = digest(JSON.stringify([publisher.manifest, refs, legacyFaces]));
     publisherKeys.set(publisher, key);
   }
   return key;
@@ -113,6 +116,7 @@ export function layoutFingerprint(
     publisher?: Chapter["publisher"];
     typography?: string;
     fontGeneration?: number;
+    publisherFaces?: string;
   },
 ) {
   const type = prefs.typographyV2;
@@ -128,6 +132,7 @@ export function layoutFingerprint(
     publisherKey(effective?.publisher ?? chapter?.publisher),
     fontFingerprint(prefs, opticalScale),
     effective?.fontGeneration ?? 0,
+    effective?.publisherFaces && digest(effective.publisherFaces),
     effective?.typography && digest(effective.typography),
     prefs.lineHeight,
     JSON.stringify(type?.layout ?? prefs.marginPreset),

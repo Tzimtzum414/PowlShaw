@@ -147,14 +147,19 @@ function getConfirmedSet(family: string): Set<string> {
   return set;
 }
 
-function getMissingCharsForFamilies(families: readonly string[], rawText: string): string {
+function getMissingCharsForFamilies(
+  families: readonly string[],
+  rawText: string,
+  weight = 400,
+): string {
   if (families.length === 0 || !rawText) return "";
   const missing = new Set<string>();
   const sampleChars = Array.from(rawText).slice(0, 1600);
   for (const ch of sampleChars) {
-    if (/\s/.test(ch)) continue;
+    // Interior spaces select the Latin font shard even in an otherwise CJK quote.
+    if (ch !== " " && /\s/.test(ch)) continue;
     for (const family of families) {
-      if (!confirmedFontGlyphs.get(family)?.has(ch)) {
+      if (!confirmedFontGlyphs.get(`${weight}:${family}`)?.has(ch)) {
         missing.add(ch);
         break;
       }
@@ -168,7 +173,7 @@ function markCharsConfirmed(families: readonly string[], rawText: string): void 
   for (const family of families) {
     const set = getConfirmedSet(family);
     for (const ch of sampleChars) {
-      if (/\s/.test(ch)) continue;
+      if (ch !== " " && /\s/.test(ch)) continue;
       if (set.size >= MAX_CONFIRMED_GLYPHS_PER_FAMILY && !set.has(ch)) {
         const oldest = set.values().next().value;
         if (oldest !== undefined) set.delete(oldest);
@@ -178,20 +183,29 @@ function markCharsConfirmed(families: readonly string[], rawText: string): void 
   }
 }
 
-async function loadFamiliesStrict(families: readonly string[], sample: string): Promise<boolean> {
+async function loadFamiliesStrict(
+  families: readonly string[],
+  sample: string,
+  weight = 400,
+): Promise<boolean> {
   if (typeof document === "undefined" || !document.fonts?.load || families.length === 0) {
     return false;
   }
   const uniqueSample = [...new Set(Array.from(sample))].slice(0, 1600).join("");
   if (!uniqueSample) return false;
   const results = await Promise.allSettled(
-    families.map((fam) => document.fonts.load(`400 18px "${fam}"`, uniqueSample)),
+    families.map((fam) =>
+      document.fonts.load(
+        `${weight} 18px "${fam}"`,
+        fam === "Newsreader Italic" ? " " + uniqueSample : uniqueSample,
+      ),
+    ),
   );
   let loadedAny = false;
   for (let i = 0; i < families.length; i += 1) {
     const r = results[i];
     if (r?.status === "fulfilled" && r.value.some((face) => face.status === "loaded")) {
-      markCharsConfirmed([families[i]!], uniqueSample);
+      markCharsConfirmed([`${weight}:${families[i]!}`], uniqueSample);
       loadedAny = true;
     }
   }
@@ -285,9 +299,14 @@ export async function ensureExcerptFontsReady(
     (input.sourceKind === "work" && input.includePublicUrl ? (input.publicUrlLabel ?? "") : "");
   const missingMono = getMissingCharsForFamilies(monoFamilies, monoSample);
   if (missingMono) tasks.push(loadFamiliesStrict(monoFamilies, missingMono));
-  const missingDisplay = getMissingCharsForFamilies(displayFamilies, titleAndAuthor);
+  // The two-line source may generate an ellipsis that isn't in the original title.
+  const missingDisplay = getMissingCharsForFamilies(
+    displayFamilies,
+    titleAndAuthor ? "…" + titleAndAuthor : "",
+    500,
+  );
   if (missingDisplay.length > 0) {
-    tasks.push(loadFamiliesStrict(displayFamilies, missingDisplay));
+    tasks.push(loadFamiliesStrict(displayFamilies, missingDisplay, 500));
   }
 
   if (input.followReadingFont && input.readingFont) {

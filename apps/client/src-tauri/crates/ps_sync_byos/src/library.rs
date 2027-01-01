@@ -702,9 +702,13 @@ fn clear_changes(db: &Connection, tables: &[&str]) -> Result<()> {
     if tables == TABLES {
         db.execute("DELETE FROM journal_changes", [])?;
     } else {
-        db.execute("DELETE FROM journal_changes WHERE (CASE source WHEN 'mark_tombstones' THEN 'marks' ELSE source END) IN (SELECT value FROM json_each(?))",[serde_json::to_string(tables)?])?;
+        db.execute("DELETE FROM journal_changes WHERE (CASE WHEN source='mark_tombstones' THEN 'marks' WHEN source='preferences' AND json_extract(entity,'$[2]')='book' AND json_extract(entity,'$[4]')='shelf.removed' THEN 'local_books' ELSE source END) IN (SELECT value FROM json_each(?))",[serde_json::to_string(tables)?])?;
     }
     Ok(())
+}
+
+fn reads_table(tables: &[&str], table: &str) -> bool {
+    tables.contains(&table) || (table == "preferences" && tables.contains(&"local_books"))
 }
 
 fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
@@ -740,7 +744,7 @@ fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
         }
     }
     for &table in TABLES {
-        if !tables.contains(&table) {
+        if !reads_table(tables, table) {
             continue;
         }
         if table == "book_settings" {
@@ -755,7 +759,7 @@ fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
             let mut row = json_row(r, &cols)?;
-            if normalize(db, table, &mut row)? {
+            if sync_row_enabled(tables, table, &row) && normalize(db, table, &mut row)? {
                 snapshot_row(db, &writer, table, row, false)?;
             }
         }
@@ -791,7 +795,7 @@ fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
             "book_id=json_extract(o.data,'$.row.book_id') AND reading_round=json_extract(o.data,'$.row.reading_round') AND chapter_key=json_extract(o.data,'$.row.chapter_key')",
         ),
     ] {
-        if !tables.contains(&table) {
+        if !reads_table(tables, table) {
             continue;
         }
         let changed = if full {
@@ -809,6 +813,9 @@ fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for data in removed {
             let old: Operation = serde_json::from_str(&data)?;
+            if !sync_row_enabled(tables, table, &old.row) {
+                continue;
+            }
             if table == "preferences" && typography::is_versioned(&old.row) {
                 // Global v1 lives in client_settings. Sparse resets must
                 // preserve device layout and are represented by values.
@@ -988,7 +995,7 @@ pub(super) fn restore_rows(
         {
             stats.review_notes(db, collect)?;
         }
-        materialize_table(db, table, false, review.as_deref_mut())?;
+        materialize_table(db, table, None, review.as_deref_mut())?;
     }
     Ok(())
 }
@@ -1010,9 +1017,10 @@ fn locator_available(db: &Connection, op: &Operation) -> Result<bool> {
 fn materialize_table(
     db: &Connection,
     table: &str,
-    cloud: bool,
+    enabled: Option<&[&str]>,
     mut review: Option<&mut BackupReview>,
 ) -> Result<()> {
+    let cloud = enabled.is_some();
     let cols = columns(db, table)?;
     let batch = if cloud {
         "AND o.entity IN (SELECT entity FROM journal_project)"
@@ -1032,6 +1040,9 @@ fn materialize_table(
     let mut rows = st.query([table])?;
     while let Some(r) = rows.next()? {
         let op: Operation = serde_json::from_str(&r.get::<_, String>(0)?)?;
+        if enabled.is_some_and(|tables| !sync_row_enabled(tables, table, &op.row)) {
+            continue;
+        }
         if cloud
             && matches!(table, "bookmarks" | "marks" | "book_settings")
             && !op.deleted()
@@ -1133,8 +1144,8 @@ impl Journal<'_> {
         // Capture concurrent edits, retaining disabled tables in both queues.
         capture_tables(&tx, tables)?;
         for &table in TABLES {
-            if tables.contains(&table) {
-                materialize_table(&tx, table, true, None)?;
+            if reads_table(tables, table) {
+                materialize_table(&tx, table, Some(tables), None)?;
             }
         }
         clear_changes(&tx, tables)?;
@@ -1153,7 +1164,23 @@ impl Journal<'_> {
     fn resolve(&self, conflict_id: &str, keep_remote: bool, both: bool) -> Result<()> {
         let tx =
             rusqlite::Transaction::new_unchecked(self.0, rusqlite::TransactionBehavior::Immediate)?;
-        changes::ensure_schema(&tx)?;
+        let resolved = self.resolve_in(&tx, conflict_id, keep_remote, both)?;
+        tx.commit()?;
+        ensure!(resolved, "本机内容已更改，请重新确认冲突");
+        Ok(())
+    }
+
+    /// Return false when the local edit has superseded the displayed choice.
+    /// Batch callers must roll back the entire snapshot in that case.
+    pub fn resolve_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        conflict_id: &str,
+        keep_remote: bool,
+        both: bool,
+    ) -> Result<bool> {
+        ensure!(std::ptr::eq(self.0, &**tx));
+        changes::ensure_schema(tx)?;
         let (entity, remote_id, seen) = tx
             .query_row(
                 "SELECT o.entity,o.id,json_extract(c.data,'$.view')
@@ -1170,7 +1197,7 @@ impl Journal<'_> {
             )
             .optional()?
             .context("expired conflict")?;
-        let versions = live_versions(&tx, &entity)?;
+        let versions = live_versions(tx, &entity)?;
         let other = versions
             .iter()
             .find(|(v, _)| v.operation_id == remote_id)
@@ -1182,13 +1209,13 @@ impl Journal<'_> {
             both || remote.table == "marks",
             JournalIssue::UnsupportedConflict
         );
-        let cols = columns(&tx, &remote.table)?;
-        let local = current(&tx, remote, &cols)?;
-        let baseline = applied(&tx, &entity)?;
+        let cols = columns(tx, &remote.table)?;
+        let local = current(tx, remote, &cols)?;
+        let baseline = applied(tx, &entity)?;
         let shown = displayed_local(&versions, baseline.as_ref())?;
         let displayed = &shown.0;
         ensure!(!same_value(displayed, remote), "expired conflict");
-        let writer = writer(&tx)?;
+        let writer = writer(tx)?;
         let previous = &baseline.as_ref().unwrap_or(shown).0;
         let expected = (!previous.deleted()).then_some(&previous.row);
         let changed = local.as_ref() != expected;
@@ -1224,20 +1251,19 @@ impl Journal<'_> {
                     }
                     key
                 };
-                snapshot_row(&tx, &writer, &remote.table, row, deleted)?;
+                snapshot_row(tx, &writer, &remote.table, row, deleted)?;
             }
-            refresh_conflicts(&tx, &entity)?;
-            tx.commit()?;
-            anyhow::bail!("本机内容已更改，请重新确认冲突");
+            refresh_conflicts(tx, &entity)?;
+            return Ok(false);
         }
         let chosen = if keep_remote { remote } else { displayed };
         if !same_value(chosen, previous) {
-            apply(&tx, chosen, &cols, local.is_some())?;
+            apply(tx, chosen, &cols, local.is_some())?;
         }
         if both && !remote.deleted() {
             let other = remote.clone();
             let id = format!("conflict_{}", digest(&other.operation_id));
-            let summary = detached_summary(&tx, &other)?;
+            let summary = detached_summary(tx, &other)?;
             if other.table == "marks" {
                 let mut copy = other.row;
                 copy["id"] = json!(id);
@@ -1254,7 +1280,7 @@ impl Journal<'_> {
                     copy["locator_json"] = json!(locator.to_string());
                 }
                 ensure!(
-                    insert_row(&tx, "marks", &columns(&tx, "marks")?, &copy)? == 1,
+                    insert_row(tx, "marks", &columns(tx, "marks")?, &copy)? == 1,
                     "copy unavailable"
                 );
             } else {
@@ -1262,8 +1288,8 @@ impl Journal<'_> {
                 // second active value. Save a readable summary as a private note.
                 tx.execute("INSERT INTO marks(id,kind,anchor_state,note,origin_label,updated_at) VALUES(?,'note','detached',?,?,unixepoch()*1000)",params![id,&summary,&summary])?;
             }
-            let copy = read_copy(&tx, &id)?;
-            enqueue(&tx, descendant(copy, &writer, &[])?)?;
+            let copy = read_copy(tx, &id)?;
+            enqueue(tx, descendant(copy, &writer, &[])?)?;
         }
         let parents = versions
             .iter()
@@ -1275,9 +1301,8 @@ impl Journal<'_> {
             .collect::<Vec<_>>();
         ensure!(parents.len() == 2, "missing resolution parent");
         let resolution = descendant(chosen.clone(), &writer, &parents)?;
-        enqueue(&tx, resolution)?;
-        tx.commit()?;
-        Ok(())
+        enqueue(tx, resolution)?;
+        Ok(true)
     }
 }
 

@@ -508,9 +508,43 @@ describe("client and web excerpt options", () => {
     }
     expect(load).toHaveBeenCalledWith('400 18px "Zhuque Fangsong"', "甲乙");
     expect(load).toHaveBeenCalledWith(
+      '500 18px "PS-CJK-Punct-Display"',
+      expect.stringContaining("《书名》"),
+    );
+    expect(load).toHaveBeenCalledWith('400 18px "Newsreader Italic"', " 甲乙");
+    expect(load).toHaveBeenCalledWith(
       '400 18px "JetBrains Mono"',
       expect.stringContaining("0123456789-"),
     );
+  });
+  it("warms embedded spaces, generated title ellipses and distinct weights before reuse", async () => {
+    // Start with a cold glyph cache, independently of previous exports in this file.
+    vi.resetModules();
+    const { ensureExcerptFontsReady: warm } =
+      await import("../apps/web/src/lib/ui/excerpt-card-export");
+    const load = vi.fn().mockResolvedValue([{ status: "loaded" }]);
+    vi.stubGlobal("document", { fonts: { load } });
+    vi.stubGlobal("window", { setTimeout: () => 0 });
+    const data = { ...input, sourceTitle: "雨".repeat(90), sourceAuthor: "", quoteText: "雨 雪" };
+    expect(await warm(data)).toBe(true);
+    expect(load).toHaveBeenCalledWith('400 18px "Newsreader"', expect.stringContaining(" "));
+    expect(load).toHaveBeenCalledWith(
+      '500 18px "PS-CJK-Punct-Display"',
+      expect.stringContaining("…"),
+    );
+    for (const weight of [400, 500]) {
+      expect(load).toHaveBeenCalledWith(
+        `${weight} 18px "Source Han Serif SC"`,
+        expect.stringContaining("雨"),
+      );
+    }
+    load.mockClear();
+    expect(await warm(data)).toBe(false);
+    expect(load).not.toHaveBeenCalled();
+    // The same character previously appeared at 400 only, never in the title.
+    expect(await warm({ ...data, sourceTitle: "雪" })).toBe(true);
+    expect(load).toHaveBeenCalledWith('500 18px "Source Han Serif SC"', "雪");
+    expect(load).not.toHaveBeenCalledWith('400 18px "Source Han Serif SC"', expect.anything());
   });
   it("loads the client face with the actual glyphs and strips unresolved CSS variables", async () => {
     const load = vi.fn().mockResolvedValue([{ status: "loaded" }]);

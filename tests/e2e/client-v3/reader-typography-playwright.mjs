@@ -162,8 +162,9 @@ try {
     const drawer = page.locator(".reader-quick-sheet");
     const same = drawer.locator('.reader-paper[aria-label*="应用底色"]');
     await same.click();
-    await button("恢复跟随应用").click();
-    await page.getByText("已同步应用底色", { exact: true }).waitFor();
+    await button("跟随应用").click();
+    await button("跟随应用").waitFor({ state: "hidden" });
+    assert.equal(await same.getAttribute("aria-pressed"), "true");
     if (width !== 360) await button("浅米").click();
     if (width === 1280) {
       for (const [name, rgb] of [
@@ -193,8 +194,8 @@ try {
       "true",
     );
     await focus.getByRole("button", { name: "轻提示" }).click();
-    await button("返回排版与纸色").click();
-    await button("关闭排版与纸色").click();
+    await button("返回排版").click();
+    await button("关闭排版").click();
     await guide.waitFor();
     assert.equal(await guide.evaluate((el) => getComputedStyle(el, "::before").width), "1px");
     await page.screenshot({ path: join(tmpdir(), "ps2e-guide-" + width + ".png") });
@@ -212,7 +213,7 @@ try {
     await guide.waitFor();
     await page.mouse.click(width / 2, 420);
     await button("排版").click();
-    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
+    await button("更多排版").click();
     await page.getByRole("switch", { name: "左右联动" }).click();
     await edit("上页边距 px", "32");
     await edit("下页边距 px", "0");
@@ -221,10 +222,10 @@ try {
         const style = getComputedStyle(el);
         return [style.top, style.bottom];
       });
-    assert.deepEqual(await frameInsets(), ["32px", "22px"]);
+    assert.deepEqual(await frameInsets(), ["32px", "26px"]);
     await edit("左页边距 px", "160");
     assert.equal(await numeric("右页边距").textContent(), "160");
-    await button("重置页边距组").click();
+    await button("重置页边距").click();
     assert.deepEqual(await frameInsets(), [
       (await numeric("上页边距").textContent()) + "px",
       (await numeric("下页边距").textContent()) + "px",
@@ -232,20 +233,14 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem("ps_v3_reader_folio")), "chapter");
     assert.equal(await numeric("右页边距").textContent(), "26");
     await page.getByRole("switch", { name: "左右联动" }).click();
-    const chooseGroup = async (name) => {
-      if (width >= 640) {
-        await button("返回排版与纸色").click();
-        await button(name).click();
-      }
-    };
-    await chooseGroup("字体与段落");
+    await numeric("字号").waitFor();
     await edit("字号 px", "28.5");
     await numeric("字号").click();
     await input("字号 px").press("ArrowUp");
     await input("字号 px").press("Enter");
     await edit("段后距 em", "1.35");
     await edit("字距 em", "-0.03");
-    await chooseGroup("页边距与栏距");
+
     await edit("左页边距 px", "74");
     await page.waitForFunction(
       () => getComputedStyle(document.querySelector(".reader-track")).fontSize === "29px",
@@ -256,18 +251,18 @@ try {
       .evaluate((el) => [el.clientWidth, el.scrollWidth]);
     assert.ok(layout[0] >= layout[1] - 1, JSON.stringify(layout));
     await page.screenshot({ path: join(tmpdir(), "wp04-" + width + ".png") });
-    await button("返回排版与纸色").click();
+    await button("返回排版").click();
     const scope = page.locator(".reader-scope");
     await scope.click();
     const enable = page.getByRole("switch", { name: "启用本书独立排版" });
     await enable.click();
-    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
+    await button("更多排版").click();
     await edit("右页边距 px", "109");
-    await chooseGroup("字体与段落");
+
     await edit("行高", "2.15");
-    await button("重置段落组").click();
+    await button("重置段落").click();
     assert.equal(await numeric("行高").textContent(), "1.85");
-    await button("返回排版与纸色").click();
+    await button("返回排版").click();
     const saved = await page.evaluate(() =>
       Object.entries(localStorage)
         .filter(([key]) => key.startsWith("ps_v3_typography.v2:"))
@@ -284,51 +279,53 @@ try {
     assert.equal(await margin(), "26px");
     await enable.click();
     assert.equal(await margin(), "109px");
-    await button("恢复全局排版").click();
+    await button("恢复全局默认").click();
     await page.waitForFunction(
       () => !Object.keys(localStorage).some((key) => key.startsWith("ps_v3_typography.v2:")),
     );
     assert.equal(await margin(), "26px");
     await button("撤销").click();
     assert.equal(await margin(), "109px");
-    await button("恢复全局排版").click();
-    await button(width < 640 ? "详细排版" : "页边距与栏距").click();
+    await button("恢复全局默认").click();
+    await button("更多排版").click();
     assert.equal(await numeric("左页边距").textContent(), "74");
     assert.equal(await numeric("右页边距").textContent(), "26");
-    await button("返回排版与纸色").click();
+    await button("返回排版").click();
     await page.getByRole("button", { name: /^字体 / }).click();
-    await page.locator(".reader-font").filter({ hasText: "系统黑体" }).click();
+    await page.locator(".reader-font-row-main").filter({ hasText: "系统黑体" }).click();
     await page.waitForFunction(() =>
-      document.querySelector(".reader-font[aria-pressed=true]")?.textContent.includes("系统黑体"),
+      document
+        .querySelector(".reader-font-row-main[aria-pressed=true]")
+        ?.textContent.includes("系统黑体"),
     );
     assert.equal(
       await page
         .locator(".reader-paragraph > p")
         .first()
         .evaluate((el) => getComputedStyle(el).fontSize),
-      "29px",
+      `${29 * 0.97}px`, // 系统黑体的光学校正
     );
-    await button("浏览已安装字体 ›").click();
+    await button("浏览本机已安装字体 ›").click();
     if (existsSync("C:/Windows/Fonts/arial.ttf")) {
-      await page.getByRole("searchbox").fill("Arial");
+      await page.locator(".local-fonts").getByRole("searchbox").fill("Arial");
       await page.locator(".local-results button").first().click();
-      await button("使用这款本机字体").click();
-      await button("仍然使用").waitFor();
+      await button("启用并保存到本机字体库").click();
+      await button("仍然启用并保存").waitFor();
     }
-    await page.getByRole("searchbox").fill("simsun");
+    await page.locator(".local-fonts").getByRole("searchbox").fill("simsun");
     await page.locator(".local-results button").first().click();
     assert.equal(await page.locator(".local-comparison p").first().textContent(), "这是第一句话。");
     if (existsSync("C:/Windows/Fonts/simsun.ttc")) {
-      await button("使用这款本机字体").click();
+      await button("启用并保存到本机字体库").click();
       await page.waitForFunction(() =>
         getComputedStyle(document.querySelector(".reader-track")).fontFamily.includes("PSLocal_"),
       );
       if (width === 1280) {
         const chooser = page.waitForEvent("filechooser");
-        await button("导入字体文件 ＋").click();
+        await button("导入字体 ＋").click();
         await (await chooser).setFiles("C:/Windows/Fonts/simsun.ttc");
         await page
-          .locator(".reader-font")
+          .locator(".reader-font-row-main")
           .filter({ hasText: /^simsun/ })
           .last()
           .click();

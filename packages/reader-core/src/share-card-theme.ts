@@ -91,13 +91,16 @@ export interface WrappedExcerptLine {
   text: string;
   indentPx: number;
   isSpacer: boolean;
+  paragraphStart?: boolean;
+  truncated?: boolean;
 }
 
-const noStart = /^[，。、；：？！…—―·》」』）】”’.,;:!?)\]}%]/u;
-const noEnd = /[《「『（【“‘(\[]$/u;
+const noStart = /^[，。、；：？！…—―·》」』）】〉〕”’.,;:!?)\]}%]/u;
+const noEnd = /[《「『（【〈〔“‘(\[{]$/u;
 const oneHan = /^\p{Script=Han}\p{M}*$/u;
-const tokenPattern =
-  /[\p{Script=Latin}\d]+(?:[._:/’'-][\p{Script=Latin}\d]+)*|\s+|.\p{M}*(?:\u200d.\p{M}*)*/gu;
+const glyph = /.[\p{M}\p{Emoji_Modifier}]*(?:\u200d.[\p{M}\p{Emoji_Modifier}]*)*/gu;
+const latin = String.raw`(?:[\p{Script=Latin}\d]\p{M}*)+`;
+const tokenPattern = new RegExp(`${latin}(?:[._:/’'-]${latin})*|\\s+|${glyph.source}`, "gu");
 
 /** Move whole tokens to the next line before closing punctuation (追出し).
  * Split a run only when it cannot fit even on a fresh unindented line. */
@@ -105,16 +108,25 @@ export function wrapKinsokuLines(
   measureWidth: (text: string) => number,
   text: string,
   maxWidth: number,
-  options: { firstLineIndentPx?: number } = {},
+  options: { firstLineIndentPx?: number; maxLines?: number } = {},
 ): WrappedExcerptLine[] {
-  if (!(maxWidth > 0)) return [];
+  if (!(maxWidth > 0) || (options.maxLines ?? Infinity) < 1) return [];
   const lines: WrappedExcerptLine[] = [];
   for (const raw of text.replace(/\r\n?/g, "\n").trim().split("\n")) {
     // Expand oversized words before choosing a break so an opening quote
     // isn't stranded on a line by itself ahead of a long URL or title.
-    const tokens = (raw.trim().match(tokenPattern) ?? []).flatMap((token) =>
-      token.length > 1 && measureWidth(token) > maxWidth ? Array.from(token) : [token],
-    );
+    const words = raw.trim().match(tokenPattern) ?? [];
+    const tokens = words.flatMap((word, i) => {
+      if (word.length === 1 || !word.trim()) return [word];
+      // Include attached marks and intervening spaces, e.g. ABC。” or ABC ，
+      let from = i;
+      let to = i + 1;
+      while (from > 0 && (!words[from - 1]!.trim() || noEnd.test(words[from - 1]!))) from--;
+      while (to < words.length && (!words[to]!.trim() || noStart.test(words[to]!))) to++;
+      return measureWidth(words.slice(from, to).join("").trim()) <= maxWidth
+        ? [word]
+        : (word.match(glyph) ?? []);
+    });
     if (!tokens.length) {
       if (lines.length && !lines.at(-1)?.isSpacer)
         lines.push({ text: "", indentPx: 0, isSpacer: true });
@@ -130,6 +142,13 @@ export function wrapKinsokuLines(
         start++;
         continue;
       }
+      if (options.maxLines && lines.length >= options.maxLines) {
+        while (lines.at(-1)?.isSpacer) lines.pop();
+        const last = lines.at(-1)!;
+        last.text = fitLine(measureWidth, last.text, maxWidth - last.indentPx, true);
+        last.truncated = true;
+        return lines;
+      }
       if (measureWidth(first) > maxWidth) throw new RangeError("A glyph exceeds the line width");
       if (measureWidth(first) > maxWidth - indentPx) indentPx = 0;
       const limit = maxWidth - indentPx;
@@ -139,8 +158,20 @@ export function wrapKinsokuLines(
         row += tokens[end++]!;
       const greedy = end;
       if (end < tokens.length) {
-        while (end > start && (noStart.test(tokens[end]!) || noEnd.test(tokens[end - 1]!))) end--;
-        if (end === start) end = greedy;
+        while (end > start) {
+          const after = tokens[end]!.trim() || tokens[end + 1] || "";
+          const before = tokens[end - 1]!.trim() || tokens[end - 2] || "";
+          if (!noStart.test(after) && !noEnd.test(before)) break;
+          end--;
+        }
+        if (end === start) {
+          // Retry at full width before breaking a quoted word or its closing marks.
+          if (indentPx) {
+            indentPx = 0;
+            continue;
+          }
+          end = greedy;
+        }
         // Include closing punctuation in the widow check, e.g. 真相》.
         if (
           end - start >= 4 &&
@@ -152,7 +183,12 @@ export function wrapKinsokuLines(
         )
           end--;
       }
-      lines.push({ text: tokens.slice(start, end).join("").trimEnd(), indentPx, isSpacer: false });
+      lines.push({
+        text: tokens.slice(start, end).join("").trimEnd(),
+        indentPx,
+        isSpacer: false,
+        paragraphStart: start === 0,
+      });
       start = end;
       indentPx = 0;
     }
@@ -163,26 +199,33 @@ export function wrapKinsokuLines(
 type Ctx = CanvasRenderingContext2D;
 
 export function fitCardText(ctx: Ctx, text: string, width: number, forceEllipsis = false) {
-  if (!forceEllipsis && ctx.measureText(text).width <= width) return text;
-  if (ctx.measureText("…").width > width) return "";
-  const chars = Array.from(text);
+  return fitLine((s) => ctx.measureText(s).width, text, width, forceEllipsis);
+}
+
+function fitLine(
+  measure: (s: string) => number,
+  text: string,
+  width: number,
+  forceEllipsis: boolean,
+) {
+  if ((!forceEllipsis || text.endsWith("…")) && measure(text) <= width) return text;
+  if (measure("…") > width) return "";
+  const chars = text.match(glyph) ?? [];
   let low = 0,
     high = chars.length;
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
-    if (ctx.measureText(chars.slice(0, mid).join("") + "…").width <= width) low = mid;
+    if (measure(chars.slice(0, mid).join("") + "…") <= width) low = mid;
     else high = mid - 1;
   }
-  return chars.slice(0, low).join("").trimEnd() + "…";
+  while (low && (!chars[low - 1]!.trim() || noEnd.test(chars[low - 1]!))) low--;
+  return chars.slice(0, low).join("") + "…";
 }
 
 export function cardLines(ctx: Ctx, text: string, width: number, count: number) {
-  const lines = wrapKinsokuLines((s) => ctx.measureText(s).width, text, width).map((l) => l.text);
-  if (lines.length > count) {
-    lines.length = count;
-    lines[count - 1] = fitCardText(ctx, lines[count - 1]!, width, true);
-  }
-  return lines;
+  return wrapKinsokuLines((s) => ctx.measureText(s).width, text, width, { maxLines: count }).map(
+    (l) => l.text,
+  );
 }
 
 export function drawShareSheet(ctx: Ctx, p: ShareCardPalette, height: number, rim: number) {

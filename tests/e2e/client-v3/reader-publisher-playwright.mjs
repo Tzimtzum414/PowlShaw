@@ -47,7 +47,13 @@ try {
           themePreference: width === 390 ? "dark" : "light",
           interfacePaper: "gallery",
         });
-        put("typography", { fontSizePx: 18, pageTurnMode: "none", nightPaper: "obsidian" });
+        put("typography", {
+          fontSizePx: 18,
+          pageTurnMode: "none",
+          nightPaper: "obsidian",
+          usePublisherStyles: true,
+          typographyV2: { version: 2, font: { publisherMode: "preserve" } },
+        });
         const paragraphs = [
           "A letter from the sea",
           "远方的朋友，你好。",
@@ -210,21 +216,26 @@ try {
     await page.screenshot({ path: join(tmpdir(), "wp03-" + width + ".png") });
     await page.mouse.click(width / 2, height / 2);
     await page.getByRole("button", { name: "排版", exact: true }).click();
-    await page.getByRole("button", { name: "原书样式", exact: true }).click();
-    const select = page.getByLabel("原书排版", { exact: true });
-    await select.selectOption("body");
+    await page.getByRole("button", { name: "更多排版", exact: true }).click();
+    const select = page.getByRole("radiogroup", { name: "原书排版模式" });
+    const mode = async (name) => {
+      const radio = select.getByRole("radio", { name });
+      await radio.click();
+      assert.equal(await radio.getAttribute("aria-checked"), "true");
+    };
+    await mode(/智能排版/);
     await installed(0);
     assert.doesNotMatch(await family(0), /PSPub_/);
-    assert.match(await family(1), /cursive/);
-    await select.selectOption("uniform");
+    assert.match(await family(1), /Fangsong|FangSong/i);
+    await mode(/强制统一排版/);
     assert.equal(await family(0), await family(1));
     assert.equal(await page.locator("ruby rt").count(), 1);
-    await select.selectOption("preserve");
+    await mode(/原文排版/);
     await installed(1);
     await page.screenshot({ path: join(tmpdir(), "wp03-drawer-" + width + ".png") });
     await page.keyboard.press("Escape");
     await select.waitFor({ state: "hidden" });
-    await page.getByRole("button", { name: "关闭排版与纸色" }).click();
+    await page.getByRole("button", { name: "关闭排版" }).click();
     await page.mouse.click(width / 2, height / 2);
 
     await page
@@ -254,7 +265,7 @@ try {
     await back.click();
     await installed(0);
     assert.deepEqual(errors, []);
-    console.log(width, "publisher font, body, uniform, ruby, fixed page and release passed");
+    console.log(width, "publisher font, smart, uniform, ruby, fixed page and release passed");
     await page.close();
   }
 } finally {

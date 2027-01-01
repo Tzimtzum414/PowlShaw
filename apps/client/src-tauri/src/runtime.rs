@@ -570,7 +570,7 @@ impl State {
                             } else {
                                 "gdrive"
                             },
-                            args["customClientId"].as_str(),
+                            args,
                         )
                     } else {
                         worker.execute(name, args, app)

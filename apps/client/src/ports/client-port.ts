@@ -77,6 +77,7 @@ import type {
   PendingDriveCallback,
   ByosPolicyPatch,
   DriveFinishInput,
+  DriveChoices,
   ByosCancelResult,
   NotesSnapshot,
   NotesSnapshotResult,
@@ -728,11 +729,11 @@ export interface ClientPort {
   listByosContent(): Promise<ByosContentInventory>;
   deleteByosCloudBook(bookId: string): Promise<ByosContentInventory>;
   byosGdriveStartAuth(): Promise<ByosGdriveAuthStart>;
-  startGoogleDriveAuth(): Promise<ByosGdriveAuthStart>;
+  startGoogleDriveAuth(options?: DriveChoices): Promise<ByosGdriveAuthStart>;
   byosGdriveCancelAuth(nonce: string): Promise<void>;
   byosGdriveTakePendingCallback(): Promise<PendingDriveCallback>;
   finishGoogleDriveAuth(input: DriveFinishInput): Promise<ByosStatus>;
-  startOneDriveAuth(customClientId?: string): Promise<ByosGdriveAuthStart>;
+  startOneDriveAuth(customClientId?: string, options?: DriveChoices): Promise<ByosGdriveAuthStart>;
   finishOneDriveAuth(input: DriveFinishInput): Promise<ByosStatus>;
   cancelOneDriveAuth(nonce: string): Promise<void>;
   detectByosLocalProxies?(): Promise<ByosLocalProxyDetectionResult>;
@@ -3679,8 +3680,14 @@ function normalizeByosSyncState(state: ByosActiveSyncState | null): ByosActiveSy
 function createTauriClientAdapter(): ClientPort {
   const drops = createDropImports();
   const fallback = createZeroDemoWebAdapter(drops);
-  const byosGdriveStartAuth = (): Promise<ByosGdriveAuthStart> =>
-    tauriInvoke("byos_gdrive_start_auth");
+  const byosGdriveStartAuth = (options?: DriveChoices): Promise<ByosGdriveAuthStart> =>
+    tauriInvoke(
+      "byos_gdrive_start_auth",
+      options && {
+        syncBookFiles: options.syncBookFiles,
+        autoSyncOnLaunch: options.autoSyncOnLaunch,
+      },
+    );
   const windows = readerWindowBindings();
   const loadBookWindow = async (
     bookId: string,
@@ -4330,8 +4337,12 @@ function createTauriClientAdapter(): ClientPort {
     listByosContent: () => tauriInvoke("byos_list_content"),
     deleteByosCloudBook: (bookId) => tauriInvoke("byos_delete_cloud_book", { bookId }),
     byosGdriveStartAuth,
-    startOneDriveAuth: (customClientId) =>
-      tauriInvoke("byos_onedrive_auth_start", { ...(customClientId ? { customClientId } : {}) }),
+    startOneDriveAuth: (customClientId, options) =>
+      tauriInvoke("byos_onedrive_auth_start", {
+        ...(customClientId ? { customClientId } : {}),
+        ...(options && { syncBookFiles: options.syncBookFiles }),
+        ...(options && { autoSyncOnLaunch: options.autoSyncOnLaunch }),
+      }),
     finishOneDriveAuth: ({ code, nonce, syncBookFiles, autoSyncOnLaunch }) =>
       tauriInvoke("byos_onedrive_auth_finish", { code, nonce, syncBookFiles, autoSyncOnLaunch }),
     cancelOneDriveAuth: (nonce) => tauriInvoke("byos_onedrive_auth_cancel", { nonce }),

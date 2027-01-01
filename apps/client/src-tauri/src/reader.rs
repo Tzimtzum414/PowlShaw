@@ -809,12 +809,24 @@ fn custom_color(value: &V) -> Option<String> {
 }
 
 fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
+    read_marks(c, p, book, None)
+}
+
+fn read_marks(c: &Client, p: &Partition, book: Option<&str>, only: Option<&str>) -> Result<Vec<V>> {
+    let mut titles = HashMap::new();
     let mut items = Vec::new();
-    let mut st=p.db.prepare("SELECT m.id,m.book_id,coalesce(b.title,''),coalesce(b.author,''),m.locator_json,m.quote,m.note,m.color,m.style,m.visibility,m.anchor_state,m.origin_label,strftime('%Y-%m-%dT%H:%M:%fZ',m.updated_at/1000.0,'unixepoch') FROM marks m LEFT JOIN local_books b ON b.id=m.book_id WHERE m.owned=1 AND m.state='active' AND (?1 IS NULL OR m.book_id=?1) ORDER BY m.updated_at DESC")?;
+    let base = "SELECT m.id,m.book_id,coalesce(b.title,''),coalesce(b.author,''),m.locator_json,m.quote,m.note,m.color,m.style,m.visibility,m.anchor_state,m.origin_label,strftime('%Y-%m-%dT%H:%M:%fZ',m.updated_at/1000.0,'unixepoch') FROM marks m LEFT JOIN local_books b ON b.id=m.book_id WHERE m.owned=1 AND m.state='active' AND (?1 IS NULL OR m.book_id=?1)";
+    let filter = if only.is_some() { " AND m.id=?2" } else { "" };
+    let mut st =
+        p.db.prepare(&format!("{base}{filter} ORDER BY m.updated_at DESC"))?;
     let mut title_st = p.db.prepare_cached(
         "SELECT title, title_meta_json FROM spine_items WHERE book_id=? AND ordinal=?",
     )?;
-    let mut rows = st.query([book])?;
+    let mut rows = if let Some(id) = only {
+        st.query(params![book, id])?
+    } else {
+        st.query([book])?
+    };
     while let Some(r) = rows.next()? {
         let s = |i| r.get::<_, String>(i).unwrap_or_default();
         let loc = serde_json::from_str::<V>(&s(4)).unwrap_or_default();
@@ -840,18 +852,27 @@ fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
             }
         }
         let chapter_index = v["chapterIndex"].as_u64().unwrap_or_default() as usize;
-        if let Some(book_id) = v["bookId"].as_str()
-            && let Ok((title, meta)) = title_st.query_row(params![book_id, chapter_index], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })
-        {
-            let resolved = meta
-                .as_deref()
-                .and_then(|m| serde_json::from_str::<V>(m).ok())
-                .and_then(|m| m["navigationTitle"].as_str().map(str::to_owned))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(title);
-            v["chapterTitle"] = json!(ps_db::safe_chapter_title(&resolved, chapter_index));
+        if let Some(book_id) = v["bookId"].as_str() {
+            let saved = titles
+                .entry((book_id.to_owned(), chapter_index))
+                .or_insert_with(|| {
+                    title_st
+                        .query_row(params![book_id, chapter_index], |r| {
+                            let title = r.get::<_, String>(0)?;
+                            let meta = r.get::<_, Option<String>>(1)?;
+                            let resolved = meta
+                                .as_deref()
+                                .and_then(|m| serde_json::from_str::<V>(m).ok())
+                                .and_then(|m| m["navigationTitle"].as_str().map(str::to_owned))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(title);
+                            Ok(ps_db::safe_chapter_title(&resolved, chapter_index))
+                        })
+                        .ok()
+                });
+            if let Some(title) = saved {
+                v["chapterTitle"] = json!(title);
+            }
         }
         if let Some(title) = v["chapterTitle"].as_str().filter(|s| s.contains("[黑幕]")) {
             v["chapterTitle"] = json!(ps_db::safe_chapter_title(title, chapter_index));
@@ -1026,7 +1047,7 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
             } else {
                 tx.commit()?;
             }
-            return marks(c, p, m["bookId"].as_str())?
+            return read_marks(c, p, m["bookId"].as_str(), Some(&key))?
                 .into_iter()
                 .find(|v| v["id"] == key)
                 .context("mark");
@@ -1295,6 +1316,8 @@ mod tests {
         account.record_denied_book("ref", Some("slug"), "taken_down")?;
         assert!(c.part("book").is_err());
         let rows = marks(&c, account, None)?;
+        assert!(read_marks(&c, account, None, Some("absent"))?.is_empty());
+        assert_eq!(read_marks(&c, account, None, Some("same"))?.len(), 1);
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].to_string().contains("restricted"));
         assert_eq!(rows[0]["note"], "mine");

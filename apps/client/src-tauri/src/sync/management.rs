@@ -201,6 +201,16 @@ impl ActiveSyncGuard {
             .is_err_and(|e| e.chain().any(|cause| cause.is::<SyncCancelled>()))
             || (job.requested && result.is_ok());
         let (phase, message) = match result {
+            Ok(v) if v["deletionOutcome"] == "partial" => (
+                SyncPhase::Partial,
+                "部分项目未完成，请检查同步记录和逐书结果".into(),
+            ),
+            Ok(v) if v["deletionOutcome"] == "success" => {
+                (SyncPhase::Completed, "任务已完成".into())
+            }
+            Ok(v) if v["deletionOutcome"] == "error" => {
+                (SyncPhase::Failed, "删除未完成，请检查逐书结果".into())
+            }
             _ if cancelled => (SyncPhase::Cancelled, "已取消同步".into()),
             Err(e) => (SyncPhase::Failed, sanitize_error_summary(e)),
             Ok(v)
@@ -344,6 +354,15 @@ pub(super) fn queued_attempt() -> Option<String> {
 
 pub fn started() -> Result<()> {
     progress_edge(None)
+}
+pub(super) fn seal_deletion() {
+    if let Some(control) = active_control()
+        && let Some(job) = recover_lock(&JOBS)
+            .iter_mut()
+            .find(|job| Arc::ptr_eq(&job.control.cancel, &control.cancel))
+    {
+        job.sealed = true;
+    }
 }
 pub(super) fn mark_deletion_partial() {
     if let Some(control) = ps_sync_byos::current_active_control()
@@ -667,7 +686,7 @@ pub fn allow_originals(p: &ps_db::Partition, a: &V) -> Result<bool> {
     ))
 }
 
-fn automatic_originals(
+pub(super) fn automatic_originals(
     snapshot: &ps_sync_byos::SystemNetworkSnapshot,
     hint: Option<&str>,
     consent: bool,
@@ -2034,6 +2053,7 @@ pub fn get_sync_overview(p: &ps_db::Partition) -> Result<V> {
         "pendingDeletions": pending_deletions,
         "conflictsCount": conflicts,
         "latestAttempt": latest_attempt,
+        "retryAt": attempts::retry_at(p,&account)?,
         "latestFailure": latest_failure,
         "deletionWarnings": warnings,
     }))
@@ -2182,25 +2202,41 @@ pub fn resolve_all_conflicts(p: &ps_db::Partition, resolution: &str) -> Result<u
         "invalid conflict resolution"
     );
     let journal = Journal::open(&p.db)?;
-    let conflicts = journal.pending_conflicts()?;
-    let mut resolved = 0;
-    for item in conflicts {
-        match resolution {
-            "keep_both" => journal.keep_both(&item.id)?,
-            "keep_local" | "keep_remote" => {
-                match journal.resolve_mark(&item.id, resolution == "keep_remote") {
-                    Ok(()) => {}
-                    Err(error) if unsupported_conflict_resolution(&error) => {
-                        journal.keep_both(&item.id)?;
-                    }
-                    Err(error) => return Err(error),
+    // Freeze the remote operation identities, not the UI ids. Resolving one
+    // pair changes the displayed head (and therefore every other view id).
+    let tx = rusqlite::Transaction::new_unchecked(&p.db, rusqlite::TransactionBehavior::Immediate)?;
+    let snapshot = tx
+        .prepare(
+            "SELECT o.entity,c.id FROM journal_conflicts c JOIN journal_ops o ON o.id=c.id
+         WHERE o.live=1 ORDER BY o.entity,c.id",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for group in snapshot.chunk_by(|a, b| a.0 == b.0) {
+        ensure!(
+            group.len() == 1 || resolution != "keep_remote",
+            "同一记录有多个云端版本，请逐项选择或全部保留"
+        );
+        for (entity, remote) in group {
+            let id: String = tx.query_row(
+                "SELECT json_extract(c.data,'$.id') FROM journal_conflicts c JOIN journal_ops o ON c.id=o.id
+                 WHERE o.entity=? AND c.id=? AND o.live=1", params![entity,remote], |r|r.get(0))?;
+            let resolved = match journal.resolve_in(
+                &tx,
+                &id,
+                resolution == "keep_remote",
+                resolution == "keep_both",
+            ) {
+                Err(error) if unsupported_conflict_resolution(&error) => {
+                    journal.resolve_in(&tx, &id, false, true)?
                 }
-            }
-            _ => unreachable!(),
+                other => other?,
+            };
+            ensure!(resolved, "本机内容已更改，请重新确认冲突");
         }
-        resolved += 1;
     }
-    Ok(resolved)
+    tx.commit()?;
+    Ok(snapshot.len())
 }
 
 fn unsupported_conflict_resolution(error: &anyhow::Error) -> bool {
@@ -2495,6 +2531,24 @@ mod tests {
         assert_eq!(sanitize_error_summary(&cancelled), "已取消同步");
         let missing = anyhow::Error::new(CloudObjectMissing).context("DNS <REDACTED>");
         assert_eq!(sanitize_error_summary(&missing), "云端文件缺失");
+    }
+
+    #[test]
+    fn cancelled_batch_terminal_matches_confirmed_receipts() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (mut job, _) = begin_sync_with_emitter(|_| {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.terminal = Some(Box::new(move |value| tx.send(value).unwrap()));
+        let id = job.id.clone();
+        job.run(|| {
+            started()?;
+            assert_eq!(cancel_job(Some(&id))?["state"], "accepted");
+            seal_deletion();
+            Ok(json!({"results":[{"state":"confirmed"},{"state":"skipped"}],"deletionOutcome":"partial"}))
+        })?;
+        assert_eq!(rx.try_recv()?["phase"], "partial");
+        assert!(rx.try_recv().is_err());
+        Ok(())
     }
 
     #[test]
@@ -2883,6 +2937,55 @@ mod tests {
     }
 
     #[test]
+    fn batch_resolution_preserves_three_branches_of_one_mark() -> Result<()> {
+        let (_root, local) = test_partition()?;
+        let journal = Journal::open(&local.db)?;
+        local.db.execute(
+            "INSERT INTO marks(id,kind,note,updated_at) VALUES('m','note','a',1)",
+            [],
+        )?;
+        journal.capture_local()?;
+        for text in ["b", "c"] {
+            let (_peer_dir, peer) = test_partition()?;
+            peer.db.execute(
+                "INSERT INTO marks(id,kind,note,updated_at) VALUES('m','note',?,1)",
+                [text],
+            )?;
+            let other = Journal::open(&peer.db)?;
+            other.capture_local()?;
+            let segment = ps_sync_byos::Segment::new(text, 1, 1, None, &other.versions()?)?;
+            journal.replay(&segment.path, &segment.bytes)?;
+        }
+        journal.apply_cloud()?;
+        assert_eq!(journal.pending_conflicts()?.len(), 2);
+        assert!(resolve_all_conflicts(&local, "keep_remote").is_err());
+        local.db.execute_batch(
+            "CREATE TRIGGER reject_second_copy BEFORE INSERT ON marks
+            WHEN NEW.id LIKE 'conflict_%' AND EXISTS(SELECT 1 FROM marks WHERE id LIKE 'conflict_%')
+            BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+        )?;
+        assert!(resolve_all_conflicts(&local, "keep_both").is_err());
+        assert_eq!(journal.pending_conflicts()?.len(), 2);
+        assert_eq!(
+            local
+                .db
+                .query_row("SELECT count(*) FROM marks", [], |r| r.get::<_, usize>(0))?,
+            1
+        );
+        local.db.execute_batch("DROP TRIGGER reject_second_copy")?;
+        assert_eq!(resolve_all_conflicts(&local, "keep_both")?, 2);
+        assert!(journal.pending_conflicts()?.is_empty());
+        assert_eq!(
+            local
+                .db
+                .query_row("SELECT count(DISTINCT note) FROM marks", [], |r| r
+                    .get::<_, i64>(0))?,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
     fn batch_resolution_only_replaces_marks_and_preserves_progress_as_a_copy() -> Result<()> {
         for (choice, expected) in [("keep_local", "local"), ("keep_remote", "remote")] {
             let (_local_dir, local) = test_partition()?;
@@ -2978,6 +3081,14 @@ mod tests {
             attempts::finalize_attempt(&p, &id, attempts::AttemptUpdate::failure(&failure))?;
             let overview = get_sync_overview(&p)?;
             assert_eq!(overview["latestFailure"]["retryAfterSeconds"], 20);
+            let later = begin_attempt(&p, "a", "webdav", "audit")?;
+            attempts::finalize_attempt(&p, &later, attempts::AttemptUpdate::success())?;
+            let refresh = get_sync_overview(&p)?;
+            assert_eq!(refresh["retryAt"], overview["retryAt"]);
+            assert!(refresh["retryAt"].as_i64().unwrap() > super::super::now_ms());
+            let args = json!({"trigger":"auto_launch"});
+            assert!(!super::super::automatic_job_allowed(&p, "a", &args)?);
+            assert!(super::super::automatic_job_allowed(&p, "b", &args)?);
             assert!(!overview.to_string().contains("private"));
         }
         assert!(!unsupported_conflict_resolution(&anyhow::anyhow!(

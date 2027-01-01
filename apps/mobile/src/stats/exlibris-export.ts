@@ -14,11 +14,8 @@ import { DeviceBridge } from "@/native/device-bridge";
 import {
   MOBILE_EXCERPT,
   balanceCjkLines,
-  balanceMobileColumns,
   mobileExcerptGeometry,
-  mobileQuoteFont,
-  mobileQuoteMetrics,
-  mobileQuoteRowLimit,
+  mobileExcerptLines,
   type MobileExcerptColumns,
 } from "./excerpt-layout";
 
@@ -278,8 +275,31 @@ export const EXCERPT_STYLE_LIST: readonly {
  * Daily 4-style 560px-wide landscape excerpt card (`素纸刊页 / 朱砂批笺 / 墨砚夜读 / 青瓷清笺`).
  */
 export async function renderExcerptCardPng(options: ExcerptExportOptions): Promise<Blob> {
-  if (typeof document !== "undefined" && document.fonts?.ready) {
-    await document.fonts.ready;
+  return (await renderExcerptPreview(options)).blob;
+}
+
+export async function renderExcerptPreview(options: ExcerptExportOptions) {
+  // Canvas-only faces may never enter document.fonts.ready without an explicit load.
+  if (typeof document !== "undefined" && document.fonts?.load) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sample = options.quote + (options.note ?? "");
+    try {
+      await Promise.race([
+        Promise.allSettled([
+          document.fonts.load('400 21px "Source Han Serif SC"', sample),
+          document.fonts.load('400 21px "Newsreader"', sample),
+          document.fonts.load('500 11px "Newsreader"', "POWLSHAW · EST. 2017"),
+          ...(options.note
+            ? [document.fonts.load('400 13.5px "Zhuque Fangsong"', options.note)]
+            : []),
+        ]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 1500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   const p = EXCERPT_PALETTES[options.style];
   const {
@@ -296,27 +316,10 @@ export async function renderExcerptCardPng(options: ExcerptExportOptions): Promi
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("无法创建书摘图画布");
 
-  const noteFont = '400 13.5px "Zhuque Fangsong", "Noto Serif SC", serif';
-  ctx.font = noteFont;
-  const noteLines = balanceCjkLines(ctx, options.note ?? "", contentWidth - 14, 6);
-  const quote = options.quote.trim();
-  const { fontSize, leading, columns } = mobileQuoteMetrics(
-    quote,
-    options.columns,
-    (text, font) => {
-      ctx.font = font;
-      return ctx.measureText(text).width;
-    },
+  const { left, right, noteLines, font, noteFont, leading, truncated } = mobileExcerptLines(
+    ctx,
+    options,
   );
-  const font = mobileQuoteFont(fontSize);
-  ctx.font = font;
-  const limit = mobileQuoteRowLimit(leading, noteLines.length) * columns;
-  const width = columns === 2 ? columnWidth : contentWidth;
-  const lines = balanceCjkLines(ctx, quote, width, limit);
-  const [left, right]: [string[], string[]] =
-    columns === 2 ? balanceMobileColumns(lines, () => 1) : [lines, []];
-  if (left.at(-1) === "") left.pop();
-  if (right[0] === "") right.shift();
   const { logicalH, quoteBottom, noteTop, noteHeight, footerY } = mobileExcerptGeometry(
     Math.max(left.length, right.length),
     leading,
@@ -373,12 +376,13 @@ export async function renderExcerptCardPng(options: ExcerptExportOptions): Promi
   const [sourceLine] = balanceCjkLines(ctx, source, sourceWidth, 1);
   if (sourceLine) ctx.fillText(sourceLine, margin, footerY);
 
-  return new Promise<Blob>((resolve, reject) => {
+  const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (blob) => (blob ? resolve(blob) : reject(new Error("生成书摘图失败"))),
       "image/png",
     );
   });
+  return { blob, truncated };
 }
 
 export function triggerBlobDownload(blob: Blob, fileName: string) {

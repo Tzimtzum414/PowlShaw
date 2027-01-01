@@ -385,6 +385,27 @@ function hostName(label: string) {
 
 type CloudIdentity = Pick<ByosStatus, "connected" | "provider" | "endpointLabel">;
 
+export function syncFeedback(
+  latest: Pick<ByosStatus, "conflicts" | "omittedBookFiles" | "latestAttempt"> | void,
+  wasCancelled: boolean,
+  item: boolean,
+): { state: "neutral" | "success"; message: string } {
+  if (wasCancelled) return { state: "neutral", message: "已取消同步。" };
+  if (!latest) return { state: "neutral", message: "请在同步记录中确认本次结果。" };
+  if (latest.conflicts.length) {
+    return { state: "neutral", message: "请核对两个版本，再继续同步。" };
+  }
+  if (latest.omittedBookFiles) {
+    return {
+      state: "neutral",
+      message: `有 ${latest.omittedBookFiles} 份原书文件未同步，请在「原书管理」查看。`,
+    };
+  }
+  if (latest.latestAttempt?.outcome === "partial")
+    return { state: "neutral", message: "部分项目未同步，请检查同步记录。" };
+  return { state: "success", message: item ? "这本书已同步。" : "已与云盘同步。" };
+}
+
 export function canSync(byos: CloudIdentity) {
   return (
     byos.connected &&

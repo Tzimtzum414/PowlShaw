@@ -168,6 +168,7 @@ export function useReaderLayout({
         publisher: chapter.publisher,
         typography,
         fontGeneration: fontGeneration.current,
+        publisherFaces: track.current?.dataset.publisherFaceMetrics ?? "",
         translationMode: el.querySelector(".reader-translation-inline")
           ? "translation_only"
           : (el.querySelector<HTMLElement>(".reader-translation-block")?.dataset.mode ?? "off"),
@@ -676,8 +677,8 @@ export function useReaderLayout({
     };
     const publisherReady = (event: Event) => {
       // PublisherCanvas also bubbles a ready event when its fit changes.
-      if (event.target === article) fontChanged();
-      else changed();
+      if (event.target === article && alive()) remember();
+      changed();
     };
     const visible = () => {
       if (document.hidden) cancelQuiet();

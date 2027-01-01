@@ -13,6 +13,8 @@ pub(super) enum Deletion {
         #[serde(default)]
         published: bool,
     },
+    // No book data was touched. Only withdraw our own remote barrier.
+    Withdrawn(String),
     PeerPending,
     Deleted(Vec<String>),
     Restoring(Vec<String>),
@@ -236,7 +238,7 @@ fn finish(
     }
 }
 
-/// Persist all local intents before issuing requests. Only the remote
+/// Persist only admitted requests. A stop must not enqueue untouched books. Only
 /// sweeps run on workers. SQLite and confirmation stay on the owning thread.
 pub(super) fn batch(
     p: &ps_db::Partition,
@@ -245,12 +247,13 @@ pub(super) fn batch(
     identities: &[&str],
     concurrency: usize,
 ) -> Result<BTreeMap<String, anyhow::Error>> {
-    use ps_sync_byos::originals::{ReservedDelete, finish_deletes_controlled};
+    use ps_sync_byos::originals::{ReservedDelete, finish_deletes_tracked};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let control = management::active_control().unwrap_or_default();
     let remote = BookCloud(remote);
     let mut records = load(p, destination)?;
     let mut intents = BTreeMap::new();
-    let tx = p.db.unchecked_transaction()?;
+    let mut fresh = std::collections::HashSet::new();
     set(p, ORIGINALS_DESTINATION, &json!(destination))?;
     for &identity in identities {
         control.check_cancelled()?;
@@ -264,47 +267,103 @@ pub(super) fn batch(
             Some(Deletion::Pending {
                 token, published, ..
             }) => (token, published),
-            _ => (Uuid::new_v4().simple().to_string(), false),
+            _ => {
+                fresh.insert(hash);
+                (Uuid::new_v4().simple().to_string(), false)
+            }
         };
-        clear_warning(p, destination, hash)?;
-        let intent = Deletion::Pending {
-            identity: identity.into(),
-            token: token.clone(),
-            published,
-        };
-        set(p, &key(destination, hash), &json!(intent))?;
         intents.insert(hash, (identity, size, token, published));
     }
-    tx.commit()?;
-    let mut requests = Vec::new();
     let mut errors = BTreeMap::new();
-    for (&hash, &(identity, size, ref token, published)) in &intents {
-        if control.is_cancelled() {
+    let width = concurrency.clamp(
+        1,
+        if ps_sync_byos::default_network_config().weak_network_mode {
+            2
+        } else {
+            4
+        },
+    );
+    let ordered = intents.into_iter().collect::<Vec<_>>();
+    let mut limited = false;
+    for wave in ordered.chunks(width) {
+        if control.is_cancelled() || limited {
             break;
         }
-        if !published {
-            if let Err(err) = reserve_delete(&remote, hash, token) {
-                record_warning(p, destination, hash, &err)?;
-                errors.insert(hash.into(), err);
-                continue;
+        let mut requests = Vec::new();
+        for &(hash, (identity, size, ref token, published)) in wave {
+            if control.is_cancelled() {
+                break;
             }
-            let intent = Deletion::Pending {
-                identity: identity.into(),
-                token: token.clone(),
-                published: true,
-            };
-            set(p, &key(destination, hash), &json!(intent))?;
+            if !published {
+                let tx = p.db.unchecked_transaction()?;
+                clear_warning(p, destination, hash)?;
+                set(
+                    p,
+                    &key(destination, hash),
+                    &json!(Deletion::Pending {
+                        identity: identity.into(),
+                        token: token.clone(),
+                        published: false
+                    }),
+                )?;
+                tx.commit()?;
+                if let Err(err) = reserve_delete(&remote, hash, token) {
+                    if control.is_cancelled() && fresh.contains(hash) {
+                        set(
+                            p,
+                            &key(destination, hash),
+                            &json!(Deletion::Withdrawn(token.clone())),
+                        )?;
+                        break;
+                    }
+                    record_warning(p, destination, hash, &err)?;
+                    limited =
+                        super::management::parse_retry_after_seconds(&err).is_some_and(|s| s > 0);
+                    errors.insert(hash.into(), err);
+                    if limited {
+                        break;
+                    }
+                    continue;
+                }
+                let intent = Deletion::Pending {
+                    identity: identity.into(),
+                    token: token.clone(),
+                    published: true,
+                };
+                set(p, &key(destination, hash), &json!(intent))?;
+            }
+            requests.push(ReservedDelete { hash, size, token });
         }
-        requests.push(ReservedDelete { hash, size, token });
-    }
-    let results = finish_deletes_controlled(&remote, &requests, concurrency, &control)?;
-    for (request, result) in requests.iter().zip(results) {
-        match result {
-            Ok(markers) => confirm(p, destination, request.hash, &Deletion::Deleted(markers))?,
-            Err(err) if err.is::<SyncCancelled>() => {}
-            Err(err) => {
-                record_warning(p, destination, request.hash, &err)?;
-                errors.insert(request.hash.into(), err);
+        if limited {
+            break;
+        }
+        let started = (0..requests.len())
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>();
+        let results = finish_deletes_tracked(&remote, &requests, concurrency, &control, |i| {
+            started[i].store(true, Ordering::Release)
+        })?;
+        for ((request, result), started) in requests.iter().zip(results).zip(started) {
+            match result {
+                Ok(markers) => confirm(p, destination, request.hash, &Deletion::Deleted(markers))?,
+                Err(_)
+                    if control.is_cancelled()
+                        && !started.load(Ordering::Acquire)
+                        && fresh.contains(request.hash) =>
+                {
+                    set(
+                        p,
+                        &key(destination, request.hash),
+                        &json!(Deletion::Withdrawn(request.token.into())),
+                    )?;
+                }
+                Err(err) if err.is::<SyncCancelled>() => {}
+                Err(err) => {
+                    limited |=
+                        super::management::parse_retry_after_seconds(&err).is_some_and(|s| s > 0);
+                    record_warning(p, destination, request.hash, &err)?;
+                    errors.insert(request.hash.into(), err);
+                }
             }
         }
     }
@@ -426,6 +485,23 @@ pub(super) fn reconcile(
         if cancelled() {
             return load(p, destination);
         }
+        if let Deletion::Withdrawn(token) = &record {
+            ensure!(
+                hash.len() == 64
+                    && token.len() == 32
+                    && hash
+                        .bytes()
+                        .chain(token.bytes())
+                        .all(|b| b.is_ascii_hexdigit()),
+                "invalid deletion token"
+            );
+            let barrier = format!("vault/book-deletions/{hash}.{token}.pending");
+            if object_if_present(remote.get(&barrier))?.is_some() {
+                remote.delete(&barrier)?;
+            }
+            forget(p, destination, &hash)?;
+            continue;
+        }
         if let Deletion::Pending {
             identity,
             token,
@@ -445,7 +521,9 @@ pub(super) fn reconcile(
                 }
                 // finish may already have persisted published=true. Never
                 // overwrite that state with our pre-request copy on failure.
-                if record_warning(p, destination, &hash, &error).is_err() {
+                if record_warning(p, destination, &hash, &error).is_err()
+                    || super::management::parse_retry_after_seconds(&error).is_some_and(|s| s > 0)
+                {
                     return Err(error);
                 }
             }
@@ -615,6 +693,7 @@ mod tests {
     struct TestCloud {
         keys: Mutex<Vec<String>>,
         unavailable: AtomicBool,
+        limited: AtomicBool,
     }
 
     impl Cloud for TestCloud {
@@ -633,6 +712,9 @@ mod tests {
         }
 
         fn delete(&self, name: &str) -> Result<()> {
+            if self.limited.load(Ordering::Relaxed) {
+                anyhow::bail!("cloud HTTP 429 Retry-After: 600");
+            }
             if self.unavailable.load(Ordering::Relaxed) {
                 anyhow::bail!("cloud HTTP 503");
             }
@@ -687,6 +769,14 @@ mod tests {
         assert_eq!(pending_summary(&p, "other")?, (0, Vec::new()));
 
         cloud.unavailable.store(false, Ordering::Relaxed);
+        cloud.limited.store(true, Ordering::Relaxed);
+        let err = retry().err().expect("rate limit must reach the attempt");
+        assert_eq!(
+            super::super::management::parse_retry_after_seconds(&err),
+            Some(600)
+        );
+        assert!(load(&p, destination)?[&hash].pending());
+        cloud.limited.store(false, Ordering::Relaxed);
         assert!(matches!(retry()?[&hash], Deletion::Deleted(_)));
         assert!(get(&p, &uploaded, V::Null)?.is_null());
         assert!(get(&p, &warning_key(destination, &hash), V::Null)?.is_null());

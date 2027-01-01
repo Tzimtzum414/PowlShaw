@@ -733,6 +733,19 @@ pub fn reset_stream_delivery(
     );
     ensure_schema(db)?;
     let namespace = stream.namespace();
+    atomic(db, || {
+        invalidate_confirmations(db, destination, stream)?;
+        reset_writer(db, destination, namespace)
+    })
+}
+
+/// A different device lost its delivery head. Preserve our own reservations,
+/// receipts and writer sequence. Capture only the currently permitted values.
+pub fn invalidate_confirmations(
+    db: &Connection,
+    destination: &str,
+    stream: ExtensionStream,
+) -> Result<()> {
     let kinds: Vec<String> = match stream {
         ExtensionStream::Translation => vec![
             ExtensionEntityKind::TranslationProfile,
@@ -752,31 +765,34 @@ pub fn reset_stream_delivery(
     .into_iter()
     .map(|kind| serde_json::to_string(&kind))
     .collect::<std::result::Result<Vec<_>, _>>()?;
-    atomic(db, || {
-        for table in [
-            "ext_sent",
-            "ext_uploads",
-            "ext_upload_receipts",
-            "ext_outbox",
-        ] {
-            db.execute(
-                &format!("DELETE FROM {table} WHERE destination=?1 AND stream=?2"),
-                params![destination, namespace],
-            )?;
-        }
-        for kind in &kinds {
-            db.execute(
-                "DELETE FROM ext_confirmed_heads WHERE destination=?1 AND entity_kind=?2",
-                params![destination, kind],
-            )?;
-        }
+    for kind in kinds {
         db.execute(
-            "DELETE FROM ext_stream_checkpoint
-             WHERE destination=?1 AND stream=?2 AND direction='outgoing'",
+            "DELETE FROM ext_confirmed_heads WHERE destination=?1 AND entity_kind=?2",
+            params![destination, kind],
+        )?;
+    }
+    Ok(())
+}
+
+fn reset_writer(db: &Connection, destination: &str, namespace: &str) -> Result<()> {
+    for table in [
+        "ext_sent",
+        "ext_uploads",
+        "ext_upload_receipts",
+        "ext_outbox",
+    ] {
+        db.execute(
+            &format!("DELETE FROM {table} WHERE destination=?1 AND stream=?2"),
             params![destination, namespace],
         )?;
-        Ok(())
-    })
+    }
+
+    db.execute(
+        "DELETE FROM ext_stream_checkpoint
+             WHERE destination=?1 AND stream=?2 AND direction='outgoing'",
+        params![destination, namespace],
+    )?;
+    Ok(())
 }
 
 /// Count unsent extension operations eligible under the active policy without

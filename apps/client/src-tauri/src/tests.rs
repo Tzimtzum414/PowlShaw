@@ -14,8 +14,11 @@ fn port_argument_keys(tail: &str) -> Vec<&str> {
     if args.starts_with("options?.cacheOnly") {
         return vec!["cacheOnly"];
     }
-    // The cancellation adapter omits the entire object without a job id.
-    let args = args.strip_prefix("jobId ? ").unwrap_or(args);
+    // Cancellation and Drive auth can omit the entire argument object.
+    let args = args
+        .strip_prefix("jobId ? ")
+        .or_else(|| args.strip_prefix("options && "))
+        .unwrap_or(args);
     assert!(
         args.starts_with('{'),
         "expected a literal argument object: {args:.80}"
@@ -116,10 +119,19 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
             "duplicate command: {name}"
         );
     }
+    assert!(found.contains("allow-byos-gdrive-start-auth"));
+    assert!(found.contains("allow-byos-onedrive-auth-start"));
     // These native extensions are also callable by newer ports. Check their
     // exact allowlists even when building with the previous compatible port.
     for (name, keys) in [
-        ("byos_onedrive_auth_start", &["customClientId"] as &[&str]),
+        (
+            "byos_gdrive_start_auth",
+            &["syncBookFiles", "autoSyncOnLaunch"] as &[&str],
+        ),
+        (
+            "byos_onedrive_auth_start",
+            &["customClientId", "syncBookFiles", "autoSyncOnLaunch"],
+        ),
         (
             "byos_onedrive_auth_finish",
             &["code", "nonce", "syncBookFiles", "autoSyncOnLaunch"],

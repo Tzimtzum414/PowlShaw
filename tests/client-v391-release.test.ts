@@ -119,6 +119,9 @@ describe("3.9.1 candidate preflight", () => {
     match(summary, /OneDrive.*四种云盘.*原书分块.*翻译密钥.*词典和字体文件需本机安装/);
     const changelog = read("CHANGELOG.md").split(/^## /m)[1]!;
     const bulletin = read("apps/web/scripts/sync-changelog-bulletin.ts").split("<h3>")[1]!;
+    const recovery = candidate.highlights[1];
+    match(recovery, /原书目录.*取消批量删除.*书架移除.*保留所有版本/);
+    equal(changelog.includes(recovery) && bulletin.includes(recovery), true);
     const heading = `v${version}（2027-01-01）`;
     equal(changelog.split(/\r?\n/)[0], heading);
     equal(bulletin.split("</h3>")[0], heading);
