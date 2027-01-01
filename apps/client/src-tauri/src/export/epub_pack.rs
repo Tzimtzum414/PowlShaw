@@ -157,9 +157,7 @@ pub fn pack(db: &Connection, root: &Path, id: &str, format: Format) -> Result<Te
             params![key, id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let heading = heading
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("第 {} 章", i + 1));
+        let heading = ps_db::safe_chapter_title(heading.as_deref().unwrap_or_default(), i);
         let chapter = ps_db::content::read_chapter_content(db, key).context("book_not_offline")?;
         let html = chapter.html.unwrap_or_default();
         let mut paths = BTreeMap::new();

@@ -16,6 +16,10 @@ import type { ReaderPosition, ReaderSettlement, ReaderViewport } from "./ReaderN
 import { createPageMotion, turnSettled, type PageMotion } from "./pageMotion";
 import {
   bindReaderFrame,
+  findFullLineScrollTarget,
+  measureColumnGeometry,
+  normalizeCrossAxis,
+  originForPage,
   measureReaderSpread,
   readerColumns,
   captureReadingAnchor,
@@ -25,10 +29,41 @@ import {
 
 /** Use the stationary frame, never the previous snapped height. The frame
  * already excludes the safe area and folio. Reserve a little ink clearance. */
-export function pagedHeight(available: number, lineHeight: number) {
-  if (!Number.isFinite(lineHeight) || lineHeight <= 0 || available < lineHeight) return available;
-  const clearance = Math.min(4, available - lineHeight);
-  return Math.floor((available - clearance) / lineHeight) * lineHeight;
+export function pagedBoxMetrics(available: number, lineHeight: number, fontSize?: number) {
+  const height = Number.isFinite(available) ? Math.max(0, available) : 0;
+  const line = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 0;
+  // Legacy callers without font metrics reserved 4px across both edges.
+  const ink =
+    fontSize === undefined
+      ? line
+        ? 2
+        : 0
+      : Math.max(4, Math.ceil((Number.isFinite(fontSize) ? fontSize : line) / 4));
+  const pad = Math.min(ink, Math.max(0, height - line) / 2);
+  const inner = height - pad * 2;
+  const flowHeight = line && inner >= line ? Math.floor(inner / line) * line : inner;
+  return { flowHeight, padTop: pad, padBottom: pad };
+}
+
+export function pagedHeight(available: number, lineHeight: number, fontSize?: number) {
+  return pagedBoxMetrics(available, lineHeight, fontSize).flowHeight;
+}
+
+export function readerScrollDelta(frame: HTMLElement, vertical: boolean, previous: number) {
+  normalizeCrossAxis(frame, vertical ? "vertical" : "scroll");
+  return vertical ? previous - frame.scrollLeft : frame.scrollTop - previous;
+}
+
+function bookPagesChanged(old: BookPages | null, next: BookPages) {
+  return (
+    old !== next &&
+    (old?.before !== next.before ||
+      old.bookTotal !== next.bookTotal ||
+      old.chapterTotal !== next.chapterTotal ||
+      old.estimated !== next.estimated ||
+      old.chapterPages.length !== next.chapterPages.length ||
+      old.chapterPages.some((count, i) => count !== next.chapterPages[i]))
+  );
 }
 
 function jumpParagraph(position: ReaderPosition) {
@@ -111,7 +146,16 @@ export function useReaderLayout({
       bookId,
       chapters,
       ordinal,
-      layoutFingerprint(el, prefs, spread, optical),
+      layoutFingerprint(el, prefs, spread, optical, {
+        width: track.current?.getBoundingClientRect().width ?? el.clientWidth,
+        height:
+          parseFloat(el.style.getPropertyValue("--reader-paged-height")) ||
+          el.getBoundingClientRect().height,
+        translationMode: el.querySelector(".reader-translation-inline")
+          ? "translation_only"
+          : (el.querySelector<HTMLElement>(".reader-translation-block")?.dataset.mode ?? "off"),
+        annotationsVisible: !!el.querySelector(".reader-inline-bubble"),
+      }),
       leaves,
     );
   });
@@ -126,6 +170,7 @@ export function useReaderLayout({
     page: 0,
     total: 1,
     stride: 0,
+    origins: [] as number[],
     leaves: 1,
     bookPages: null as BookPages | null,
   });
@@ -181,6 +226,8 @@ export function useReaderLayout({
     prefs.lineHeight,
     prefs.marginPreset,
     prefs.usePublisherStyles,
+    chapter.contentVersion,
+    chapter.semanticGeneration,
     prefs.typographyV2?.paragraph,
     prefs.typographyV2?.layout,
     prefs.typographyV2?.font,
@@ -196,6 +243,8 @@ export function useReaderLayout({
     const node = track.current;
     if (!el || !node) return;
     const article = node;
+    const axis = paged ? "paged" : vertical ? "vertical" : "scroll";
+    normalizeCrossAxis(el, axis);
     const turns = paged ? createPageMotion(article, mode, () => latestLayout.current) : undefined;
     motion.current = turns;
     let disposed = false;
@@ -207,6 +256,7 @@ export function useReaderLayout({
       scrollTop = el.scrollTop;
     let distance = 0;
     let measureFrame = 0;
+    let measurementGeneration = 0;
     let dirty: Measurement | undefined;
     let quietFrame = 0;
     let preparationTimer: number | undefined;
@@ -220,7 +270,11 @@ export function useReaderLayout({
     const busy = () => scrolling || turns?.isActive() || !!dirty || !!measureFrame;
     const offset = () =>
       paged
-        ? -latestLayout.current.page * latestLayout.current.stride
+        ? -originForPage(
+            latestLayout.current.origins,
+            latestLayout.current.page,
+            latestLayout.current.stride,
+          )
         : vertical
           ? el.scrollLeft
           : el.scrollTop;
@@ -255,7 +309,7 @@ export function useReaderLayout({
         paged ? 0 : el.scrollWidth,
         paged ? 0 : el.scrollHeight,
       ]
-        .map((n) => Math.round(n * (window.devicePixelRatio || 1)))
+        .map((n) => Math.round(n * 64))
         .join("/");
     };
     // Use the measured page, never the initial one-page placeholder. Scroll
@@ -299,7 +353,12 @@ export function useReaderLayout({
         el,
         inputs().chapter,
         paged
-          ? { track: article, page: latestLayout.current.page, stride: latestLayout.current.stride }
+          ? {
+              track: article,
+              page: latestLayout.current.page,
+              stride: latestLayout.current.stride,
+              origins: latestLayout.current.origins,
+            }
           : undefined,
         lastCaptured.current ?? undefined,
       );
@@ -399,6 +458,7 @@ export function useReaderLayout({
       queueCapture();
     }
     const rest = () => {
+      normalizeCrossAxis(el, axis);
       if (!scrolling) return;
       scrolling = false;
       window.clearTimeout(scrollTimer);
@@ -409,9 +469,9 @@ export function useReaderLayout({
       }
     };
     const scrolled = () => {
-      if (!ready.current || paged || (el.scrollLeft === scrollLeft && el.scrollTop === scrollTop))
-        return;
-      const delta = vertical ? scrollLeft - el.scrollLeft : el.scrollTop - scrollTop;
+      if (paged) return;
+      const delta = readerScrollDelta(el, vertical, vertical ? scrollLeft : scrollTop);
+      if (!ready.current || !delta) return;
       direction.current = delta > 0 ? 1 : -1;
       distance += Math.abs(delta);
       scrollLeft = el.scrollLeft;
@@ -435,6 +495,7 @@ export function useReaderLayout({
     };
     const measure = (reason: Measurement) => {
       if (!alive()) return;
+      normalizeCrossAxis(el, axis);
       const { columns, columnGap, command } = inputs();
       const force = reason !== "resize";
       if (!el.clientWidth || !el.clientHeight) {
@@ -463,42 +524,57 @@ export function useReaderLayout({
       }
       window.clearTimeout(preparationTimer);
       preparationTimer = undefined;
+      const generation = ++measurementGeneration;
       cancelQuiet();
+      // invalidate() dispatches turnSettled synchronously. Drop the old
+      // request before that listener can re-enter this placement.
+      dirty = undefined;
+      cancelAnimationFrame(measureFrame);
+      measureFrame = 0;
       if (reason === "command") {
         scrolling = false;
         window.clearTimeout(scrollTimer);
         if (turns?.isActive()) turns.invalidate();
       }
-      dirty = undefined;
-      cancelAnimationFrame(measureFrame);
-      measureFrame = 0;
       if (settled.current && reason !== "content") dismiss();
       settled.current = null;
-      if (paged && !el.hasAttribute("data-full-image")) {
-        const height = pagedHeight(
+      const windowBox = article.parentElement!;
+      const padded = paged && !el.hasAttribute("data-full-image");
+      if (padded) {
+        const style = getComputedStyle(article);
+        const { flowHeight, padTop, padBottom } = pagedBoxMetrics(
           el.getBoundingClientRect().height,
-          parseFloat(getComputedStyle(article).lineHeight),
+          parseFloat(style.lineHeight),
+          parseFloat(style.fontSize),
         );
-        const value = height + "px";
-        if (el.style.getPropertyValue("--reader-paged-height") !== value)
-          el.style.setProperty("--reader-paged-height", value);
-      } else if (el.style.getPropertyValue("--reader-paged-height")) {
-        el.style.removeProperty("--reader-paged-height");
+        el.style.setProperty("--reader-paged-height", flowHeight + "px");
+        el.style.setProperty("--reader-ink-pad-top", padTop + "px");
+        el.style.setProperty("--reader-ink-pad-bottom", padBottom + "px");
+        // Let the track's 100% resolve against the content box. Only the
+        // stationary clipping window includes the ink above/below the flow.
+        windowBox.style.boxSizing = "content-box";
+        windowBox.style.height = "var(--reader-paged-height)";
+        windowBox.style.paddingBlock = "var(--reader-ink-pad-top) var(--reader-ink-pad-bottom)";
+      } else {
+        for (const name of [
+          "--reader-paged-height",
+          "--reader-ink-pad-top",
+          "--reader-ink-pad-bottom",
+        ])
+          el.style.removeProperty(name);
+        windowBox.style.removeProperty("box-sizing");
+        windowBox.style.removeProperty("height");
+        windowBox.style.removeProperty("padding-block");
       }
       const spread = measureReaderSpread(el, article, columns, paged, columnGap);
-      const { width } = article.getBoundingClientRect();
-      const stride = (Number.isFinite(width) && width > 0 ? width : el.clientWidth) + columnGap;
+      const measured = paged ? measureColumnGeometry(el, article, spread, columnGap) : null;
+      const stride =
+        measured?.stride ?? (article.getBoundingClientRect().width || el.clientWidth) + columnGap;
+      const origins = measured?.spreadOrigins ?? [0];
       if (!Number.isFinite(stride) || stride <= 0) return;
-      const total = paged
-        ? Math.max(1, Math.ceil((article.scrollWidth + columnGap - 2) / stride))
-        : 1;
+      const total = measured?.total ?? 1;
       if (spread && paged && total === 1) el.dataset.balanced = "true";
-      const leaves =
-        spread && paged
-          ? Math.max(1, Math.ceil((article.scrollWidth + columnGap - 2) / (stride / 2)))
-          : paged
-            ? total
-            : scrollLeaves(el, vertical);
+      const leaves = measured?.leaves ?? scrollLeaves(el, vertical);
       const target = anchor.current;
       let requested: number | undefined;
       if (
@@ -512,43 +588,47 @@ export function useReaderLayout({
         else if (vertical) el.scrollLeft = -fraction * Math.max(0, el.scrollWidth - el.clientWidth);
         else el.scrollTop = fraction * Math.max(0, el.scrollHeight - el.clientHeight);
       } else if (target) {
-        requested = placeReaderPosition(el, target, paged ? { track: article, stride } : undefined);
+        requested = placeReaderPosition(
+          el,
+          target,
+          paged ? { track: article, stride, origins } : undefined,
+        );
       }
+      normalizeCrossAxis(el, axis);
+      if (!alive() || generation !== measurementGeneration) return;
       scrollLeft = el.scrollLeft;
       scrollTop = el.scrollTop;
       const old = latestLayout.current;
       const targetPage = requested ?? old.page;
       const page = Number.isFinite(targetPage) ? Math.max(0, Math.min(total - 1, targetPage)) : 0;
-      turns?.place(page, stride);
+      turns?.place(page, stride, origins);
       candidate = {
         command,
         revision: ++revision.current,
-        offset: paged ? -page * stride : offset(),
+        offset: paged ? -originForPage(origins, page, stride) : offset(),
         exact: !paged || targetPage === page,
       };
       geometry = fingerprint();
       const bookPages = measurePages(el, spread, leaves);
       if (
-        old.bookPages?.before !== bookPages.before ||
-        old.bookPages.bookTotal !== bookPages.bookTotal ||
-        old.bookPages.chapterTotal !== bookPages.chapterTotal ||
-        old.bookPages.estimated !== bookPages.estimated ||
-        old.bookPages.chapterPages.length !== bookPages.chapterPages.length ||
-        old.bookPages.chapterPages.some((count, i) => count !== bookPages.chapterPages[i]) ||
+        bookPagesChanged(old.bookPages, bookPages) ||
         old.spread !== spread ||
         old.total !== total ||
         old.leaves !== leaves ||
         old.page !== page ||
-        old.stride !== stride
+        old.stride !== stride ||
+        origins.some((x, i) => x !== old.origins[i])
       ) {
-        applyLayout({ spread, total, page, stride, leaves, bookPages });
+        applyLayout({ spread, total, page, stride, origins, leaves, bookPages });
       } else tryPlaced();
     };
     function queueMeasure(reason: Measurement) {
       if (!alive()) return;
       if (reason !== "resize" || !dirty) dirty = reason;
       if (measureFrame || turns?.isActive() || scrolling) return;
+      const generation = measurementGeneration;
       measureFrame = requestAnimationFrame(() => {
+        if (!alive() || generation !== measurementGeneration) return;
         measureFrame = 0;
         const why = dirty;
         dirty = undefined;
@@ -558,21 +638,12 @@ export function useReaderLayout({
     }
     const resize = () => {
       if (!alive()) return;
+      normalizeCrossAxis(el, axis);
       if (geometry && !turns?.isActive() && !scrolling && geometry === fingerprint()) return;
       queueMeasure("resize");
     };
     const changed = () => queueMeasure("metrics");
-    const fontChanged = (event: FontFaceSetLoadEvent) => {
-      if (article.dataset.publisherFonts === "pending") return;
-      const families = getComputedStyle(article).fontFamily.toLowerCase();
-      if (
-        !event.fontfaces?.length ||
-        event.fontfaces.some((face) =>
-          families.includes(face.family.replace(/["']/g, "").toLowerCase()),
-        )
-      )
-        changed();
-    };
+    const fontChanged = changed;
     const visible = () => {
       if (document.hidden) cancelQuiet();
       else queueMeasure("resize");
@@ -670,6 +741,7 @@ export function useReaderLayout({
   // The command is independent of a request still loading behind this surface.
   const applied = useRef<{
     owner: Placement;
+    chapters: readonly ReaderChapter[];
     paragraphs: ReaderChapter["paragraphs"];
     key: string;
     command: number;
@@ -698,10 +770,19 @@ export function useReaderLayout({
       anchor.current = relocateReadingAnchor(anchor.current, prior.paragraphs, paragraphs);
       lastCaptured.current = anchor.current;
     }
-    applied.current = { owner: current, command, metrics, preparing, key, paragraphs };
+    applied.current = { owner: current, command, metrics, preparing, key, paragraphs, chapters };
     if (jump || prior?.owner !== current) current.measure(jump ? "command" : "content");
     else if (prior.metrics !== metrics || prior.preparing !== preparing) current.measure("metrics");
+    else if (prior.chapters !== chapters && frame.current && ready.current) {
+      // A changed directory can invalidate an earlier chapter's leaf sample
+      // without changing this track. Keep the current page and motion owner.
+      const old = latestLayout.current;
+      const bookPages = measurePages(frame.current, old.spread, old.leaves);
+      if (bookPagesChanged(old.bookPages, bookPages)) applyLayout({ ...old, bookPages });
+    }
   }, [
+    applyLayout,
+    chapters,
     command,
     metrics,
     preparing,
@@ -762,6 +843,7 @@ export function useReaderLayout({
                       track: track.current,
                       page: current.page,
                       stride: current.stride,
+                      origins: current.origins,
                     }
                   : undefined,
                 anchor.current ?? lastCaptured.current ?? undefined,
@@ -807,8 +889,10 @@ export function useReaderLayout({
         if (delta === 1 ? current >= limit - 1 : current <= 1) return false;
         direction.current = delta;
         owner.current?.release();
-        if (vertical) el.scrollLeft -= delta * size * 0.9;
-        else el.scrollTop += delta * size * 0.9;
+        normalizeCrossAxis(el, vertical ? "vertical" : "scroll");
+        const target = findFullLineScrollTarget(el, delta);
+        if (vertical) el.scrollLeft = -target;
+        else el.scrollTop = target;
         return true;
       },
     }),

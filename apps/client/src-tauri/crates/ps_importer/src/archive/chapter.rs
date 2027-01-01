@@ -23,6 +23,14 @@ fn is_heading(name: &str) -> bool {
 }
 
 fn label(n: Node) -> String {
+    if n.descendants()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .collect::<String>()
+        .contains("[黑幕]")
+    {
+        return "[黑幕]".into();
+    }
     let mut title = String::new();
     for d in n.descendants() {
         if d.has_tag_name("br") {
@@ -38,11 +46,71 @@ fn label(n: Node) -> String {
     title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn heading(body: Node) -> Option<String> {
-    body.descendants()
-        .filter(|n| is_heading(local(*n)))
-        .map(label)
-        .find(|t| !t.is_empty())
+pub(super) fn metadata(
+    body: Node,
+    lines: &[String],
+    toc: Option<String>,
+    document: Option<String>,
+    key: &str,
+    index: usize,
+    fixed: bool,
+) -> serde_json::Value {
+    use serde_json::json;
+    let first = lines.iter().position(|s| !s.trim().is_empty());
+    let opening = first.map(|i| lines[i].trim()).unwrap_or_default();
+    let generated = || ps_db::title_metadata("", index, "generated");
+    if opening.contains("[黑幕]") {
+        return generated();
+    }
+    if let Some(h) = body
+        .descendants()
+        .find(|n| is_heading(local(*n)) && !label(*n).is_empty())
+        && !body.descendants().take_while(|n| *n != h).any(|n| {
+            n.is_text()
+                && !n.text().unwrap_or_default().trim().is_empty()
+                && !n
+                    .ancestors()
+                    .any(|a| matches!(local(a), "script" | "style" | "rt" | "rp" | "rtc" | "head"))
+        })
+        && let Some(p) = first
+    {
+        let name = label(h);
+        if name.contains("[黑幕]") {
+            return generated();
+        }
+        let title = toc
+            .as_deref()
+            .filter(|s| !s.contains("[黑幕]"))
+            .unwrap_or(&name);
+        return json!({"navigationTitle":title,"source":"heading","display":"existing_heading","headingParagraphIndex":p,"headingLevel":crate::publisher_styles::heading_level(h)});
+    }
+    if let Some(t) = toc {
+        let mut meta = ps_db::title_metadata(&t, index, "toc");
+        let normalize = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        };
+        let name = normalize(&t);
+        if meta["source"] == "toc"
+            && !fixed
+            && first.is_some()
+            && !name.is_empty()
+            && !normalize(opening).starts_with(&name)
+        {
+            meta["display"] = json!("synthetic_toc");
+            meta["independentTitle"] = json!(t);
+        }
+        return meta;
+    }
+    if let Some(title) = document {
+        return ps_db::title_metadata(&title, index, "document_title");
+    }
+    if let Some(title) = super::text::opening(lines) {
+        return ps_db::title_metadata(&title, index, "opening");
+    }
+    ps_db::title_metadata(key, index, "filename")
 }
 
 /// 目录里的一条。`id` 为空表示指向整个文件。
@@ -59,7 +127,7 @@ pub(super) fn title_from_toc(doc: &Document, entries: &[Entry]) -> Option<String
     }
     let target = body
         .descendants()
-        .find(|n| n.attribute("id") == Some(first.id.as_str()))?;
+        .find(|n| crate::epub_notes::identifier(*n) == Some(first.id.as_str()))?;
     if target == body {
         return Some(first.label.clone());
     }
@@ -74,7 +142,7 @@ pub(super) fn title_from_toc(doc: &Document, entries: &[Entry]) -> Option<String
         .filter_map(|n| n.text())
         .map(|s| s.trim().chars().count())
         .sum();
-    (!heading_before && before <= 120).then(|| first.label.clone())
+    (!heading_before && before == 0).then(|| first.label.clone())
 }
 pub(super) fn toc(
     doc: &Document,

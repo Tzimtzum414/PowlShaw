@@ -1,4 +1,5 @@
 import type { ReaderTypographyPrefs } from "@/ports/types";
+import { originForPage } from "./readerAnchor";
 import {
   turnControls,
   turnDistance,
@@ -10,9 +11,10 @@ import {
 } from "./pageTurn";
 
 type Mode = ReaderTypographyPrefs["pageTurnMode"];
-type Geometry = { page: number; total: number; stride: number };
+type Geometry = { page: number; total: number; stride: number; origins?: readonly number[] };
 type MotionPhase = "idle" | "dragging" | "settling" | "disposed";
 type Preview = Geometry & {
+  ticket: number;
   target: number;
   delta: TurnDirection;
   boundary: boolean;
@@ -58,44 +60,58 @@ export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () =>
   let generation = 0;
   let animation: Animation | undefined;
   let preview: Preview | undefined;
+  let releaseFrame: number | undefined;
+  function cancelRelease() {
+    if (releaseFrame !== undefined) cancelAnimationFrame(releaseFrame);
+    releaseFrame = undefined;
+  }
+  const origin = (state: Geometry, page = state.page) =>
+    originForPage(state.origins, page, state.stride);
   const frame = createDragFrame((dx) => {
     if (!preview || animation) return;
-    preview.dx = turnDistance(dx, preview.stride, preview.boundary);
-    track.style.transform = offset(-preview.page * preview.stride + preview.dx);
+    const width = Math.abs(origin(preview, preview.page + preview.delta) - origin(preview));
+    preview.dx = turnDistance(dx, width, preview.boundary);
+    track.style.transform = offset(-origin(preview) + preview.dx);
   });
 
   function settle(outcome: MotionOutcome, position?: number) {
-    if (!preview) return;
+    cancelRelease();
     frame.cancel();
-    const final = position ?? -preview.target * preview.stride;
+    const prior = preview;
+    const final = position ?? (prior ? -origin(prior, prior.target) : -origin(geometry()));
     const running = animation;
     preview = undefined;
     animation = undefined;
-    track.style.transform = offset(final);
+    delete track.dataset.turning;
+    if (Number.isFinite(final)) track.style.transform = offset(final);
     if (running) {
       const control = turnControls.get(running);
       if (control) control.outcome = outcome;
       running.cancel();
     }
-    delete track.dataset.turning;
+    if (!prior) return;
     track.dispatchEvent(
-      new CustomEvent(turnSettled, { bubbles: true, detail: { outcome, generation } }),
+      new CustomEvent(turnSettled, {
+        bubbles: true,
+        detail: { outcome, generation: prior.ticket },
+      }),
     );
   }
 
-  function place(page: number, stride: number) {
-    if (disposed || !Number.isFinite(page * stride) || stride <= 0 || page < 0) return;
-    // Measurement can repeat during both drag and accepted-page settlement.
-    if (preview?.target === page && preview.stride === stride) return;
-    if (preview) settle("interrupted", -page * stride);
-    else track.style.transform = offset(-page * stride);
+  function place(page: number, stride: number, origins = geometry().origins) {
+    if (disposed) return;
+    if (!Number.isFinite(page * stride) || stride <= 0 || page < 0) return reset();
+    settle("invalidated", -originForPage(origins, page, stride));
   }
 
   function start(delta: TurnDirection) {
+    cancelRelease();
     if (animation) settle("interrupted");
     if (disposed) return;
+    const ticket = ++generation;
     if (!preview) {
-      const { page, stride, total } = geometry();
+      const state = geometry();
+      const { page, stride, total } = state;
       if (
         !Number.isFinite(total * stride) ||
         stride <= 0 ||
@@ -104,9 +120,9 @@ export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () =>
         page >= total
       )
         return;
-      generation++;
-      preview = { page, stride, total, target: page, delta, boundary: false, dx: 0 };
-    } else if (preview.delta === delta) return preview;
+      preview = { ...state, ticket, target: page, delta, boundary: false, dx: 0 };
+    }
+    preview.ticket = ticket;
     preview.delta = delta;
     preview.boundary = preview.page + delta < 0 || preview.page + delta >= preview.total;
     track.dataset.turning = preview.boundary ? "edge" : effect;
@@ -119,8 +135,8 @@ export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () =>
     const { page, stride, delta, dx } = preview;
     const outcome = commit ? "committed" : "rolled-back";
     preview.target = commit ? page + delta : page;
-    const from = -page * stride + dx;
-    const to = -preview.target * stride;
+    const from = -origin(preview) + dx;
+    const to = -origin(preview, preview.target);
     const duration = turnDuration(effect, mobile.matches, speed, reduced.matches);
     const distance = Math.abs(to - from);
     if (!animated || distance < 0.5 || !duration) {
@@ -128,13 +144,19 @@ export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () =>
       return;
     }
     const time = duration * Math.max(0.35, Math.min(1, distance / stride));
-    const running = track.animate([{ transform: offset(from) }, { transform: offset(to) }], {
-      duration: time,
-      easing: turnEase,
-      fill: "both",
-    });
+    let running: Animation;
+    try {
+      running = track.animate([{ transform: offset(from) }, { transform: offset(to) }], {
+        duration: time,
+        easing: turnEase,
+        fill: "both",
+      });
+    } catch {
+      settle(outcome);
+      return;
+    }
     animation = running;
-    const ticket = generation;
+    const ticket = preview.ticket;
     const finish = (result: MotionOutcome) => {
       if (ticket === generation && animation === running) settle(result);
     };
@@ -150,7 +172,21 @@ export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () =>
   }
 
   function reset() {
-    settle("invalidated");
+    if (disposed) return;
+    settle("invalidated", -origin(geometry()));
+  }
+  function rollback() {
+    if (!disposed) settle("rolled-back", -origin(geometry()));
+  }
+  // A rejected or blocked pointer release may never call turn(). Capture
+  // runs before React's handler, so check for an unclaimed drag before paint.
+  function released() {
+    if (!preview || animation) return;
+    const ticket = preview.ticket;
+    cancelRelease();
+    releaseFrame = requestAnimationFrame(() => {
+      if (preview?.ticket === ticket && !animation) rollback();
+    });
   }
   function reduce() {
     if (reduced.matches && preview)
@@ -158,6 +194,10 @@ export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () =>
   }
   reduced.addEventListener("change", reduce);
   window.addEventListener("pagehide", reset);
+  window.addEventListener("blur", reset);
+  window.addEventListener("pointerup", released, true);
+  window.addEventListener("pointercancel", released, true);
+  track.ownerDocument?.addEventListener("visibilitychange", reset);
   return {
     get phase(): MotionPhase {
       if (disposed) return "disposed";
@@ -177,17 +217,20 @@ export function createPageMotion(track: HTMLElement, mode: Mode, geometry: () =>
       if (state.boundary && !wasDragging) state.dx = turnDistance(-delta * 64, state.stride, true);
       return play(!state.boundary);
     },
-    rollback() {
-      if (!animation) play(false);
-    },
+    rollback,
     interrupt: () => settle("interrupted"),
     invalidate: reset,
     reset,
     dispose() {
-      disposed = true;
+      if (disposed) return;
       reduced.removeEventListener("change", reduce);
       window.removeEventListener("pagehide", reset);
-      reset();
+      window.removeEventListener("blur", reset);
+      window.removeEventListener("pointerup", released, true);
+      window.removeEventListener("pointercancel", released, true);
+      track.ownerDocument?.removeEventListener("visibilitychange", reset);
+      if (preview) settle("invalidated", -origin(geometry()));
+      disposed = true;
       if (!track.closest('[data-mode="paged"]')) track.style.removeProperty("transform");
     },
   };

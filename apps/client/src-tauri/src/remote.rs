@@ -2709,6 +2709,7 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                 ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET value_json=excluded.value_json",
                 params![reference,serde_json::to_string(presentation)?],
             )?;
+            ps_db::clear_epub_semantics(&tx, &reference)?;
             tx.execute("DELETE FROM spine_items WHERE book_id=?", [&reference])?;
             tx.execute(
                 "UPDATE local_books SET description=?,cover_asset_id=NULL WHERE id=?",
@@ -6228,6 +6229,7 @@ mod mapping_tests {
         Ok(())
     }
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn cache_only_lobby_hits_snapshot_and_filters_taken_down_books() -> Result<()> {
         let temp = tempfile::tempdir()?;

@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import type { LibraryWorkContent, ReaderTypographyPrefs } from "@/ports/types";
-import { createWheelTurnState, handleNormalizedWheelTurn } from "@/reader/wheelTurn";
+import { createWheelTurnState, handleNormalizedWheelTurn } from "../../reader/wheelTurn";
 import {
   captureReadingAnchor,
+  findFullLineScrollTarget,
+  measureColumnGeometry,
+  normalizeCrossAxis,
+  pageForOffset,
   placeReaderPosition,
   type ReadingAnchor,
   measureReaderSpread,
   readerColumns,
-} from "@/reader/readerAnchor";
+} from "../../reader/readerAnchor";
 import {
   buildProgressSnapshot,
   layoutFingerprint,
@@ -15,10 +19,10 @@ import {
   pageNumbers,
   scrollLeaves,
   type BookPages,
-} from "@/reader/book-pages";
+} from "../../reader/book-pages";
 import { resolveFractionToBookTarget } from "@powlshaw/reader-core";
 import { savePlace } from "./libraryHistory";
-import { createPageMotion, offset, turnSettled, type PageMotion } from "@/reader/pageMotion";
+import { createPageMotion, turnSettled, type PageMotion } from "../../reader/pageMotion";
 
 function clamp(value: number) {
   return Math.min(1, Math.max(0, value));
@@ -34,6 +38,7 @@ export function useLibraryPages(
   const frame = useRef<HTMLDivElement>(null);
   const article = useRef<HTMLElement>(null);
   const motion = useRef<PageMotion | undefined>(undefined);
+  const columnsRef = useRef({ stride: 0, spreadOrigins: [0] });
   const position = useRef(initialRatio);
   // Reflow rounds the visible page without changing the saved reading position.
   const pageRatio = useRef<number | null>(null);
@@ -47,7 +52,14 @@ export function useLibraryPages(
   const measurePages = useEffectEvent((viewport: HTMLElement, spread: boolean, leaves: number) => {
     if (work)
       setMeasurement({
-        pages: measureWorkPages(work, layoutFingerprint(viewport, prefs, spread), leaves),
+        pages: measureWorkPages(
+          work,
+          layoutFingerprint(viewport, prefs, spread, 1, {
+            width: article.current?.getBoundingClientRect().width ?? viewport.clientWidth,
+            height: viewport.getBoundingClientRect().height,
+          }),
+          leaves,
+        ),
         spread,
       });
   });
@@ -98,11 +110,15 @@ export function useLibraryPages(
     if (!viewport || !content || !work) return;
     let disposed = false;
     let total = 1;
+    const axis = paged ? "paged" : vertical ? "vertical" : "scroll";
+    const normalize = () => normalizeCrossAxis(viewport, axis);
+    normalize();
     const turns = paged
       ? createPageMotion(content, prefs.pageTurnMode, () => ({
           page: Math.round(getRatio() * (total - 1)),
           total,
-          stride: content.clientWidth + gap,
+          stride: columnsRef.current.stride,
+          origins: columnsRef.current.spreadOrigins,
         }))
       : undefined;
     motion.current = turns;
@@ -112,6 +128,7 @@ export function useLibraryPages(
     function measure(reason: "resize" | "content") {
       if (disposed) return;
       if (!viewport || !content || !viewport.clientWidth || !viewport.clientHeight) return;
+      normalize();
       if (turns?.isActive()) {
         if (!pending || reason === "content") pending = reason;
         return;
@@ -119,32 +136,30 @@ export function useLibraryPages(
       // The single-column max-width must not cap the width used to choose columns.
       const style = getComputedStyle(viewport);
       const available =
-        viewport.parentElement!.clientWidth - parseFloat(style.left) - parseFloat(style.right);
+        viewport.parentElement!.getBoundingClientRect().width -
+        parseFloat(style.left) -
+        parseFloat(style.right);
       const fingerprint = () =>
         [
           available,
           viewport.clientWidth,
           viewport.clientHeight,
-          content.clientWidth,
+          content.getBoundingClientRect().width,
           content.scrollWidth,
           content.scrollHeight,
         ].join("/");
       if (reason === "resize" && geometry === fingerprint()) return;
       viewport.style.setProperty("--leaf-height", viewport.clientHeight + "px");
       const spread = measureReaderSpread(viewport, content, columns, paged, gap, available);
-      const count = paged
-        ? Math.max(1, Math.ceil((content.scrollWidth + gap - 2) / (content.clientWidth + gap)))
-        : 1;
+      const measured = paged ? measureColumnGeometry(viewport, content, spread, gap) : null;
+      if (measured) columnsRef.current = measured;
+      const count = measured?.total ?? 1;
       if (spread && count === 1) viewport.dataset.balanced = "true";
       geometry = fingerprint();
       total = count;
       content.dispatchEvent(new Event("ps-reader-layout"));
       setPages(count);
-      const leaves = !paged
-        ? scrollLeaves(viewport, vertical)
-        : spread
-          ? Math.ceil((content.scrollWidth + gap - 2) / ((content.clientWidth + gap) / 2))
-          : count;
+      const leaves = measured?.leaves ?? scrollLeaves(viewport, vertical);
       measurePages(viewport, spread, leaves);
       pageRatio.current = null;
       if (paged) {
@@ -156,12 +171,13 @@ export function useLibraryPages(
             anchor.current
               ? (placeReaderPosition(viewport, anchor.current, {
                   track: content,
-                  stride: content.clientWidth + gap,
+                  stride: columnsRef.current.stride,
+                  origins: columnsRef.current.spreadOrigins,
                 }) ?? 0)
               : Math.round(position.current * (count - 1)),
           ),
         );
-        content.style.transform = offset(-page * (content.clientWidth + gap));
+        turns?.place(page, columnsRef.current.stride, columnsRef.current.spreadOrigins);
         pageRatio.current = count > 1 ? page / (count - 1) : 0;
         setRatio(pageRatio.current);
       } else if (anchor.current) {
@@ -188,16 +204,7 @@ export function useLibraryPages(
     }
     const resize = () => measure("resize");
     const changed = () => measure("content");
-    const fontChanged = (event: FontFaceSetLoadEvent) => {
-      const families = getComputedStyle(content).fontFamily.toLowerCase();
-      if (
-        event.fontfaces?.some((face) =>
-          families.includes(face.family.replace(/["']/g, "").toLowerCase()),
-        )
-      )
-        changed();
-      else resize();
-    };
+    const fontChanged = changed;
     const afterTurn = () => {
       if (!pending || measureFrame) return;
       // Let the queue drain first. A second accepted turn may already own
@@ -231,6 +238,8 @@ export function useLibraryPages(
     content.addEventListener("load", changed, true);
     content.addEventListener("toggle", changed, true);
     document.fonts?.addEventListener("loadingdone", fontChanged);
+    document.fonts?.addEventListener("loadingerror", fontChanged);
+    viewport.addEventListener("scrollend", normalize);
     window.addEventListener("resize", resize);
     return () => {
       disposed = true;
@@ -245,6 +254,8 @@ export function useLibraryPages(
       content.removeEventListener("load", changed, true);
       content.removeEventListener("toggle", changed, true);
       document.fonts?.removeEventListener("loadingdone", fontChanged);
+      document.fonts?.removeEventListener("loadingerror", fontChanged);
+      viewport.removeEventListener("scrollend", normalize);
       window.removeEventListener("resize", resize);
     };
   }, [
@@ -276,12 +287,13 @@ export function useLibraryPages(
   function onScroll() {
     const el = frame.current;
     if (!el || paged) return;
+    normalizeCrossAxis(el, vertical ? "vertical" : "scroll");
     const max = vertical ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight;
     const offset = vertical ? -el.scrollLeft : el.scrollTop;
     // A queued restore event may arrive after an image changes the range.
     // Keep the saved fraction until the viewport actually moves.
     if (restoredOffset.current === offset) return;
-    restoredOffset.current = null;
+    restoredOffset.current = offset;
     if (max > 0) record(offset / max);
   }
   function seek(value: number) {
@@ -291,8 +303,7 @@ export function useLibraryPages(
     const fraction = clamp(value);
     if (paged) {
       const page = Math.round(fraction * (pages - 1));
-      motion.current?.reset();
-      content.style.transform = offset(-page * (content.clientWidth + gap));
+      motion.current?.place(page, columnsRef.current.stride, columnsRef.current.spreadOrigins);
       record(pages === 1 ? 0 : page / (pages - 1));
     } else {
       if (vertical) el.scrollLeft = -fraction * (el.scrollWidth - el.clientWidth);
@@ -319,7 +330,7 @@ export function useLibraryPages(
       const end = (vertical ? el.scrollWidth : el.scrollHeight) - size;
       const current = vertical ? -el.scrollLeft : el.scrollTop;
       if (end <= 0 || (delta > 0 ? current >= end - 1 : current <= 1)) return false;
-      seek((current + delta * size * 0.9) / end);
+      seek(findFullLineScrollTarget(el, delta) / end);
     }
     return true;
   }
@@ -394,8 +405,11 @@ export function useLibraryPages(
       const origin = content.getBoundingClientRect();
       if (paged)
         seek(
-          Math.floor((hit.left - origin.left) / (content.clientWidth + gap)) /
-            Math.max(1, pages - 1),
+          pageForOffset(
+            columnsRef.current.spreadOrigins,
+            hit.left - origin.left,
+            columnsRef.current.stride,
+          ) / Math.max(1, pages - 1),
         );
       else if (vertical)
         seek((origin.right - hit.right) / Math.max(1, el.scrollWidth - el.clientWidth));

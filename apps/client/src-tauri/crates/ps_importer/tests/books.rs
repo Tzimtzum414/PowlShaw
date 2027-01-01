@@ -721,7 +721,7 @@ fn epub_repeated_illustrations_preserve_reader_fts_and_note_positions() -> Resul
     );
     let notes =
         p.db.prepare(
-            "SELECT paragraph_index,start_utf16,end_utf16,body_text FROM epub_notes
+            "SELECT paragraph_index,start_utf16,end_utf16,body_text FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)
          WHERE book_id=? ORDER BY paragraph_index",
         )?
         .query_map([&id], |r| {
@@ -824,14 +824,14 @@ fn epub_non_linear_footnotes_resolve_without_becoming_chapters() -> Result<()> {
     let id = import(&mut p, &path, Mode::Link)?;
     for rebuild in [false, true] {
         if rebuild {
-            p.db.execute("DELETE FROM epub_notes WHERE book_id=?", [&id])?;
+            p.db.execute("DELETE FROM epub_links WHERE book_id=?", [&id])?;
             assert_eq!(import(&mut p, &path, Mode::Link)?, id);
         }
         let rows = chapters(&p, &id)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, ["Main1"]);
         let note: (usize, usize, String, String) = p.db.query_row(
-            "SELECT chapter_index,paragraph_index,label,body_text FROM epub_notes WHERE book_id=?",
+            "SELECT chapter_index,paragraph_index,label,body_text FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id) WHERE book_id=?",
             [&id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
@@ -1884,7 +1884,7 @@ fn glyph_slots_masks_and_upgrade_keep_utf16_anchors() -> Result<()> {
         assert_eq!(lines[0], "𠮷甲丙");
         assert!(p.db.query_row("SELECT count(*)=2 AND sum(kind='glyph' AND offset_utf16=3 AND width=16 AND height=16 AND mime='image/png')=1 AND sum(kind='illustration' AND offset_utf16 IS NULL)=1 FROM spine_image_slots x JOIN spine_images i USING(spine_id)",[],|r|r.get::<_,bool>(0))?);
         assert!(p.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM epub_notes WHERE body_text='引文')",
+            "SELECT EXISTS(SELECT 1 FROM epub_definitions WHERE body_text='引文')",
             [],
             |r| r.get::<_, bool>(0)
         )?);
@@ -1892,7 +1892,7 @@ fn glyph_slots_masks_and_upgrade_keep_utf16_anchors() -> Result<()> {
     };
     check()?;
     p.db.execute_batch(
-        "DELETE FROM spine_image_slots;UPDATE spine_images SET width=NULL;DELETE FROM epub_notes;",
+        "DELETE FROM spine_image_slots;UPDATE spine_images SET width=NULL;DELETE FROM epub_links;",
     )?;
     p.db.execute("INSERT INTO marks(id,book_id,kind,locator_json,note,updated_at) VALUES('m',?,'note','{}','keep',0)",[&id])?;
     ps_importer::upgrade_epub(&p, &id, &mut fs::File::open(&source)?)?;
@@ -1902,5 +1902,27 @@ fn glyph_slots_masks_and_upgrade_keep_utf16_anchors() -> Result<()> {
         [],
         |r| r.get::<_, bool>(0)
     )?);
+    Ok(())
+}
+
+#[test]
+fn txt_and_markdown_hide_entire_openings_before_truncation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    for (name, prefix) in [("novel.txt", ""), ("novel.md", "# ")] {
+        let path = root.path().join(name);
+        fs::write(
+            &path,
+            format!("{prefix}{}[黑幕]最后\n正文", "秘密".repeat(70)),
+        )?;
+        let id = import(&mut p, &path, Mode::Link)?;
+        let card = p.books()?.into_iter().find(|b| b.id == id).unwrap();
+        assert_eq!(card.current_chapter_title, "第 1 章");
+        assert!(p.db.query_row("SELECT title='第 1 章' AND json_extract(title_meta_json,'$.display')='none' AND instr(title_meta_json,'秘密')=0 FROM spine_items WHERE book_id=?",[&id],|r|r.get::<_,bool>(0))?);
+        for hit in p.search(Some(&id), "秘密")? {
+            assert_eq!(hit.chapter_title, "第 1 章");
+            assert!(!hit.snippet.contains("秘密"));
+        }
+    }
     Ok(())
 }

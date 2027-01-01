@@ -231,7 +231,7 @@ impl Client {
                 // Plain TXT has no image resources. Return the same paragraph DTO
                 // as reader_load_chapters without publishing a session pre-commit.
                 let mut st = self.personal.db.prepare(
-                    "SELECT ordinal,coalesce(stable_chapter_key,href),title,html,paragraphs_json
+                    "SELECT ordinal,coalesce(stable_chapter_key,href),title,html,paragraphs_json,title_meta_json,content_version
                      FROM spine_items WHERE book_id=? ORDER BY ordinal",
                 )?;
                 let mut rows = st.query([book])?;

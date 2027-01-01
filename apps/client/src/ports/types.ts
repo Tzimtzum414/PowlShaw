@@ -232,6 +232,12 @@ export interface ReaderChapter {
   readonly index: number;
   readonly key: string;
   readonly title: string;
+  readonly titleMetadata?: import("@powlshaw/contracts").ChapterTitleMetadata;
+  readonly semanticGeneration?: number;
+  readonly contentVersion?: number;
+  readonly annotationBodies?: Readonly<
+    Record<string, import("@powlshaw/contracts").ReaderAnnotationBody>
+  >;
   readonly html: string;
   readonly paragraphs: readonly ReaderParagraph[];
   readonly wordCount: number;
@@ -266,6 +272,7 @@ export interface ReaderParagraph {
   readonly text: string;
   readonly hasHeimu?: boolean;
   readonly footnotes?: readonly ReaderInlineNote[];
+  readonly inlineRefs?: readonly import("@powlshaw/contracts").ReaderInlineReference[];
   readonly imageUrl?: string;
   readonly imageAlt?: string;
   readonly imageWidth?: number | null;

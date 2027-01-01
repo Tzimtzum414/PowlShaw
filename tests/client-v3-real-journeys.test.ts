@@ -106,7 +106,8 @@ describe("Wave 3.6 reader", () => {
     expect(discussionItems(items, 0, null, true, false).visible).toHaveLength(1);
     expect(discussionItems(items, 0, null, false, false).visible).toHaveLength(3);
     const css = clientSource("reader/reader.css");
-    expect(css).toMatch(/\.reader-inline-bubble::after\s*\{[^}]*width: 44px;[^}]*height: 44px;/);
+    expect(css).not.toMatch(/\.reader-inline-bubble::after\s*\{[^}]*width: 44px;/);
+    expect(clientSource("reader/inlineHitTest.ts")).toContain("44 - width");
     expect(clientSource("reader/ReaderCanvas.tsx")).toContain("!book.hideAnnotations");
   });
   it("revalidates local, covered, private, revoked and withdrawn attachments against live text", () => {

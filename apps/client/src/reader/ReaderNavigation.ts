@@ -8,13 +8,20 @@ import {
   type MouseEvent,
   type WheelEvent,
 } from "react";
-import { gestureStart, moveGesture, tapTurn, type ReaderGesture } from "./readerGestures";
+import {
+  gestureStart,
+  horizontalDrag,
+  moveGesture,
+  tapTurn,
+  withinTapSlop,
+  type ReaderGesture,
+} from "./readerGestures";
 import { readingPoint, readingPercent } from "./reading-progress";
 import type { ReaderChapter } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { observeReadingVisibility } from "./readingClock";
 import { ReadingSessionTracker, loadReadingIdleMinutes } from "./readingTracker";
-import type { ReaderPosition } from "./readerAnchor";
+import type { ReaderLocation, ReaderPosition } from "./readerAnchor";
 import { commitDrag, createTurnQueue, type TurnDirection, type TurnResult } from "./pageTurn";
 import type { PageMotion } from "./pageMotion";
 
@@ -335,6 +342,20 @@ export function useReadingProgress(
   };
 }
 
+/** Shared by note jumps and history entries. Older books only specify a paragraph. */
+export function noteJumpLocation(
+  chapterIndex: number,
+  paragraphIndex: number,
+  startUtf16 = 0,
+): ReaderLocation {
+  return {
+    chapterIndex,
+    paragraphIndex,
+    startUtf16: Number.isSafeInteger(startUtf16) && startUtf16 >= 0 ? startUtf16 : 0,
+    status: "attached",
+  };
+}
+
 interface InputOptions extends ReaderScope {
   ownerKey?: string | number;
   canTurn?: () => boolean;
@@ -344,7 +365,8 @@ interface InputOptions extends ReaderScope {
   volume: boolean;
   oneHand: boolean;
   zone?: "narrow" | "normal" | "wide";
-  turn: (delta: -1 | 1) => void;
+  turn: (delta: -1 | 1) => boolean | void;
+  onInlineHit?: (x: number, y: number, coarse: boolean) => boolean;
   queue: ReturnType<typeof useTurnQueue>;
   motion: () => ReaderViewport["motion"];
   back: () => void;
@@ -497,6 +519,7 @@ export function useReaderInputs(options: InputOptions) {
     started: number;
   } | null>(null);
   const suppressClick = useRef(0);
+  const pointerType = useRef("");
   const pendingTap = useRef<{ image: HTMLElement; x: number; y: number; timer: number } | null>(
     null,
   );
@@ -504,20 +527,30 @@ export function useReaderInputs(options: InputOptions) {
     if (pendingTap.current) window.clearTimeout(pendingTap.current.timer);
     pendingTap.current = null;
   }, []);
+  const resetPointer = useCallback(() => {
+    const drag = pointer.current;
+    if (!drag) return;
+    drag.preview?.reset();
+    pointer.current = null;
+    suppressClick.current = performance.now() + 500;
+  }, []);
   useLayoutEffect(() => {
     const clear = () => {
       cancelTap();
-      pointer.current?.preview?.reset();
-      pointer.current = null;
+      resetPointer();
     };
     window.addEventListener("resize", clear);
     window.addEventListener("blur", clear);
+    window.addEventListener("pagehide", clear);
+    document.addEventListener("visibilitychange", clear);
     return () => {
       window.removeEventListener("resize", clear);
       window.removeEventListener("blur", clear);
+      window.removeEventListener("pagehide", clear);
+      document.removeEventListener("visibilitychange", clear);
       clear();
     };
-  }, [active, blocked, swipe, rtl, cancelTap, options.ownerKey]);
+  }, [active, blocked, swipe, rtl, cancelTap, resetPointer, options.ownerKey]);
   function zoom(image: HTMLElement, gesture?: ImagePinch) {
     const img = image instanceof HTMLImageElement ? image : image.querySelector("img");
     if (img && img.isConnected) options.zoomImage(img.currentSrc || img.src, img.alt, gesture);
@@ -616,11 +649,15 @@ export function useReaderInputs(options: InputOptions) {
   function end(e: ReactPointerEvent<HTMLDivElement>, cancel: boolean) {
     const drag = pointer.current;
     if (!drag || e.pointerId !== drag.id) return;
-    pointer.current = null;
     if (cancel) {
-      drag.preview?.rollback();
+      cancelTap();
+      resetPointer();
       return;
     }
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    if (drag.state === "TapCandidate" && !withinTapSlop(dx, dy)) drag.state = "Undecided";
+    pointer.current = null;
     // On touch, the browser can omit click for a tap immediately after a
     // swipe. Resolve the illustration on release and consume any later click.
     if (drag.state === "TapCandidate" && drag.image) {
@@ -637,7 +674,6 @@ export function useReaderInputs(options: InputOptions) {
       return;
     }
     if (drag.state !== "TapCandidate") suppressClick.current = performance.now() + 500;
-    const dx = e.clientX - drag.x;
     const rightward = dx > 0;
     const direction = rightward === rtl ? 1 : -1;
     if (
@@ -646,11 +682,13 @@ export function useReaderInputs(options: InputOptions) {
       !blocked &&
       !e.altKey &&
       window.getSelection()?.isCollapsed !== false &&
+      horizontalDrag(dx, dy) &&
       direction === drag.direction &&
-      commitDrag(Math.abs(dx), drag.width, !!drag.image)
+      commitDrag(Math.abs(dx), drag.width, !!drag.image) &&
+      turn(drag.direction) !== false
     )
-      turn(drag.direction);
-    else drag.preview?.rollback();
+      return;
+    drag.preview?.rollback();
   }
   return {
     onWheelCapture(e: WheelEvent<HTMLDivElement>) {
@@ -661,6 +699,11 @@ export function useReaderInputs(options: InputOptions) {
         e.stopPropagation();
     },
     onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+      if (e.isPrimary) {
+        resetPointer();
+        pointerType.current = e.pointerType;
+        suppressClick.current = 0;
+      }
       if (!active || blocked || e.button !== 0 || e.altKey || options.canTurn?.() === false) return;
       const target = e.target as Element;
       const image = imageTarget(target);
@@ -672,6 +715,7 @@ export function useReaderInputs(options: InputOptions) {
           if (drag.state === "TextSelection" || drag.state === "ImageZoom") return;
           drag.state = "ImageZoom";
           drag.preview?.reset();
+          delete drag.preview;
           if (drag.image && window.getSelection()?.isCollapsed !== false) {
             suppressClick.current = performance.now() + 500;
             zoom(drag.image, beginImagePinch(drag, e));
@@ -679,8 +723,6 @@ export function useReaderInputs(options: InputOptions) {
         }
         return;
       }
-      suppressClick.current = 0;
-      pointer.current = null;
       if (!image && (!swipe || e.pointerType === "mouse")) return;
       const control = target.closest(interactive);
       const state = gestureStart(
@@ -705,21 +747,25 @@ export function useReaderInputs(options: InputOptions) {
       const drag = pointer.current;
       if (!active || !drag || e.pointerId !== drag.id) return;
       const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
       const previous = drag.state;
       if (previous === "TapCandidate" && !drag.image && e.timeStamp - drag.started > 450) {
         drag.state = "TextSelection";
         return;
       }
       drag.state = moveGesture(
-        previous,
+        previous === "TapCandidate" && !withinTapSlop(dx, dy) ? "Undecided" : previous,
         dx,
-        e.clientY - drag.y,
+        dy,
         window.getSelection()?.isCollapsed === false,
       );
       if (!swipe && drag.state === "PageDrag") drag.state = "NativeScroll";
       if (drag.state !== "TapCandidate") cancelTap();
       if (drag.state !== "PageDrag") {
-        if (previous === "PageDrag") drag.preview?.reset();
+        if (previous === "PageDrag") {
+          drag.preview?.reset();
+          delete drag.preview;
+        }
         return;
       }
       if (previous !== "PageDrag") {
@@ -735,7 +781,9 @@ export function useReaderInputs(options: InputOptions) {
       drag.preview?.drag(drag.direction, dx);
     },
     onLostPointerCapture: (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (e.target === e.currentTarget) end(e, true);
+      // Ignore the child's implicit capture loss during transfer to the stage.
+      if (e.target === e.currentTarget || !e.currentTarget.hasPointerCapture?.(e.pointerId))
+        end(e, true);
     },
     onPointerCancel: (e: ReactPointerEvent<HTMLDivElement>) => end(e, true),
     onPointerUp: (e: ReactPointerEvent<HTMLDivElement>) => end(e, false),
@@ -774,6 +822,15 @@ export function useReaderInputs(options: InputOptions) {
       const target = e.target as Element;
       if (!active || e.altKey || target.closest(interactive)) return;
       if (dismissSelection() || blocked || turnBlocked(target)) return;
+      const type = (e.nativeEvent as PointerEvent | undefined)?.pointerType || pointerType.current;
+      const coarse = type
+        ? type === "touch" || type === "pen"
+        : !!window.matchMedia?.("(pointer: coarse)").matches;
+      if (e.detail !== 0 && options.onInlineHit?.(e.clientX, e.clientY, coarse)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const delta = tapTurn(
         e.clientX,
         e.currentTarget.getBoundingClientRect(),

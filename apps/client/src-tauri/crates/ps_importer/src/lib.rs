@@ -109,13 +109,19 @@ impl<'a> Sink<'a> {
         comic: bool,
     ) -> Result<()> {
         let clean = ps_reader_host::sanitize_images(html, |_| None);
-        self.insert_clean(key, title, &clean, lines, comic)
+        self.insert_clean(
+            key,
+            ps_db::title_metadata(title, self.n, "filename"),
+            &clean,
+            lines,
+            comic,
+        )
     }
 
     fn insert_clean(
         &mut self,
         key: &str,
-        title: &str,
+        meta: serde_json::Value,
         clean: &str,
         lines: &[String],
         comic: bool,
@@ -123,11 +129,12 @@ impl<'a> Sink<'a> {
         ensure!(self.n < 100000);
         let digest = format!("{:x}", Sha256::digest(clean));
         let spine = format!("{}-{}", self.id, self.n);
+        let title = meta["navigationTitle"].as_str().context("chapter title")?;
         self.db
             .prepare_cached(
                 "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,
-                 fts_rowid,html,paragraphs_json,content_digest)
-                 VALUES(?1,?2,?3,?4,?5,?6,?6,?3+1,?7,?8,?9)",
+                 fts_rowid,html,paragraphs_json,content_digest,title_meta_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?6,?3+1,?7,?8,?9,?10)",
             )?
             .execute(params![
                 spine,
@@ -141,6 +148,7 @@ impl<'a> Sink<'a> {
                     .then(|| serde_json::to_string(lines))
                     .transpose()?,
                 digest,
+                meta.to_string(),
             ])?;
         if self.compress {
             ps_db::content::write_chapter_content(self.db, &spine, lines, Some(clean))?;
@@ -177,7 +185,13 @@ impl<'a> Sink<'a> {
             return Ok(());
         }
         let html = Self::plain_html(lines);
-        self.insert_clean(&format!("ch-{}", self.n), title, &html, lines, false)
+        self.insert_clean(
+            &format!("ch-{}", self.n),
+            plain::metadata(title, lines, self.n),
+            &html,
+            lines,
+            false,
+        )
     }
 }
 // Big5 and Shift-JIS byte pairs can also be legal GB18030. Prefer a clean
@@ -321,7 +335,13 @@ fn text(
             ensure!(*ordinal == index && *count > 0, "invalid TXT layout");
             let (title, lines) = chapters.chapter(*count)?;
             let html = Sink::plain_html(&lines);
-            sink.insert_clean(key, &title, &html, &lines, false)?;
+            sink.insert_clean(
+                key,
+                plain::metadata(&title, &lines, sink.n),
+                &html,
+                &lines,
+                false,
+            )?;
         }
         chapters.finish()?;
         return Ok(Meta::default());
@@ -675,6 +695,7 @@ pub fn import_with_options(
         }
         tx.execute("DELETE FROM cover_variants WHERE book_id=?", [&id])?;
         // The spine FK cascades through fts_map into the contentless index.
+        ps_db::clear_epub_semantics(&tx, &id)?;
         tx.execute("DELETE FROM spine_items WHERE book_id=?", [&id])?;
         // A missing book may still have its previous binding and source row.
         // Rebuild those in the same transaction without touching reader data.
@@ -724,7 +745,7 @@ pub fn import_with_options(
     restore::reanchor(&tx, &id, prior_marks)?;
     if format == "EPUB" {
         tx.execute(
-            "UPDATE spine_items SET content_version=2 WHERE book_id=?",
+            "UPDATE spine_items SET content_version=3 WHERE book_id=?",
             [&id],
         )?;
     }

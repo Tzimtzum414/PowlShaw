@@ -5285,7 +5285,7 @@ export function App() {
                           family: fontKey,
                           weight: Math.max(300, Math.min(700, weight)),
                           publisherMode:
-                            current.font?.publisherMode === "uniform" ? "uniform" : "body",
+                            current.font?.publisherMode === "uniform" ? "uniform" : "smart",
                         },
                       },
                     });

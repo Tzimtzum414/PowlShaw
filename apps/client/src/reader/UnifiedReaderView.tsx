@@ -60,6 +60,9 @@ import type {
   TxtEncoding,
 } from "@/ports/types";
 import { hasReadableContent, ReaderCanvas, withDisplayParagraphs } from "./ReaderCanvas";
+import { openInlineNoteGroup } from "./InlineNote";
+import { resolveInlineHit } from "./inlineHitTest";
+import type { ReaderInternalTarget, ReaderNavigationKind } from "@powlshaw/contracts";
 import { createWheelTurnState, handleNormalizedWheelTurn } from "./wheelTurn";
 import { ReadingPaletteContext } from "./MarkColorPicker";
 import { focusModes } from "./useReadingFocus";
@@ -960,14 +963,47 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     observer.observe(trigger, { attributes: true, attributeFilter: ["aria-expanded"] });
     return () => observer.disconnect();
   }, [footnoteOpen, chapter.key]);
-  const jumpFromNote = useCallback((chapterIndex: number, paragraphIndex: number) => {
-    openNoteDestination.current({
-      chapterIndex,
-      paragraphIndex,
-      startUtf16: 0,
-      status: "attached",
-    });
-  }, []);
+  const jumpFromNote = useCallback(
+    (chapterIndex: number, paragraphIndex: number, startUtf16 = 0) => {
+      openNoteDestination.current({
+        chapterIndex,
+        paragraphIndex,
+        startUtf16,
+        status: "attached",
+      });
+    },
+    [],
+  );
+  const openNoteBack = useRef<() => void>(() => {});
+  const navigateInternal = useCallback(
+    (target: ReaderInternalTarget, kind: ReaderNavigationKind) => {
+      if (target.type === "auxiliary") return;
+      hideHud();
+      if (target.type === "text") {
+        openNoteDestination.current({
+          chapterIndex: target.chapterIndex,
+          chapterKey: target.chapterKey,
+          paragraphIndex: target.paragraphIndex,
+          startUtf16: target.startUtf16,
+          status: "attached",
+        });
+        return;
+      }
+      if (kind === "backlink" && history.length) {
+        const last = history.at(-1);
+        if (last && last.chapterIndex === target.chapterIndex) {
+          openNoteBack.current();
+          return;
+        }
+      }
+      openNoteDestination.current({
+        chapterIndex: target.chapterIndex,
+        chapterKey: target.chapterKey,
+        status: "attached",
+      });
+    },
+    [hideHud, history],
+  );
   const openNoteDestination = useRef<(location: ReaderLocation) => void>(() => {});
   // A queue ticket owns exactly one chapter crossing. A late loader, guard
   // or ACK is never allowed to reset the burst that replaced it.
@@ -1569,6 +1605,9 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     },
     clearHistory,
   };
+  useLayoutEffect(() => {
+    openNoteBack.current = returnActions.goBack;
+  });
   const lastJump = useRef<number | null>(null);
   const acceptJump = useEffectEvent(jump);
   useLayoutEffect(() => {
@@ -1625,8 +1664,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   function turn(delta: -1 | 1) {
     if (blocked || deciding.current || (!crossing.current && !canTurn())) return false;
     viewport.current?.dismissCue?.();
-    queue.push(delta);
-    return true;
+    return queue.push(delta);
   }
   const wheelTurn = useEffectEvent(turn);
   const wheelEnabled =
@@ -1749,6 +1787,20 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     dismissSelection,
     bookmark,
     search: () => open("search"),
+    onInlineHit(x, y, coarse) {
+      const root = stage.current;
+      if (!root || comic) return false;
+      const hit = resolveInlineHit(root, x, y, coarse);
+      if (!hit) return false;
+      if (hit.kind === "ambiguous") {
+        if (openInlineNoteGroup(hit.candidates, x, y)) return true;
+        hit.candidates[0]?.element.click();
+        return true;
+      }
+      if (openInlineNoteGroup([hit], x, y)) return true;
+      hit.element.click();
+      return true;
+    },
   });
   const png = {
     ...(reader.onSavePng && { onSavePng: reader.onSavePng }),
@@ -1819,6 +1871,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             resumeCue={resumeCue === "on"}
             onOpenFootnote={openFootnote}
             onJumpFootnote={jumpFromNote}
+            onNavigateInternal={navigateInternal}
             chapter={chapter}
             ordinal={ordinal}
             position={position}

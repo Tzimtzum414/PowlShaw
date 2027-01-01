@@ -6,17 +6,30 @@ import {
 } from "@powlshaw/reader-core";
 import type { MarkSpan, ReaderHighlightMark, ReaderParagraph, ReaderChapter } from "@/ports/types";
 
+export const skipSource =
+  "[data-ps-skip], rt, rp, .reader-orig-hidden, .inline-note-trigger, .inline-note-popover, .reader-inline-bubble";
+
+function skipped(node: Node) {
+  return node.nodeType === 1 && (node as Element).matches(skipSource);
+}
+
+function sourceText(node: Node): string {
+  if (skipped(node)) return "";
+  if (node.nodeType === 3) return node.nodeValue ?? "";
+  return Array.from(node.childNodes, sourceText).join("");
+}
+
 /** Canonical offsets count the source text only, including text inside nested marks. */
 export function offsetInParagraph(source: HTMLElement, target: Node, offset: number) {
   if (!source.contains(target)) return null;
   let count = 0;
   const visit = (node: Node): boolean => {
-    if (node.nodeType === Node.TEXT_NODE) {
+    if (node.nodeType === 3) {
       const size = (node as Text).length;
       count += node === target ? Math.min(size, offset) : size;
       return node === target;
     }
-    if (node instanceof Element && node.hasAttribute("data-ps-skip")) return node.contains(target);
+    if (skipped(node)) return node.contains(target);
     for (let i = 0; i < node.childNodes.length; i++) {
       if (node === target && offset === i) return true;
       if (visit(node.childNodes[i]!)) return true;
@@ -24,6 +37,72 @@ export function offsetInParagraph(source: HTMLElement, target: Node, offset: num
     return node === target;
   };
   return visit(source) ? count : null;
+}
+
+/** Range.intersectsNode handles gaps between children, even for nested groups.
+ * Compare against the stored paragraph before trusting a single DOM offset. */
+export function readSourceRange(root: HTMLElement, range: Range, lines: Paragraphs) {
+  const common = range.commonAncestorContainer;
+  if (!common || !root.contains(common)) return null;
+  const element = common.nodeType === 1 ? (common as HTMLElement) : common.parentElement;
+  if (!element || element.closest(skipSource)) return null;
+  const selector = "[data-para-index]";
+  const direct = element.closest<HTMLElement>(selector);
+  const candidates = direct ? [direct] : element.querySelectorAll<HTMLElement>(selector);
+  const spans: MarkSpan[] = [];
+  let fixed = false;
+  let firstFlow: Element | null = null;
+  let previous = -1;
+  for (const source of candidates) {
+    if (!range.intersectsNode(source) || source.closest(skipSource)) continue;
+    if (
+      !root.contains(source) ||
+      source.closest('.ps-heimu:not([data-revealed="true"]), [data-revealed="false"]')
+    )
+      return null;
+    const raw = source.dataset.paraIndex;
+    const index = Number(raw);
+    const line = lines.get(index);
+    if (!line || raw !== String(index) || index <= previous || sourceText(source) !== line.text)
+      return null;
+    previous = index;
+    const start = source.contains(range.startContainer)
+      ? offsetInParagraph(source, range.startContainer, range.startOffset)
+      : 0;
+    const end = source.contains(range.endContainer)
+      ? offsetInParagraph(source, range.endContainer, range.endOffset)
+      : line.text.length;
+    if (start === null || end === null || end < start) return null;
+    if (start === end) continue;
+    const flow = source.closest(".publisher-flow");
+    if (!spans.length) firstFlow = flow;
+    else if (flow !== firstFlow || (!flow && source.closest(".publisher-canvas"))) fixed = true;
+    spans.push({ paragraphIndex: index, startUtf16: start, endUtf16: end });
+  }
+  // A real heading contains a source span. Only a synthetic heading is offset-free.
+  const headingSelector = ".reader-chapter-title";
+  const heading = direct
+    ? null
+    : (element.closest<HTMLElement>(headingSelector) ??
+      element.querySelector<HTMLElement>(headingSelector));
+  let title = "";
+  if (
+    heading &&
+    !heading.closest(skipSource) &&
+    !heading.querySelector(selector) &&
+    range.intersectsNode(heading)
+  ) {
+    const text = sourceText(heading);
+    const start = heading.contains(range.startContainer)
+      ? offsetInParagraph(heading, range.startContainer, range.startOffset)
+      : 0;
+    const end = heading.contains(range.endContainer)
+      ? offsetInParagraph(heading, range.endContainer, range.endOffset)
+      : text.length;
+    if (start !== null && end !== null && end > start)
+      title = text.slice(snapGraphemeEnd(text, start), snapGraphemeStart(text, end)).trim();
+  }
+  return spans.length || title ? { spans, title, excerptOnly: fixed || !!title } : null;
 }
 
 type Line = Pick<ReaderParagraph, "index" | "text" | "hasHeimu">;
@@ -164,7 +243,13 @@ export function readerSpansRevealed(
     const paragraph = lines.get(index);
     if (!paragraph) return false;
     if (!paragraph.hasHeimu) continue;
-    const source = root.querySelector<HTMLElement>(`[data-para-index="${index}"]`);
+    const selector = `[data-para-index="${index}"]`;
+    const source =
+      typeof root.querySelectorAll === "function"
+        ? Array.from(root.querySelectorAll<HTMLElement>(selector)).find(
+            (node) => !node.closest?.(skipSource),
+          )
+        : root.querySelector<HTMLElement>(selector);
     if (source?.closest<HTMLElement>(".ps-heimu")?.dataset.revealed !== "true") return false;
   }
   return true;

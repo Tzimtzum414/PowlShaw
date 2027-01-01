@@ -1113,6 +1113,9 @@ export function BookshelfView({
                     setDropNotice("正在重新解析排版与注释…");
                     try {
                       const result = await port.upgradeEpub(book.id);
+                      if (result.upgraded) {
+                        await onRetryShelf?.();
+                      }
                       setDropNotice(
                         result.upgraded
                           ? `已重新解析《${book.title}》排版与注释，找到 ${result.notesCount ?? 0} 条注释、${result.glyphsCount ?? 0} 个行内字形或插图。`

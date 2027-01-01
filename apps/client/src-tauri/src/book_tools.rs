@@ -336,7 +336,7 @@ fn journey(p: &Partition, book: &str, cursor: &V) -> Result<V> {
             .query_map(params![book, round, offset], |row| {
                 Ok(
                     json!({"index":row.get::<_,i64>(0)?, "key":row.get::<_,String>(1)?,
-                      "title":row.get::<_,String>(2)?, "completed":row.get::<_,bool>(3)?}),
+                      "title":ps_db::safe_chapter_title(row.get_ref(2)?.as_str()?,row.get(0)?), "completed":row.get::<_,bool>(3)?}),
                 )
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

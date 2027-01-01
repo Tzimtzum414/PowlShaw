@@ -1,6 +1,6 @@
 import type { ComponentProps } from "react";
 import { DisplayOptions, type ReaderDisplay } from "./ReaderDisplay";
-import { typographyScales, resetTypographyField, type TypographyField } from "@powlshaw/contracts";
+import { typographyScales } from "@powlshaw/contracts";
 import { LocalFontPicker } from "../components/reading/LocalFontPicker";
 import {
   ensureFace,
@@ -21,9 +21,10 @@ import {
 } from "../lib/local-fonts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { focusModes, type ReadingFocusMode } from "./useReadingFocus";
-import { PreciseTypography, defaultFields } from "./PreciseTypography";
+import { PreciseTypography } from "./PreciseTypography";
 import {
   legacySize,
+  resetReaderTypography,
   marginWidths,
   typographyValue,
   resolveTypography,
@@ -61,7 +62,6 @@ function updateTypography(
   reader: UnifiedReaderViewProps,
   patch: Partial<ReaderTypographyPrefs>,
   bookScope: boolean,
-  reset: TypographyField[] = [],
 ) {
   const local = bookScope && reader.onUpdateBookTypography;
   const extra: TypographyOverride = { version: 2 };
@@ -100,15 +100,10 @@ function updateTypography(
       patch.typographyV2
         ? {
             ...patch,
-            typographyV2: reset
-              .filter((field) => field === "top" || field === "bottom")
-              .reduce(
-                (fields, field) => resetTypographyField(fields, field),
-                mergeTypographyOverrides(
-                  reader.globalPrefs?.typographyV2 ?? reader.prefs.typographyV2 ?? { version: 2 },
-                  edits,
-                ),
-              ),
+            typographyV2: mergeTypographyOverrides(
+              (reader.globalPrefs ?? reader.prefs).typographyV2 ?? { version: 2 },
+              edits,
+            ),
           }
         : patch,
     );
@@ -332,8 +327,7 @@ function modePatch(mode: PublisherMode) {
 
 function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
   const [pending, setPending] = useState(false);
-  const rawMode = publisherMode(reader.prefs);
-  const mode = rawMode === "body" ? "smart" : rawMode;
+  const mode = publisherMode(reader.prefs);
   const reselect = reader.onReselectOriginal;
   const status =
     reader.publisherStatus ??
@@ -347,23 +341,23 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
     {
       value: "smart",
       title: "智能排版（推荐）",
-      hint: "正文与引文统一采用你的字体与字号，自动协调标题、诗歌、注音与固定版式。",
+      hint: "正文和引文使用你选的字体、字号和行距，自动调整标题、题词和署名。",
     },
     {
       value: "preserve",
       title: "保留原书样式",
-      hint: "优先还原书籍原始字体、字号与段距设置。",
+      hint: "保留原书支持的字体、间距、对齐和边框。你手动改过的项目优先。",
     },
     {
       value: "uniform",
       title: "强制统一排版",
-      hint: "最大程度清除杂乱的原书字体与字号差异（固定版式除外）。",
+      hint: "移除原书字体、字号和装饰边框，保留标题层级、诗歌换行和列表等结构。",
     },
   ];
   return (
     <div className="space-y-3 py-1">
       <div role="radiogroup" aria-label="原书排版模式" className="grid gap-2">
-        {options.map((opt) => {
+        {options.map((opt, index) => {
           const active = mode === opt.value;
           return (
             <button
@@ -371,6 +365,37 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
               type="button"
               role="radio"
               aria-checked={active}
+              tabIndex={active ? 0 : -1}
+              onKeyDown={(event) => {
+                if (
+                  event.defaultPrevented ||
+                  event.ctrlKey ||
+                  event.altKey ||
+                  event.metaKey ||
+                  event.shiftKey
+                )
+                  return;
+                const count = options.length;
+                const next = (
+                  {
+                    ArrowDown: (index + 1) % count,
+                    ArrowRight: (index + 1) % count,
+                    ArrowUp: (index + count - 1) % count,
+                    ArrowLeft: (index + count - 1) % count,
+                    Home: 0,
+                    End: count - 1,
+                  } as Record<string, number>
+                )[event.key];
+                if (typeof next !== "number") return;
+                event.preventDefault();
+                event.stopPropagation();
+                const button =
+                  event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
+                    '[role="radio"]',
+                  )[next];
+                button?.focus();
+                button?.click();
+              }}
               className="flex min-h-[52px] w-full cursor-pointer flex-col items-start gap-0.5 rounded-[var(--ps-radius-control)] border px-3 py-2.5 text-left transition-colors"
               style={{
                 borderColor: active ? "var(--accent-vermilion)" : "var(--border-hair)",
@@ -379,7 +404,7 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
               onClick={() => reader.onUpdatePrefs(modePatch(opt.value))}
             >
               <span className="ps-ui-label text-[14px] font-medium text-[var(--ink-primary)]">
-                {opt.title}
+                {opt.title} {active && <Icon name="check" size={16} />}
               </span>
               <span className="ps-ui-label text-[12px] leading-relaxed text-[var(--ink-secondary)]">
                 {opt.hint}
@@ -388,6 +413,9 @@ function PublisherOptions({ reader }: { reader: UnifiedReaderViewProps }) {
           );
         })}
       </div>
+      <p className="ps-ui-label text-[12px] text-[var(--ink-secondary)]">
+        固定版式页面始终保留原书布局。
+      </p>
       {status && (
         <div className={flatRowClass}>
           <span role="status" className="ps-ui-label text-[12px] text-[var(--ink-secondary)]">
@@ -1377,7 +1405,9 @@ export function ReaderTypographyDrawer(props: Props) {
                 if (local) {
                   if (stored) void onUpdateBookTypography?.({ resetFields: fields });
                 } else
-                  updateTypography(reader, { typographyV2: defaultFields(fields) }, false, fields);
+                  reader.onUpdatePrefs(
+                    resetReaderTypography(reader.globalPrefs ?? reader.prefs, fields),
+                  );
               }}
             />
           </>

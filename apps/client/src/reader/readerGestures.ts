@@ -1,5 +1,6 @@
 export type ReaderGesture =
   | "TapCandidate"
+  | "Undecided"
   | "PageDrag"
   | "TextSelection"
   | "ImageZoom"
@@ -15,6 +16,14 @@ export function gestureStart(
   if (control) return "InteractiveControl";
   return selection ? "TextSelection" : "TapCandidate";
 }
+export function withinTapSlop(dx: number, dy: number) {
+  return Math.hypot(dx, dy) <= 12;
+}
+
+export function horizontalDrag(dx: number, dy: number) {
+  return Math.abs(dx) > 12 && Math.abs(dx) >= Math.abs(dy) * 1.2;
+}
+
 export function moveGesture(
   state: ReaderGesture,
   dx: number,
@@ -23,13 +32,18 @@ export function moveGesture(
   pointerCount = 1,
   zoom = false,
 ): ReaderGesture {
-  if (state !== "TapCandidate" && state !== "PageDrag") return state;
+  if (state !== "TapCandidate" && state !== "Undecided" && state !== "PageDrag") return state;
   // Latch ownership until a new gesture starts, even after one contact lifts.
   if (zoom || pointerCount >= 2) return "ImageZoom";
   if (selection) return "TextSelection";
-  if (state === "PageDrag") return state;
-  if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) return "NativeScroll";
-  return Math.abs(dx) > 12 && Math.abs(dx) >= Math.abs(dy) * 1.2 ? "PageDrag" : state;
+  // Captured drags keep ownership until release, which rechecks the final axis.
+  if (state === "PageDrag" || withinTapSlop(dx, dy)) return state;
+  if (Math.abs(dy) > Math.abs(dx)) return "NativeScroll";
+  if (horizontalDrag(dx, dy)) return "PageDrag";
+  // For legacy axis-only consumers keep the prior state while just one
+  // component crosses the threshold without a clear horizontal lead.
+  // The pointer owner has already retired the tap at the radial limit.
+  return Math.abs(dx) > 12 && Math.abs(dy) <= 12 ? state : "Undecided";
 }
 
 export function tapTurn(

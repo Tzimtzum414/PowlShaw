@@ -437,20 +437,33 @@ impl Chapters {
         record: usize,
         section: &mut usize,
     ) -> Result<()> {
-        let mut store = |clean: &str, lines: &[String]| -> Result<()> {
-            if !lines.iter().any(|s| has_visible_text(s)) {
-                return Ok(());
-            }
-            let key = if *section == 0 {
-                format!("part-{record}")
-            } else {
-                format!("part-{record}-{section}")
+        let mut store =
+            |clean: &str, lines: &[String], level: Option<usize>, hidden: bool| -> Result<()> {
+                if !lines.iter().any(|s| has_visible_text(s)) {
+                    return Ok(());
+                }
+                let key = if *section == 0 {
+                    format!("part-{record}")
+                } else {
+                    format!("part-{record}-{section}")
+                };
+                let meta = if hidden || ps_db::hidden_opening(lines) {
+                    ps_db::title_metadata("", sink.n, "generated")
+                } else if let Some(level) = level {
+                    plain::heading(
+                        &lines[0].chars().take(100).collect::<String>(),
+                        sink.n,
+                        level,
+                    )
+                } else if let Some(title) = archive::text::opening(lines) {
+                    ps_db::title_metadata(&title, sink.n, "opening")
+                } else {
+                    ps_db::title_metadata(book, sink.n, "document_title")
+                };
+                sink.insert_clean(&key, meta, clean, lines, false)?;
+                *section += 1;
+                Ok(())
             };
-            let title = archive::text::opening(lines).unwrap_or_else(|| book.to_owned());
-            sink.insert_clean(&key, &title, clean, lines, false)?;
-            *section += 1;
-            Ok(())
-        };
         // Heading-led Kindle fragments use headings as chapter delimiters
         // and hard breaks as separate lines. Decide once, before windowing
         // can put an interior heading at the start of a later window.
@@ -482,7 +495,7 @@ impl Chapters {
 fn store_section(
     html: &str,
     heading_layout: bool,
-    store: &mut impl FnMut(&str, &[String]) -> Result<()>,
+    store: &mut impl FnMut(&str, &[String], Option<usize>, bool) -> Result<()>,
 ) -> Result<()> {
     if html.is_empty() {
         return Ok(());
@@ -491,8 +504,17 @@ fn store_section(
         .into_iter()
         .map(|(text, _)| text)
         .collect::<Vec<_>>();
+    let mut level = html
+        .trim_start()
+        .as_bytes()
+        .get(..3)
+        .and_then(|tag| match tag {
+            [b'<', b'h' | b'H', digit @ b'1'..=b'6'] => Some(usize::from(*digit - b'0')),
+            _ => None,
+        });
+    let hidden = ps_db::hidden_opening(&paragraphs);
     if !heading_layout && paragraphs.iter().all(|p| p.len() <= CHAPTER_BYTES) {
-        return store(html, &paragraphs);
+        return store(html, &paragraphs, level, hidden);
     }
     let mut lines = Vec::new();
     let mut bytes = 0;
@@ -502,7 +524,7 @@ fn store_section(
     {
         while !line.is_empty() {
             if !lines.is_empty() && bytes + line.len() > CHAPTER_BYTES {
-                store(&Sink::plain_html(&lines), &lines)?;
+                store(&Sink::plain_html(&lines), &lines, level.take(), hidden)?;
                 lines.clear();
                 bytes = 0;
             }
@@ -513,7 +535,7 @@ fn store_section(
             line = rest;
         }
     }
-    store(&Sink::plain_html(&lines), &lines)
+    store(&Sink::plain_html(&lines), &lines, level.take(), hidden)
 }
 
 fn collect_image_records(html: &str, images: &mut Vec<u16>) {

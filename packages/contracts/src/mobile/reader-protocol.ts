@@ -17,11 +17,109 @@ export interface ReaderInlineNote {
   readonly id: string;
   readonly label: string;
   readonly body: string;
-  readonly kind?: "footnote" | "citation" | "annotation" | "glossary" | "reference";
+  readonly kind?: "footnote" | "endnote" | "citation" | "annotation" | "glossary" | "reference";
   readonly targetChapterIndex?: number | null;
   readonly targetParagraphIndex?: number | null;
+  readonly targetOffsetUtf16?: number | null;
   readonly startUtf16?: number;
   readonly endUtf16?: number;
+  readonly seriesKey?: string | null;
+  readonly truncated?: boolean;
+}
+
+export type ReaderAnnotationKind = "footnote" | "endnote" | "citation" | "glossary" | "annotation";
+export type ReaderNavigationKind =
+  "toc" | "nav" | "internal_link" | "backlink" | "page_reference" | "index_reference";
+
+export type ReaderInlineAnchor =
+  | {
+      readonly type: "text";
+      readonly startUtf16: number;
+      readonly endUtf16: number;
+      readonly label: string;
+    }
+  | {
+      readonly type: "image";
+      readonly occurrence: number;
+      readonly offsetUtf16?: number;
+      readonly label: string;
+    }
+  | {
+      readonly type: "point";
+      readonly offsetUtf16: number;
+      readonly label: string;
+    };
+
+export type ReaderInternalTarget =
+  | {
+      readonly type: "chapter";
+      readonly chapterKey: string;
+      readonly chapterIndex: number;
+    }
+  | {
+      readonly type: "text";
+      readonly chapterKey: string;
+      readonly chapterIndex: number;
+      readonly paragraphIndex: number;
+      readonly startUtf16: number;
+      readonly exact?: string;
+    }
+  | {
+      readonly type: "image";
+      readonly chapterKey: string;
+      readonly chapterIndex: number;
+      readonly occurrence: number;
+    }
+  | {
+      readonly type: "auxiliary";
+      readonly documentKey: string;
+      readonly fragment?: string | null;
+    };
+
+export interface ReaderInlineRefBase {
+  readonly id: string;
+  readonly anchor: ReaderInlineAnchor;
+  readonly groupId?: string;
+  readonly generation?: number;
+}
+
+export interface ReaderAnnotationRef extends ReaderInlineRefBase {
+  readonly channel: "annotation";
+  readonly kind: ReaderAnnotationKind;
+  readonly definitionId: string;
+  readonly seriesKey?: string;
+  readonly presentation?: "marker" | "term" | "phrase" | "icon";
+  readonly target?: ReaderInternalTarget;
+}
+
+export interface ReaderNavigationRef extends ReaderInlineRefBase {
+  readonly channel: "navigation";
+  readonly kind: ReaderNavigationKind;
+  readonly target: ReaderInternalTarget;
+}
+
+export type ReaderInlineReference = ReaderAnnotationRef | ReaderNavigationRef;
+
+export interface ReaderAnnotationBody {
+  readonly id: string;
+  readonly body: string;
+  readonly runs?: readonly PureFootnoteRun[];
+  readonly truncated?: boolean;
+  readonly target?: ReaderInternalTarget;
+}
+
+export type ChapterTitleSource =
+  "heading" | "toc" | "document_title" | "opening" | "generated" | "filename" | "legacy";
+
+export type ChapterTitleDisplay = "existing_heading" | "synthetic_toc" | "none";
+
+export interface ChapterTitleMetadata {
+  readonly navigationTitle: string;
+  readonly source: ChapterTitleSource;
+  readonly display: ChapterTitleDisplay;
+  readonly headingParagraphIndex?: number | null;
+  readonly headingLevel?: 1 | 2 | 3 | 4 | 5 | 6 | null;
+  readonly independentTitle?: string | null;
 }
 
 // Footnotes cross the port as literal text runs. No markup or resource fields.

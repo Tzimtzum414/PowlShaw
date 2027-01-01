@@ -112,19 +112,34 @@ export function measureReaderSpread(
   let probing = false;
   let spread = false;
   if (eligible) {
-    const available = width ?? frame.clientWidth;
+    const available = width ?? frame.getBoundingClientRect?.().width ?? frame.clientWidth;
     const fontSize = parseFloat(getComputedStyle(content).fontSize);
-    const bubble = content.querySelector<HTMLElement>(".reader-inline-bubble");
-    const reserved = bubble
-      ? bubble.offsetWidth + (parseFloat(getComputedStyle(bubble).marginInlineStart) || 0)
-      : 0;
+    const bubbles = content.querySelectorAll?.<HTMLElement>(".reader-inline-bubble") ?? [
+      content.querySelector<HTMLElement>(".reader-inline-bubble"),
+    ];
+    // Round outwards and leave a small dead band when entering a spread.
+    let reserved = 0;
+    for (const bubble of bubbles) {
+      if (!bubble) continue;
+      const style = getComputedStyle(bubble);
+      const size =
+        (bubble.getBoundingClientRect?.().width ?? bubble.offsetWidth) +
+        (parseFloat(style.marginInlineStart) || 0) +
+        (parseFloat(style.marginInlineEnd) || 0);
+      reserved = Math.max(reserved, Math.ceil(size));
+    }
+    if (frame.dataset.spread !== "true") reserved++;
     probing = canUseReaderSpread(available, mode, fontSize, gap, reserved);
     if (probing) {
       // The single-column cap is different. Only a transition needs a write
       // before this read of the actual spread cap in the reader or library.
       if (changeManual) frame.toggleAttribute("data-manual-spread", manual);
       if (frame.dataset.spread !== "true") frame.dataset.spread = "true";
-      const measured = Math.min(available, frame.clientWidth, content.clientWidth ?? available);
+      const measured = Math.min(
+        available,
+        frame.getBoundingClientRect?.().width ?? frame.clientWidth,
+        content.getBoundingClientRect?.().width ?? content.clientWidth ?? available,
+      );
       spread = canUseReaderSpread(measured, mode, fontSize, gap, reserved);
     }
   }
@@ -226,7 +241,8 @@ export interface ReadingAnchor extends ReaderPosition {
 }
 
 type Clip = Pick<DOMRect, "left" | "right" | "top" | "bottom" | "height" | "width">;
-function firstVisible(rects: DOMRectList, box: Clip) {
+export function firstVisible(rects: Iterable<Clip>, box: Clip, fullOnly = false, vertical = false) {
+  let partial: Clip | null = null;
   for (const rect of rects) {
     if (
       rect.width > 0 &&
@@ -235,10 +251,15 @@ function firstVisible(rects: DOMRectList, box: Clip) {
       rect.left < box.right &&
       rect.bottom > box.top &&
       rect.top < box.bottom
-    )
-      return rect;
+    ) {
+      const complete = vertical
+        ? rect.left >= box.left - 1 && rect.right <= box.right + 1
+        : rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1;
+      if (complete) return rect;
+      if (!fullOnly) partial ??= rect;
+    }
   }
-  return null;
+  return partial;
 }
 
 type TextRun = { node: Text; startUtf16: number; endUtf16: number };
@@ -346,18 +367,24 @@ function textRuns(index: FrameIndex, source: HTMLElement) {
 
 // A paragraph may wrap across pages and contain several marked text nodes.
 // Searching prefixes keeps the predicate monotone even across column breaks.
-function firstCharacter(index: FrameIndex, source: HTMLElement, box: Clip) {
+function firstCharacter(
+  index: FrameIndex,
+  source: HTMLElement,
+  box: Clip,
+  fullOnly: boolean,
+  vertical = false,
+) {
   const range = source.ownerDocument.createRange();
   for (const { node, startUtf16 } of textRuns(index, source)) {
     const text = node.data;
     range.selectNodeContents(node);
-    if (text.length && firstVisible(range.getClientRects(), box)) {
+    if (text.length && firstVisible(range.getClientRects(), box, fullOnly, vertical)) {
       let lo = 0,
         hi = text.length;
       while (lo + 1 < hi) {
         const mid = (lo + hi) >>> 1;
         range.setEnd(node, mid);
-        if (firstVisible(range.getClientRects(), box)) hi = mid;
+        if (firstVisible(range.getClientRects(), box, fullOnly, vertical)) hi = mid;
         else lo = mid;
       }
       // Range offsets are UTF-16. Never store the trailing half of a surrogate pair.
@@ -366,7 +393,7 @@ function firstCharacter(index: FrameIndex, source: HTMLElement, box: Clip) {
       if (lo < text.length) {
         range.setStart(node, lo);
         range.setEnd(node, lo + 1);
-        const rect = firstVisible(range.getClientRects(), box);
+        const rect = firstVisible(range.getClientRects(), box, fullOnly, vertical);
         if (rect) {
           // A mark boundary can also split the pair between two text nodes.
           const split = lo === 0 && startUtf16 > 0 && /[\udc00-\udfff]/u.test(text[0]!);
@@ -380,6 +407,105 @@ function firstCharacter(index: FrameIndex, source: HTMLElement, box: Clip) {
 
 type Axis = "paged" | "scroll" | "vertical";
 
+export function normalizeCrossAxis(frame: HTMLElement, mode: Axis) {
+  if (mode === "scroll" && frame.scrollLeft !== 0) frame.scrollLeft = 0;
+  if (mode === "vertical" && frame.scrollTop !== 0) frame.scrollTop = 0;
+}
+
+export function originForPage(
+  origins: readonly number[] | undefined,
+  page: number,
+  stride: number,
+) {
+  return origins?.[page] ?? page * stride;
+}
+
+export function pageForOffset(origins: readonly number[] | undefined, x: number, stride: number) {
+  if (!origins?.length) return stride > 0 ? Math.max(0, Math.floor(x / stride)) : 0;
+  let lo = 0;
+  let hi = origins.length;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (origins[mid]! <= x) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const columnBlocks = [
+  ".reader-paragraph",
+  ".reader-chapter-title",
+  ".reader-flow-group",
+  "img",
+  ".ps-work-masthead",
+  ".ps-editorial-html",
+  ".ps-editorial-html > *",
+  ".ps-work-finis",
+].join(",");
+
+/** Subtract the live track edge, including any translation. Block border boxes
+ * already exclude text-indent and include padding. A narrow or centered item
+ * establishes occupancy, but cannot by itself establish a column origin. */
+export function measureColumnGeometry(
+  frame: HTMLElement,
+  track: HTMLElement,
+  spread: boolean,
+  columnGap: number,
+) {
+  const box = track.getBoundingClientRect();
+  const width = box.width > 0 ? box.width : frame.clientWidth;
+  const stride = width + columnGap;
+  const perPage = spread ? 2 : 1;
+  const step = stride / perPage;
+  const columnWidth = step - columnGap;
+  const calibrated = new Map<number, number>();
+  let leaves = 0;
+  if (columnWidth > 0 && Number.isFinite(step)) {
+    for (const block of track.querySelectorAll<HTMLElement>(columnBlocks)) {
+      let firstInset: number | undefined;
+      let firstWidth = 0;
+      for (const rect of block.getClientRects()) {
+        if (!(rect.width > 0 && rect.height > 0)) continue;
+        const left = rect.left - box.left;
+        // Never infer occupancy from the right edge of an overflowing image.
+        const slot = Math.floor((left + columnGap / 2 + 0.5) / step);
+        if (slot < 0 || !Number.isFinite(slot)) continue;
+        leaves = Math.max(leaves, slot + 1);
+        if (slot === 0 && left >= 0 && left + rect.width <= columnWidth + 0.5) {
+          firstInset = left;
+          firstWidth = rect.width;
+        }
+        if (!slot || calibrated.has(slot)) continue;
+        let edge = left;
+        // Fragments of one block share their enclosing padding and indent.
+        // Its first column gives an unambiguous baseline for subsequent ones.
+        if (firstInset !== undefined && Math.abs(firstWidth - rect.width) <= 0.5) {
+          edge -= firstInset;
+        } else if (Math.abs(rect.width - columnWidth) > 0.5) {
+          if (block.tagName === "IMG" || !block.ownerDocument?.defaultView) continue;
+          const style = block.ownerDocument.defaultView.getComputedStyle(block);
+          const inset = parseFloat(style.marginLeft) || 0;
+          const end = parseFloat(style.marginRight) || 0;
+          if (Math.abs(rect.width + inset + end - columnWidth) > 0.5) continue;
+          edge -= inset;
+        }
+        // Limit accepted drift to subpixel layout rounding per column.
+        if (Math.abs(edge - slot * step) <= Math.min(step / 4, 0.5 + slot / 16))
+          calibrated.set(slot, edge);
+      }
+    }
+  }
+  if (!leaves)
+    leaves =
+      step > 0 ? Math.max(1, Math.ceil(((track.scrollWidth || width) + columnGap - 2) / step)) : 1;
+  const total = Math.ceil(leaves / perPage);
+  const spreadOrigins = Array.from({ length: total }, (_, page) => {
+    const slot = page * perPage;
+    return calibrated.get(slot) ?? page * stride;
+  });
+  return { stride, spreadOrigins, leaves, total };
+}
+
 // Normalize all three flows to increasing coordinates. Probe bounds live and
 // reuse them only during this search, never across a scroll or a reflow.
 function* intersectingFlow<T extends Element>(
@@ -388,12 +514,13 @@ function* intersectingFlow<T extends Element>(
   start: number,
   end: number,
   hint?: number,
+  visual?: (node: T) => Element | null,
 ) {
   const bounds = new Map<number, { leading: number; trailing: number } | null>();
   function read(i: number) {
     const cached = bounds.get(i);
     if (cached !== undefined) return cached;
-    const node = nodes[i]!;
+    const node = visual?.(nodes[i]!) ?? nodes[i]!;
     const rect = node.getBoundingClientRect?.() ?? node.getClientRects()[0];
     if (!rect || rect.width === 0 || rect.height === 0) {
       bounds.set(i, null);
@@ -464,6 +591,72 @@ export function pageBlocks(container: Element, left: number, right: number): Ele
   return Array.from(intersectingFlow(container.children, "paged", left + 0.5, right - 0.5));
 }
 
+/** Return a positive distance from the beginning, including for vertical-rl.
+ * Only probe blocks around the destination. Range fragments follow actual
+ * glyph lines even when line spacing, headings or inline styles vary. */
+export function findFullLineScrollTarget(frame: HTMLElement, delta: -1 | 1) {
+  const vertical = frame.dataset.mode === "vertical";
+  const size = vertical ? frame.clientWidth : frame.clientHeight;
+  const current = vertical ? -frame.scrollLeft : frame.scrollTop;
+  const limit = (vertical ? frame.scrollWidth : frame.scrollHeight) - size;
+  const clamp = (x: number) => Math.max(0, Math.min(limit, x));
+  const fallback = () => clamp(current + delta * size * 0.85);
+  if (!size || !frame.ownerDocument?.createRange) return fallback();
+  const box = frame.getBoundingClientRect();
+  const start = vertical ? -box.right : box.top;
+  const edge = start + delta * size;
+  const from = delta > 0 ? edge - size * 0.35 : edge;
+  const to = delta > 0 ? edge : edge + size * 0.35;
+  const sources = frame.querySelectorAll<HTMLElement>(
+    "[data-para-index], .reader-chapter-title, .reader-translation-inline, .reader-translation-text",
+  );
+  const range = frame.ownerDocument.createRange();
+  const lines: { top: number; bottom: number }[] = [];
+  for (const source of intersectingFlow(sources, vertical ? "vertical" : "scroll", from, to)) {
+    if (source.closest?.(".reader-orig-hidden")) continue;
+    range.selectNodeContents(source);
+    for (const rect of range.getClientRects()) {
+      const a = vertical ? -rect.right : rect.top;
+      const b = vertical ? -rect.left : rect.bottom;
+      if (!rect.width || !rect.height || a < from || a >= to || b - a > size * 0.35) continue;
+      // Superscripts, emphasis and ruby can split one line into several
+      // fragments. Align the whole line, never just the lowest fragment.
+      const line = lines.find((row) => row.bottom > a && row.top < b);
+      if (line) {
+        line.top = Math.min(a, line.top);
+        line.bottom = Math.max(b, line.bottom);
+      } else lines.push({ top: a, bottom: b });
+    }
+  }
+  lines.sort((a, b) => delta * (b.top - a.top));
+  for (const line of lines) {
+    const next = line.top - start - 2;
+    if (delta < 0 && next < -size + (line.bottom - line.top)) continue;
+    if (next * delta >= 1) return clamp(current + next);
+  }
+  return fallback();
+}
+
+function visibleTranslation(source: HTMLElement) {
+  const hidden = source.closest?.(".reader-orig-hidden");
+  if (!hidden) return null;
+  return (
+    (hidden.closest(".reader-paragraph") ?? hidden.parentElement)?.querySelector<HTMLElement>(
+      ".reader-translation-inline, .reader-translation-block",
+    ) ?? null
+  );
+}
+
+// A visual hint lives only as long as the in-memory anchor. A serialized
+// bookmark must never contain a translated offset in its source coordinates.
+const translatedLines = new WeakMap<ReaderPosition, number>();
+
+function translationRects(element: HTMLElement) {
+  const range = element.ownerDocument.createRange();
+  range.selectNodeContents(element);
+  return range.getClientRects();
+}
+
 function* anchorCandidates(index: FrameIndex, box: Clip, axis: Axis, previous?: ReaderPosition) {
   if (!index.inFlow) {
     yield* index.ordered;
@@ -476,7 +669,14 @@ function* anchorCandidates(index: FrameIndex, box: Clip, axis: Axis, previous?: 
   const checked = new Set<HTMLElement>();
   const hint =
     previous?.paragraphIndex === undefined ? undefined : index.byIndex.get(previous.paragraphIndex);
-  for (const source of intersectingFlow(index.ordered, axis, start, end, hint)) {
+  for (const source of intersectingFlow(
+    index.ordered,
+    axis,
+    start,
+    end,
+    hint,
+    visibleTranslation,
+  )) {
     checked.add(source);
     yield source;
   }
@@ -487,10 +687,15 @@ function* anchorCandidates(index: FrameIndex, box: Clip, axis: Axis, previous?: 
 export function captureReadingAnchor(
   container: HTMLElement,
   chapter: Chapter | { chapterIndex: number; chapterKey: string },
-  pagination?: { track: HTMLElement; page: number; stride: number },
+  pagination?: { track: HTMLElement; page: number; stride: number; origins?: readonly number[] },
   previous?: ReaderPosition,
 ): ReadingAnchor | null {
   const vertical = container.dataset.mode === "vertical";
+  if (!pagination)
+    normalizeCrossAxis(
+      container,
+      vertical ? "vertical" : container.dataset.mode === "paged" ? "paged" : "scroll",
+    );
   // A centered paged track can be narrower than the frame. Its measure clips adjacent pages.
   const clip =
     container.dataset.mode === "paged" ? container.querySelector(".reader-measure") : null;
@@ -498,7 +703,8 @@ export function captureReadingAnchor(
   // Escape, backgrounding or a bookmark can arrive during a drag or animation.
   // Measure against the destination column in the track's current coordinates.
   const x = pagination
-    ? pagination.track.getBoundingClientRect().left + pagination.page * pagination.stride
+    ? pagination.track.getBoundingClientRect().left +
+      originForPage(pagination.origins, pagination.page, pagination.stride)
     : left;
   const box = { left: x, right: x + width, top, bottom: top + height, width, height };
   if (!box.width || !box.height) return null;
@@ -507,32 +713,55 @@ export function captureReadingAnchor(
   const index = frameIndex(container);
   const axis =
     pagination || container.dataset.mode === "paged" ? "paged" : vertical ? "vertical" : "scroll";
-  for (const source of anchorCandidates(index, box, axis, previous)) {
-    const paragraphIndex = Number(source.dataset.paraIndex);
-    if (!firstVisible(source.getClientRects(), box)) continue;
-    const hit = firstCharacter(index, source, box);
-    if (!hit) continue;
-    const ratio = vertical
-      ? (box.right - hit.rect.right) / box.width
-      : (hit.rect.top - box.top) / box.height;
-    return {
-      chapterIndex: "index" in chapter ? chapter.index : chapter.chapterIndex,
-      chapterKey: "key" in chapter ? chapter.key : chapter.chapterKey,
-      paragraphIndex,
-      startUtf16: hit.startUtf16,
-      viewportRatio: Math.max(0, Math.min(1, ratio)),
-    };
+  for (const fullOnly of [true, false]) {
+    for (const source of anchorCandidates(index, box, axis, previous)) {
+      const paragraphIndex = Number(source.dataset.paraIndex);
+      const translation = visibleTranslation(source);
+      if (!translation && !firstVisible(source.getClientRects(), box)) continue;
+      const lines = translation && Array.from(translationRects(translation));
+      const translated = lines && firstVisible(lines, box, fullOnly, vertical);
+      const hit = translated
+        ? {
+            rect: translated,
+            startUtf16:
+              previous?.paragraphIndex === paragraphIndex ? (previous.startUtf16 ?? 0) : 0,
+          }
+        : !translation && firstCharacter(index, source, box, fullOnly, vertical);
+      if (!hit) continue;
+      const ratio = vertical
+        ? (box.right - hit.rect.right) / box.width
+        : (hit.rect.top - box.top) / box.height;
+      const anchor = {
+        chapterIndex: "index" in chapter ? chapter.index : chapter.chapterIndex,
+        chapterKey: "key" in chapter ? chapter.key : chapter.chapterKey,
+        paragraphIndex,
+        startUtf16: hit.startUtf16,
+        viewportRatio: Math.max(0, Math.min(1, ratio)),
+      };
+      if (translated && lines)
+        translatedLines.set(
+          anchor,
+          lines.findIndex((line) => line === translated),
+        );
+      return anchor;
+    }
   }
   return null;
 }
 
-function positionRect(container: HTMLElement, { paragraphIndex, startUtf16 }: ReaderPosition) {
+function positionRect(container: HTMLElement, position: ReaderPosition) {
+  const { paragraphIndex, startUtf16 } = position;
   if (paragraphIndex === undefined || paragraphIndex < 0 || !Number.isInteger(paragraphIndex))
     return null;
   const index = frameIndex(container);
   const ordinal = index.byIndex.get(paragraphIndex);
   if (ordinal === undefined) return null;
   const source = index.ordered[ordinal]!;
+  const translation = visibleTranslation(source);
+  if (translation) {
+    const lines = translationRects(translation);
+    return lines[Math.min(translatedLines.get(position) ?? 0, lines.length - 1)] ?? null;
+  }
   if (startUtf16 !== undefined && Number.isInteger(startUtf16) && startUtf16 >= 0) {
     const runs = textRuns(index, source);
     let lo = 0;
@@ -559,8 +788,10 @@ function positionRect(container: HTMLElement, { paragraphIndex, startUtf16 }: Re
 export function placeReaderPosition(
   container: HTMLElement,
   position: ReaderPosition,
-  pagination?: { track: HTMLElement; stride: number },
+  pagination?: { track: HTMLElement; stride: number; origins?: readonly number[] },
 ) {
+  if (!pagination)
+    normalizeCrossAxis(container, container.dataset.mode === "vertical" ? "vertical" : "scroll");
   if (position.atEnd) {
     if (pagination) return Number.MAX_SAFE_INTEGER;
     if (container.dataset.mode === "vertical") container.scrollLeft = -container.scrollWidth;
@@ -571,7 +802,7 @@ export function placeReaderPosition(
   if (pagination) {
     if (!rect) return position.paragraphIndex === undefined ? (position.page ?? 0) : 0;
     const x = rect.left - pagination.track.getBoundingClientRect().left;
-    return Math.floor((x + 1) / pagination.stride);
+    return pageForOffset(pagination.origins, x + 1, pagination.stride);
   }
   const box = container.getBoundingClientRect();
   const ratio = position.viewportRatio;

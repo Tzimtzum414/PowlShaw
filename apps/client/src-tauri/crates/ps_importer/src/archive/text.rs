@@ -7,6 +7,9 @@ pub(crate) fn opening(lines: &[String]) -> Option<String> {
         .iter()
         .map(|s| s.trim())
         .find(|s| s.contains(char::is_alphanumeric))?;
+    if line.contains("[黑幕]") {
+        return None;
+    }
     let line = line.split('\n').next().unwrap_or(line);
     let mut short: String = line.chars().take(24).collect();
     if line.chars().count() > 24 {

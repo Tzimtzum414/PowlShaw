@@ -1,6 +1,5 @@
-//! A chapter is the publication boundary. The archive and its linked documents
-//! are closed before taking any writer lock. A stale WAL snapshot is retried
-//! from the read of the user's locators, never by replaying stale updates.
+//! Extract before taking a writer lock. Publish the whole generation together,
+//! retrying stale WAL snapshots from the read of the user's locators.
 use super::*;
 use serde_json::{Value as V, json};
 use std::{thread, time::Duration};
@@ -29,41 +28,34 @@ pub fn upgrade_epub_prioritized(
     };
     verify(&p.db)?;
     let prepared = prepare(file, false, None)?;
-    let mut order: Vec<_> = prepared.chapters.into_iter().enumerate().collect();
+    ensure!(prepared.semantic_complete, "could not align EPUB semantics");
+    let mut order: Vec<_> = prepared.chapters.iter().enumerate().collect();
     order.sort_by_key(|(index, _)| Some(*index) != first);
-    let mut published = false;
-    let mut skipped = 0;
-    for (index, ch) in order {
-        ensure!(
-            file.metadata()?.modified().ok() == stamp && file.metadata()?.len() == size,
-            "source changed during extraction"
-        );
-        let digest = format!("{:x}", Sha256::digest(&ch.html));
-        let write = || -> Result<bool> {
-            let tx = p.db.unchecked_transaction()?;
-            verify(&tx)?;
-            let Some(spine)=tx.query_row("SELECT id FROM spine_items WHERE book_id=? AND ordinal=? AND href=? AND kind=?",
-                params![book,index,ch.key,if ch.comic{"comic_page"}else{"chapter"}],|r|r.get::<_,String>(0)).optional()? else {return Ok(false);};
+    let write = || -> Result<()> {
+        let tx = p.db.unchecked_transaction()?;
+        verify(&tx)?;
+        let sink = Sink::new(&tx, book)?;
+        prepared.presentation.save(&sink)?;
+        for &(index, ch) in &order {
+            let digest = format!("{:x}", Sha256::digest(&ch.html));
+            let spine=tx.query_row("SELECT id FROM spine_items WHERE book_id=? AND ordinal=? AND href=? AND kind=?",
+                params![book,index,ch.key,if ch.comic{"comic_page"}else{"chapter"}],|r|r.get::<_,String>(0)).context("EPUB spine changed")?;
             let old = ps_db::content::read_chapter_content(&tx, &spine)?;
             let changed = old.paragraphs != ch.lines;
             let edits = if changed {
-                let Some(map) = Reflow::new(&old.paragraphs, &ch) else {
-                    return Ok(false);
-                };
-                let Some(edits) = map.plan(&tx, book, index, &ch.key)? else {
-                    return Ok(false);
-                };
-                edits
+                Reflow::new(&old.paragraphs, ch)
+                    .context("unsafe EPUB reflow")?
+                    .plan(&tx, book, index, &ch.key)?
+                    .context("unmapped EPUB locators")?
             } else {
                 Vec::new()
             };
-            let sink = Sink::new(&tx, book)?;
-            // write_chapter_content compresses before its first UPDATE.
+
             if changed || old.html.as_deref() != Some(&ch.html) {
                 ps_db::content::write_chapter_content(&tx, &spine, &ch.lines, Some(&ch.html))?;
             }
             tx.execute(
-                "UPDATE spine_items SET content_version=2,content_digest=? WHERE id=?",
+                "UPDATE spine_items SET content_version=3,content_digest=? WHERE id=?",
                 params![digest, spine],
             )?;
             for edit in edits {
@@ -72,48 +64,42 @@ pub fn upgrade_epub_prioritized(
             if changed {
                 tx.execute("INSERT OR REPLACE INTO pending_fts_index(book_id,queued_at,next_ordinal) VALUES(?,unixepoch()*1000,0)",[book])?;
             }
-            if !published && !prepared.presentation.matches(&sink)? {
-                // Older chapter sidecars have a different cache key.
-                prepared.presentation.save(&sink)?;
-            }
+            ch.save_title(&tx, &spine, index)?;
             ch.style(&tx, &spine)?;
             ch.bind(&sink, &spine)?;
-            tx.commit()?;
-            Ok(true)
-        };
-        let mut retries = 0;
-        let done = loop {
-            match write() {
-                Err(e)
-                    if retries < 12
-                        && e.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-                            matches!(
-                                e.sqlite_error_code(),
-                                Some(
-                                    rusqlite::ErrorCode::DatabaseBusy
-                                        | rusqlite::ErrorCode::DatabaseLocked
-                                )
-                            )
-                        }) =>
-                {
-                    retries += 1;
-                    thread::sleep(Duration::from_millis(10 * retries));
-                }
-                result => break result?,
-            }
-        };
-        if done {
-            published = true;
-            committed(index);
-        } else {
-            skipped += 1;
         }
-        thread::sleep(Duration::from_millis(4));
+        ensure!(
+            file.metadata()?.modified().ok() == stamp && file.metadata()?.len() == size,
+            "source changed during extraction"
+        );
+        prepared.refresh_notes(&sink)?;
+        tx.commit()?;
+        Ok(())
+    };
+    let mut retries = 0;
+    loop {
+        match write() {
+            Err(e)
+                if retries < 12
+                    && e.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+                        matches!(
+                            e.sqlite_error_code(),
+                            Some(
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            )
+                        )
+                    }) =>
+            {
+                retries += 1;
+                thread::sleep(Duration::from_millis(10 * retries));
+            }
+            result => break result?,
+        }
     }
-    ensure!(
-        skipped == 0,
-        "{skipped} chapters retained their original layout"
-    );
+    for (index, _) in order {
+        committed(index);
+    }
     Ok(())
 }
 
@@ -153,6 +139,7 @@ struct Reflow<'a> {
     before: Vec<usize>,
     after: Vec<usize>,
     images: HashMap<usize, (usize, usize)>,
+    old_to_new_pos: Option<Vec<usize>>,
 }
 fn visible(lines: &[String]) -> impl Iterator<Item = char> + '_ {
     lines
@@ -171,6 +158,49 @@ fn starts(lines: &[String]) -> Vec<usize> {
         })
         .collect()
 }
+/// Align legacy books whose icon-only footnote links were previously normalized to synthetic `※`.
+/// Only skip `※` in `old` when it matches a real non-text note position in `new`, never deleting real prose `※`.
+fn align_legacy_note_icons(old: &[String], new: &[String], ch: &Chapter) -> Option<Vec<usize>> {
+    let old_chars: Vec<char> = visible(old).collect();
+    let new_chars: Vec<char> = visible(new).collect();
+    if old_chars.len() <= new_chars.len() {
+        return None;
+    }
+    let after = starts(new);
+    let mut expected_new_positions = HashSet::new();
+    for note in &ch.notes {
+        if (note.image.is_some() || note.point)
+            && let Some(line) = new.get(note.paragraph)
+            && let Some(cut) = byte(line, note.start)
+        {
+            let pos =
+                after[note.paragraph] + line[..cut].chars().filter(|c| !c.is_whitespace()).count();
+            expected_new_positions.insert(pos);
+        }
+    }
+    if expected_new_positions.is_empty() {
+        return None;
+    }
+    let mut map = Vec::with_capacity(old_chars.len() + 1);
+    let mut j = 0usize;
+    let mut skipped = 0usize;
+    for &c in &old_chars {
+        if j < new_chars.len() && c == new_chars[j] {
+            map.push(j);
+            j += 1;
+        } else if c == '※' && expected_new_positions.contains(&j) {
+            map.push(j);
+            skipped += 1;
+        } else {
+            return None;
+        }
+    }
+    if j != new_chars.len() || skipped == 0 {
+        return None;
+    }
+    map.push(new_chars.len());
+    Some(map)
+}
 fn byte(s: &str, offset: usize) -> Option<usize> {
     let mut units = 0;
     for (i, c) in s.char_indices() {
@@ -187,9 +217,14 @@ fn coord(v: &V, k: &str) -> Option<usize> {
 impl<'a> Reflow<'a> {
     fn new(old: &'a [String], ch: &'a Chapter) -> Option<Self> {
         let new = &ch.lines;
-        if new.is_empty() || !visible(old).eq(visible(new)) {
+        if new.is_empty() {
             return None;
         }
+        let old_to_new_pos = if visible(old).eq(visible(new)) {
+            None
+        } else {
+            Some(align_legacy_note_icons(old, new, ch)?)
+        };
         let before = starts(old);
         let after = starts(new);
         // Legacy all-block imports have one empty paragraph per image occurrence.
@@ -207,6 +242,7 @@ impl<'a> Reflow<'a> {
             before,
             after,
             images,
+            old_to_new_pos,
         })
     }
     fn point(&self, p: usize, offset: usize) -> Option<(usize, usize)> {
@@ -215,14 +251,18 @@ impl<'a> Reflow<'a> {
         if let Some(image) = self.images.get(&p) {
             return Some(*image);
         }
-        let pos = self.before[p] + line[..cut].chars().filter(|c| !c.is_whitespace()).count();
+        let raw_pos = self.before[p] + line[..cut].chars().filter(|c| !c.is_whitespace()).count();
+        let pos = match &self.old_to_new_pos {
+            Some(map) => *map.get(raw_pos)?,
+            None => raw_pos,
+        };
         let end = cut == line.len() && cut > 0;
         let target = self
             .after
             .partition_point(|&n| n <= pos - usize::from(end && pos > 0))
             .saturating_sub(1);
         let text = &self.new[target];
-        if self.before[p] == self.after[target] && line == text {
+        if self.old_to_new_pos.is_none() && self.before[p] == self.after[target] && line == text {
             return Some((target, offset));
         }
         let local = pos - self.after[target];

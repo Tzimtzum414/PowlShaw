@@ -582,7 +582,7 @@ describe("loadHomePageData", () => {
       id: "bulletin-future",
       authorUserId: "user-editor",
       bodyHtml: "<p>尚未到点</p>",
-      publishedAt: "2027-01-01T00:00:00.000Z",
+      publishedAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     const home = await loadHomePageData(client);
     expect(home.bulletins.map((bulletin) => bulletin.bodyHtml)).not.toContain("<p>尚未到点</p>");

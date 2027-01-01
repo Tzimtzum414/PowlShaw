@@ -60,6 +60,15 @@ export function handleNormalizedWheelTurn(
     delete state.axis;
     return false;
   }
+  const elapsed = event.timeStamp - state.lastEvent;
+  if (elapsed >= 220 || elapsed < 0) reset();
+  function passThrough() {
+    // Some platforms only allow cancellation of the first wheel event.
+    // A native tail or a control under the cursor must not rearm the fling.
+    if (!state.locked) return reset();
+    state.lastEvent = event.timeStamp;
+    return false;
+  }
   if (
     event.defaultPrevented ||
     event.cancelable === false ||
@@ -72,40 +81,40 @@ export function handleNormalizedWheelTurn(
     typeof Element === "undefined" ||
     !(event.target instanceof Element)
   ) {
-    return reset();
+    return passThrough();
   }
 
   const frame = event.target.closest(options.allowedFrameSelector);
-  const axis = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? "x" : "y";
+  const dominant = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? "x" : "y";
+  // A diagonal fling can change its dominant component on every sample.
+  // Only a pure orthogonal movement before commitment may restart accumulation.
+  let axis = state.axis ?? dominant;
+  if (!state.locked && (axis === "x" ? event.deltaX : event.deltaY) === 0) axis = dominant;
   const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewportHeight : 1;
   const delta = (axis === "x" ? event.deltaX : event.deltaY) * unit;
   if (
     !frame ||
-    !delta ||
     !Number.isFinite(delta) ||
     event.target.closest(
       'pre, code, table, button, a, input, select, textarea, [role=button], [data-reader-interactive], [contenteditable]:not([contenteditable="false"])',
     ) ||
     nestedScroll(event.target, frame, axis, delta)
   )
-    return reset();
-  if (state.axis !== axis) reset();
+    return passThrough();
+  if (!delta) {
+    if (state.locked) state.lastEvent = event.timeStamp;
+    return false;
+  }
+  if (state.axis !== axis) state.distance = 0;
   state.axis = axis;
-
-  const pauseMs = 220;
   // Discrete wheel ticks can arrive much closer together than the tail
   // of a precision trackpad fling. Never retrigger on a decaying tail.
   const magnitude = Math.abs(delta);
   const tick =
-    event.deltaMode !== 0 || ([100, 120].includes(magnitude) && magnitude === state.magnitude);
-  const renewed =
-    magnitude >= 48 && state.magnitude < 12 && event.timeStamp - state.lastEvent >= 60;
+    (!event.deltaX || !event.deltaY) &&
+    (event.deltaMode !== 0 || ([100, 120].includes(magnitude) && magnitude === state.magnitude));
   state.magnitude = magnitude;
-  if (
-    event.timeStamp - state.lastEvent >= pauseMs ||
-    (state.distance * delta < 0 && (!state.locked || magnitude >= 8)) ||
-    (state.locked && (tick || renewed))
-  ) {
+  if ((state.distance * delta < 0 && (!state.locked || magnitude >= 8)) || (state.locked && tick)) {
     state.distance = 0;
     state.locked = false;
   }

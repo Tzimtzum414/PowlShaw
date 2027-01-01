@@ -123,3 +123,28 @@ fn empty_partition_stays_empty_and_v4_rejects_wrong_identity_or_fts_settings() -
     assert!(Partition::open(root.path(), "acct:test").is_err());
     Ok(())
 }
+
+#[test]
+fn old_v4_adds_semantics_atomically_and_reopens_read_only() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let p = Partition::open(root.path(), "device")?;
+    p.db.execute_batch("DROP TABLE epub_links; DROP TABLE epub_definitions;
+ ALTER TABLE local_books DROP COLUMN semantic_generation;
+ ALTER TABLE local_books DROP COLUMN semantic_version;
+ ALTER TABLE spine_items DROP COLUMN title_meta_json;
+ INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at) VALUES('a','local','a','Title','EPUB',0);
+ INSERT INTO spine_items(id,book_id,ordinal,title,kind,href,fts_rowid) VALUES('s','a',0,'旧标题','chapter','s',1);
+ INSERT INTO marks(id,book_id,kind,note,updated_at) VALUES('m','a','note','keep',0);
+ INSERT INTO bookmarks VALUES('k','a',0,'s','A','excerpt',0);")?;
+    ps_db::content::write_chapter_content(&p.db, "s", &["旧标题之后[黑幕]".into()], None)?;
+    p.navigate("a", 0, 1)?;
+    drop(p);
+    let p = Partition::open(root.path(), "device")?;
+    assert!(p.db.query_row("SELECT semantic_version=0 AND semantic_generation=0 AND (SELECT title='第 1 章' AND title_meta_json IS NULL FROM spine_items)
+ AND (SELECT count(*) FROM epub_links)=0 AND (SELECT count(*) FROM epub_definitions)=0 AND (SELECT count(*) FROM marks)=1 AND (SELECT count(*) FROM bookmarks)=1 AND (SELECT count(*) FROM reading_progress)=1 FROM local_books",[],|r|r.get::<_,bool>(0))?);
+    p.db.execute_batch("BEGIN IMMEDIATE")?;
+    let reader = Partition::open(root.path(), "device")?;
+    assert_eq!(reader.db.total_changes(), 0);
+    p.db.execute_batch("ROLLBACK")?;
+    Ok(())
+}

@@ -3,6 +3,7 @@ import {
   resetTypographyField,
   type TypographyField,
 } from "@powlshaw/contracts";
+import { normalizeTypographyOverride } from "./typography";
 import type { BookTypographyOverride, BookTypographyPatch } from "@/ports/types";
 
 // Clear a mirrored v1 field too, otherwise it would shadow the global value after reset.
@@ -41,6 +42,7 @@ export function applyBookTypographyPatch(
   Object.assign(next, changes);
   if (typographyV2)
     next.typographyV2 = mergeTypographyOverrides(next.typographyV2 ?? { version: 2 }, typographyV2);
+  if (next.typographyV2) next.typographyV2 = normalizeTypographyOverride(next.typographyV2);
   return next;
 }
 

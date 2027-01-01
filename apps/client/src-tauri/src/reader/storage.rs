@@ -257,8 +257,8 @@ fn database(p: &ps_db::Partition, u: &mut Usage) -> Result<()> {
         let bucket = match name.as_str() {
             "fts_map" => &mut u.fts,
             n if n.starts_with("chapter_fts_") => &mut u.fts,
-            "spine_items" | "spine_images" | "spine_image_slots" | "epub_notes"
-            | "publisher_books" | "publisher_fonts" | "publisher_chapters" => {
+            "spine_items" | "spine_images" | "spine_image_slots" | "epub_notes" | "epub_links"
+            | "epub_definitions" | "publisher_books" | "publisher_fonts" | "publisher_chapters" => {
                 if p.scope == "device" {
                     &mut u.text
                 } else {
@@ -461,7 +461,10 @@ pub(crate) fn book_usage(c: &Client, book_id: &str) -> Result<Value> {
     let db = &p.db;
     let bytes = |sql: &str| -> Result<u64> { Ok(db.query_row(sql, [book_id], |r| r.get(0))?) };
     let text = bytes(
-        "SELECT coalesce(sum(coalesce(length(paragraphs_blob),length(CAST(paragraphs_json AS BLOB)),0)+coalesce(length(html_blob),length(CAST(html AS BLOB)),0)),0) FROM spine_items WHERE book_id=?",
+        "SELECT coalesce(sum(coalesce(length(paragraphs_blob),length(CAST(paragraphs_json AS BLOB)),0)+coalesce(length(html_blob),length(CAST(html AS BLOB)),0)+coalesce(length(CAST(title_meta_json AS BLOB)),0)),0)
+        + (SELECT coalesce(sum(length(CAST(body_text || coalesce(body_runs_json,'') || document_key AS BLOB))),0) FROM epub_definitions WHERE book_id=?1)
+        + (SELECT coalesce(sum(length(CAST(label || target_document_key || link_id AS BLOB))),0) FROM epub_links WHERE book_id=?1)
+        FROM spine_items WHERE book_id=?1",
     )?;
     let index = if has_dbstat(db)? {
         bytes(
@@ -560,6 +563,7 @@ pub(crate) fn release_book_cache(
         )?;
     }
     if release {
+        ps_db::clear_epub_semantics(&tx, book_id)?;
         tx.execute("DELETE FROM spine_items WHERE book_id=?", [book_id])?;
         tx.execute(
             "UPDATE local_books SET availability='missing' WHERE id=? AND status!='taken_down'",
@@ -604,6 +608,14 @@ fn release_concluded_book_cache_keeps_bookmarks_marks_and_time() -> Result<()> {
     p.record_session("s", "b", 1000, 59)?;
     c.account = Some(p);
     assert_eq!(book_usage(&c, "b")?["imageBytes"], 4);
+    let before = book_usage(&c, "b")?["textBytes"].as_u64().unwrap();
+    let p = c.account.as_ref().unwrap();
+    p.navigate("b", 0, 2)?;
+    p.db.execute_batch("UPDATE local_books SET semantic_version=1,semantic_generation=1;
+ INSERT INTO epub_definitions(book_id,generation,definition_id,document_key,kind,body_text) VALUES('b',1,'d','a','footnote','body');
+ INSERT INTO epub_links(book_id,generation,link_id,spine_id,chapter_index,paragraph_index,ordinal,channel,kind,definition_id,source_kind,label,target_document_key)
+ VALUES('b',1,'l','a',0,0,0,'annotation','footnote','d','point','1','a');")?;
+    assert!(book_usage(&c, "b")?["textBytes"].as_u64().unwrap() >= before + 8);
     let result = release_book_cache(&mut c, "b", &["coReadingCache".into()])?;
     assert_eq!(result["after"]["textBytes"], 0);
     let p = c.account.as_ref().unwrap();
@@ -611,7 +623,7 @@ fn release_concluded_book_cache_keeps_bookmarks_marks_and_time() -> Result<()> {
     assert!(p.db.query_row(
         "SELECT (SELECT count(*) FROM marks)=2 AND (SELECT count(*) FROM bookmarks)=1
  AND (SELECT credited_seconds FROM reading_sessions)=59 AND NOT EXISTS(SELECT 1 FROM fts_map)
- AND (SELECT status='concluded' AND enrolled=1 FROM local_books)",
+ AND NOT EXISTS(SELECT 1 FROM epub_links) AND NOT EXISTS(SELECT 1 FROM epub_definitions) AND EXISTS(SELECT 1 FROM reading_progress WHERE book_id='b') AND (SELECT status='concluded' AND enrolled=1 AND semantic_version=0 FROM local_books)",
         [],
         |r| r.get::<_, bool>(0)
     )?);

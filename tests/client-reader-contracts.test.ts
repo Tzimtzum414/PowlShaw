@@ -20,7 +20,7 @@ it("reads old preferences, preserving explicit switches and quantizing decimal t
     twoColumnDesktop: false,
     pageTurnMode: "slide",
   });
-  expect(fromV1.font).toMatchObject({ publisherMode: "uniform", family: "wenkai" });
+  expect(fromV1.font).toMatchObject({ publisherMode: "smart", family: "wenkai" });
   expect(fromV1.layout).toMatchObject({ columns: "single", margins: { left: 40, right: 40 } });
   expect(fromV1.navigation.turnMode).toBe("slide");
   expect(fromV1.paragraph.lineHeight).toBe(1.85);

@@ -1,5 +1,7 @@
 import {
   activeBookTypography,
+  normalizePublisherMode,
+  resetTypographyField,
   typographyScales,
   DEFAULT_READER_TYPOGRAPHY_V2,
   mergeReaderTypography,
@@ -15,10 +17,42 @@ import type { BookTypographyOverride, ReaderTypographyPrefs } from "../ports/typ
 type Prefs = ReaderTypographyPrefs;
 export const marginWidths = { compact: 18, standard: 26, wide: 40 };
 
+export function normalizeTypographyOverride(fields: TypographyOverride): TypographyOverride {
+  const mode = fields.font?.publisherMode;
+  return mode === undefined
+    ? fields
+    : {
+        ...fields,
+        font: { ...fields.font, publisherMode: normalizePublisherMode(mode) },
+      };
+}
+
+export function resetReaderTypography(
+  prefs: Prefs,
+  fields: readonly TypographyField[],
+): Partial<Prefs> {
+  const typographyV2 = fields.reduce(resetTypographyField, prefs.typographyV2 ?? { version: 2 });
+  const defaults = DEFAULT_READER_TYPOGRAPHY_V2;
+  // Clear the v1 mirrors as well. Otherwise migration would restore the deleted edits.
+  return {
+    typographyV2,
+    ...(fields.includes("family") && { fontKey: defaults.font.family }),
+    ...(fields.includes("publisherMode") && { usePublisherStyles: false }),
+    ...(fields.includes("size") && { fontSizePx: defaults.font.size }),
+    ...(fields.includes("lineHeight") && { lineHeight: defaults.paragraph.lineHeight }),
+    ...((fields.includes("left") || fields.includes("right")) && { marginPreset: "standard" }),
+    ...(fields.includes("columns") && { twoColumnDesktop: true }),
+    ...(fields.includes("writingDirection") && { writingDirection: "horizontal" }),
+    ...(fields.includes("turnMode") && { pageTurnMode: defaults.navigation.turnMode }),
+  };
+}
+
 export function typographyValue(p: Prefs) {
   const migrated = migrateReaderTypographyV1(p);
-  migrated.font.publisherMode = p.usePublisherStyles ? "preserve" : "smart";
-  return mergeReaderTypography(migrated, p.typographyV2 ?? { version: 2 });
+  return mergeReaderTypography(
+    migrated,
+    normalizeTypographyOverride(p.typographyV2 ?? { version: 2 }),
+  );
 }
 
 const deviceTypographyStorageKey = "ps_v3_device_typography_v1";
@@ -32,7 +66,7 @@ export function loadDeviceTypographyOverride(): TypographyOverride {
     const raw = localStorage.getItem(deviceTypographyStorageKey);
     if (!raw) return { version: 2 };
     const parsed = JSON.parse(raw) as TypographyOverride;
-    return parsed?.version === 2 ? parsed : { version: 2 };
+    return parsed?.version === 2 ? normalizeTypographyOverride(parsed) : { version: 2 };
   } catch {
     return { version: 2 };
   }
@@ -40,7 +74,10 @@ export function loadDeviceTypographyOverride(): TypographyOverride {
 
 export function saveDeviceTypographyOverride(override: TypographyOverride) {
   try {
-    localStorage.setItem(deviceTypographyStorageKey, JSON.stringify(override));
+    localStorage.setItem(
+      deviceTypographyStorageKey,
+      JSON.stringify(normalizeTypographyOverride(override)),
+    );
   } catch {
     /* ignore quota/private errors */
   }
@@ -52,8 +89,7 @@ export function bookFields(b: BookTypographyOverride): TypographyOverride {
   if (b.usePublisherStyles !== undefined)
     legacy.font = {
       ...legacy.font,
-      publisherMode:
-        b.usePublisherStyles || !b.fontFamily || b.fontFamily === "default" ? "preserve" : "body",
+      publisherMode: b.usePublisherStyles ? "preserve" : "smart",
     };
   if (b.fontSizePx !== undefined) legacy.font = { ...legacy.font, size: b.fontSizePx };
   if (b.lineHeight !== undefined) legacy.paragraph = { lineHeight: b.lineHeight };
@@ -65,7 +101,9 @@ export function bookFields(b: BookTypographyOverride): TypographyOverride {
   if (b.spreadColumns)
     legacy.layout = { ...legacy.layout, columns: b.spreadColumns === 2 ? "double" : "single" };
   if (b.pageTurnAnimation) legacy.navigation = { turnMode: b.pageTurnAnimation };
-  return mergeTypographyOverrides(legacy, b.typographyV2 ?? { version: 2 });
+  return normalizeTypographyOverride(
+    mergeTypographyOverrides(legacy, b.typographyV2 ?? { version: 2 }),
+  );
 }
 
 export function projectTypography(
@@ -80,6 +118,7 @@ export function projectTypography(
       layout: { ...v.layout, margins: projectReaderMargins(v, p.typographyV2, book) },
     },
     fontKey: v.font.family,
+    usePublisherStyles: normalizePublisherMode(v.font.publisherMode) === "preserve",
     fontSizePx: v.font.size,
     lineHeight: v.paragraph.lineHeight,
     writingDirection: v.layout.writingDirection === "vertical-rl" ? "vertical-rl" : "horizontal",
@@ -177,7 +216,10 @@ export function delayedSave() {
 
 export function storedTypography(input: Prefs): Prefs {
   // Keep sparse fields for the publisher cascade. Project legacy mirrors only.
-  return { ...resolveTypography(input), typographyV2: input.typographyV2 ?? { version: 2 } };
+  return {
+    ...resolveTypography(input),
+    typographyV2: normalizeTypographyOverride(input.typographyV2 ?? { version: 2 }),
+  };
 }
 export function publisherEdits(global: Prefs, stored?: BookTypographyOverride | null) {
   const active = activeBookTypography(stored ?? null);
@@ -188,7 +230,7 @@ export function publisherEdits(global: Prefs, stored?: BookTypographyOverride | 
     legacy.paragraph = { lineHeight: global.lineHeight };
   if (global.writingDirection === "vertical-rl")
     legacy.layout = { writingDirection: "vertical-rl" };
-  const fields = mergeTypographyOverrides(legacy, edits);
+  const fields = normalizeTypographyOverride(mergeTypographyOverrides(legacy, edits));
   return active ? mergeTypographyOverrides(fields, bookFields(active)) : fields;
 }
 export function quickMargins(

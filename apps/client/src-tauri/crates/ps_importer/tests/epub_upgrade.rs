@@ -145,7 +145,7 @@ fn prioritized_upgrade_yields_writer_and_moves_user_data_atomically() -> Result<
                         |r| r.get::<_, usize>(0)
                     )
                     .unwrap(),
-                0
+                3 // Even the first notification sees the complete generation.
             );
         }
     })?;
@@ -196,7 +196,7 @@ fn linked_and_numbered_references_with_utf16_and_semantic_markup() -> Result<()>
     let mut p = Partition::open(dir.path(), "device")?;
     let path = dir.path().join("notes.epub");
     book(&path,"<div epub:type='epigraph'><p>题记</p></div><div class='pic-note'>图说</div><p>𠮷天下从此定矣。”(2)甲（注3）乙<sup>④</sup>丙(1012—1077)丁[5]戊<sup>6</sup>末〔7〕</p>
-    <p><a href='notes.xhtml#a2'>（1）</a><a href='#p12'>(注8)</a></p><p id='p12'>本地</p>
+    <p><a role='doc-noteref' href='notes.xhtml#a2'>（1）</a><a href='#p12'>(注8)</a></p><p id='p12'>本地</p>
     <ol class='notes' start='6'><li>列表说明</li></ol><aside>④注四</aside><p>（2）注二</p><p>(3)注三</p><p>[5]重复</p><p>[5]歧义</p><p>〔7〕注七</p>")?;
     let id = import(&mut p, &path, Mode::Link)?;
     let ch = ps_db::content::read_chapter_content(&p.db, &format!("{id}-1"))?;
@@ -205,7 +205,7 @@ fn linked_and_numbered_references_with_utf16_and_semantic_markup() -> Result<()>
         html.contains("epigraph") && html.contains("pic-note"),
         "{html}"
     );
-    let mut stmt=p.db.prepare("SELECT label,body_text,paragraph_index,start_utf16,end_utf16 FROM epub_notes ORDER BY paragraph_index,start_utf16")?;
+    let mut stmt=p.db.prepare("SELECT label,body_text,paragraph_index,start_utf16,end_utf16 FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id) ORDER BY paragraph_index,start_utf16")?;
     let mut rows = stmt.query([])?;
     let mut labels = vec![];
     while let Some(row) = rows.next()? {
@@ -232,5 +232,37 @@ fn linked_and_numbered_references_with_utf16_and_semantic_markup() -> Result<()>
         ]
         .map(|(a, b)| (a.into(), b.into()))
     );
+    Ok(())
+}
+
+#[test]
+fn upgrade_replaces_twenty_false_notes_and_rolls_back_failed_publication() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("toc.epub");
+    let mut p = Partition::open(root.path(), "device")?;
+    let mut body = String::from("<h1>目錄</h1>");
+    for i in 1..=20 {
+        body.push_str(&format!(
+            "<p><a epub:type='noteref' href='a.xhtml'>{i}</a></p>"
+        ));
+    }
+    body.push_str("<p><a href='a.xhtml'>第一章</a></p>");
+    book(&path, &body)?;
+    let id = import(&mut p, &path, Mode::Link)?;
+    p.db.execute_batch("DELETE FROM epub_links;
+ UPDATE local_books SET semantic_version=0,semantic_generation=7;
+ UPDATE spine_items SET title='old',title_meta_json=NULL,content_version=2;
+ UPDATE publisher_chapters SET digest='inline2:old';
+ WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20)
+ INSERT INTO epub_notes(spine_id,book_id,chapter_index,paragraph_index,ordinal,label,body_text,start_utf16,end_utf16)
+ SELECT id,book_id,ordinal,i,0,i,'bad',0,1 FROM spine_items,seq WHERE ordinal=1;
+ CREATE TRIGGER fail_publish BEFORE UPDATE OF semantic_generation ON local_books BEGIN SELECT RAISE(ABORT,'test');END;")?;
+    assert!(ps_importer::upgrade_epub(&p, &id, &mut File::open(&path)?).is_err());
+    assert!(p.db.query_row("SELECT count(*)=2 AND (SELECT count(*) FROM epub_notes)=20 FROM spine_items WHERE title='old' AND content_version=2 AND title_meta_json IS NULL",[],|r|r.get::<_,bool>(0))?);
+    p.db.execute_batch("DROP TRIGGER fail_publish;")?;
+    ps_importer::upgrade_epub(&p, &id, &mut File::open(&path)?)?;
+    assert!(p.db.query_row("SELECT semantic_version=1 AND semantic_generation=8 AND NOT EXISTS(SELECT 1 FROM epub_notes) AND NOT EXISTS(SELECT 1 FROM epub_definitions)
+ AND (SELECT count(*) FROM epub_links WHERE channel='navigation' AND generation=8 AND kind='toc')=21
+ AND (SELECT count(*) FROM spine_items s JOIN publisher_chapters c ON c.spine_id=s.id AND c.digest='inline3:'||s.content_digest WHERE content_version=3 AND title=json_extract(title_meta_json,'$.navigationTitle') AND title!='old')=2 FROM local_books",[],|r|r.get::<_,bool>(0))?);
     Ok(())
 }

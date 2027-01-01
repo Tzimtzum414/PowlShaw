@@ -28,6 +28,7 @@ pub(crate) use illustrations::{list_book_images, upgrade_epub};
 mod stats;
 pub(crate) use stats::stats_archive;
 mod publisher;
+mod semantics;
 mod window;
 
 pub fn confined(dir: &Path, rel: &str) -> Result<PathBuf> {
@@ -88,8 +89,15 @@ pub(crate) fn open_archive(
 // The IPC consumer owns the HTML. Do not mirror the whole book into a second
 // ReaderHost session: only the lazily loaded image URLs reference that host.
 pub fn chapter_dto(row: &rusqlite::Row<'_>, html: String, lines: Vec<String>) -> Result<V> {
-    let mut dto = json!({"index": row.get::<_,usize>(0)?, "key":row.get::<_,String>(1)?,
-        "title": row.get::<_,String>(2)?, "wordCount":lines.iter().map(|s|s.chars().count()).sum::<usize>()});
+    let index = row.get::<_, usize>(0)?;
+    let meta = ps_db::read_title(
+        row.get_ref(2)?.as_str()?,
+        index,
+        row.get("title_meta_json")?,
+        &lines,
+    );
+    let mut dto = json!({"index":index, "key":row.get::<_,String>(1)?,
+        "title":meta["navigationTitle"],"titleMetadata":meta,"contentVersion":row.get::<_,u64>("content_version")?, "wordCount":lines.iter().map(|s|s.chars().count()).sum::<usize>()});
     dto["html"] = V::String(html);
     dto["paragraphs"] = V::Array(paragraphs(lines));
     Ok(dto)
@@ -434,16 +442,16 @@ impl Client {
         let p = self.part(book)?;
         // The window owner already prefetches neighbours. Reuse query plans across
         // those loads without retaining chapter text or bypassing access checks.
-        let (reference, format): (String, String) =
+        let snapshot = p.db.unchecked_transaction()?;
+        let (reference, format, version, generation): (String, String,u64,u64) =
             p.db.prepare_cached(
-                "SELECT coalesce(remote_ref,id),format FROM local_books
+                "SELECT coalesce(remote_ref,id),format,semantic_version,semantic_generation FROM local_books
                  WHERE id=? AND availability='ready'",
             )?
-            .query_row([book], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            .query_row([book], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let mut out = Vec::new();
         // Read slots, text and notes from the same WAL snapshot during upgrades.
-        let snapshot = p.db.unchecked_transaction()?;
-        let mut check_upgrade = opening;
+        let mut check_upgrade = opening || version != 1 || generation == 0;
         let mut pages: HashMap<String, Loader> = HashMap::new();
         let mut source = None;
         let mut mobi_binding = None;
@@ -487,7 +495,7 @@ impl Client {
             "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),
                     coalesce(html,ps_inflate(html_blob),''),coalesce(paragraphs_json,ps_inflate(paragraphs_blob),'[]'),kind,href,id,
                     (SELECT relative_path FROM assets a WHERE a.id=spine_items.asset_id
-                      AND a.book_id=spine_items.book_id AND a.kind='illustration' AND a.state='ready'),width,height,content_version
+                      AND a.book_id=spine_items.book_id AND a.kind='illustration' AND a.state='ready'),width,height,content_version,title_meta_json
              FROM spine_items WHERE book_id=?1
              AND ordinal BETWEEN coalesce(?2,0) AND coalesce(?2,9223372036854775807)
              ORDER BY ordinal",
@@ -496,8 +504,9 @@ impl Client {
         while let Some(row) = rows.next()? {
             let index = row.get::<_, usize>(0)?;
             let raw = row.get_ref(3)?.as_str()?;
-            check_upgrade |=
-                row.get::<_, u64>(11)? < 2 || raw.contains("<img") && !raw.contains("psimg:");
+            check_upgrade |= row.get::<_, u64>(11)? < 3
+                || matches!(row.get_ref(12)?, rusqlite::types::ValueRef::Null)
+                || raw.contains("<img") && !raw.contains("psimg:");
             let mut html = if raw.is_empty() {
                 String::new()
             } else {
@@ -650,7 +659,11 @@ impl Client {
         drop(rows);
         drop(st);
 
-        attach_epub_notes(p, book, chapter_index, &mut out)?;
+        if version == 1 && generation > 0 {
+            semantics::attach(p, book, generation, &mut out)?;
+        } else {
+            attach_epub_notes(p, book, chapter_index, &mut out)?;
+        }
         snapshot.commit()?;
         if check_upgrade && p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB")
         {
@@ -822,6 +835,12 @@ fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
             if !loc[k].is_null() {
                 v[k] = loc[k].clone()
             }
+        }
+        if let Some(title) = v["chapterTitle"].as_str().filter(|s| s.contains("[黑幕]")) {
+            v["chapterTitle"] = json!(ps_db::safe_chapter_title(
+                title,
+                v["chapterIndex"].as_u64().unwrap_or_default() as usize
+            ));
         }
         if loc["publicationStatus"] == "unpublished" {
             v["publicationStatus"] = json!("unpublished");

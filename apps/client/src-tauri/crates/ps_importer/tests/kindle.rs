@@ -333,3 +333,15 @@ fn kindle_legacy_encodings_and_drm() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn hidden_opening_is_never_a_kindle_title() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut p = Partition::open(root.path(), "device")?;
+    let path = root.path().join("hidden.mobi");
+    let html = format!("<p>{}[黑幕]保密</p>", "开篇".repeat(30));
+    std::fs::write(&path, uncompressed(&[html.as_bytes()], 65001, false))?;
+    let book = import(&mut p, &path, Mode::Link)?;
+    assert!(p.db.query_row("SELECT title='第 1 章' AND json_extract(title_meta_json,'$.display')='none' AND instr(title_meta_json,'开篇')=0 FROM spine_items WHERE book_id=?",[book],|r|r.get::<_,bool>(0))?);
+    Ok(())
+}

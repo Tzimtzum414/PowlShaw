@@ -185,8 +185,11 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
             "partition mismatch"
         );
         if db.query_row(
-            "SELECT count(*)=3 AND EXISTS(SELECT 1 FROM pragma_table_info('pending_fts_index') WHERE name='next_paragraph')
-             FROM sqlite_schema WHERE name IN ('pending_book_purges','spine_completion_lookup','bookmarks_in_order')",
+            "SELECT count(*)=8
+             AND (SELECT count(*) FROM pragma_table_info('local_books') WHERE name IN ('semantic_generation','semantic_version'))=2
+             AND EXISTS(SELECT 1 FROM pragma_table_info('spine_items') WHERE name='title_meta_json')
+             AND EXISTS(SELECT 1 FROM pragma_table_info('pending_fts_index') WHERE name='next_paragraph')
+             FROM sqlite_schema WHERE name IN ('pending_book_purges','spine_completion_lookup','bookmarks_in_order','epub_links','epub_definitions','epub_links_chapter','epub_links_definition','epub_links_spine')",
             [], |r| r.get::<_,bool>(0),
         )? {
             return verify_fts_config(db);
@@ -271,9 +274,115 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
         }
     }
     migration_v4::migrate(&tx)?;
+    for (table, col, ty) in [
+        ("spine_items", "title_meta_json", "TEXT"),
+        (
+            "local_books",
+            "semantic_version",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "local_books",
+            "semantic_generation",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+            [table, col],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"))?;
+            if col == "title_meta_json" {
+                // Older imports truncated opening text before checking the entire paragraph.
+                // Repair once so TOCs and shelf queries need not inflate chapters on every read.
+                let mut rows=tx.prepare("SELECT id,ordinal,title,paragraphs_json,paragraphs_blob FROM spine_items WHERE title IS NOT NULL AND title<>''")?;
+                let mut rows = rows.query([])?;
+                let mut redact = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let title = row.get_ref(2)?.as_str()?;
+                    let raw = row.get::<_, Option<String>>(3)?.or_else(|| {
+                        row.get_ref(4)
+                            .ok()?
+                            .as_blob()
+                            .ok()
+                            .and_then(|b| content::unpack(b).ok())
+                    });
+                    if title.contains("[黑幕]")
+                        || raw.as_deref().is_some_and(|s| {
+                            s.contains("[黑幕]")
+                                && serde_json::from_str::<Vec<String>>(s)
+                                    .is_ok_and(|lines| hidden_opening(&lines))
+                        })
+                    {
+                        redact.push((row.get::<_, String>(0)?, row.get::<_, usize>(1)?));
+                    }
+                }
+                for (id, i) in redact {
+                    tx.prepare_cached("UPDATE spine_items SET title=? WHERE id=?")?
+                        .execute(params![safe_chapter_title("", i), id])?;
+                }
+            }
+        }
+    }
+    tx.execute_batch(include_str!("semantics.sql"))?;
     verify_fts_config(&tx)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Call in the same transaction as a spine release or D94 purge.
+pub fn clear_epub_semantics(db: &Connection, book: &str) -> Result<()> {
+    db.execute("DELETE FROM epub_links WHERE book_id=?", [book])?;
+    db.execute("DELETE FROM epub_definitions WHERE book_id=?", [book])?;
+    db.execute(
+        "UPDATE local_books SET semantic_version=0 WHERE id=?",
+        [book],
+    )?;
+    Ok(())
+}
+
+pub fn safe_chapter_title(title: &str, index: usize) -> String {
+    if title.contains("[黑幕]") || title.trim().is_empty() {
+        format!("第 {} 章", index.saturating_add(1))
+    } else {
+        title.to_owned()
+    }
+}
+
+pub fn title_metadata(title: &str, index: usize, source: &str) -> serde_json::Value {
+    let safe = safe_chapter_title(title, index);
+    serde_json::json!({"navigationTitle":safe,"source":if safe==title{source}else{"generated"},"display":"none"})
+}
+
+pub fn hidden_opening(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .find(|s| !s.trim().is_empty())
+        .is_some_and(|s| s.contains("[黑幕]"))
+}
+
+pub fn read_title(
+    title: &str,
+    index: usize,
+    raw: Option<String>,
+    lines: &[String],
+) -> serde_json::Value {
+    if hidden_opening(lines) {
+        return title_metadata("", index, "generated");
+    }
+    if let Some(mut meta) = raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        && meta["navigationTitle"].as_str() == Some(title)
+        && !title.trim().is_empty()
+        && !meta.to_string().contains("[黑幕]")
+    {
+        if meta["source"] == "opening" {
+            meta["display"] = serde_json::json!("none");
+            meta.as_object_mut().unwrap().remove("independentTitle");
+        }
+        return meta;
+    }
+    title_metadata(title, index, "legacy")
 }
 
 fn verify_fts_config(db: &Connection) -> Result<()> {
@@ -1060,7 +1169,7 @@ impl Partition {
                 book_id: r.get(0)?,
                 book_title: r.get(1)?,
                 chapter_index: r.get(2)?,
-                chapter_title: r.get(3)?,
+                chapter_title: safe_chapter_title(r.get_ref(3)?.as_str()?, r.get(2)?),
                 paragraph_index,
                 snippet: extract_snippet(body, pos.unwrap_or(0)),
                 match_term: term.into(),
@@ -1093,7 +1202,7 @@ impl Partition {
         let mut hits = Vec::new();
         while let Some(r) = rows.next()? {
             let ordinal: usize = r.get(0)?;
-            let chapter_title: String = r.get(1)?;
+            let chapter_title = safe_chapter_title(r.get_ref(1)?.as_str()?, ordinal);
             let paragraphs = cached_paragraphs(r.get_ref(2)?, Some(&matcher));
             let here = cursor.filter(|c| c.chapter_index == ordinal);
             let len = paragraphs.len();
@@ -1366,6 +1475,7 @@ impl Partition {
             } else {
                 if mode == "release_copy" {
                     ensure!(personal, "invalid account copy release");
+                    clear_epub_semantics(&tx, &id)?;
                     tx.execute("DELETE FROM spine_items WHERE book_id=?", [&id])?;
                     tx.execute(
                         "DELETE FROM assets WHERE book_id=? AND kind='source_book'",
@@ -1733,6 +1843,9 @@ fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
 }
 
 fn extract_snippet(body: &str, match_byte_idx: usize) -> String {
+    if body.contains("[黑幕]") {
+        return "[黑幕]".to_owned();
+    }
     let start_byte = body[..match_byte_idx]
         .char_indices()
         .rev()

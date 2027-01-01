@@ -1,3 +1,10 @@
+/** Range is in document order, while the dock follows the moving handle. */
+export function selectionIsBackward(selection: Selection, range: Range) {
+  return (
+    selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset
+  );
+}
+
 export type Box = Pick<DOMRect, "left" | "right" | "top" | "bottom">;
 
 export function intersect(...boxes: Box[]): Box {

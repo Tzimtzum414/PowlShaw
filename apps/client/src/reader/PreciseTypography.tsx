@@ -113,7 +113,7 @@ const labels: Record<Scale, string> = {
   maxLineWidth: "单栏最大行宽",
 };
 const groups: [string, TypographyField[]][] = [
-  ["字体", ["size", "weight", "family", "publisherMode"]],
+  ["字体", ["size", "weight", "family"]],
   [
     "段落",
     [
@@ -384,13 +384,17 @@ export function PreciseTypography({
             </button>
           </fieldset>
         ))}
-      <button type="button" onClick={() => reset(groups.flatMap(([, fields]) => fields))}>
+      <button
+        type="button"
+        onClick={() => reset([...groups.flatMap(([, fields]) => fields), "publisherMode"])}
+      >
         全部重置
       </button>
     </div>
   );
 }
 
+/** Compatibility helper for preview values only. Resets remove fields via resetReaderTypography. */
 export function defaultFields(fields: TypographyField[]) {
   return fields.reduce<TypographyOverride>(
     (patch, key) => mergeTypographyOverrides(patch, fieldPatch(key, fieldValue(defaults, key))),

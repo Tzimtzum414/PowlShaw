@@ -11,6 +11,7 @@ use serde_json::{Value as V, json};
 use std::collections::HashMap;
 use zip::ZipArchive;
 
+mod boxes;
 type Fields = HashMap<String, String>;
 #[derive(Default)]
 struct Compound {
@@ -18,11 +19,38 @@ struct Compound {
     id: String,
     classes: Vec<String>,
     direct: bool,
+    adjacent: bool,
+    attrs: Vec<(String, String, bool)>,
+    pseudos: Vec<String>,
 }
 impl Compound {
     fn matches(&self, n: Node) -> bool {
         (self.tag.is_empty() || n.tag_name().name().eq_ignore_ascii_case(&self.tag))
             && (self.id.is_empty() || n.attribute("id") == Some(&self.id))
+            && self.attrs.iter().all(|(name, value, token)| {
+                let attr = if name == "epub:type" {
+                    n.attribute(("http://www.idpf.org/2007/ops", "type"))
+                } else {
+                    n.attribute(name.as_str())
+                };
+                attr.is_some_and(|s| {
+                    if *token {
+                        s.split_ascii_whitespace().any(|v| v == value)
+                    } else {
+                        s == value
+                    }
+                })
+            })
+            && self.pseudos.iter().all(|p| {
+                let same = |v: Node| {
+                    v.is_element() && (!p.ends_with("of-type") || v.tag_name() == n.tag_name())
+                };
+                if p.starts_with("first") {
+                    !n.prev_siblings().skip(1).any(same)
+                } else {
+                    !n.next_siblings().skip(1).any(same)
+                }
+            })
             && self.classes.iter().all(|c| {
                 n.attribute("class")
                     .unwrap_or_default()
@@ -40,7 +68,17 @@ impl Selector {
         let mut parts = Vec::new();
         let mut score = 0;
         let mut direct = false;
-        for word in s.replace('>', " > ").split_ascii_whitespace() {
+        let mut adjacent = false;
+        let normalized = s
+            .replace("epub\\:type", "epub:type")
+            .replace("epub|type", "epub:type")
+            .replace('>', " > ")
+            .replace('+', " + ");
+        for word in normalized.split_ascii_whitespace() {
+            if word == "+" {
+                adjacent = true;
+                continue;
+            }
             if word == ">" {
                 direct = true;
                 continue;
@@ -50,19 +88,38 @@ impl Selector {
             }
             let mut part = Compound {
                 direct,
+                adjacent,
                 ..Default::default()
             };
             direct = false;
+            adjacent = false;
             let mut rest = word;
             while !rest.is_empty() {
-                if rest == "*" {
-                    break;
+                if let Some(tail) = rest.strip_prefix('*') {
+                    rest = tail;
+                    continue;
+                }
+                if let Some(attr) = rest.strip_prefix('[') {
+                    let (expr, tail) = attr.split_once(']')?;
+                    let (name, val) = expr.split_once('=')?;
+                    let token = name.ends_with('~');
+                    let key = name.trim_end_matches('~');
+                    if key != "epub:type"
+                        && !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    {
+                        return None;
+                    }
+                    part.attrs
+                        .push((key.into(), val.trim_matches(['\'', '"']).into(), token));
+                    score += 100;
+                    rest = tail;
+                    continue;
                 }
                 let prefix = rest.as_bytes()[0];
-                if matches!(prefix, b'.' | b'#') {
+                if matches!(prefix, b'.' | b'#' | b':') {
                     rest = &rest[1..]
                 }
-                let end = rest.find(['.', '#']).unwrap_or(rest.len());
+                let end = rest.find(['.', '#', '[', ':']).unwrap_or(rest.len());
                 let name = &rest[..end];
                 if name.is_empty()
                     || !name
@@ -72,6 +129,16 @@ impl Selector {
                     return None;
                 }
                 match prefix {
+                    b':' => {
+                        if !matches!(
+                            name,
+                            "first-child" | "last-child" | "first-of-type" | "last-of-type"
+                        ) {
+                            return None;
+                        }
+                        score += 100;
+                        part.pseudos.push(name.into())
+                    }
                     b'#' => {
                         score += 10000;
                         part.id = name.into()
@@ -89,7 +156,7 @@ impl Selector {
             }
             parts.push(part);
         }
-        (!parts.is_empty() && !direct).then_some(Self(parts, score))
+        (!parts.is_empty() && !direct && !adjacent).then_some(Self(parts, score))
     }
     fn matches(&self, mut node: Node) -> bool {
         let mut parts = self.0.iter().rev();
@@ -98,6 +165,14 @@ impl Selector {
             return false;
         }
         for part in parts {
+            if next.adjacent {
+                let Some(prev) = node.prev_sibling_element().filter(|n| part.matches(*n)) else {
+                    return false;
+                };
+                node = prev;
+                next = part;
+                continue;
+            }
             let Some(parent) = node
                 .ancestors()
                 .skip(1)
@@ -141,6 +216,40 @@ fn declarations(p: &mut Parser, face: bool) -> Fields {
                     | "text-emphasis"
                     | "-webkit-text-emphasis"
                     | "margin"
+                    | "word-spacing"
+                    | "text-decoration"
+                    | "vertical-align"
+                    | "text-orientation"
+                    | "list-style-type"
+                    | "break-before"
+                    | "break-after"
+                    | "break-inside"
+                    | "page-break-before"
+                    | "page-break-after"
+                    | "page-break-inside"
+                    | "padding"
+                    | "padding-top"
+                    | "padding-bottom"
+                    | "padding-left"
+                    | "padding-right"
+                    | "margin-left"
+                    | "margin-right"
+                    | "border"
+                    | "border-top"
+                    | "border-left"
+                    | "border-bottom"
+                    | "border-right"
+                    | "border-radius"
+                    | "border-style"
+                    | "border-width"
+                    | "border-left-width"
+                    | "border-right-width"
+                    | "border-top-width"
+                    | "border-bottom-width"
+                    | "border-left-style"
+                    | "border-right-style"
+                    | "border-top-style"
+                    | "border-bottom-style"
                     | "margin-top"
                     | "margin-bottom"
                     | "position"
@@ -198,7 +307,17 @@ fn declarations(p: &mut Parser, face: bool) -> Fields {
                     Token::Ident(s) | Token::QuotedString(s) => s.to_ascii_lowercase().to_string(),
                     Token::Comma if name == "font-family" => ",".into(),
                     Token::Number { value, .. } => value.to_string(),
-                    Token::Percentage { unit_value, .. } => format!("{unit_value}em"),
+                    Token::Percentage { unit_value, .. } => {
+                        format!("{:.4}%", f64::from(*unit_value) * 100.)
+                    }
+                    Token::Hash(_) | Token::IDHash(_) if name.starts_with("border") => continue,
+                    Token::Function(_) if name.starts_with("border") => {
+                        v.parse_nested_block(|p| {
+                            while p.next().is_ok() {}
+                            Ok(())
+                        })?;
+                        continue;
+                    }
                     Token::Dimension { value, unit, .. } => {
                         format!("{value}{}", unit.to_ascii_lowercase())
                     }
@@ -213,7 +332,7 @@ fn declarations(p: &mut Parser, face: bool) -> Fields {
                 }
             }
             if !value.is_empty() {
-                fields.insert(name, value);
+                boxes::expand(&mut fields, name, value);
             }
             Ok(())
         });
@@ -358,9 +477,50 @@ impl Sheet {
         // Dimensions are stored only on the owning box. Inherit text, never geometry.
         let inherited = style.as_object_mut()?;
         inherited.remove("_box");
-        inherited.remove("blockSpacing");
+        inherited.retain(|k, _| {
+            !["margin", "padding", "border", "break"]
+                .iter()
+                .any(|v| k.starts_with(v))
+                && k != "blockSpacing"
+        });
         if let Some(role) = role(node) {
             style["semanticRole"] = json!(role);
+            if role == "heading"
+                && let Some(level) = heading_level(node)
+            {
+                style["headingLevel"] = json!(level);
+            }
+            if role == "list_item" {
+                style["listDepth"] = json!(
+                    node.ancestors()
+                        .filter(|a| matches!(a.tag_name().name(), "ol" | "ul"))
+                        .count()
+                        .saturating_sub(1)
+                        .min(8)
+                );
+                if let Some(ordinal) = list_ordinal(node) {
+                    style["listOrdinal"] = json!(ordinal);
+                }
+            }
+            if matches!(node.tag_name().name(), "td" | "th") {
+                style["tableHeader"] = json!(node.has_tag_name("th"));
+                style["tableCol"] = json!(
+                    node.prev_siblings()
+                        .skip(1)
+                        .filter(|n| matches!(n.tag_name().name(), "th" | "td"))
+                        .take(128)
+                        .count()
+                );
+                if let Some(row) = node.ancestors().find(|n| n.has_tag_name("tr")) {
+                    style["tableRow"] = json!(
+                        row.prev_siblings()
+                            .skip(1)
+                            .filter(|n| n.has_tag_name("tr"))
+                            .take(10000)
+                            .count()
+                    );
+                }
+            }
             if role == "verse" || role == "code" {
                 style["whiteSpace"] = json!("pre-wrap")
             }
@@ -376,7 +536,11 @@ impl Sheet {
         }
         for (name, key, allowed) in [
             ("font-style", "fontStyle", "normal italic"),
-            ("text-align", "textAlign", "left right center justify"),
+            (
+                "text-align",
+                "textAlign",
+                "left right center justify start end",
+            ),
             (
                 "-webkit-writing-mode",
                 "writingMode",
@@ -388,7 +552,27 @@ impl Sheet {
                 "writingMode",
                 "horizontal-tb vertical-rl",
             ),
-            ("white-space", "whiteSpace", "normal pre-wrap pre-line"),
+            ("white-space", "whiteSpace", "normal pre-wrap pre-line pre"),
+            (
+                "text-decoration",
+                "textDecoration",
+                "none underline line-through",
+            ),
+            (
+                "vertical-align",
+                "verticalAlign",
+                "baseline super sub middle top bottom",
+            ),
+            (
+                "text-orientation",
+                "textOrientation",
+                "mixed upright sideways",
+            ),
+            (
+                "list-style-type",
+                "listStyleType",
+                "none disc circle square decimal lower-alpha upper-alpha lower-roman upper-roman cjk-ideographic",
+            ),
             ("ruby-position", "ruby", "over under"),
         ] {
             if let Some(v) = get(name).filter(|v| allowed.split(' ').any(|s| s == *v)) {
@@ -405,33 +589,7 @@ impl Sheet {
         {
             style["emphasis"] = json!(v)
         }
-        for (name, key, min, max) in [
-            ("font-size", "relativeFontSize", 0.5, 3.),
-            ("line-height", "relativeLineHeight", 1., 3.),
-            ("letter-spacing", "letterSpacing", -0.05, 0.3),
-            ("text-indent", "textIndent", -4., 4.),
-        ] {
-            if let Some(raw) = get(name)
-                && let Some(mut n) = length(raw)
-            {
-                if key == "relativeFontSize" && raw.ends_with("em") && !raw.ends_with("rem") {
-                    n *= parent[key].as_f64().unwrap_or(1.)
-                }
-                style[key] = json!(n.clamp(min, max))
-            }
-        }
-        let margin = get("margin")
-            .map(|s| s.split_whitespace().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let before = get("margin-top")
-            .or_else(|| margin.first().copied())
-            .and_then(length);
-        let after = get("margin-bottom")
-            .or_else(|| margin.get(2).or_else(|| margin.first()).copied())
-            .and_then(length);
-        if before.is_some() || after.is_some() {
-            style["blockSpacing"] = json!({"before":before.unwrap_or(0.).clamp(0.,4.),"after":after.unwrap_or(0.).clamp(0.,4.)});
-        }
+        boxes::apply(&fields, parent, &mut style);
         if let Some(family) =
             get("font-family").or_else(|| node.attribute("face").filter(|f| f.len() <= 512))
         {
@@ -495,7 +653,9 @@ fn fallback(name: &str) -> &'static str {
     for family in name.to_lowercase().split(',') {
         for (kind, words) in [
             ("monospace", "mono courier console"),
-            ("cursive", "cursive script kai 楷 仿宋 fangsong"),
+            ("fangsong", "仿宋 fangsong fang-song"),
+            ("kaiti", "kai 楷"),
+            ("cursive", "cursive script"),
             ("sans-serif", "sans 黑 gothic arial hei 雅黑"),
             ("serif", "serif 明 宋 song mincho times"),
         ] {
@@ -506,29 +666,94 @@ fn fallback(name: &str) -> &'static str {
     }
     "serif"
 }
-fn role(n: Node) -> Option<&'static str> {
-    for word in n
-        .attributes()
-        .filter(|a| matches!(a.name(), "type" | "class" | "role"))
-        .flat_map(|a| a.value().split_whitespace())
-        .chain([n.tag_name().name()])
+pub(super) fn heading_level(n: Node) -> Option<u8> {
+    n.tag_name()
+        .name()
+        .strip_prefix('h')?
+        .parse()
+        .ok()
+        .filter(|v| (1..=6).contains(v))
+}
+pub(super) fn list_ordinal(n: Node) -> Option<usize> {
+    let list = n.parent_element().filter(|n| n.has_tag_name("ol"))?;
+    for (delta, item) in n
+        .prev_siblings()
+        .filter(|n| n.has_tag_name("li"))
+        .take(10001)
+        .enumerate()
     {
-        match word.to_lowercase().as_str() {
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "heading" | "title" => {
-                return Some("heading");
-            }
-            "blockquote" | "quote" | "q" => return Some("quote"),
-            "poem" | "poetry" | "verse" | "stanza" => return Some("verse"),
-            "letter" | "correspondence" | "epistle" => return Some("letter"),
-            "epigraph" | "dedication" => return Some("epigraph"),
-            "monologue" | "soliloquy" => return Some("monologue"),
-            "code" | "pre" => return Some("code"),
-            "table" => return Some("table"),
-            "sup" => return Some("sup"),
-            "sub" => return Some("sub"),
-            "ruby" => return Some("ruby"),
-            _ => {}
+        if let Some(v) = item
+            .attribute("value")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            return Some(v.saturating_add(delta).min(10000));
         }
     }
-    None
+    let start = list
+        .attribute("start")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1);
+    Some(
+        start
+            .saturating_add(
+                n.prev_siblings()
+                    .skip(1)
+                    .filter(|v| v.has_tag_name("li"))
+                    .take(10000)
+                    .count(),
+            )
+            .min(10000),
+    )
+}
+pub(super) fn role(n: Node) -> Option<&'static str> {
+    match n.tag_name().name() {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => return Some("heading"),
+        "blockquote" => return Some("quote"),
+        "pre" | "code" => return Some("code"),
+        "li" => return Some("list_item"),
+        "table" | "td" | "th" => return Some("table"),
+        "figcaption" | "caption" => return Some("caption"),
+        "hr" => return Some("separator"),
+        "ruby" | "rb" => return Some("ruby"),
+        "sup" => return Some("sup"),
+        "sub" => return Some("sub"),
+        "p" | "div" | "section" | "article" | "body" | "address" | "aside" | "nav" | "header"
+        | "footer" | "main" | "figure" | "ol" | "ul" => {}
+        _ => return None,
+    }
+    [
+        n.attribute(("http://www.idpf.org/2007/ops", "type")),
+        n.attribute("role"),
+        n.attribute("class"),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(str::split_whitespace)
+    .find_map(|s| {
+        Some(match s.to_ascii_lowercase().trim_start_matches("doc-") {
+            "heading" | "title" => "heading",
+            "subtitle" => "subtitle",
+            "blockquote" | "quote" => "quote",
+            "poem" | "verse" | "poetry" => "verse",
+            "stanza" => "stanza",
+            "letter" | "correspondence" | "epistle" => "letter",
+            "epigraph" => "epigraph",
+            "dedication" => "dedication",
+            "attribution" => "attribution",
+            "byline" => "byline",
+            "signature" | "signed" => "signature",
+            "date" | "dateline" => "date",
+            "salutation" => "salutation",
+            "closing" => "closing",
+            "monologue" | "soliloquy" => "monologue",
+            "caption" | "pic-note" => "caption",
+            "copyright" | "copyright-page" => "copyright",
+            "titlepage" | "title-page" | "title_page" => "title_page",
+            "toc" | "contents" | "mulu" | "page-list" | "landmarks" => "toc",
+            "footnote" | "footnotes" | "endnote" | "endnotes" | "notes" => "footnote",
+            "separator" => "separator",
+            "code" => "code",
+            _ => return None,
+        })
+    })
 }

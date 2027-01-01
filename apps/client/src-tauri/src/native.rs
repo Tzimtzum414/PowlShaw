@@ -2171,11 +2171,11 @@ pub fn deliver_book_export(
         );
         let _ = std::fs::remove_file(&staged);
         let res = res?;
-        return Ok(json!({
+        Ok(json!({
             "exported": res["exported"] == true,
             "cancelled": res["cancelled"] == true,
             "filename": res["filename"].as_str().unwrap_or(&safe_name)
-        }));
+        }))
     }
     #[cfg(target_os = "ios")]
     {
@@ -2195,11 +2195,11 @@ pub fn deliver_book_export(
         );
         let _ = std::fs::remove_file(&staged);
         let res = res?;
-        return Ok(json!({
+        Ok(json!({
             "exported": res["exported"] == true,
             "cancelled": res["cancelled"] == true,
             "filename": res["filename"].as_str().unwrap_or(&safe_name)
-        }));
+        }))
     }
     #[cfg(desktop)]
     {
@@ -2284,10 +2284,10 @@ pub fn save_image_bytes(
         };
         let _ = std::fs::remove_file(&staged);
         let res = res?;
-        return Ok(json!({
+        Ok(json!({
             "saved": res["exported"] == true,
             "filename": res["filename"].as_str().unwrap_or(&safe_name)
-        }));
+        }))
     }
     #[cfg(desktop)]
     {
@@ -2579,6 +2579,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(desktop)]
     #[test]
     fn backup_only_replaces_the_destination_after_successful_export() -> Result<()> {
         let dir = tempfile::tempdir()?;

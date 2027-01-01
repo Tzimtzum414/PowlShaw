@@ -10,13 +10,15 @@ import {
   type SetStateAction,
 } from "react";
 import {
-  offsetInParagraph,
+  readSourceRange,
+  skipSource,
   originalMark,
   readerSpansRevealed,
   selectionText,
   verifiedSpans,
   type PaintedMark,
 } from "./mark-ranges";
+import { selectionIsBackward } from "./selectionGeometry";
 import { isGraphemeRange, excerptAnnotation, safeExcerptText } from "@powlshaw/reader-core";
 import type { ReaderChapter, ReaderHighlightMark, MarkSpan, ReaderParagraph } from "@/ports/types";
 import type { ShareRequest } from "./readerShare";
@@ -113,7 +115,8 @@ export function useReaderSelectionMenu(
         selection.focusNode?.parentElement?.closest(editable)
       )
         return false;
-      const source = selection.anchorNode?.parentElement?.closest(prose);
+      const anchor = selection.anchorNode;
+      const source = (anchor instanceof Element ? anchor : anchor?.parentElement)?.closest(prose);
       return !!source && reader.contains(source) && source.contains(selection.focusNode);
     };
     const release = (force = false) => {
@@ -501,93 +504,6 @@ export function selectMark(
   };
 }
 
-function sourceForBoundary(root: HTMLElement, node: Node) {
-  const element = node instanceof Element ? node : node.parentElement;
-  if (element?.closest(".inline-note-trigger, .inline-note-popover, .reader-inline-bubble"))
-    return null;
-  const direct = element?.closest<HTMLElement>("[data-para-index]");
-  if (direct && root.contains(direct)) return direct;
-  const paragraph = element?.closest<HTMLElement>(".reader-paragraph");
-  if (!paragraph || (element !== paragraph && element?.tagName !== "P")) return null;
-  const fallback = paragraph?.querySelector<HTMLElement>("[data-para-index]");
-  return fallback && root.contains(fallback) ? fallback : null;
-}
-
-// Walk only the selected paragraph siblings, even for a reverse drag in a long chapter.
-function selectedSources(root: HTMLElement, range: Range) {
-  const first = sourceForBoundary(root, range.startContainer);
-  const last = sourceForBoundary(root, range.endContainer);
-  if (!first || !last) return null;
-  if (first === last) return [first];
-  const sources = [first];
-  const block = first.closest(".reader-paragraph") ?? first;
-  const end = last.closest(".reader-paragraph") ?? last;
-  if (block === end || block.parentElement !== end.parentElement) return null;
-  for (let next = block.nextElementSibling; next; next = next.nextElementSibling) {
-    if (next.matches(".publisher-flow")) return null;
-    const source = next.matches("[data-para-index]")
-      ? next
-      : next.querySelector("[data-para-index]");
-    if (source instanceof HTMLElement) sources.push(source);
-    if (next === end) return source === last ? sources : null;
-  }
-  return null;
-}
-
-// A Range is already ordered, including backward selections. Element offsets
-// are gaps between children, so the first excluded child is our stop sentinel.
-function excerptSources(root: HTMLElement, range: Range) {
-  const touched = new Set<HTMLElement>();
-  let title = false;
-  const inspect = (element: Element) => {
-    if (!element.matches("[data-para-index], .reader-chapter-title")) return;
-    if (!range.intersectsNode(element)) return;
-    if (element.matches(".reader-chapter-title")) title = true;
-    if (element instanceof HTMLElement && element.hasAttribute("data-para-index"))
-      touched.add(element);
-  };
-  // Non-DOM range adapters expose a pre-scoped fragment with selectors only.
-  if (!range.commonAncestorContainer && !root.childNodes) {
-    const fragment: ParentNode = root;
-    for (const source of fragment.querySelectorAll<HTMLElement>("[data-para-index]"))
-      if (range.intersectsNode(source)) touched.add(source);
-    title =
-      !touched.size &&
-      Array.from(fragment.querySelectorAll(".reader-chapter-title")).some((node) =>
-        range.intersectsNode(node),
-      );
-  } else {
-    const after = (node: Node): Node | null => {
-      for (
-        let current: Node | null = node;
-        current && current !== root;
-        current = current.parentNode
-      ) {
-        if (current.nextSibling) return current.nextSibling;
-      }
-      return null;
-    };
-    const { startContainer: start, startOffset, endContainer: end, endOffset } = range;
-    const enclosing: Element[] = [];
-    for (
-      let parent = start instanceof Element ? start : start.parentElement;
-      parent && parent !== root;
-      parent = parent.parentElement
-    ) {
-      enclosing.push(parent);
-    }
-    enclosing.reverse().forEach(inspect);
-    const stop = end.childNodes[endOffset] ?? after(end);
-    let node: Node | null = start.childNodes[startOffset] ?? after(start);
-    while (node && node !== stop) {
-      if (node instanceof Element) inspect(node);
-      node = node.firstChild ?? after(node);
-    }
-    if (node !== stop) return null;
-  }
-  return title || touched.size ? [...touched] : null;
-}
-
 type IndexedMark = { mark: PaintedMark; order: number };
 const markBuckets = new WeakMap<readonly PaintedMark[], Map<number, IndexedMark[]>>();
 
@@ -613,57 +529,28 @@ function overlappingSelection(marks: readonly PaintedMark[], spans: readonly Mar
   return [...new Set(hits.map(({ mark }) => originalMark(mark)))];
 }
 
-function visibleSourceIndex(source: HTMLElement) {
-  const raw = source.dataset.paraIndex;
-  const index = Number(raw);
-  if (!raw?.trim() || !Number.isSafeInteger(index) || index < 0) return null;
-  return source.closest?.('[data-revealed="false"]') ? null : index;
-}
-
-function collapsedBoundary(container: Node, offset: number) {
-  const point = document.createRange();
-  try {
-    point.setStart(container, offset);
-    point.collapse(true);
-    return point;
-  } catch {
+// Non-DOM adapters supply a pre-scoped fragment without boundary points.
+function fragmentExcerpt(root: HTMLElement, range: Range, selection: Selection) {
+  const spans: MarkSpan[] = [];
+  for (const source of root.querySelectorAll<HTMLElement>("[data-para-index]")) {
+    if (!range.intersectsNode(source) || source.closest?.(skipSource)) continue;
+    const paragraphIndex = Number(source.dataset.paraIndex);
+    if (
+      !Number.isSafeInteger(paragraphIndex) ||
+      paragraphIndex < 0 ||
+      source.closest?.('[data-revealed="false"]')
+    )
+      return null;
+    spans.push({ paragraphIndex, startUtf16: 0, endUtf16: 0 });
+  }
+  if (
+    !spans.length &&
+    !Array.from(root.querySelectorAll(".reader-chapter-title")).some((node) =>
+      range.intersectsNode(node),
+    )
+  )
     return null;
-  }
-}
-
-function compareBoundaryPoints(left: Range, right: Range) {
-  return left.compareBoundaryPoints(Range.START_TO_START, right);
-}
-
-function clampRangeToSource(range: Range, source: HTMLElement) {
-  const sourceRange = document.createRange();
-  sourceRange.selectNodeContents(source);
-  const sourceStart = sourceRange.cloneRange();
-  sourceStart.collapse(true);
-  const sourceEnd = sourceRange.cloneRange();
-  sourceEnd.collapse(false);
-  const startPoint = collapsedBoundary(range.startContainer, range.startOffset);
-  const endPoint = collapsedBoundary(range.endContainer, range.endOffset);
-  if (!startPoint || !endPoint) return null;
-  if (compareBoundaryPoints(startPoint, sourceEnd) > 0) return null;
-  if (compareBoundaryPoints(endPoint, sourceStart) < 0) return null;
-  const normalized = range.cloneRange();
-  if (compareBoundaryPoints(startPoint, sourceStart) < 0) normalized.setStart(source, 0);
-  if (compareBoundaryPoints(endPoint, sourceEnd) > 0) {
-    normalized.setEnd(source, source.childNodes.length);
-  }
-  return normalized;
-}
-
-function sourceTextOffset(source: HTMLElement, container: Node, offset: number) {
-  const prefix = document.createRange();
-  prefix.selectNodeContents(source);
-  try {
-    prefix.setEnd(container, offset);
-    return Math.max(0, Math.min(source.textContent?.length ?? 0, prefix.toString().length));
-  } catch {
-    return null;
-  }
+  return { spans, title: selection.toString().trim(), excerptOnly: true };
 }
 
 // Native copy can span several source nodes, including EPUB references imported
@@ -673,26 +560,16 @@ export function nativeClipboardText(root: HTMLElement, chapter: ReaderChapter) {
   if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
   if (!root.contains(range.commonAncestorContainer)) return null;
-  const sources = selectedSources(root, range);
-  if (!sources) return null;
+  const lines = paragraphIndexFor(chapter);
+  const sourceRange = readSourceRange(root, range, lines);
+  if (!sourceRange || sourceRange.title) return null;
   const parts: string[] = [];
-  let changed = false;
+  let changed = range.cloneContents().querySelector(skipSource) !== null;
   let joinNext = false;
-  for (const source of sources) {
-    const paragraphIndex = visibleSourceIndex(source);
-    if (paragraphIndex === null || !readerSpansRevealed(root, chapter, { paragraphIndex }))
-      return null;
-    const part = clampRangeToSource(range, source);
-    if (!part) return null;
-    const startUtf16 = sourceTextOffset(source, part.startContainer, part.startOffset);
-    if (startUtf16 === null) return null;
-    const exact = part.toString();
-    const clean = selectionClipboardText(chapter, {
-      paragraphIndex,
-      startUtf16,
-      endUtf16: startUtf16 + exact.length,
-      exact,
-    });
+  for (const span of sourceRange.spans) {
+    if (!readerSpansRevealed(root, chapter, span)) return null;
+    const exact = lines.get(span.paragraphIndex)!.text.slice(span.startUtf16, span.endUtf16);
+    const clean = selectionClipboardText(chapter, { ...span, exact });
     if (clean !== exact) changed = true;
     if (clean) {
       if (parts.length && !joinNext) parts.push("\n");
@@ -716,9 +593,18 @@ export function readSelection(
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const range = selection.getRangeAt(0);
   if (!root.contains(range.commonAncestorContainer)) return null;
-  const nativeText = selection.toString().trim();
-  const backward =
-    selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+  const paragraphs = paragraphIndexFor(chapter);
+  const source = range.commonAncestorContainer
+    ? readSourceRange(root, range, paragraphs)
+    : fragmentExcerpt(root, range, selection);
+  if (!source) return null;
+  const { spans: ranges, title, excerptOnly } = source;
+  const first = ranges[0] ?? { paragraphIndex: -1, startUtf16: 0, endUtf16: 0 };
+  if (!readerSpansRevealed(root, chapter, { ...first, spans: ranges })) return null;
+  const selected = selectionText(paragraphs, ranges);
+  const nativeText = [title, selected?.exact].filter(Boolean).join("\n");
+  if (!nativeText) return null;
+  const backward = selectionIsBackward(selection, range);
   const anchorFor = (spans: readonly MarkSpan[]) => {
     // Pointer-up and selectionchange can report the same mutable native range.
     const location = JSON.stringify([chapter.key, spans, nativeText]);
@@ -729,55 +615,20 @@ export function readSelection(
     }
     return { sessionId: session.id, dockAnchor: { range: range.cloneRange(), backward } };
   };
-  const sources = selectedSources(root, range);
-  // Offset-free selections can cross a synthetic heading, publisher containers
-  // or a footnote. Keep all touched paragraph IDs for live spoiler checks.
-  const fallback = (): PendingSelectionState | null => {
-    if (!nativeText) return null;
-    const touched = excerptSources(root, range);
-    if (!touched) return null;
-    const spans: MarkSpan[] = [];
-    for (const node of touched) {
-      const paragraphIndex = visibleSourceIndex(node);
-      if (paragraphIndex === null) return null;
-      spans.push({ paragraphIndex, startUtf16: 0, endUtf16: 0 });
-    }
-    const first = spans[0] ?? { paragraphIndex: -1, startUtf16: 0, endUtf16: 0 };
-    if (!readerSpansRevealed(root, chapter, { ...first, spans })) return null;
+  if (excerptOnly) {
     return {
       ...first,
-      spans,
+      spans: ranges,
       exact: nativeText,
       excerptOnly: true,
       prefix: "",
       suffix: "",
-      ...anchorFor(spans),
+      ...anchorFor(ranges),
       activeMark: null,
       overlappingMarks: [],
     };
-  };
-  if (!sources) return fallback();
-  const paragraphs = paragraphIndexFor(chapter);
-  const ranges: MarkSpan[] = [];
-  for (const source of sources) {
-    const paragraphIndex = visibleSourceIndex(source);
-    if (paragraphIndex === null) return null;
-    const part = clampRangeToSource(range, source);
-    if (!part) return fallback();
-    const startUtf16 = offsetInParagraph(source, part.startContainer, part.startOffset);
-    const endUtf16 = offsetInParagraph(source, part.endContainer, part.endOffset);
-    if (startUtf16 === null || endUtf16 === null) return fallback();
-    ranges.push({ paragraphIndex, startUtf16, endUtf16 });
   }
-  if (
-    !readerSpansRevealed(root, chapter, {
-      paragraphIndex: ranges[0]!.paragraphIndex,
-      spans: ranges,
-    })
-  )
-    return null;
-  const selected = selectionText(paragraphs, ranges);
-  if (!selected) return fallback();
+  if (!selected) return null;
   const spans = selected.spans ?? [selected];
   const overlappingMarks = overlappingSelection(marks, spans);
   const activeMark =
@@ -791,7 +642,6 @@ export function readSelection(
   return {
     ...anchorFor(ranges),
     ...selected,
-    ...(nativeText && nativeText !== selected.exact && { excerptText: nativeText }),
     activeMark,
     overlappingMarks,
   };

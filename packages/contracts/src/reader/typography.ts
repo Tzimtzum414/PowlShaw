@@ -135,10 +135,12 @@ export const DEFAULT_READER_TYPOGRAPHY_V2: ReaderTypographyV2 = {
   navigation: { turnMode: "slide", motionSpeed: "standard" },
 };
 
+export type EffectivePublisherMode = "preserve" | "smart" | "uniform";
+
 /** Normalize legacy `body` mode to `smart` when rendering or presenting modes. */
 export function normalizePublisherMode(
   mode: ReaderTypographyV2["font"]["publisherMode"] | undefined,
-): "preserve" | "smart" | "uniform" {
+): EffectivePublisherMode {
   if (mode === "preserve" || mode === "uniform") return mode;
   return "smart";
 }
@@ -312,7 +314,7 @@ export function migrateReaderTypographyV1(old: ReaderTypographyV1): ReaderTypogr
   if (family.success) value.font.family = family.data;
   if (old.fontSizePx !== undefined) value.font.size = old.fontSizePx;
   if (old.usePublisherStyles !== undefined)
-    value.font.publisherMode = old.usePublisherStyles ? "preserve" : "uniform";
+    value.font.publisherMode = old.usePublisherStyles ? "preserve" : "smart";
   if (old.lineHeight !== undefined) value.paragraph.lineHeight = old.lineHeight;
   if (old.marginPreset)
     value.layout.margins.left = value.layout.margins.right = {

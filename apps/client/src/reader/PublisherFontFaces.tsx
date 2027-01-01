@@ -150,22 +150,38 @@ export function PublisherCanvas({
     const page = ref.current;
     const frame = page?.closest<HTMLElement>(".reader-frame");
     if (!page || !frame) return;
+    const measure = page.closest<HTMLElement>(".reader-measure");
     let previous = 0;
     const fit = () => {
-      const scale = Math.min(page.clientWidth / width, frame.clientHeight / height);
+      const box = measure?.getBoundingClientRect();
+      const style = measure && getComputedStyle(measure);
+      const innerHeight =
+        (box?.height ?? 0) -
+        (parseFloat(style?.paddingTop ?? "") || 0) -
+        (parseFloat(style?.paddingBottom ?? "") || 0);
+      const availableWidth = Math.min(
+        box?.width || frame.clientWidth,
+        page.getBoundingClientRect().width || frame.clientWidth,
+      );
+      const availableHeight =
+        innerHeight > 0 ? Math.min(frame.clientHeight, innerHeight) : frame.clientHeight;
+      const scale = Math.min(availableWidth / width, availableHeight / height);
       if (!Number.isFinite(scale) || scale <= 0) {
         delete page.dataset.publisherFit;
+        previous = 0;
         return;
       }
       if (scale !== previous) {
         page.style.setProperty("--publisher-scale", String(scale));
         previous = scale;
+        page.dataset.publisherFit = "ready";
+        page.dispatchEvent(new Event("ps-publisher-ready", { bubbles: true }));
       }
-      if (page.dataset.publisherFit !== "ready") page.dataset.publisherFit = "ready";
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(frame);
+    if (measure) observer.observe(measure);
     observer.observe(page);
     return () => {
       observer.disconnect();

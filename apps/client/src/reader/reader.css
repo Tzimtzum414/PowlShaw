@@ -191,7 +191,7 @@ html:has(.ps-reader-root) {
 }
 :is(.reader-canvas, .ps-work-canvas)[data-folio-visible="true"] {
   --reader-default-bottom: var(--ps-reader-pad-bottom);
-  --meta-bottom: 22px;
+  --meta-bottom: 26px;
 }
 .reader-canvas[data-reader-ready="true"] .reader-frame {
   bottom: calc(var(--reader-inset-bottom) + var(--reader-vertical-bubble-h, 0px));
@@ -216,9 +216,20 @@ html:has(.ps-reader-root) {
 .reader-measure {
   margin-inline: auto;
   width: min(100%, var(--type-width));
+  min-inline-size: 0;
+  box-sizing: border-box;
+}
+.reader-frame[data-mode="scroll"] {
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-x: none;
+  overscroll-behavior-y: contain;
+  overflow-anchor: none;
+  touch-action: pan-y pinch-zoom;
 }
 .reader-frame[data-mode="scroll"] .reader-measure {
   min-height: 100%;
+  overflow-x: clip;
 }
 .reader-frame[data-spread] .reader-measure {
   width: min(100%, calc(1360px + var(--reader-gap)));
@@ -227,25 +238,40 @@ html:has(.ps-reader-root) {
   width: 100%;
 }
 .reader-frame[data-mode="paged"] {
+  overflow: hidden;
   overflow: clip;
-  touch-action: pan-y;
+  overscroll-behavior: none;
+  touch-action: pan-y pinch-zoom;
 }
 .reader-frame[data-mode="paged"] .reader-measure {
   position: relative;
-  height: var(--reader-paged-height, 100%);
+  padding-block: var(--reader-ink-pad-top, 0px) var(--reader-ink-pad-bottom, 0px);
+  height: calc(
+    var(--reader-paged-height, 100%) + var(--reader-ink-pad-top, 0px) +
+      var(--reader-ink-pad-bottom, 0px)
+  );
+  max-height: 100%;
+  overflow: hidden;
   overflow: clip;
 }
 .reader-track {
+  min-inline-size: 0;
+  box-sizing: border-box;
   user-select: text;
   -webkit-user-select: text;
   column-gap: var(--reader-gap);
   overflow-wrap: anywhere;
 }
+.reader-track .ps-prose {
+  overflow-wrap: anywhere;
+  min-inline-size: 0;
+  box-sizing: border-box;
+}
 .reader-frame[data-mode="scroll"] .reader-track {
   padding-block: 4px 68px;
 }
 .reader-frame[data-mode="paged"] .reader-track {
-  height: 100%;
+  height: var(--reader-paged-height, 100%);
   column-count: 1;
   orphans: 2;
   widows: 2;
@@ -260,7 +286,15 @@ html:has(.ps-reader-root) {
 }
 .reader-frame[data-mode="vertical"] {
   direction: rtl;
-  overflow-y: clip;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: none;
+  overflow-anchor: none;
+  touch-action: pan-x pinch-zoom;
+}
+.reader-frame[data-mode="vertical"] [data-reader-image] {
+  touch-action: pan-x pinch-zoom;
 }
 .reader-frame[data-mode="vertical"] .reader-measure {
   writing-mode: vertical-rl;
@@ -271,19 +305,80 @@ html:has(.ps-reader-root) {
 }
 .reader-track :is(h1, h2, h3, h4, h5, h6) {
   font-family: inherit;
-  font-weight: 500;
-  font-size: 1.4em;
-  line-height: 1.4;
+  font-weight: 600;
+  font-size: 1.38em;
+  line-height: 1.42;
   text-wrap: balance;
   margin: 0;
-  padding-block-end: 1em;
+  padding-block-end: 0.72em;
   text-align: start;
+  text-indent: 0;
   break-after: avoid-column;
 }
 .reader-paragraph {
   margin-block-end: var(--type-after, 0.9em);
   padding-block-start: var(--type-before, 0em);
-  border-radius: 2px;
+  border-radius: 0;
+  min-inline-size: 0;
+  box-sizing: border-box;
+}
+/* 流式结构分组容器：同组引用共用平直克制竖线，绝无圆角弯钩与逐段断裂 */
+.reader-flow-group {
+  border-radius: 0;
+  min-inline-size: 0;
+  box-sizing: border-box;
+  margin-block: 0.75em 0.95em;
+}
+.reader-flow-group[data-rule="subtle"] {
+  border-inline-start: 1.5px solid color-mix(in oklab, var(--ink-secondary) 38%, transparent);
+  padding-inline-start: 1.05em;
+  padding-inline-end: 0.2em;
+  border-radius: 0;
+}
+.reader-flow-group[data-kind="epigraph"] {
+  margin-block: 0.9em 1.15em;
+  padding-inline: 1.1em;
+}
+.reader-flow-group[data-kind="letter"],
+.reader-flow-group[data-kind="verse"] {
+  margin-block: 0.8em 1em;
+  padding-inline: 0.9em;
+}
+.reader-flow-group[data-kind="list"] {
+  padding-inline-start: 1.35em;
+}
+.reader-flow-group[data-kind="table"] {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border-block: 1px solid color-mix(in oklab, var(--ink-primary) 16%, transparent);
+  padding-block: 0.35em;
+}
+.reader-flow-group > .reader-paragraph {
+  margin-block-end: calc(var(--type-after, 0.9em) * 0.65);
+  padding-block-start: 0;
+}
+.reader-flow-group > .reader-paragraph:last-child {
+  margin-block-end: 0;
+}
+.reader-paragraph[data-role="attribution"],
+.reader-paragraph[data-role="signature"],
+.reader-paragraph[data-role="date"],
+.reader-paragraph[data-role="byline"] {
+  margin-block-start: 0.3em;
+  color: var(--ink-secondary);
+  break-before: avoid;
+  break-before: avoid-column;
+}
+.reader-paragraph[data-role="toc"] {
+  margin-block-end: 0.45em;
+  padding-block-start: 0;
+}
+.reader-paragraph[data-role="list_item"] > p {
+  text-indent: 0;
+}
+.reader-paragraph[data-role="separator"] {
+  margin-block: 1em;
+  color: var(--ink-secondary);
 }
 /* The frame clips columns. Paint the short rule outside it without shifting text. */
 :is(.reader-canvas, .ps-work-canvas)[data-guide-axis]::before {
@@ -379,10 +474,10 @@ html:has(.ps-reader-root) {
     text-decoration: underline;
   }
 }
-.reader-paragraph p {
+.reader-paragraph > p {
   white-space: pre-wrap;
   margin: 0;
-  text-indent: var(--type-indent, 2em);
+  text-indent: min(var(--type-indent, 2em), max(0px, calc(100% - 2em)));
   font-family: inherit;
   font-size: inherit;
   line-height: inherit;
@@ -579,15 +674,6 @@ html:has(.ps-reader-root) {
 .reader-frame[data-mode="vertical"] .reader-inline-bubble {
   margin-inline-start: 0.35em;
   writing-mode: horizontal-tb;
-}
-.reader-inline-bubble::after {
-  content: "";
-  position: absolute;
-  width: 44px;
-  height: 44px;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
 }
 .reader-back button,
 .reader-tab {
@@ -1848,7 +1934,7 @@ html:has(.ps-reader-root) {
 .reader-chapter-title::after {
   content: "";
   display: block;
-  inline-size: clamp(3em, 16%, 6em);
+  inline-size: min(100%, clamp(3em, 16%, 6em));
   block-size: 1px;
   background: color-mix(in oklab, var(--ink-primary) 20%, transparent);
   margin-block-start: 0.72em;

@@ -151,7 +151,7 @@ pub(super) fn bookmarks(p: &Partition, book: &str) -> Result<Vec<V>> {
     while let Some(r) = rows.next()? {
         let key = r.get_ref(0)?.as_str()?;
         let chapter = r.get::<_, usize>(1)?;
-        let mut item = json!({"id":key,"bookId":book,"chapterIndex":chapter,"chapterKey":r.get_ref(2)?.as_str()?,"chapterTitle":r.get_ref(3)?.as_str()?,"excerpt":r.get_ref(4)?.as_str()?,"createdAt":r.get_ref(5)?.as_str()?});
+        let mut item = json!({"id":key,"bookId":book,"chapterIndex":chapter,"chapterKey":r.get_ref(2)?.as_str()?,"chapterTitle":ps_db::safe_chapter_title(r.get_ref(3)?.as_str()?,chapter),"excerpt":r.get_ref(4)?.as_str()?,"createdAt":r.get_ref(5)?.as_str()?});
         let position = stored_position(
             key,
             r.get::<_, Option<String>>(6)?.as_deref(),

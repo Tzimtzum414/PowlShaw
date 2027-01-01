@@ -1,6 +1,6 @@
 use super::*;
-use std::collections::HashSet;
 use std::sync::LazyLock;
+use std::sync::mpsc;
 
 pub(super) fn slots(p: &Partition, spine: &str) -> Result<Vec<V>> {
     let mut stmt=p.db.prepare_cached("SELECT occurrence,image_ordinal,paragraph_index,offset_utf16,kind,alt,width,height
@@ -72,7 +72,9 @@ fn binding(p: &Partition, book: &str) -> Result<(String, bool)> {
     ensure!(p.scope == "device");
     Ok(p.db.query_row("SELECT uri,storage_mode='copy' FROM file_bindings f JOIN local_books b ON b.id=f.book_id WHERE b.id=? AND b.format IN ('EPUB','FIXED_EPUB') AND b.status!='taken_down' AND b.availability='ready' AND f.status='ready' AND f.fingerprint=b.stable_identity",[book],|r|Ok((r.get(0)?,r.get(1)?)))?)
 }
-static ACTIVE: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Default::default);
+type UpgradeKey = (PathBuf, String);
+type Waiter = mpsc::Sender<bool>;
+static ACTIVE: LazyLock<Mutex<HashMap<UpgradeKey, Vec<Waiter>>>> = LazyLock::new(Default::default);
 fn upgraded(book: &str, index: usize) {
     use tauri::Emitter;
     if let Some(app) = UPGRADE_APP.get() {
@@ -83,10 +85,24 @@ fn upgraded(book: &str, index: usize) {
     }
 }
 
-struct Active((PathBuf, String));
+struct Active(UpgradeKey, bool);
+impl Active {
+    fn start(p: &Partition, book: &str, wait: Option<Waiter>) -> Option<Self> {
+        let key = (p.dir.clone(), book.to_owned());
+        let mut active = ACTIVE.lock().unwrap();
+        if let Some(listeners) = active.get_mut(&key) {
+            listeners.extend(wait);
+            return None;
+        }
+        active.insert(key.clone(), Vec::new());
+        Some(Self(key, false))
+    }
+}
 impl Drop for Active {
     fn drop(&mut self) {
-        ACTIVE.lock().unwrap().remove(&self.0);
+        for waiter in ACTIVE.lock().unwrap().remove(&self.0).unwrap_or_default() {
+            let _ = waiter.send(self.1);
+        }
     }
 }
 
@@ -96,7 +112,7 @@ pub(super) fn wait_for_upgrade(p: &Partition, book: &str) {
         if !ACTIVE
             .lock()
             .unwrap()
-            .contains(&(p.dir.clone(), book.to_owned()))
+            .contains_key(&(p.dir.clone(), book.to_owned()))
         {
             return;
         }
@@ -111,24 +127,24 @@ pub(super) fn schedule(
     chapter: Option<u64>,
     #[cfg(target_os = "android")] app: &AppHandle,
 ) -> Result<()> {
-    let key = (p.dir.clone(), book.to_owned());
-    if !ACTIVE.lock().unwrap().insert(key.clone()) {
+    let Some(mut active) = Active::start(p, book, None) else {
         return Ok(());
-    }
-    let active = Active(key);
+    };
     #[cfg(target_os = "android")]
     let app = app.clone();
     std::thread::Builder::new()
         .name("epub-upgrade".into())
         .spawn(move || {
             let (dir, book) = &active.0;
-            let _ = run_upgrade(
+            active.1 = run_upgrade(
                 dir,
                 book,
                 chapter,
                 #[cfg(target_os = "android")]
                 &app,
-            );
+            )
+            .is_ok();
+            drop(active);
         })?;
     Ok(())
 }
@@ -143,14 +159,14 @@ fn run_upgrade(
     p.db.busy_timeout(std::time::Duration::from_millis(10))?;
     // Check the manifest only once, never parse its JSON once per spine.
     let needed:bool=p.db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM publisher_books WHERE book_id=?1 AND version=1
-             AND CASE WHEN json_valid(manifest) THEN json_extract(manifest,'$._inline')=2 END)
+        "SELECT EXISTS(SELECT 1 FROM local_books WHERE id=?1 AND (semantic_version<>1 OR semantic_generation=0)) OR NOT EXISTS(SELECT 1 FROM publisher_books WHERE book_id=?1 AND version=1
+             AND CASE WHEN json_valid(manifest) THEN json_extract(manifest,'$._inline')=3 END)
          OR EXISTS(SELECT 1 FROM spine_items s WHERE book_id=?1 AND
-            (content_version<2 OR (s.kind='chapter' AND NOT EXISTS(
-                SELECT 1 FROM publisher_chapters c WHERE c.spine_id=s.id AND c.digest='inline2:'||s.content_digest))
+            (content_version<3 OR title_meta_json IS NULL OR (s.kind='chapter' AND NOT EXISTS(
+                SELECT 1 FROM publisher_chapters c WHERE c.spine_id=s.id AND c.digest='inline3:'||s.content_digest))
             OR EXISTS(SELECT 1 FROM spine_images i WHERE i.spine_id=s.id AND
                 (i.width IS NULL OR NOT EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal)
-                 OR EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal AND x.kind IN ('glyph','inline') AND x.offset_utf16 IS NULL)))))",
+                 OR EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal AND x.kind IN ('glyph','inline','formula') AND x.offset_utf16 IS NULL)))))",
         [book],|r|r.get(0))?;
     if !needed
         && publisher::prepare(&p, book)?.is_some()
@@ -184,24 +200,30 @@ fn run_upgrade(
 }
 pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
     let p = c.part(book_id)?;
-    let (uri, copy) = binding(p, book_id)?;
-    let mut file = open_archive(
-        #[cfg(target_os = "android")]
-        crate::library_ops::READER_APP
-            .get()
-            .context("reader unavailable")?,
-        &p.dir,
-        &uri,
-        copy,
+    let (send, recv) = mpsc::channel();
+    if let Some(mut active) = Active::start(p, book_id, Some(send)) {
+        let (uri, copy) = binding(p, book_id)?;
+        let mut file = open_archive(
+            #[cfg(target_os = "android")]
+            crate::library_ops::READER_APP
+                .get()
+                .context("reader unavailable")?,
+            &p.dir,
+            &uri,
+            copy,
+        )?;
+        ps_importer::upgrade_epub_prioritized(p, book_id, &mut file, None, |i| {
+            upgraded(book_id, i)
+        })?;
+        active.1 = true;
+    } else {
+        ensure!(recv.recv()?, "background EPUB upgrade failed");
+    }
+    let notes_count: u64 = p.db.query_row(
+        "SELECT count(*) FROM epub_links WHERE book_id=? AND channel='annotation'",
+        [book_id],
+        |r| r.get(0),
     )?;
-    ps_importer::upgrade_epub_prioritized(p, book_id, &mut file, None, |i| upgraded(book_id, i))?;
-    let notes_count: u64 =
-        p.db.query_row(
-            "SELECT count(*) FROM epub_notes WHERE book_id=?",
-            [book_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
     let glyphs_count: u64 = p
         .db
         .query_row(
@@ -424,7 +446,7 @@ fn gallery_and_mask_urls_follow_distinct_reader_sessions() -> Result<()> {
     zip.start_file("book.opf", options)?;
     zip.write_all(b"<package><manifest><item id='a' href='a.xhtml'/><item id='i' href='i.png' media-type='image/png'/></manifest><spine><itemref idref='a'/></spine></package>")?;
     zip.start_file("a.xhtml", options)?;
-    zip.write_all("<html><body><p>𠮷<img src='i.png' class='glyph'/>乙</p><figure><img src='i.png'/></figure></body></html>".as_bytes())?;
+    zip.write_all("<html><body><p>𠮷<img src='i.png' class='glyph'/>乙<img src='i.png' class='formula'/>丙</p><figure><img src='i.png'/></figure></body></html>".as_bytes())?;
     zip.start_file("i.png", options)?;
     let mut image = image::GrayImage::from_pixel(16, 16, image::Luma([255]));
     for y in 0..16 {
@@ -441,7 +463,9 @@ fn gallery_and_mask_urls_follow_distinct_reader_sessions() -> Result<()> {
     super::upgrade_epub(&mut c, &book)?;
     let page = c.load_window(&book, &json!({"mode":"open","chapterIndex":0}))?;
     let para = &page["chapters"][0]["paragraphs"][0];
-    assert_eq!(para["text"], "𠮷乙");
+    assert_eq!(para["text"], "𠮷乙丙");
+    assert_eq!(para["inlineImages"][1]["kind"], "formula");
+    assert_eq!(para["inlineImages"][1]["offsetUtf16"], 3);
     let glyph = &para["inlineImages"][0];
     assert_eq!(glyph["offsetUtf16"], 2);
     let mask = glyph["maskUrl"].as_str().context("mask")?;
@@ -458,5 +482,22 @@ fn gallery_and_mask_urls_follow_distinct_reader_sessions() -> Result<()> {
     assert_eq!(c.host.handle(original)?.body.bytes, *buf.get_ref());
     c.close_book(&book);
     assert!(c.host.handle(original).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn background_and_manual_upgrades_share_a_book_guard() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p = Partition::open(dir.path(), "device")?;
+    let mut task = Active::start(&p, "a", None).unwrap();
+    let (send, receive) = mpsc::channel();
+    assert!(Active::start(&p, "a", Some(send)).is_none());
+    assert!(Active::start(&p, "b", None).is_some());
+    assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    task.1 = true;
+    drop(task);
+    assert!(receive.try_recv()?);
+    assert!(Active::start(&p, "a", None).is_some());
     Ok(())
 }

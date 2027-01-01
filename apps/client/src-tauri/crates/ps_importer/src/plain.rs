@@ -11,6 +11,14 @@ fn heading_regex() -> &'static regex::Regex {
     })
 }
 
+fn short_title(s: &str) -> String {
+    if s.contains("[黑幕]") {
+        String::new()
+    } else {
+        s.chars().take(100).collect()
+    }
+}
+
 fn is_txt_heading(s: &str) -> bool {
     let char_count = s.chars().count();
     if char_count == 0 || char_count > 80 {
@@ -23,6 +31,28 @@ fn is_txt_heading(s: &str) -> bool {
         return false;
     }
     heading_regex().is_match(s)
+}
+
+pub(super) fn metadata(title: &str, lines: &[String], index: usize) -> serde_json::Value {
+    if ps_db::hidden_opening(lines) {
+        return ps_db::title_metadata("", index, "generated");
+    }
+    if let Some(first) = lines.first().map(|s| s.trim())
+        && (is_txt_heading(first) || parse_md_chapter_heading(first).is_some())
+    {
+        let level = first.bytes().take_while(|&c| c == b'#').count().clamp(1, 6);
+        return heading(title, index, level);
+    }
+    ps_db::title_metadata(title, index, "opening")
+}
+pub(super) fn heading(title: &str, index: usize, level: usize) -> serde_json::Value {
+    let mut meta = ps_db::title_metadata(title, index, "heading");
+    if meta["source"] == "heading" {
+        meta["display"] = serde_json::json!("existing_heading");
+        meta["headingParagraphIndex"] = serde_json::json!(0);
+        meta["headingLevel"] = serde_json::json!(level);
+    }
+    meta
 }
 
 fn parse_md_chapter_heading(raw: &str) -> Option<String> {
@@ -42,7 +72,7 @@ fn parse_md_chapter_heading(raw: &str) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    Some(title.chars().take(100).collect())
+    Some(short_title(title))
 }
 
 fn parse_fence_open(raw: &str) -> Option<(u8, usize)> {
@@ -145,7 +175,7 @@ impl<R: BufRead> TxtChapters<R> {
                     || heading
                     || (!line.continuation && self.size < CHUNK_SPLIT_BYTES)
                 {
-                    self.base_title = s.trim_start_matches('#').trim().chars().take(100).collect();
+                    self.base_title = short_title(s.trim_start_matches('#').trim());
                     self.part = 1;
                 } else if !line.continuation {
                     self.part += 1;
@@ -213,7 +243,8 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                             .iter()
                             .map(|l| l.trim())
                             .find(|l| !l.is_empty())
-                            .map(|l| l.chars().take(100).collect())
+                            .filter(|_| !block.contains("[黑幕]"))
+                            .map(short_title)
                             .unwrap_or_else(|| "Code".to_owned());
                     }
                     code_lines.clear();
@@ -283,7 +314,7 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                     lines.clear();
                     size = 0;
                 }
-                base_title = md_heading.unwrap_or_else(|| s.chars().take(100).collect());
+                base_title = md_heading.unwrap_or_else(|| short_title(s));
                 part_index = 1;
                 lines.push(s.to_owned());
                 size += len;
@@ -302,7 +333,7 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
             }
 
             if base_title.is_empty() {
-                base_title = s.trim_start_matches('#').trim().chars().take(100).collect();
+                base_title = short_title(s.trim_start_matches('#').trim());
             }
 
             if !line.continuation && !para_buf.is_empty() {
@@ -318,7 +349,8 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                     .iter()
                     .map(|l| l.trim())
                     .find(|l| !l.is_empty())
-                    .map(|l| l.chars().take(100).collect())
+                    .filter(|_| !block.contains("[黑幕]"))
+                    .map(short_title)
                     .unwrap_or_else(|| "Code".to_owned());
             }
             size += block.len();

@@ -217,23 +217,10 @@ fn recover_html(raw: &str) -> String {
     }
 
     let page = Html::parse_document(raw);
-    let body = page
-        .select(&Selector::parse("body").unwrap())
-        .next()
-        .unwrap_or_else(|| page.root_element());
+    let body = page.root_element();
     let mut out = String::from(r#"<html xmlns:epub="http://www.idpf.org/2007/ops">"#);
-    if let Some(title) = page
-        .select(&Selector::parse("h1, title, h2").unwrap())
-        .next()
-    {
-        out.push_str("<head><title>");
-        for text in title.text() {
-            escape(&mut out, text);
-        }
-        out.push_str("</title></head>");
-    }
     let images = Selector::parse("img, image").unwrap();
-    let mut pending = vec![(*body, false)];
+    let mut pending: Vec<_> = body.children().rev().map(|n| (n, false)).collect();
     while let Some((node, closing)) = pending.pop() {
         if let Node::Text(text) = node.value() {
             escape(&mut out, text);
@@ -251,7 +238,7 @@ fn recover_html(raw: &str) -> String {
         }
         if matches!(
             tag,
-            "head" | "script" | "style" | "template" | "iframe" | "object" | "noscript"
+            "script" | "template" | "iframe" | "object" | "noscript"
         ) {
             continue;
         }
@@ -264,7 +251,26 @@ fn recover_html(raw: &str) -> String {
             }) {
                 out.push_str("<img src=\"");
                 escape(&mut out, src);
-                out.push_str("\"/>");
+                out.push('"');
+                for attr in [
+                    "alt",
+                    "id",
+                    "class",
+                    "role",
+                    "style",
+                    "title",
+                    "epub:type",
+                    "xml:id",
+                ] {
+                    if let Some(v) = el.attr(attr) {
+                        out.push(' ');
+                        out.push_str(attr);
+                        out.push_str("=\"");
+                        escape(&mut out, v);
+                        out.push('"');
+                    }
+                }
+                out.push_str("/>");
             }
             continue;
         }
@@ -276,7 +282,25 @@ fn recover_html(raw: &str) -> String {
         {
             out.push('<');
             out.push_str(tag);
-            for attr in ["id", "class", "role", "href", "epub:type"] {
+            for attr in [
+                "id",
+                "class",
+                "role",
+                "href",
+                "epub:type",
+                "rel",
+                "style",
+                "name",
+                "xml:id",
+                "start",
+                "value",
+                "alt",
+                "title",
+                "type",
+                "content",
+                "lang",
+                "face",
+            ] {
                 let value = el
                     .attr(attr)
                     .or_else(|| (attr == "epub:type").then(|| el.attr("ops:type")).flatten());
@@ -299,45 +323,10 @@ fn recover_html(raw: &str) -> String {
 
 pub(super) fn parse_page<'a>(raw: &'a str, repaired: &'a mut String) -> Result<Document<'a>> {
     if let Ok(doc) = Document::parse(raw) {
-        if let Some(normalized) = normalize_note_icons(&doc) {
-            *repaired = normalized;
-            return Ok(Document::parse(repaired)?);
-        }
         return Ok(doc);
     }
     *repaired = recover_html(raw);
-    if let Some(normalized) = normalize_note_icons(&Document::parse(repaired)?) {
-        *repaired = normalized;
-    }
     Ok(Document::parse(repaired)?)
-}
-
-fn normalize_note_icons(doc: &Document) -> Option<String> {
-    let mut repaired = String::new();
-    // Icon-only links need a stable, selectable range, without a full-page illustration.
-    let mut start = 0;
-    for link in doc
-        .descendants()
-        .filter(|n| n.has_tag_name("a") && epub_notes::noteref(*n))
-    {
-        if link.range().start < start
-            || link
-                .descendants()
-                .any(|n| n.is_text() && !n.text().unwrap_or_default().trim().is_empty())
-        {
-            continue;
-        }
-        if let Some(icon) = link.descendants().find(|n| n.has_tag_name("img")) {
-            repaired.push_str(&doc.input_text()[start..icon.range().start]);
-            repaired.push_str(r#"<span data-ps-note-icon="1">※</span>"#);
-            start = icon.range().end;
-        }
-    }
-    if start == 0 {
-        return None;
-    }
-    repaired.push_str(&doc.input_text()[start..]);
-    Some(repaired)
 }
 
 fn image_links<'a>(body: roxmltree::Node<'a, '_>) -> impl Iterator<Item = &'a str> {
@@ -475,6 +464,7 @@ pub use upgrade::{upgrade_epub, upgrade_epub_prioritized};
 struct Chapter {
     key: String,
     title: String,
+    title_meta: serde_json::Value,
     html: String,
     lines: Vec<String>,
     comic: bool,
@@ -489,6 +479,7 @@ impl Chapter {
         Self {
             key: key.into(),
             title: title.into(),
+
             comic: true,
             ..Default::default()
         }
@@ -513,14 +504,21 @@ impl Chapter {
                 SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM spine_images WHERE spine_id=?1 AND ordinal=?3)")?
               .execute(params![spine,slot.occurrence,slot.image,slot.paragraph,slot.offset_utf16,kind,alt])?;
         }
-        self.save_notes(sink, spine)
+        Ok(())
     }
-    fn save_notes(&self, sink: &Sink, spine: &str) -> Result<()> {
-        sink.db
-            .execute("DELETE FROM epub_notes WHERE spine_id=?", [spine])?;
-        for note in &self.notes {
-            note.insert(sink)?;
+    fn metadata(&self, index: usize) -> serde_json::Value {
+        if self.title_meta.is_null() {
+            ps_db::title_metadata(&self.title, index, "filename")
+        } else {
+            self.title_meta.clone()
         }
+    }
+    fn save_title(&self, db: &Connection, spine: &str, index: usize) -> Result<()> {
+        let meta = self.metadata(index);
+        db.execute(
+            "UPDATE spine_items SET title=?,title_meta_json=? WHERE id=?",
+            params![meta["navigationTitle"].as_str(), meta.to_string(), spine],
+        )?;
         Ok(())
     }
     fn style(&self, db: &Connection, spine: &str) -> Result<()> {
@@ -529,7 +527,7 @@ impl Chapter {
             // stale style ids, without deleting the whole book under one lock.
             db.execute(
                 "INSERT OR REPLACE INTO publisher_chapters
-                 SELECT id,'inline2:'||content_digest,?2 FROM spine_items WHERE id=?1",
+                 SELECT id,'inline3:'||content_digest,?2 FROM spine_items WHERE id=?1",
                 params![spine, data],
             )?;
         }
@@ -539,15 +537,16 @@ impl Chapter {
 pub(super) struct Prepared {
     meta: Meta,
     chapters: Vec<Chapter>,
+    semantic_complete: bool,
     presentation: publisher_layout::Presentation,
 }
 impl Prepared {
     pub(super) fn insert(self, sink: &mut Sink) -> Result<Meta> {
-        for chapter in self.chapters {
+        for chapter in &self.chapters {
             let spine = format!("{}-{}", sink.id, sink.n);
             sink.insert_clean(
                 &chapter.key,
-                &chapter.title,
+                chapter.metadata(sink.n),
                 &chapter.html,
                 &chapter.lines,
                 chapter.comic,
@@ -556,19 +555,53 @@ impl Prepared {
             chapter.style(sink.db, &spine)?;
         }
         self.presentation.save(sink)?;
+        if self.semantic_complete {
+            self.refresh_notes(sink)?;
+        }
         Ok(self.meta)
     }
     pub(super) fn refresh_notes(&self, sink: &Sink) -> Result<()> {
-        for ch in &self.chapters {
-            if let Some(note) = ch.notes.first() {
-                let spine: String = sink.db.query_row(
-                    "SELECT id FROM spine_items WHERE book_id=? AND ordinal=? AND href=?",
-                    params![sink.id, note.chapter, ch.key],
-                    |r| r.get(0),
-                )?;
-                ch.save_notes(sink, &spine)?;
+        ensure!(
+            self.semantic_complete && !sink.db.is_autocommit(),
+            "incomplete EPUB semantics"
+        );
+        let book = sink.id;
+        let generation: i64 = sink.db.query_row(
+            "SELECT semantic_generation+1 FROM local_books WHERE id=? AND status!='taken_down'",
+            [book],
+            |r| r.get(0),
+        )?;
+        let mut seen = HashMap::new();
+        let count: usize = sink.db.query_row(
+            "SELECT count(*) FROM spine_items WHERE book_id=?",
+            [book],
+            |r| r.get(0),
+        )?;
+        ensure!(count == self.chapters.len(), "EPUB spine changed");
+        for (chapter, ch) in self.chapters.iter().enumerate() {
+            let spine: String = sink.db.query_row(
+                "SELECT id FROM spine_items WHERE book_id=? AND ordinal=? AND href=?",
+                params![book, chapter, ch.key],
+                |r| r.get(0),
+            )?;
+            for (ordinal, note) in ch.notes.iter().enumerate() {
+                note.insert(sink, &spine, generation, ordinal, &mut seen)?;
             }
         }
+        sink.db.execute(
+            "UPDATE local_books SET semantic_version=1,semantic_generation=? WHERE id=?",
+            params![generation, book],
+        )?;
+        sink.db.execute(
+            "DELETE FROM epub_links WHERE book_id=? AND generation<>?",
+            params![book, generation],
+        )?;
+        sink.db.execute(
+            "DELETE FROM epub_definitions WHERE book_id=? AND generation<>?",
+            params![book, generation],
+        )?;
+        sink.db
+            .execute("DELETE FROM epub_notes WHERE book_id=?", [book])?;
         Ok(())
     }
 }
@@ -932,7 +965,7 @@ fn parse_package<'a>(
                     .unwrap_or(("illustration", ""));
                 *occurrence += 1;
                 kinds.push(hint);
-                matches!(hint.0, "glyph" | "inline")
+                matches!(hint.0, "glyph" | "inline" | "formula")
             });
 
             candidates.extend(image_links(body).filter_map(|src| entries.resolve(key, src)));
@@ -945,13 +978,17 @@ fn parse_package<'a>(
                 })
                 .map(value)
                 .filter(|t| !t.is_empty() && titles.insert(t.clone()));
-            let title = toc
-                .get(key)
-                .and_then(|entries| chapter::title_from_toc(&x, entries))
-                .or_else(|| chapter::heading(body))
-                .or(own_title)
-                .or_else(|| text::opening(&lines))
-                .unwrap_or_else(|| key.to_owned());
+            let title_meta = chapter::metadata(
+                body,
+                &lines,
+                toc.get(key)
+                    .and_then(|entries| chapter::title_from_toc(&x, entries)),
+                own_title,
+                key,
+                chapters.len(),
+                fixed,
+            );
+            let title = title_meta["navigationTitle"].as_str().unwrap().to_owned();
             if !has_image && !lines.iter().any(|s| has_visible_text(s)) {
                 // Some EPUB 2 cover pages point at a single unlisted raster.
                 // Only a known extension may qualify for this standalone fallback.
@@ -987,7 +1024,10 @@ fn parse_package<'a>(
                 chapters.len()
             };
             ordinals.push(ordinal);
-            notes.collect(ordinal, body, links, &lines);
+            if n.attribute("idref").is_some_and(|id| Some(id) == toc_item) {
+                notes.mark_toc(ordinal);
+            }
+            notes.collect(ordinal, body, links, &lines, &segments.slots, &title);
             // Empty paragraphs are a successful extraction. A skipped chapter
             // (alignment or resource budget) is explicitly unavailable.
             let data = match publisher.chapter(z, entries, body, key, &lines, fixed) {
@@ -1015,6 +1055,7 @@ fn parse_package<'a>(
             chapters.push(Chapter {
                 key: key.into(),
                 title,
+                title_meta,
                 html,
                 lines,
                 images,
@@ -1032,7 +1073,7 @@ fn parse_package<'a>(
         .zip(&ordinals)
         .map(|(c, i)| (c.key.as_str(), (*i, c.lines.as_slice())))
         .collect();
-    let resolved = notes.resolve(z, entries, &targets);
+    let (resolved, semantic_complete) = notes.resolve(z, entries, &targets)?;
     let indices: HashMap<_, _> = ordinals
         .into_iter()
         .enumerate()
@@ -1062,6 +1103,7 @@ fn parse_package<'a>(
         );
     }
     Ok(Some(Prepared {
+        semantic_complete,
         meta,
         chapters,
         presentation: publisher.finish(has_styles, incomplete),
@@ -1231,21 +1273,9 @@ fn original_illustrated_source(p: &Partition, book: &str, file: &mut File) -> Re
 pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<()> {
     ensure!(p.scope == "device" && file.metadata()?.len() <= MAX);
     let original = original_illustrated_source(p, book, file)?;
-    let mut z = ZipArchive::new(file).context("import_corrupt_archive")?;
+    let mut z = ZipArchive::new(&mut *file).context("import_corrupt_archive")?;
     let names = checked_names(&mut z)?;
     let entries = Entries::new(names.iter().map(String::as_str))?;
-    let documents: HashSet<_> = names
-        .iter()
-        .map(String::as_str)
-        .filter(|path| {
-            path.rsplit_once('.').is_some_and(|(_, ext)| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "xhtml" | "html" | "htm" | "xml"
-                )
-            })
-        })
-        .collect();
     let tx = &p.db;
     let rows=tx.prepare("SELECT id,href,ordinal,content_digest FROM spine_items WHERE book_id=? AND (instr(lower(coalesce(html,ps_inflate(html_blob))),'<img')>0 OR instr(lower(coalesce(html,ps_inflate(html_blob))),'<image')>0) AND instr(coalesce(html,ps_inflate(html_blob)),'psimg:')=0")?
         .query_map([book],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,usize>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1366,23 +1396,21 @@ pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<
                 images.push((i, name.to_owned(), Some(info)));
             }
         }
-        let links = epub_notes::references(body, &key, &entries, &documents);
-        let mut notes = epub_notes::Notes::default();
-        notes.collect(ordinal, body, links, &lines);
-        let notes = notes.resolve(
-            &mut z,
-            &entries,
-            &HashMap::from([(key.as_str(), (ordinal, lines.as_slice()))]),
-        );
         let tx = p.db.unchecked_transaction()?;
         ps_db::content::write_chapter_content(&tx, &spine, &lines, Some(&html))?;
         ps_db::index_chapter(&tx, book, ordinal, &lines)?;
         Chapter {
             images,
-            notes,
             ..Default::default()
         }
         .bind(&Sink::new(&tx, book)?, &spine)?;
+        tx.commit()?;
+    }
+    if original {
+        drop(z);
+        let parsed = prepare(file, false, Some(&Sink::new(&p.db, book)?))?;
+        let tx = p.db.unchecked_transaction()?;
+        parsed.refresh_notes(&Sink::new(&tx, book)?)?;
         tx.commit()?;
     }
     Ok(())

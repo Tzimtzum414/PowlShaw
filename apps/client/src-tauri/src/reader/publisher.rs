@@ -78,7 +78,7 @@ fn scoped_font_survives_repair_but_not_release_or_revocation() -> Result<()> {
         ),
         (
             "chapter.xhtml",
-            r#"<html><head><style>@font-face{font-family:original;src:url(font.ttf)}p{font-family:original,monospace}</style></head><body><p>Welcome</p></body></html>"#,
+            r#"<html><head><style>@font-face{font-family:original;src:url(font.ttf)}blockquote{font-family:original,monospace} p{font-family:serif}</style></head><body><blockquote><p>Welcome</p></blockquote></body></html>"#,
         ),
     ] {
         z.start_file(key, options)?;
@@ -117,6 +117,8 @@ fn scoped_font_survives_repair_but_not_release_or_revocation() -> Result<()> {
         repaired["chapters"][0]["windowGeneration"]
     );
     let data = &repaired["chapters"][0]["publisher"];
+    let group_id = data["layout"]["groups"][0]["styleId"].as_str().unwrap();
+    assert_eq!(data["manifest"]["styles"][group_id]["fontRef"], "f0");
     assert!(!data.to_string().contains("font.ttf"));
     let url = data["fonts"]["f0"].as_str().context("no session URL")?;
     let response = client.host.handle(url)?;
@@ -165,7 +167,8 @@ pub(super) fn attach(
     let Some((manifest,layout))=p.db.query_row(
         "SELECT b.manifest,CASE WHEN s.kind='comic_page' THEN '{\"paragraphs\":{}}' ELSE c.presentation END FROM publisher_books b JOIN spine_items s ON s.book_id=b.book_id
          LEFT JOIN publisher_chapters c ON c.spine_id=s.id AND c.digest=CASE
-             WHEN json_extract(b.manifest,'$._inline')=2 THEN 'inline2:'||s.content_digest ELSE s.content_digest END
+             WHEN json_extract(b.manifest,'$._inline')=3 THEN 'inline3:'||s.content_digest
+WHEN json_extract(b.manifest,'$._inline')=2 THEN 'inline2:'||s.content_digest ELSE s.content_digest END
          WHERE b.book_id=? AND b.version=1 AND s.ordinal=?",
         params![book,index],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()? else{
         return Ok(ReselectRequired)
@@ -197,12 +200,18 @@ pub(super) fn attach(
     if layout["paragraphs"]
         .as_object()
         .is_some_and(|obj| obj.is_empty())
+        && layout["groups"].as_array().is_none_or(Vec::is_empty)
         && layout["canvas"].is_null()
         && layout["fixedFlow"].is_null()
     {
         return Ok(NoStyles);
     }
     let mut ids = BTreeSet::new();
+    for group in layout["groups"].as_array().into_iter().flatten() {
+        if let Some(id) = group["styleId"].as_str() {
+            ids.insert(id);
+        }
+    }
     for paragraph in layout["paragraphs"]
         .as_object()
         .context("paragraphs")?

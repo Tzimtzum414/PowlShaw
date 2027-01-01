@@ -91,16 +91,17 @@ export function createTurnQueue(perform: (delta: TurnDirection) => TurnResult) {
     active = undefined;
   }
   return {
-    push(delta: TurnDirection) {
+    push(delta: TurnDirection): boolean {
       // A new gesture after an unexpected cancellation supersedes the old burst.
       supersedeInterrupted();
       if (pending.length >= 2) {
         if (pending.at(-1) !== delta) pending.pop();
-        return;
+        return false;
       }
       pending.push(delta);
       if (active && typeof active !== "string") active.playbackRate = 3;
       drain();
+      return true;
     },
     resume,
     mounted() {

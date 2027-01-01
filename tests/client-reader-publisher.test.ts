@@ -86,15 +86,15 @@ describe("publisher presentation", () => {
         ?.breakBefore,
     ).toBe(true);
   });
-  it("only replaces body fonts unless uniform was explicitly requested", () => {
+  it("normalizes legacy body mode to smart and keeps structural semantics in uniform mode", () => {
     const ch = fixture();
-    const body = publisherPresentation(ch, "body")!;
-    expect(body.paragraphs.get(0)?.line.fontFamily).toBeUndefined();
-    expect(body.paragraphs.get(1)?.line.fontFamily).toContain("cursive");
-    expect(body.paragraphs.get(1)?.runs[0]?.css.fontFamily).toContain(token);
+    const smart = publisherPresentation(ch, "body")!;
+    expect(smart.mode).toBe("smart");
+    expect(smart.paragraphs.get(0)?.line.fontFamily).toBeUndefined();
+    expect(smart.paragraphs.get(1)?.line.fontFamily).toBeUndefined();
     expect(publisherPresentation(ch, "uniform")).toBeNull();
     const structural = uniformSemantics(ch)!;
-    expect(structural.get(0)).toBeUndefined();
+    expect(structural.get(0)?.special).toBe(false);
     expect(structural.get(2)).toMatchObject({
       special: true,
       breaks: new Set([1]),
@@ -111,7 +111,7 @@ describe("publisher presentation", () => {
         ...initial,
         typographyV2: { version: 2, font: { publisherMode: "body" } },
       }),
-    ).toBe("body");
+    ).toBe("smart");
     expect(
       publisherMode({
         ...initial,
@@ -136,7 +136,9 @@ describe("publisher presentation", () => {
     }
     const damaged = fixture();
     damaged.publisher!.layout.paragraphs[1]!.runs![0]!.start = 2;
-    expect(publisherPresentation(damaged, "preserve")).toBeNull();
+    const partial = publisherPresentation(damaged, "preserve");
+    expect(partial).not.toBeNull();
+    expect(partial?.paragraphs.get(1)?.runs).toEqual([]);
     const raw = fixture();
     Object.assign(raw.publisher!.manifest.styles.main!, { position: "fixed" });
     expect(publisherPresentation(raw, "preserve")).toBeNull();

@@ -1021,3 +1021,46 @@ fn account_staging_hides_without_a_tombstone_and_takedown_supersedes_both_queues
     assert!(!p.is_book_denied("remote")?);
     assert_secure_delete(&p)
 }
+
+#[test]
+fn semantics_follow_release_deletion_and_takedown() -> Result<()> {
+    for operation in ["release", "remove", "takedown"] {
+        let root = tempfile::tempdir()?;
+        let mut p = Partition::open(
+            root.path(),
+            if operation == "takedown" {
+                "acct:reader"
+            } else {
+                "device"
+            },
+        )?;
+        if operation == "takedown" {
+            p.db.execute_batch("INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at) VALUES('a','reading_book','a','Title','COREADING',1);
+ INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid) VALUES('s','a',0,'chapter','s',1);
+ INSERT INTO marks(id,book_id,kind,note,quote,updated_at) VALUES('m','a','note','keep','private excerpt',0);")?;
+        } else {
+            managed_book(&p)?;
+        }
+        p.db.execute_batch("UPDATE local_books SET semantic_version=1,semantic_generation=4;
+ INSERT INTO epub_definitions(book_id,generation,definition_id,document_key,kind,body_text) VALUES('a',4,'d','end','footnote','text');
+ INSERT INTO epub_links(book_id,generation,link_id,spine_id,chapter_index,paragraph_index,ordinal,channel,kind,definition_id,source_kind,label,target_document_key)
+ SELECT book_id,4,'l',id,0,0,0,'annotation','footnote','d','point','1','end' FROM spine_items WHERE book_id='a' AND ordinal=0;")?;
+        match operation {
+            "takedown" => {
+                p.purge_taken_down_book("a")?;
+                assert!(p.db.query_row("SELECT note='keep' AND quote IS NULL AND visibility='private_self' FROM marks WHERE id='m'",[],|r|r.get::<_,bool>(0))?);
+            }
+            "release" => {
+                p.stage_remove_books(&["a"], RemoveMode::ReleaseCopy)?;
+                p.flush_purge_for_book("a")?;
+                assert!(p.db.query_row("SELECT semantic_version=0 AND semantic_generation=4 AND EXISTS(SELECT 1 FROM marks) AND EXISTS(SELECT 1 FROM bookmarks) AND EXISTS(SELECT 1 FROM reading_progress) FROM local_books",[],|r|r.get::<_,bool>(0))?);
+            }
+            _ => {
+                p.delete_book("a")?;
+                assert!(p.db.query_row("SELECT EXISTS(SELECT 1 FROM detached_progress) AND EXISTS(SELECT 1 FROM detached_bookmarks) AND EXISTS(SELECT 1 FROM marks WHERE id='m')",[],|r|r.get::<_,bool>(0))?);
+            }
+        }
+        assert!(p.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM epub_links) AND NOT EXISTS(SELECT 1 FROM epub_definitions)",[],|r|r.get::<_,bool>(0))?);
+    }
+    Ok(())
+}

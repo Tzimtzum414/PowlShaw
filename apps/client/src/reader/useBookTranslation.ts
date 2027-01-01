@@ -170,12 +170,18 @@ export function useBookTranslation(
     [chapter.paragraphs],
   );
 
-  const scheduleLayoutVersionBump = useCallback(() => {
-    if (layoutTimerRef.current !== null) window.clearTimeout(layoutTimerRef.current);
-    layoutTimerRef.current = window.setTimeout(() => {
+  const scheduleLayoutVersionBump = useCallback((final = false) => {
+    const bump = () => {
       layoutTimerRef.current = null;
       setTranslationVersion((v) => v + 1);
-    }, 240);
+    };
+    if (final) {
+      if (layoutTimerRef.current !== null) window.clearTimeout(layoutTimerRef.current);
+      bump();
+    } else {
+      // A continuous stream must not keep postponing its own reflow.
+      layoutTimerRef.current ??= window.setTimeout(bump, 160);
+    }
   }, []);
 
   const flushPendingUpdates = useCallback(() => {
@@ -198,9 +204,7 @@ export function useBookTranslation(
       }
       return next;
     });
-    if (anyCompleted) {
-      scheduleLayoutVersionBump();
-    }
+    scheduleLayoutVersionBump(anyCompleted && streamBuffersRef.current.size === 0);
   }, [scheduleLayoutVersionBump]);
 
   const cancelAllJobs = useCallback(() => {
@@ -226,32 +230,36 @@ export function useBookTranslation(
     }
   }, [port]);
 
-  const finishJob = useCallback((snap: JobSnapshot | null) => {
-    if (!snap || !["done", "failed", "cancelled"].includes(snap.state)) return;
-    const batch = jobs.current.get(snap.jobId);
-    if (!batch) return;
-    jobs.current.delete(snap.jobId);
-    if (snap.state === "done") return;
-    const error = diagnostic(snap.errorCode ?? snap.state);
-    if (batch.selection) {
-      setSelection((cur) => (cur?.loading ? { text: "", loading: false, error } : cur));
-      return;
-    }
-    const unfinished = batch.indices.filter(
-      (idx) => pendingUpdatesRef.current.get(idx)?.loading !== false,
-    );
-    for (const idx of unfinished) {
-      streamBuffersRef.current.delete(idx);
-      pendingUpdatesRef.current.delete(idx);
-    }
-    setTranslations((prev) => {
-      const next = new Map(prev);
-      for (const idx of unfinished) {
-        if (prev.get(idx)?.loading) next.set(idx, { text: "", loading: false, error });
+  const finishJob = useCallback(
+    (snap: JobSnapshot | null) => {
+      if (!snap || !["done", "failed", "cancelled"].includes(snap.state)) return;
+      const batch = jobs.current.get(snap.jobId);
+      if (!batch) return;
+      jobs.current.delete(snap.jobId);
+      if (snap.state === "done") return;
+      const error = diagnostic(snap.errorCode ?? snap.state);
+      if (batch.selection) {
+        setSelection((cur) => (cur?.loading ? { text: "", loading: false, error } : cur));
+        return;
       }
-      return next;
-    });
-  }, []);
+      const unfinished = batch.indices.filter(
+        (idx) => pendingUpdatesRef.current.get(idx)?.loading !== false,
+      );
+      for (const idx of unfinished) {
+        streamBuffersRef.current.delete(idx);
+        pendingUpdatesRef.current.delete(idx);
+      }
+      setTranslations((prev) => {
+        const next = new Map(prev);
+        for (const idx of unfinished) {
+          if (prev.get(idx)?.loading) next.set(idx, { text: "", loading: false, error });
+        }
+        return next;
+      });
+      if (unfinished.length) scheduleLayoutVersionBump(true);
+    },
+    [scheduleLayoutVersionBump],
+  );
   useEffect(() => port.onJobProgress?.(finishJob), [port, finishJob]);
   const track = useCallback(
     (jobId: string, indices: readonly number[], isSelection = false) => {
@@ -373,9 +381,11 @@ export function useBookTranslation(
           }
           return next;
         });
+        scheduleLayoutVersionBump(true);
       }
     },
     [
+      scheduleLayoutVersionBump,
       activeProvider,
       bookId,
       origin,

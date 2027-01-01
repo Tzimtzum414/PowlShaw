@@ -13,9 +13,23 @@ export function folioPreference(saved: string | null): FolioMode {
 
 type Chapter = Pick<
   ReaderChapter,
-  "key" | "wordCount" | "paragraphs" | "deferred" | "imageUrl" | "html"
+  | "key"
+  | "wordCount"
+  | "paragraphs"
+  | "deferred"
+  | "imageUrl"
+  | "html"
+  | "contentVersion"
+  | "semanticGeneration"
+  | "publisher"
 >;
-type Measurement = { weight: number; leaves: number };
+type Measurement = {
+  weight: number;
+  leaves: number;
+  revision: string;
+  wordCount: number;
+  body: string;
+};
 export type BookPages = {
   before: number;
   chapterTotal: number;
@@ -34,17 +48,42 @@ type Layout = {
 };
 const layouts = new Map<string, Layout>();
 const generations = new WeakMap<readonly Chapter[], symbol>();
-const visualWeights = new WeakMap<Chapter, number>();
+const bodies = new WeakMap<Chapter, { weight: number; signature: string }>();
+
+// Keep a compact layout signature without retaining publisher documents in the LRU.
+function digest(value: string) {
+  let hash = 0;
+  for (let i = 0; i < value.length; i++) hash = (Math.imul(hash, 31) + value.charCodeAt(i)) | 0;
+  return value.length + "/" + hash;
+}
+
+function revision(chapter: Chapter) {
+  return JSON.stringify([chapter.contentVersion, chapter.semanticGeneration]);
+}
 
 export function layoutFingerprint(
   frame: Pick<HTMLElement, "clientWidth" | "clientHeight">,
   prefs: ReaderTypographyPrefs,
   spread: boolean,
   opticalScale = 1,
+  effective?: {
+    width?: number;
+    height?: number;
+    translationMode?: string;
+    annotationsVisible?: boolean;
+    chapter?: Chapter;
+  },
 ) {
   const type = prefs.typographyV2;
+  const chapter = effective?.chapter;
   return [
     frame.clientWidth + "x" + frame.clientHeight,
+    effective?.width,
+    effective?.height,
+    effective?.translationMode,
+    effective?.annotationsVisible,
+    chapter && revision(chapter),
+    chapter && !chapter.deferred ? bodyMetrics(chapter).signature : "",
     prefs.fontSizePx,
     opticalScale,
     prefs.lineHeight,
@@ -68,21 +107,34 @@ export function scrollLeaves(frame: HTMLElement, vertical: boolean) {
   );
 }
 
-function visualWeight(chapter: Chapter) {
-  const cached = visualWeights.get(chapter);
+function bodyMetrics(chapter: Chapter) {
+  const cached = bodies.get(chapter);
   if (cached !== undefined) return cached;
   let text = 0;
+  let length = 0;
   let images = 0;
   for (const paragraph of chapter.paragraphs) {
-    text += paragraph.text.trim().length;
+    const value = paragraph.text;
+    text += value.trim().length;
+    length += value.length;
     if (paragraph.imageUrl) images++;
   }
   if (!text && chapter.html) text = chapter.html.replace(/<[^>]+>/g, "").trim().length;
   images = Math.max(images, chapter.imageUrl ? 1 : 0, chapter.html.match(/<img\b/gi)?.length ?? 0);
   const weight =
     text + Math.max(0, chapter.paragraphs.length - 1) * 18 + images * 450 || chapter.wordCount;
-  visualWeights.set(chapter, weight);
-  return weight;
+  const publisher = chapter.publisher ? digest(JSON.stringify(chapter.publisher)) : "";
+  const signature = JSON.stringify([
+    weight,
+    length,
+    chapter.paragraphs.length,
+    chapter.html.length,
+    images,
+    publisher,
+  ]);
+  const body = { weight, signature };
+  bodies.set(chapter, body);
+  return body;
 }
 
 // Called on measurement, never on a turn. A prefetch cannot renumber the active chapter.
@@ -120,16 +172,28 @@ export function measureBookPages(
     return last.pages;
 
   if (last && last.generation !== generation) {
-    const keys = new Set(chapters.map((chapter) => chapter.key));
+    const entries = new Map(chapters.map((chapter) => [chapter.key, chapter]));
     for (const [key, sample] of measured) {
-      if (keys.has(key)) continue;
+      const entry = entries.get(key);
+      // Evictions drop the body, sometimes also its version metadata. Only
+      // compare fields actually present on such a directory entry.
+      if (
+        entry &&
+        entry.wordCount === sample.wordCount &&
+        ((entry.deferred &&
+          entry.contentVersion === undefined &&
+          entry.semanticGeneration === undefined) ||
+          revision(entry) === sample.revision) &&
+        (entry.deferred || bodyMetrics(entry).signature === sample.body)
+      )
+        continue;
       measured.delete(key);
       layout.totalWeight -= sample.weight;
       layout.totalLeaves -= sample.leaves;
     }
   }
   const weights = chapters.map((ch) =>
-    ch.deferred ? (measured.get(ch.key)?.weight ?? ch.wordCount) : visualWeight(ch),
+    ch.deferred ? (measured.get(ch.key)?.weight ?? ch.wordCount) : bodyMetrics(ch).weight,
   );
   const known = weights.includes(0)
     ? weights.filter((weight) => weight > 0).sort((a, b) => a - b)
@@ -137,12 +201,19 @@ export function measureBookPages(
   const middle = Math.floor(known.length / 2);
   const fallback = known.length ? (known[middle]! + known[known.length - 1 - middle]!) / 2 : 1800;
   // Ratio of sums weights each sample by its measured leaf count, including the live one.
-  const live = chapters[ordinal]!.key;
+  const current = chapters[ordinal]!;
+  const live = current.key;
   const previous = measured.get(live);
   const weight = weights[ordinal] || fallback;
   layout.totalWeight += weight - (previous?.weight ?? 0);
   layout.totalLeaves += chapterTotal - (previous?.leaves ?? 0);
-  measured.set(live, { weight, leaves: chapterTotal });
+  measured.set(live, {
+    weight,
+    leaves: chapterTotal,
+    wordCount: current.wordCount,
+    revision: revision(current),
+    body: current.deferred ? "" : bodyMetrics(current).signature,
+  });
   const weightPerLeaf = layout.totalWeight / layout.totalLeaves;
   let before = 0;
   let bookTotal = 0;

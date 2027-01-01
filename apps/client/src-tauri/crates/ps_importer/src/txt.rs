@@ -376,14 +376,16 @@ pub fn reload_txt_encoding<T>(
     for (index, (ordinal, count, key)) in layout.into_iter().enumerate() {
         ensure!(ordinal == index && count > 0);
         let (title, lines) = chapters.chapter(count)?;
+        let meta = crate::plain::metadata(&title, &lines, index);
+        let title = meta["navigationTitle"].as_str().unwrap();
         let html = Sink::plain_html(&lines);
         let digest = format!("{:x}", Sha256::digest(&html));
         let clean = ps_reader_host::sanitize(&html);
         tx.execute(
-            "UPDATE spine_items SET title=?, html=?, paragraphs_json=?,paragraphs_blob=NULL,html_blob=NULL,content_codec='plain', content_digest=?,
+            "UPDATE spine_items SET title=?, title_meta_json=?, html=?, paragraphs_json=?,paragraphs_blob=NULL,html_blob=NULL,content_codec='plain', content_digest=?,
              content_revision=content_revision+1 WHERE book_id=? AND ordinal=?",
             params![
-                title,
+                title,meta.to_string(),
                 clean,
                 serde_json::to_string(&lines)?,
                 digest,

@@ -551,7 +551,7 @@ pub fn current_system_network_snapshot() -> SystemNetworkSnapshot {
         if let Some(snap) = runtime {
             return snap;
         }
-        return read_env_proxy_snapshot().unwrap_or_default();
+        read_env_proxy_snapshot().unwrap_or_default()
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

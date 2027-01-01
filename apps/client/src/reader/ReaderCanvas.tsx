@@ -28,6 +28,11 @@ import type {
   ReaderHighlightMark,
   TranslationDisplayMode,
 } from "@/ports/types";
+import type {
+  ReaderAnnotationBody,
+  ReaderInternalTarget,
+  ReaderNavigationKind,
+} from "@powlshaw/contracts";
 import type { ParagraphTranslationState } from "./useBookTranslation";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import {
@@ -47,10 +52,13 @@ import { projectMarks, sliceParagraphWithMarks } from "./mark-ranges";
 import { isStandaloneImage } from "./readerAnchor";
 import { useReaderLayout } from "./useReaderLayout";
 import {
+  annotationNote,
   InlineNote,
+  openInlineNoteGroup,
   type InlineFootnote,
   isNoteMarker,
   segmentInlineFootnotes,
+  segmentInlineReferences,
   verifiedFootnotes,
 } from "./InlineNote";
 import { useMarkPaint } from "./MarkColorPicker";
@@ -63,12 +71,13 @@ import {
   type RichParagraph,
   type TextRange,
 } from "./rich-text";
+import { publisherMode } from "./publisherStyles";
 import {
-  publisherMode,
-  publisherPresentation,
-  uniformSemantics,
+  resolveChapterTypography,
   type PublisherParagraph,
-} from "./publisherStyles";
+  type ResolvedFlowGroup,
+} from "./typographyResolver";
+import { resolveChapterTitleDisplay } from "./chapterTitle";
 import { PublisherFontFaces, PublisherCanvas } from "./PublisherFontFaces";
 import "./inline-reading.css";
 
@@ -102,7 +111,9 @@ type CanvasProps = {
   readingFocus: ReadingFocusMode;
   focusFrozen: boolean;
   resumeCue?: boolean;
-  onJumpFootnote?: ((chapter: number, paragraph: number) => void) | undefined;
+  onJumpFootnote?: ((chapter: number, paragraph: number, startUtf16?: number) => void) | undefined;
+  onNavigateInternal?:
+    ((target: ReaderInternalTarget, kind: ReaderNavigationKind) => void) | undefined;
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
   translationMode?: TranslationDisplayMode;
   translationVersion?: number;
@@ -203,10 +214,15 @@ function renderInlineText(
   return groups.map((group) => {
     const pieces = group.pieces.map((piece) => {
       const content = text.slice(piece.start, piece.end);
-      const className = [
-        ...piece.styles.map((style) => `reader-${style}`),
-        piece.cue ? "reader-cue" : "",
-      ]
+      const emphasisClass = piece.publisher?.emphasis
+        ? `reader-em-${piece.publisher.emphasis === "latin-italic" ? "latin" : piece.publisher.emphasis === "cjk-emphasis" ? "cjk" : "upright"}`
+        : "";
+      const styleClasses = piece.publisher?.emphasis
+        ? piece.styles
+            .filter((style) => !["em", "i", "cite", "dfn"].includes(style))
+            .map((style) => `reader-${style}`)
+        : piece.styles.map((style) => `reader-${style}`);
+      const className = [...styleClasses, emphasisClass, piece.cue ? "reader-cue" : ""]
         .join(" ")
         .trim();
       const styled =
@@ -291,14 +307,16 @@ function extractParagraphs(chapter: ReaderChapter): readonly ReaderParagraph[] {
 const Paragraph = memo(function Paragraph({
   para,
   publisher,
-  heading,
+  headingLevel,
   rich,
   cue,
   marks,
   jumpFocused,
+  annotationBodies,
   onSelect,
   onImage,
   onJumpFootnote,
+  onNavigateInternal,
   onOpenFootnote,
   bubbleCount,
   onDiscuss,
@@ -309,12 +327,15 @@ const Paragraph = memo(function Paragraph({
 }: Pick<CanvasProps, "onSelect" | "onImage"> & {
   para: ReaderParagraph;
   publisher: PublisherParagraph | undefined;
-  heading: boolean;
+  headingLevel: number;
   rich: RichParagraph | undefined;
   cue: TextRange | undefined;
   marks: readonly ReaderHighlightMark[];
   jumpFocused: boolean;
-  onJumpFootnote?: ((chapter: number, paragraph: number) => void) | undefined;
+  annotationBodies?: Readonly<Record<string, ReaderAnnotationBody>> | undefined;
+  onJumpFootnote?: ((chapter: number, paragraph: number, startUtf16?: number) => void) | undefined;
+  onNavigateInternal?:
+    ((target: ReaderInternalTarget, kind: ReaderNavigationKind) => void) | undefined;
   onOpenFootnote?: ((note: InlineFootnote) => void) | undefined;
   bubbleCount: number;
   onDiscuss: (paragraphs: number[]) => void;
@@ -338,18 +359,30 @@ const Paragraph = memo(function Paragraph({
       .sort((a, b) => a.offsetUtf16 - b.offsetUtf16 || a.occurrence - b.occurrence);
   }, [para.inlineImages, para.text.length]);
   const hidden = para.hasHeimu && !revealed;
-  const { segments, fallback } = useMemo(
-    () =>
-      segmentInlineFootnotes(
-        para.text,
-        hidden ? [] : verifiedFootnotes(para.text, para.footnotes ?? []),
-      ),
-    [hidden, para.footnotes, para.text],
+  const hasInlineRefs = !hidden && Boolean(para.inlineRefs?.length);
+  const dualSegmentation = useMemo(
+    () => (hasInlineRefs ? segmentInlineReferences(para.text, para.inlineRefs!) : null),
+    [hasInlineRefs, para.inlineRefs, para.text],
   );
-  const level = heading ? 1 : (rich?.level ?? 0);
-  const Line = level ? (`h${level}` as "h1") : "p";
+  const legacySegmentation = useMemo(
+    () =>
+      hasInlineRefs
+        ? { segments: [], fallback: [] }
+        : segmentInlineFootnotes(
+            para.text,
+            hidden ? [] : verifiedFootnotes(para.text, para.footnotes ?? []),
+          ),
+    [hasInlineRefs, hidden, para.footnotes, para.text],
+  );
+  const level = headingLevel || publisher?.headingLevel || 0;
+  const isChapterHeading = headingLevel === 1 && publisher?.role === "heading";
+  const Line = level ? (`h${Math.min(6, Math.max(1, level))}` as "h1") : "p";
   const image = para.imageUrl;
-  const noIndent = hasExplicitLineBreaks(para);
+  const role = publisher?.role;
+  const noIndent =
+    hasExplicitLineBreaks(para) ||
+    Boolean(role && role !== "body") ||
+    Boolean(para.isCaption || rich?.caption || rich?.epigraph);
   let sliceIndex = 0;
   const renderSliceText = (start: number, end: number, text: ReactNode) => {
     const at = sliceIndex;
@@ -374,7 +407,7 @@ const Paragraph = memo(function Paragraph({
         data-reader-interactive="true"
         onClick={(event) => {
           event.stopPropagation();
-          if (event.currentTarget.closest(".inline-note-anchor")) return;
+          if (event.currentTarget.closest(".inline-note-anchor, .reader-internal-link")) return;
           if (!window.getSelection()?.toString())
             onSelect(selectMark(event.currentTarget.getBoundingClientRect(), slice.marks));
         }}
@@ -383,59 +416,183 @@ const Paragraph = memo(function Paragraph({
       </mark>
     );
   };
-  const anchored = new Set<InlineFootnote>();
+  const anchored = new Map<string, { primary: InlineFootnote; group: InlineFootnote[] }>();
+  const fallbackNotes: InlineFootnote[] = [];
+  const fallbackNavs: import("@powlshaw/contracts").ReaderNavigationRef[] = [];
+  if (dualSegmentation) {
+    for (const ref of dualSegmentation.fallback) {
+      if (ref.channel === "annotation") {
+        const body = annotationBodies?.[ref.definitionId];
+        if (body) fallbackNotes.push(annotationNote(ref, body));
+      } else {
+        fallbackNavs.push(ref);
+      }
+    }
+  } else {
+    fallbackNotes.push(...legacySegmentation.fallback);
+  }
   const sourceContent = hidden
     ? para.text
-    : segments.map(({ start, end, notes }) => {
-        const note = notes[0];
-        const textCue = note && isNoteMarker(note) ? undefined : cue;
-        const renderTextChunk = (from: number, to: number) =>
-          !rich && !textCue && !publisher && slices.length === 1
-            ? renderSliceText(from, to, para.text.slice(from, to))
-            : renderInlineText(
-                para.text,
-                inlineGroups(from, to, rich, textCue, slices, publisher),
-                renderSliceText,
-              );
-        const parts = injectInlineImages(
-          start,
-          end,
-          para.text.length,
-          sortedInlineSlots,
-          smartGlyph,
-          renderTextChunk,
-        );
-        if (!note) return parts;
-        anchored.add(note);
-        return (
-          <label
-            key={start}
-            htmlFor={`${noteId}-${note.id}`}
-            className="inline-note-anchor"
-            onPointerDown={(event) => event.stopPropagation()}
-            onPointerUp={(event) => event.stopPropagation()}
-            onMouseDown={(event) => event.stopPropagation()}
-            data-note-marker={isNoteMarker(note) || undefined}
-            data-reader-interactive="true"
-            ref={(node) => {
-              if (node) anchors.set(note.id, node);
-              else anchors.delete(note.id);
-            }}
-            onClick={(event) => {
-              event.stopPropagation();
-              const selection = window.getSelection();
-              if (
-                selection &&
-                !selection.isCollapsed &&
-                selection.containsNode(event.currentTarget, true)
-              )
+    : dualSegmentation
+      ? dualSegmentation.segments.map(({ start, end, annotations, navigation }) => {
+          const resolvedNotes: InlineFootnote[] = [];
+          for (const ref of annotations) {
+            const body = annotationBodies?.[ref.definitionId];
+            if (body) resolvedNotes.push(annotationNote(ref, body));
+          }
+          const primaryNote = resolvedNotes[0];
+          const primaryNav = !primaryNote ? navigation[0] : undefined;
+          const textCue = primaryNote && isNoteMarker(primaryNote) ? undefined : cue;
+          const renderTextChunk = (from: number, to: number) =>
+            !rich && !textCue && !publisher && slices.length === 1
+              ? renderSliceText(from, to, para.text.slice(from, to))
+              : renderInlineText(
+                  para.text,
+                  inlineGroups(from, to, rich, textCue, slices, publisher),
+                  renderSliceText,
+                );
+          const parts = injectInlineImages(
+            start,
+            end,
+            para.text.length,
+            sortedInlineSlots,
+            smartGlyph,
+            renderTextChunk,
+          );
+          if (primaryNote) {
+            const existing = anchored.get(primaryNote.id);
+            if (!existing) {
+              anchored.set(primaryNote.id, { primary: primaryNote, group: [...resolvedNotes] });
+            } else {
+              for (const item of resolvedNotes) {
+                if (!existing.group.some((n) => n.id === item.id)) existing.group.push(item);
+              }
+            }
+            return (
+              <label
+                key={start}
+                htmlFor={`${noteId}-${primaryNote.id}`}
+                className="inline-note-anchor"
+                data-inline-ref-id={primaryNote.id}
+                onPointerDown={(event) => event.stopPropagation()}
+                onPointerUp={(event) => event.stopPropagation()}
+                onMouseDown={(event) => event.stopPropagation()}
+                data-note-marker={isNoteMarker(primaryNote) || undefined}
+                data-reader-interactive="true"
+                ref={(node) => {
+                  if (node) anchors.set(primaryNote.id, node);
+                  else anchors.delete(primaryNote.id);
+                }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  event.preventDefault();
+                  const selection = window.getSelection();
+                  if (
+                    selection &&
+                    !selection.isCollapsed &&
+                    selection.containsNode(event.currentTarget, true)
+                  )
+                    return;
+                  openInlineNoteGroup(
+                    [{ element: event.currentTarget, refId: primaryNote.id }],
+                    event.clientX,
+                    event.clientY,
+                  );
+                }}
+              >
+                {parts}
+              </label>
+            );
+          }
+          if (primaryNav) {
+            return (
+              <button
+                key={start}
+                type="button"
+                className="reader-internal-link"
+                data-inline-ref-id={primaryNav.id}
+                data-kind={primaryNav.kind}
+                data-reader-interactive="true"
+                onPointerDown={(event) => event.stopPropagation()}
+                onPointerUp={(event) => event.stopPropagation()}
+                onMouseDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  const selection = window.getSelection();
+                  if (
+                    selection &&
+                    !selection.isCollapsed &&
+                    selection.containsNode(event.currentTarget, true)
+                  )
+                    return;
+                  onNavigateInternal?.(primaryNav.target, primaryNav.kind);
+                }}
+              >
+                {parts}
+              </button>
+            );
+          }
+          return parts;
+        })
+      : legacySegmentation.segments.map(({ start, end, notes }) => {
+          const note = notes[0];
+          const textCue = note && isNoteMarker(note) ? undefined : cue;
+          const renderTextChunk = (from: number, to: number) =>
+            !rich && !textCue && !publisher && slices.length === 1
+              ? renderSliceText(from, to, para.text.slice(from, to))
+              : renderInlineText(
+                  para.text,
+                  inlineGroups(from, to, rich, textCue, slices, publisher),
+                  renderSliceText,
+                );
+          const parts = injectInlineImages(
+            start,
+            end,
+            para.text.length,
+            sortedInlineSlots,
+            smartGlyph,
+            renderTextChunk,
+          );
+          if (!note) return parts;
+          if (!anchored.has(note.id)) {
+            anchored.set(note.id, { primary: note, group: [...notes] });
+          }
+          return (
+            <label
+              key={start}
+              htmlFor={`${noteId}-${note.id}`}
+              className="inline-note-anchor"
+              data-inline-ref-id={note.id}
+              onPointerDown={(event) => event.stopPropagation()}
+              onPointerUp={(event) => event.stopPropagation()}
+              onMouseDown={(event) => event.stopPropagation()}
+              data-note-marker={isNoteMarker(note) || undefined}
+              data-reader-interactive="true"
+              ref={(node) => {
+                if (node) anchors.set(note.id, node);
+                else anchors.delete(note.id);
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
                 event.preventDefault();
-            }}
-          >
-            {parts}
-          </label>
-        );
-      });
+                const selection = window.getSelection();
+                if (
+                  selection &&
+                  !selection.isCollapsed &&
+                  selection.containsNode(event.currentTarget, true)
+                )
+                  return;
+                openInlineNoteGroup(
+                  [{ element: event.currentTarget, refId: note.id }],
+                  event.clientX,
+                  event.clientY,
+                );
+              }}
+            >
+              {parts}
+            </label>
+          );
+        });
   const showTranslation =
     translationMode !== "off" && !hidden && para.text.trim().length > 0 && Boolean(translation);
   const hideOriginal =
@@ -447,15 +604,18 @@ const Paragraph = memo(function Paragraph({
     <section
       className="reader-paragraph"
       style={publisher?.container}
+      data-role={role}
+      data-heading-level={level || undefined}
+      data-list-depth={publisher?.listDepth}
       data-special={publisher?.special || undefined}
       data-publisher={publisher && !publisher.semanticOnly ? "true" : undefined}
       data-publisher-vertical={publisher?.line.writingMode === "vertical-rl" || undefined}
       data-jump-focus={jumpFocused || undefined}
       data-no-indent={noIndent || undefined}
-      data-poetry={noIndent || undefined}
-      data-quoted={rich?.quoted || undefined}
-      data-caption={para.isCaption || rich?.caption || undefined}
-      data-epigraph={rich?.epigraph || undefined}
+      data-poetry={role === "verse" || role === "stanza" || undefined}
+      data-quoted={role === "quote" || undefined}
+      data-caption={role === "caption" || para.isCaption || rich?.caption || undefined}
+      data-epigraph={role === "epigraph" || undefined}
     >
       {image && (
         <button
@@ -478,12 +638,9 @@ const Paragraph = memo(function Paragraph({
         </button>
       )}
       <Line
-        style={
-          publisher?.line ??
-          (rich?.quoted || rich?.caption || para.isCaption ? undefined : readerTextStyle)
-        }
+        style={publisher?.line ?? readerTextStyle}
         className={
-          heading ? "reader-chapter-title" : level ? "reader-subhead ps-prose" : "ps-prose"
+          isChapterHeading ? "reader-chapter-title" : level ? "reader-subhead ps-prose" : "ps-prose"
         }
       >
         <span
@@ -516,12 +673,44 @@ const Paragraph = memo(function Paragraph({
           </span>
         )}
         {!hidden &&
-          [...anchored, ...fallback].map((note) => (
+          [...anchored.values()].map(({ primary, group }) => (
+            <InlineNote
+              key={primary.id}
+              triggerId={`${noteId}-${primary.id}`}
+              note={primary}
+              {...(group.length > 1 ? { notes: group } : {})}
+              anchor={() => anchors.get(primary.id) ?? null}
+              onJump={onJumpFootnote}
+              onOpen={onOpenFootnote}
+            />
+          ))}
+        {!hidden &&
+          fallbackNavs.map((nav) => (
+            <button
+              key={nav.id}
+              type="button"
+              className="reader-internal-link"
+              data-inline-ref-id={nav.id}
+              data-kind={nav.kind}
+              data-ps-skip="true"
+              data-reader-interactive="true"
+              onPointerDown={(event) => event.stopPropagation()}
+              onPointerUp={(event) => event.stopPropagation()}
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onNavigateInternal?.(nav.target, nav.kind);
+              }}
+            >
+              {nav.anchor.label}
+            </button>
+          ))}
+        {!hidden &&
+          fallbackNotes.map((note) => (
             <InlineNote
               key={note.id}
               triggerId={`${noteId}-${note.id}`}
               note={note}
-              anchor={anchored.has(note) ? () => anchors.get(note.id) ?? null : undefined}
               onJump={onJumpFootnote}
               onOpen={onOpenFootnote}
             />
@@ -1032,6 +1221,7 @@ function ReadyReaderCanvas({
   focusFrozen,
   resumeCue = false,
   onJumpFootnote,
+  onNavigateInternal,
   onOpenFootnote,
   translationMode,
   translationVersion = 0,
@@ -1048,18 +1238,16 @@ function ReadyReaderCanvas({
   const isLastChapter = !next;
   const nextTitle = next?.title?.trim();
   const mode = publisherMode(prefs);
-  const presentation = useMemo(
-    () => publisherPresentation(chapter, mode, reader.publisherEdits),
-    [chapter, mode, reader.publisherEdits],
+  const rich = useMemo(() => richChapter(chapter), [chapter]);
+  const resolved = useMemo(
+    () => resolveChapterTypography(chapter, mode, reader.publisherEdits, rich),
+    [chapter, mode, reader.publisherEdits, rich],
   );
+  const presentation = resolved.invalidPublisher ? null : resolved;
   const canvas = presentation?.canvas;
-  const blocks = useMemo(
-    () => (mode === "uniform" && !canvas ? uniformSemantics(chapter) : presentation?.paragraphs),
-    [chapter, mode, presentation, canvas],
-  );
-  const bodyFont = (chapter.publisher ? mode === "preserve" : prefs.usePublisherStyles)
-    ? "var(--font-body-serif)"
-    : activeFont.cssFamily;
+  const blocks = resolved.paragraphs;
+  const effectiveFontSize = resolved.usesPublisherBaseFont ? prefs.fontSizePx : fontSize;
+  const bodyFont = resolved.usesPublisherBaseFont ? "var(--font-body-serif)" : activeFont.cssFamily;
   const fontFamily =
     prefs.writingDirection === "vertical-rl" ? `"PS Vertical Punct", ${bodyFont}` : bodyFont;
   const standalone = isStandaloneImage(chapter);
@@ -1165,13 +1353,15 @@ function ReadyReaderCanvas({
         standalone && !bubbleCountsByParagraph.size,
         bubbleLayoutKey,
         fontFamily,
-        fontSize,
+        effectiveFontSize,
         reader.publisherEdits,
         display.chrome.effective,
         display.showHeader,
-        display.folioMode !== "off",
+        display.folioMode !== "off" || display.showRemainingTime,
         translationMode ?? "off",
         translationVersion,
+        chapter.contentVersion ?? 0,
+        chapter.semanticGeneration ?? 0,
       ]),
     });
   useReadingFocus(frame, readingFocus, focusFrozen, paged, vertical, chapter);
@@ -1190,49 +1380,53 @@ function ReadyReaderCanvas({
     }
     return map;
   }, [marks]);
-  // TXT chapter splitting keeps the heading as a real paragraph. Render that
-  // paragraph in place so its selection, notes and search offsets stay valid.
-  const first = chapter.paragraphs[0];
-  const heading =
-    first &&
-    !first.imageUrl &&
-    !first.hasHeimu &&
-    chapter.title.trim() &&
-    first.text.trim() === chapter.title.trim()
-      ? first
-      : undefined;
-  const rich = useMemo(() => richChapter(chapter), [chapter]);
+  const titleDecision = useMemo(
+    () => resolveChapterTitleDisplay(chapter, book.title, rich),
+    [chapter, book.title, rich],
+  );
   const smartGlyph = display.smartGlyph.enabled;
   const activeTranslationMode = translationMode ?? "off";
   // A progress update should not rebuild every paragraph in a long chapter.
   const paragraphs = useMemo(
     () =>
-      chapter.paragraphs.map((para) => (
-        <Paragraph
-          key={para.id}
-          para={para}
-          publisher={blocks?.get(para.index)}
-          heading={para === heading}
-          rich={rich?.get(para.index)}
-          cue={cue?.body === chapter.paragraphs && cue.index === para.index ? cue.range : undefined}
-          marks={grouped.get(para.index) ?? noMarks}
-          jumpFocused={jumpFocus === para.index}
-          onSelect={onSelect}
-          onImage={onImage}
-          onDiscuss={onDiscuss}
-          bubbleCount={bubbleCountsByParagraph.get(para.index) ?? 0}
-          onJumpFootnote={onJumpFootnote}
-          onOpenFootnote={onOpenFootnote}
-          smartGlyph={smartGlyph}
-          translationMode={activeTranslationMode}
-          translation={translations?.get(para.index)}
-          onRetryTranslation={onRetryTranslation}
-        />
-      )),
+      chapter.paragraphs.map((para) => {
+        const headingLevel =
+          titleDecision.display === "existing_heading" &&
+          titleDecision.headingParagraphIndex === para.index
+            ? titleDecision.headingLevel
+            : 0;
+        return (
+          <Paragraph
+            key={para.id}
+            para={para}
+            publisher={blocks.get(para.index)}
+            headingLevel={headingLevel}
+            rich={rich?.get(para.index)}
+            cue={
+              cue?.body === chapter.paragraphs && cue.index === para.index ? cue.range : undefined
+            }
+            marks={grouped.get(para.index) ?? noMarks}
+            jumpFocused={jumpFocus === para.index}
+            annotationBodies={chapter.annotationBodies}
+            onSelect={onSelect}
+            onImage={onImage}
+            onDiscuss={onDiscuss}
+            bubbleCount={bubbleCountsByParagraph.get(para.index) ?? 0}
+            onJumpFootnote={onJumpFootnote}
+            onNavigateInternal={onNavigateInternal}
+            onOpenFootnote={onOpenFootnote}
+            smartGlyph={smartGlyph}
+            translationMode={activeTranslationMode}
+            translation={translations?.get(para.index)}
+            onRetryTranslation={onRetryTranslation}
+          />
+        );
+      }),
     [
       chapter.paragraphs,
+      chapter.annotationBodies,
       blocks,
-      heading,
+      titleDecision,
       rich,
       cue,
       grouped,
@@ -1242,6 +1436,7 @@ function ReadyReaderCanvas({
       onDiscuss,
       bubbleCountsByParagraph,
       onJumpFootnote,
+      onNavigateInternal,
       onOpenFootnote,
       smartGlyph,
       activeTranslationMode,
@@ -1249,6 +1444,41 @@ function ReadyReaderCanvas({
       onRetryTranslation,
     ],
   );
+  const renderedFlow = useMemo(() => {
+    if (canvas || !resolved.groups.length) return paragraphs;
+    const byParent = new Map<string | undefined, ResolvedFlowGroup[]>();
+    for (const group of resolved.groups) {
+      const list = byParent.get(group.parentId) ?? [];
+      list.push(group);
+      byParent.set(group.parentId, list);
+    }
+    const renderRange = (start: number, end: number, parentId?: string): ReactNode[] => {
+      const children = (byParent.get(parentId) ?? [])
+        .filter((g) => g.start >= start && g.endExclusive <= end)
+        .sort((a, b) => a.start - b.start || b.endExclusive - a.endExclusive);
+      const nodes: ReactNode[] = [];
+      let cursor = start;
+      for (const group of children) {
+        if (group.start < cursor) continue;
+        if (group.start > cursor) nodes.push(...paragraphs.slice(cursor, group.start));
+        nodes.push(
+          <div
+            key={`group-${group.id}`}
+            className="reader-flow-group"
+            data-kind={group.kind}
+            data-rule={group.rule}
+            style={group.style}
+          >
+            {renderRange(group.start, group.endExclusive, group.id)}
+          </div>,
+        );
+        cursor = group.endExclusive;
+      }
+      if (cursor < end) nodes.push(...paragraphs.slice(cursor, end));
+      return nodes;
+    };
+    return renderRange(0, paragraphs.length, undefined);
+  }, [canvas, paragraphs, resolved.groups]);
 
   useEffect(() => {
     let timer = 0;
@@ -1300,7 +1530,7 @@ function ReadyReaderCanvas({
     "--reader-edge": "0px",
     "--reader-gap": `${columnGap}px`,
     "--ps-reader-font": fontFamily,
-    fontSize,
+    fontSize: effectiveFontSize,
   } as CSSProperties;
   return (
     <div
@@ -1310,7 +1540,9 @@ function ReadyReaderCanvas({
       data-placed={placed ? "true" : "false"}
       inert={!placed}
       data-cue-axis={vertical ? "vertical" : "horizontal"}
-      data-folio-visible={display.folioMode !== "off" ? "true" : "false"}
+      data-folio-visible={
+        display.folioMode !== "off" || display.showRemainingTime ? "true" : "false"
+      }
       data-chrome-hidden={display.chrome.effective === true ? "true" : "false"}
       data-meta-visible={display.showHeader ? "true" : "false"}
       data-reader-book={book.id}
@@ -1390,9 +1622,9 @@ function ReadyReaderCanvas({
               lineHeight: prefs.lineHeight,
             }}
           >
-            {!heading && !fullImage && !canvas && (
+            {titleDecision.display === "synthetic_toc" && !fullImage && !canvas && (
               <h1 className="reader-chapter-title" style={readerTextStyle}>
-                {chapter.title || book.title}
+                {titleDecision.title}
               </h1>
             )}
             {readable ? (
@@ -1405,7 +1637,7 @@ function ReadyReaderCanvas({
                   )) ?? paragraphs}
                 </PublisherCanvas>
               ) : (
-                paragraphs
+                renderedFlow
               )
             ) : (
               <div className="reader-chapter-status">

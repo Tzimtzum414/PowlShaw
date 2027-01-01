@@ -38,8 +38,8 @@ fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
     )?
     .execute(params![book, version])?;
     let mut query = tx.prepare_cached(
-        "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(title,''),kind,c.chars
-         FROM spine_items s JOIN temp.reader_counts c ON c.id=s.id
+        "SELECT ordinal,coalesce(stable_chapter_key,href),coalesce(s.title,''),kind,c.chars,title_meta_json,content_version,b.semantic_generation
+         FROM spine_items s JOIN temp.reader_counts c ON c.id=s.id JOIN local_books b ON b.id=s.book_id
          WHERE book_id=? ORDER BY ordinal",
     )?;
     let mut rows = query.query([book])?;
@@ -47,7 +47,9 @@ fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
     let mut comic = true;
     while let Some(row) = rows.next()? {
         comic &= row.get_ref(3)?.as_str()? == "comic_page";
-        toc.push(json!({"index":row.get::<_,u64>(0)?, "key":row.get_ref(1)?.as_str()?, "title":row.get_ref(2)?.as_str()?, "wordCount":row.get::<_,u64>(4)?}));
+        let index = row.get(0)?;
+        let meta = ps_db::read_title(row.get_ref(2)?.as_str()?, index, row.get(5)?, &[]);
+        toc.push(json!({"index":index, "key":row.get_ref(1)?.as_str()?, "title":meta["navigationTitle"],"titleMetadata":meta,"contentVersion":row.get::<_,u64>(6)?,"semanticGeneration":row.get::<_,u64>(7)?, "wordCount":row.get::<_,u64>(4)?}));
     }
     drop(rows);
     drop(query);

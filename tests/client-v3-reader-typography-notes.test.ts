@@ -60,7 +60,7 @@ describe("EPUB typography", () => {
     expect(result?.get(2)).toMatchObject({
       quoted: true,
       epigraph: true,
-      styles: [{ start: 3, end: 4, style: "em" }],
+      styles: [{ start: 3, end: 4, style: "cite" }],
       rubies: [{ start: 4, end: 5, text: "shui" }],
     });
     for (let i = 4; i <= 8; i++) expect(result?.get(i)?.caption).toBe(true);

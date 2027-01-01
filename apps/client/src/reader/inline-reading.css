@@ -32,58 +32,57 @@
   content: attr(data-count);
 }
 
-/* 汉字、假名没有真正的斜体，强调改用楷体；西文仍用斜体 */
-.reader-em {
-  font-style: italic;
-  font-family: "Iowan Old Style", Georgia, "Kaiti SC", STKaiti, KaiTi, serif;
+/* 脚本感知强调：西文真斜体，中文保持直立克制强调，不破坏数字与标点间距 */
+.reader-em,
+.reader-i,
+.reader-cite,
+.reader-dfn {
+  font-style: normal;
   font-synthesis-style: none;
+}
+.reader-em-latin {
+  font-style: italic;
+}
+.reader-em-cjk {
+  font-style: normal;
+  font-weight: 500;
+}
+.reader-em-upright {
+  font-style: normal;
 }
 .reader-strong {
   font-weight: 600;
 }
 .reader-small {
-  font-size: 0.86em;
+  font-size: 0.88em;
 }
+/* 上下标零行高相对位移，绝不撑高行盒导致行距不均或分页半行裁切 */
 .reader-sup,
 .reader-sub {
   font-size: 0.72em;
-  line-height: 1;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
 }
 .reader-sup {
-  vertical-align: super;
+  top: -0.42em;
 }
 .reader-sub {
-  vertical-align: sub;
+  bottom: -0.22em;
 }
 .reader-code {
   font-family: var(--font-mono);
-  font-size: 0.9em;
+  font-size: 0.92em;
 }
 .reader-strike {
   text-decoration: line-through;
 }
-.reader-paragraph[data-quoted] {
-  padding-inline: 1.05em 0.35em;
-  padding-block: 0.25em;
-  margin-block: 0.65em 0.95em;
-  border-inline-start: 2px solid
-    color-mix(in oklab, var(--accent-vermilion) 52%, var(--border-hair));
-  color: var(--ink-primary);
-}
-.reader-paragraph:is([data-quoted], [data-epigraph]) > p {
-  font-family: var(--font-marginalia), var(--ps-reader-font);
-}
-.reader-paragraph[data-epigraph] {
-  padding-inline: 1.2em;
-  margin-block: 0.7em 1em;
-  border-inline-start: none;
-  color: var(--ink-primary);
-}
 .reader-paragraph[data-caption] > p {
   text-indent: 0;
   text-align: center;
-  font: 500 max(12px, 0.86em)/1.6 var(--font-marginalia);
-  color: var(--ink-primary);
+  font-size: max(12px, 0.88em);
+  line-height: 1.6;
+  color: var(--ink-secondary);
 }
 
 /* 行内生僻字与行内小图：保持正文流不换行，透明遮罩随 10 套阅读纸和纯黑 DK2 墨色变化 */
@@ -125,7 +124,7 @@
   display: inline-block;
   height: 1.15em;
   width: auto;
-  max-width: 100%;
+  max-width: max(0px, calc(100% - 0.24em));
   vertical-align: -0.18em;
   margin-inline: 0.12em;
   object-fit: contain;
@@ -134,7 +133,7 @@
   display: inline-block;
   height: auto;
   max-height: 2.2em;
-  max-width: 100%;
+  max-width: max(0px, calc(100% - 0.3em));
   vertical-align: middle;
   margin-inline: 0.15em;
   object-fit: contain;
@@ -224,7 +223,8 @@
 }
 
 /* The label is the original glyph. Its native control and popover stay out
-   of the paragraph's UTF-16 text stream. */
+   of the paragraph's UTF-16 text stream. Coarse-pointer 44px hit expansion is
+   handled geometrically without overflowing pseudo-elements. */
 .inline-note-anchor {
   cursor: pointer;
   touch-action: manipulation;
@@ -233,20 +233,44 @@
   text-decoration: underline dotted var(--accent-vermilion);
   text-underline-offset: 0.16em;
 }
+.inline-note-anchor[data-keyboard-focus="true"] {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
 
-@media (pointer: coarse) {
-  .inline-note-anchor::after {
-    content: "";
-    position: absolute;
-    inset: 50% auto auto 50%;
-    width: 44px;
-    height: 44px;
-    transform: translate(-50%, -50%);
+/* 书内目录与交叉跳转链接：素净克制，绝不与注释红虚线混淆 */
+.reader-internal-link {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  letter-spacing: inherit;
+  text-align: inherit;
+  color: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  text-decoration: none;
+}
+.reader-internal-link[data-kind="internal_link"],
+.reader-internal-link[data-kind="index_reference"],
+.reader-internal-link[data-kind="backlink"] {
+  text-decoration: underline solid color-mix(in oklab, var(--ink-secondary) 48%, transparent);
+  text-underline-offset: 0.2em;
+}
+@media (hover: hover) and (pointer: fine) {
+  .reader-internal-link:hover {
+    text-decoration: underline solid var(--ink-secondary);
+    text-underline-offset: 0.2em;
   }
 }
-.inline-note-anchor[data-note-focus] {
-  outline: 2px solid var(--accent-vermilion);
+.reader-internal-link:focus-visible {
+  outline: 2px solid var(--ink-primary);
   outline-offset: 2px;
+  border-radius: 2px;
 }
 
 .inline-note-popover[open] {
@@ -361,9 +385,9 @@
   visibility: hidden;
 }
 .reader-canvas[data-gesture-hint]:has(.reader-finis[data-visible="true"])::after {
-  top: var(--reader-inset-top);
-  bottom: auto;
-  background: var(--bg-sheet);
+  bottom: calc(var(--reader-bottom) + 40px);
+  top: auto;
+  background: var(--bg-whisper);
 }
 .reader-canvas[data-hint-fading]::after {
   opacity: 0;

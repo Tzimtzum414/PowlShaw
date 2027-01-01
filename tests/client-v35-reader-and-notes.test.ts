@@ -138,13 +138,13 @@ describe("v3.5 optical sizing & device/cloud layered typography (#4, #14, #15)",
       },
     };
     const smart = publisherPresentation(ch, "smart")!;
-    // Quote no longer inherits cursive or oversized 1.35em font!
+    // Quote no longer inherits cursive or oversized 1.35em font; flow group owns horizontal inset
     expect(smart.paragraphs.get(1)?.line.fontFamily).toBeUndefined();
     expect(smart.paragraphs.get(1)?.line.fontSize).toBeUndefined();
-    expect(smart.paragraphs.get(1)?.container.paddingInlineStart).toBe("1.1em");
+    expect(smart.groups[0]?.style.paddingInline).toBe("1.1em");
     expect(smart.cursive).toBe(false);
     // Heading keeps clean semantic scale
-    expect(smart.paragraphs.get(2)?.line.fontSize).toBe("1.2em");
+    expect(smart.paragraphs.get(2)?.line.fontSize).toBe("1.24em");
     expect(smart.paragraphs.get(2)?.line.fontWeight).toBe(600);
   });
 });

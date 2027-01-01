@@ -6,6 +6,60 @@ use serde_json::{Value as V, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use zip::ZipArchive;
 
+fn group_kind(n: Node) -> Option<&'static str> {
+    match n.tag_name().name() {
+        "figure" => Some("figure"),
+        "ol" | "ul" => Some("list"),
+        "table" => Some("table"),
+        "blockquote" => Some("quote"),
+        "div" | "section" | "article" | "body" | "aside" | "nav" | "main" | "header" | "footer" => {
+            crate::publisher_styles::role(n).filter(|r| {
+                matches!(
+                    *r,
+                    "quote" | "epigraph" | "letter" | "verse" | "copyright" | "title_page" | "toc"
+                )
+            })
+        }
+        _ => None,
+    }
+}
+#[derive(Default)]
+struct Groups {
+    active: Vec<(usize, usize)>,
+    data: Vec<V>,
+}
+impl Groups {
+    fn open(&mut self, n: Node, style: Option<String>) {
+        if self.data.len() >= 4096 {
+            return;
+        }
+        let Some(kind) = group_kind(n) else { return };
+        let index = self.data.len();
+        let mut group = json!({"id":format!("g{index}"),"kind":kind});
+        if let Some(id) = style {
+            group["styleId"] = json!(id);
+        }
+        if let Some((_, parent)) = self.active.last() {
+            group["parentId"] = self.data[*parent]["id"].clone();
+        }
+        if kind == "list" {
+            group["ordered"] = json!(n.has_tag_name("ol"));
+        }
+        self.data.push(group);
+        self.active.push((n.range().end, index));
+    }
+    fn record(&mut self, i: usize, p: &mut V) {
+        for &(_, index) in &self.active {
+            let g = &mut self.data[index];
+            if g["start"].is_null() {
+                g["start"] = json!(i);
+            }
+            g["endExclusive"] = json!(i + 1);
+            p["groupId"] = g["id"].clone();
+        }
+    }
+}
+
 fn viewport(root: Node) -> Option<V> {
     let s = root
         .descendants()
@@ -75,6 +129,15 @@ impl<'a> Publisher<'a> {
             data_budget: 32 << 20,
         }
     }
+    fn intern_semantic(&mut self) -> Option<String> {
+        if self.styles["semantic"].is_null() {
+            if self.styles.as_object()?.len() >= 4096 {
+                return None;
+            }
+            self.styles["semantic"] = json!({});
+        }
+        Some("semantic".into())
+    }
     fn intern(&mut self, mut style: V) -> Option<String> {
         let obj = style.as_object_mut()?;
         obj.remove("_family");
@@ -86,7 +149,7 @@ impl<'a> Publisher<'a> {
         if let Some(id) = self.ids.get(&key) {
             return Some(id.clone());
         }
-        if self.ids.len() >= 4096 {
+        if self.styles.as_object()?.len() >= 4096 {
             return None;
         }
         let id = format!("s{}", self.ids.len());
@@ -118,6 +181,9 @@ impl<'a> Publisher<'a> {
             &mut self.css_budget,
         );
         let mut paragraphs = json!({});
+        let mut groups = Groups::default();
+        let mut document_role = "body";
+        let mut blocks = Vec::<(usize, V)>::new();
         let mut positions = Positions::default();
         let mut stack = Vec::new();
         // Carry the preceding stored character with each UTF-16 offset.
@@ -152,6 +218,19 @@ impl<'a> Publisher<'a> {
             {
                 stack.pop();
             }
+            while groups
+                .active
+                .last()
+                .is_some_and(|(end, _)| *end <= n.range().start)
+            {
+                groups.active.pop();
+            }
+            while blocks
+                .last()
+                .is_some_and(|(end, _)| *end <= n.range().start)
+            {
+                blocks.pop();
+            }
             if stack.len() > 64 || records > 32768 {
                 return None;
             }
@@ -166,39 +245,69 @@ impl<'a> Publisher<'a> {
                 }
                 let parent = stack.last().map_or(&base, |(_, v, _, _)| v);
                 let style = sheet.compute(n, parent)?;
-                let id = self.intern(style.clone());
-                let block = if matches!(
-                    tag,
-                    "p" | "div"
-                        | "section"
-                        | "article"
-                        | "blockquote"
-                        | "body"
-                        | "li"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "pre"
-                        | "td"
-                        | "th"
-                        | "figcaption"
-                        | "address"
-                        | "img"
-                        | "image"
-                ) {
+                let is_group = group_kind(n).is_some();
+                // Only document-level containers (<body> itself) may set documentRole so
+                // a local <section class="epigraph"> never leaks onto trailing prose.
+                if document_role == "body" && n == body {
+                    document_role = match crate::publisher_styles::role(n) {
+                        Some(r @ ("toc" | "title_page" | "copyright" | "epigraph")) => r,
+                        Some("footnote") => "notes",
+                        _ => match n.attribute(("http://www.idpf.org/2007/ops", "type")) {
+                            Some(v) if v.contains("frontmatter") => "frontmatter",
+                            Some(v) if v.contains("backmatter") => "backmatter",
+                            _ => "body",
+                        },
+                    };
+                }
+                if is_group {
+                    groups.open(n, self.intern(style.clone()));
+                }
+                let id = if is_group {
+                    None
+                } else {
+                    self.intern(style.clone())
+                };
+                let block = if is_group
+                    || matches!(
+                        tag,
+                        "p" | "div"
+                            | "section"
+                            | "article"
+                            | "blockquote"
+                            | "body"
+                            | "li"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "pre"
+                            | "td"
+                            | "th"
+                            | "figcaption"
+                            | "caption"
+                            | "aside"
+                            | "header"
+                            | "footer"
+                            | "main"
+                            | "address"
+                            | "img"
+                            | "image"
+                    ) {
+                    blocks.push((n.range().end, style.clone()));
                     id.clone()
                 } else {
                     stack
                         .last()
                         .and_then(|(_, _, v, _): &(_, _, Option<String>, _)| v.clone())
                 };
-                if canvas.is_some()
-                    && matches!(tag, "img" | "image")
+                if matches!(tag, "img" | "image")
                     && let Some((i, _)) = image.next()
                 {
+                    if !groups.active.is_empty() {
+                        groups.record(i, &mut paragraphs[i.to_string()]);
+                    }
                     positions.record(
                         i,
                         stack
@@ -213,8 +322,34 @@ impl<'a> Publisher<'a> {
             if !n.is_text() {
                 continue;
             }
-            let (_, style, block, id) = stack.last()?;
-            let preserve = matches!(style["whiteSpace"].as_str(), Some("pre-wrap" | "pre-line"));
+            let (_, style, block, _) = stack.last()?;
+            let block_style = blocks.last().map_or(&base, |(_, v)| v);
+            let semantic = n.ancestors().find_map(|a| {
+                Some(match a.tag_name().name() {
+                    v @ ("em" | "i" | "cite" | "dfn" | "strong" | "small" | "code" | "sup"
+                    | "sub") => v,
+                    "b" => "strong",
+                    "strike" | "s" | "del" => "strike",
+                    _ => return None,
+                })
+            });
+            let mut diff = style.clone();
+            diff.as_object_mut()?
+                .retain(|k, v| !k.starts_with('_') && block_style[k] != *v);
+            if let Some(size) = diff["relativeFontSize"].as_f64() {
+                diff["relativeFontSize"] = json!(
+                    (size / block_style["relativeFontSize"].as_f64().unwrap_or(1.)).clamp(0.5, 3.)
+                );
+            }
+            let id = if semantic.is_some() && diff == json!({}) {
+                self.intern_semantic()
+            } else {
+                self.intern(diff)
+            };
+            let preserve = matches!(
+                style["whiteSpace"].as_str(),
+                Some("pre-wrap" | "pre-line" | "pre")
+            );
             let mut run = None;
             let mut recorded = None;
             for c in n.text()?.chars() {
@@ -237,7 +372,14 @@ impl<'a> Publisher<'a> {
                     current = Some(i);
                     pending = false;
                     run = None;
-                    let p = json!({"styleId":block,"runs":[],"breaks":[]});
+                    let mut p = json!({"styleId":block,"runs":[],"breaks":[]});
+                    if let Some(r) = block_style["semanticRole"].as_str() {
+                        p["role"] = json!(r);
+                    }
+                    if let Some(level) = block_style["headingLevel"].as_u64() {
+                        p["headingLevel"] = json!(level);
+                    }
+                    groups.record(i, &mut p);
                     paragraphs[i.to_string()] = p;
                 }
                 if pending {
@@ -249,13 +391,17 @@ impl<'a> Publisher<'a> {
                     }
                     pending = false;
                 }
-                if id != block && id.is_some() {
+                if let Some(id) = &id {
                     let runs = paragraphs[i.to_string()]["runs"].as_array_mut()?;
                     if run.is_none() {
                         if runs.len() >= 2048 {
                             return None;
                         }
-                        runs.push(json!({"start":offset,"styleId":id}));
+                        let mut data = json!({"start":offset,"styleId":id});
+                        if let Some(s) = semantic {
+                            data["semantic"] = json!(s);
+                        }
+                        runs.push(data);
                         records += 1;
                         run = Some(());
                     }
@@ -272,14 +418,27 @@ impl<'a> Publisher<'a> {
         let mut layout = positions.finish(canvas, &mut paragraphs, lines.len());
         paragraphs.as_object_mut()?.retain(|_, v| {
             !v["styleId"].is_null()
+                || !v["groupId"].is_null()
+                || !v["role"].is_null()
                 || !v["box"].is_null()
                 || ["runs", "breaks"]
                     .iter()
                     .any(|k| v[k].as_array().is_some_and(|a| !a.is_empty()))
         });
-        let styled = !paragraphs.as_object()?.is_empty()
+        groups.data.retain(|g| !g["start"].is_null());
+        layout["presentation"] = json!(if !fixed {
+            "reflowable"
+        } else if layout["canvas"].is_null() && layout["fixedFlow"].is_null() {
+            "fixed_fallback"
+        } else {
+            "fixed"
+        });
+        layout["documentRole"] = json!(document_role);
+        let styled = !groups.data.is_empty()
+            || !paragraphs.as_object()?.is_empty()
             || !layout["fixedFlow"].is_null()
             || !layout["canvas"].is_null();
+        layout["groups"] = json!(groups.data);
         layout["paragraphs"] = paragraphs;
         let data = layout.to_string();
         if data.len() > 4 << 20 || data.len() > self.data_budget {
@@ -306,7 +465,7 @@ impl<'a> Publisher<'a> {
             "no_styles"
         };
         let manifest =
-            json!({"_flow":flow,"_inline":2,"version":1,"styles":self.styles,"fontRefs":refs})
+            json!({"_flow":flow,"_inline":3,"version":1,"styles":self.styles,"fontRefs":refs})
                 .to_string();
         Presentation { fonts, manifest }
     }
@@ -317,9 +476,6 @@ pub(super) struct Presentation {
     manifest: String,
 }
 impl Presentation {
-    pub fn matches(&self, sink: &Sink) -> Result<bool> {
-        Ok(sink.db.query_row("SELECT EXISTS(SELECT 1 FROM publisher_books WHERE book_id=? AND version=1 AND manifest=?)",params![sink.id,self.manifest],|r|r.get(0))?)
-    }
     pub fn save(&self, sink: &Sink) -> Result<()> {
         sink.db
             .execute("DELETE FROM publisher_fonts WHERE book_id=?", [sink.id])?;

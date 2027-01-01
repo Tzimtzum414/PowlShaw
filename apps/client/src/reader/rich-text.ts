@@ -5,7 +5,8 @@ import type { ReaderChapter, ReaderParagraph } from "@/ports/types";
  * 把净化后的章节 HTML 对回纯文本段落，补出注音、强调、引文和标题层级。
  * 正文以 ReaderParagraph.text 为准，未能逐字对齐的块不套用原书样式。
  */
-export type InlineStyle = "em" | "strong" | "small" | "sup" | "sub" | "code" | "strike";
+export type InlineStyle =
+  "em" | "i" | "cite" | "dfn" | "strong" | "small" | "sup" | "sub" | "code" | "strike";
 export interface TextRange {
   readonly start: number;
   readonly end: number;
@@ -31,9 +32,9 @@ export interface MarkupNode {
 
 const STYLES: Readonly<Record<string, InlineStyle>> = {
   em: "em",
-  i: "em",
-  cite: "em",
-  dfn: "em",
+  i: "i",
+  cite: "cite",
+  dfn: "dfn",
   strong: "strong",
   b: "strong",
   small: "small",
@@ -106,6 +107,12 @@ function readFlow(root: MarkupNode): Flow {
     if (to === from) return;
     const style = STYLES[tag];
     if (style) flow.styles.push({ from, to, style });
+    if (
+      !/^(?:h[1-6]|p|div|li|blockquote|figcaption|aside|section|article|figure|header|footer|td|th|pre|dd|dt)$/u.test(
+        tag,
+      )
+    )
+      return;
     const classes = node.getAttribute?.("class")?.toLowerCase().split(/\s+/u) ?? [];
     const epigraph =
       classes.includes("epigraph") ||
@@ -120,10 +127,8 @@ function readFlow(root: MarkupNode): Flow {
     const level = /^h[1-6]$/u.test(tag) ? Number(tag[1]) : 0;
     if (level || quoted || caption)
       flow.blocks.push({ from, to, level, quoted, caption, epigraph });
-    if (level || /^(p|div|li|blockquote|figcaption|aside|section|td|pre|dd|dt)$/u.test(tag)) {
-      flow.edges.add(from);
-      flow.edges.add(to);
-    }
+    flow.edges.add(from);
+    flow.edges.add(to);
   };
   for (const child of Array.from(root.childNodes)) visit(child);
   return flow;
@@ -226,20 +231,13 @@ export function alignMarkup(
   );
 }
 
-/** 有些转换器把正文错标成 h5；一个层级里三成以上像句子时，整级按正文处理。 */
+/** Limit the old converter workaround to individual prose-like low-level tags.
+ * Publisher headings take precedence in the resolver regardless of this hint. */
 function demoteFakeHeadings(rich: { level: number }[], paragraphs: readonly ReaderParagraph[]) {
-  const levels = Array.from({ length: 7 }, () => ({ total: 0, prose: 0 }));
-  rich.forEach(({ level }, i) => {
-    if (!level) return;
-    const counts = levels[level]!;
-    const { text } = paragraphs[i]!;
-    counts.total++;
-    if (text.length > 80 || /[，。；]/u.test(text)) counts.prose++;
+  rich.forEach((hint, i) => {
+    const text = paragraphs[i]!.text.trim();
+    if (hint.level >= 5 && (text.length > 80 || /[，；].*[。！？]$/u.test(text))) hint.level = 0;
   });
-  for (const paragraph of rich) {
-    const { total, prose } = levels[paragraph.level]!;
-    if (prose > total * 0.3) paragraph.level = 0;
-  }
 }
 
 const cache = new WeakMap<readonly ReaderParagraph[], { html: string; rich: RichChapter | null }>();
@@ -247,6 +245,7 @@ const cache = new WeakMap<readonly ReaderParagraph[], { html: string; rich: Rich
 export function richChapter(
   chapter: Pick<ReaderChapter, "html" | "paragraphs">,
 ): RichChapter | null {
+  if (typeof DOMParser === "undefined") return null;
   const known = cache.get(chapter.paragraphs);
   if (known && known.html === chapter.html) return known.rich;
   const rich =

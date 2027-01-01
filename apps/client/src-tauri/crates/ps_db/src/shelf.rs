@@ -134,7 +134,7 @@ impl Partition {
             let chapter = r.get(12)?;
             let completed: Vec<String> = serde_json::from_str(&r.get::<_, String>(25)?)?;
             let groups = serde_json::from_str(&r.get::<_, String>(26)?)?;
-            let title = r.get(24)?;
+            let title = super::safe_chapter_title(r.get_ref(24)?.as_str()?, chapter);
             let raw = r.get::<_, Option<String>>(22)?;
             let progress = raw
                 .as_deref()

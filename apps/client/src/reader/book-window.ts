@@ -281,6 +281,8 @@ export class BookWindow {
     }
     const priorToken = this.windows.get(index);
     this.windows.set(index, result.windowId);
+    if (body.publisherStatus) this.publisherStatus = body.publisherStatus;
+    else if (result.publisherStatus) this.publisherStatus = result.publisherStatus;
     this.entries = this.entries.map((item) =>
       item.index === index ? body : item.index === oldest ? placeholder(item) : item,
     );
