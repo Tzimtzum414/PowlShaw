@@ -4760,6 +4760,16 @@ export function App() {
         readerSyncNotice,
         book: activeBook,
         chapters: openChapters,
+        getPreviewWindow: (chapter) =>
+          chapter.windowId && chapter.windowInvalidated
+            ? {
+                bookId: activeBook.id,
+                chapterKey: chapter.key,
+                chapterIndex: chapter.index,
+                windowId: chapter.windowId,
+                signal: chapter.windowInvalidated,
+              }
+            : undefined,
         marks: readerMarks,
         bookmarks: openBookmarks,
         coReadingBubbles: openBubbles,

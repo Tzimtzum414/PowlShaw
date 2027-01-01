@@ -5,6 +5,7 @@ import {
   excerptMetadata,
   formatExcerptDate,
   resolveExcerptBrandLabel,
+  type ExcerptColumnMode,
   type ExcerptSourceBrandKind,
 } from "./excerpt.ts";
 import { drawPhysicalBookCover, type ShareCoverImage } from "./share-card-cover.ts";
@@ -18,8 +19,10 @@ import {
   wrapKinsokuLines,
   type ShareCardFonts,
   type ShareCardPaperKey,
+  type WrappedExcerptLine,
 } from "./share-card-theme.ts";
 
+export type { ExcerptColumnMode } from "./excerpt.ts";
 export { wrapKinsokuLines, type WrappedExcerptLine } from "./share-card-theme.ts";
 
 export interface ExcerptCardE1Input {
@@ -33,6 +36,7 @@ export interface ExcerptCardE1Input {
   kind?: ExcerptSourceBrandKind;
   explicitBrandLabel?: string | null;
   firstLineIndent?: boolean;
+  columns?: ExcerptColumnMode;
   includeChapter?: boolean;
   includeSource?: boolean;
   includeDate?: boolean;
@@ -44,6 +48,45 @@ export interface ExcerptCardE1Input {
   /** Caller supplies only a public Web permalink, never a reader/session URL. */
   publicUrlLabel?: string | null;
   includePublicUrl?: boolean;
+}
+
+// Compare hundredths of a line so a spacer exactly two lines away stays eligible.
+const fullLine = 100;
+const rowWeight = (row: WrappedExcerptLine) => (row.isSpacer ? 55 : fullLine);
+
+function splitQuoteRows(rows: WrappedExcerptLine[]) {
+  if (rows.length < 2) return;
+  const total = rows.reduce((sum, row) => sum + rowWeight(row), 0);
+  let height = 0;
+  let cut = 1;
+  let distance = Infinity;
+  let paragraphCut: number | undefined;
+  let paragraphDistance = Infinity;
+  for (let i = 1; i < rows.length; i++) {
+    const previous = rows[i - 1]!;
+    height += rowWeight(previous);
+    if (previous.isSpacer) continue;
+
+    // A paragraph break consumes no space on either side of the cut.
+    const row = rows[i]!;
+    const remaining = total - height - (row.isSpacer ? rowWeight(row) : 0);
+    const offset = Math.abs(height - remaining) / 2;
+    if (offset < distance) {
+      distance = offset;
+      cut = i;
+    }
+    if (row.isSpacer && offset <= 2 * fullLine && offset < paragraphDistance) {
+      // On short quotes a nearby break can leave one column almost empty.
+      if (Math.min(height, remaining) * 2 < Math.max(height, remaining)) continue;
+      paragraphDistance = offset;
+      paragraphCut = i;
+    }
+  }
+
+  cut = paragraphCut ?? cut;
+  const left = rows.slice(0, cut);
+  const right = rows.slice(rows[cut]!.isSpacer ? cut + 1 : cut);
+  if (left.length && right.length) return [left, right] as const;
 }
 
 export function drawExcerptCardE1(
@@ -63,18 +106,41 @@ export function drawExcerptCardE1(
   const measure = (s: string) => ctx.measureText(s).width;
   const quote = input.quoteText.trim();
   const n = Array.from(quote).length;
-  const base = n <= 120 ? 50 : n <= 240 ? 46 : n <= 500 ? 42 : n <= 900 ? 38 : 36;
-  const size = base * (f.readingFontOpticalScale ?? 1);
-  const leading = size * 1.78;
-  const quoteFont = "400 " + size + "px " + (f.readingFont || f.display);
-  ctx.font = quoteFont;
-  const rows = wrapKinsokuLines(measure, quote, width, {
-    firstLineIndentPx: input.firstLineIndent ? 2 * size : 0,
-  });
-  const rowHeight = (spacer: boolean) => (spacer ? leading * 0.55 : leading);
-  const quoteHeight = rows.reduce((sum, row) => sum + rowHeight(row.isSpacer), 0);
+  const base = n <= 90 ? 52 : n <= 180 ? 48 : n <= 340 ? 44 : n <= 620 ? 40 : n <= 1000 ? 37 : 34;
+  const leadingRatio = n <= 140 ? 1.78 : n <= 420 ? 1.82 : 1.88;
+  const opticalScale = f.readingFontOpticalScale ?? 1;
+  const quoteFont = (size: number) => "400 " + size + "px " + (f.readingFont || f.display);
+  const wrapQuote = (size: number, maxWidth: number) => {
+    ctx.font = quoteFont(size);
+    return wrapKinsokuLines(measure, quote, maxWidth, {
+      firstLineIndentPx: input.firstLineIndent ? 2 * size : 0,
+    });
+  };
+  const quoteTop = 102;
+  const columnGap = 56;
+  const columnWidth = Math.floor((width - columnGap) / 2);
+  const requested = input.columns ?? "auto";
+  const fullSize = base * opticalScale;
+  const fullRows = wrapQuote(fullSize, width);
+  const doubleSize = base * 0.94 * opticalScale;
+  const split =
+    requested === "double" || (requested === "auto" && n >= 420 && fullRows.length >= 14)
+      ? splitQuoteRows(wrapQuote(doubleSize, columnWidth))
+      : undefined;
+  const columns = split ?? ([fullRows] as const);
+  const size = split ? doubleSize : fullSize;
+  const leading = size * leadingRatio;
+  const rowHeight = (row: WrappedExcerptLine) => leading * (rowWeight(row) / fullLine);
+  const quoteHeight =
+    Math.max(...columns.map((rows) => rows.reduce((y, row) => y + rowHeight(row), quoteTop))) -
+    quoteTop;
+  const afterQuote = Math.ceil(quoteTop + quoteHeight);
 
-  const noteFont = "400 35px " + f.note;
+  const noteFont = "400 34px " + f.note;
+  const noteLeading = 58;
+  const signatureHeight = 44;
+  const notePaddingTop = 26;
+  const entryGap = 40;
   const signatureFont = "500 26px " + f.ui;
   const entries = (input.entries ?? [])
     .filter((entry) => entry.text.trim())
@@ -82,11 +148,14 @@ export function drawExcerptCardE1(
       ctx.font = noteFont;
       const lines = wrapKinsokuLines(measure, entry.text, width - 60);
       const attribution = entry.attribution?.trim() ?? "";
-      const height = lines.length * 60 + (attribution ? 46 : 0);
+      const height = lines.length * noteLeading + (attribution ? signatureHeight : 0);
       return { lines, attribution, height };
     });
   const noteHeight = entries.length
-    ? 48 + entries.reduce((sum, e) => sum + e.height, 0) + (entries.length - 1) * 42
+    ? notePaddingTop +
+      entries.reduce((sum, e) => sum + e.height, 0) +
+      (entries.length - 1) * entryGap +
+      24
     : 0;
   const sourceEnabled = input.includeSource !== false;
   const cover = sourceEnabled && input.showCover && input.coverImage;
@@ -111,7 +180,7 @@ export function drawExcerptCardE1(
       : "";
   const sourceHeight = titles.length * 50 + chapters.length * 42 + (url ? 38 : 0);
   const footerHeight = Math.max(cover ? 129 : 0, sourceHeight);
-  const dividerY = Math.ceil(102 + quoteHeight + (noteHeight ? noteHeight + 40 : 0) + 46);
+  const dividerY = afterQuote + (noteHeight ? noteHeight + 40 : 0) + 46;
   const imprintY = dividerY + (footerHeight ? footerHeight + 72 : 48) + 18;
   const logicalHeight = imprintY + 64 + rim;
   const scale = excerptCanvasScale(logicalWidth, logicalHeight);
@@ -124,39 +193,50 @@ export function drawExcerptCardE1(
   ctx.fillStyle = p.accent;
   ctx.fillRect(x, 72, 42, 3);
   ctx.fillStyle = p.inkPrimary;
-  ctx.font = quoteFont;
-  let y = 102;
-  for (const row of rows) {
-    if (!row.isSpacer) ctx.fillText(row.text, x + row.indentPx, y + leading / 2);
-    y += rowHeight(row.isSpacer);
+  ctx.font = quoteFont(size);
+  for (const [index, rows] of columns.entries()) {
+    const columnX = x + index * (columnWidth + columnGap);
+    let y = quoteTop;
+    for (const row of rows) {
+      if (!row.isSpacer) ctx.fillText(row.text, columnX + row.indentPx, y + leading / 2);
+      y += rowHeight(row);
+    }
+  }
+  if (split) {
+    ctx.fillStyle = p.borderHair;
+    ctx.fillRect(x + columnWidth + columnGap / 2 - 1, 96, 2, quoteTop + quoteHeight + 12 - 96);
   }
 
   if (noteHeight) {
-    const top = Math.ceil(y) + 40;
+    const top = afterQuote + 40;
     ctx.fillStyle = p.noteBg;
     ctx.fillRect(x, top, width, noteHeight);
     ctx.fillStyle = p.accent;
     ctx.fillRect(x, top, 5, noteHeight);
-    y = top + 24;
+    let y = top + notePaddingTop;
     for (const [index, entry] of entries.entries()) {
       if (index) {
         ctx.fillStyle = p.borderHair;
-        ctx.fillRect(x + 30, y + 20, width - 60, 2);
-        y += 42;
+        ctx.fillRect(x + 30, y + entryGap / 2, width - 60, 2);
+        y += entryGap;
       }
       ctx.fillStyle = p.inkSecondary;
       ctx.font = noteFont;
       for (const line of entry.lines) {
-        if (!line.isSpacer) ctx.fillText(line.text, x + 30, y + 30);
-        y += 60;
+        if (!line.isSpacer) ctx.fillText(line.text, x + 30, y + noteLeading / 2);
+        y += noteLeading;
       }
       if (entry.attribution) {
         ctx.font = signatureFont;
         ctx.textAlign = "right";
         ctx.fillStyle = p.inkMuted;
-        ctx.fillText(fitCardText(ctx, "—— " + entry.attribution, width - 60), right - 30, y + 23);
+        ctx.fillText(
+          fitCardText(ctx, "—— " + entry.attribution, width - 60),
+          right - 30,
+          y + signatureHeight / 2,
+        );
         ctx.textAlign = "left";
-        y += 46;
+        y += signatureHeight;
       }
     }
   }
@@ -175,7 +255,7 @@ export function drawExcerptCardE1(
         fonts,
       },
     );
-  y = footerY + (footerHeight - sourceHeight) / 2;
+  let y = footerY + (footerHeight - sourceHeight) / 2;
   ctx.fillStyle = p.inkPrimary;
   ctx.font = titleFont;
   for (const title of titles) {
@@ -210,5 +290,5 @@ export function drawExcerptCardE1(
     if (name) ctx.fillText(name, left, imprintY);
   }
   imprint.draw(right, imprintY, p.accentInk);
-  return { logicalWidth, logicalHeight, scale };
+  return { logicalWidth, logicalHeight, scale, columns: columns.length, fontSize: size, leading };
 }

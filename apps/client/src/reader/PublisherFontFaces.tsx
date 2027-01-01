@@ -1,103 +1,185 @@
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { ensureOptionalReadingFontsLoaded } from "@/lib/v3-tokens";
-import { embeddedFaceKey, type EmbeddedFace } from "./publisherStyles";
+import type { EmbeddedFace as PublisherFace } from "./publisherStyles";
 
-interface FontEntry {
-  load: Promise<FontFace | undefined>;
-  installed?: FontFace;
-  attempted?: boolean;
+// Older resolvers supply only the generated family and book-scoped URL.
+export type EmbeddedFace = PublisherFace;
+
+const resource =
+  /^(?:https?:\/\/psreader\.localhost|psreader:\/\/localhost)\/v3\/[a-f0-9]{32}\/publisher_(f\d{1,3})$/;
+const fontRef = /^f(?:0|[1-9]\d?|1[01]\d|12[0-7])$/;
+const stretchKeyword = /^(?:normal|(?:ultra-|extra-|semi-)?(?:condensed|expanded))$/;
+
+function numericRange(value: string, percent: boolean) {
+  const parts = value.split(/\s+/);
+  if (parts.length > 2) return;
+  const pattern = percent ? /^\d+(?:\.\d+)?%$/ : /^(?:[1-9]\d{0,2}|1000)$/;
+  if (!parts.every((part) => pattern.test(part))) return;
+  const [start, end = start] = parts.map(parseFloat);
+  if (start === undefined || end === undefined || start > end) return;
+  if (!Number.isFinite(end) || (percent ? start <= 0 : start < 1 || end > 1000)) return;
+  return parts.join(" ");
 }
 
-function createFontOwner(track: RefObject<HTMLElement | null>) {
-  const entries = new Map<string, FontEntry>();
-  let element: HTMLElement | null = null;
-  let generation = 0;
+function validUnicodeRange(range: string) {
+  const interval = /^U\+([0-9A-F]{1,6})(?:-([0-9A-F]{1,6}))?$/.exec(range);
+  if (interval) {
+    const start = parseInt(interval[1]!, 16);
+    const end = interval[2] ? parseInt(interval[2], 16) : start;
+    return start <= end && end <= 0x10ffff;
+  }
+  if (!/^U\+[0-9A-F]*\?+$/.test(range) || range.length > 8) return false;
+  return parseInt(range.slice(2).replace(/\?/g, "F"), 16) <= 0x10ffff;
+}
+
+// The manifest uses CSS axis pairs. Rebuild them from validated values so
+// equivalent strings and numeric maps share a key, regardless of tag order.
+function variationSettings(input: EmbeddedFace["variationAxes"]) {
+  if (!input) return;
+  const axes = new Map<string, number>();
+  if (typeof input === "string") {
+    if (input.trim().toLowerCase() === "normal") return "normal";
+    const pair = /^(["'])([A-Za-z0-9 ]{4})\1\s+([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)$/i;
+    for (const item of input.split(",")) {
+      const match = pair.exec(item.trim());
+      if (!match) return;
+      const value = Number(match[3]);
+      if (!Number.isFinite(value)) return;
+      axes.set(match[2]!, value);
+    }
+  } else if (typeof input === "object" && !Array.isArray(input)) {
+    for (const [tag, value] of Object.entries(input)) {
+      if (/^[A-Za-z0-9 ]{4}$/.test(tag) && Number.isFinite(value)) axes.set(tag, value);
+    }
+  }
+  return [...axes.keys()]
+    .sort()
+    .map((tag) => '"' + tag + '" ' + axes.get(tag))
+    .join(", ");
+}
+
+export function parseFontDescriptor(input: unknown) {
+  const result: FontFaceDescriptors & { variationSettings?: string } = {};
+  if (!input || typeof input !== "object") return result;
+  const { weight, style, stretch, unicodeRange, variationAxes } = input as Partial<EmbeddedFace>;
+  if (typeof weight === "number" || typeof weight === "string") {
+    const value = String(weight).trim().toLowerCase();
+    const parsed = value === "normal" || value === "bold" ? value : numericRange(value, false);
+    if (parsed) result.weight = parsed;
+  }
+  if (style === "normal" || style === "italic" || style === "oblique") result.style = style;
+  if (typeof stretch === "string") {
+    const value = stretch.trim().toLowerCase();
+    const parsed = stretchKeyword.test(value) ? value : numericRange(value, true);
+    if (parsed) result.stretch = parsed;
+  }
+  if (typeof unicodeRange === "string") {
+    const ranges = unicodeRange.toUpperCase().split(",").map((range) => range.trim());
+    if (ranges.every(validUnicodeRange)) result.unicodeRange = ranges.join(", ");
+  }
+  const settings = variationSettings(variationAxes);
+  if (settings) result.variationSettings = settings;
+  return result;
+}
+
+function prepareFace(font: EmbeddedFace) {
+  const { family, url } = font;
+  const urlRef = typeof url === "string" ? resource.exec(url)?.[1] : undefined;
+  const id = font.fontRef ?? urlRef;
+  const descriptors = parseFontDescriptor(font);
+  const key = JSON.stringify([id, family, url, descriptors]);
+  return { id, family, url, descriptors, key, valid: !!urlRef && id === urlRef };
+}
+
+export function fontFaceKey(font: EmbeddedFace) {
+  return prepareFace(font).key;
+}
+
+interface DecodeQueue {
+  slots: Promise<void>[];
+  cursor: number;
+  generation: number;
+  hadFaces: boolean;
+}
+
+// stableFaces keeps the array stable within a chapter. Each new array gets its
+// own registrations, while the two decode queues survive rapid mode switches.
+function loadChapterFonts(
+  track: RefObject<HTMLElement | null>,
+  fonts: readonly EmbeddedFace[],
+  queue: DecodeQueue,
+) {
+  const article = track.current;
+  if (!article) return;
+  const installed: FontFace[] = [];
+  const generation = ++queue.generation;
   let frame: number | undefined;
-  // Two serial decode queues bound concurrency even across rapid chapter changes.
-  const loaders = [Promise.resolve(), Promise.resolve()];
-  let cursor = 0;
-  function enqueue(key: string, font: EmbeddedFace) {
-    const index = cursor++ % loaders.length;
-    const entry: FontEntry = {
-      load: loaders[index]!.then(() => {
-        if (entries.get(key) !== entry) return;
-        return new FontFace(font.family, 'url("' + font.url + '")').load();
-      }),
-    };
-    entries.set(key, entry);
-    loaders[index] = entry.load.then(
-      () => {},
-      () => {},
-    );
-  }
-
-  function remove(key: string, entry: FontEntry) {
-    if (entry.installed) document.fonts.delete(entry.installed);
-    entries.delete(key);
-  }
-
-  function invalidate() {
-    generation++;
-    if (frame !== undefined) cancelAnimationFrame(frame);
-    frame = undefined;
-  }
-
-  function reconcile(fonts: readonly EmbeddedFace[]) {
-    const article = track.current;
-    if (!article) return;
-    const changedTrack = article !== element;
-    if (changedTrack && element) delete element.dataset.publisherFonts;
-    element = article;
-    if (typeof FontFace === "undefined" || !document.fonts) {
-      article.dataset.publisherFonts = "settled";
-      return;
-    }
-    const wanted = new Map(fonts.map((font) => [embeddedFaceKey(font), font]));
-    if (entries.size === wanted.size && [...wanted.keys()].every((key) => entries.has(key))) {
-      if (!changedTrack) return;
-      if (!entries.size) {
-        article.dataset.publisherFonts = "settled";
-        return;
+  const current = () => generation === queue.generation && article === track.current;
+  const fontSet = document.fonts;
+  const seen = new Set<string>();
+  const batch: { id: string; load: Promise<FontFace | undefined> }[] = [];
+  for (const font of fonts) {
+    const { id, family, url, descriptors, key, valid } = prepareFace(font);
+    if (typeof id !== "string" || !fontRef.test(id) || seen.has(key)) continue;
+    seen.add(key);
+    const slot = queue.cursor++ % queue.slots.length;
+    const load = queue.slots[slot]!.then(async () => {
+      if (!current() || !valid || !fontSet || typeof FontFace === "undefined") return;
+      try {
+        return await new FontFace(family, 'url("' + url + '")', descriptors).load();
+      } catch {
+        // A bad descriptor or revoked resource affects just this face.
+        return undefined;
       }
-    }
-    invalidate();
-    const ticket = generation;
-    const current = () => ticket === generation && article === track.current;
-    article.dataset.publisherFonts = "pending";
-    for (const [key, entry] of entries) if (!wanted.has(key)) remove(key, entry);
-    for (const [key, font] of wanted) if (!entries.has(key)) enqueue(key, font);
+    });
+    queue.slots[slot] = load.then(() => {});
+    batch.push({ id, load });
+  }
 
-    const batch = [...entries].filter(([, entry]) => !entry.attempted);
-    void Promise.allSettled(batch.map(([, entry]) => entry.load)).then((results) => {
+  // Removing the last face also changes metrics. Skip only empty-to-empty renders.
+  const notify = batch.length > 0 || queue.hadFaces;
+  queue.hadFaces = batch.length > 0;
+  article.dataset.publisherFonts = notify ? "pending" : "settled";
+  if (notify) {
+    void Promise.all(batch.map(({ load }) => load)).then((faces) => {
       if (!current()) return;
-      for (const [i, result] of results.entries()) {
-        const [key, entry] = batch[i]!;
-        if (entries.get(key) !== entry) continue;
-        entry.attempted = true;
-        if (result.status !== "fulfilled" || !result.value) continue;
-        try {
-          document.fonts.add(result.value);
-          entry.installed = result.value;
-        } catch {
-          // Unsupported or revoked. Keep the category fallback for this key.
+      const loaded = new Set<string>();
+      const failed = new Set<string>();
+      for (const [index, face] of faces.entries()) {
+        const { id } = batch[index]!;
+        if (face) {
+          try {
+            fontSet.add(face);
+            installed.push(face);
+            loaded.add(id);
+            continue;
+          } catch {
+            // Registration can fail independently of decoding.
+          }
         }
+        failed.add(id);
       }
-      frame = requestAnimationFrame(() => {
+      // useReaderLayout queues one metrics pass against the saved character
+      // anchor and defers it during scrolls or page turns.
+      const ready = () => {
         if (!current()) return;
-        frame = undefined;
         article.dataset.publisherFonts = "settled";
-        article.dispatchEvent(new Event("ps-publisher-ready"));
-      });
+        article.dispatchEvent(
+          new CustomEvent("ps-publisher-ready", {
+            detail: { loaded: [...loaded], failed: [...failed] },
+          }),
+        );
+      };
+      if (!batch.length || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) ready();
+      else frame = requestAnimationFrame(ready);
     });
   }
-  return {
-    reconcile,
-    dispose() {
-      invalidate();
-      for (const [key, entry] of entries) remove(key, entry);
-      if (element) delete element.dataset.publisherFonts;
-      element = null;
-    },
+
+  return () => {
+    queue.generation++;
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    for (const face of installed) fontSet.delete(face);
+    delete article.dataset.publisherFonts;
   };
 }
 
@@ -110,27 +192,26 @@ export function PublisherFontFaces({
   cursive: boolean;
   track: RefObject<HTMLElement | null>;
 }) {
-  const owner = useRef<ReturnType<typeof createFontOwner> | null>(null);
+  const queue = useRef<DecodeQueue>({
+    slots: [Promise.resolve(), Promise.resolve()],
+    cursor: 0,
+    generation: 0,
+    hadFaces: false,
+  });
   useLayoutEffect(() => {
     if (cursive) ensureOptionalReadingFontsLoaded();
   }, [cursive]);
   useLayoutEffect(() => {
-    const current = createFontOwner(track);
-    owner.current = current;
-    return () => {
-      current.dispose();
-      owner.current = null;
-    };
-  }, [track]);
-  useLayoutEffect(() => {
-    if (track.current) return owner.current?.reconcile(fonts);
-    // The article is a later sibling. Its ref may attach after this layout effect.
+    if (track.current) return loadChapterFonts(track, fonts, queue.current);
+    // The article ref may attach after this layout effect.
     let cancelled = false;
+    let dispose: (() => void) | undefined;
     queueMicrotask(() => {
-      if (!cancelled) owner.current?.reconcile(fonts);
+      if (!cancelled) dispose = loadChapterFonts(track, fonts, queue.current);
     });
     return () => {
       cancelled = true;
+      dispose?.();
     };
   }, [fonts, track]);
   return null;

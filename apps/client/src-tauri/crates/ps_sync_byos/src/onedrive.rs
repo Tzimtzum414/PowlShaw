@@ -1,15 +1,14 @@
 //! Flat immutable objects under the app folder. The Graph bearer never follows
 //! a redirect to a preauthenticated content or upload URL.
 use crate::{
-    Cloud, CloudObjectMissing, NetworkConfig, OneDrive, apply_network_config,
-    current_active_control, default_network_config, proxy_failure, read_cloud_response,
-    safe_cloud_path, send_cloud_request,
+    Cloud, CloudObjectMissing, NetworkConfig, OneDrive, SyncCancelled, current_active_control,
+    default_network_config, proxy_failure, read_cloud_response, safe_cloud_path,
+    transport::{CloudClient, status_error},
 };
 use anyhow::{Context, Result, ensure};
 use reqwest::{
     StatusCode, Url,
-    blocking::{Client, RequestBuilder, Response},
-    redirect::Policy,
+    blocking::{RequestBuilder, Response},
 };
 use serde_json::{Value, json};
 use std::{
@@ -23,15 +22,114 @@ const ROOT: &str = "https://graph.microsoft.com/v1.0/me/drive/special/approot";
 const LISTING_CACHE_TTL: Duration = Duration::from_secs(12);
 type Refresh = Box<dyn Fn() -> Result<String> + Send + Sync>;
 pub struct OneDriveRemote {
-    client: Client,
+    client: CloudClient,
     token: RwLock<String>,
     refresh: Option<Refresh>,
     writes: [Mutex<()>; 16],
     listing_cache: RwLock<Option<(Instant, Vec<String>)>>,
 }
+// The legacy ps- escape doubles uppercase letters. For overflowing journal
+// paths only, encode eight ID characters in nine case-insensitive digits.
+// Six more 12-digit words hold epoch, sequence and the full SHA-256 digest.
+// Worst case: 3 + 20*9 + 6*12 = 255 ASCII bytes. Preserve the actual stream
+// identity, including across the point where a sequence gains another digit.
+const DEVICE: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+const DIGITS: &[u8; 42] = b"0123456789abcdefghijklmnopqrstuvwxyz-_!~()";
+
+fn encode_word(mut value: u64, width: usize) -> String {
+    let mut digits = vec![b'0'; width];
+    for digit in digits.iter_mut().rev() {
+        *digit = DIGITS[(value % 42) as usize];
+        value /= 42;
+    }
+    debug_assert_eq!(value, 0);
+    digits.into_iter().map(char::from).collect()
+}
+
+fn decode_word(digits: &[u8]) -> Option<u64> {
+    digits.iter().try_fold(0u64, |value, digit| {
+        let n = DIGITS.iter().position(|v| v == digit)?;
+        value.checked_mul(42)?.checked_add(n as u64)
+    })
+}
+
+fn compact_journal(key: &str) -> Option<String> {
+    let (device, file) = key.strip_prefix("vault/journals/")?.split_once('/')?;
+    if !crate::valid_id(device) || file.contains('/') {
+        return None;
+    }
+    let mut packed = String::new();
+    for block in device.as_bytes().chunks(8) {
+        // Digits 1..=64 distinguish a short final block from leading zeroes.
+        let mut word = 0u64;
+        for byte in block {
+            word = word * 64 + DEVICE.iter().position(|v| v == byte)? as u64 + 1;
+        }
+        packed.push_str(&encode_word(word, 9));
+    }
+    // Keep short, nonstandard legacy journal leaves reversible as well.
+    if 4 + packed.len() + file.len() <= 255 && !file.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Some(format!("pj.{packed}.{file}"));
+    }
+    let mut fields = file.strip_suffix(".ndjson")?.split('-');
+    let epoch = fields.next()?;
+    let seq = fields.next()?;
+    let hash = fields.next()?;
+    if fields.next().is_some() || !crate::valid_digest(hash) {
+        return None;
+    }
+    for field in [epoch, seq] {
+        let value = field.parse::<u64>().ok()?;
+        if value == 0 || value.to_string() != field {
+            return None;
+        }
+        packed.push_str(&encode_word(value, 12));
+    }
+    for start in (0..64).step_by(16) {
+        packed.push_str(&encode_word(
+            u64::from_str_radix(&hash[start..start + 16], 16).ok()?,
+            12,
+        ));
+    }
+    Some(format!("pj-{packed}"))
+}
+
+fn expand_journal(name: &str) -> Option<String> {
+    let (packed, file) = if let Some(encoded) = name.strip_prefix("pj-") {
+        let (id, words) = encoded.split_at(encoded.len().checked_sub(72)?);
+        let mut words = words.as_bytes().chunks_exact(12).map(decode_word);
+        let epoch = words.next()??;
+        let seq = words.next()??;
+        let mut hash = String::new();
+        for word in words {
+            hash.push_str(&format!("{:016x}", word?));
+        }
+        (id, format!("{epoch}-{seq}-{hash}.ndjson"))
+    } else {
+        let (id, file) = name.strip_prefix("pj.")?.split_once('.')?;
+        (id, file.to_owned())
+    };
+    if packed.is_empty() || packed.len() % 9 != 0 {
+        return None;
+    }
+    let mut device = String::new();
+    for digits in packed.as_bytes().chunks_exact(9) {
+        let mut value = decode_word(digits)?;
+        let mut block = Vec::with_capacity(8);
+        while value != 0 {
+            value -= 1;
+            block.push(DEVICE[(value % 64) as usize] as char);
+            value /= 64;
+        }
+        device.extend(block.into_iter().rev());
+    }
+    Some(format!("vault/journals/{device}/{file}"))
+}
+
 fn object_name(key: &str) -> Result<String> {
     ensure!(
-        key.starts_with("vault/")
+        key.len() <= 512
+            && key.starts_with("vault/")
             && safe_cloud_path(key)
             && !key.ends_with('/')
             && !key.contains("//"),
@@ -49,10 +147,20 @@ fn object_name(key: &str) -> Result<String> {
             _ => name.push(c),
         }
     }
-    ensure!(name.len() <= 255);
+    if name.len() > 255 {
+        name = compact_journal(key).context("OneDrive filename too long")?;
+    }
+    ensure!(name.len() <= 255, "OneDrive filename too long");
     Ok(name)
 }
 fn decode_name(name: &str) -> Option<String> {
+    if name.len() > 255 || !name.is_ascii() {
+        return None;
+    }
+    if name.starts_with("pj") {
+        let key = expand_journal(name)?;
+        return (object_name(&key).ok()? == name).then_some(key);
+    }
     let mut key = String::new();
     let mut chars = name.strip_prefix("ps-")?.chars();
     while let Some(c) = chars.next() {
@@ -65,9 +173,20 @@ fn decode_name(name: &str) -> Option<String> {
     (object_name(&key).ok()?.as_str() == name).then_some(key)
 }
 fn signed_url(raw: &str) -> Result<Url> {
+    ensure!(
+        !raw.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\'),
+        "invalid OneDrive content URL"
+    );
     let url = Url::parse(raw)?;
     ensure!(
-        url.scheme() == "https"
+        raw.split_once("://").is_some_and(|(_, rest)| !rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .contains('@'))
+            && url.fragment().is_none()
+            && url.scheme() == "https"
             && url.username().is_empty()
             && url.password().is_none()
             && url.port().is_none()
@@ -97,6 +216,31 @@ fn parse(response: Response) -> Result<Value> {
         4 << 20,
     )?)?)
 }
+fn reconcile_upload(
+    result: Result<()>,
+    body: &[u8],
+    lookup: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<()> {
+    let Err(error) = result else { return Ok(()) };
+    if error.is::<SyncCancelled>() {
+        return Err(error);
+    }
+    if let Some(control) = current_active_control() {
+        control.check_cancelled()?;
+    }
+    match lookup() {
+        Ok(existing) if existing == body => Ok(()),
+        Ok(_) => anyhow::bail!("cloud conflict"),
+        Err(e) if e.is::<SyncCancelled>() => Err(e),
+        Err(_) => Err(error),
+    }
+}
+
+fn checked_credential(value: String) -> Result<String> {
+    ensure!(!value.trim().is_empty(), "missing OneDrive access token");
+    Ok(value)
+}
+
 impl OneDriveRemote {
     pub fn new(token: String, refresh: Option<Refresh>) -> Result<Self> {
         Self::new_with_network(token, refresh, default_network_config())
@@ -107,13 +251,8 @@ impl OneDriveRemote {
         refresh: Option<Refresh>,
         config: impl std::borrow::Borrow<NetworkConfig>,
     ) -> Result<Self> {
-        ensure!(!token.trim().is_empty(), "missing OneDrive access token");
-        let client = apply_network_config(
-            Client::builder().https_only(true).redirect(Policy::none()),
-            config.borrow(),
-        )?
-        .build()
-        .map_err(reqwest::Error::without_url)?;
+        let token = checked_credential(token)?;
+        let client = CloudClient::new(config.borrow())?;
         Ok(Self {
             client,
             token: RwLock::new(token),
@@ -171,7 +310,7 @@ impl OneDriveRemote {
     }
     fn send(&self, req: RequestBuilder, repeatable: bool) -> Result<Response> {
         let token = self.token.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let res = send_cloud_request(
+        let res = self.client.send(
             req.try_clone().context("request")?.bearer_auth(&token),
             repeatable,
         )?;
@@ -185,11 +324,11 @@ impl OneDriveRemote {
         let fresh = {
             let mut current = self.token.write().unwrap_or_else(|p| p.into_inner());
             if *current == token {
-                *current = refresh()?
+                *current = checked_credential(refresh()?)?;
             }
             current.clone()
         };
-        send_cloud_request(req.bearer_auth(fresh), repeatable)
+        self.client.send(req.bearer_auth(fresh), repeatable)
     }
     pub fn root(&self) -> Result<String> {
         let item = parse(self.send(self.client.get(ROOT), true)?)?;
@@ -212,7 +351,7 @@ impl OneDriveRemote {
             self.send(
                 self.client
                     .get(format!("{GRAPH}/me/drive?select=quota"))
-                    .timeout(crate::transport::quota_timeout()),
+                    .timeout(self.client.config().quota_timeout()),
                 true,
             )?,
         )?;
@@ -224,6 +363,26 @@ impl OneDriveRemote {
             .or_else(|| total.map(|t| t.saturating_sub(used)));
         Ok(json!({"usedBytes": used, "totalBytes": total, "remainingBytes": remaining}))
     }
+    fn small_upload(&self, path: &str, body: &[u8]) -> Result<()> {
+        let url = format!("{path}:/content?@microsoft.graph.conflictBehavior=fail");
+        let request = || {
+            self.client
+                .put(&url)
+                .timeout(self.client.config().chunk_timeout())
+                .body(body.to_vec())
+        };
+        let first = self.send(request().header("If-None-Match", "*"), false)?;
+        // Only a definite rejection permits the compatibility attempt. Both
+        // transport errors return to put_new for an exact-name reconciliation.
+        let response = if first.status() == StatusCode::BAD_REQUEST {
+            drop(first);
+            self.send(request(), false)?
+        } else {
+            first
+        };
+        read_cloud_response(response, 1 << 20).map(|_| ())
+    }
+
     fn session(&self, path: &str, body: &[u8]) -> Result<()> {
         if let Some(control) = current_active_control() {
             control.check_cancelled()?;
@@ -245,22 +404,22 @@ impl OneDriveRemote {
             let request = self
                 .client
                 .put(url.clone())
-                .timeout(crate::transport::chunk_timeout())
+                .timeout(self.client.config().chunk_timeout())
                 .header(
                     "Content-Range",
                     format!("bytes {offset}-{}/{}", next - 1, body.len()),
                 )
                 .body(bytes.to_vec());
-            let response = send_cloud_request(request, true)?;
+            let response = self.client.send(request, true)?;
             let status = response.status().as_u16();
-            ensure!(
-                if next == body.len() {
-                    matches!(status, 200 | 201)
-                } else {
-                    status == 202
-                },
-                "cloud HTTP {status}"
-            );
+            let accepted = if next == body.len() {
+                matches!(status, 200 | 201)
+            } else {
+                status == 202
+            };
+            if !accepted {
+                return Err(status_error(&response));
+            }
             offset = next;
         }
         Ok(())
@@ -321,7 +480,7 @@ impl Cloud for OneDriveRemote {
         let mut res = self.send(
             self.client
                 .get(format!("{ROOT}:/{name}:/content"))
-                .timeout(crate::transport::chunk_timeout()),
+                .timeout(self.client.config().chunk_timeout()),
             true,
         )?;
         if res.status() == 404 {
@@ -334,12 +493,15 @@ impl Cloud for OneDriveRemote {
                     .context("content URL")?
                     .to_str()?,
             )?;
-            res = send_cloud_request(
+            res = self.client.send(
                 self.client
                     .get(url)
-                    .timeout(crate::transport::chunk_timeout()),
+                    .timeout(self.client.config().chunk_timeout()),
                 true,
             )?;
+        }
+        if res.status() != StatusCode::OK {
+            return Err(status_error(&res));
         }
         read_cloud_response(res, crate::transport::object_limit(key))
     }
@@ -353,49 +515,84 @@ impl Cloud for OneDriveRemote {
         let result = if body.len() > 1024 * 1024 {
             self.session(&path, body)
         } else {
-            let url = format!("{path}:/content?@microsoft.graph.conflictBehavior=fail");
-            let req = self
-                .client
-                .put(&url)
-                .header("If-None-Match", "*")
-                .timeout(crate::transport::chunk_timeout())
-                .body(body.to_vec());
-            let first = self.send(req, false)?;
-            // Some consumer OneDrive endpoints reject combining `If-None-Match: *`
-            // with `conflictBehavior=fail` with HTTP 400. Retry once with
-            // `conflictBehavior=fail` alone (preserving conflict protection).
-            let response = if first.status() == StatusCode::BAD_REQUEST {
-                drop(first);
-                let retry_req = self
-                    .client
-                    .put(&url)
-                    .timeout(crate::transport::chunk_timeout())
-                    .body(body.to_vec());
-                self.send(retry_req, false)?
-            } else {
-                first
-            };
-            read_cloud_response(response, 1 << 20).map(|_| ())
+            self.small_upload(&path, body)
         };
         self.invalidate_listing_cache();
-        if let Err(e) = result {
-            if self.get(key).is_ok_and(|data| data == body) {
-                return Ok(());
-            }
-            return Err(e);
-        }
-        Ok(())
+        reconcile_upload(result, body, || self.get(key))
     }
     fn delete(&self, key: &str) -> Result<()> {
         let name = object_name(key)?;
         let res = self.send(self.client.delete(format!("{ROOT}:/{name}")), true)?;
         self.invalidate_listing_cache();
-        ensure!(
-            res.status().is_success() || res.status() == 404,
-            "cloud HTTP {}",
-            res.status()
-        );
+        if !res.status().is_success() && res.status() != 404 {
+            return Err(status_error(&res));
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximum_journal_names_are_lowercase_and_reversible() -> Result<()> {
+        for device in [
+            "Z".repeat(160),
+            "_-Ab09".repeat(26),
+            "-".repeat(160),
+            "a".repeat(159),
+        ] {
+            for leaf in [
+                format!("{}-{}-{}.ndjson", u64::MAX, u64::MAX, "f".repeat(64)),
+                format!("1-1-{}.ndjson", "0".repeat(64)),
+                "01.ndjson".to_owned(),
+            ] {
+                let key = format!("vault/journals/{device}/{leaf}");
+                let name = object_name(&key)?;
+                assert!(name.len() <= 255);
+                assert_eq!(name, name.to_ascii_lowercase());
+                assert_eq!(decode_name(&name).as_deref(), Some(key.as_str()));
+            }
+        }
+        assert_eq!(
+            decode_name("ps-vault~journals~!ab-!z~01.ndjson").as_deref(),
+            Some("vault/journals/Ab-Z/01.ndjson")
+        );
+        assert!(object_name(&format!("vault/journals/{}/01.ndjson", "A".repeat(161))).is_err());
+        for bad in ["pj-", "pj.0.x", "pj-中", &format!("pj-{}", ")".repeat(252))] {
+            assert!(decode_name(bad).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_acknowledgement_requires_exact_bytes_and_respects_cancellation() -> Result<()> {
+        let lost = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        reconcile_upload(lost(), b"data", || Ok(b"data".to_vec()))?;
+        let mismatch = reconcile_upload(lost(), b"data", || Ok(b"date".to_vec())).unwrap_err();
+        assert_eq!(mismatch.to_string(), "cloud conflict");
+        let missing =
+            reconcile_upload(lost(), b"data", || Err(CloudObjectMissing.into())).unwrap_err();
+        assert!(missing.is::<std::io::Error>());
+        let cancelled =
+            reconcile_upload(Err(SyncCancelled.into()), b"", || panic!("unexpected read"));
+        assert!(cancelled.unwrap_err().is::<SyncCancelled>());
+        reconcile_upload(Ok(()), b"", || panic!("unexpected read"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_and_redirect_validation_precede_use() {
+        assert!(checked_credential("  \t ".to_owned()).is_err());
+        for bad in [
+            "http://tenant.sharepoint.com/file",
+            "https://tenant.sharepoint.com:8080/file",
+            "https://tenant.sharepoint.com/file#fragment",
+            "https://tenant.sharepoint.com/\nfile",
+        ] {
+            assert!(signed_url(bad).is_err());
+        }
     }
 }
 

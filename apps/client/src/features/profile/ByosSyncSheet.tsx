@@ -16,6 +16,8 @@ import type {
   ByosNetworkSegment,
   ByosCloudAudit,
   ByosContentInventory,
+  ByosExtensionPolicy,
+  ByosTranslationKeySyncInput,
   ByosOmissionReason,
   ByosStatus,
   ByosSyncHistoryEntry,
@@ -45,6 +47,9 @@ import {
   autoSyncKey,
   defaultJianGuoYunUrl,
   classifyCloudNetworkError,
+  cloudError,
+  syncStageLabel,
+  type ByosFailure,
   classifyGoogleDriveError,
   googleDriveTestingGuidance,
   type CloudPreset,
@@ -55,7 +60,7 @@ import { conflictPreview, normalizeSyncTime } from "./conflictPreview";
 import { wordDiff, type TextRun } from "./wordDiff";
 import { SyncProgressPanel } from "./SyncProgressPanel";
 import { CloudStoragePanel } from "./CloudStoragePanel";
-import { SyncHistoryPanel } from "./SyncHistoryPanel";
+import { mergeSyncHistory, syncCount, SyncHistoryPanel } from "./SyncHistoryPanel";
 import { BatchConflictBar } from "./BatchConflictBar";
 
 type Props = Pick<
@@ -92,18 +97,67 @@ type Props = Pick<
   setSyncing: (value: boolean) => void;
 };
 
-type CloudPort = ReturnType<typeof getClientPort>;
-function cloudError(error: unknown, fallback: string) {
-  const detail = error as { message?: unknown; code?: unknown; status?: unknown } | null;
-  const message = [error, detail?.message, detail?.code, detail?.status]
-    .filter((value) => typeof value === "string" || typeof value === "number")
-    .join(" ");
-  return classifyCloudNetworkError(message) || fallback;
+// Keep extension capabilities optional until the host exposes the new BYOS contracts.
+const extensionGroups = [
+  {
+    title: "翻译接口",
+    options: [
+      ["syncTranslationProfiles", "翻译接口配置（不含密钥）"],
+      ["syncTranslationBookSettings", "每本书的翻译设置"],
+    ],
+  },
+  {
+    title: "离线词典",
+    options: [
+      ["syncDictionaryCatalog", "词典目录、启用状态、顺序、来源与校验信息"],
+    ],
+  },
+  {
+    title: "字体与阅读习惯",
+    options: [
+      ["syncFontPreferences", "字体、字重、视觉缩放、收藏、最近使用与分组"],
+      ["syncReadingHabits", "阅读习惯"],
+    ],
+  },
+] as const;
+type ExtensionKey = (typeof extensionGroups)[number]["options"][number][0];
+type ExtensionPatch = Partial<Record<ExtensionKey, boolean>>;
+type SyncPolicy = ByosSyncPolicy &
+  ExtensionPatch & { encryptedTranslationKeys?: boolean; translationKeysUnlocked?: boolean };
+type EncryptionChange = ByosTranslationKeySyncInput;
+type CloudPort = Omit<
+  ReturnType<typeof getClientPort>,
+  "listByosAttempts" | "updateByosExtensionPolicy" | "setByosTranslationKeySync"
+> & {
+  listByosAttempts?(): Promise<unknown>;
+  listByosSyncAttempts?(): Promise<unknown>;
+  repairByosSyncIndex?(): Promise<ByosStatus | void>;
+  updateByosExtensionPolicy?(patch: ExtensionPatch): Promise<ByosStatus | void>;
+  setByosTranslationKeySync?(input: EncryptionChange): Promise<ByosStatus | void>;
+};
+
+function extensionFlags(value: ByosExtensionPolicy | undefined): ExtensionPatch {
+  if (!value) return {};
+  const flags: Partial<Record<ExtensionKey, boolean>> = {};
+  for (const { options } of extensionGroups) {
+    for (const [key] of options) {
+      const flag = value[key];
+      if (typeof flag === "boolean") flags[key] = flag;
+    }
+  }
+  return flags;
 }
 
 function isSyncCancelled(error: unknown) {
   const detail = error as { code?: unknown; message?: unknown } | null;
-  return (detail?.code ?? detail?.message ?? error) === "byos_sync_cancelled";
+  return (detail?.code ?? detail?.message ?? error) === "byos_sync_cancelled" ||
+    cloudError(error, "").code === "sync_cancelled";
+}
+
+function failureText(failure: ByosFailure) {
+  const stage = syncStageLabel(failure.phase);
+  if (!stage && failure.message.startsWith("同步失败")) return failure.message;
+  return (stage ? "同步失败（" + stage + "）" : "同步失败") + "：" + failure.message;
 }
 
 type CloudFeedback = { state: "success" | "neutral" | "error"; message: string };
@@ -114,6 +168,7 @@ function runCloudAction<T>(
   success: string | ((value: T) => CloudFeedback),
   fallback: string,
   execute: () => Promise<T>,
+  onFailure?: (failure: ByosFailure) => void,
 ) {
   // The shared action lock accepts only a static failure message.
   return action.run(
@@ -127,7 +182,9 @@ function runCloudAction<T>(
           ? { state: "success", message: success }
           : success(result);
       } catch (error) {
-        return { state: "error", message: cloudError(error, fallback) };
+        const failure = cloudError(error, fallback);
+        onFailure?.(failure);
+        return { state: "error", message: onFailure ? failureText(failure) : failure.message };
       }
     },
   );
@@ -231,7 +288,7 @@ const tabs = [
   ["settings", "同步设置"],
 ] as const;
 type SyncTab = (typeof tabs)[number][0];
-type PolicyPatch = ByosPolicyPatch;
+type PolicyPatch = ByosPolicyPatch & ExtensionPatch;
 type BatchAction = "include" | "exclude" | "delete_cloud";
 
 function SyncTabs({
@@ -370,7 +427,7 @@ function useNetworkPrefs(port: CloudPort) {
         setLoadState("failed");
         setFeedback({
           state: "error",
-          message: cloudError(error, "未能读取网络设置，请重新打开云盘同步。"),
+          message: cloudError(error, "未能读取网络设置，请重新打开云盘同步。").message,
         });
       }
     }
@@ -394,7 +451,7 @@ function useNetworkPrefs(port: CloudPort) {
       setPrefs(prefs);
       setFeedback({
         state: "error",
-        message: cloudError(error, "未能保存网络设置，已恢复原设置。"),
+        message: cloudError(error, "未能保存网络设置，已恢复原设置。").message,
       });
     } finally {
       if (proxy) setDraft(null);
@@ -808,15 +865,177 @@ function NetworkSection({ network, disabled }: { network: NetworkSettings; disab
   );
 }
 
+// Rotation keeps the two-field IPC. Only this explicit action sends a
+// tagged pair. All other inputs are literal passphrases, including whitespace.
+const rotateTag = ["\u001e", "by", "os", "-rotate-v1:"].join("");
+type KeyAction = "enable" | "unlock" | "rotate" | "refresh";
+
+function keySyncInput(
+  action: KeyAction,
+  old: string,
+  value: string,
+  repeated?: string,
+): EncryptionChange | string {
+  const changing = action === "rotate" || action === "enable";
+  if (!value.trim() || value.startsWith(rotateTag) || (changing && value !== repeated)) {
+    return changing ? "请两次输入相同的非空口令。" : "请输入有效口令。";
+  }
+  if (action === "rotate" && (!old.trim() || old === value || old.startsWith(rotateTag))) {
+    return "请输入原口令，并设置不同的新口令。";
+  }
+  const passphrase = action === "rotate" ? rotateTag + JSON.stringify([old, value]) : value;
+  return { enabled: true, passphrase };
+}
+
+function TranslationKeySync({
+  enabled,
+  unlocked,
+  disabled,
+  onChange,
+}: {
+  enabled: boolean | undefined;
+  unlocked: boolean | undefined;
+  disabled: boolean;
+  onChange: ((change: EncryptionChange) => Promise<boolean>) | undefined;
+}) {
+  const [edit, setEdit] = useState<KeyAction | null>(null);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const submitting = useRef(false);
+  const current = useRef<HTMLInputElement>(null);
+  const first = useRef<HTMLInputElement>(null);
+  const confirm = useRef<HTMLInputElement>(null);
+  const active = enabled === true;
+  const locked = active && unlocked !== true;
+  const busy = disabled || pending || !onChange;
+  const changing = edit === "rotate" || edit === "enable";
+  const button = "profile-button min-h-[44px] min-w-[44px] motion-reduce:transition-none";
+  const label = locked ? "输入口令解锁" : "同步本机密钥更改";
+
+  function begin(action: KeyAction | null) {
+    setError("");
+    setEdit(action);
+  }
+
+  async function save(change: EncryptionChange) {
+    if (busy || submitting.current || !onChange) return;
+    submitting.current = true;
+    setPending(true);
+    setError("");
+    try {
+      if (await onChange(change)) {
+        setEdit(null);
+      } else {
+        setError(change.enabled ? "操作失败，请检查口令与密钥链后重试。" : "关闭失败，请重试。");
+      }
+    } catch {
+      setError("操作失败，请重试。");
+    } finally {
+      submitting.current = false;
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2 py-2">
+      <p className="profile-hint m-0" role="status">
+        {!active
+          ? "未开启。翻译接口密钥默认仅存本机密钥链。"
+          : locked
+            ? "已开启，待解锁。同步收到密钥后，请输入原口令解锁。"
+            : "已开启，已解锁。翻译接口可使用本机密钥链中的密钥。"}
+      </p>
+      <WarmSwitch
+        className="min-h-[44px] [overflow-wrap:anywhere]"
+        label="端到端加密同步翻译接口密钥"
+        checked={active}
+        disabled={busy}
+        onCheckedChange={(next) => {
+          if (next) begin("enable");
+          else {
+            begin(null);
+            void save({ enabled: false });
+          }
+        }}
+      />
+      {!onChange && <p className="profile-hint">请更新客户端后再设置加密同步。</p>}
+      {active && !edit && onChange && (
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={button} disabled={busy}
+            onClick={() => begin(locked ? "unlock" : "refresh")}>
+            {label}
+          </button>
+          {!locked && (
+            <button type="button" className={button} disabled={busy} onClick={() => begin("rotate")}>
+              更换口令
+            </button>
+          )}
+        </div>
+      )}
+      {edit && onChange && (
+        <form
+          key={edit}
+          className="grid gap-3"
+          autoComplete="off"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const old = current.current?.value ?? "";
+            const value = first.current?.value ?? "";
+            const repeated = confirm.current?.value;
+            event.currentTarget.reset();
+            if (busy) return;
+            const input = keySyncInput(edit, old, value, repeated);
+            if (typeof input === "string") setError(input);
+            else void save(input);
+          }}
+        >
+          <p className="profile-hint">
+            {edit === "unlock"
+              ? "解锁后，将用收到的密钥更新本机对应接口。"
+              : "口令不会保存。忘记口令将无法恢复云端密钥。"}
+          </p>
+          {edit === "rotate" && (
+            <label className="profile-field">
+              原口令
+              <input ref={current} className="min-h-[44px]" type="password" autoComplete="off" disabled={busy} />
+            </label>
+          )}
+          <label className="profile-field">
+            {edit === "rotate" ? "新口令" : "加密口令"}
+            <input ref={first} className="min-h-[44px]" type="password" autoComplete="new-password" disabled={busy} />
+          </label>
+          {changing && (
+            <label className="profile-field">
+              确认口令
+              <input ref={confirm} className="min-h-[44px]" type="password" autoComplete="new-password" disabled={busy} />
+            </label>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" className={button} disabled={busy}>
+              {edit === "enable" ? "确认开启加密同步" : edit === "rotate" ? "确认更换口令" : label}
+            </button>
+            <button type="button" className={button} disabled={busy} onClick={() => begin(null)}>
+              取消
+            </button>
+          </div>
+        </form>
+      )}
+      {error && <p className="profile-status" data-state="error" role="alert">{error}</p>}
+    </div>
+  );
+}
+
 function SyncPolicySettings({
   policy,
-
+  extensionSupported,
+  onEncryption,
   autoOnLaunch,
   disabled,
   onUpdate,
 }: {
-  policy: ByosSyncPolicy;
-
+  policy: SyncPolicy;
+  extensionSupported: boolean;
+  onEncryption: ((change: EncryptionChange) => Promise<boolean>) | undefined;
   autoOnLaunch: boolean;
   disabled: boolean;
   onUpdate: (patch: PolicyPatch) => void;
@@ -837,7 +1056,39 @@ function SyncPolicySettings({
             onCheckedChange={(checked) => onUpdate({ [key]: checked })}
           />
         ))}
+        <p className="profile-hint m-0 py-2">字号、边距、分栏与翻页保持单设备本地，不跨设备同步</p>
       </div>
+      {extensionGroups.map(({ title, options }) => (
+        <section key={title} className="min-w-0 divide-y divide-[var(--border-hair)]">
+          <h3 className="ps-display-title m-0 text-[15px]">{title}</h3>
+          {options.map(([key, label]) => {
+            const supported = extensionSupported || typeof policy[key] === "boolean";
+            return (
+              <WarmSwitch
+                key={key}
+                className="min-h-[44px] py-2"
+                label={label}
+                checked={policy[key] ?? (key === "syncDictionaryCatalog" && supported)}
+                disabled={disabled || !supported}
+                description={!supported && <span className="profile-hint">需更新客户端</span>}
+                onCheckedChange={(value) => onUpdate({ [key]: value })}
+              />
+            );
+          })}
+          {title === "翻译接口" && (
+            <TranslationKeySync
+              key={policy.translationKeysUnlocked ? "unlocked" : policy.encryptedTranslationKeys ? "locked" : "off"}
+              enabled={policy.encryptedTranslationKeys}
+              unlocked={policy.translationKeysUnlocked}
+              disabled={disabled}
+              onChange={onEncryption}
+            />
+          )}
+          {title !== "翻译接口" && (
+            <p className="profile-hint m-0 py-2">仅同步设置和目录，文件需在本机安装。</p>
+          )}
+        </section>
+      ))}
       <div className="flex flex-col gap-2">
         <h3 className="ps-display-title m-0 text-[15px]">自动同步</h3>
         <Choices
@@ -1485,7 +1736,7 @@ function CloudForm({
       }
     } catch (error) {
       const timing = mode === "test" ? `（${Math.round(performance.now() - started)} 毫秒）` : "";
-      setResult({ ok: false, message: cloudError(error, fallback) + timing });
+      setResult({ ok: false, message: cloudError(error, fallback).message + timing });
     } finally {
       inFlight.current = false;
       setTesting(false);
@@ -1634,6 +1885,7 @@ export type DriveExchange = {
   previous: ByosStatus;
   error?: string;
   failureKind?: GoogleDriveFailure["kind"];
+  syncFailure?: ByosFailure;
 };
 type DriveAttempt = {
   phase: "starting" | "awaiting-browser";
@@ -1669,11 +1921,7 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
       : undefined);
   const exchanging = driveExchange?.phase === "exchanging";
   const initialSync = exchanging && connected && !byos.conflicts.length;
-  const failedSync =
-    connected &&
-    !byos.conflicts.length &&
-    (driveExchange?.phase === "failed" ||
-      (driveExchange?.phase === "complete" && !normalizeSyncTime(byos.lastSyncAt)));
+  const failedSync = connected && !byos.conflicts.length && driveExchange?.phase === "failed";
   const phase =
     pending ??
     (effectiveError || failedSync
@@ -1788,6 +2036,7 @@ function useDriveAuth(props: Props, provider: DriveProvider, onExchange: () => v
             previous: byos,
             error: failure.message,
             failureKind: failure.kind,
+            syncFailure: cloudError(reason, initialSyncFailed),
           });
         }
       };
@@ -2032,57 +2281,97 @@ function DriveConnectPanel({
   );
 }
 
-function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | null) {
+function attemptRows(result: unknown): readonly unknown[] {
+  if (Array.isArray(result)) return result;
+  const page = result as { attempts?: unknown; entries?: unknown; records?: unknown } | null;
+  const rows = page?.attempts ?? page?.entries ?? page?.records;
+  if (!Array.isArray(rows)) throw new Error();
+  return rows;
+}
+
+function useCloudRecords(port: CloudPort, tab: SyncTab, destination: string | null) {
   const [entries, setEntries] = useState<readonly ByosSyncHistoryEntry[] | null>(null);
+  const [attempts, setAttempts] = useState<readonly unknown[]>([]);
   const [loading, setLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
+  const [attemptError, setAttemptError] = useState("");
   const [audit, setAudit] = useState<ByosCloudAudit | null>(null);
   const [operation, setOperation] = useState<"audit" | "prune" | null>(null);
   const [error, setError] = useState("");
   const request = useRef(0);
   const working = useRef(false);
+  const active = useRef(destination);
+  const listAttempts = port.listByosAttempts ?? port.listByosSyncAttempts;
 
   const refresh = useCallback(
     async (replaceAudit = false) => {
+      if (!destination || active.current !== destination) return;
       const id = ++request.current;
       setLoading(true);
       setHistoryError("");
-      try {
-        const result = await port.listByosHistory?.();
-        if (id !== request.current) return;
-        if (!result) throw new Error();
-        setEntries(result.entries);
-        // A history snapshot can predate an audit started while it was loading.
-        setAudit((current) => {
-          if (!current) return result.lastAudit;
-          if (!replaceAudit || !result.lastAudit) return current;
-          const latest = result.lastAudit;
-          return current.auditedAt && latest.auditedAt && current.auditedAt > latest.auditedAt
-            ? current
-            : latest;
-        });
-      } catch (error) {
-        if (id === request.current) {
-          setHistoryError(cloudError(error, "未能读取同步记录，请刷新重试。"));
+      setAttemptError("");
+      async function readHistory() {
+        try {
+          const result = await port.listByosHistory?.();
+          if (id !== request.current) return;
+          if (!result && listAttempts && !port.listByosHistory) {
+            setEntries([]);
+            return;
+          }
+          if (!result || !Array.isArray(result.entries)) throw new Error();
+          setEntries(result.entries);
+          if (!listAttempts && "attempts" in result && Array.isArray(result.attempts)) {
+            setAttempts(result.attempts);
+          }
+          // A history snapshot can predate an audit started while it was loading.
+          setAudit((current) => {
+            if (!current) return result.lastAudit;
+            if (!replaceAudit || !result.lastAudit) return current;
+            const latest = result.lastAudit;
+            return current.auditedAt && latest.auditedAt && current.auditedAt > latest.auditedAt
+              ? current
+              : latest;
+          });
+        } catch (error) {
+          if (id === request.current) {
+            setHistoryError(cloudError(error, "未能读取同步记录，请刷新重试。").message);
+          }
         }
-      } finally {
-        if (id === request.current) setLoading(false);
       }
+      async function readAttempts() {
+        if (!listAttempts) return;
+        try {
+          const rows = attemptRows(await listAttempts.call(port));
+          if (id === request.current) setAttempts(rows);
+        } catch (error) {
+          if (id === request.current) {
+            setAttemptError(cloudError(error, "未能读取同步尝试，请刷新重试。").message);
+          }
+        }
+      }
+      await Promise.all([readHistory(), readAttempts()]);
+      if (id === request.current) setLoading(false);
     },
-    [port],
+    [destination, listAttempts, port],
   );
 
   useEffect(() => {
-    if (tab === "storage" || tab === "history") void refresh(true);
-    if (!tab) {
-      // A newly configured drive must never inherit the previous drive's records.
+    active.current = destination;
+    setEntries(null);
+    setAttempts([]);
+    setAudit(null);
+    setError("");
+    setHistoryError("");
+    setAttemptError("");
+    setLoading(false);
+    return () => {
+      active.current = null;
       request.current++;
-      setEntries(null);
-      setAudit(null);
-      setError("");
-      setHistoryError("");
-      setLoading(false);
-    }
+    };
+  }, [destination]);
+
+  useEffect(() => {
+    if (tab === "overview" || tab === "storage" || tab === "history") void refresh(true);
   }, [tab, refresh]);
 
   async function manageSpace(kind: "audit" | "prune") {
@@ -2100,7 +2389,7 @@ function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | 
         cloudError(
           error,
           kind === "audit" ? "未能检查云端空间，请重试。" : "清理未完成，请重新检查云端空间。",
-        ),
+        ).message,
       );
     } finally {
       working.current = false;
@@ -2118,12 +2407,20 @@ function useCloudRecords(port: ReturnType<typeof getClientPort>, tab: SyncTab | 
       setEntries(result.entries);
       setAudit(result.lastAudit);
       setHistoryError("");
+      setAttemptError("");
       setError("");
+      if (!clearAudit) {
+        setAttempts([]);
+        await refresh();
+      }
     } finally {
       if (id === request.current) setLoading(false);
     }
   }
-  return { entries, loading, historyError, refresh, audit, operation, error, manageSpace, clear };
+  return {
+    entries, attempts, loading, historyError: [historyError, attemptError].filter(Boolean).join(" "),
+    refresh, audit, operation, error, manageSpace, clear,
+  };
 }
 
 function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["onListByosContent"]) {
@@ -2149,7 +2446,7 @@ function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["on
     } catch (error) {
       if (id === request.current) {
         setInventory(null);
-        setError(cloudError(error, "未能读取同步清单，请刷新重试。"));
+        setError(cloudError(error, "未能读取同步清单，请刷新重试。").message);
         setLoading(false);
       }
     }
@@ -2164,6 +2461,85 @@ function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["on
   }, [enabled, byos.provider, byos.endpointLabel, byos.lastSyncAt, byos.syncBookFiles, refresh]);
 
   return { inventory, loading, error, refresh, replace };
+}
+
+function pendingForDestination(status: ByosStatus & {
+  destinationPendingOps?: number;
+  pendingOpsForDestination?: number;
+  destination?: { pendingOps?: number };
+  destinationId?: string;
+  pendingOpsByDestination?: Record<string, number>;
+}) {
+  const byId = status.destinationId ? status.pendingOpsByDestination?.[status.destinationId] : null;
+  return (
+    syncCount(status.destinationPendingOps) ??
+    syncCount(status.pendingOpsForDestination) ??
+    syncCount(status.destination?.pendingOps) ??
+    syncCount(byId) ??
+    syncCount(status.pendingOps) ?? 0
+  );
+}
+
+function recoveryFor(failure: ByosFailure) {
+  const action = failure.action ?? "";
+  const code = failure.code ?? "";
+  if (/reconnect|reauthorize|re_auth|sign_in/.test(action)) return "reconnect";
+  if (/check_folder|choose_root|select_folder|check_root/.test(action)) return "folder";
+  if (/repair_index|repair_sync_index|rebuild_index/.test(action)) return "repair";
+  if (/^auth_|refresh_unavailable|scope_insufficient/.test(code)) return "reconnect";
+  if (/^root_/.test(code)) return "folder";
+  if (/^journal_/.test(code)) return "repair";
+  if (code === "quota_exceeded" || action === "free_space") return "storage";
+  if (code === "original_integrity_failure" || action === "check_original") return "books";
+  if (code === "typography_invalid") return "settings";
+  if (failure.httpStatus === 401 || failure.httpStatus === 403) return "reconnect";
+  return failure.retryable === false || action === "view_details" ? "details" : "retry";
+}
+
+function SyncRecovery({
+  failure,
+  busy,
+  retry,
+  reconnect,
+  repair,
+  navigate,
+}: {
+  failure: ByosFailure;
+  busy: boolean;
+  retry: () => void;
+  reconnect: () => void;
+  repair: (() => void) | undefined;
+  navigate: (tab: SyncTab) => void;
+}) {
+  const recovery = recoveryFor(failure);
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {(recovery === "reconnect" || recovery === "folder") && (
+        <button type="button" className="profile-button" disabled={busy} onClick={reconnect}>
+          {recovery === "folder" ? "检查文件夹" : "重新连接"}
+        </button>
+      )}
+      {recovery === "repair" && (repair ? (
+        <button type="button" className="profile-button" disabled={busy} onClick={repair}>
+          修复同步索引
+        </button>
+      ) : <p className="profile-hint">请更新客户端后修复同步索引。</p>)}
+      {(recovery === "storage" || recovery === "books" || recovery === "settings") && (
+        <button type="button" className="profile-button" onClick={() => navigate(recovery)}>
+          {recovery === "storage" ? "查看云端空间" : recovery === "books" ? "检查原书" : "查看同步设置"}
+        </button>
+      )}
+      {(recovery === "retry" || failure.retryable === true) && (
+        <button type="button" disabled={busy} className="profile-button" onClick={retry}>
+          重试
+        </button>
+      )}
+      <button type="button" className="profile-button" onClick={() => navigate("history")}>
+        查看详情
+      </button>
+      {failure.httpStatus && <span className="profile-hint">HTTP {failure.httpStatus}</span>}
+    </div>
+  );
 }
 
 export function ByosSyncSheet(props: Props) {
@@ -2192,6 +2568,7 @@ export function ByosSyncSheet(props: Props) {
   const [selectedPreset, setPreset] = useState<CloudPreset>(() => currentPreset(byos));
   const [selected, setSelected] = useState<string | null>(null);
   const [configuring, setConfiguring] = useState(false);
+  const [checkingFolder, setCheckingFolder] = useState(false);
   const [disconnect, setDisconnect] = useState(false);
   const [tab, setTab] = useState<SyncTab>(props.cloudSyncSection ?? "overview");
   useEffect(() => {
@@ -2213,7 +2590,7 @@ export function ByosSyncSheet(props: Props) {
   const available = canSync(byos);
   const lastSyncAt = normalizeSyncTime(byos.lastSyncAt);
   const omittedBooks = byos.omittedBooks ?? [];
-  const omitted = Math.max(byos.omittedBookFiles ?? 0, omittedBooks.length);
+  const omitted = Math.max(syncCount(byos.omittedBookFiles) ?? 0, omittedBooks.length);
   const provider = selectedPreset === "onedrive" ? "onedrive" : "gdrive";
   const driveName = provider === "onedrive" ? "OneDrive" : "Google Drive";
   const auth = useDriveAuth(props, provider, () => {
@@ -2227,13 +2604,97 @@ export function ByosSyncSheet(props: Props) {
   const connected = byos.connected && !showForm && !disconnect && !hasConflicts && !auth.exchanging;
   const ready = connected && available && byos.available !== false && isTauriRuntime();
   const content = useSyncInventory(ready, byos, props.onListByosContent);
-  const records = useCloudRecords(port, ready ? tab : null);
+  const destination =
+    available && byos.available !== false && isTauriRuntime() && !showForm &&
+    !disconnect && !auth.exchanging
+      ? JSON.stringify([
+          byos.provider,
+          byos.endpointLabel,
+          "destinationId" in byos ? byos.destinationId : null,
+        ])
+      : null;
+  const records = useCloudRecords(port, tab, destination);
+  const [localFailure, setLocalFailure] = useState<{
+    failure: ByosFailure;
+    startedAt: string;
+    finishedAt: string;
+    book?: ByosBookSyncItem;
+  } | null>(null);
+  useEffect(() => setLocalFailure(null), [destination]);
+  const history = useMemo(
+    () => mergeSyncHistory(records.entries ?? [], records.attempts),
+    [records.entries, records.attempts],
+  );
+  const latest = history[0];
+  const lastFailed = history.find((entry) => entry.failure);
+  // Native timestamps can be a few milliseconds later than the button press.
+  // Keep the book-specific retry target until a subsequent attempt supersedes it.
+  const live =
+    localFailure && (!latest?.time || latest.time <= localFailure.finishedAt) ? localFailure : null;
+  const recorded = live && latest?.failure && (
+    (live.failure.attemptId && live.failure.attemptId === latest.failure.attemptId) ||
+    (latest.time && latest.time >= live.startedAt)
+  );
+  const attemptTime = live?.startedAt ?? latest?.time;
+  const attempts = live && !recorded
+    ? [
+        ...records.attempts,
+        {
+          ...live.failure,
+          startedAt: live.startedAt,
+          outcome: "error",
+          trigger: live.book ? "book" : "manual",
+        },
+      ]
+    : records.attempts;
+  const outdated = latest?.ended && lastSyncAt && latest.ended < lastSyncAt;
+  const failure =
+    live?.failure ??
+    (auth.failedSync ? props.driveExchange?.syncFailure : null) ??
+    (outdated ? null : latest?.failure);
+  const lastStage = syncStageLabel(failure?.phase) || lastFailed?.phase;
+  const pending = pendingForDestination(byos);
   const { inventory } = content;
-  const policy = inventory?.policy ??
-    byos.syncPolicy ?? {
-      ...DEFAULT_SYNC_POLICY,
-      syncBookFiles: byos.syncBookFiles,
-    };
+  const [extensionRead, setExtensionRead] = useState<{
+    target: string | null;
+    view: ByosExtensionPolicy | null;
+  } | null>(null);
+  const extensionView = extensionRead?.target === destination ? extensionRead?.view : null;
+  const extensionRequest = useRef(0);
+  useEffect(() => {
+    const request = ++extensionRequest.current;
+    if (!ready || tab !== "settings") {
+      setExtensionRead(null);
+      return;
+    }
+    if (!syncing && port.getByosExtensionPolicy) {
+      void port.getByosExtensionPolicy().then(
+        (view) => {
+          if (request === extensionRequest.current) setExtensionRead({ target: destination, view });
+        },
+        () => {
+          if (request === extensionRequest.current) setExtensionRead(null);
+        },
+      );
+    }
+    return () => { extensionRequest.current++; };
+  }, [destination, inventory, port, ready, syncing, tab]);
+  const keyPolicy = extensionView ?? inventory?.policy?.extensions ?? byos.syncPolicy?.extensions;
+  const policy: SyncPolicy = {
+    ...DEFAULT_SYNC_POLICY,
+    syncBookFiles: byos.syncBookFiles,
+    ...byos.syncPolicy,
+    ...extensionFlags(byos.syncPolicy?.extensions),
+    ...inventory?.policy,
+    ...extensionFlags(inventory?.policy?.extensions),
+    ...extensionFlags(extensionView ?? undefined),
+    ...(typeof keyPolicy?.encryptedTranslationKeys === "boolean"
+      ? { encryptedTranslationKeys: keyPolicy.encryptedTranslationKeys }
+      : {}),
+    ...(typeof keyPolicy?.translationKeysUnlocked === "boolean"
+      ? { translationKeysUnlocked: keyPolicy.translationKeysUnlocked }
+      : {}),
+  };
   const attentionCount = useMemo(
     () => inventory?.books.filter((item) => bookFilter(item) === "attention").length ?? 0,
     [inventory],
@@ -2245,14 +2706,15 @@ export function ByosSyncSheet(props: Props) {
   // The original drawer's completion handlers cannot update this drawer's lists.
   const wasRunning = useRef(syncing);
   const { refresh: refreshInventory } = content;
-  const { refresh: refreshHistory, audit } = records;
+  const { refresh: refreshHistory } = records;
   useEffect(() => {
-    if (wasRunning.current && !syncing && ready) {
-      void refreshInventory();
-      if (tab === "storage" || tab === "history" || audit) void refreshHistory(true);
+    if (wasRunning.current && !syncing) {
+      setLocalFailure(null);
+      if (ready) void refreshInventory();
+      void refreshHistory(true);
     }
     wasRunning.current = syncing;
-  }, [syncing, ready, tab, audit, refreshInventory, refreshHistory]);
+  }, [syncing, ready, refreshInventory, refreshHistory]);
 
   function finishLocalWork() {
     // Work started here already updates its own inventory or audit.
@@ -2334,15 +2796,35 @@ export function ByosSyncSheet(props: Props) {
   }
   useBackHandler(!conflict, () => guardedClose(onClose));
 
+  function repairIndex() {
+    if (!ready || busy || !port.repairByosSyncIndex) return;
+    void runCloudAction(
+      action,
+      "正在修复同步索引…",
+      "已修复同步索引，请重新同步。",
+      "未能修复同步索引，请稍后重试。",
+      async () => {
+        const status = await port.repairByosSyncIndex?.();
+        if (status) publish(status);
+        setLocalFailure(null);
+        void records.refresh(true);
+        void content.refresh();
+      },
+    );
+  }
+
   async function sync(item?: ByosBookSyncItem) {
     if (!ready || busy || (item && (!port.syncByosBook || bookBusy))) return;
     let wasCancelled = false;
+    const time = new Date().toISOString();
+    setLocalFailure(null);
     props.setDriveExchange(null);
     await runCloudAction(
       action,
       "正在同步…",
       (latest: ByosStatus | void) => {
-        if (!latest || wasCancelled) return { state: "neutral", message: "已取消同步。" };
+        if (wasCancelled) return { state: "neutral", message: "已取消同步。" };
+        if (!latest) return { state: "neutral", message: "请在同步记录中确认本次结果。" };
         if (latest.conflicts.length) {
           return { state: "neutral", message: "请核对两个版本，再继续同步。" };
         }
@@ -2379,25 +2861,67 @@ export function ByosSyncSheet(props: Props) {
           setSyncing(false);
           finishLocalWork();
           if (!item || wasCancelled) void content.refresh();
-          void records.refresh();
+          void records.refresh(true);
         }
       },
+      (failure) => setLocalFailure({
+        failure,
+        startedAt: time,
+        finishedAt: new Date().toISOString(),
+        ...(item && { book: item }),
+      }),
     );
   }
 
   function updatePolicy(patch: PolicyPatch) {
     if (!ready || bookBusy || !inventory) return;
-
-    void action.run("正在保存…", "已保存同步设置。", "未能保存同步设置，请重试。", async () => {
+    // Only send the changed key. An old core never receives an extension default.
+    const extension = extensionGroups.some(({ options }) =>
+      options.some(([key]) => Object.hasOwn(patch, key)),
+    );
+    void runCloudAction(action, "正在保存…", "已保存同步设置。", "未能保存同步设置，请重试。", async () => {
       try {
-        const status = props.onUpdateByosPolicy
-          ? await props.onUpdateByosPolicy(patch)
-          : await port.updateByosPolicy(patch);
+        const status = extension && port.updateByosExtensionPolicy
+          ? await port.updateByosExtensionPolicy(patch)
+          : props.onUpdateByosPolicy
+            ? await props.onUpdateByosPolicy(patch)
+            : await port.updateByosPolicy(patch);
         if (status) publish(status);
       } finally {
         await content.refresh();
       }
     });
+  }
+
+  function changeEncryption(change: EncryptionChange) {
+    // This is the only route for a passphrase. Never forward an IPC rejection
+    // from this operation into the shared feedback or history.
+    return action.run(
+      "正在保存加密设置…",
+      change.enabled ? "已更新加密设置。" : "已停止密钥加密同步。",
+      "未能保存加密设置，请检查口令或更新客户端后重试。",
+      async () => {
+        if (!ready || bookBusy || !port.setByosTranslationKeySync) throw new Error();
+        const request = extensionRequest.current;
+        let status: ByosStatus | void;
+        try {
+          status = await port.setByosTranslationKeySync(change);
+        } catch {
+          throw new Error("translation_key_sync_failed");
+        }
+        if (request !== extensionRequest.current) return;
+        // Invalidate any pre-mutation read. Do not refetch inventory or retry
+        // a credential operation. Older hosts cannot attest to unlock status.
+        extensionRequest.current++;
+        const view = (status ? status.translationKeyPolicy : undefined) ?? {
+          ...extensionView,
+          encryptedTranslationKeys: change.enabled,
+          translationKeysUnlocked: false,
+        };
+        setExtensionRead({ target: destination, view });
+        if (status) publish(status);
+      },
+    );
   }
 
   // Serialize row writes so a late inventory cannot undo a later row's change.
@@ -2420,6 +2944,8 @@ export function ByosSyncSheet(props: Props) {
           // The restore intent may already have been committed before upload failed.
           await content.refresh();
           throw error;
+        } finally {
+          void records.refresh(true);
         }
       } else {
         const next = await port.batchUpdateByosBooks?.(
@@ -2519,7 +3045,10 @@ export function ByosSyncSheet(props: Props) {
       "正在清除…",
       audit ? "上次检查缓存已清除。" : "本机同步记录已清除。",
       "清除失败，请重试。",
-      () => records.clear(audit),
+      async () => {
+        await records.clear(audit);
+        if (!audit) setLocalFailure(null);
+      },
     );
   }
   if (!isTauriRuntime() || byos.available === false)
@@ -2580,6 +3109,35 @@ export function ByosSyncSheet(props: Props) {
         )}
 
         {action.status}
+        {failure && !syncing && (tab === "overview" || (tab === "books" && live)) && (
+          <div className="space-y-2">
+            {(!live || !action.status) && (
+              <p role="status" className="profile-status" data-state="error">
+                {failureText(failure)}
+              </p>
+            )}
+            {ready && (
+              <SyncRecovery
+                failure={failure}
+                busy={busy || (!!live?.book && bookBusy)}
+                retry={() => void sync(live?.book)}
+                reconnect={() => {
+                  action.clear();
+                  props.setDriveExchange(null);
+                  setPreset(currentPreset(byos));
+                  setCheckingFolder(recoveryFor(failure) === "folder");
+                  setConfiguring(true);
+                  setTab("settings");
+                }}
+                repair={port.repairByosSyncIndex ? repairIndex : undefined}
+                navigate={(next) => {
+                  action.clear();
+                  setTab(next);
+                }}
+              />
+            )}
+          </div>
+        )}
         {tab === "overview" && (
           <>
             <section className="flex flex-col gap-2">
@@ -2595,11 +3153,37 @@ export function ByosSyncSheet(props: Props) {
                         {connectionStatus(byos)}
                       </span>
                     </span>
-                    <span className="profile-hint ps-tabular">待同步 {byos.pendingOps} 条</span>
+                    <span className="profile-hint ps-tabular">待同步 {pending} 条</span>
                   </div>
-                  <p className="profile-hint m-0">
-                    {lastSyncAt ? "上次同步 " + formatTime(lastSyncAt) : "还没有同步记录"}
-                  </p>
+                  <div className="profile-hint ps-tabular space-y-1">
+                    <p>上次成功同步 · {lastSyncAt ? formatTime(lastSyncAt) : "尚未成功同步"}</p>
+                    <p>
+                      最近一次尝试 · {live || latest
+                        ? (attemptTime ? formatTime(attemptTime) : "时间未知") + " · " +
+                          (live ? "失败" : latest?.label)
+                        : records.loading ? "正在读取…" : records.historyError ? "暂时无法读取" : "暂无尝试"}
+                    </p>
+                    {lastStage && <p>上次失败发生在“{lastStage}”阶段</p>}
+                    <p>
+                      冲突 {conflicts.length} 处 · 跳过{" "}
+                      {byos.omittedBookFiles == null && !omittedBooks.length
+                        ? latest?.omitted ?? 0
+                        : omitted} 项
+                    </p>
+                  </div>
+                  {records.historyError && (
+                    <div role="status">
+                      {records.historyError}
+                      <button
+                        type="button"
+                        className={linkClass}
+                        disabled={records.loading}
+                        onClick={() => void records.refresh(true)}
+                      >
+                        刷新记录
+                      </button>
+                    </div>
+                  )}
                   {omitted > 0 && (
                     <div role="status" className="profile-status">
                       有 {omitted} 份原书文件未同步，可在「原书管理」查看原因。
@@ -2641,7 +3225,7 @@ export function ByosSyncSheet(props: Props) {
               {auth.phase === "exchanging" && !hasConflicts && (
                 <ProgressLabel>正在确认 {driveName} 授权…</ProgressLabel>
               )}
-              {auth.failedSync && (
+              {auth.failedSync && !failure && (
                 <p role="alert" className="profile-status" data-state="error">
                   {initialSyncFailed}
                 </p>
@@ -2719,7 +3303,10 @@ export function ByosSyncSheet(props: Props) {
             )}
             {tab === "settings" && (
               <SyncPolicySettings
+                key={destination ?? "unconfigured"}
                 policy={policy}
+                extensionSupported={!!port.updateByosExtensionPolicy}
+                onEncryption={port.setByosTranslationKeySync ? changeEncryption : undefined}
                 autoOnLaunch={props.autoSyncOnLaunch ?? byos.autoSyncOnLaunch ?? auto.checked}
                 disabled={bookBusy || !inventory || auto.pending}
                 onUpdate={updatePolicy}
@@ -2771,6 +3358,8 @@ export function ByosSyncSheet(props: Props) {
             {tab === "history" && (
               <SyncHistoryPanel
                 entries={records.entries ?? []}
+                attempts={attempts}
+                readError={!!records.historyError}
                 loading={records.loading || (!records.entries && !records.historyError)}
                 busy={busy}
                 onRefresh={() => void records.refresh()}
@@ -2804,6 +3393,7 @@ export function ByosSyncSheet(props: Props) {
                       action.clear();
                       props.setDriveExchange(null);
                       setPreset(currentPreset(byos));
+                      setCheckingFolder(false);
                       setConfiguring(true);
                     }}
                   >
@@ -2872,6 +3462,11 @@ export function ByosSyncSheet(props: Props) {
                   <p className="profile-hint" role="status">
                     当前使用：{byos.connected ? connectionName(byos) : "未连接"} / 正在连接：
                     {targetName}
+                  </p>
+                )}
+                {checkingFolder && configuring && (
+                  <p className="profile-hint" role="status">
+                    请在云盘中核对同步文件夹的位置、同名目录和读写权限，再确认下方云盘配置。
                   </p>
                 )}
                 <div className="profile-presets" role="group" aria-label="选择个人云盘">

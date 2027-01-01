@@ -1,4 +1,6 @@
-/** Only these switches are persisted. No reader, text, font names or URLs. */
+export type ExcerptColumnMode = "auto" | "single" | "double";
+
+/** Persist only layout options. No reader, text, font names or URLs. */
 export const excerptDefaults = {
   includeReader: false,
   includeDate: true,
@@ -9,6 +11,7 @@ export const excerptDefaults = {
   includePublicUrl: true,
   firstLineIndent: false,
   followReadingFont: false,
+  columns: "auto" as ExcerptColumnMode,
 };
 export type ExcerptPreferences = typeof excerptDefaults;
 export const excerptPreferenceKey = "ps:excerpt:options:v1";
@@ -18,8 +21,10 @@ export function readExcerptPreferences(raw: string | null) {
   try {
     const data = JSON.parse(raw ?? "{}");
     for (const key of Object.keys(prefs) as (keyof ExcerptPreferences)[]) {
-      if (typeof data?.[key] === "boolean") prefs[key] = data[key];
+      if (key !== "columns" && typeof data?.[key] === "boolean") prefs[key] = data[key];
     }
+    const columns = data?.columns;
+    if (columns === "auto" || columns === "single" || columns === "double") prefs.columns = columns;
   } catch {
     // Ignore corrupt preferences.
   }

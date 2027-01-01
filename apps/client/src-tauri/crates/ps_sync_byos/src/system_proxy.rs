@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct SystemNetworkSnapshot {
     pub network_type: String,
     pub metered: bool,
@@ -24,6 +24,66 @@ pub struct SystemNetworkSnapshot {
     #[serde(default)]
     pub bypass_list: Vec<String>,
     pub source: String,
+}
+
+impl SystemNetworkSnapshot {
+    pub fn pac_available(&self) -> bool {
+        self.pac_url.as_deref().and_then(sanitize_pac_url).is_some()
+    }
+
+    /// PAC scripts are never fetched or executed by the sync transport.
+    pub fn pac_direct_fallback(&self) -> bool {
+        self.pac_available() && effective_system_proxy(self).is_none()
+    }
+}
+
+// Derive diagnostics from the actual route at serialization time. Keep the
+// native snapshot input and Rust struct literals backwards compatible.
+impl Serialize for SystemNetworkSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SystemNetworkSnapshot", 12)?;
+        state.serialize_field("networkType", &self.network_type)?;
+        state.serialize_field("metered", &self.metered)?;
+        state.serialize_field("vpnActive", &self.vpn_active)?;
+        for (field, value, scheme) in [
+            ("httpProxy", &self.http_proxy, "http"),
+            ("httpsProxy", &self.https_proxy, "http"),
+            ("socksProxy", &self.socks_proxy, "socks5h"),
+        ] {
+            let endpoint = value
+                .as_deref()
+                .and_then(|s| sanitize_detected_proxy_url(s, scheme));
+            state.serialize_field(field, &endpoint)?;
+        }
+        let pac = self.pac_url.as_deref().and_then(sanitize_pac_url);
+        state.serialize_field("pacUrl", &pac)?;
+        state.serialize_field("bypassList", &self.bypass_list)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("pacAvailable", &pac.is_some())?;
+        state.serialize_field("pacDirectFallback", &self.pac_direct_fallback())?;
+        state.serialize_field("pacSupported", &false)?;
+        state.end()
+    }
+}
+
+fn sanitize_pac_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.len() > 512 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let mut url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    // Query strings and fragments can contain private information.
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 impl Default for SystemNetworkSnapshot {
@@ -81,7 +141,10 @@ pub fn normalize_proxy_url_for_reqwest(raw: &str) -> Result<String> {
 }
 
 fn sanitize_detected_proxy_url(raw: &str, default_scheme: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
@@ -93,8 +156,7 @@ fn sanitize_detected_proxy_url(raw: &str, default_scheme: &str) -> Option<String
     normalize_proxy_url_for_reqwest(&with_scheme).ok()
 }
 
-/// Update the native network/proxy snapshot reported by Android/iOS or WebView.
-pub fn set_runtime_network_snapshot(mut snapshot: SystemNetworkSnapshot) {
+fn sanitize_runtime_snapshot(mut snapshot: SystemNetworkSnapshot) -> SystemNetworkSnapshot {
     snapshot.http_proxy = snapshot
         .http_proxy
         .as_deref()
@@ -107,26 +169,31 @@ pub fn set_runtime_network_snapshot(mut snapshot: SystemNetworkSnapshot) {
         .socks_proxy
         .as_deref()
         .and_then(|s| sanitize_detected_proxy_url(s, "socks5h"));
-    snapshot.pac_url = snapshot
-        .pac_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 512
-                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-                && Url::parse(s)
-                    .ok()
-                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
-        })
-        .map(str::to_owned);
+    snapshot.pac_url = snapshot.pac_url.as_deref().and_then(sanitize_pac_url);
     snapshot.bypass_list = snapshot
         .bypass_list
         .into_iter()
+        .flat_map(|entry| normalize_bypass_list(&entry))
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
         .take(128)
         .collect();
+    if snapshot.source.trim().is_empty() || snapshot.source == "none" {
+        snapshot.source = if cfg!(target_os = "android") {
+            "android"
+        } else if cfg!(target_os = "ios") {
+            "ios"
+        } else {
+            "runtime"
+        }
+        .into();
+    }
+    snapshot
+}
+
+/// Update the native network/proxy snapshot reported by Android/iOS or WebView.
+pub fn set_runtime_network_snapshot(snapshot: SystemNetworkSnapshot) {
+    let snapshot = sanitize_runtime_snapshot(snapshot);
     *mobile_snapshot_store()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
@@ -270,6 +337,36 @@ fn read_env_proxy_snapshot() -> Option<SystemNetworkSnapshot> {
     })
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn wininet_snapshot(
+    enabled: bool,
+    server: Option<&str>,
+    bypass: Option<&str>,
+    pac: Option<&str>,
+) -> Option<SystemNetworkSnapshot> {
+    // ProxyServer and ProxyOverride often survive disabling the manual switch.
+    let (http_proxy, https_proxy, socks_proxy) = server
+        .filter(|_| enabled)
+        .map(parse_windows_proxy_server)
+        .unwrap_or_default();
+    let pac_url = pac.and_then(sanitize_pac_url);
+    if http_proxy.is_none() && https_proxy.is_none() && socks_proxy.is_none() && pac_url.is_none() {
+        return None;
+    }
+    Some(SystemNetworkSnapshot {
+        http_proxy,
+        https_proxy,
+        socks_proxy,
+        pac_url,
+        bypass_list: bypass
+            .filter(|_| enabled)
+            .map(normalize_bypass_list)
+            .unwrap_or_default(),
+        source: "wininet".into(),
+        ..SystemNetworkSnapshot::default()
+    })
+}
+
 #[cfg(target_os = "windows")]
 fn read_windows_registry_snapshot() -> Option<SystemNetworkSnapshot> {
     use windows_sys::Win32::{
@@ -299,7 +396,7 @@ fn read_windows_registry_snapshot() -> Option<SystemNetworkSnapshot> {
                 &mut len,
             )
         };
-        (status == ERROR_SUCCESS && kind == REG_DWORD).then_some(val)
+        (status == ERROR_SUCCESS && kind == REG_DWORD && len == 4).then_some(val)
     }
 
     fn read_string(key: HKEY, name: &str) -> Option<String> {
@@ -334,7 +431,7 @@ fn read_windows_registry_snapshot() -> Option<SystemNetworkSnapshot> {
                 &mut bytes,
             )
         };
-        if status != ERROR_SUCCESS {
+        if status != ERROR_SUCCESS || !matches!(kind, REG_SZ | REG_EXPAND_SZ) || bytes % 2 != 0 {
             return None;
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -350,45 +447,21 @@ fn read_windows_registry_snapshot() -> Option<SystemNetworkSnapshot> {
         return None;
     }
 
-    let enabled = read_dword(hkey, "ProxyEnable").unwrap_or(0) != 0;
-    let proxy_server = if enabled {
-        read_string(hkey, "ProxyServer")
-    } else {
-        None
-    };
-    let proxy_override = read_string(hkey, "ProxyOverride");
-    let pac_url = read_string(hkey, "AutoConfigURL").filter(|s| {
-        Url::parse(s)
-            .ok()
-            .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
-    });
+    let enabled = read_dword(hkey, "ProxyEnable") == Some(1);
+    let proxy_server = enabled.then(|| read_string(hkey, "ProxyServer")).flatten();
+    let proxy_override = enabled
+        .then(|| read_string(hkey, "ProxyOverride"))
+        .flatten();
+    let pac_url = read_string(hkey, "AutoConfigURL");
     unsafe {
         RegCloseKey(hkey);
     }
-
-    let (http_proxy, https_proxy, socks_proxy) = proxy_server
-        .as_deref()
-        .map(parse_windows_proxy_server)
-        .unwrap_or((None, None, None));
-
-    if http_proxy.is_none() && https_proxy.is_none() && socks_proxy.is_none() && pac_url.is_none() {
-        return None;
-    }
-
-    Some(SystemNetworkSnapshot {
-        network_type: "ethernet".into(),
-        metered: false,
-        vpn_active: false,
-        http_proxy,
-        https_proxy,
-        socks_proxy,
-        pac_url,
-        bypass_list: proxy_override
-            .as_deref()
-            .map(normalize_bypass_list)
-            .unwrap_or_default(),
-        source: "wininet".into(),
-    })
+    wininet_snapshot(
+        enabled,
+        proxy_server.as_deref(),
+        proxy_override.as_deref(),
+        pac_url.as_deref(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -425,7 +498,7 @@ pub fn parse_macos_scutil_output(text: &str) -> Option<SystemNetworkSnapshot> {
             if let Some((_, val)) = line.split_once(':') {
                 let item = val.trim();
                 if !item.is_empty() {
-                    exceptions.push(item.trim_start_matches("*.").to_owned());
+                    exceptions.extend(normalize_bypass_list(item));
                 }
             }
             continue;
@@ -460,12 +533,7 @@ pub fn parse_macos_scutil_output(text: &str) -> Option<SystemNetworkSnapshot> {
     };
     let pac_url = if enabled("ProxyAutoConfigEnable") {
         kv.get("ProxyAutoConfigURLString")
-            .filter(|s| {
-                Url::parse(s)
-                    .ok()
-                    .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
-            })
-            .cloned()
+            .and_then(|s| sanitize_pac_url(s))
     } else {
         None
     };
@@ -503,9 +571,15 @@ fn read_linux_gsettings_snapshot() -> Option<SystemNetworkSnapshot> {
                 .to_owned(),
         )
     };
+    gsettings_snapshot(get)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gsettings_snapshot(get: impl Fn(&str, &str) -> Option<String>) -> Option<SystemNetworkSnapshot> {
     let mode = get("org.gnome.system.proxy", "mode")?;
     if mode == "auto" {
-        let pac = get("org.gnome.system.proxy", "autoconfig-url").filter(|s| !s.is_empty());
+        let pac =
+            get("org.gnome.system.proxy", "autoconfig-url").and_then(|s| sanitize_pac_url(&s));
         return pac.map(|pac_url| SystemNetworkSnapshot {
             pac_url: Some(pac_url),
             source: "linux_gsettings".into(),
@@ -538,9 +612,96 @@ fn read_linux_gsettings_snapshot() -> Option<SystemNetworkSnapshot> {
         https_proxy,
         socks_proxy,
         pac_url: None,
-        bypass_list: Vec::new(),
+        bypass_list: get("org.gnome.system.proxy", "ignore-hosts")
+            .map(|raw| {
+                raw.trim_start_matches("@as ")
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .flat_map(|item| normalize_bypass_list(item.trim().trim_matches(['\'', '"'])))
+                    .collect()
+            })
+            .unwrap_or_default(),
         source: "linux_gsettings".into(),
     })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn kde_snapshot(get: impl Fn(&str) -> Option<String>) -> Option<SystemNetworkSnapshot> {
+    let mut snapshot = SystemNetworkSnapshot {
+        source: "linux_kde".into(),
+        ..SystemNetworkSnapshot::default()
+    };
+    match get("ProxyType")?.trim() {
+        "1" => {
+            let proxy = |key: &str, scheme: &str| {
+                let raw = get(key)?;
+                // KConfig writes both host:port and "scheme://host port".
+                let raw = raw.trim();
+                if let Some((host, port)) = raw.rsplit_once(' ') {
+                    let port = port.parse::<u16>().ok()?;
+                    sanitize_detected_proxy_url(&format!("{host}:{port}"), scheme)
+                } else {
+                    sanitize_detected_proxy_url(raw, scheme)
+                }
+            };
+            snapshot.http_proxy = proxy("httpProxy", "http");
+            snapshot.https_proxy = proxy("httpsProxy", "http");
+            snapshot.socks_proxy = proxy("socksProxy", "socks5h");
+            effective_system_proxy(&snapshot)?;
+            snapshot.bypass_list = get("NoProxyFor")
+                .map(|s| normalize_bypass_list(&s))
+                .unwrap_or_default();
+        }
+        "2" => snapshot.pac_url = Some(sanitize_pac_url(&get("Proxy Config Script")?)?),
+        _ => return None,
+    }
+    Some(snapshot)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_kde_snapshot() -> Option<SystemNetworkSnapshot> {
+    for executable in ["kreadconfig6", "kreadconfig5"] {
+        let get = |key: &str| -> Option<String> {
+            let output = std::process::Command::new(executable)
+                .args([
+                    "--file",
+                    "kioslaverc",
+                    "--group",
+                    "Proxy Settings",
+                    "--key",
+                    key,
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() || output.stdout.len() > 8192 {
+                return None;
+            }
+            let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        };
+        if let Some(snapshot) = kde_snapshot(get) {
+            return Some(snapshot);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn desktop_or_env(
+    detected: Option<SystemNetworkSnapshot>,
+    env: impl FnOnce() -> Option<SystemNetworkSnapshot>,
+) -> Option<SystemNetworkSnapshot> {
+    let Some(native) = detected else { return env() };
+    if effective_system_proxy(&native).is_some() {
+        return Some(native);
+    }
+    // Prefer an explicit environment route over direct in PAC-only mode.
+    if let Some(mut manual) = env() {
+        manual.pac_url = native.pac_url;
+        Some(manual)
+    } else {
+        Some(native)
+    }
 }
 
 /// Read the best current OS network & system proxy snapshot across all 5 OSes.
@@ -566,15 +727,17 @@ pub fn current_system_network_snapshot() -> SystemNetworkSnapshot {
         let detected = {
             #[cfg(target_os = "windows")]
             {
-                read_windows_registry_snapshot().or_else(read_env_proxy_snapshot)
+                desktop_or_env(read_windows_registry_snapshot(), read_env_proxy_snapshot)
             }
             #[cfg(target_os = "macos")]
             {
-                read_macos_scutil_snapshot().or_else(read_env_proxy_snapshot)
+                desktop_or_env(read_macos_scutil_snapshot(), read_env_proxy_snapshot)
             }
             #[cfg(target_os = "linux")]
             {
-                read_env_proxy_snapshot().or_else(read_linux_gsettings_snapshot)
+                read_env_proxy_snapshot()
+                    .or_else(read_linux_gsettings_snapshot)
+                    .or_else(read_linux_kde_snapshot)
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
             {
@@ -582,8 +745,9 @@ pub fn current_system_network_snapshot() -> SystemNetworkSnapshot {
             }
         };
         if let Some(mut snap) = detected {
-            if base.network_type == "offline" {
-                snap.network_type = "offline".into();
+            if runtime.is_some() {
+                snap.network_type = base.network_type;
+                snap.metered = base.metered;
             }
             snap.vpn_active |= base.vpn_active;
             snap
@@ -593,14 +757,16 @@ pub fn current_system_network_snapshot() -> SystemNetworkSnapshot {
     }
 }
 
-/// Choose the preferred system proxy URL for HTTPS cloud APIs from a snapshot.
+/// Select a manual endpoint. For None, inspect snapshot.pac_direct_fallback()
+/// to distinguish an unsupported PAC script from an ordinary direct route.
 pub fn effective_system_proxy(snapshot: &SystemNetworkSnapshot) -> Option<ResolvedSystemProxy> {
-    let url = snapshot
-        .https_proxy
-        .as_ref()
-        .or(snapshot.http_proxy.as_ref())
-        .or(snapshot.socks_proxy.as_ref())?
-        .clone();
+    let url = [
+        (snapshot.https_proxy.as_deref(), "http"),
+        (snapshot.http_proxy.as_deref(), "http"),
+        (snapshot.socks_proxy.as_deref(), "socks5h"),
+    ]
+    .into_iter()
+    .find_map(|(value, scheme)| sanitize_detected_proxy_url(value?, scheme))?;
     let mut bypass = vec![
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
@@ -803,6 +969,124 @@ pub fn validate_uuid_client_id(raw: &str) -> Result<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn pac_only_is_visible_and_explicit_routes_take_priority() -> Result<()> {
+        let pac = "https://example.test/route.pac";
+        let mut snap = parse_macos_scutil_output(&format!(
+            "ProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : {pac}\nHTTPEnable : 0\nHTTPProxy : stale"
+        )).expect("PAC snapshot");
+        assert!(effective_system_proxy(&snap).is_none());
+        let report = serde_json::to_value(&snap)?;
+        assert_eq!(report["pacUrl"], pac);
+        assert_eq!(report["pacAvailable"], true);
+        assert_eq!(report["pacSupported"], false);
+        assert_eq!(report["pacDirectFallback"], true);
+        snap.socks_proxy = Some("localhost:1080".into());
+        snap.http_proxy = Some("localhost:8080".into());
+        snap.https_proxy = Some("localhost:8888".into());
+        assert!(!snap.pac_direct_fallback());
+        assert_eq!(
+            effective_system_proxy(&snap).unwrap().url,
+            "http://localhost:8888"
+        );
+        snap.https_proxy = None;
+        assert_eq!(
+            effective_system_proxy(&snap).unwrap().url,
+            "http://localhost:8080"
+        );
+        snap.http_proxy = None;
+        assert_eq!(
+            effective_system_proxy(&snap).unwrap().url,
+            "socks5h://localhost:1080"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_wininet_ignores_stale_server_and_bypass_but_preserves_pac() {
+        let stale = Some("localhost:9999");
+        assert!(wininet_snapshot(false, stale, Some("*"), None).is_none());
+        let native = wininet_snapshot(false, stale, Some("*"), Some("https://example.test/p.pac"));
+        assert!(native.as_ref().unwrap().pac_direct_fallback());
+        let effective = desktop_or_env(native, || {
+            Some(SystemNetworkSnapshot {
+                http_proxy: Some("localhost:8080".into()),
+                source: "env".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(effective.source, "env");
+        assert!(effective.pac_available() && !effective.pac_direct_fallback());
+        assert!(effective.bypass_list.is_empty());
+    }
+
+    #[test]
+    fn mobile_snapshots_keep_vpn_and_normalize_manual_and_pac_fields() -> Result<()> {
+        let input = serde_json::json!({
+            "networkType": "wifi", "vpnActive": true, "metered": true,
+            "socksProxy": "localhost:1080", "bypassList": ["*.example.test"],
+            "pacUrl": "https://example.test/p.pac?private"
+        });
+        let snap = sanitize_runtime_snapshot(serde_json::from_value(input)?);
+        assert!(snap.vpn_active && snap.metered);
+        assert_eq!(snap.network_type, "wifi");
+        assert_eq!(snap.pac_url.as_deref(), Some("https://example.test/p.pac"));
+        let route = effective_system_proxy(&snap).unwrap();
+        assert_eq!(route.url, "socks5h://localhost:1080");
+        assert_eq!(
+            route.no_proxy.as_deref(),
+            Some("localhost,127.0.0.1,::1,example.test")
+        );
+        assert!(sanitize_pac_url("file:///invalid").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn linux_manual_and_auto_routes_preserve_exceptions_and_pac() {
+        let kde = kde_snapshot(|key| {
+            Some(
+                match key {
+                    "ProxyType" => "1",
+                    "httpsProxy" => "http://localhost 8888",
+                    "NoProxyFor" => "localhost,*.example.test",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(kde.https_proxy.as_deref(), Some("http://localhost:8888"));
+        assert_eq!(kde.bypass_list, ["localhost", "example.test"]);
+        let pac = kde_snapshot(|key| {
+            Some(
+                match key {
+                    "ProxyType" => "2",
+                    "Proxy Config Script" => "https://example.test/route.pac",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert!(pac.pac_direct_fallback());
+        let gnome = gsettings_snapshot(|schema, key| {
+            Some(
+                match (schema, key) {
+                    (_, "mode") => "manual",
+                    ("org.gnome.system.proxy.http", "host") => "localhost",
+                    ("org.gnome.system.proxy.http", "port") => "8080",
+                    (_, "ignore-hosts") => "['localhost', '*.example.test']",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(gnome.http_proxy.as_deref(), Some("http://localhost:8080"));
+        assert_eq!(gnome.bypass_list, kde.bypass_list);
+    }
 
     #[test]
     fn windows_proxy_server_maps_https_to_http_connect_and_socks_to_socks5h() {

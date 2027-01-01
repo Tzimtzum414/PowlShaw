@@ -224,6 +224,7 @@ export interface ReaderChapter {
   /** Resource-bearing chapters share this signal. Never reuse an aborted body. */
   readonly windowInvalidated?: AbortSignal;
   readonly windowGeneration?: string;
+  readonly windowId?: string;
   readonly publisherStatus?: PublisherStatus;
   readonly publisher?: import("@powlshaw/contracts").PublisherChapter;
   readonly publisherUnavailable?: boolean;
@@ -1102,6 +1103,7 @@ export interface ByosSyncPolicy {
   readonly excludedBookIds: readonly string[];
   readonly autoSyncMode?: ByosAutoSyncMode;
   readonly syncConcurrency?: number;
+  readonly extensions?: ByosExtensionPolicy;
 }
 
 export type ByosSyncPhase =
@@ -1210,6 +1212,103 @@ export interface ByosHistoryResult {
   readonly lastAudit: ByosCloudAudit | null;
 }
 
+export interface ByosFailure {
+  readonly code: string;
+  readonly stage: string;
+  readonly message?: string;
+  readonly status?: number;
+  readonly retryable?: boolean;
+}
+
+export interface ByosInvokeError extends Error {
+  readonly code?: string;
+  readonly status?: number;
+  readonly failure?: ByosFailure;
+}
+
+export interface ByosSyncAttempt {
+  readonly id: string;
+  readonly startedAt: string;
+  readonly finishedAt?: string | null;
+  readonly trigger: string;
+  readonly outcome: string;
+  readonly failure?: ByosFailure | null;
+}
+
+export interface ByosAttemptsResult {
+  readonly entries: readonly ByosSyncAttempt[];
+}
+
+// The native policy owns the stream flags and their defaults.
+export type ByosExtensionPolicy = Readonly<Record<string, boolean | number | undefined>> & {
+  readonly encryptedTranslationKeys?: boolean;
+  /** Local status from getByosExtensionPolicy, never sent as a patch. */
+  readonly translationKeysUnlocked?: boolean;
+};
+
+export type ByosTranslationKeySyncInput =
+  | { readonly enabled: true; readonly passphrase: string }
+  | { readonly enabled: false; readonly passphrase?: never };
+
+export type PortableTranslationProfiles = readonly (Omit<
+  TranslationProviderProfile,
+  "hasApiKey" | "allowLocal"
+> & { readonly apiKey?: never })[];
+
+export type PortableDictionaryCatalog = readonly Pick<
+  DictionaryInfo,
+  "id" | "name" | "format" | "language" | "enabled" | "sortOrder"
+>[];
+
+// Portable font identity only. Local font files and reader layout stay on the device.
+export interface PortableFontPreferences {
+  readonly fontKey?: string;
+  readonly fonts?: readonly Pick<CustomReadingFont, "id" | "name" | "family">[];
+}
+
+export interface ByosExtensionBundle {
+  readonly version: number;
+  readonly translation?: PortableTranslationProfiles;
+  readonly dictionaries?: PortableDictionaryCatalog;
+  readonly fonts?: PortableFontPreferences;
+  readonly habits?: Readonly<Record<string, unknown>>;
+}
+
+// Envelopes are opaque to the webview. Only the native key store opens them.
+export type TranslationKeyEnvelope = {
+  readonly version: 1;
+  readonly mCost: number;
+  readonly tCost: number;
+  readonly pCost: number;
+  readonly salt: readonly number[];
+  readonly nonce: readonly number[];
+  readonly ciphertext: readonly number[];
+  readonly apiKey?: never;
+  readonly passphrase?: never;
+};
+
+interface TranslationKeyBinding {
+  readonly vaultId: string;
+  readonly profileId: string;
+  readonly endpointOrigin: string;
+}
+
+export interface SealTranslationKeyInput extends TranslationKeyBinding {
+  readonly passphrase: string;
+  readonly apiKey: string;
+}
+
+export interface OpenTranslationKeyInput extends TranslationKeyBinding {
+  readonly passphrase: string;
+  readonly envelope: TranslationKeyEnvelope;
+}
+
+export interface RewrapTranslationKeyInput extends TranslationKeyBinding {
+  readonly oldPassphrase: string;
+  readonly newPassphrase: string;
+  readonly envelope: TranslationKeyEnvelope;
+}
+
 export type ByosOmissionReason =
   | "missing"
   | "permission_lost"
@@ -1259,6 +1358,8 @@ export interface ByosContentInventory {
 }
 
 export interface ByosStatus {
+  /** Local snapshot returned by setByosTranslationKeySync only. */
+  readonly translationKeyPolicy?: ByosExtensionPolicy;
   readonly pendingAuth?: PendingDriveAuth;
   readonly syncPolicy?: ByosSyncPolicy;
   readonly omittedBookFiles?: number;

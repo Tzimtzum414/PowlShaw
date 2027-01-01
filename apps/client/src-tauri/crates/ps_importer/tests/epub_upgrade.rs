@@ -145,7 +145,7 @@ fn prioritized_upgrade_yields_writer_and_moves_user_data_atomically() -> Result<
                         |r| r.get::<_, usize>(0)
                     )
                     .unwrap(),
-                3 // Even the first notification sees the complete generation.
+                4 // Even the first notification sees the complete generation.
             );
         }
     })?;
@@ -253,16 +253,28 @@ fn upgrade_replaces_twenty_false_notes_and_rolls_back_failed_publication() -> Re
  UPDATE local_books SET semantic_version=0,semantic_generation=7;
  UPDATE spine_items SET title='old',title_meta_json=NULL,content_version=2;
  UPDATE publisher_chapters SET digest='inline2:old';
+ INSERT INTO epub_index_entries(book_id,generation,entry_id,chapter_index,term)
+ SELECT id,7,'old',1,'old term' FROM local_books;
  WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20)
  INSERT INTO epub_notes(spine_id,book_id,chapter_index,paragraph_index,ordinal,label,body_text,start_utf16,end_utf16)
  SELECT id,book_id,ordinal,i,0,i,'bad',0,1 FROM spine_items,seq WHERE ordinal=1;
  CREATE TRIGGER fail_publish BEFORE UPDATE OF semantic_generation ON local_books BEGIN SELECT RAISE(ABORT,'test');END;")?;
     assert!(ps_importer::upgrade_epub(&p, &id, &mut File::open(&path)?).is_err());
     assert!(p.db.query_row("SELECT count(*)=2 AND (SELECT count(*) FROM epub_notes)=20 FROM spine_items WHERE title='old' AND content_version=2 AND title_meta_json IS NULL",[],|r|r.get::<_,bool>(0))?);
+    assert!(p.db.query_row(
+        "SELECT semantic_generation=7 AND semantic_version=0
+         AND (SELECT count(*) FROM epub_index_entries WHERE generation=7)=1
+         AND (SELECT count(*) FROM publisher_chapters WHERE digest='inline2:old')=2
+         FROM local_books WHERE id=?",
+        [&id],
+        |r| r.get::<_, bool>(0),
+    )?);
     p.db.execute_batch("DROP TRIGGER fail_publish;")?;
     ps_importer::upgrade_epub(&p, &id, &mut File::open(&path)?)?;
-    assert!(p.db.query_row("SELECT semantic_version=1 AND semantic_generation=8 AND NOT EXISTS(SELECT 1 FROM epub_notes) AND NOT EXISTS(SELECT 1 FROM epub_definitions)
+    assert!(p.db.query_row("SELECT semantic_version=2 AND semantic_generation=8 AND NOT EXISTS(SELECT 1 FROM epub_notes) AND NOT EXISTS(SELECT 1 FROM epub_definitions)
+ AND NOT EXISTS(SELECT 1 FROM epub_index_entries WHERE generation<>8)
+ AND (SELECT json_extract(manifest,'$._inline') FROM publisher_books)=4
  AND (SELECT count(*) FROM epub_links WHERE channel='navigation' AND generation=8 AND kind='toc')=21
- AND (SELECT count(*) FROM spine_items s JOIN publisher_chapters c ON c.spine_id=s.id AND c.digest='inline3:'||s.content_digest WHERE content_version=3 AND title=json_extract(title_meta_json,'$.navigationTitle') AND title!='old')=2 FROM local_books",[],|r|r.get::<_,bool>(0))?);
+ AND (SELECT count(*) FROM spine_items s JOIN publisher_chapters c ON c.spine_id=s.id AND c.digest='inline4:'||s.content_digest WHERE content_version=4 AND title=json_extract(title_meta_json,'$.navigationTitle') AND title!='old')=2 FROM local_books",[],|r|r.get::<_,bool>(0))?);
     Ok(())
 }

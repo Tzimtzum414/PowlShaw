@@ -9,3 +9,12 @@ export * from "./inbox.ts";
 export * from "./revocation.ts";
 export * from "./legacy-demo-fingerprints.ts";
 export * from "./registry.ts";
+export * from "./byos-errors.ts";
+export {
+  DEFAULT_BYOS_EXTENSION_POLICY,
+  BYOS_DEVICE_LOCAL_FIELDS,
+  type ByosExtensionPolicy,
+  type ByosSyncPolicy,
+} from "./byos-policy.ts";
+export * from "./byos-extensions.ts";
+export * from "./byos-assets.ts";

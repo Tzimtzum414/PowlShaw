@@ -11,6 +11,7 @@ use std::{
 };
 mod intervals;
 mod migration_v4;
+mod migration_v5;
 pub use intervals::*;
 pub mod content;
 pub mod maintenance;
@@ -175,7 +176,8 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
     ensure!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))? == "wal");
     // Avoid taking a writer lock or replaying V3 repairs on a current database.
     // Retain the repair path for older queue layouts and missing lookup indexes.
-    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 4 {
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == migration_v5::VERSION
+    {
         ensure!(
             db.query_row(
                 "SELECT scope FROM partition_identity WHERE singleton=1",
@@ -191,7 +193,8 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
              AND EXISTS(SELECT 1 FROM pragma_table_info('pending_fts_index') WHERE name='next_paragraph')
              FROM sqlite_schema WHERE name IN ('pending_book_purges','spine_completion_lookup','bookmarks_in_order','epub_links','epub_definitions','epub_links_chapter','epub_links_definition','epub_links_spine')",
             [], |r| r.get::<_,bool>(0),
-        )? {
+        )? && migration_v5::is_current(db)?
+        {
             return verify_fts_config(db);
         }
     }
@@ -207,6 +210,9 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
             == scope,
         "partition scope mismatch"
     );
+    // Another opener may have migrated the partition before we acquired the writer lock.
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(version <= migration_v5::VERSION, "unsupported database");
     tx.execute_batch(
         &include_str!("base.sql")
             .replace("@scope", scope)
@@ -247,7 +253,9 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
              UPDATE local_books SET remote_revision=installed_revision WHERE source_kind='reading_book';",
         )?;
     }
-    normalize_legacy_reading_refs(&tx)?;
+    if version < 4 {
+        normalize_legacy_reading_refs(&tx)?;
+    }
     // Replay the idempotent indexes on every V3 open, including existing libraries.
     tx.execute_batch(include_str!("v3.sql"))?;
     if !tx.query_row(
@@ -273,7 +281,9 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
             tx.execute_batch(&format!("ALTER TABLE epub_notes ADD COLUMN {column}"))?;
         }
     }
-    migration_v4::migrate(&tx)?;
+    if version < 4 {
+        migration_v4::migrate(&tx)?;
+    }
     for (table, col, ty) in [
         ("spine_items", "title_meta_json", "TEXT"),
         (
@@ -326,6 +336,7 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
         }
     }
     tx.execute_batch(include_str!("semantics.sql"))?;
+    migration_v5::migrate(&tx)?;
     verify_fts_config(&tx)?;
     tx.commit()?;
     Ok(())
@@ -335,6 +346,7 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
 pub fn clear_epub_semantics(db: &Connection, book: &str) -> Result<()> {
     db.execute("DELETE FROM epub_links WHERE book_id=?", [book])?;
     db.execute("DELETE FROM epub_definitions WHERE book_id=?", [book])?;
+    db.execute("DELETE FROM epub_index_entries WHERE book_id=?", [book])?;
     db.execute(
         "UPDATE local_books SET semantic_version=0 WHERE id=?",
         [book],
@@ -882,7 +894,7 @@ impl Partition {
         db.busy_timeout(BUSY_TIMEOUT)?;
         let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         ensure!(
-            matches!(version, 3 | 4)
+            matches!(version, 3 | 4 | migration_v5::VERSION)
                 || db.query_row(
                     "SELECT count(*)=0 FROM sqlite_master WHERE type='table'",
                     [],
@@ -1994,7 +2006,10 @@ mod fts_tests {
         drop(p);
         let p = Partition::open(dir.path(), "device")?;
         assert_eq!(cursor(&p)?, (7, 77));
-        for (pragma, value) in [("schema_version", version), ("user_version", 4)] {
+        for (pragma, value) in [
+            ("schema_version", version),
+            ("user_version", migration_v5::VERSION),
+        ] {
             assert_eq!(
                 p.db.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?,
                 value

@@ -193,7 +193,7 @@ describe("v3.3 cloud sync", () => {
   it("persists at most the 30 newest history entries", () => {
     ordered(sync, "const HISTORY_LIMIT: usize = 30;");
     ordered(
-      block(sync, "fn append_history("),
+      block(sync, "fn append_history_for_account("),
       "entries.insert(0, entry);",
       "entries.truncate(HISTORY_LIMIT);",
       "serde_json::to_string(&entries)?",

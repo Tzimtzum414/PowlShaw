@@ -7,7 +7,10 @@ use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, Credentials, DestinationKind, GoogleDriveRemote,
     Journal, MAX_BACKUP_EXPANDED, MAX_BACKUP_INPUT, MAX_BACKUP_RATIO, MAX_SEGMENT, Remote, Segment,
     SyncCancelled, SyncControl, SyncPhase, SyncProgressUpdate,
+    extensions::{self, ExtensionPolicy},
 };
+pub(crate) mod attempts;
+mod key_envelopes;
 pub(crate) mod management;
 
 use rusqlite::{OptionalExtension, params};
@@ -428,6 +431,7 @@ struct SyncPolicy {
     excluded_book_ids: std::collections::BTreeSet<String>,
     auto_sync_mode: String,
     sync_concurrency: u8,
+    extensions: ExtensionPolicy,
 }
 
 impl Default for SyncPolicy {
@@ -440,6 +444,7 @@ impl Default for SyncPolicy {
             excluded_book_ids: Default::default(),
             auto_sync_mode: management::DEFAULT_AUTO_SYNC_MODE.to_owned(),
             sync_concurrency: management::DEFAULT_SYNC_CONCURRENCY,
+            extensions: ExtensionPolicy::default(),
         }
     }
 }
@@ -453,10 +458,13 @@ impl SyncPolicy {
                 sync_book_files: get(p, "byos", V::Null)?["syncBookFiles"]
                     .as_bool()
                     .unwrap_or(true),
+                extensions: crate::commands::load_extension_policy(p).unwrap_or_default(),
                 ..Self::default()
             });
         }
-        Ok(serde_json::from_value(stored)?)
+        let mut policy: Self = serde_json::from_value(stored)?;
+        policy.extensions = crate::commands::load_extension_policy(p).unwrap_or_default();
+        Ok(policy)
     }
 
     fn tables(&self) -> Vec<&'static str> {
@@ -484,6 +492,8 @@ fn update_policy(p: &ps_db::Partition, mut status: V, input: &V) -> Result<V> {
             status[key] = json!(value.as_bool().context("autoSyncOnLaunch")?);
         } else if key == "restoreBookId" {
             ensure!(value.as_str().is_some_and(|id| !id.trim().is_empty()));
+        } else if key == "extensions" {
+            anyhow::bail!("invalid policy field");
         } else if policy.get(key).is_some() {
             policy[key] = value.clone();
         } else {
@@ -1137,7 +1147,20 @@ fn journal_status(p: &ps_db::Partition, mut status: V) -> Result<V> {
     let journal = Journal::open(&p.db)?;
     status["conflicts"] = serde_json::to_value(journal.pending_conflicts()?)?;
     status["pendingOps"] = json!(journal.queued()?);
+    if let Ok(overview) = management::get_sync_overview(p) {
+        if status["lastSyncAt"].is_null() && !overview["lastSyncAt"].is_null() {
+            status["lastSyncAt"] = overview["lastSyncAt"].clone();
+        }
+        status["latestAttempt"] = overview["latestAttempt"].clone();
+        status["latestFailure"] = overview["latestFailure"].clone();
+        status["deletionWarnings"] = overview["deletionWarnings"].clone();
+    }
     Ok(status)
+}
+
+pub(crate) fn refresh_status(p: &ps_db::Partition, vault: &impl KeyStore) -> Result<V> {
+    let status = load_status(p, vault)?;
+    journal_status(p, status)
 }
 
 fn stored_config(vault: &impl KeyStore) -> Result<V> {
@@ -2021,6 +2044,162 @@ fn open_target(c: &Client, app: &AppHandle) -> Result<(CloudBackend, String)> {
     Ok((remote, checkpoint_key))
 }
 
+fn valid_attempt_tag(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn attempt_account(c: &Client) -> Result<String> {
+    if let Some(account) = get(&c.personal, "byos_history_destination", V::Null)?
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(str::to_owned)
+    {
+        return Ok(account);
+    }
+    if let Ok(config) = stored_config(&c.vault)
+        && let Ok(account) = destination_id(&config)
+        && !account.is_empty()
+        && account.len() <= 256
+    {
+        return Ok(account);
+    }
+    Ok("unconfigured".to_owned())
+}
+
+fn commit_attempt_success<T>(
+    p: &ps_db::Partition,
+    attempt: &str,
+    update: attempts::AttemptUpdate<'_>,
+    report: T,
+    partial: bool,
+) -> Result<T> {
+    // Establish the non-cancellable commit edge before writing the single
+    // terminal attempt/history outcome so a late cancel cannot relabel it.
+    management::committing(partial)?;
+    attempts::finalize_result(p, attempt, update, Ok(report))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_failed_attempt(
+    p: &ps_db::Partition,
+    attempt: &str,
+    account: &str,
+    checkpoint_key: &str,
+    provider: &str,
+    phase: &str,
+    history_trigger: &str,
+    started_at: &str,
+    duration_ms: u64,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let (cancelled, error) = management::seal_terminal_failure(error);
+    let failure = management::classify_failure(&error, checkpoint_key, provider, phase);
+    let error = match attempts::finalize_result::<()>(
+        p,
+        attempt,
+        attempts::AttemptUpdate::failure(&failure),
+        Err(error),
+    ) {
+        Err(error) => error,
+        Ok(()) => unreachable!(),
+    };
+    let _ = management::append_history_for_account(
+        p,
+        account,
+        management::SyncHistoryEntry {
+            id: attempt.to_owned(),
+            started_at: started_at.to_owned(),
+            finished_at: now(),
+            duration_ms,
+            trigger: history_trigger.into(),
+            outcome: if cancelled { "cancelled" } else { "error" }.into(),
+            uploaded_books: 0,
+            downloaded_books: 0,
+            bytes_transferred: 0,
+            conflicts_count: 0,
+            omitted_count: 0,
+            error_summary: Some(management::sanitize_error_summary(&error)),
+        },
+    );
+    error
+}
+
+fn open_target_for_attempt(
+    c: &Client,
+    app: &AppHandle,
+    status: &V,
+    trigger: &str,
+) -> Result<(CloudBackend, String, String, String, String)> {
+    let account = attempt_account(c)?;
+    let provider = match status["provider"].as_str().filter(|p| !p.is_empty()) {
+        Some(provider) if valid_attempt_tag(provider) => provider.to_owned(),
+        _ => "unknown".to_owned(),
+    };
+    let attempt = management::begin_attempt(&c.personal, &account, &provider, trigger)?;
+    let open = (|| -> Result<(CloudBackend, String)> {
+        let config = management::finish_open(
+            &c.personal,
+            &attempt,
+            &provider,
+            "credentials",
+            stored_config(&c.vault),
+        )?;
+        let account_key = management::finish_open(
+            &c.personal,
+            &attempt,
+            &provider,
+            "credentials",
+            destination_id(&config),
+        )?;
+        let remote = management::finish_open(
+            &c.personal,
+            &attempt,
+            &provider,
+            "auth",
+            cloud(c, app, &config),
+        )?;
+        let checkpoint_key = match &remote {
+            CloudBackend::GoogleDrive(drive) => {
+                let folder_id = management::finish_open(
+                    &c.personal,
+                    &attempt,
+                    &provider,
+                    "root",
+                    drive.ensure_root_folder(),
+                )?;
+                drive_checkpoint_key(&account_key, &folder_id)
+            }
+            CloudBackend::OneDrive(drive) => {
+                let root = management::finish_open(
+                    &c.personal,
+                    &attempt,
+                    &provider,
+                    "root",
+                    drive.root(),
+                )?;
+                drive_checkpoint_key(&account_key, &root)
+            }
+            CloudBackend::WebDavOrS3(_) => account_key.clone(),
+        };
+        Ok((remote, checkpoint_key))
+    })();
+    let (remote, checkpoint_key) = open?;
+    if let Err(error) =
+        management::bind_attempt_root(&c.personal, &attempt, &account, &checkpoint_key)
+    {
+        return management::finish_open::<(CloudBackend, String, String, String, String)>(
+            &c.personal,
+            &attempt,
+            &provider,
+            "root",
+            Err(error),
+        );
+    }
+    Ok((remote, checkpoint_key, account, provider, attempt))
+}
 fn delete_target(c: &Client, app: &AppHandle, status: &V, ids: &[String]) -> Result<V> {
     let (remote, key) = match open_target(c, app) {
         Ok(target) => target,
@@ -2122,6 +2301,38 @@ fn pending_schema(p: &ps_db::Partition) -> Result<()> {
     Ok(())
 }
 
+fn journal_head_key(destination: &str, stream: &str) -> String {
+    format!("{destination}/{stream}")
+}
+
+fn local_journal_heads(
+    db: &rusqlite::Connection,
+    destination: &str,
+    stream: &str,
+) -> Result<Vec<(u64, String)>> {
+    let load = |key: &str| -> Result<Vec<(u64, String)>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT seq,digest FROM journal_heads WHERE device=? AND epoch=1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map([key], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let scoped = load(&journal_head_key(destination, stream))?;
+    if scoped.is_empty() {
+        return load(stream);
+    }
+    if scoped[0].0 > 1 {
+        let mut merged = std::collections::BTreeMap::new();
+        for (seq, digest) in load(stream)?.into_iter().chain(scoped) {
+            if let Some(existing) = merged.insert(seq, digest.clone()) {
+                ensure!(existing == digest, "immutable segment mismatch");
+            }
+        }
+        return Ok(merged.into_iter().collect());
+    }
+    Ok(scoped)
+}
+
 fn stage_next(
     p: &ps_db::Partition,
     stream: &str,
@@ -2132,14 +2343,14 @@ fn stage_next(
     let journal = Journal::open(&tx)?;
     // A legacy client could commit a head before its settings checkpoint.
     // Reconcile that gap before reserving a sequence on the upgraded client.
-    if let Some((head,digest))=tx.query_row(
-        "SELECT seq,digest FROM journal_heads WHERE device=? AND epoch=1 ORDER BY seq DESC LIMIT 1",
-        [stream],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?))).optional()? {
-        let checkpoint=get(p,&state_key(destination,"seq"),json!(0))?.as_u64().context("seq")?;
-        ensure!(checkpoint<=head,"checkpoint ahead of journal");
-        if head!=checkpoint {
-            set(p,&state_key(destination,"seq"),&json!(head))?;
-            set(p,&state_key(destination,"lastDigest"),&json!(digest))?;
+    if let Some((head, digest)) = local_journal_heads(&tx, destination, stream)?.pop() {
+        let checkpoint = get(p, &state_key(destination, "seq"), json!(0))?
+            .as_u64()
+            .context("seq")?;
+        ensure!(checkpoint <= head, "checkpoint ahead of journal");
+        if head != checkpoint {
+            set(p, &state_key(destination, "seq"), &json!(head))?;
+            set(p, &state_key(destination, "lastDigest"), &json!(digest))?;
         }
     }
     let pending = journal.outgoing_for(destination, *cursor, &SyncPolicy::load(p)?.tables())?;
@@ -2293,15 +2504,10 @@ fn drive_generation(
     stream: &str,
 ) -> Result<(String, Vec<String>)> {
     let keys = journal_keys(remote)?;
-    let mut heads = p
-        .db
-        .prepare("SELECT seq,digest FROM journal_heads WHERE device=? AND epoch=1 ORDER BY seq")?;
+    let heads = local_journal_heads(&p.db, destination, stream)?;
     let mut last = 0;
     let mut missing = false;
-    for row in heads.query_map([stream], |r| {
-        Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
-    })? {
-        let (seq, digest) = row?;
+    for (seq, digest) in heads {
         ensure!(seq == last + 1, "incomplete local journal");
         last = seq;
         let path = format!("vault/journals/{stream}/1-{seq}-{digest}.ndjson");
@@ -2316,7 +2522,6 @@ fn drive_generation(
             );
         }
     }
-    drop(heads);
     if !missing {
         let checkpoint = get(p, &state_key(destination, "seq"), json!(0))?;
         ensure!(
@@ -2343,6 +2548,7 @@ fn drive_generation(
     set(p, &state_key(destination, "seq"), &json!(0))?;
     set(p, &state_key(destination, "lastDigest"), &V::Null)?;
     tx.commit()?;
+    extensions::journal::reset_delivery(&p.db, destination)?;
     Ok((next, keys))
 }
 
@@ -2402,9 +2608,10 @@ fn transfer_listed(
                 fields.next().and_then(|v| v.strip_suffix(".ndjson")),
                 fields.next(),
             ) {
+                let scoped_device = journal_head_key(destination, device);
                 let known = p.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM journal_heads WHERE device=? AND epoch=? AND seq=? AND digest=?)",
-                    params![device,epoch,seq,hash], |r|r.get::<_,bool>(0))?;
+                    "SELECT EXISTS(SELECT 1 FROM journal_heads WHERE (device=? OR device=?) AND epoch=? AND seq=? AND digest=?)",
+                    params![device, scoped_device, epoch, seq, hash], |r|r.get::<_,bool>(0))?;
                 if drive && epoch == "1" {
                     if seq == 1
                         && let Some(parent) = repair_parent(device)
@@ -2423,8 +2630,8 @@ fn transfer_listed(
                     if !known && seq > 1 && repairs.get(repair_parent(device).unwrap_or(device))
                         .is_some_and(|streams| streams.iter().any(|s| s != device))
                         && !p.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM journal_heads WHERE device=? AND epoch=1 AND seq=?)",
-                            params![device,seq-1], |r|r.get::<_,bool>(0))? {
+                            "SELECT EXISTS(SELECT 1 FROM journal_heads WHERE (device=? OR device=?) AND epoch=1 AND seq=?)",
+                            params![device, scoped_device, seq-1], |r|r.get::<_,bool>(0))? {
                         continue;
                     }
                 }
@@ -2460,6 +2667,162 @@ fn local_book_summaries(p: &ps_db::Partition) -> Result<Vec<management::LocalBoo
             })
         })
         .collect())
+}
+
+fn extension_listing(remote: &impl Cloud) -> Result<Vec<String>> {
+    let mut dirs = vec!["vault/extensions/v1/".to_owned()];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        if !seen.insert(dir.clone()) || seen.len() > 128 {
+            continue;
+        }
+        let depth = dir.matches('/').count();
+        let keys = match remote.list(&dir) {
+            Ok(keys) => keys,
+            Err(error) if error.is::<CloudObjectMissing>() => continue,
+            Err(error) => return Err(error),
+        };
+        for key in keys {
+            if key.ends_with('/') {
+                if depth < 6
+                    && key.starts_with(&dir)
+                    && key != dir
+                    && ps_sync_byos::safe_cloud_path(&key)
+                {
+                    dirs.push(key);
+                }
+            } else if key.ends_with(".json")
+                && key.starts_with(&dir)
+                && ps_sync_byos::safe_cloud_path(&key)
+            {
+                files.push(key);
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn extension_key(key: &str) -> Option<(&str, &str, u64)> {
+    let rest = key.strip_prefix("vault/extensions/v1/")?;
+    let mut parts = rest.splitn(3, '/');
+    let stream = parts.next()?;
+    let writer = parts.next()?;
+    let file = parts.next()?;
+    let (sequence, _) = file.strip_suffix(".json")?.split_once('-')?;
+    let sequence = sequence.parse::<u64>().ok()?;
+    Some((stream, writer, sequence))
+}
+
+fn sync_extensions(
+    p: &ps_db::Partition,
+    remote: &impl Cloud,
+    destination: &str,
+    writer: &str,
+    policy: ExtensionPolicy,
+    control: &SyncControl,
+) -> Result<()> {
+    let streams = [
+        (
+            "translation",
+            extensions::journal::ExtensionStream::Translation,
+        ),
+        (
+            "dictionaries",
+            extensions::journal::ExtensionStream::Dictionaries,
+        ),
+        ("fonts", extensions::journal::ExtensionStream::Fonts),
+        ("habits", extensions::journal::ExtensionStream::Habits),
+    ];
+    remote.collection("vault/extensions/")?;
+    remote.collection("vault/extensions/v1/")?;
+    for (name, _) in &streams {
+        remote.collection(&format!("vault/extensions/v1/{name}/"))?;
+        remote.collection(&format!("vault/extensions/v1/{name}/{writer}/"))?;
+    }
+    extensions::journal::capture_snapshot(&p.db, destination, writer, policy)?;
+    for (_, stream) in streams {
+        let mut verified_absent = None;
+        if let Some(frozen) =
+            extensions::journal::frozen_upload(&p.db, destination, stream, writer)?
+        {
+            control.check_cancelled()?;
+            let path = frozen.path()?;
+            let remote_bytes = object_if_present(remote.get(&path))?;
+            if let Some(ref bytes) = remote_bytes {
+                ensure!(bytes == &frozen.bytes()?, "journal_collision");
+            } else {
+                verified_absent = Some(path);
+            }
+            extensions::journal::reconcile_frozen(
+                &p.db,
+                destination,
+                &frozen,
+                remote_bytes.as_deref(),
+                policy,
+            )?;
+        }
+        while let Some(segment) =
+            extensions::journal::outgoing_for_policy(&p.db, destination, stream, writer, policy)?
+        {
+            control.check_cancelled()?;
+            let bytes = segment.bytes()?;
+            let path = segment.path()?;
+            if verified_absent.as_deref() == Some(path.as_str()) {
+                remote.put_new(&path, &bytes)?;
+            } else {
+                match object_if_present(remote.get(&path))? {
+                    Some(existing) => ensure!(existing == bytes, "journal_collision"),
+                    None => remote.put_new(&path, &bytes)?,
+                }
+            }
+            verified_absent = None;
+            extensions::journal::acknowledge(&p.db, destination, &segment)?;
+        }
+    }
+    extensions::journal::replay_pending(&p.db, destination, policy)?;
+    let mut received = std::collections::HashMap::<(String, String), u64>::new();
+    for key in extension_listing(remote)? {
+        control.check_cancelled()?;
+        if let Some((stream_name, key_writer, sequence)) = extension_key(&key) {
+            let stream = match stream_name {
+                "translation" => Some(extensions::journal::ExtensionStream::Translation),
+                "dictionaries" => Some(extensions::journal::ExtensionStream::Dictionaries),
+                "fonts" => Some(extensions::journal::ExtensionStream::Fonts),
+                "habits" => Some(extensions::journal::ExtensionStream::Habits),
+                _ => None,
+            };
+            if let Some(stream) = stream {
+                let scope = (stream_name.to_owned(), key_writer.to_owned());
+                let checkpoint = match received.get(&scope) {
+                    Some(sequence) => *sequence,
+                    None => {
+                        let current = extensions::journal::received_checkpoint(
+                            &p.db,
+                            destination,
+                            stream,
+                            key_writer,
+                        )?;
+                        received.insert(scope.clone(), current);
+                        current
+                    }
+                };
+                if sequence <= checkpoint {
+                    continue;
+                }
+            }
+        }
+        let bytes = remote.get(&key)?;
+        extensions::journal::replay_segment(&p.db, destination, &key, &bytes, policy)?;
+    }
+    let key_destination = if policy.encrypted_translation_keys {
+        crate::commands::translation_keys::destination(p)?
+    } else {
+        String::new()
+    };
+    key_envelopes::sync_extension_envelopes(p, remote, &key_destination, policy, control)
 }
 
 fn upload(
@@ -2519,6 +2882,15 @@ fn upload(
     });
     control.check_cancelled()?;
     transfer_listed(p, remote, &stream_device, destination, listing)?;
+    let extension_policy = crate::commands::load_extension_policy(p)?;
+    sync_extensions(
+        p,
+        remote,
+        destination,
+        &stream_device,
+        extension_policy,
+        control,
+    )?;
     set(p, ORIGINALS_DESTINATION, &json!(destination))?;
     let report = if allow_originals {
         let generation = if repair_parent(&stream_device).is_some() {
@@ -2994,115 +3366,182 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             if name == "byos_delete_cloud_book" {
                 return delete_target(c, app, &status, &[text(a, "bookId")?.to_owned()]);
             }
-            let (remote, checkpoint_key) = open_target(c, app)?;
+            let (trigger, target_book_id, allow) = match name {
+                "byos_audit_cloud" => ("audit", None, false),
+                "byos_prune_orphans" => ("prune", None, false),
+                "byos_sync_book" => ("book", Some(text(a, "bookId")?.to_owned()), false),
+                _ => {
+                    let trigger = match a["trigger"].as_str() {
+                        Some("auto_launch") => "auto_launch",
+                        Some("auto_debounced") => "auto_debounced",
+                        None | Some("manual") if a["automatic"] == true => "auto_debounced",
+                        None | Some("manual") => "manual",
+                        _ => anyhow::bail!("trigger"),
+                    };
+                    (trigger, None, management::allow_originals(&c.personal, a)?)
+                }
+            };
             let control = management::active_control().context("missing job")?;
-            if name == "byos_audit_cloud" {
-                let books = local_book_summaries(p)?;
-                return management::audit_cloud(p, &remote, &books, &control);
-            }
-            if name == "byos_prune_orphans" {
-                let books = local_book_summaries(p)?;
-                return management::prune_orphans(p, &remote, &books, &control);
-            }
             let started_at = now();
             let started = std::time::Instant::now();
-            if name == "byos_sync_book" {
-                let target_book_id = text(a, "bookId")?;
-                let device = get(&c.personal, "device", json!(id()))?;
-                set(&c.personal, "device", &device)?;
-                let device = device.as_str().context("device")?;
-                let stream_device = get(
-                    &c.personal,
-                    &state_key(&checkpoint_key, "streamDevice"),
-                    json!(stream_id(device, &checkpoint_key)),
-                )?;
-                let generation = stream_device
-                    .as_str()
-                    .filter(|s| repair_parent(s).is_some())
-                    .unwrap_or(device)
-                    .to_owned();
-                set(&c.personal, ORIGINALS_DESTINATION, &json!(&checkpoint_key))?;
-                let outcome = sync_originals_controlled(
-                    &mut c.personal,
-                    |uri| open_link(app, uri),
-                    &remote,
-                    &generation,
-                    &checkpoint_key,
-                    Some(target_book_id),
-                    &control,
-                );
-                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                match outcome {
-                    Ok(report) => {
-                        let omitted = report.omissions.books.len();
-                        management::committing(omitted > 0)?;
-                        let _ = management::append_history(
-                            &c.personal,
-                            management::SyncHistoryEntry {
-                                id: id(),
-                                started_at,
-                                finished_at: now(),
-                                duration_ms,
-                                trigger: "book".into(),
-                                outcome: if omitted > 0 { "partial" } else { "success" }.into(),
-                                uploaded_books: report.uploaded_books,
-                                downloaded_books: report.downloaded_books,
-                                bytes_transferred: report.bytes_transferred,
-                                conflicts_count: 0,
-                                omitted_count: omitted,
-                                error_summary: None,
-                            },
-                        );
-                        if let Some(items) = status["omittedBooks"].as_array() {
-                            let mut kept = Omissions::default();
-                            for item in items {
-                                if item["bookId"].as_str() != Some(target_book_id) {
-                                    kept.books.push(item.clone());
-                                }
-                            }
-                            for item in report.omissions.books {
-                                kept.books.push(item);
-                            }
-                            kept.report(&mut status);
-                        }
-                        status["lastSyncAt"] = json!(now());
-                        set(&c.personal, "byos", &status)?;
-                        let next_status = journal_status(&c.personal, status)?;
-                        let next_inventory = content_inventory(&c.personal, &next_status)?;
-                        return Ok(json!({ "status": next_status, "inventory": next_inventory }));
-                    }
+            let audit_books = if name == "byos_audit_cloud" || name == "byos_prune_orphans" {
+                Some(local_book_summaries(&c.personal)?)
+            } else {
+                None
+            };
+            let (remote, checkpoint_key, account, provider, attempt) =
+                open_target_for_attempt(c, app, &status, trigger)?;
+            if let Some(books) = audit_books {
+                let phase = if name == "byos_audit_cloud" {
+                    "auditing"
+                } else {
+                    "pruning"
+                };
+                let outcome = if name == "byos_audit_cloud" {
+                    management::audit_cloud(&c.personal, &remote, &books, &control)
+                } else {
+                    management::prune_orphans(&c.personal, &remote, &books, &control)
+                };
+                let committed = outcome.and_then(|value| {
+                    commit_attempt_success(
+                        &c.personal,
+                        &attempt,
+                        attempts::AttemptUpdate::success(),
+                        value,
+                        false,
+                    )
+                });
+                return match committed {
+                    Ok(value) => Ok(value),
                     Err(error) => {
-                        let cancelled = error.is::<SyncCancelled>();
-                        let _ = management::append_history(
+                        let duration_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let error = finish_failed_attempt(
                             &c.personal,
-                            management::SyncHistoryEntry {
-                                id: id(),
-                                started_at,
-                                finished_at: now(),
-                                duration_ms,
-                                trigger: "book".into(),
-                                outcome: if cancelled { "cancelled" } else { "error" }.into(),
-                                uploaded_books: 0,
-                                downloaded_books: 0,
-                                bytes_transferred: 0,
-                                conflicts_count: 0,
-                                omitted_count: 0,
-                                error_summary: Some(management::sanitize_error_summary(&error)),
-                            },
+                            &attempt,
+                            &account,
+                            &checkpoint_key,
+                            &provider,
+                            phase,
+                            trigger,
+                            &started_at,
+                            duration_ms,
+                            error,
                         );
-
+                        Err(error)
+                    }
+                };
+            }
+            if let Some(target_book_id) = target_book_id {
+                let outcome = (|| -> Result<SyncOriginalsReport> {
+                    let device = get(&c.personal, "device", json!(id()))?;
+                    set(&c.personal, "device", &device)?;
+                    let device = device.as_str().context("device")?;
+                    let stream_device = get(
+                        &c.personal,
+                        &state_key(&checkpoint_key, "streamDevice"),
+                        json!(stream_id(device, &checkpoint_key)),
+                    )?;
+                    let generation = stream_device
+                        .as_str()
+                        .filter(|s| repair_parent(s).is_some())
+                        .unwrap_or(device)
+                        .to_owned();
+                    set(&c.personal, ORIGINALS_DESTINATION, &json!(&checkpoint_key))?;
+                    sync_originals_controlled(
+                        &mut c.personal,
+                        |uri| open_link(app, uri),
+                        &remote,
+                        &generation,
+                        &checkpoint_key,
+                        Some(&target_book_id),
+                        &control,
+                    )
+                })();
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let report = match outcome {
+                    Ok(report) => report,
+                    Err(error) => {
+                        let error = finish_failed_attempt(
+                            &c.personal,
+                            &attempt,
+                            &account,
+                            &checkpoint_key,
+                            &provider,
+                            "originals",
+                            "book",
+                            &started_at,
+                            duration_ms,
+                            error,
+                        );
                         return Err(error);
                     }
+                };
+                let omitted = report.omissions.books.len();
+                let partial = omitted > 0;
+                let update = attempts::AttemptUpdate {
+                    outcome: if partial { "partial" } else { "success" },
+                    phase: "originals",
+                    upload_count: report.uploaded_books as usize,
+                    download_count: report.downloaded_books as usize,
+                    omitted_count: omitted,
+                    ..attempts::AttemptUpdate::success()
+                };
+                let report =
+                    match commit_attempt_success(&c.personal, &attempt, update, report, partial) {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let error = finish_failed_attempt(
+                                &c.personal,
+                                &attempt,
+                                &account,
+                                &checkpoint_key,
+                                &provider,
+                                "originals",
+                                "book",
+                                &started_at,
+                                duration_ms,
+                                error,
+                            );
+                            return Err(error);
+                        }
+                    };
+                let _ = management::append_history_for_account(
+                    &c.personal,
+                    &account,
+                    management::SyncHistoryEntry {
+                        id: attempt.clone(),
+                        started_at,
+                        finished_at: now(),
+                        duration_ms,
+                        trigger: "book".into(),
+                        outcome: if partial { "partial" } else { "success" }.into(),
+                        uploaded_books: report.uploaded_books,
+                        downloaded_books: report.downloaded_books,
+                        bytes_transferred: report.bytes_transferred,
+                        conflicts_count: 0,
+                        omitted_count: omitted,
+                        error_summary: None,
+                    },
+                );
+                if let Some(items) = status["omittedBooks"].as_array() {
+                    let mut kept = Omissions::default();
+                    for item in items {
+                        if item["bookId"].as_str() != Some(&target_book_id) {
+                            kept.books.push(item.clone());
+                        }
+                    }
+                    for item in report.omissions.books {
+                        kept.books.push(item);
+                    }
+                    kept.report(&mut status);
                 }
+                status["lastSyncAt"] = json!(now());
+                set(&c.personal, "byos", &status)?;
+                let next_status = journal_status(&c.personal, status)?;
+                let next_inventory = content_inventory(&c.personal, &next_status)?;
+                return Ok(json!({ "status": next_status, "inventory": next_inventory }));
             }
-            let trigger = match a["trigger"].as_str() {
-                Some("auto_launch") => "auto_launch",
-                Some("auto_debounced") => "auto_debounced",
-                None | Some("manual") if a["automatic"] == true => "auto_debounced",
-                None | Some("manual") => "manual",
-                _ => anyhow::bail!("trigger"),
-            };
-            let allow = management::allow_originals(&c.personal, a)?;
             let result = upload(
                 &mut c.personal,
                 app,
@@ -3115,14 +3554,69 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match result {
                 Ok(report) => {
-                    let next_status = journal_status(&c.personal, status.clone())?;
-                    let conflicts_count = next_status["conflicts"].as_array().map_or(0, Vec::len);
-                    let omitted_count = report.omissions.books.len();
-                    management::committing(omitted_count > 0 || conflicts_count > 0)?;
-                    let _ = management::append_history(
+                    let prepared = (|| -> Result<(usize, usize, attempts::AttemptUpdate)> {
+                        let next_status = journal_status(&c.personal, status.clone())?;
+                        let conflicts_count =
+                            next_status["conflicts"].as_array().map_or(0, Vec::len);
+                        let omitted_count = report.omissions.books.len();
+                        let partial = omitted_count > 0 || conflicts_count > 0;
+                        let update = attempts::AttemptUpdate {
+                            outcome: if partial { "partial" } else { "success" },
+                            phase: "completed",
+                            upload_count: report.uploaded_books as usize,
+                            download_count: report.downloaded_books as usize,
+                            omitted_count,
+                            ..attempts::AttemptUpdate::success()
+                        };
+                        management::committing(partial)?;
+                        Ok((conflicts_count, omitted_count, update))
+                    })();
+                    let (conflicts_count, omitted_count, update) = match prepared {
+                        Ok(values) => values,
+                        Err(error) => {
+                            let error = finish_failed_attempt(
+                                &c.personal,
+                                &attempt,
+                                &account,
+                                &checkpoint_key,
+                                &provider,
+                                "sync",
+                                trigger,
+                                &started_at,
+                                duration_ms,
+                                error,
+                            );
+                            return Err(error);
+                        }
+                    };
+                    let report = match attempts::finalize_result(
                         &c.personal,
+                        &attempt,
+                        update,
+                        Ok(report),
+                    ) {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let error = finish_failed_attempt(
+                                &c.personal,
+                                &attempt,
+                                &account,
+                                &checkpoint_key,
+                                &provider,
+                                "sync",
+                                trigger,
+                                &started_at,
+                                duration_ms,
+                                error,
+                            );
+                            return Err(error);
+                        }
+                    };
+                    let _ = management::append_history_for_account(
+                        &c.personal,
+                        &account,
                         management::SyncHistoryEntry {
-                            id: id(),
+                            id: attempt.clone(),
                             started_at,
                             finished_at: now(),
                             duration_ms,
@@ -3143,25 +3637,18 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                     );
                 }
                 Err(error) => {
-                    let cancelled = error.is::<SyncCancelled>();
-                    let _ = management::append_history(
+                    let error = finish_failed_attempt(
                         &c.personal,
-                        management::SyncHistoryEntry {
-                            id: id(),
-                            started_at,
-                            finished_at: now(),
-                            duration_ms,
-                            trigger: trigger.into(),
-                            outcome: if cancelled { "cancelled" } else { "error" }.into(),
-                            uploaded_books: 0,
-                            downloaded_books: 0,
-                            bytes_transferred: 0,
-                            conflicts_count: 0,
-                            omitted_count: 0,
-                            error_summary: Some(management::sanitize_error_summary(&error)),
-                        },
+                        &attempt,
+                        &account,
+                        &checkpoint_key,
+                        &provider,
+                        "sync",
+                        trigger,
+                        &started_at,
+                        duration_ms,
+                        error,
                     );
-
                     return Err(error);
                 }
             }
@@ -4113,7 +4600,17 @@ mod tests {
         assert_eq!(sync_options(&json!({}))["syncBookFiles"], true);
         assert_eq!(
             status["syncPolicy"],
-            json!({"syncReadingData":true,"syncNotes":true,"syncPreferences":true,"syncBookFiles":true,"excludedBookIds":[],"autoSyncMode":"smart","syncConcurrency":3})
+            json!({
+                "syncReadingData":true,"syncNotes":true,"syncPreferences":true,
+                "syncBookFiles":true,"excludedBookIds":[],"autoSyncMode":"smart",
+                "syncConcurrency":3,
+                "extensions":{
+                    "syncTranslationProfiles":true,"syncTranslationBookSettings":true,
+                    "syncDictionaryCatalog":true,"syncDictionaryFiles":false,
+                    "syncFontPreferences":true,"syncFontFiles":false,
+                    "syncReadingHabits":true,"encryptedTranslationKeys":false
+                }
+            })
         );
         set(&p, "byos", &json!({"syncBookFiles":false}))?;
         assert_eq!(
@@ -4188,7 +4685,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<V>(&raw)?,
             json!({
-                "version":2,"font":{"weight":450,"publisherMode":"body"},
+                "version":2,"font":{"weight":450,"publisherMode":"smart"},
                 "layout":{"writingDirection":"publisher"},"paragraph":v2["paragraph"]
             })
         );
@@ -4844,5 +5341,115 @@ mod tests {
             remaining: 4,
         };
         assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn finish_failed_attempt_records_terminal_status_for_setup_errors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        let attempt = management::begin_attempt(&p, "acct", "gdrive", "book")?;
+        let error = finish_failed_attempt(
+            &p,
+            &attempt,
+            "acct",
+            "dest",
+            "gdrive",
+            "originals",
+            "book",
+            "2027-01-01T00:00:00Z",
+            42,
+            anyhow::anyhow!("unknown book"),
+        );
+        assert_eq!(error.to_string(), "unknown book");
+        let rows = attempts::list_attempts(&p, Some("acct"), 1)?;
+        assert_eq!(rows[0]["attemptId"], attempt);
+        assert_eq!(rows[0]["outcome"], "error");
+        assert_eq!(rows[0]["phase"], "originals");
+        assert!(rows[0]["finishedAt"].is_number());
+        let history = management::list_history(&p)?;
+        assert_eq!(history["entries"][0]["id"], attempt);
+        assert_eq!(history["entries"][0]["outcome"], "error");
+
+        let success = management::begin_attempt(&p, "acct", "gdrive", "manual")?;
+        assert_eq!(
+            commit_attempt_success(
+                &p,
+                &success,
+                attempts::AttemptUpdate::success(),
+                "ok",
+                false,
+            )?,
+            "ok"
+        );
+        assert_eq!(
+            attempts::list_attempts(&p, Some("acct"), 1)?[0]["outcome"],
+            "success"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repair_generation_resets_extension_delivery_state() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        let cloud = TestCloud::default();
+        let destination = drive_checkpoint_key("same", "folder");
+        let stream = stream_id("local", &destination);
+        p.db.execute(
+            "INSERT INTO marks(id,kind,note,updated_at) VALUES('m1','note','first',1)",
+            [],
+        )?;
+        transfer_metadata(&p, &cloud, &stream, &destination)?;
+        assert_eq!(cloud.0.borrow().len(), 1);
+
+        ps_sync_byos::extensions::ensure_schema(&p.db)?;
+        p.db.execute(
+            "INSERT INTO ext_confirmed_heads VALUES(?1,'translation.book.v1','book',1,'digest')",
+            [&destination],
+        )?;
+        p.db.execute(
+            "INSERT INTO ext_sent VALUES(?1,'vault/extensions/v1/translation','op')",
+            [&destination],
+        )?;
+        p.db.execute(
+            "INSERT INTO ext_upload_receipts VALUES(?1,'vault/extensions/v1/translation','writer',1,'digest')",
+            [&destination],
+        )?;
+        p.db.execute(
+            "INSERT INTO ext_uploads VALUES(?1,'vault/extensions/v1/translation','writer','{}')",
+            [&destination],
+        )?;
+        p.db.execute(
+            "INSERT INTO ext_stream_checkpoint VALUES(?1,'vault/extensions/v1/translation','writer','outgoing',1,'digest')",
+            [&destination],
+        )?;
+        p.db.execute(
+            "INSERT INTO ext_local_heads VALUES('translation.book.v1','book','digest',7)",
+            [],
+        )?;
+
+        cloud.0.borrow_mut().clear();
+        let (repair, _) = drive_generation(&p, &cloud, &destination, &stream)?;
+        assert_ne!(repair, stream);
+        let cleared: i64 = p.db.query_row(
+            "SELECT (SELECT count(*) FROM ext_confirmed_heads WHERE destination=?1)
+                  + (SELECT count(*) FROM ext_sent WHERE destination=?1)
+                  + (SELECT count(*) FROM ext_upload_receipts WHERE destination=?1)
+                  + (SELECT count(*) FROM ext_uploads WHERE destination=?1)
+                  + (SELECT count(*) FROM ext_stream_checkpoint WHERE destination=?1 AND direction='outgoing')",
+            [&destination],
+            |r| r.get(0),
+        )?;
+        assert_eq!(cleared, 0);
+        let kept: (String, u64) = p.db.query_row(
+            "SELECT payload_digest,generation FROM ext_local_heads
+             WHERE entity_kind='translation.book.v1' AND entity_id='book'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(kept, ("digest".into(), 7));
+        Ok(())
     }
 }

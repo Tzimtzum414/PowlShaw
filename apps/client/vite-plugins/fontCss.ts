@@ -13,6 +13,70 @@ const coreFamilies = new Set([
   "JetBrains Mono",
 ]);
 
+function minifyCss(source: string): string {
+  let out = "";
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]!;
+    if (ch === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end >= 0) {
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      out += ch;
+      for (i++; i < source.length; i++) {
+        const q = source[i]!;
+        out += q;
+        if (q === "\\" && i + 1 < source.length) out += source[++i]!;
+        else if (q === ch) break;
+      }
+      continue;
+    }
+    if (ch === "(") {
+      let depth = 1;
+      out += ch;
+      for (i++; i < source.length && depth > 0; i++) {
+        const p = source[i]!;
+        if (p === '"' || p === "'") {
+          out += p;
+          for (i++; i < source.length; i++) {
+            const q = source[i]!;
+            out += q;
+            if (q === "\\" && i + 1 < source.length) out += source[++i]!;
+            else if (q === p) break;
+          }
+          continue;
+        }
+        if (p === "(") depth++;
+        else if (p === ")") depth--;
+        out += p;
+      }
+      i--;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      const next = source[i + 1];
+      if (
+        out &&
+        next &&
+        !/[\s{}:;,]/.test(next) &&
+        !/[\s{}:;,(]$/.test(out)
+      )
+        out += " ";
+      continue;
+    }
+    if ("{}:;,".includes(ch)) {
+      out = out.replace(/\s+$/, "");
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out.trim();
+}
+
 function splitFontCss(source: string) {
   const relative = source.replace(/url\((\s*["']?)\/fonts\//g, "url($1./fonts/");
   const optional: string[] = [];
@@ -25,7 +89,7 @@ function splitFontCss(source: string) {
     optional.push(rule);
     return "";
   });
-  return { "fonts.css": core, "fonts-optional.css": optional.join("") };
+  return { "fonts.css": minifyCss(core), "fonts-optional.css": minifyCss(optional.join("")) };
 }
 
 export function powlshawFontCssPlugin(fontCssPath: string): Plugin {

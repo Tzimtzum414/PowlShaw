@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { excerptDefaults, SHARE_CARD_PALETTES } from "@powlshaw/reader-core";
+import {
+  excerptDefaults,
+  readExcerptPreferences,
+  SHARE_CARD_PALETTES,
+} from "@powlshaw/reader-core";
 import { P5_UI_COPY } from "../apps/web/src/config/site-copy";
 import {
   EXCERPT_CARD_PALETTES,
@@ -57,6 +61,28 @@ describe("Excerpt card limits & cross-paragraph text extraction", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("restores only column modes and legacy boolean switches from excerpt preferences", () => {
+    expect(excerptDefaults.columns).toBe("auto");
+    const legacy = { includeSource: false, includeNote: true, firstLineIndent: true };
+    const expected = { ...excerptDefaults, ...legacy };
+    expect(readExcerptPreferences(JSON.stringify(legacy))).toEqual(expected);
+    for (const columns of ["auto", "single", "double"]) {
+      const raw = JSON.stringify({
+        ...legacy,
+        columns,
+        includeReader: "true",
+        readerDisplayName: "甲",
+        quote: "片段",
+        quoteText: "正文",
+      });
+      expect(readExcerptPreferences(raw)).toEqual({ ...expected, columns });
+    }
+    for (const columns of [true, false, 2, null, ["double"], "Double", "single ", "正文"]) {
+      expect(readExcerptPreferences(JSON.stringify({ ...legacy, columns }))).toEqual(expected);
+    }
+    expect(readExcerptPreferences("{")).toEqual(excerptDefaults);
   });
 
   it("uses the shared paper colors and clear labels with cover opt-in", () => {

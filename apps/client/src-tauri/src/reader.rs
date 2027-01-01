@@ -451,7 +451,7 @@ impl Client {
             .query_row([book], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let mut out = Vec::new();
         // Read slots, text and notes from the same WAL snapshot during upgrades.
-        let mut check_upgrade = opening || version != 1 || generation == 0;
+        let mut check_upgrade = opening || version < 2 || generation == 0;
         let mut pages: HashMap<String, Loader> = HashMap::new();
         let mut source = None;
         let mut mobi_binding = None;
@@ -659,7 +659,7 @@ impl Client {
         drop(rows);
         drop(st);
 
-        if version == 1 && generation > 0 {
+        if version >= 1 && generation > 0 {
             semantics::attach(p, book, generation, &mut out)?;
         } else {
             attach_epub_notes(p, book, chapter_index, &mut out)?;
@@ -811,6 +811,9 @@ fn custom_color(value: &V) -> Option<String> {
 fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
     let mut items = Vec::new();
     let mut st=p.db.prepare("SELECT m.id,m.book_id,coalesce(b.title,''),coalesce(b.author,''),m.locator_json,m.quote,m.note,m.color,m.style,m.visibility,m.anchor_state,m.origin_label,strftime('%Y-%m-%dT%H:%M:%fZ',m.updated_at/1000.0,'unixepoch') FROM marks m LEFT JOIN local_books b ON b.id=m.book_id WHERE m.owned=1 AND m.state='active' AND (?1 IS NULL OR m.book_id=?1) ORDER BY m.updated_at DESC")?;
+    let mut title_st = p.db.prepare_cached(
+        "SELECT title, title_meta_json FROM spine_items WHERE book_id=? AND ordinal=?",
+    )?;
     let mut rows = st.query([book])?;
     while let Some(r) = rows.next()? {
         let s = |i| r.get::<_, String>(i).unwrap_or_default();
@@ -836,11 +839,22 @@ fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
                 v[k] = loc[k].clone()
             }
         }
+        let chapter_index = v["chapterIndex"].as_u64().unwrap_or_default() as usize;
+        if let Some(book_id) = v["bookId"].as_str() {
+            if let Ok((title, meta)) = title_st.query_row(params![book_id, chapter_index], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            }) {
+                let resolved = meta
+                    .as_deref()
+                    .and_then(|m| serde_json::from_str::<V>(m).ok())
+                    .and_then(|m| m["navigationTitle"].as_str().map(str::to_owned))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(title);
+                v["chapterTitle"] = json!(ps_db::safe_chapter_title(&resolved, chapter_index));
+            }
+        }
         if let Some(title) = v["chapterTitle"].as_str().filter(|s| s.contains("[黑幕]")) {
-            v["chapterTitle"] = json!(ps_db::safe_chapter_title(
-                title,
-                v["chapterIndex"].as_u64().unwrap_or_default() as usize
-            ));
+            v["chapterTitle"] = json!(ps_db::safe_chapter_title(title, chapter_index));
         }
         if loc["publicationStatus"] == "unpublished" {
             v["publicationStatus"] = json!("unpublished");

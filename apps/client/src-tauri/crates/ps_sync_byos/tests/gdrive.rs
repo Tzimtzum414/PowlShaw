@@ -3,9 +3,10 @@ use ps_sync_byos::MAX_SEGMENT;
 use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, ConnectionTestError, GoogleDrive, Journal,
     NetworkConfig, Operation, ProxyMode, Segment, SyncCancelled, SyncControl, apply_network_config,
-    chunk_timeout, current_active_control, default_network_config, object_limit, proxy_failure,
-    quota_timeout, read_cloud_response, safe_cloud_path, send_cloud_request,
-    send_cloud_request_controlled, set_default_network_config, with_active_control,
+    chunk_timeout, current_active_control, default_network_config, object_limit, probe_timeout,
+    proxy_failure, quota_timeout, read_cloud_response, safe_cloud_path, send_cloud_request,
+    send_cloud_request_controlled, set_default_network_config, sleep_cancellable,
+    with_active_control,
 };
 use reqwest::{Method, Url, blocking::Client};
 use serde_json::{Value, json};
@@ -30,6 +31,7 @@ use gdrive::GoogleDriveRemote;
 
 type Reply = (u16, Vec<u8>);
 const DROP_CONNECTION: u16 = 0;
+const HOLD_UNAUTHORIZED: u16 = 1;
 
 fn ok(value: Value) -> Reply {
     (200, value.to_string().into_bytes())
@@ -192,6 +194,7 @@ fn exchange_observed(
     let port = listener.local_addr()?.port();
     let server = thread::spawn(move || -> Result<Vec<Request>> {
         let mut requests = Vec::new();
+        let mut pending = None;
         for (status, body) in replies {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut stream = loop {
@@ -212,6 +215,16 @@ fn exchange_observed(
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             requests.push(Request::read(&stream)?);
+            // Force both requests to use the same generation before either 401.
+            if status == HOLD_UNAUTHORIZED {
+                pending = Some(stream);
+                continue;
+            }
+            if let Some(mut first) = pending.take() {
+                first.write_all(
+                    b"HTTP/1.1 401 Mock\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )?;
+            }
             if status == DROP_CONNECTION {
                 continue;
             }
@@ -712,13 +725,12 @@ fn second_unauthorized_and_forbidden_are_terminal() -> Result<()> {
                 Ok("second".into())
             })),
         )?;
-        assert!(
-            drive
-                .test_connection()
-                .unwrap_err()
-                .to_string()
-                .contains("401")
-        );
+        let error = drive
+            .test_connection()
+            .unwrap_err()
+            .downcast::<gdrive::DriveHttpError>()?;
+        assert_eq!(error.code, "auth_expired");
+        assert_eq!(error.status, 401);
         assert!(
             drive
                 .test_connection()
@@ -770,6 +782,8 @@ fn deletion_removes_duplicate_names_and_forgets_cached_ids() -> Result<()> {
         root(),
         ok(json!({"files":[{"name":key,"id":"old"}]})),
         ok(json!({"files":[{"name":key,"id":"old"},{"name":key,"id":"second"}]})),
+        (200, vec![1]),
+        (200, vec![1]),
         (204, vec![]),
         (404, vec![]),
         ok(json!({"files":[]})),
@@ -791,18 +805,18 @@ fn deletion_removes_duplicate_names_and_forgets_cached_ids() -> Result<()> {
         query,
         format!("'folder_1' in parents and name='{key}' and trashed=false")
     );
-    for (req, id) in requests[3..5].iter().zip(["old", "second"]) {
+    for (req, id) in requests[5..7].iter().zip(["old", "second"]) {
         assert_eq!(req.method, "DELETE");
         assert_eq!(req.url.path(), format!("/drive/v3/files/{id}"));
     }
-    assert_eq!(requests[5].url.path(), "/drive/v3/files");
+    assert_eq!(requests[7].url.path(), "/drive/v3/files");
     Ok(())
 }
 
 #[test]
 fn marked_root_wins_and_a_stale_id_is_searched_again_on_read() -> Result<()> {
     let replies = vec![
-        ok(json!({"user":{"emailAddress":"reader@example.test"}})),
+        ok(json!({"user":{"emailAddress":"<REDACTED>"}})),
         ok(json!({"files":[
             {"id":"other","name":"PowlShaw"},
             {"id":"vault","name":"PowlShaw","appProperties":{"powlshawRoot":"v3"}}
@@ -816,10 +830,7 @@ fn marked_root_wins_and_a_stale_id_is_searched_again_on_read() -> Result<()> {
     ];
     let requests = exchange(replies, |port| {
         let drive = GoogleDriveRemote::loopback(port, "test".into(), None)?;
-        assert_eq!(
-            drive.test_connection()?.email.as_deref(),
-            Some("reader@example.test")
-        );
+        assert!(drive.test_connection()?.email.as_deref() == Some("<REDACTED>"));
         assert_eq!(drive.list("")?, ["x"]);
         assert_eq!(drive.get("x")?, [7]);
         assert_eq!(drive.get("x")?, [7]);
@@ -905,10 +916,441 @@ fn refresh_errors_and_ambiguous_roots_stop_before_creating_anything() -> Result<
         );
         assert_eq!(
             drive.collection("vault/").unwrap_err().to_string(),
-            "multiple PowlShaw v3 folders"
+            "root_ambiguous"
         );
         Ok(())
     })?;
     assert!(requests.iter().all(|r| r.method == "GET"));
+    Ok(())
+}
+
+#[test]
+fn refresh_preserves_omitted_token_then_persists_rotation_with_skew() -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let start = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let saved = Arc::new(std::sync::Mutex::new(String::from("<REDACTED>")));
+    let load = saved.clone();
+    let store = saved.clone();
+    let n = AtomicUsize::new(0);
+    let refresh = gdrive::credential_refresher(
+        move || Ok(load.lock().unwrap().clone()),
+        move |previous| {
+            let index = n.fetch_add(1, Ordering::SeqCst);
+            assert!(previous == if index < 2 { "<REDACTED>" } else { "<ROTATED>" });
+            Ok(gdrive::DriveRefresh {
+                access_token: "<NEW>".into(),
+                refresh_token: (index == 1).then(|| "<ROTATED>".into()),
+                expires_in: 3600,
+            })
+        },
+        move |credential| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            assert!((start + 3540..=now + 3540).contains(&credential.expires_at));
+            assert!(credential.access_token == "<NEW>");
+            *store.lock().unwrap() = credential.refresh_token.clone();
+            Ok(())
+        },
+    );
+    for _ in 0..3 {
+        assert!(refresh()? == "<NEW>");
+    }
+    assert!(*saved.lock().unwrap() == "<ROTATED>");
+    Ok(())
+}
+
+#[test]
+fn invalid_refresh_and_failed_persistence_never_authorize_a_replay() -> Result<()> {
+    for (access, replacement, ttl) in [
+        ("", None, 3600),
+        ("  ", None, 3600),
+        ("<NEW>", Some(""), 3600),
+        ("<NEW>", Some(" "), 3600),
+        ("<NEW>", None, 0),
+    ] {
+        let refresh = gdrive::credential_refresher(
+            || Ok("<REDACTED>".into()),
+            move |_| {
+                Ok(gdrive::DriveRefresh {
+                    access_token: access.into(),
+                    refresh_token: replacement.map(String::from),
+                    expires_in: ttl,
+                })
+            },
+            |_| panic!("invalid credential reached storage"),
+        );
+        assert!(refresh().is_err());
+    }
+    let refresh = gdrive::credential_refresher(
+        || Ok("<REDACTED>".into()),
+        |_| {
+            Ok(gdrive::DriveRefresh {
+                access_token: "<NEW>".into(),
+                refresh_token: None,
+                expires_in: 3600,
+            })
+        },
+        |_| anyhow::bail!("store unavailable"),
+    );
+    exchange(vec![(401, vec![])], |port| {
+        let drive = GoogleDriveRemote::loopback(port, "<OLD>".into(), Some(refresh))?;
+        assert_eq!(
+            drive.test_connection().unwrap_err().to_string(),
+            "store unavailable"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn overlapping_unauthorized_requests_share_one_refresh_even_for_equal_values() -> Result<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let about = ok(json!({"user":{}}));
+    let requests = exchange(
+        vec![
+            (HOLD_UNAUTHORIZED, vec![]),
+            (401, vec![]),
+            about.clone(),
+            about,
+        ],
+        |port| {
+            let drive = GoogleDriveRemote::loopback(
+                port,
+                "<REDACTED>".into(),
+                Some(Box::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok("<REDACTED>".into())
+                })),
+            )?;
+            thread::scope(|scope| -> Result<()> {
+                let a = scope.spawn(|| drive.test_connection());
+                let b = scope.spawn(|| drive.test_connection());
+                a.join().unwrap()?;
+                b.join().unwrap()?;
+                Ok(())
+            })
+        },
+    )?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn overlapping_unauthorized_requests_share_a_failed_refresh() -> Result<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    exchange(vec![(HOLD_UNAUTHORIZED, vec![]), (401, vec![])], |port| {
+        let drive = GoogleDriveRemote::loopback(
+            port,
+            "<REDACTED>".into(),
+            Some(Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("store unavailable")
+            })),
+        )?;
+        thread::scope(|scope| {
+            let a = scope.spawn(|| drive.test_connection());
+            let b = scope.spawn(|| drive.test_connection());
+            assert!(a.join().unwrap().is_err());
+            assert!(b.join().unwrap().is_err());
+        });
+        Ok(())
+    })?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn probe_never_initializes_or_verifies_the_vault() -> Result<()> {
+    let requests = exchange(vec![ok(json!({"user":{}}))], |port| {
+        let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?
+            .with_cached_root("cached".into())?;
+        drive.test_connection()?;
+        Ok(())
+    })?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].url.path(), "/drive/v3/about");
+    Ok(())
+}
+
+#[test]
+fn throttled_root_creation_checks_for_a_committed_folder_before_retrying() -> Result<()> {
+    let replies = vec![ok(json!({"files":[]})), (503, vec![]), root()];
+    let requests = exchange_observed(
+        replies,
+        || Some(0),
+        |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+            assert_eq!(drive.ensure_root_folder()?, "folder_1");
+            Ok(())
+        },
+    )?;
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[0].url, requests[2].url);
+    Ok(())
+}
+
+#[test]
+fn competing_roots_across_pages_stop_before_mutation() -> Result<()> {
+    for props in [json!({"powlshawRoot":"v3"}), json!({})] {
+        let first = ok(
+            json!({"files":[{"name":"PowlShaw","id":"one","appProperties":props}],"nextPageToken":"more"}),
+        );
+        let second = ok(json!({"files":[{"name":"PowlShaw","id":"two","appProperties":props}]}));
+        let requests = exchange(vec![first, second], |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+            assert_eq!(
+                drive.put_new("x", b"x").unwrap_err().to_string(),
+                "root_ambiguous"
+            );
+            Ok(())
+        })?;
+        assert!(requests.iter().all(|r| r.method == "GET"));
+    }
+    Ok(())
+}
+
+fn root_metadata() -> Value {
+    json!({"id":"folder_1","name":"PowlShaw","mimeType":"application/vnd.google-apps.folder",
+        "trashed":false,"appProperties":{"powlshawRoot":"v3"}})
+}
+
+#[test]
+fn cached_root_requires_identity_folder_type_marker_and_live_state() -> Result<()> {
+    for (field, value) in [
+        ("id", json!("other")),
+        ("name", json!("other")),
+        ("mimeType", json!("text/plain")),
+        ("trashed", json!(true)),
+        ("appProperties", json!({})),
+        ("appProperties", json!({"powlshawRoot":"v2"})),
+    ] {
+        let mut invalid = root_metadata();
+        invalid[field] = value;
+        let requests = exchange(vec![ok(invalid), root()], |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?
+                .with_cached_root("folder_1".into())?;
+            assert!(drive.ensure_root_folder().is_err());
+            Ok(())
+        })?;
+        assert_eq!(requests[0].url.path(), "/drive/v3/files/folder_1");
+        assert!(requests.iter().all(|r| r.method == "GET"));
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_cached_root_and_parent_404_rediscover_without_reusing_old_media() -> Result<()> {
+    let replies = vec![
+        (404, vec![]),
+        root(),
+        ok(json!({"files":[{"id":"old","name":"x"}]})),
+        (404, vec![]),
+        (404, vec![]),
+        ok(
+            json!({"files":[{"id":"newroot","name":"PowlShaw","appProperties":{"powlshawRoot":"v3"}}]}),
+        ),
+        ok(json!({"files":[]})),
+        ok(json!({"files":[]})),
+    ];
+    let requests = exchange(replies, |port| {
+        let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?
+            .with_cached_root("stale".into())?;
+        assert_eq!(drive.list("")?, ["x"]);
+        assert!(drive.list("vault/books/")?.is_empty());
+        assert!(drive.get("x").unwrap_err().is::<CloudObjectMissing>());
+        Ok(())
+    })?;
+    assert_eq!(requests[0].url.path(), "/drive/v3/files/stale");
+    assert_eq!(requests[4].url.path(), "/drive/v3/files/folder_1");
+    for request in &requests[6..] {
+        assert!(request.query("q").starts_with("'newroot' in parents"));
+    }
+    assert!(requests.iter().all(|r| r.method == "GET"));
+    Ok(())
+}
+
+#[test]
+fn forbidden_reasons_are_distinct_and_never_echo_provider_diagnostics() -> Result<()> {
+    for (reason, code) in [
+        ("insufficientPermissions", "insufficient_scope"),
+        ("ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficient_scope"),
+        ("insufficientFilePermissions", "file_permission"),
+        ("userRateLimitExceeded", "rate_limited"),
+        ("storageQuotaExceeded", "storage_quota"),
+    ] {
+        let details = if reason.contains('_') {
+            "details"
+        } else {
+            "errors"
+        };
+        let body = json!({"error":{(details):[{"reason":reason}],"message":"do not echo"}});
+        exchange(vec![(403, body.to_string().into_bytes())], |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+            let error = drive.test_connection().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<gdrive::DriveHttpError>().unwrap().code,
+                code
+            );
+            assert!(!format!("{error:?}").contains("do not echo"));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn excessive_retry_after_is_reported_instead_of_blocking() -> Result<()> {
+    for status in [429, 503] {
+        exchange_observed(
+            vec![(status, vec![])],
+            || Some(120),
+            |port| {
+                let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+                let error = drive
+                    .test_connection()
+                    .unwrap_err()
+                    .downcast::<gdrive::DriveHttpError>()?;
+                assert_eq!(error.retry_after, Some(120));
+                assert_eq!(error.status, status);
+                assert!(error.to_string().contains("retry_after=120"));
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn expired_pagination_restarts_cleanly_and_sorts_numeric_journal_positions() -> Result<()> {
+    let prefix = "vault/journals/device/";
+    let keys = ["1-2-a", "1-2-b", "1-10-a", "2-1-a", "10-1-a"]
+        .map(|suffix| format!("{prefix}{suffix}.ndjson"));
+    let files: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, key)| json!({"id":index.to_string(),"name":key}))
+        .collect();
+    let replies = vec![
+        root(),
+        ok(
+            json!({"files":[{"id":"obsolete","name":format!("{prefix}1-1-x.ndjson")}],"nextPageToken":"more"}),
+        ),
+        (410, vec![]),
+        ok(json!({"files":files})),
+    ];
+    let requests = exchange(replies, |port| {
+        let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+        assert_eq!(drive.list(prefix)?, keys);
+        Ok(())
+    })?;
+    assert_eq!(requests[1].url, requests[3].url);
+    Ok(())
+}
+
+#[test]
+fn stale_media_retries_by_exact_name_and_replaces_the_cached_id() -> Result<()> {
+    for status in [404, 410] {
+        let replies = vec![
+            root(),
+            ok(json!({"files":[{"id":"stale","name":"x"}]})),
+            (status, vec![]),
+            ok(json!({"files":[{"id":"current","name":"x"}]})),
+            (200, vec![4]),
+            (200, vec![4]),
+        ];
+        let requests = exchange(replies, |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+            assert_eq!(drive.list("")?, ["x"]);
+            assert_eq!(drive.get("x")?, [4]);
+            assert_eq!(drive.get("x")?, [4]);
+            Ok(())
+        })?;
+        assert_eq!(
+            requests[3].query("q"),
+            "'folder_1' in parents and name='x' and trashed=false"
+        );
+        assert_eq!(requests[4].url.path(), "/drive/v3/files/current");
+        assert_eq!(requests[5].url, requests[4].url);
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_delete_preserves_both_objects_on_conflict() -> Result<()> {
+    let replies = vec![
+        root(),
+        ok(json!({"files":[{"name":"x","id":"a"},{"name":"x","id":"b"}]})),
+        (200, vec![1]),
+        (200, vec![2]),
+    ];
+    let requests = exchange(replies, |port| {
+        let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+        assert_eq!(drive.delete("x").unwrap_err().to_string(), "cloud conflict");
+        Ok(())
+    })?;
+    assert!(requests.iter().all(|r| r.method == "GET"));
+    Ok(())
+}
+
+#[test]
+fn ambiguous_multipart_checks_actual_bytes_before_another_create() -> Result<()> {
+    for (status, bytes) in [(DROP_CONNECTION, 1), (503, 2), (200, 1)] {
+        let replies = vec![
+            root(),
+            ok(json!({"files":[]})),
+            (status, vec![]),
+            ok(json!({"files":[{"id":"committed","name":"x"}]})),
+            (200, vec![bytes]),
+        ];
+        let requests = exchange(replies, |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+            let result = drive.put_new("x", &[1]);
+            if bytes == 1 {
+                result?;
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "cloud conflict");
+            }
+            Ok(())
+        })?;
+        assert_eq!(requests.iter().filter(|r| r.method == "POST").count(), 1);
+        assert_eq!(requests[1].query("q"), requests[3].query("q"));
+        assert_eq!(requests[4].url.path(), "/drive/v3/files/committed");
+    }
+    Ok(())
+}
+
+#[test]
+fn multipart_retries_once_only_after_confirmed_absence() -> Result<()> {
+    let empty = ok(json!({"files":[]}));
+    let replies = vec![
+        root(),
+        empty.clone(),
+        (429, vec![]),
+        empty.clone(),
+        (503, vec![]),
+        empty,
+    ];
+    let requests = exchange_observed(
+        replies,
+        || Some(0),
+        |port| {
+            let drive = GoogleDriveRemote::loopback(port, "<REDACTED>".into(), None)?;
+            let error = drive
+                .put_new("x", &[1])
+                .unwrap_err()
+                .downcast::<gdrive::DriveHttpError>()?;
+            assert_eq!(error.status, 503);
+            assert_eq!(error.retry_after, Some(0));
+            Ok(())
+        },
+    )?;
+    assert_eq!(requests[2].body, requests[4].body);
+    assert_eq!(requests[1].url, requests[3].url);
+    assert_eq!(requests[1].url, requests[5].url);
     Ok(())
 }

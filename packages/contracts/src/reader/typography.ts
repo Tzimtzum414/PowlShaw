@@ -26,6 +26,11 @@ function scale(key: keyof typeof typographyScales) {
     .max(max)
     .transform((n) => (Math.round((n * 100 + 1e-8) / tick) * tick) / 100);
 }
+const customFontId = /^[a-fA-F0-9]{32}$/;
+export function isCustomFontId(family: string | undefined): boolean {
+  return typeof family === "string" && customFontId.test(family);
+}
+
 const font = z.strictObject({
   family: z
     .enum([
@@ -38,9 +43,15 @@ const font = z.strictObject({
       "system_sans",
       "system_serif",
     ])
-    .or(z.string().regex(/^[a-fA-F0-9]{32}$/)),
+    .or(z.string().regex(customFontId)),
   size: scale("size"),
   weight: scale("weight"),
+  visualScale: z
+    .number()
+    .min(0.7)
+    .max(1.5)
+    .transform((n) => Math.round(n * 100) / 100)
+    .optional(),
   publisherMode: z.enum(["preserve", "smart", "body", "uniform"]),
 });
 const paragraph = z.strictObject({
@@ -137,6 +148,28 @@ export const DEFAULT_READER_TYPOGRAPHY_V2: ReaderTypographyV2 = {
 
 export type EffectivePublisherMode = "preserve" | "smart" | "uniform";
 
+export const PUBLISHER_MODE_OPTIONS = [
+  {
+    value: "smart",
+    label: "智能排版",
+    description: "正文使用所选字体，自动优化引文、标题、诗歌和题词。",
+  },
+  {
+    value: "preserve",
+    label: "原文排版（保留原书样式）",
+    description: "优先使用原书字体、版式和装饰。",
+  },
+  {
+    value: "uniform",
+    label: "强制统一排版",
+    description: "统一字体、颜色和基础字号，保留文体结构与标题层级。",
+  },
+] as const satisfies readonly {
+  value: EffectivePublisherMode;
+  label: string;
+  description: string;
+}[];
+
 /** Normalize legacy `body` mode to `smart` when rendering or presenting modes. */
 export function normalizePublisherMode(
   mode: ReaderTypographyV2["font"]["publisherMode"] | undefined,
@@ -170,6 +203,7 @@ export const DEVICE_LOCAL_TYPOGRAPHY_FIELDS: readonly TypographyField[] = [
 export const SYNCABLE_TYPOGRAPHY_FIELDS: readonly TypographyField[] = [
   "family",
   "weight",
+  "visualScale",
   "publisherMode",
   "lineHeight",
   "paragraphBefore",
@@ -181,15 +215,27 @@ export const SYNCABLE_TYPOGRAPHY_FIELDS: readonly TypographyField[] = [
   "writingDirection",
 ] as const;
 
+/**
+ * @example
+ * ```ts
+ * const font = { family: "a".repeat(32), size: 20, visualScale: 1.126 };
+ * const edits = { version: 2 as const, font };
+ * assert.deepEqual(pickSyncableTypographyOverride(edits), {
+ *   version: 2, font: { visualScale: 1.13 },
+ * });
+ * assert.deepEqual(pickDeviceLocalTypographyOverride(edits).font, { family: font.family, size: 20 });
+ * ```
+ */
 export function pickSyncableTypographyOverride(value: TypographyOverride): TypographyOverride {
   const parsed = typographyOverrideSchema.parse(value);
   const out: TypographyOverride = { version: 2 };
   if (parsed.font) {
     const f: NonNullable<TypographyOverride["font"]> = {};
-    if (parsed.font.family !== undefined && !/^[a-fA-F0-9]{32}$/.test(parsed.font.family)) {
+    if (parsed.font.family !== undefined && !isCustomFontId(parsed.font.family)) {
       f.family = parsed.font.family;
     }
     if (parsed.font.weight !== undefined) f.weight = parsed.font.weight;
+    if (parsed.font.visualScale !== undefined) f.visualScale = parsed.font.visualScale;
     if (parsed.font.publisherMode !== undefined) f.publisherMode = parsed.font.publisherMode;
     if (Object.keys(f).length > 0) out.font = f;
   }
@@ -208,7 +254,7 @@ export function pickDeviceLocalTypographyOverride(value: TypographyOverride): Ty
   if (parsed.font) {
     const f: NonNullable<TypographyOverride["font"]> = {};
     if (parsed.font.size !== undefined) f.size = parsed.font.size;
-    if (parsed.font.family !== undefined && /^[a-fA-F0-9]{32}$/.test(parsed.font.family)) {
+    if (parsed.font.family !== undefined && isCustomFontId(parsed.font.family)) {
       f.family = parsed.font.family;
     }
     if (Object.keys(f).length > 0) out.font = f;
@@ -250,29 +296,59 @@ export function mergeReaderTypography(base: ReaderTypographyV2, patch: Typograph
 }
 
 export type TypographyField =
-  | keyof typeof typographyScales
-  | "family"
-  | "publisherMode"
-  | "textAlign"
-  | "columns"
-  | "writingDirection"
-  | "turnMode"
-  | "motionSpeed";
+  | keyof ReaderTypographyV2["font"]
+  | keyof ReaderTypographyV2["paragraph"]
+  | Exclude<keyof ReaderTypographyV2["layout"], "margins">
+  | keyof ReaderTypographyV2["layout"]["margins"]
+  | keyof ReaderTypographyV2["navigation"];
+
+const sections = ["font", "paragraph", "layout", "navigation"] as const;
+
+// Optional fields may be absent from both the defaults and the current settings.
+function fieldSection(field: string) {
+  if (field === "margins") return;
+  if (Object.hasOwn(margins.shape, field)) return "margins";
+  return sections.find((key) => Object.hasOwn(readerTypographyV2Schema.shape[key].shape, field));
+}
+
 export function isTypographyField(key: unknown): key is TypographyField {
-  return (
-    typeof key === "string" &&
-    (Object.hasOwn(typographyScales, key) ||
-      [
-        "family",
-        "publisherMode",
-        "textAlign",
-        "columns",
-        "writingDirection",
-        "turnMode",
-        "motionSpeed",
-      ].includes(key))
+  return typeof key === "string" && fieldSection(key) !== undefined;
+}
+
+/**
+ * @example
+ * ```ts
+ * const defaults = DEFAULT_READER_TYPOGRAPHY_V2;
+ * assert.equal(fieldValue(defaults, "visualScale"), 1);
+ * assert.ok(!Object.hasOwn(defaults.font, "visualScale"));
+ * const patch = fieldPatch("visualScale", 0.7);
+ * assert.equal(fieldValue(mergeReaderTypography(defaults, patch), "visualScale"), 0.7);
+ * assert.deepEqual(resetTypographyField(patch, "visualScale"), { version: 2 });
+ * assert.throws(() => fieldPatch("visualScale", 1.501));
+ * ```
+ */
+export function fieldPatch(field: TypographyField, value: unknown): TypographyOverride {
+  const section = fieldSection(field);
+  if (!section) throw new Error("未知排版参数");
+  const patch = { [field]: value };
+  return typographyOverrideSchema.parse(
+    section === "margins"
+      ? { version: 2, layout: { margins: patch } }
+      : { version: 2, [section]: patch },
   );
 }
+
+export function fieldValue(value: ReaderTypographyV2, field: TypographyField): number | string {
+  const section = fieldSection(field);
+  if (!section) throw new Error("未知排版参数");
+  const fields: Partial<Record<TypographyField, number | string | undefined>> =
+    section === "margins" ? value.layout.margins : value[section];
+  const current = fields[field];
+  if (current !== undefined) return current;
+  if (field === "visualScale") return 1;
+  throw new Error("未知排版参数");
+}
+
 export function resetTypographyField(value: TypographyOverride, field: TypographyField) {
   const result = typographyOverrideSchema.parse(value);
   for (const section of [
@@ -286,7 +362,7 @@ export function resetTypographyField(value: TypographyOverride, field: Typograph
   }
   if (result.layout?.margins && !Object.keys(result.layout.margins).length)
     delete result.layout.margins;
-  for (const key of ["font", "paragraph", "layout", "navigation"] as const)
+  for (const key of sections)
     if (result[key] && !Object.keys(result[key]).length) delete result[key];
   return result;
 }

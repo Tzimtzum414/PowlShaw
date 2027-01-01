@@ -1,8 +1,9 @@
+use super::attempts;
 use crate::commands::{get, id, now, set};
 use anyhow::{Context, Result, ensure};
 use ps_sync_byos::{
-    Cloud, CloudObjectMissing, Journal, NetworkConfig, ProxyMode, SyncCancelled, SyncControl,
-    SyncPhase, SyncProgressUpdate,
+    Cloud, Journal, NetworkConfig, ProxyMode, SyncCancelled, SyncControl, SyncPhase,
+    SyncProgressUpdate,
     originals::{self, ChunkTransferParams},
 };
 use rusqlite::{OptionalExtension, params};
@@ -285,8 +286,39 @@ fn progress_edge(partial: Option<bool>) -> Result<()> {
 pub fn started() -> Result<()> {
     progress_edge(None)
 }
+pub(super) fn mark_deletion_partial() {
+    if let Some(control) = ps_sync_byos::current_active_control()
+        && let Some(job) = recover_lock(&JOBS)
+            .iter_mut()
+            .find(|job| Arc::ptr_eq(&job.control.cancel, &control.cancel))
+    {
+        // A warning is not a commit edge. Cancellation must remain available.
+        job.partial = true;
+    }
+}
+
 pub fn committing(partial: bool) -> Result<()> {
     progress_edge(Some(partial))
+}
+
+/// Lock in the single terminal failure state before recording the attempt
+/// and history. An accepted stop wins over a concurrent transport error
+/// (except the app lock), and later cancel requests see `already_finished`.
+pub(super) fn seal_terminal_failure(error: anyhow::Error) -> (bool, anyhow::Error) {
+    let locked = error.is::<crate::privacy::Locked>();
+    if let Some(control) = ps_sync_byos::current_active_control()
+        && let Some(job) = recover_lock(&JOBS)
+            .iter_mut()
+            .find(|j| Arc::ptr_eq(&j.control.cancel, &control.cancel))
+    {
+        job.sealed = true;
+        if !locked && !job.committing && (job.requested || error.is::<SyncCancelled>()) {
+            return (true, SyncCancelled.into());
+        }
+        return (error.is::<SyncCancelled>(), error);
+    }
+    let cancelled = error.is::<SyncCancelled>();
+    (cancelled, error)
 }
 
 pub(super) fn sync_progress(phase: SyncPhase, message: &str) -> SyncProgressUpdate {
@@ -722,7 +754,205 @@ fn classify_segment_result(
         "routeUsed": route_used,
     })
 }
+fn endpoint_reachable(segment: &V) -> bool {
+    // A challenge is an HTTP response from the service. A proxy challenge
+    // only proves that we got as far as the proxy.
+    matches!(segment["status"].as_u64(), Some(100..=599)) && segment["status"] != 407
+}
+
+fn auth_state(cloud: &V, anonymous: bool) -> &'static str {
+    if anonymous {
+        return "unconfigured";
+    }
+    match cloud["status"].as_u64() {
+        Some(200..=299) => "authorized",
+        Some(401) => "expired",
+        Some(403) => "forbidden",
+        _ => "unknown",
+    }
+}
+
+fn check_capability(report: &mut V, field: &str, phase: &str, test: impl FnOnce() -> Result<()>) {
+    let result = test();
+    report[field] = json!(result.is_ok());
+    if let Err(error) = result {
+        let provider = report["provider"].as_str().unwrap_or("unknown");
+        let failure = classify_failure(&error, "", provider, phase);
+        match failure["httpStatus"].as_u64() {
+            Some(401) => report["authState"] = json!("expired"),
+            Some(403) => report["authState"] = json!("forbidden"),
+            _ => {}
+        }
+        report["capabilityErrors"][field] = failure;
+    }
+}
+
+fn disposable_write(remote: &impl Cloud) -> Result<()> {
+    let nonce = attempts::next_attempt_id();
+    let key = format!("vault/diagnostics/{nonce}");
+    // Never remove a pre-existing object, even on an unexpected collision.
+    match remote.get(&key) {
+        Err(error) if error.is::<ps_sync_byos::CloudObjectMissing>() => {}
+        Err(error) => return Err(error),
+        Ok(_) => anyhow::bail!("diagnostic object conflict"),
+    }
+    if let Err(error) = remote.put_new(&key, nonce.as_bytes()) {
+        // A lost acknowledgement can leave our probe behind. Only clean up
+        // after proving ownership, and keep the original provider failure.
+        if remote.get(&key).is_ok_and(|data| data == nonce.as_bytes()) {
+            let _ = remote.delete(&key);
+        }
+        return Err(error);
+    }
+    let read = remote.get(&key);
+    let cleanup = remote.delete(&key);
+    ensure!(read? == nonce.as_bytes(), "diagnostic read mismatch");
+    cleanup
+}
+
+fn probe_journal(remote: &impl Cloud) -> Result<()> {
+    let keys = remote.list("vault/journals/")?;
+    if let Some(key) = keys.iter().find(|key| {
+        key.starts_with("vault/journals/")
+            && key.ends_with(".ndjson")
+            && ps_sync_byos::safe_cloud_path(key)
+    }) {
+        remote.get(key)?;
+    }
+    Ok(())
+}
+
+// GoogleDriveRemote::list calls ensure_root_folder, which creates a folder
+// on a fresh account. Use GET only and the same marked-root precedence here.
+fn drive_lookup(
+    client: &reqwest::blocking::Client,
+    access: &str,
+    query: &str,
+    root: bool,
+) -> Result<Option<String>> {
+    let request = client
+        .get("https://www.googleapis.com/drive/v3/files")
+        .bearer_auth(access)
+        .timeout(ps_sync_byos::probe_timeout())
+        .query(&[
+            ("spaces", "drive"),
+            ("q", query),
+            ("pageSize", if root { "100" } else { "1" }),
+            (
+                "fields",
+                "incompleteSearch,nextPageToken,files(id,appProperties)",
+            ),
+        ]);
+    let response = request.send().map_err(reqwest::Error::without_url)?;
+    let page: V =
+        serde_json::from_slice(&ps_sync_byos::read_cloud_response(response, 256 * 1024)?)?;
+    ensure!(page["incompleteSearch"] != true, "incomplete Drive search");
+    let files = page["files"].as_array().context("invalid Drive listing")?;
+    let mut marked = None;
+    let mut fallback = None;
+    let mut ambiguous = false;
+    for file in files {
+        let id = file["id"]
+            .as_str()
+            .filter(|s| {
+                (1..=256).contains(&s.len())
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            })
+            .context("invalid Drive id")?
+            .to_owned();
+        if !root {
+            return Ok(Some(id));
+        }
+        match file["appProperties"]["powlshawRoot"].as_str() {
+            Some("v3") => ensure!(marked.replace(id).is_none(), "ambiguous root"),
+            None => ambiguous |= fallback.replace(id).is_some(),
+            _ => {}
+        }
+    }
+    ensure!(page["nextPageToken"].is_null(), "incomplete Drive search");
+    ensure!(marked.is_some() || !ambiguous, "ambiguous root");
+    Ok(marked.or(fallback))
+}
+
+fn probe_drive_journal(client: &reqwest::blocking::Client, access: &str, root: &str) -> Result<()> {
+    let query =
+        format!("'{root}' in parents and trashed=false and name contains 'vault/journals/'");
+    if let Some(id) = drive_lookup(client, access, &query, false)? {
+        let response = client
+            .get(format!("https://www.googleapis.com/drive/v3/files/{id}"))
+            .query(&[("alt", "media")])
+            .bearer_auth(access)
+            .timeout(ps_sync_byos::probe_timeout())
+            .send()
+            .map_err(reqwest::Error::without_url)?;
+        ps_sync_byos::read_cloud_response(response, ps_sync_byos::MAX_SEGMENT)?;
+    }
+    Ok(())
+}
+
+fn probe_capabilities(
+    report: &mut V,
+    client: &reqwest::blocking::Client,
+    access: &str,
+    check_write: bool,
+) {
+    if report["provider"] == "gdrive" {
+        let mut root = None;
+        check_capability(report, "vaultAccess", "root", || {
+            root = drive_lookup(
+                client,
+                access,
+                "name='PowlShaw' and mimeType='application/vnd.google-apps.folder' and trashed=false",
+                true,
+            )?;
+            ensure!(root.is_some(), "missing root");
+            Ok(())
+        });
+        if let Some(root) = root {
+            check_capability(report, "journalReadable", "journal", || {
+                probe_drive_journal(client, access, &root)
+            });
+            if check_write && report["authState"] == "authorized" {
+                check_capability(report, "writeCapability", "write", || {
+                    disposable_write(&ps_sync_byos::GoogleDriveRemote::new(
+                        access.to_owned(),
+                        None,
+                    )?)
+                });
+            }
+        }
+    } else {
+        let mut remote = None;
+        check_capability(report, "vaultAccess", "root", || {
+            let drive = ps_sync_byos::OneDriveRemote::new(access.to_owned(), None)?;
+            drive.root()?;
+            remote = Some(drive);
+            Ok(())
+        });
+        if let Some(remote) = remote {
+            check_capability(report, "journalReadable", "journal", || {
+                probe_journal(&remote)
+            });
+            if check_write && report["authState"] == "authorized" {
+                check_capability(report, "writeCapability", "write", || {
+                    disposable_write(&remote)
+                });
+            }
+        }
+    }
+}
+
 pub fn diagnose(c: &crate::commands::Client, provider: &str) -> Result<V> {
+    diagnose_with_options(c, provider, false)
+}
+
+/// A null capability means it was not tested, distinct from a failed probe.
+pub fn diagnose_with_options(
+    c: &crate::commands::Client,
+    provider: &str,
+    check_write: bool,
+) -> Result<V> {
     let endpoint = match provider {
         "onedrive" => "https://graph.microsoft.com/v1.0/me/drive?select=quota",
         "gdrive" => "https://www.googleapis.com/drive/v3/about?fields=storageQuota",
@@ -741,13 +971,15 @@ pub fn diagnose(c: &crate::commands::Client, provider: &str) -> Result<V> {
     )?
     .build()?;
     let mut direct = client.get(endpoint).timeout(timeout);
-    let mut anonymous = true;
-    if let Ok(config) = super::stored_config(&c.vault)
-        && config["provider"] == provider
-        && let Some(token) = super::nonempty(&config, "accessToken")
-    {
-        direct = direct.bearer_auth(token);
-        anonymous = false;
+    let config = super::stored_config(&c.vault).ok();
+    let access = config
+        .as_ref()
+        .filter(|cfg| cfg["provider"] == provider)
+        .and_then(|cfg| super::nonempty(cfg, "accessToken"))
+        .map(|s| s.to_owned());
+    let anonymous = access.is_none();
+    if let Some(value) = &access {
+        direct = direct.bearer_auth(value);
     }
     let cloud_route = match ps_sync_byos::default_network_config().proxy_mode {
         ProxyMode::Direct => "direct",
@@ -777,13 +1009,26 @@ pub fn diagnose(c: &crate::commands::Client, provider: &str) -> Result<V> {
             .map_err(|e| anyhow::Error::from(e.without_url()));
         let cloud = classify_segment_result(cloud_res, cloud_start, false, anonymous);
         let relay = handle.join().map_err(|_| anyhow::anyhow!("relay probe"))?;
-        Ok(json!({
+        let mut report = json!({
             "provider": provider,
             "systemNetwork": snapshot,
             "effectiveSystemProxy": effective_proxy,
             "relay": relay,
             "cloud": cloud,
-        }))
+            "relayReachable": endpoint_reachable(&relay),
+            "cloudReachable": endpoint_reachable(&cloud),
+            "authState": auth_state(&cloud, anonymous),
+            "vaultAccess": null,
+            "journalReadable": null,
+            "writeCapability": null,
+            "capabilityErrors": {},
+        });
+        if report["authState"] == "authorized"
+            && let Some(value) = access.as_deref()
+        {
+            probe_capabilities(&mut report, &client, value, check_write);
+        }
+        Ok(report)
     })
 }
 
@@ -820,71 +1065,566 @@ pub struct SyncHistoryEntry {
     pub error_summary: Option<String>,
 }
 
-pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
-    if error.is::<SyncCancelled>() {
-        return "已取消同步".into();
-    }
-    if error.is::<CloudObjectMissing>() {
-        return "云端文件缺失".into();
+// Keep the wire vocabulary closed. Never serialize an error chain, endpoint,
+// provider message, destination identifier or local filesystem path.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum FailureKind {
+    Cancelled,
+    Interrupted,
+    CloudObjectMissing,
+    DatabaseBusy,
+    DatabaseSchema,
+    DatabaseError,
+    JournalGap,
+    JournalCollision,
+    JournalInvalid,
+    OperationTooLarge,
+    TypographyInvalid,
+    OriginalManifestInvalid,
+    OriginalIntegrity,
+    RootAmbiguous,
+    RootMissing,
+    ScopeInsufficient,
+    AuthExpired,
+    RefreshUnavailable,
+    QuotaExceeded,
+    ProxyError,
+    TlsError,
+    DnsError,
+    Unauthorized,
+    Forbidden,
+    RateLimited,
+    Timeout,
+    ConnectionReset,
+    Offline,
+    NetworkError,
+    Conflict,
+    ServiceUnavailable,
+    Unknown,
+}
+
+impl FailureKind {
+    fn details(self) -> (bool, &'static str, &'static str) {
+        match self {
+            Self::Cancelled => (false, "none", "已取消同步"),
+            Self::Interrupted => (true, "retry", "上次同步意外中断，请重试"),
+            Self::CloudObjectMissing => (false, "check_vault", "云端文件缺失"),
+            Self::DatabaseBusy => (true, "retry", "本地数据库忙，请稍后重试"),
+            Self::DatabaseSchema => (false, "update_app", "本地数据库结构不兼容，请更新应用"),
+            Self::DatabaseError => (false, "check_database", "本地数据库读写失败"),
+            Self::JournalGap => (false, "check_vault", "云端同步日志不连续，请检查缺失的日志"),
+            Self::JournalCollision => (false, "check_vault", "云端同步日志冲突，请检查日志版本"),
+            Self::JournalInvalid => (false, "check_vault", "同步日志格式无效"),
+            Self::OperationTooLarge => (false, "reduce_size", "单条同步操作过大，请缩小内容后重试"),
+            Self::TypographyInvalid => {
+                (false, "check_settings", "阅读排版设置无效，请检查排版设置")
+            }
+            Self::OriginalManifestInvalid => (false, "check_vault", "云端原书清单无效"),
+            Self::OriginalIntegrity => (false, "check_vault", "原书完整性校验失败"),
+            Self::RootAmbiguous => (false, "check_vault", "发现多个同步文件夹，请确认同步目录"),
+            Self::RootMissing => (false, "check_vault", "找不到云端同步文件夹"),
+            Self::ScopeInsufficient => (false, "reauthorize", "云盘授权范围不足，请重新授权"),
+            Self::AuthExpired => (false, "reauthorize", "云盘授权已过期，请重新授权"),
+            Self::RefreshUnavailable => (false, "reauthorize", "无法刷新云盘授权，请重新授权"),
+            Self::QuotaExceeded => (false, "free_space", "云盘空间不足，请清理空间后重试"),
+            Self::ProxyError => (false, "check_proxy", "代理连接失败，请检查代理设置"),
+            Self::TlsError => (false, "check_network", "安全连接失败，请检查代理或系统时间"),
+            Self::DnsError => (true, "check_network", "无法解析云盘域名，请检查网络或代理"),
+            Self::Unauthorized => (false, "reauthorize", "云端认证失败"),
+            Self::Forbidden => (false, "check_permissions", "云端权限不足"),
+            Self::RateLimited => (true, "retry", "云端请求过于频繁"),
+            Self::Timeout => (true, "retry", "云端请求超时"),
+            Self::ConnectionReset => (true, "retry", "云盘连接已重置"),
+            Self::Offline => (true, "check_network", "网络已离线"),
+            Self::NetworkError => (true, "retry", "网络连接失败"),
+            Self::Conflict => (false, "resolve_conflict", "云端数据冲突"),
+            Self::ServiceUnavailable => (true, "retry", "云端服务暂时不可用"),
+            Self::Unknown => (false, "none", "同步失败"),
+        }
     }
 
+    fn json(self, provider: &str, phase: &str, status: Option<u16>) -> V {
+        let (retryable, action, message) = self.details();
+        let provider = match provider {
+            "gdrive" | "onedrive" | "webdav" | "s3" => provider,
+            _ => "unknown",
+        };
+        let phase = attempt_phase(phase);
+        json!({
+            "version": 1, "code": self, "phase": phase, "provider": provider,
+            "retryable": retryable, "action": action, "httpStatus": status,
+            "retryAfterSeconds": null, "attemptId": null, "message": message,
+        })
+    }
+}
+
+// The transport also emits errors such as "cloud HTTP 403 Forbidden".
+// Require a status boundary rather than matching digits inside object names.
+fn http_status(error: &anyhow::Error) -> Option<u16> {
+    error.chain().find_map(|cause| {
+        if let Some(status) = cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.status())
+        {
+            return Some(status.as_u16());
+        }
+        if let Some(probe) = cause.downcast_ref::<ps_sync_byos::ConnectionTestError>() {
+            return probe.status;
+        }
+        let text = cause.to_string().to_ascii_lowercase();
+        let mut previous = "";
+        for word in text
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '=' | '(' | ')'))
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(
+                previous,
+                "" | "http" | "status" | "failed" | "code" | "http/1.1" | "http/2"
+            ) && word.len() == 3
+                && let Ok(n @ 400..=599) = word.parse::<u16>()
+            {
+                return Some(n);
+            }
+            previous = word;
+        }
+        None
+    })
+}
+
+fn failure_kind(error: &anyhow::Error, status: Option<u16>) -> FailureKind {
+    use FailureKind::*;
+    if error.is::<SyncCancelled>() {
+        return Cancelled;
+    }
+    if error.is::<ps_sync_byos::CloudObjectMissing>() {
+        return FailureKind::CloudObjectMissing;
+    }
+    if let Some(rusqlite::Error::SqliteFailure(inner, _)) = error.downcast_ref::<rusqlite::Error>()
+    {
+        use rusqlite::ErrorCode;
+        match inner.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return DatabaseBusy,
+            ErrorCode::SchemaChanged => return DatabaseSchema,
+            _ => {}
+        }
+    }
+    let detail = error
+        .chain()
+        .map(|e| e.to_string().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let has = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
+    if has(&["sync cancelled", "sync canceled"])
+        || matches!(detail.as_str(), "cancelled" | "canceled")
+    {
+        Cancelled
+    } else if has(&[
+        "database is locked",
+        "database table is locked",
+        "database is busy",
+        "database busy",
+        "database locked",
+        "sqlite busy",
+        "sqlite_busy",
+        "sqlite_locked",
+        "checkpoint busy",
+    ]) {
+        DatabaseBusy
+    } else if has(&[
+        "no such table",
+        "no such column",
+        "has no column",
+        "database schema",
+        "sqlite_schema",
+        "schema mismatch",
+        "schema changed",
+        "sqlite schema",
+        "schema version",
+    ]) {
+        DatabaseSchema
+    } else if error.is::<rusqlite::Error>() || has(&["sqlite error", "database disk image"]) {
+        DatabaseError
+    } else if has(&["journal gap", "journal_gap", "missing segment"]) {
+        JournalGap
+    } else if has(&[
+        "operation collision",
+        "journal collision",
+        "segment collision",
+        "immutable segment",
+        "journal_collision",
+    ]) {
+        JournalCollision
+    } else if has(&[
+        "operation too large",
+        "segment too large",
+        "max_segment",
+        "operation_too_large",
+    ]) {
+        OperationTooLarge
+    } else if has(&["typography"]) {
+        TypographyInvalid
+    } else if has(&["original manifest", "original_manifest", "manifest.json"]) {
+        OriginalManifestInvalid
+    } else if has(&[
+        "original digest",
+        "original size",
+        "original integrity",
+        "original_integrity",
+        "digest mismatch",
+        "original chunk size",
+        "invalid original identity",
+        "original hash",
+        "checksum mismatch",
+    ]) {
+        OriginalIntegrity
+    } else if has(&[
+        "ambiguous root",
+        "root ambiguous",
+        "root_ambiguous",
+        "multiple powlshaw",
+        "multiple unmarked powlshaw",
+    ]) {
+        RootAmbiguous
+    } else if has(&[
+        "missing root",
+        "root missing",
+        "root_missing",
+        "root not found",
+        "missing app folder",
+    ]) {
+        RootMissing
+    } else if has(&[
+        "insufficient scope",
+        "insufficient_scope",
+        "scope insufficient",
+        "scope_insufficient",
+        "insufficientpermissions",
+        "insufficient authentication scopes",
+    ]) {
+        ScopeInsufficient
+    } else if has(&[
+        "refresh unavailable",
+        "refresh_unavailable",
+        "missing refresh",
+        "no refresh",
+        "refresh token unavailable",
+        "refresh token missing",
+        "refresh not available",
+        "refresh credential missing",
+    ]) {
+        RefreshUnavailable
+    } else if has(&[
+        "auth expired",
+        "auth_expired",
+        "expired token",
+        "token expired",
+        "token has expired",
+        "invalid_grant",
+        "invalid_token",
+        "authorization expired",
+        "authentication expired",
+    ]) {
+        AuthExpired
+    } else if status == Some(507)
+        || has(&[
+            "quota exceeded",
+            "quota_exceeded",
+            "quotaexceeded",
+            "insufficient storage",
+            "storage full",
+        ])
+    {
+        QuotaExceeded
+    } else if status == Some(407) || has(&["proxy", "socks"]) {
+        ProxyError
+    } else if has(&["tls", "ssl", "certificate", "unknownissuer"]) {
+        TlsError
+    } else if has(&["dns", "resolve", "enotfound"]) {
+        DnsError
+    } else if status == Some(401) || has(&["unauthorized", "auth_failed"]) {
+        Unauthorized
+    } else if status == Some(403) || has(&["forbidden"]) {
+        Forbidden
+    } else if status == Some(429) || has(&["too many requests", "rate limit"]) {
+        RateLimited
+    } else if status == Some(408) || has(&["timeout", "timed out"]) {
+        Timeout
+    } else if has(&["reset", "10054"]) {
+        ConnectionReset
+    } else if has(&["offline", "unreachable"]) {
+        Offline
+    } else if status == Some(409) || has(&["conflict"]) {
+        Conflict
+    } else if matches!(status, Some(500..=599)) || has(&["service unavailable"]) {
+        ServiceUnavailable
+    } else if has(&["network", "connection", "broken pipe"]) {
+        NetworkError
+    } else if has(&["sqlite"]) {
+        DatabaseError
+    } else if has(&["journal", "invalid parent", "ambiguous writer branch"]) {
+        JournalInvalid
+    } else {
+        Unknown
+    }
+}
+
+pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
     let detail = error
         .chain()
         .map(|cause| cause.to_string().to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
-    if detail.contains("407") || detail.contains("proxy") {
-        "代理连接失败，请检查代理设置".into()
-    } else if ["tls", "ssl", "certificate", "unknownissuer"]
-        .iter()
-        .any(|term| detail.contains(term))
-    {
-        "安全连接失败，请检查代理或系统时间".into()
-    } else if detail.contains("dns") || detail.contains("resolve") || detail.contains("enotfound") {
-        "无法解析云盘域名，请检查网络或代理".into()
-    } else if detail.contains("401") || detail.contains("unauthorized") {
-        "云端认证失败".into()
-    } else if detail.contains("403") || detail.contains("forbidden") {
-        "云端权限不足".into()
-    } else if detail.contains("429")
-        || detail.contains("too many requests")
-        || detail.contains("rate limit")
-    {
-        "云端请求过于频繁".into()
-    } else if detail.contains("timeout") || detail.contains("timed out") {
-        "云端请求超时".into()
-    } else if detail.contains("reset") || detail.contains("10054") {
-        "云盘连接已重置".into()
-    } else if detail.contains("offline") || detail.contains("unreachable") {
-        "网络已离线".into()
-    } else if detail.contains("network")
-        || detail.contains("connection")
-        || detail.contains("broken pipe")
-    {
-        "网络连接失败".into()
-    } else if detail.contains("409") || detail.contains("conflict") {
-        "云端数据冲突".into()
-    } else if detail.contains("500")
-        || detail.contains("502")
-        || detail.contains("503")
-        || detail.contains("504")
-        || detail.contains("service unavailable")
-    {
-        "云端服务暂时不可用".into()
+    let kind = failure_kind(error, http_status(error));
+    if kind == FailureKind::Cancelled {
+        return "已取消同步".into();
+    } else if kind == FailureKind::Interrupted {
+        return "上次同步意外中断，请重试".into();
+    } else if kind == FailureKind::CloudObjectMissing {
+        return "云端文件缺失".into();
+    } else if kind == FailureKind::DatabaseBusy {
+        return "本地数据库忙，请稍后重试".into();
+    } else if kind == FailureKind::DatabaseSchema {
+        return "本地数据库结构不兼容，请更新应用".into();
+    } else if kind == FailureKind::DatabaseError {
+        return "本地数据库读写失败".into();
+    } else if kind == FailureKind::JournalGap {
+        return "云端同步日志不连续，请检查缺失的日志".into();
+    } else if kind == FailureKind::JournalCollision {
+        return "云端同步日志冲突，请检查日志版本".into();
+    } else if kind == FailureKind::JournalInvalid {
+        return "同步日志格式无效".into();
+    } else if kind == FailureKind::OperationTooLarge {
+        return "单条同步操作过大，请缩小内容后重试".into();
+    } else if kind == FailureKind::TypographyInvalid {
+        return "阅读排版设置无效，请检查排版设置".into();
+    } else if kind == FailureKind::OriginalManifestInvalid {
+        return "云端原书清单无效".into();
+    } else if kind == FailureKind::OriginalIntegrity {
+        return "原书完整性校验失败".into();
+    } else if kind == FailureKind::RootAmbiguous {
+        return "发现多个同步文件夹，请确认同步目录".into();
+    } else if kind == FailureKind::RootMissing {
+        return "找不到云端同步文件夹".into();
+    } else if kind == FailureKind::ScopeInsufficient {
+        return "云盘授权范围不足，请重新授权".into();
+    } else if kind == FailureKind::AuthExpired {
+        return "云盘授权已过期，请重新授权".into();
+    } else if kind == FailureKind::RefreshUnavailable {
+        return "无法刷新云盘授权，请重新授权".into();
+    } else if kind == FailureKind::QuotaExceeded {
+        return "云盘空间不足，请清理空间后重试".into();
+    } else if kind == FailureKind::ProxyError {
+        return "代理连接失败，请检查代理设置".into();
+    } else if kind == FailureKind::TlsError {
+        return "安全连接失败，请检查代理或系统时间".into();
+    } else if kind == FailureKind::DnsError {
+        return "无法解析云盘域名，请检查网络或代理".into();
+    } else if detail.contains("401") || kind == FailureKind::Unauthorized {
+        return "云端认证失败".into();
+    } else if kind == FailureKind::Forbidden {
+        return "云端权限不足".into();
+    } else if kind == FailureKind::RateLimited {
+        return "云端请求过于频繁".into();
+    } else if kind == FailureKind::Timeout {
+        return "云端请求超时".into();
+    } else if kind == FailureKind::ConnectionReset {
+        return "云盘连接已重置".into();
+    } else if kind == FailureKind::Offline {
+        return "网络已离线".into();
+    } else if kind == FailureKind::NetworkError {
+        return "网络连接失败".into();
+    } else if kind == FailureKind::Conflict {
+        return "云端数据冲突".into();
+    } else if kind == FailureKind::ServiceUnavailable {
+        return "云端服务暂时不可用".into();
     } else {
         "同步失败".into()
     }
 }
 
-fn target_key(p: &ps_db::Partition, key: &str) -> Result<String> {
+/// The destination scopes persistence only. Bind attemptId at the transfer boundary.
+pub fn classify_failure(
+    error: &anyhow::Error,
+    _destination_id: &str,
+    provider: &str,
+    phase: &str,
+) -> V {
+    let status = http_status(error);
+    let kind = match (phase, status) {
+        ("root" | "vault", Some(404 | 410)) if !error.is::<SyncCancelled>() => {
+            FailureKind::RootMissing
+        }
+        _ => failure_kind(error, status),
+    };
+    let mut failure = kind.json(provider, phase, status);
+    if matches!(
+        kind,
+        FailureKind::RateLimited | FailureKind::ServiceUnavailable
+    ) {
+        let delay = error.chain().find_map(|cause| {
+            let text = cause.to_string().to_ascii_lowercase();
+            let (_, value) = text.split_once("retry-after:")?;
+            value
+                .split_whitespace()
+                .next()?
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n <= 86400)
+        });
+        failure["retryAfterSeconds"] = json!(delay);
+    }
+    failure
+}
+
+pub(super) fn attempt_phase(phase: &str) -> &str {
+    match phase {
+        "preparing" | "credentials" | "auth" | "refresh" | "root" | "vault" | "journal"
+        | "metadataUpload" | "metadataDownload" | "originalsUpload" | "originalsDownload"
+        | "metadata_upload" | "metadata_download" | "originals_upload" | "originals_download"
+        | "database" | "metadata" | "originals" | "deletion" | "deletions" | "reconcile"
+        | "auditing" | "pruning" | "diagnose" | "write" | "upload" | "download" | "completed"
+        | "cancelled" | "failed" | "partial" => phase,
+        _ => "unknown",
+    }
+}
+
+pub(super) fn attempt_code(code: &str) -> &str {
+    if serde_json::from_value::<FailureKind>(json!(code)).is_ok() {
+        code
+    } else {
+        "unknown"
+    }
+}
+
+/// Select the stable opaque provider/account key, never an address or root
+/// path. Call on account switch too, before rendering history.
+pub fn select_history_account(p: &ps_db::Partition, account: &str) -> Result<()> {
+    ensure!(
+        !account.is_empty() && account.len() <= 256,
+        "invalid account scope"
+    );
+    set(p, "byos_history_destination", &json!(account))
+}
+
+/// Begin before credentials or open_target. Keep this id for legacy metrics too.
+pub fn begin_attempt(
+    p: &ps_db::Partition,
+    account: &str,
+    provider: &str,
+    trigger: &str,
+) -> Result<String> {
+    let tx = p.db.unchecked_transaction()?;
+    select_history_account(p, account)?;
+    let id = attempts::record_start(p, account, provider, trigger)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Wrap credential lookup, open_target and root binding separately. Success
+/// keeps the same row running. Preserve the original typed error on DB failure.
+pub fn finish_open<T>(
+    p: &ps_db::Partition,
+    id: &str,
+    provider: &str,
+    phase: &str,
+    result: Result<T>,
+) -> Result<T> {
+    let Err(mut error) = result else {
+        return result;
+    };
+    if let Some(control) = ps_sync_byos::current_active_control()
+        && let Some(job) = recover_lock(&JOBS)
+            .iter_mut()
+            .find(|j| Arc::ptr_eq(&j.control.cancel, &control.cancel))
+    {
+        job.sealed = true;
+        if job.requested && !job.committing && !error.is::<crate::privacy::Locked>() {
+            error = SyncCancelled.into();
+        }
+    }
+    let failure = classify_failure(&error, "", provider, phase);
+    attempts::finalize_result(
+        p,
+        id,
+        attempts::AttemptUpdate::failure(&failure),
+        Err(error),
+    )
+}
+
+/// Use the verified account+root key shared with journal_delivered and deletions.
+/// Only this exact key establishes ownership of old destination-scoped rows.
+pub fn bind_attempt_root(
+    p: &ps_db::Partition,
+    id: &str,
+    account: &str,
+    destination: &str,
+) -> Result<()> {
+    ensure!(
+        !destination.is_empty() && destination.len() <= 256,
+        "invalid root scope"
+    );
+    let tx = p.db.unchecked_transaction()?;
+    let owner_key = format!("byos_history_owner:{destination}");
+    let owner = get(p, &owner_key, V::Null)?;
+    ensure!(owner.is_null() || owner == account, "invalid root scope");
+    attempts::bind_root(p, id, account, destination)?;
+    set(p, &owner_key, &json!(account))?;
+    set(
+        p,
+        &format!("byos_history_root:{account}"),
+        &json!(destination),
+    )?;
+    if destination != account {
+        let old = format!("{HISTORY_KEY}:{destination}");
+        let key = format!("{HISTORY_KEY}:{account}");
+        let prior = history_entries(p, &old)?;
+        if !prior.is_empty() {
+            let mut entries = history_entries(p, &key)?;
+            entries.extend(prior);
+            entries.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+            let mut ids = HashSet::new();
+            entries.retain(|entry| ids.insert(entry.id.clone()));
+            entries.truncate(HISTORY_LIMIT);
+            set(p, &key, &json!(entries))?;
+            tx.execute("DELETE FROM client_settings WHERE key=?1", [&old])?;
+        }
+        let old = format!("{AUDIT_KEY}:{destination}");
+        let key = format!("{AUDIT_KEY}:{account}");
+        if history_value(p, &old)?.is_object() {
+            if !history_value(p, &key)?.is_object() {
+                set(p, &key, &history_value(p, &old)?)?;
+            }
+            tx.execute("DELETE FROM client_settings WHERE key=?1", [&old])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn history_destination(p: &ps_db::Partition) -> Result<String> {
     let target = get(p, "byos_history_destination", V::Null)?;
-    Ok(format!(
-        "{key}:{}",
-        target.as_str().unwrap_or("unconfigured")
-    ))
+    Ok(target
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unconfigured")
+        .to_owned())
+}
+
+fn target_key(p: &ps_db::Partition, key: &str) -> Result<String> {
+    Ok(format!("{key}:{}", history_destination(p)?))
 }
 pub fn clear_history(p: &ps_db::Partition, a: &V) -> Result<V> {
     let tx = p.db.unchecked_transaction()?;
+    let destination = history_destination(p)?;
+    if a["clearHistory"] != false && tx.table_exists(None, "byos_sync_attempts")? {
+        attempts::ensure_schema(&tx)?;
+        tx.execute(
+            "DELETE FROM byos_sync_attempts
+             WHERE coalesce(account_id,destination_id)=?1 AND outcome<>'running'",
+            [&destination],
+        )?;
+    }
     for (key, clear) in [
         (HISTORY_KEY, a["clearHistory"] != false),
         (AUDIT_KEY, a["clearAudit"] == true),
@@ -892,17 +1632,25 @@ pub fn clear_history(p: &ps_db::Partition, a: &V) -> Result<V> {
         if clear {
             tx.execute(
                 "DELETE FROM client_settings WHERE key=?",
-                [target_key(p, key)?],
+                [format!("{key}:{destination}")],
             )?;
         }
     }
     tx.commit()?;
     list_history(p)
 }
-pub fn append_history(p: &ps_db::Partition, mut entry: SyncHistoryEntry) -> Result<()> {
+pub fn append_history(p: &ps_db::Partition, entry: SyncHistoryEntry) -> Result<()> {
+    append_history_for_account(p, &history_destination(p)?, entry)
+}
+
+pub fn append_history_for_account(
+    p: &ps_db::Partition,
+    account: &str,
+    mut entry: SyncHistoryEntry,
+) -> Result<()> {
     // Failure history is written before the worker returns to ActiveSyncGuard.
     // Decide the race against cancel here, before any SQLite wait.
-    if matches!(entry.outcome.as_str(), "error" | "cancelled")
+    if matches!(entry.outcome.as_str(), "error" | "failed" | "cancelled")
         && let Some(control) = ps_sync_byos::current_active_control()
         && let Some(job) = recover_lock(&JOBS)
             .iter_mut()
@@ -914,36 +1662,158 @@ pub fn append_history(p: &ps_db::Partition, mut entry: SyncHistoryEntry) -> Resu
             entry.error_summary = Some("已取消同步".into());
         }
     }
+    entry.error_summary = entry.error_summary.as_deref().map(|code| {
+        if entry.outcome == "cancelled" {
+            "cancelled".to_owned()
+        } else {
+            attempt_code(code).to_owned()
+        }
+    });
     let tx = p.db.unchecked_transaction()?;
-    let existing = tx
-        .query_row(
-            "SELECT value FROM client_settings WHERE key=?",
-            [target_key(p, HISTORY_KEY)?],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    let mut entries: Vec<SyncHistoryEntry> = existing
-        .map(|value| serde_json::from_str(&value))
-        .transpose()?
-        .unwrap_or_default();
+    let key = format!("{HISTORY_KEY}:{account}");
+    let mut entries = history_entries(p, &key)?;
+    if entries.iter().any(|existing| existing.id == entry.id) {
+        return Ok(());
+    }
     entries.insert(0, entry);
     entries.truncate(HISTORY_LIMIT);
     tx.execute(
-        "INSERT OR REPLACE INTO client_settings VALUES(?,?)",
-        params![
-            target_key(p, HISTORY_KEY)?,
-            serde_json::to_string(&entries)?
-        ],
+        "INSERT OR REPLACE INTO client_settings(key,value) VALUES(?,?)",
+        params![key, serde_json::to_string(&entries)?],
     )?;
     tx.commit()?;
     Ok(())
 }
 
+// Legacy client_settings values are untrusted. Ignore malformed JSON and
+// invalid individual entries, but keep propagating actual database failures.
+fn history_value(p: &ps_db::Partition, key: &str) -> Result<V> {
+    let bytes =
+        p.db.query_row(
+            "SELECT CAST(value AS BLOB) FROM client_settings WHERE key=?",
+            [key],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?;
+    Ok(bytes
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or(V::Null))
+}
+
+fn history_entries(p: &ps_db::Partition, key: &str) -> Result<Vec<SyncHistoryEntry>> {
+    let V::Array(entries) = history_value(p, key)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<SyncHistoryEntry>(entry).ok())
+        .map(|mut entry| {
+            entry.error_summary = entry
+                .error_summary
+                .as_deref()
+                .map(|s| attempt_code(s).to_owned());
+            entry
+        })
+        .take(HISTORY_LIMIT)
+        .collect())
+}
+
 pub fn list_history(p: &ps_db::Partition) -> Result<V> {
-    let entries: Vec<SyncHistoryEntry> =
-        serde_json::from_value(get(p, &target_key(p, HISTORY_KEY)?, json!([]))?)?;
-    let last_audit = get(p, &target_key(p, AUDIT_KEY)?, V::Null)?;
+    let destination = history_destination(p)?;
+    let entries = history_entries(p, &format!("{HISTORY_KEY}:{destination}"))?;
+    let last_audit = history_value(p, &format!("{AUDIT_KEY}:{destination}"))?;
+    let last_audit = if last_audit.is_object() {
+        last_audit
+    } else {
+        V::Null
+    };
     Ok(json!({ "entries": entries, "lastAudit": last_audit }))
+}
+
+pub fn list_attempts(p: &ps_db::Partition) -> Result<V> {
+    let destination = history_destination(p)?;
+    Ok(V::Array(attempts::list_attempts(
+        p,
+        Some(&destination),
+        attempts::LIMIT,
+    )?))
+}
+
+fn attempt_failure(row: V) -> V {
+    let kind: FailureKind =
+        serde_json::from_value(row["errorCode"].clone()).unwrap_or(FailureKind::Unknown);
+    let mut failure = kind.json(
+        row["provider"].as_str().unwrap_or_default(),
+        row["phase"].as_str().unwrap_or_default(),
+        row["httpStatus"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok()),
+    );
+    failure["attemptId"] = row["attemptId"].clone();
+    failure["retryable"] = row["retryable"].clone();
+    failure
+}
+
+pub fn get_sync_overview(p: &ps_db::Partition) -> Result<V> {
+    let account = history_destination(p)?;
+    let root = get(p, &format!("byos_history_root:{account}"), V::Null)?;
+    let destination = root.as_str().unwrap_or(&account);
+    let latest_attempt = attempts::list_attempts(p, Some(&account), 1)?.pop();
+    let latest_failure = attempts::latest_failure(p, &account)?.map(attempt_failure);
+    let mut last_sync: Option<String> =
+        p.db.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',finished_at/1000.0,'unixepoch')
+         FROM byos_sync_attempts WHERE destination_id=?1 AND coalesce(account_id,destination_id)=?2
+           AND outcome='success' AND finished_at IS NOT NULL
+           AND trigger_kind NOT IN ('audit','prune','diagnose','delete')
+         ORDER BY finished_at DESC,rowid DESC LIMIT 1",
+            params![destination, account],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if last_sync.is_none() && root.is_null() {
+        last_sync = history_entries(p, &format!("{HISTORY_KEY}:{destination}"))?
+            .into_iter()
+            .find(|e| {
+                e.outcome == "success"
+                    && !matches!(
+                        e.trigger.as_str(),
+                        "audit" | "prune" | "diagnose" | "delete"
+                    )
+            })
+            .map(|e| e.finished_at);
+    }
+    // A fresh partition has no journal yet. Do not initialize or repair it
+    // merely to render management information.
+    let queued: usize = if p.db.table_exists(None, "journal_outbox")? {
+        p.db.query_row(
+            "SELECT count(*) FROM journal_outbox o WHERE NOT EXISTS (
+                SELECT 1 FROM journal_delivered d WHERE d.destination=? AND d.id=o.id)",
+            [destination],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let conflicts: usize = if p.db.table_exists(None, "journal_conflicts")? {
+        p.db.query_row(
+            "SELECT count(*) FROM journal_conflicts c JOIN journal_ops o ON c.id=o.id WHERE o.live=1",
+            [], |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let (pending_deletions, warnings) = super::deletions::pending_summary(p, destination)?;
+    Ok(json!({
+        "lastSyncAt": last_sync,
+        "pendingCount": queued + pending_deletions,
+        "pendingOperations": queued,
+        "pendingDeletions": pending_deletions,
+        "conflictsCount": conflicts,
+        "latestAttempt": latest_attempt,
+        "latestFailure": latest_failure,
+        "deletionWarnings": warnings,
+    }))
 }
 
 pub struct LocalBookSummary {
@@ -976,7 +1846,11 @@ pub fn audit_cloud(
 ) -> Result<V> {
     let known_hashes = known_hashes(known_books);
     let lookup = hash_lookup(known_books);
-    let report = originals::audit_cloud_storage(remote, &known_hashes, control)?;
+    let report = originals::audit_cloud_storage(
+        &super::deletions::BookCloud(remote),
+        &known_hashes,
+        control,
+    )?;
     let mut audit = serde_json::to_value(report)?;
     if let Some(books) = audit["books"].as_array_mut() {
         for book in books {
@@ -1004,7 +1878,11 @@ pub fn prune_orphans(
     let started_at = now();
     let started = Instant::now();
     let known_hashes = known_hashes(known_books);
-    let report = originals::prune_cloud_orphans(remote, &known_hashes, control)?;
+    let report = originals::prune_cloud_orphans(
+        &super::deletions::BookCloud(remote),
+        &known_hashes,
+        control,
+    )?;
     let bytes_transferred = report.freed_estimated_bytes;
     let audit = audit_cloud(p, remote, known_books, control)?;
     let finished_at = now();
@@ -1036,6 +1914,18 @@ pub struct BookTransferInfo<'a> {
     pub concurrency: usize,
 }
 
+// The versioned original adapter parses manifest JSON before validating
+// its fields. Preserve the source error while giving malformed JSON the
+// same classification as a well-formed but invalid manifest.
+fn original_result<T>(result: Result<T>) -> Result<T> {
+    match result {
+        Err(error) if error.is::<serde_json::Error>() => {
+            Err(error.context("invalid original manifest"))
+        }
+        other => other,
+    }
+}
+
 pub fn upload_original_resumable(
     remote: &(impl Cloud + Sync),
     source: &Path,
@@ -1052,7 +1942,12 @@ pub fn upload_original_resumable(
         book_id: info.book_id,
         book_title: info.title,
     };
-    originals::upload_versioned(remote, source, &existing_keys, &params)
+    original_result(originals::upload_versioned(
+        remote,
+        source,
+        &existing_keys,
+        &params,
+    ))
 }
 
 pub fn download_original_resumable(
@@ -1069,7 +1964,7 @@ pub fn download_original_resumable(
         book_id: info.book_id,
         book_title: info.title,
     };
-    originals::download_versioned(remote, dest, &params)
+    original_result(originals::download_versioned(remote, dest, &params))
 }
 
 pub fn resolve_all_conflicts(p: &ps_db::Partition, resolution: &str) -> Result<usize> {
@@ -1127,6 +2022,7 @@ pub fn parse_batch_book_ids(args: &V) -> Result<(Vec<String>, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ps_sync_byos::CloudObjectMissing;
     use std::collections::BTreeMap;
 
     fn test_partition() -> Result<(tempfile::TempDir, ps_db::Partition)> {
@@ -1605,6 +2501,252 @@ mod tests {
         Ok(())
     }
 
+    fn history_entry(entry_id: &str) -> SyncHistoryEntry {
+        SyncHistoryEntry {
+            id: entry_id.into(),
+            started_at: now(),
+            finished_at: now(),
+            duration_ms: 1,
+            trigger: "manual".into(),
+            outcome: "success".into(),
+            uploaded_books: 0,
+            downloaded_books: 0,
+            bytes_transferred: 0,
+            conflicts_count: 0,
+            omitted_count: 0,
+            error_summary: None,
+        }
+    }
+
+    #[test]
+    fn corrupt_history_recovers_and_keeps_valid_siblings_per_destination() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        set(&p, "byos_history_destination", &json!("one"))?;
+        for key in ["byos_sync_history:one", "byos_last_audit:one"] {
+            p.db.execute(
+                "INSERT INTO client_settings(key,value) VALUES(?1,'{')",
+                [key],
+            )?;
+        }
+        assert_eq!(list_history(&p)?, json!({"entries":[],"lastAudit":null}));
+        append_history(&p, history_entry("one"))?;
+        let first = list_history(&p)?["entries"][0].clone();
+        assert_eq!(first["id"], "one");
+        set(
+            &p,
+            "byos_sync_history:one",
+            &json!([null, {"id":1}, first, false]),
+        )?;
+        append_history(&p, history_entry("two"))?;
+        set(&p, "byos_history_destination", &json!("two"))?;
+        assert_eq!(list_history(&p)?["entries"], json!([]));
+        append_history(&p, history_entry("three"))?;
+        set(&p, "byos_history_destination", &json!("one"))?;
+        let entries = &list_history(&p)?["entries"];
+        assert_eq!(entries.as_array().unwrap().len(), 2);
+        assert_eq!(entries[0]["id"], "two");
+        assert_eq!(entries[1]["id"], "one");
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_failures_and_cancel_finish_once_without_provider_details() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        for (phase, status) in [("auth", 401), ("root", 404)] {
+            let id = begin_attempt(&p, "a", "gdrive", "manual")?;
+            let err = anyhow::anyhow!("cloud HTTP {status} synthetic_detail");
+            assert!(finish_open::<()>(&p, &id, "gdrive", phase, Err(err)).is_err());
+            attempts::finalize_attempt(&p, &id, attempts::AttemptUpdate::success())?;
+            let attempts = list_attempts(&p)?;
+            let row = &attempts[0];
+            assert_eq!(row["attemptId"], id);
+            assert_eq!(row["outcome"], "error");
+            assert_eq!(row["phase"], phase);
+            assert_eq!(row["httpStatus"], status);
+            if status == 404 {
+                assert_eq!(row["errorCode"], "root_missing");
+            }
+            assert!(!attempts.to_string().contains("synthetic_detail"));
+        }
+        let id = begin_attempt(&p, "a", "gdrive", "auto")?;
+        let error =
+            finish_open::<()>(&p, &id, "gdrive", "root", Err(SyncCancelled.into())).unwrap_err();
+        assert!(error.is::<SyncCancelled>());
+        attempts::finalize_attempt(&p, &id, attempts::AttemptUpdate::success())?;
+        assert_eq!(list_attempts(&p)?[0]["outcome"], "cancelled");
+        assert_eq!(list_attempts(&p)?.as_array().unwrap().len(), 3);
+        assert!(get_sync_overview(&p)?["lastSyncAt"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn account_history_follows_verified_roots_and_keeps_progress_separate() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        Journal::open(&p.db)?;
+        p.db.execute_batch(
+            "INSERT INTO journal_outbox VALUES('pending');
+             INSERT INTO journal_delivered VALUES('a-one','pending');",
+        )?;
+        let old = attempts::record_start(&p, "a-one", "gdrive", "auto")?;
+        attempts::finalize_attempt(&p, &old, attempts::AttemptUpdate::success())?;
+        append_history_for_account(&p, "a-one", history_entry("prior"))?;
+        let id = begin_attempt(&p, "a", "gdrive", "manual")?;
+        assert_eq!(list_attempts(&p)?.as_array().unwrap().len(), 1);
+        finish_open(&p, &id, "gdrive", "auth", Ok(()))?;
+        bind_attempt_root(&p, &id, "a", "a-one")?;
+        assert_eq!(list_attempts(&p)?.as_array().unwrap().len(), 2);
+        assert_eq!(list_history(&p)?["entries"][0]["id"], "prior");
+        assert_eq!(get_sync_overview(&p)?["pendingOperations"], 0);
+        attempts::finalize_attempt(&p, &id, attempts::AttemptUpdate::success())?;
+        let later = begin_attempt(&p, "a", "gdrive", "auto")?;
+        bind_attempt_root(&p, &later, "a", "a-two")?;
+        assert!(bind_attempt_root(&p, &later, "a", "a-one").is_err());
+        let overview = get_sync_overview(&p)?;
+        assert_eq!(overview["pendingOperations"], 1);
+        assert!(overview["lastSyncAt"].is_null());
+        let other = begin_attempt(&p, "b", "gdrive", "auto")?;
+        assert!(bind_attempt_root(&p, &other, "b", "a-one").is_err());
+        bind_attempt_root(&p, &other, "b", "b-one")?;
+        assert_eq!(list_attempts(&p)?.as_array().unwrap().len(), 1);
+        assert_eq!(list_history(&p)?["entries"], json!([]));
+        attempts::finalize_attempt(&p, &other, attempts::AttemptUpdate::success())?;
+        select_history_account(&p, "a")?;
+        clear_history(&p, &json!({}))?;
+        assert_eq!(list_attempts(&p)?.as_array().unwrap().len(), 1);
+        assert_eq!(list_attempts(&p)?[0]["attemptId"], later);
+        assert_eq!(attempts::recover_interrupted_attempts(&p)?, 1);
+        assert_eq!(attempts::recover_interrupted_attempts(&p)?, 0);
+        attempts::finalize_attempt(&p, &later, attempts::AttemptUpdate::success())?;
+        assert_eq!(list_attempts(&p)?[0]["outcome"], "interrupted");
+        select_history_account(&p, "b")?;
+        assert_eq!(list_attempts(&p)?[0]["attemptId"], other);
+        assert!(get_sync_overview(&p)?["latestFailure"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn overview_scopes_failures_counts_and_last_success() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        set(&p, "byos_history_destination", &json!("one"))?;
+        assert!(get_sync_overview(&p)?["latestAttempt"].is_null());
+        Journal::open(&p.db)?;
+        p.db.execute_batch(
+            "INSERT INTO journal_outbox VALUES('pending');
+            INSERT INTO journal_delivered VALUES('two','pending');",
+        )?;
+        let failed = attempts::record_start(&p, "one", "webdav", "manual")?;
+        let failure = classify_failure(&anyhow::anyhow!("journal gap"), "one", "webdav", "journal");
+        attempts::finalize_attempt(&p, &failed, attempts::AttemptUpdate::failure(&failure))?;
+        let success = attempts::record_start(&p, "one", "webdav", "manual")?;
+        attempts::finalize_attempt(&p, &success, attempts::AttemptUpdate::success())?;
+        let overview = get_sync_overview(&p)?;
+        assert_eq!(overview["pendingOperations"], 1);
+        assert_eq!(overview["latestAttempt"]["attemptId"], success);
+        assert_eq!(overview["latestFailure"]["attemptId"], failed);
+        assert_eq!(overview["latestFailure"]["code"], "journal_gap");
+        assert!(overview["lastSyncAt"].is_string());
+        set(&p, "byos_history_destination", &json!("two"))?;
+        assert_eq!(list_attempts(&p)?, json!([]));
+        let overview = get_sync_overview(&p)?;
+        assert_eq!(overview["pendingOperations"], 0);
+        assert!(overview["latestFailure"].is_null());
+        assert!(overview["lastSyncAt"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_terminal_history_preserves_active_and_other_destinations() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        set(&p, "byos_history_destination", &json!("one"))?;
+        for destination in ["one", "two"] {
+            let id = attempts::record_start(&p, destination, "webdav", "manual")?;
+            attempts::finalize_attempt(&p, &id, attempts::AttemptUpdate::success())?;
+        }
+        let running = attempts::record_start(&p, "one", "webdav", "auto")?;
+        clear_history(&p, &json!({"clearHistory":false, "clearAudit":true}))?;
+        assert_eq!(list_attempts(&p)?.as_array().unwrap().len(), 2);
+        clear_history(&p, &json!({}))?;
+        let entries = list_attempts(&p)?;
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["attemptId"], running);
+        assert_eq!(attempts::list_attempts(&p, Some("two"), 30)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failures_are_specific_and_never_echo_details() {
+        let mut messages = HashSet::new();
+        for (cause, code) in [
+            ("journal gap", "journal_gap"),
+            ("immutable segment", "journal_collision"),
+            ("operation too large", "operation_too_large"),
+            ("invalid portable typography", "typography_invalid"),
+            ("database is locked", "database_busy"),
+            ("no such table: journal_ops", "database_schema"),
+            ("invalid original manifest", "original_manifest_invalid"),
+            ("original digest mismatch", "original_integrity"),
+            ("multiple unmarked PowlShaw folders", "root_ambiguous"),
+            ("missing app folder", "root_missing"),
+            ("insufficient_scope", "scope_insufficient"),
+            ("auth expired", "auth_expired"),
+            ("refresh unavailable", "refresh_unavailable"),
+            ("storageQuotaExceeded", "quota_exceeded"),
+        ] {
+            let error = anyhow::anyhow!("{cause}").context("<REDACTED>");
+            let failure = classify_failure(&error, "<REDACTED>", "gdrive", "journal");
+            let summary = sanitize_error_summary(&error);
+            assert_eq!(failure["version"], 1);
+            assert_eq!(failure["code"], code);
+            assert_eq!(failure["message"], summary);
+            assert_ne!(summary, "同步失败");
+            assert!(messages.insert(summary));
+            assert!(!failure.to_string().contains("<REDACTED>"));
+        }
+        let error = anyhow::anyhow!("cloud HTTP 429 Too Many Requests").context("Retry-After: 20");
+        let failure = classify_failure(&error, "", "<REDACTED>", "<REDACTED>");
+        assert_eq!(failure["httpStatus"], 429);
+        assert_eq!(failure["retryAfterSeconds"], 20);
+        assert_eq!(failure["retryable"], true);
+        assert!(!failure.to_string().contains("<REDACTED>"));
+        assert!(http_status(&anyhow::anyhow!("chunk-4012")).is_none());
+        let malformed = serde_json::from_str::<V>("{").map_err(anyhow::Error::from);
+        let error = original_result(malformed).unwrap_err();
+        assert_eq!(
+            classify_failure(&error, "", "s3", "originals")["code"],
+            "original_manifest_invalid"
+        );
+        let error = anyhow::anyhow!("cloud HTTP 404");
+        assert_eq!(
+            classify_failure(&error, "", "onedrive", "root")["code"],
+            "root_missing"
+        );
+    }
+
+    #[test]
+    fn authorization_and_endpoint_reachability_are_independent() {
+        for (status, auth) in [(401, "expired"), (403, "forbidden"), (200, "authorized")] {
+            let segment = json!({"status":status});
+            assert!(endpoint_reachable(&segment));
+            assert_eq!(auth_state(&segment, false), auth);
+            assert_eq!(auth_state(&segment, true), "unconfigured");
+        }
+        for segment in [json!({"status":407}), json!({"status":null})] {
+            assert!(!endpoint_reachable(&segment));
+            assert_eq!(auth_state(&segment, false), "unknown");
+        }
+    }
+
+    #[test]
+    fn disposable_probe_removes_only_its_own_object() -> Result<()> {
+        let key = "vault/journals/a/1.ndjson";
+        let cloud = MemoryCloud::new([(key.into(), vec![1])]);
+        probe_journal(&cloud)?;
+        disposable_write(&cloud)?;
+        assert_eq!(cloud.list("vault/")?, [key]);
+        assert_eq!(cloud.get(key)?, [1]);
+        Ok(())
+    }
+
     #[test]
     fn history_is_newest_first_and_capped() -> Result<()> {
         let (_root, partition) = test_partition()?;
@@ -1643,6 +2785,31 @@ mod tests {
         assert!(!summary.contains("<URL>"));
         assert!(!summary.contains("<REDACTED>"));
         assert_eq!(sanitize_error_summary(&SyncCancelled.into()), "已取消同步");
+    }
+
+    #[test]
+    fn lost_probe_acknowledgement_cleans_up_only_a_matching_object() {
+        struct LostAck(MemoryCloud);
+        impl Cloud for LostAck {
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.0.list(prefix)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.0.get(key)
+            }
+            fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
+                assert!(key.starts_with("vault/diagnostics/"));
+                self.0.put_new(key, body)?;
+                anyhow::bail!("connection reset")
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.0.delete(key)
+            }
+        }
+        let cloud = LostAck(MemoryCloud::new([]));
+        let error = disposable_write(&cloud).unwrap_err();
+        assert_eq!(sanitize_error_summary(&error), "云盘连接已重置");
+        assert!(cloud.list("vault/").unwrap().is_empty());
     }
 
     struct MemoryCloud {
@@ -1693,6 +2860,11 @@ mod tests {
             (format!("vault/books/{known_hash}/0"), vec![1]),
             (format!("vault/books/{known_hash}/complete"), vec![]),
             (format!("vault/books/{orphan_hash}/0"), vec![2]),
+            (
+                format!("vault/assets/v1/dictionaries/{orphan_hash}/0"),
+                vec![3],
+            ),
+            (format!("vault/assets/v1/fonts/{orphan_hash}/0"), vec![4]),
         ]);
         let books = [LocalBookSummary {
             book_id: "book-a".into(),
@@ -1709,6 +2881,14 @@ mod tests {
 
         let result = prune_orphans(&partition, &cloud, &books, &control)?;
         assert_eq!(result["report"]["removedChunks"], 1);
+        assert_eq!(
+            cloud.get(&format!("vault/assets/v1/dictionaries/{orphan_hash}/0"))?,
+            [3]
+        );
+        assert_eq!(
+            cloud.get(&format!("vault/assets/v1/fonts/{orphan_hash}/0"))?,
+            [4]
+        );
         assert_eq!(result["audit"]["bookCount"], 1);
         assert!(
             cloud
@@ -1732,6 +2912,139 @@ mod tests {
         assert!(
             parse_batch_book_ids(&json!({"bookIds": ["book-a"], "action": "unknown"})).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_cancel_seals_failure_before_attempt_and_history() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (_dir, p) = test_partition()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut job, control) = begin_sync_with_emitter(|_| {});
+        job.terminal = Some(Box::new(move |value| {
+            let _ = tx.send(value);
+        }));
+        let id = job.id.clone();
+        let result = job.run(|| {
+            ps_sync_byos::with_active_control(&control, || -> Result<V> {
+                started()?;
+                let attempt = begin_attempt(&p, "acct", "gdrive", "manual")?;
+                assert_eq!(cancel_job(Some(&id))?["state"], "accepted");
+                let error = committing(false).unwrap_err();
+                assert!(error.is::<SyncCancelled>());
+                let (cancelled, error) = seal_terminal_failure(error);
+                assert!(cancelled);
+                assert!(error.is::<SyncCancelled>());
+                assert_eq!(cancel_job(Some(&id))?["state"], "already_finished");
+                let failure = classify_failure(&error, "dest", "gdrive", "sync");
+                let error = attempts::finalize_result::<()>(
+                    &p,
+                    &attempt,
+                    attempts::AttemptUpdate::failure(&failure),
+                    Err(error),
+                )
+                .unwrap_err();
+                append_history_for_account(
+                    &p,
+                    "acct",
+                    SyncHistoryEntry {
+                        id: attempt.clone(),
+                        started_at: now(),
+                        finished_at: now(),
+                        trigger: "manual".into(),
+                        outcome: "cancelled".into(),
+                        duration_ms: 0,
+                        uploaded_books: 0,
+                        downloaded_books: 0,
+                        bytes_transferred: 0,
+                        conflicts_count: 0,
+                        omitted_count: 0,
+                        error_summary: Some(sanitize_error_summary(&error)),
+                    },
+                )?;
+                Err(error)
+            })
+        });
+        assert!(result.unwrap_err().is::<SyncCancelled>());
+        assert_eq!(
+            attempts::list_attempts(&p, Some("acct"), 1)?[0]["outcome"],
+            "cancelled"
+        );
+        assert_eq!(list_history(&p)?["entries"][0]["outcome"], "cancelled");
+        assert_eq!(rx.try_recv()?["phase"], "cancelled");
+        Ok(())
+    }
+
+    #[test]
+    fn commit_edge_precedes_success_write_and_rejects_late_cancel() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (_dir, p) = test_partition()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut job, control) = begin_sync_with_emitter(|_| {});
+        job.terminal = Some(Box::new(move |value| {
+            let _ = tx.send(value);
+        }));
+        let id = job.id.clone();
+        let result = job.run(|| {
+            ps_sync_byos::with_active_control(&control, || -> Result<V> {
+                started()?;
+                let attempt = begin_attempt(&p, "acct", "gdrive", "manual")?;
+                committing(false)?;
+                assert_eq!(cancel_job(Some(&id))?["state"], "committing");
+                attempts::finalize_result::<()>(
+                    &p,
+                    &attempt,
+                    attempts::AttemptUpdate::success(),
+                    Ok(()),
+                )?;
+                append_history_for_account(
+                    &p,
+                    "acct",
+                    SyncHistoryEntry {
+                        id: attempt.clone(),
+                        started_at: now(),
+                        finished_at: now(),
+                        trigger: "manual".into(),
+                        outcome: "success".into(),
+                        duration_ms: 0,
+                        uploaded_books: 0,
+                        downloaded_books: 0,
+                        bytes_transferred: 0,
+                        conflicts_count: 0,
+                        omitted_count: 0,
+                        error_summary: None,
+                    },
+                )?;
+                Ok(json!({}))
+            })
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            attempts::list_attempts(&p, Some("acct"), 1)?[0]["outcome"],
+            "success"
+        );
+        assert_eq!(list_history(&p)?["entries"][0]["outcome"], "success");
+        assert_eq!(rx.try_recv()?["phase"], "completed");
+        assert_eq!(cancel_job(Some(&id))?["state"], "already_finished");
+        Ok(())
+    }
+
+    #[test]
+    fn seal_terminal_failure_preserves_app_lock_over_accepted_cancel() -> Result<()> {
+        let _lock = recover_lock(&SYNC_TEST_LOCK);
+        let (job, control) = begin_sync_with_emitter(|_| {});
+        let id = job.id.clone();
+        let result = job.run(|| {
+            ps_sync_byos::with_active_control(&control, || -> Result<V> {
+                started()?;
+                assert_eq!(cancel_job(Some(&id))?["state"], "accepted");
+                let (cancelled, error) = seal_terminal_failure(crate::privacy::Locked.into());
+                assert!(!cancelled && error.is::<crate::privacy::Locked>());
+                assert_eq!(cancel_job(Some(&id))?["state"], "already_finished");
+                Err(error)
+            })
+        });
+        assert!(result.unwrap_err().is::<crate::privacy::Locked>());
         Ok(())
     }
 }

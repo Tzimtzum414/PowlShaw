@@ -24,7 +24,111 @@ impl Deletion {
     }
 }
 
+// Even an inconsistent listing must never turn a book cleanup into an
+// arbitrary object delete. Keep provider-specific prune guards intact.
+pub(super) struct BookCloud<'a, C>(pub(super) &'a C);
+
+fn book_path(path: &str) -> bool {
+    ps_sync_byos::safe_cloud_path(path)
+        && !path.contains("//")
+        && (path.starts_with("vault/books/") || path.starts_with("vault/book-deletions/"))
+}
+
+impl<C: Cloud> Cloud for BookCloud<'_, C> {
+    fn needs_prune_guard(&self) -> bool {
+        self.0.needs_prune_guard()
+    }
+
+    fn has_new_barrier(&self, hash: &str) -> Result<bool> {
+        ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid original digest"
+        );
+        self.0.has_new_barrier(hash)
+    }
+
+    fn collection(&self, path: &str) -> Result<()> {
+        ensure!(book_path(path), "invalid book collection");
+        self.0.collection(path)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        // Storage audits count journal segments but never mutate them.
+        ensure!(
+            book_path(prefix)
+                || (prefix.starts_with("vault/journals/") && ps_sync_byos::safe_cloud_path(prefix)),
+            "invalid audit prefix"
+        );
+        let mut keys = self.0.list(prefix)?;
+        keys.retain(|key| {
+            key.starts_with(prefix) && ps_sync_byos::safe_cloud_path(key) && !key.contains("//")
+        });
+        Ok(keys)
+    }
+
+    fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
+        ensure!(
+            book_path(key) && key.starts_with("vault/book-deletions/"),
+            "invalid deletion barrier"
+        );
+        self.0.put_new(key, body)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        ensure!(book_path(key), "invalid book object");
+        self.0.get(key)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        ensure!(book_path(key), "invalid book deletion");
+        self.0.delete(key)
+    }
+}
+
 type Records = BTreeMap<String, Deletion>;
+
+fn warning_key(destination: &str, hash: &str) -> String {
+    format!("byos_delete_warning:{destination}:{hash}")
+}
+
+fn clear_warning(p: &ps_db::Partition, destination: &str, hash: &str) -> Result<()> {
+    p.db.execute(
+        "DELETE FROM client_settings WHERE key=?",
+        [warning_key(destination, hash)],
+    )?;
+    Ok(())
+}
+
+fn record_warning(
+    p: &ps_db::Partition,
+    destination: &str,
+    hash: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let failure = super::management::classify_failure(error, destination, "unknown", "deletion");
+    // Store no object name, reservation, or raw transport error in the value.
+    set(p, &warning_key(destination, hash), &failure)?;
+    super::management::mark_deletion_partial();
+    Ok(())
+}
+
+pub(super) fn pending_summary(p: &ps_db::Partition, destination: &str) -> Result<(usize, Vec<V>)> {
+    let mut count = 0;
+    let mut warnings = Vec::new();
+    for (hash, record) in load(p, destination)? {
+        if record.pending() {
+            count += 1;
+            if matches!(record, Deletion::Pending { .. }) && warnings.len() < super::attempts::LIMIT
+            {
+                let warning = get(p, &warning_key(destination, &hash), V::Null)?;
+                if warning.is_object() {
+                    warnings.push(warning);
+                }
+            }
+        }
+    }
+    Ok((count, warnings))
+}
 
 fn key(destination: &str, hash: &str) -> String {
     format!("byos_delete:{destination}:{hash}")
@@ -33,8 +137,8 @@ fn key(destination: &str, hash: &str) -> String {
 pub(super) fn load(p: &ps_db::Partition, destination: &str) -> Result<Records> {
     let prefix = key(destination, "");
     let mut stmt =
-        p.db.prepare("SELECT key,value FROM client_settings WHERE key GLOB ?")?;
-    let mut rows = stmt.query([format!("{prefix}*")])?;
+        p.db.prepare("SELECT key,value FROM client_settings WHERE substr(key,1,length(?1))=?1")?;
+    let mut rows = stmt.query([&prefix])?;
     let mut records = Records::new();
     while let Some(row) = rows.next()? {
         let name: String = row.get(0)?;
@@ -49,8 +153,8 @@ pub(super) fn load(p: &ps_db::Partition, destination: &str) -> Result<Records> {
 
 pub(super) fn forget(p: &ps_db::Partition, destination: &str, hash: &str) -> Result<()> {
     p.db.execute(
-        "DELETE FROM client_settings WHERE key=?",
-        [key(destination, hash)],
+        "DELETE FROM client_settings WHERE key IN (?1,?2)",
+        [key(destination, hash), warning_key(destination, hash)],
     )?;
     Ok(())
 }
@@ -58,9 +162,10 @@ pub(super) fn forget(p: &ps_db::Partition, destination: &str, hash: &str) -> Res
 fn confirm(p: &ps_db::Partition, destination: &str, hash: &str, deleted: &Deletion) -> Result<()> {
     let tx = p.db.unchecked_transaction()?;
     set(p, &key(destination, hash), &json!(deleted))?;
+    clear_warning(p, destination, hash)?;
     tx.execute(
-        "DELETE FROM client_settings WHERE key GLOB ?",
-        [format!("uploaded:{destination}:*:{hash}")],
+        "DELETE FROM client_settings WHERE substr(key,1,length(?1))=?1 AND substr(key,-length(?2))=?2",
+        [format!("uploaded:{destination}:"), format!(":{hash}")],
     )?;
     tx.commit()?;
     Ok(())
@@ -74,6 +179,7 @@ fn finish(
     token: &str,
     published: bool,
 ) -> Result<()> {
+    let remote = &BookCloud(remote);
     let control = crate::sync::management::active_control();
     let cancelled = || control.as_ref().is_some_and(SyncControl::is_cancelled);
     if cancelled() {
@@ -143,6 +249,7 @@ pub(super) fn begin(
     };
     let tx = p.db.unchecked_transaction()?;
     set(p, ORIGINALS_DESTINATION, &json!(destination))?;
+    clear_warning(p, destination, hash)?;
     set(
         p,
         &key(destination, hash),
@@ -162,7 +269,7 @@ pub(super) fn reconcile(
     destination: &str,
 ) -> Result<Records> {
     let cancelled = || crate::sync::management::active_control().is_some_and(|c| c.is_cancelled());
-    for (_, record) in load(p, destination)? {
+    for (hash, record) in load(p, destination)? {
         if cancelled() {
             return load(p, destination);
         }
@@ -172,10 +279,22 @@ pub(super) fn reconcile(
             published,
         } = record
         {
-            match finish(p, remote, destination, &identity, &token, published) {
-                Ok(()) => {}
-                Err(error) if error.is::<ps_sync_byos::SyncCancelled>() => return Err(error),
-                Err(_) => {}
+            // A corrupted key/identity pair must not delete a different book.
+            let result = match book_identity(&identity) {
+                Some((actual, _)) if actual == hash.as_str() => {
+                    finish(p, remote, destination, &identity, &token, published)
+                }
+                _ => Err(anyhow::anyhow!("invalid original identity")),
+            };
+            if let Err(error) = result {
+                if error.is::<ps_sync_byos::SyncCancelled>() {
+                    return Err(error);
+                }
+                // finish may already have persisted published=true. Never
+                // overwrite that state with our pre-request copy on failure.
+                if record_warning(p, destination, &hash, &error).is_err() {
+                    return Err(error);
+                }
             }
         }
     }
@@ -183,10 +302,13 @@ pub(super) fn reconcile(
     if cancelled() {
         return Ok(local);
     }
+    let remote = &BookCloud(remote);
     let cloud = book_deletions(remote)?;
     // A missing tombstone alone could also mean the folder was wiped.
     // Require a completed re-upload before releasing a local exclusion.
-    if local.keys().any(|hash| !cloud.contains_key(hash)) {
+    if local.iter().any(|(hash, state)| {
+        matches!(state, Deletion::Deleted(_) | Deletion::PeerPending) && !cloud.contains_key(hash)
+    }) {
         for book in originals(p)? {
             if cancelled() {
                 return load(p, destination);
@@ -328,4 +450,113 @@ pub(super) fn apply_policy(p: &ps_db::Partition, policy: &mut SyncPolicy, input:
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct TestCloud {
+        keys: Mutex<Vec<String>>,
+        unavailable: AtomicBool,
+    }
+
+    impl Cloud for TestCloud {
+        fn list(&self, _: &str) -> Result<Vec<String>> {
+            // Deliberately overbroad. The cleanup boundary must filter results.
+            Ok(self.keys.lock().unwrap().clone())
+        }
+
+        fn get(&self, _: &str) -> Result<Vec<u8>> {
+            Err(ps_sync_byos::CloudObjectMissing.into())
+        }
+
+        fn put_new(&self, name: &str, _: &[u8]) -> Result<()> {
+            self.keys.lock().unwrap().push(name.into());
+            Ok(())
+        }
+
+        fn delete(&self, name: &str) -> Result<()> {
+            if self.unavailable.load(Ordering::Relaxed) {
+                anyhow::bail!("cloud HTTP 503");
+            }
+            self.keys.lock().unwrap().retain(|key| key != name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_sweep_preserves_published_intent_until_successful_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(&root.path().join("partition"), "device")?;
+        p.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS client_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT",
+        )?;
+        let cloud = TestCloud::default();
+        let hash = "a".repeat(64);
+        let destination = "test";
+        let marker = key(destination, &hash);
+        let pending = Deletion::Pending {
+            identity: format!("sha256:{hash}:1"),
+            token: Uuid::new_v4().simple().to_string(),
+            published: false,
+        };
+        set(&p, &marker, &json!(pending))?;
+        let uploaded = format!("uploaded:{destination}:book:{hash}");
+        set(&p, &uploaded, &json!(true))?;
+        let asset = format!("vault/assets/v1/fonts/{hash}/0");
+        cloud.put_new(&asset, &[])?;
+        cloud.unavailable.store(true, Ordering::Relaxed);
+        let retry = || {
+            ps_sync_byos::with_active_control(&SyncControl::default(), || {
+                reconcile(&p, &cloud, destination)
+            })
+        };
+        let records = retry()?;
+        assert!(matches!(
+            records[&hash],
+            Deletion::Pending {
+                published: true,
+                ..
+            }
+        ));
+        assert_eq!(get(&p, &uploaded, V::Null)?, true);
+        let (count, warnings) = pending_summary(&p, destination)?;
+        assert_eq!(count, 1);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["code"], "service_unavailable");
+        assert_eq!(warnings[0]["httpStatus"], 503);
+        assert_eq!(warnings[0]["retryable"], true);
+        assert!(!warnings[0].to_string().contains(&hash));
+        assert_eq!(pending_summary(&p, "other")?, (0, Vec::new()));
+
+        cloud.unavailable.store(false, Ordering::Relaxed);
+        assert!(matches!(retry()?[&hash], Deletion::Deleted(_)));
+        assert!(get(&p, &uploaded, V::Null)?.is_null());
+        assert!(get(&p, &warning_key(destination, &hash), V::Null)?.is_null());
+        assert!(cloud.keys.lock().unwrap().contains(&asset));
+        Ok(())
+    }
+
+    #[test]
+    fn book_boundary_rejects_assets_traversal_and_journal_mutations() -> Result<()> {
+        let cloud = TestCloud::default();
+        let guarded = BookCloud(&cloud);
+        for key in [
+            "vault/assets/v1/dictionaries/a",
+            "vault/assets/v1/fonts/b",
+            "vault/books/a/../../assets/v1/fonts/b",
+            "vault/book-deletions/../assets/v1/dictionaries/a",
+            "vault/journals/a/1.ndjson",
+        ] {
+            assert!(guarded.delete(key).is_err());
+            assert!(guarded.put_new(key, &[]).is_err());
+            assert!(guarded.collection(key).is_err());
+        }
+        assert!(cloud.keys.lock().unwrap().is_empty());
+        Ok(())
+    }
 }

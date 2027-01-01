@@ -230,6 +230,59 @@ describe("v0.2.9 refactored 4-style horizontal excerpt cards & kinsoku wrapper",
     }
   });
 
+  it("uses P5 column choices and persists layout changes for Web preview and export", () => {
+    const dialog = readRepoFile("apps/web/src/components/reading/ExcerptShareDialog.tsx");
+    const copy = readRepoFile("apps/web/src/config/site-copy.ts");
+    const layout = dialog.slice(dialog.indexOf("<details"), dialog.indexOf("</details>"));
+    const group = layout.match(
+      /<div\b[^>]*aria-label=\{p5\.shareCardColumnsLabel\}[\s\S]*?<\/div>/,
+    )?.[0];
+    expect(group).toContain('role="group"');
+    expect(group).toMatch(/className=\{toggle\b/);
+    expect(dialog).toMatch(/const toggle\s*=\s*"[^"]*min-h-\[44px\] min-w-\[44px\]/);
+    expect(group).toContain("disabled={exporting}");
+    expect(group).toContain("aria-pressed={options.columns === value}");
+    expect(group).toMatch(/change\("columns",\s*value\)/);
+    expect(group).toContain("columnLabels[value]");
+    for (const [mode, suffix, label] of [
+      ["auto", "Auto", "自动"],
+      ["single", "Single", "单栏"],
+      ["double", "Double", "双栏"],
+    ] as const) {
+      expect(group).toContain('"' + mode + '"');
+      expect(dialog).toContain(mode + ": p5.shareCardColumns" + suffix);
+      expect(copy).toContain("shareCardColumns" + suffix + ': "' + label + '"');
+    }
+    expect(copy).toContain('shareCardColumnsLabel: "列数"');
+    expect(dialog).toContain("readExcerptPreferences(localStorage.getItem(excerptPreferenceKey))");
+    expect(dialog).toContain("localStorage.setItem(excerptPreferenceKey, JSON.stringify(options))");
+    const payload = dialog.slice(
+      dialog.indexOf("const payload:"),
+      dialog.indexOf("const renderKey"),
+    );
+    expect(payload).toMatch(/columns:\s*options\.columns\b/);
+    expect(payload).toMatch(/},\s*\[[^\]]*\boptions\b/);
+    expect(dialog).toMatch(/renderKey\s*=\s*JSON\.stringify\(payload\)/);
+    expect(dialog).toMatch(/drawExcerptCardSync\(canvas,\s*payload\)/);
+    expect(dialog).toContain("exportExcerptCardPngBlob(payload)");
+    const exporter = readRepoFile("apps/web/src/lib/ui/excerpt-card-export.ts");
+    expect(exporter).toMatch(
+      /drawExcerptCardE1\(\s*canvas,\s*\{[^}]*columns:\s*input\.columns\s*\?\?\s*"auto"/,
+    );
+  });
+
+  it("ignores late clipboard feedback after the excerpt layout changes", () => {
+    const dialog = readRepoFile("apps/web/src/components/reading/ExcerptShareDialog.tsx");
+    const copy = dialog.slice(
+      dialog.indexOf("const handleCopyImage"),
+      dialog.indexOf("const showMobileLongPressHint"),
+    );
+    expect(copy).toMatch(/const copySeq = renderSeqRef\.current;[\s\S]*const finishCopy/);
+    expect(copy).toMatch(
+      /const finishCopy = [^=]*=>\s*\{\s*if \(copySeq !== renderSeqRef\.current\) return;/,
+    );
+  });
+
   it("removes vertical style and wires celadon, followReadingFont, firstLineIndent, and mobile offline fonts", () => {
     const exporter = readRepoFile("apps/web/src/lib/ui/excerpt-card-export.ts");
     const dialog = readRepoFile("apps/web/src/components/reading/ExcerptShareDialog.tsx");

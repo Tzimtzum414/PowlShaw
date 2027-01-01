@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { EmptyPlate } from "@/components/primitives";
 import { getClientPort } from "@/ports/client-port";
 import type { BookImageItem, ReaderChapter } from "@/ports/types";
+import { galleryBlockResource, localGalleryResource } from "./rich-text";
 
 export interface BookImageGalleryProps {
   readonly bookId: string;
@@ -10,7 +11,55 @@ export interface BookImageGalleryProps {
   readonly onPreviewImage?: (src: string, alt: string) => void;
 }
 
-export function BookImageGallery({
+function isGalleryKind(kind: unknown) {
+  return kind === "illustration" || kind === "fixed-page";
+}
+
+// The gallery owns a separate native window. Its manifest maps each row ID
+// to that exact key, independently of chapter image occurrences.
+function galleryResource(url: string, id: string) {
+  const native = /^(?:http:\/\/psreader\.localhost|psreader:\/\/localhost)\/v3\/[A-Za-z0-9_-]+\/(gallery_[0-9]+)$/.exec(url);
+  return native ? native[1] === id : localGalleryResource(url);
+}
+
+function isGalleryBlock(paragraph: ReaderChapter["paragraphs"][number]) {
+  return !paragraph.hasHeimu && isGalleryKind(paragraph.imageKind) && !!paragraph.imageUrl?.trim();
+}
+
+function galleryItems(items: readonly BookImageItem[], chapters: readonly ReaderChapter[]) {
+  // Older native rows carry a locator but no kind. Only a loaded block can
+  // verify those rows. Never infer an illustration from a URL or its size.
+  const loaded = new Map<number, Set<number>>();
+  const directory = new Map(chapters.map((chapter) => [chapter.index, chapter]));
+  for (const chapter of chapters) {
+    if (chapter.deferred || chapter.windowInvalidated?.aborted) continue;
+    const blocks = new Set<number>();
+    for (const paragraph of chapter.paragraphs) {
+      if (isGalleryBlock(paragraph)) blocks.add(paragraph.index);
+    }
+    loaded.set(chapter.index, blocks);
+  }
+  return items.filter((item) => {
+    if (typeof item.url !== "string" || !galleryResource(item.url, item.id)) return false;
+    const imageKind = "imageKind" in item ? item.imageKind : undefined;
+    const kind = "kind" in item ? item.kind : undefined;
+    if (imageKind !== undefined && !isGalleryKind(imageKind)) return false;
+    if (kind !== undefined && !isGalleryKind(kind)) return false;
+    const chapter = directory.get(item.chapterIndex);
+    if (!chapter || chapter.key !== item.chapterKey || chapter.windowInvalidated?.aborted) return false;
+    if ("hasHeimu" in item && item.hasHeimu) return false;
+    const blocks = loaded.get(item.chapterIndex);
+    return blocks ? blocks.has(item.paragraphIndex) : isGalleryKind(imageKind ?? kind);
+  });
+}
+
+export function BookImageGallery(props: BookImageGalleryProps) {
+  // Remount before paint so a late list, save, or image event can only update
+  // the previous book's state, including when the user reopens it later.
+  return <GallerySession key={props.bookId} {...props} />;
+}
+
+function GallerySession({
   bookId,
   chapters,
   onJumpToImage,
@@ -26,6 +75,15 @@ export function BookImageGallery({
   const [broken, setBroken] = useState<ReadonlySet<string>>(new Set());
   const [loading, setLoading] = useState(hasNativeGallery);
   const [visibleCount, setVisibleCount] = useState(30);
+  const [revision, setRevision] = useState(0);
+  useLayoutEffect(() => {
+    const invalidate = () => setRevision((value) => value + 1);
+    const signals = new Set(chapters.map((chapter) => chapter.windowInvalidated));
+    for (const signal of signals) signal?.addEventListener("abort", invalidate);
+    return () => {
+      for (const signal of signals) signal?.removeEventListener("abort", invalidate);
+    };
+  }, [chapters]);
 
   useEffect(() => {
     setVisibleCount(30);
@@ -55,15 +113,18 @@ export function BookImageGallery({
     };
   }, [bookId, port, retry]);
 
-  const shouldScanFallback = !nativeImages?.length;
+  const nativeGallery = useMemo(
+    () => (nativeImages?.length ? galleryItems(nativeImages, chapters) : []),
+    [nativeImages, chapters, revision],
+  );
+  const shouldScanFallback = !nativeGallery.length;
   const fallbackImages = useMemo<BookImageItem[]>(() => {
     if (!shouldScanFallback) return [];
     const out: BookImageItem[] = [];
     for (const ch of chapters) {
-      if (ch.deferred) continue;
+      if (ch.deferred || ch.windowInvalidated?.aborted) continue;
       for (const para of ch.paragraphs) {
-        if (!para.imageUrl) continue;
-        if (para.imageKind === "glyph" || para.imageKind === "note-icon") continue;
+        if (!para.imageUrl || !galleryBlockResource(ch, para)) continue;
         out.push({
           id: `${ch.key}-${para.index}`,
           chapterIndex: ch.index,
@@ -79,9 +140,9 @@ export function BookImageGallery({
       }
     }
     return out;
-  }, [chapters, shouldScanFallback]);
+  }, [chapters, shouldScanFallback, revision]);
 
-  const images = nativeImages && nativeImages.length > 0 ? nativeImages : fallbackImages;
+  const images = shouldScanFallback ? fallbackImages : nativeGallery;
   const visibleImages = useMemo(() => images.slice(0, visibleCount), [images, visibleCount]);
 
   if (loading && images.length === 0) {
@@ -119,12 +180,19 @@ export function BookImageGallery({
           >
             <button
               type="button"
-              className="flex aspect-[4/3] w-full cursor-pointer items-center justify-center overflow-hidden border-0 bg-[var(--bg-whisper)] p-1"
-              onClick={() =>
-                onPreviewImage
-                  ? onPreviewImage(item.url, item.alt || item.chapterTitle)
-                  : onJumpToImage(item.chapterIndex, item.paragraphIndex)
-              }
+              className="flex aspect-[4/3] min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center overflow-hidden border-0 bg-[var(--bg-whisper)] p-1"
+              disabled={!onPreviewImage || broken.has(item.url)}
+              onClick={(event) => {
+                event.stopPropagation();
+                const owner = chapters.find((chapter) =>
+                  chapter.index === item.chapterIndex && chapter.key === item.chapterKey);
+                if (!owner || owner.windowInvalidated?.aborted) return;
+                if (shouldScanFallback && !owner.paragraphs.some((paragraph) =>
+                  paragraph.index === item.paragraphIndex && paragraph.imageUrl === item.url &&
+                  galleryBlockResource(owner, paragraph),
+                )) return;
+                onPreviewImage?.(item.url, item.alt || item.chapterTitle);
+              }}
             >
               {broken.has(item.url) ? (
                 "插图不可用"
@@ -132,6 +200,7 @@ export function BookImageGallery({
                 <img
                   onError={() => setBroken((prev) => new Set(prev).add(item.url))}
                   src={item.url}
+                  referrerPolicy="no-referrer"
                   alt={item.alt || item.chapterTitle}
                   loading="lazy"
                   decoding="async"
@@ -147,7 +216,7 @@ export function BookImageGallery({
             >
               前往 {item.chapterTitle || `第 ${item.chapterIndex + 1} 章`}
             </button>
-            {!!nativeImages?.length && port.saveReaderImage && (
+            {!!nativeGallery.length && port.saveReaderImage && (
               <button
                 className="ps-choice min-h-[44px]"
                 type="button"

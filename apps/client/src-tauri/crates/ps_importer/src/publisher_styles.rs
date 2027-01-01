@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     archive::{Entries, decode_markup, read},
-    publisher_fonts::Fonts,
+    images::DisplayHint,
+    publisher_fonts::{self, Fonts},
 };
 use cssparser::{Delimiter, ParseError, Parser, ParserInput, Token};
 use roxmltree::Node;
@@ -12,7 +13,89 @@ use std::collections::HashMap;
 use zip::ZipArchive;
 
 mod boxes;
-type Fields = HashMap<String, String>;
+// Side names can alias one another only after the element's writing mode
+// and direction are known. Retain winning declaration order across rules,
+// shorthand expansion and inline overrides, while keeping scalar lookups cheap.
+#[derive(Clone, Default)]
+struct Fields {
+    values: HashMap<String, String>,
+    sides: Vec<String>,
+}
+
+impl std::ops::Deref for Fields {
+    type Target = HashMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl Fields {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&mut self, key: String, value: String) {
+        if key.starts_with("margin-") || key.starts_with("padding-") || key.starts_with("border-") {
+            self.sides.retain(|k| k != &key);
+            self.sides.push(key.clone());
+        }
+        self.values.insert(key, value);
+    }
+
+    fn merge_order(&mut self, other: &Fields) {
+        if !other.sides.is_empty() {
+            self.sides.retain(|k| !other.contains_key(k));
+            self.sides.extend(other.sides.iter().cloned());
+        }
+    }
+
+    fn extend(&mut self, other: Fields) {
+        self.merge_order(&other);
+        self.values.extend(other.values);
+    }
+
+    fn cascade(&mut self, other: &Fields) {
+        self.merge_order(other);
+        self.values
+            .extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    // boxes::apply resolves logical sides. Discard a logical declaration
+    // only when a later physical declaration targets that very same side.
+    fn prune_overridden_sides(&mut self, style: &V) {
+        if self.sides.len() < 2 {
+            return;
+        }
+        let mut physical = if style["writingMode"] == "vertical-rl" {
+            ["right", "bottom", "left", "top"]
+        } else {
+            ["top", "right", "bottom", "left"]
+        };
+        let rtl = match self.get("direction").map(String::as_str) {
+            Some("rtl") => true,
+            Some("ltr") => false,
+            _ => style["_direction"] == "rtl",
+        };
+        if rtl {
+            physical.swap(1, 3);
+        }
+        for (i, name) in self.sides.iter().enumerate() {
+            for (logical, side) in ["block-start", "inline-end", "block-end", "inline-start"]
+                .into_iter()
+                .zip(physical)
+            {
+                if name.contains(logical) {
+                    let alias = name.replace(logical, side);
+                    if self.sides[i + 1..].contains(&alias) {
+                        self.values.remove(name);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
 #[derive(Default)]
 struct Compound {
     tag: String,
@@ -197,68 +280,126 @@ fn declarations(p: &mut Parser, face: bool) -> Fields {
         let _: Result<(), ParseError<'_, ()>> = p.parse_until_after(Delimiter::Semicolon, |v| {
             let name = v.expect_ident_cloned()?.to_ascii_lowercase();
             v.expect_colon()?;
-            if !matches!(
-                name.as_str(),
-                "font-family"
-                    | "font-style"
-                    | "font-weight"
-                    | "font-size"
-                    | "line-height"
-                    | "text-align"
-                    | "text-indent"
-                    | "letter-spacing"
-                    | "white-space"
-                    | "ruby-position"
-                    | "writing-mode"
-                    | "-epub-writing-mode"
-                    | "-webkit-writing-mode"
-                    | "text-emphasis-style"
-                    | "text-emphasis"
-                    | "-webkit-text-emphasis"
-                    | "margin"
-                    | "word-spacing"
-                    | "text-decoration"
-                    | "vertical-align"
-                    | "text-orientation"
-                    | "list-style-type"
-                    | "break-before"
-                    | "break-after"
-                    | "break-inside"
-                    | "page-break-before"
-                    | "page-break-after"
-                    | "page-break-inside"
-                    | "padding"
-                    | "padding-top"
-                    | "padding-bottom"
-                    | "padding-left"
-                    | "padding-right"
-                    | "margin-left"
-                    | "margin-right"
-                    | "border"
-                    | "border-top"
-                    | "border-left"
-                    | "border-bottom"
-                    | "border-right"
-                    | "border-radius"
-                    | "border-style"
-                    | "border-width"
-                    | "border-left-width"
-                    | "border-right-width"
-                    | "border-top-width"
-                    | "border-bottom-width"
-                    | "border-left-style"
-                    | "border-right-style"
-                    | "border-top-style"
-                    | "border-bottom-style"
-                    | "margin-top"
-                    | "margin-bottom"
-                    | "position"
-                    | "top"
-                    | "left"
-                    | "width"
-                    | "height"
-                    | "src"
-            ) {
+            let name = match name.as_str() {
+                "font-variant" => "font-variant-caps".into(),
+                "background" => "background-color".into(),
+                "drop-cap-lines" | "-webkit-initial-letter" => "initial-letter".into(),
+                "text-decoration-line" => "text-decoration".into(),
+                "-webkit-writing-mode" | "-epub-writing-mode" => "writing-mode".into(),
+                "-webkit-margin-start" => "margin-inline-start".into(),
+                "-webkit-margin-end" => "margin-inline-end".into(),
+                _ => name,
+            };
+            // Keep punctuation only where the dedicated descriptor and palette
+            // validators need it. Never send these strings to the renderer.
+            if matches!(name.as_str(), "background-color" | "color")
+                || face && matches!(name.as_str(), "font-stretch" | "unicode-range")
+            {
+                let start = v.position();
+                while v.next().is_ok() {}
+                let raw = v.slice_from(start).trim();
+                if !raw.is_empty()
+                    && raw.len() <= 1024
+                    && raw.is_ascii()
+                    && !raw.contains(['!', ';', '{', '}', '\\'])
+                {
+                    fields.insert(name, raw.to_ascii_lowercase());
+                }
+                return Ok(());
+            }
+            let logical = name
+                .strip_prefix("margin-")
+                .or_else(|| name.strip_prefix("padding-"))
+                .or_else(|| name.strip_prefix("border-"))
+                .is_some_and(|suffix| {
+                    let side = if name.starts_with("border-") {
+                        suffix
+                            .strip_suffix("-width")
+                            .or_else(|| suffix.strip_suffix("-style"))
+                            .unwrap_or(suffix)
+                    } else {
+                        suffix
+                    };
+                    matches!(
+                        side,
+                        "inline"
+                            | "block"
+                            | "inline-start"
+                            | "inline-end"
+                            | "block-start"
+                            | "block-end"
+                    )
+                });
+            if name == "src" && !face
+                || !logical
+                    && !matches!(
+                        name.as_str(),
+                        "font-family"
+                            | "font-variant-caps"
+                            | "initial-letter"
+                            | "drop-cap-chars"
+                            | "direction"
+                            | "display"
+                            | "max-width"
+                            | "max-height"
+                            | "font-style"
+                            | "font-weight"
+                            | "font-size"
+                            | "line-height"
+                            | "text-align"
+                            | "text-indent"
+                            | "letter-spacing"
+                            | "white-space"
+                            | "ruby-position"
+                            | "writing-mode"
+                            | "text-emphasis-style"
+                            | "text-emphasis"
+                            | "-webkit-text-emphasis"
+                            | "margin"
+                            | "word-spacing"
+                            | "text-decoration"
+                            | "vertical-align"
+                            | "text-orientation"
+                            | "list-style-type"
+                            | "break-before"
+                            | "break-after"
+                            | "break-inside"
+                            | "page-break-before"
+                            | "page-break-after"
+                            | "page-break-inside"
+                            | "padding"
+                            | "padding-top"
+                            | "padding-bottom"
+                            | "padding-left"
+                            | "padding-right"
+                            | "margin-left"
+                            | "margin-right"
+                            | "border"
+                            | "border-top"
+                            | "border-left"
+                            | "border-bottom"
+                            | "border-right"
+                            | "border-radius"
+                            | "border-style"
+                            | "border-width"
+                            | "border-left-width"
+                            | "border-right-width"
+                            | "border-top-width"
+                            | "border-bottom-width"
+                            | "border-left-style"
+                            | "border-right-style"
+                            | "border-top-style"
+                            | "border-bottom-style"
+                            | "margin-top"
+                            | "margin-bottom"
+                            | "position"
+                            | "top"
+                            | "left"
+                            | "width"
+                            | "height"
+                            | "src"
+                    )
+            {
                 return Err(v.new_custom_error(()));
             }
             if name == "src" && face {
@@ -304,7 +445,10 @@ fn declarations(p: &mut Parser, face: bool) -> Fields {
             let mut value = String::new();
             while let Ok(t) = v.next() {
                 let part = match t {
-                    Token::Ident(s) | Token::QuotedString(s) => s.to_ascii_lowercase().to_string(),
+                    Token::Ident(s) => s.to_ascii_lowercase().to_string(),
+                    Token::QuotedString(s) if name == "font-family" => {
+                        s.to_ascii_lowercase().to_string()
+                    }
                     Token::Comma if name == "font-family" => ",".into(),
                     Token::Number { value, .. } => value.to_string(),
                     Token::Percentage { unit_value, .. } => {
@@ -343,6 +487,8 @@ fn declarations(p: &mut Parser, face: bool) -> Fields {
 pub(super) struct Sheet {
     rules: Vec<(Selector, std::rc::Rc<Fields>)>,
     faces: HashMap<String, Vec<(u64, bool, String)>>,
+    // The standalone loader shares the manifest's validated descriptor format.
+    descriptors: std::collections::BTreeMap<String, V>,
     work: usize,
     face_count: usize,
 }
@@ -371,31 +517,62 @@ impl Sheet {
             else {
                 continue;
             };
-            if face && self.face_count < 128 {
-                if let (Some(family), Some(src)) = (fields.get("font-family"), fields.get("src"))
-                    && let Some(id) = src.lines().find_map(&mut resolve)
-                {
-                    self.face_count += 1;
-                    self.faces
-                        .entry(family.trim().to_lowercase())
-                        .or_default()
-                        .push((
-                            weight(fields.get("font-weight").map(String::as_str)).unwrap_or(400),
-                            fields.get("font-style").is_some_and(|v| v == "italic"),
-                            id,
-                        ));
+            if face {
+                if self.face_count >= publisher_fonts::MAX_FONTS {
+                    continue;
                 }
-            } else {
+                let (Some(family), Some(src)) = (fields.get("font-family"), fields.get("src"))
+                else {
+                    continue;
+                };
+                let Some(id) = src.lines().find_map(&mut resolve) else {
+                    continue;
+                };
+                let descriptor = publisher_fonts::descriptors(&fields);
+                let (lo, _) = face_range(&descriptor, 400);
+                let italic = matches!(descriptor["style"].as_str(), Some("italic" | "oblique"));
+                if descriptor != json!({}) {
+                    self.descriptors.entry(id.clone()).or_insert(descriptor);
+                }
+                self.faces
+                    .entry(family.trim().to_lowercase())
+                    .or_default()
+                    .push((lo, italic, id));
+                self.face_count += 1;
+            } else if !fields.is_empty() {
                 let fields = std::rc::Rc::new(fields);
-                for sel in head
-                    .split(',')
-                    .filter_map(Selector::parse)
-                    .take(2048 - self.rules.len())
-                {
-                    self.rules.push((sel, fields.clone()));
+                for part in head.split(',').map(str::trim) {
+                    if self.rules.len() >= 2048 {
+                        break;
+                    }
+                    if let Some(base) = part
+                        .strip_suffix("::first-letter")
+                        .or_else(|| part.strip_suffix(":first-letter"))
+                    {
+                        // Do not apply first-letter font size or paint to the paragraph.
+                        let Some(mut selector) =
+                            Selector::parse(if base.is_empty() { "*" } else { base })
+                        else {
+                            continue;
+                        };
+                        if fields.contains_key("initial-letter") {
+                            let mut cap = Fields::new();
+                            for name in ["initial-letter", "drop-cap-chars"] {
+                                if let Some(value) = fields.get(name) {
+                                    cap.insert(name.into(), value.clone());
+                                }
+                            }
+                            selector.1 += 1;
+                            self.rules.push((selector, std::rc::Rc::new(cap)));
+                        }
+                    } else if let Some(selector) = Selector::parse(part) {
+                        self.rules.push((selector, fields.clone()));
+                    }
                 }
             }
         }
+        // Stable sorting also preserves source order across successive sheets.
+        self.rules.sort_by_key(|(sel, _)| sel.1);
     }
     pub fn load<'a>(
         root: Node,
@@ -451,9 +628,27 @@ impl Sheet {
             *budget -= css.len();
             sheet.parse(&css, |src| fonts.resolve(z, entries, base, src));
         }
-        sheet.rules.sort_by_key(|(sel, _)| sel.1);
+        for (id, descriptor) in &sheet.descriptors {
+            fonts
+                .descriptors
+                .entry(id.clone())
+                .or_insert_with(|| descriptor.clone());
+        }
         sheet
     }
+    /// Match the same cascade used by the publisher layout. The classifier
+    /// applies maxima, reads HTML attributes and determines the surrounding
+    /// link/figure context. Breaks stay in the style sidecar.
+    #[allow(dead_code)]
+    pub fn image_hint(&mut self, node: Node) -> DisplayHint {
+        if !matches!(node.tag_name().name(), "img" | "image" | "svg") {
+            return DisplayHint::default();
+        }
+        self.compute(node, &json!({}))
+            .map(|style| display_hint(&style))
+            .unwrap_or_default()
+    }
+
     pub fn compute(&mut self, node: Node, parent: &V) -> Option<V> {
         self.work += self.rules.len() + 1;
         if self.work > 8_000_000 || node.attribute("class").is_some_and(|s| s.len() > 1024) {
@@ -463,7 +658,7 @@ impl Sheet {
         for (sel, map) in &self.rules {
             if sel.matches(node) {
                 self.work += map.len();
-                fields.extend(map.iter().map(|(k, v)| (k.clone(), v.clone())))
+                fields.cascade(map);
             }
         }
         if let Some(css) = node.attribute("style").filter(|s| s.len() <= 4096) {
@@ -478,13 +673,20 @@ impl Sheet {
         let inherited = style.as_object_mut()?;
         inherited.remove("_box");
         inherited.retain(|k, _| {
-            !["margin", "padding", "border", "break"]
+            !["margin", "padding", "border", "break", "image"]
                 .iter()
                 .any(|v| k.starts_with(v))
-                && k != "blockSpacing"
+                && !matches!(k.as_str(), "blockSpacing" | "verticalAlign")
         });
-        if let Some(role) = role(node) {
+        if let Some(dir @ ("rtl" | "ltr")) = node.attribute("dir") {
+            style["_direction"] = json!(dir);
+        }
+        let local_role = role(node);
+        if let Some(role) = local_role {
             style["semanticRole"] = json!(role);
+            if role == "small_caps" {
+                style["fontVariantCaps"] = json!("small-caps");
+            }
             if role == "heading"
                 && let Some(level) = heading_level(node)
             {
@@ -531,6 +733,9 @@ impl Sheet {
         if matches!(node.tag_name().name(), "em" | "i") {
             style["fontStyle"] = json!("italic")
         }
+        if get("font-style") == Some("oblique") {
+            style["fontStyle"] = json!("italic");
+        }
         if let Some(n) = weight(get("font-weight")) {
             style["fontWeight"] = json!(n)
         }
@@ -541,27 +746,21 @@ impl Sheet {
                 "textAlign",
                 "left right center justify start end",
             ),
-            (
-                "-webkit-writing-mode",
-                "writingMode",
-                "horizontal-tb vertical-rl",
-            ),
             ("writing-mode", "writingMode", "horizontal-tb vertical-rl"),
             (
-                "-epub-writing-mode",
-                "writingMode",
-                "horizontal-tb vertical-rl",
+                "white-space",
+                "whiteSpace",
+                "normal pre-wrap pre-line pre nowrap",
             ),
-            ("white-space", "whiteSpace", "normal pre-wrap pre-line pre"),
             (
                 "text-decoration",
                 "textDecoration",
-                "none underline line-through",
+                "none underline line-through overline",
             ),
             (
                 "vertical-align",
                 "verticalAlign",
-                "baseline super sub middle top bottom",
+                "baseline super sub middle top bottom text-top text-bottom",
             ),
             (
                 "text-orientation",
@@ -571,7 +770,7 @@ impl Sheet {
             (
                 "list-style-type",
                 "listStyleType",
-                "none disc circle square decimal lower-alpha upper-alpha lower-roman upper-roman cjk-ideographic",
+                "none disc circle square decimal decimal-leading-zero lower-alpha upper-alpha lower-roman upper-roman lower-latin upper-latin lower-greek cjk-ideographic cjk-decimal hiragana katakana",
             ),
             ("ruby-position", "ruby", "over under"),
         ] {
@@ -589,7 +788,33 @@ impl Sheet {
         {
             style["emphasis"] = json!(v)
         }
+        if get("white-space") == Some("break-spaces") {
+            style["whiteSpace"] = json!("pre-wrap");
+        }
+        for (name, key) in [
+            ("word-spacing", "wordSpacing"),
+            ("letter-spacing", "letterSpacing"),
+        ] {
+            if get(name) == Some("normal") {
+                style[key] = json!(0.);
+            }
+        }
+        fields.prune_overridden_sides(&style);
         boxes::apply(&fields, parent, &mut style);
+        let get = |k: &str| fields.get(k).map(String::as_str);
+        if !matches!(node.tag_name().name(), "img" | "image" | "svg") {
+            style
+                .as_object_mut()?
+                .retain(|k, _| !k.starts_with("image"));
+        }
+        if local_role == Some("drop_cap") {
+            if style["dropCapLines"].is_null() {
+                style["dropCapLines"] = json!(2);
+            }
+            if style["dropCapChars"].is_null() {
+                style["dropCapChars"] = json!(1);
+            }
+        }
         if let Some(family) =
             get("font-family").or_else(|| node.attribute("face").filter(|f| f.len() <= 512))
         {
@@ -603,8 +828,17 @@ impl Sheet {
                 .split(',')
                 .find_map(|f| self.faces.get(f.trim()))
                 .and_then(|list| {
-                    list.iter()
-                        .min_by_key(|(weight, i, _)| (*i != italic, weight.abs_diff(w)))
+                    list.iter().min_by_key(|(weight, slant, id)| {
+                        let (lo, hi) = self
+                            .descriptors
+                            .get(id)
+                            .map(|d| face_range(d, *weight))
+                            .unwrap_or((*weight, *weight));
+                        (
+                            *slant != italic,
+                            lo.saturating_sub(w).max(w.saturating_sub(hi)),
+                        )
+                    })
                 });
             if let Some((_, _, id)) = face {
                 style["fontRef"] = json!(id)
@@ -626,6 +860,54 @@ impl Sheet {
         Some(style)
     }
 }
+/// Reuse an already computed image style without charging the selector budget twice.
+#[allow(dead_code)]
+pub(super) fn display_hint(style: &V) -> DisplayHint {
+    let number = |key: &str| {
+        style[key]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0. && *n <= 64.)
+            .map(|n| n as f32)
+    };
+    DisplayHint {
+        display: style["imageDisplay"]
+            .as_str()
+            .filter(|v| matches!(*v, "inline" | "inline-block" | "block" | "none"))
+            .map(str::to_owned),
+        width_em: number("imageWidthEm"),
+        height_em: number("imageHeightEm"),
+        max_width_em: number("imageMaxWidthEm"),
+        max_height_em: number("imageMaxHeightEm"),
+        vertical_align: style["imageVerticalAlign"]
+            .as_str()
+            .filter(|v| {
+                matches!(
+                    *v,
+                    "baseline"
+                        | "super"
+                        | "sub"
+                        | "middle"
+                        | "top"
+                        | "bottom"
+                        | "text-top"
+                        | "text-bottom"
+                )
+            })
+            .map(str::to_owned),
+        ..DisplayHint::default()
+    }
+}
+
+fn face_range(descriptor: &V, default: u64) -> (u64, u64) {
+    let mut parts = descriptor["weight"]
+        .as_str()
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    let lo = parts.next().and_then(|s| s.parse().ok()).unwrap_or(default);
+    let hi = parts.next().and_then(|s| s.parse().ok()).unwrap_or(lo);
+    (lo, hi)
+}
+
 fn weight(value: Option<&str>) -> Option<u64> {
     match value? {
         "bold" | "bolder" => Some(700),
@@ -705,55 +987,429 @@ pub(super) fn list_ordinal(n: Node) -> Option<usize> {
             .min(10000),
     )
 }
-pub(super) fn role(n: Node) -> Option<&'static str> {
-    match n.tag_name().name() {
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => return Some("heading"),
-        "blockquote" => return Some("quote"),
-        "pre" | "code" => return Some("code"),
-        "li" => return Some("list_item"),
-        "table" | "td" | "th" => return Some("table"),
-        "figcaption" | "caption" => return Some("caption"),
-        "hr" => return Some("separator"),
-        "ruby" | "rb" => return Some("ruby"),
-        "sup" => return Some("sup"),
-        "sub" => return Some("sub"),
-        "p" | "div" | "section" | "article" | "body" | "address" | "aside" | "nav" | "header"
-        | "footer" | "main" | "figure" | "ol" | "ul" => {}
-        _ => return None,
+// Match entire converter tokens. In particular, an index reference or a
+// noteref link must never turn its surrounding text into an index or a note.
+fn named_role(token: &str) -> Option<&'static str> {
+    if token.len() > 64 {
+        return None;
     }
-    [
+    let name = token.to_ascii_lowercase().replace('_', "-");
+    let name = name.strip_prefix("doc-").unwrap_or(&name);
+    // InDesign and other converters number paragraph styles (verse2, index-1).
+    let base = name
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end_matches('-');
+    Some(match base {
+        "heading" | "title" => "heading",
+        "subtitle" => "subtitle",
+        "blockquote" | "block-quote" | "quote" | "quotation" | "blockquotation" => "quote",
+        "poem" | "verse" | "poetry" | "poem-line" | "poemline" | "poetry-line" | "verse-line"
+        | "verseline" | "poem-body" | "poem-text" | "poemtext" => "verse",
+        "stanza" | "poem-stanza" | "verse-stanza" | "strophe" => "stanza",
+        "letter" | "correspondence" | "epistle" | "letter-body" | "letterbody" | "letter-text"
+        | "lettertext" => "letter",
+        "epigraph" | "epig" | "epigraph-text" | "epigraphtext" | "epigraph-quote"
+        | "epigraphquote" | "epigraph-body" | "epigram" | "motto" => "epigraph",
+        "dedication" | "dedicate" | "dedication-page" | "dedication-text" | "dedicationtext"
+        | "ded" => "dedication",
+        "attribution"
+        | "attrib"
+        | "attr"
+        | "cite"
+        | "citation"
+        | "credit"
+        | "source"
+        | "quote-author"
+        | "quoteauthor"
+        | "quote-source"
+        | "quotesource"
+        | "quote-attribution"
+        | "epigraph-author"
+        | "epigraphauthor"
+        | "epigraph-source"
+        | "epigraphsource"
+        | "epigraph-attribution"
+        | "epigraph-cite"
+        | "poem-author"
+        | "poetauthor" => "attribution",
+        "byline" | "author" | "author-name" | "authorname" | "book-author" => "byline",
+        "signature" | "signed" | "sign" | "sig" | "letter-signature" | "lettersignature"
+        | "letter-sign" | "letter-signed" => "signature",
+        "date" | "dateline" | "date-line" | "letter-date" | "letterdate" => "date",
+        "salutation" | "salute" | "greeting" | "letter-salutation" | "lettersalutation"
+        | "letter-opening" => "salutation",
+        "closing" | "valediction" | "signoff" | "sign-off" | "letter-closing" | "letterclosing"
+        | "letter-close" => "closing",
+        "monologue" | "soliloquy" => "monologue",
+        "dialogue" | "dialog" | "speech" | "dialogue-group" | "dialogue-line" | "dialogue-text"
+        | "dialog-text" | "dialogueline" | "conversation" => "dialogue",
+        "caption"
+        | "pic-note"
+        | "figcaption"
+        | "fig-caption"
+        | "figure-caption"
+        | "figurecaption"
+        | "image-caption"
+        | "imagecaption"
+        | "photo-caption"
+        | "table-caption"
+        | "illustration-caption" => "caption",
+        "copyright" | "copyright-page" => "copyright",
+        "titlepage" | "title-page" => "title_page",
+        "toc" | "contents" | "mulu" | "page-list" | "landmarks" => "toc",
+        "footnote"
+        | "footnotes"
+        | "endnote"
+        | "endnotes"
+        | "note"
+        | "notes"
+        | "footnote-text"
+        | "footnotetext"
+        | "endnote-text"
+        | "endnotetext"
+        | "note-text"
+        | "notetext"
+        | "rearnote"
+        | "rearnotes"
+        | "fn"
+        | "footnote-item"
+        | "endnote-item"
+        | "duokan-footnote-item" => "footnote",
+        "index" | "book-index" | "back-index" | "subject-index" | "name-index" | "index-list"
+        | "indexlist"
+            if base == name =>
+        {
+            "index"
+        }
+        "index" | "index-entry" | "indexentry" | "index-item" | "indexitem" | "index-term"
+        | "index-main" | "index-sub" | "index-level" | "idx" => "index_entry",
+        "box" | "boxed" | "textbox" | "text-box" | "boxed-text" => "box",
+        "callout" | "call-out" | "pull-quote" | "pullquote" | "notice" | "tip" | "warning" => {
+            "callout"
+        }
+        "aside" | "sidebar" | "side-bar" | "marginalia" | "sidenote" | "complementary" => "aside",
+        "glossary" | "glossary-entry" | "glossary-term" | "glossary-definition" => "glossary",
+        "bibliography" | "biblio" | "bibliography-entry" | "biblioentry" => "bibliography",
+        "drop-cap" | "dropcap" | "initial-letter" | "drop-initial" => "drop_cap",
+        "small-caps" | "smallcaps" | "small-cap" | "smallcap" | "smcap" | "sc" => "small_caps",
+        "separator" => "separator",
+        "code" => "code",
+        _ => return None,
+    })
+}
+
+fn explicit_role(n: Node) -> Option<&'static str> {
+    let mut fallback = None;
+    for token in [
         n.attribute(("http://www.idpf.org/2007/ops", "type")),
         n.attribute("role"),
         n.attribute("class"),
     ]
     .into_iter()
     .flatten()
-    .flat_map(str::split_whitespace)
-    .find_map(|s| {
-        Some(match s.to_ascii_lowercase().trim_start_matches("doc-") {
-            "heading" | "title" => "heading",
-            "subtitle" => "subtitle",
-            "blockquote" | "quote" => "quote",
-            "poem" | "verse" | "poetry" => "verse",
-            "stanza" => "stanza",
-            "letter" | "correspondence" | "epistle" => "letter",
-            "epigraph" => "epigraph",
-            "dedication" => "dedication",
-            "attribution" => "attribution",
-            "byline" => "byline",
-            "signature" | "signed" => "signature",
-            "date" | "dateline" => "date",
-            "salutation" => "salutation",
-            "closing" => "closing",
-            "monologue" | "soliloquy" => "monologue",
-            "caption" | "pic-note" => "caption",
-            "copyright" | "copyright-page" => "copyright",
-            "titlepage" | "title-page" | "title_page" => "title_page",
-            "toc" | "contents" | "mulu" | "page-list" | "landmarks" => "toc",
-            "footnote" | "footnotes" | "endnote" | "endnotes" | "notes" => "footnote",
-            "separator" => "separator",
-            "code" => "code",
-            _ => return None,
-        })
-    })
+    .filter(|v| v.len() <= 1024)
+    .flat_map(str::split_ascii_whitespace)
+    {
+        match named_role(token) {
+            Some("quote" | "aside" | "box") if fallback.is_some() => {}
+            Some(r @ ("quote" | "aside" | "box")) => fallback = Some(r),
+            Some(r) => return Some(r),
+            None => {}
+        }
+    }
+    fallback
+}
+
+pub(super) fn role(n: Node) -> Option<&'static str> {
+    let tag = n.tag_name().name();
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => return Some("heading"),
+        "pre" | "code" => return Some("code"),
+        "table" | "td" | "th" => return Some("table"),
+        "figcaption" | "caption" => return Some("caption"),
+        "hr" => return Some("separator"),
+        "ruby" | "rb" => return Some("ruby"),
+        "sup" => return Some("sup"),
+        "sub" => return Some("sub"),
+        "span" | "i" | "b" | "em" | "strong" => {
+            return explicit_role(n)
+                .filter(|v| matches!(*v, "drop_cap" | "small_caps" | "attribution" | "signature"));
+        }
+        "p" | "div" | "section" | "article" | "body" | "address" | "aside" | "nav" | "header"
+        | "footer" | "main" | "figure" | "ol" | "ul" | "dl" | "dt" | "dd" | "li" | "cite"
+        | "blockquote" => {}
+        _ => return None,
+    }
+    if let Some(r) = explicit_role(n) {
+        return Some(r);
+    }
+    match tag {
+        "blockquote" => Some("quote"),
+        "aside" => Some("aside"),
+        "cite" => Some("attribution"),
+        "li" | "dt" | "dd"
+            if n.ancestors()
+                .skip(1)
+                .take(8)
+                .any(|a| explicit_role(a) == Some("index")) =>
+        {
+            Some("index_entry")
+        }
+        "li" => Some("list_item"),
+        "p" => {
+            // A lone citation owns the line. Inline citations in prose do not.
+            let mut content = n.children().filter(|c| {
+                c.is_element() || c.is_text() && c.text().is_some_and(|t| !t.trim().is_empty())
+            });
+            (content.next()?.has_tag_name("cite") && content.next().is_none())
+                .then_some("attribution")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roxmltree::Document;
+
+    fn styled(markup: &str, css: &str) -> V {
+        let doc = Document::parse(markup).unwrap();
+        let mut sheet = Sheet::default();
+        sheet.parse(css, |_| None);
+        sheet.compute(doc.root_element(), &json!({})).unwrap()
+    }
+
+    #[test]
+    fn epigraph_beats_generic_quote_without_changing_plain_blockquotes() {
+        for markup in [
+            "<blockquote class='epigraph'/>",
+            "<blockquote class='quote Epigraph_Text2'/>",
+            "<blockquote role='doc-epigraph'/>",
+            "<blockquote xmlns:e='http://www.idpf.org/2007/ops' e:type='epigraph'/>",
+        ] {
+            assert_eq!(styled(markup, "")["semanticRole"], "epigraph");
+        }
+        assert_eq!(styled("<blockquote/>", "")["semanticRole"], "quote");
+    }
+
+    #[test]
+    fn standalone_citations_own_the_line_but_inline_citations_do_not() {
+        for markup in ["<cite/>", "<p> <cite>Book</cite> </p>", "<p class='cite'/>"] {
+            assert_eq!(styled(markup, "")["semanticRole"], "attribution");
+        }
+        assert_eq!(
+            styled("<p class='letter_signature'/>", "")["semanticRole"],
+            "signature"
+        );
+        assert!(styled("<p>See <cite>Book</cite></p>", "")["semanticRole"].is_null());
+        assert!(styled("<p><cite>A</cite> and B</p>", "")["semanticRole"].is_null());
+    }
+
+    #[test]
+    fn converter_roles_are_whole_tokens_and_keep_structural_semantics() {
+        for (token, expected) in [
+            ("dialogue-group", "dialogue"),
+            ("index", "index"),
+            ("index_entry", "index_entry"),
+            ("index2", "index_entry"),
+            ("box", "box"),
+            ("callout", "callout"),
+            ("sidebar", "aside"),
+            ("doc-glossary", "glossary"),
+            ("bibliography", "bibliography"),
+            ("poem-line", "verse"),
+            ("poem-stanza", "stanza"),
+            ("letterbody", "letter"),
+            ("greeting", "salutation"),
+            ("sign-off", "closing"),
+            ("letterdate", "date"),
+            ("image-caption", "caption"),
+            ("author-name", "byline"),
+            ("note-text", "footnote"),
+        ] {
+            assert_eq!(named_role(token), Some(expected), "{token}");
+        }
+        for token in [
+            "noteref",
+            "note-icon",
+            "index-reference",
+            "page-reference",
+            "glossref",
+        ] {
+            assert_eq!(named_role(token), None);
+        }
+        let doc = Document::parse("<section class='index'><ul><li/></ul></section>").unwrap();
+        let item = doc.descendants().find(|n| n.has_tag_name("li")).unwrap();
+        assert_eq!(role(item), Some("index_entry"));
+        assert_eq!(
+            styled("<aside role='doc-footnote'/>", "")["semanticRole"],
+            "footnote"
+        );
+        assert_eq!(styled("<h6 class='title'/>", "")["headingLevel"], 6);
+    }
+
+    #[test]
+    fn drop_cap_and_small_caps_are_scoped() {
+        let p = styled(
+            "<p class='lead'/>",
+            ".lead::first-letter{initial-letter:3;drop-cap-chars:2;font-size:3em;background:red}
+             .lead{font-variant-caps:small-caps}",
+        );
+        assert_eq!(p["dropCapLines"], 3);
+        assert_eq!(p["dropCapChars"], 2);
+        assert_eq!(p["fontVariantCaps"], "small-caps");
+        assert!(p["relativeFontSize"].is_null() && p["backgroundColor"].is_null());
+        for name in ["drop-cap", "drop_cap", "dropcap"] {
+            let cap = styled(&format!("<span class='{name}'/>"), "");
+            assert_eq!(cap["semanticRole"], "drop_cap");
+            assert_eq!(cap["dropCapLines"], 2);
+            assert_eq!(cap["dropCapChars"], 1);
+        }
+        let caps = styled(
+            "<span class='small_caps'/>",
+            "span{font-variant:all-small-caps}",
+        );
+        assert_eq!(caps["semanticRole"], "small_caps");
+        assert_eq!(caps["fontVariantCaps"], "all-small-caps");
+    }
+
+    #[test]
+    fn image_evidence_uses_ancestors_specificity_and_local_dimensions() {
+        let doc = Document::parse(
+            "<div id='chapter'><p class='line'><img class='icon' style='height:125%'/></p><img/></div>"
+        ).unwrap();
+        let mut sheet = Sheet::default();
+        sheet.parse(
+            "#chapter .line > img.icon { display:inline; width:0.8em; height:3em;
+               max-width:90%;max-height:2em;vertical-align:text-bottom;
+               page-break-before:always;break-after:column;break-inside:avoid-page }
+             img.icon {display:block;width:4em} div{width:10em;display:block}",
+            |_| None,
+        );
+        let root = doc.root_element();
+        let icon = root.descendants().find(|n| n.has_tag_name("img")).unwrap();
+        let hint = sheet.image_hint(icon);
+        assert_eq!(hint.display.as_deref(), Some("inline"));
+        assert_eq!(hint.width_em, Some(0.8));
+        assert_eq!(hint.height_em, Some(1.25));
+        assert_eq!(hint.max_width_em, Some(0.9));
+        assert_eq!(hint.max_height_em, Some(2.));
+        assert_eq!(hint.vertical_align.as_deref(), Some("text-bottom"));
+        let style = sheet.compute(icon, &json!({})).unwrap();
+        assert_eq!(style["breakBefore"], "page");
+        assert_eq!(style["breakAfter"], "column");
+        assert_eq!(style["breakInside"], "avoid");
+        let other = root.last_element_child().unwrap();
+        let clean = sheet.compute(other, &style).unwrap();
+        assert!(clean["imageWidthEm"].is_null() && clean["breakBefore"].is_null());
+        assert!(sheet.image_hint(other).width_em.is_none());
+    }
+
+    #[test]
+    fn font_faces_keep_validated_descriptors_and_choose_the_covering_range() {
+        let mut sheet = Sheet::default();
+        sheet.parse(
+            "@font-face{font-family:Book;src:url(a);font-weight:normal;font-style:italic}
+             @font-face{font-family:Book;src:url(b);font-weight:200 900;font-style:italic;
+                font-stretch:75% 125%;unicode-range:U+4e00-9fff, U+1F6??}
+             @font-face{font-family:Book;src:url(c);font-weight:bold;font-style:normal}
+             p{font-family:Book;font-style:italic;font-weight:600}",
+            |src| {
+                Some(
+                    match src {
+                        "a" => "f0",
+                        "b" => "f1",
+                        "c" => "f2",
+                        _ => return None,
+                    }
+                    .into(),
+                )
+            },
+        );
+        assert_eq!(sheet.descriptors["f0"]["weight"], "400");
+        assert_eq!(
+            sheet.descriptors["f1"],
+            json!({
+                "weight":"200 900","style":"italic","stretch":"75% 125%","unicodeRange":"U+4E00-9FFF, U+1F6??"
+            })
+        );
+        assert_eq!(sheet.descriptors["f2"]["weight"], "700");
+        let doc = Document::parse("<p/>").unwrap();
+        assert_eq!(
+            sheet.compute(doc.root_element(), &json!({})).unwrap()["fontRef"],
+            "f1"
+        );
+    }
+
+    #[test]
+    fn font_limit_counts_only_successfully_resolved_faces() {
+        let mut css = String::from("@font-face{font-family:bad;src:url(missing)}");
+        for i in 0..129 {
+            css.push_str(&format!(
+                "@font-face{{font-family:face{i};src:url(f{i});font-weight:bold}}"
+            ));
+        }
+        css.push_str("p{font-family:face127}");
+        let mut sheet = Sheet::default();
+        sheet.parse(&css, |s| (s != "missing").then(|| s.to_owned()));
+        assert_eq!(sheet.face_count, 128);
+        assert_eq!(sheet.descriptors.len(), 128);
+        assert!(!sheet.descriptors.contains_key("f128"));
+        let doc = Document::parse("<p/>").unwrap();
+        assert_eq!(
+            sheet.compute(doc.root_element(), &json!({})).unwrap()["fontRef"],
+            "f127"
+        );
+    }
+
+    #[test]
+    fn physical_and_logical_sides_follow_the_cascade() {
+        let ltr = styled(
+            "<p class='intro'/>",
+            "p{margin-inline-start:4em;border-inline-start:4px dotted}
+             .intro{margin:1em;border:2px solid;padding:1em;padding-inline-end:2em}",
+        );
+        assert_eq!(ltr["marginLeft"], 1.);
+        assert_eq!(ltr["borderLeft"], json!({"width":2.,"style":"solid"}));
+        assert_eq!(ltr["paddingRight"], 2.);
+        let rtl = styled(
+            "<p dir='rtl' style='margin-right:3em'/>",
+            "p{margin-inline-start:1em;margin-inline-end:2em}",
+        );
+        assert_eq!(rtl["marginRight"], 3.);
+        assert_eq!(rtl["marginLeft"], 2.);
+        let vertical = styled(
+            "<p/>",
+            "p{writing-mode:vertical-rl;padding-block-start:1em;padding-right:2em}",
+        );
+        assert_eq!(vertical["paddingRight"], 2.);
+    }
+
+    #[test]
+    fn logical_callout_and_text_properties_are_controlled_and_ordered() {
+        let style = styled(
+            "<aside class='callout' dir='rtl'/>",
+            "aside{margin-inline:1em 2em;margin-inline-end:15%;padding:1em 2em;
+               padding-left:3em;border-inline-start:2px solid #aaa;text-indent:10% hanging;
+               background:rgb(240,240,240);color:#abc;word-spacing:0.25em;
+               text-decoration-line:underline;list-style-type:upper-roman;white-space:pre-line}",
+        );
+        assert_eq!(style["marginRight"], 1.);
+        assert_eq!(style["marginLeftPercent"], 15.);
+        assert_eq!(style["paddingLeft"], 3.);
+        assert_eq!(style["borderRight"], json!({"style":"solid","width":2.}));
+        assert_eq!(style["textIndentPercent"], -10.);
+        assert_eq!(style["backgroundColor"], "wash");
+        assert_eq!(style["colorIntent"], "publisher");
+        assert_eq!(style["wordSpacing"], 0.25);
+        assert_eq!(style["textDecoration"], "underline");
+        assert_eq!(style["listStyleType"], "upper-roman");
+        assert_eq!(style["whiteSpace"], "pre-line");
+        let bad = styled(
+            "<img/>",
+            "img{background:url(x);color:var(--ink);width:-3em;max-width:calc(3em);vertical-align:unknown;display:unknown}",
+        );
+        assert_eq!(bad, json!({}));
+    }
 }

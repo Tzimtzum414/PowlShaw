@@ -147,20 +147,23 @@ test("kinsoku, whole Latin tokens, widow pullback, indent and overflow", () => {
   }
 });
 
-function recorder() {
+function recorder(glyphWidth?: (font: string) => number) {
   const labels: { text: string; x: number; y: number; font: string }[] = [];
   const images: [CanvasImageSource, number, number, number, number][] = [];
-  const rects: number[][] = [];
+  const rects: { x: number; y: number; width: number; height: number; color: string }[] = [];
   const ctx = new Proxy(
     {
       font: "",
-      measureText: (s: string) => ({ width: Array.from(s).length * 25 }),
+      fillStyle: "",
+      measureText(s: string) {
+        return { width: Array.from(s).length * (glyphWidth?.(this.font) ?? 25) };
+      },
       fillText(...args: [string, number, number, number?]) {
         assert.equal(args.length, 3);
         labels.push({ text: args[0], x: args[1], y: args[2], font: this.font });
       },
-      fillRect(...args: number[]) {
-        rects.push(args);
+      fillRect(x: number, y: number, width: number, height: number) {
+        rects.push({ x, y, width, height, color: this.fillStyle });
       },
       drawImage(...args: (typeof images)[number]) {
         images.push(args);
@@ -204,32 +207,256 @@ test("E1 shares a single note background, keeps separate signatures and collapse
     labels.filter((l) => l.font.includes("QuoteOnly")).map((l) => l.text),
     ["引文"],
   );
-  assert.equal(rects.filter((r) => r[2] === 5).length, 1);
-  const tall = recorder();
-  drawExcerptCardE1(tall.canvas, { quoteText: "行\n".repeat(740) + "末", sourceTitle: "书" });
-  assert.ok(tall.canvas.height <= 12000 && tall.canvas.width * tall.canvas.height <= 14000000);
-  assert.ok(tall.labels.some((l) => l.text === "末"));
+  assert.equal(rects.filter((r) => r.width === 5).length, 1);
 });
 
-test("E1 optical size thresholds, cover opt-in, hidden sources and public links", () => {
-  for (const [n, size] of [
-    [120, 50],
-    [121, 46],
-    [241, 42],
-    [501, 38],
-    [901, 36],
+test("E1 scales single-column type and leading at each code point threshold", () => {
+  for (const [n, size, ratio] of [
+    [90, 52, 1.78],
+    [91, 48, 1.78],
+    [140, 48, 1.78],
+    [141, 48, 1.82],
+    [180, 48, 1.82],
+    [181, 44, 1.82],
+    [340, 44, 1.82],
+    [341, 40, 1.82],
+    [420, 40, 1.82],
+    [421, 40, 1.88],
+    [620, 40, 1.88],
+    [621, 37, 1.88],
+    [1000, 37, 1.88],
+    [1001, 34, 1.88],
+  ] as const) {
+    for (const readingFontOpticalScale of [1, 1.1]) {
+      const { canvas, labels } = recorder();
+      const card = drawExcerptCardE1(
+        canvas,
+        { quoteText: "𠀀".repeat(n), sourceTitle: "书", columns: "single" },
+        { readingFontOpticalScale },
+      );
+      const expected = size * readingFontOpticalScale;
+      assert.equal(card.columns, 1);
+      assert.equal(card.fontSize, expected);
+      assert.equal(card.leading, expected * ratio);
+      assert.equal(labels[1]!.y, 102 + card.leading + card.leading / 2);
+      assert.equal(labels[0]!.font, `400 ${expected}px "Noto Serif SC", "Songti SC", serif`);
+    }
+  }
+});
+
+test("E1 auto requires both 420 code points and 14 full-width rows", () => {
+  // At 25px per glyph, each of these paragraphs fits one full-width row.
+  const line = "甲".repeat(31) + "\n";
+  const threshold = line.repeat(13) + "春夏秋冬";
+  const thirteenRows = line.repeat(12) + "乙".repeat(36);
+  for (const quoteText of ["短句", "乙".repeat(250), threshold.slice(0, -1), thirteenRows]) {
+    const { canvas, rects } = recorder();
+    assert.equal(drawExcerptCardE1(canvas, { quoteText, sourceTitle: "书" }).columns, 1);
+    assert.ok(!rects.some((r) => r.width === 2));
+  }
+  // Two em of indent pushes the 36-glyph paragraph onto a fourteenth row.
+  const indented = drawExcerptCardE1(recorder().canvas, {
+    quoteText: thirteenRows,
+    sourceTitle: "书",
+    firstLineIndent: true,
+  });
+  assert.equal(indented.columns, 2);
+  const { canvas, labels, rects } = recorder();
+  const card = drawExcerptCardE1(
+    canvas,
+    { quoteText: threshold, sourceTitle: "书", columns: "auto" },
+    { readingFont: "QuoteOnly" },
+  );
+  assert.equal(card.columns, 2);
+  assert.equal(card.fontSize, 40 * 0.94);
+  assert.equal(card.leading, card.fontSize * 1.82);
+  const rows = labels.filter((l) => l.font.endsWith("QuoteOnly"));
+  const left = rows.filter((l) => l.x === 68);
+  const right = rows.filter((l) => l.x === 568);
+  assert.equal(left[0]!.y, 102 + card.leading / 2);
+  assert.equal(right[0]!.y, left[0]!.y);
+  assert.equal([...left, ...right].map((l) => l.text).join(""), threshold.replaceAll("\n", ""));
+  const bottom = Math.max(left.at(-1)!.y, right.at(-1)!.y) + card.leading / 2;
+  assert.ok(Math.abs(left.at(-1)!.y - right.at(-1)!.y) <= card.leading + 1e-6);
+  const rule = rects.find((r) => r.width === 2)!;
+  assert.equal(rule.color, SHARE_CARD_PALETTES.washi.borderHair);
+  assert.equal(rule.x, 539);
+  assert.equal(rule.y, 96);
+  assert.closeTo(rule.y + rule.height, bottom + 12, 1e-6);
+});
+
+test("E1 honors column overrides and restores full-size text for a one-row double", () => {
+  for (const [quoteText, columns, count, size] of [
+    ["甲".repeat(800), "single", 1, 37],
+    ["甲".repeat(20), "double", 2, 52 * 0.94],
+    ["甲乙\n丙丁", "double", 2, 52 * 0.94],
+    ["短句", "double", 1, 52],
+    ["", "double", 1, 52],
+  ] as const) {
+    const { canvas, labels, rects } = recorder();
+    const card = drawExcerptCardE1(canvas, { quoteText, sourceTitle: "书", columns });
+    assert.equal(card.columns, count);
+    assert.equal(card.fontSize, size);
+    assert.equal(rects.filter((r) => r.width === 2).length, count - 1);
+    if (quoteText) assert.ok(labels[0]!.font.startsWith("400 " + size + "px "));
+  }
+});
+
+test("E1 prefers a nearby paragraph break and balances distant breaks in either order", () => {
+  for (const [before, after, expectedLeft] of [
+    [4, 2, 4],
+    [2, 4, 2],
+    [14, 18, 14],
+    [18, 14, 18],
+    [6, 1, 4],
+    [1, 6, 3],
+  ] as const) {
+    const { canvas, labels, rects } = recorder();
+    const quoteText = "甲\n".repeat(before) + "\n" + "乙\n".repeat(after);
+    const card = drawExcerptCardE1(
+      canvas,
+      { quoteText, sourceTitle: "书", columns: "double" },
+      { readingFont: "QuoteOnly" },
+    );
+    const rows = labels.filter((l) => l.font.endsWith("QuoteOnly"));
+    assert.equal(rows.filter((l) => l.x === 68).length, expectedLeft);
+    assert.equal(rows[expectedLeft]!.x, 568);
+    assert.equal(rows[expectedLeft]!.y, rows[0]!.y);
+    const bottom = Math.max(rows[expectedLeft - 1]!.y, rows.at(-1)!.y) + card.leading / 2;
+    const rule = rects.find((r) => r.width === 2)!;
+    assert.closeTo(rule.y + rule.height, bottom + 12, 1e-6);
+    if (before + after === 7) {
+      const difference = Math.abs(rows[expectedLeft - 1]!.y - rows.at(-1)!.y);
+      assert.closeTo(difference, card.leading * 0.45, 1e-6);
+    }
+  }
+});
+
+test("E1 avoids a nearly empty column at a short quote's paragraph break", () => {
+  for (const [before, after] of [
+    [1, 5],
+    [5, 1],
+    [2, 6],
+    [6, 2],
   ] as const) {
     const { canvas, labels } = recorder();
-    drawExcerptCardE1(
+    const quoteText = "甲\n".repeat(before) + "\n" + "乙\n".repeat(after);
+    const card = drawExcerptCardE1(
       canvas,
-      { quoteText: "字".repeat(n), sourceTitle: "书" },
-      { readingFontOpticalScale: 1.1 },
+      { quoteText, sourceTitle: "书", columns: "double" },
+      { readingFont: "QuoteOnly" },
     );
-    assert.equal(
-      labels[0]!.font,
-      "400 " + size * 1.1 + "px " + '"Noto Serif SC", "Songti SC", serif',
-    );
+    const rows = labels.filter((l) => l.font.endsWith("QuoteOnly"));
+    const left = rows.filter((l) => l.x === 68);
+    const right = rows.filter((l) => l.x === 568);
+    assert.equal(card.columns, 2);
+    assert.equal(left.length, (before + after) / 2);
+    assert.equal(right.length, left.length);
+    assert.equal(rows.map((l) => l.text).join(""), quoteText.replaceAll("\n", ""));
+    assert.equal(left[0]!.y, right[0]!.y);
+    assert.closeTo(Math.abs(left.at(-1)!.y - right.at(-1)!.y), 0.55 * card.leading, 1e-6);
   }
+});
+
+test("E1 remeasures double columns with optical scale, paragraph indents and kinsoku", () => {
+  const pixels = (font: string) => parseFloat(font.split(" ")[1]!);
+  const { canvas, labels } = recorder(pixels);
+  const paragraphs = ["甲一二三四《" + "Latin".repeat(20) + "》", "乙一二三四五。丙丁"];
+  const card = drawExcerptCardE1(
+    canvas,
+    {
+      quoteText: paragraphs.join("\n\n"),
+      sourceTitle: "书",
+      columns: "double",
+      firstLineIndent: true,
+    },
+    { readingFont: "QuoteOnly", readingFontOpticalScale: 1.1 },
+  );
+  assert.equal(card.columns, 2);
+  assert.equal(card.fontSize, 48 * 0.94 * 1.1);
+  const rows = labels.filter((l) => l.font.endsWith("QuoteOnly"));
+  assert.equal(rows.map((l) => l.text).join(""), paragraphs.join(""));
+  assert.ok(rows.some((l) => l.x === 568));
+  for (const { text, x, font } of rows) {
+    const origin = x < 568 ? 68 : 568;
+    const indent = /^[甲乙]/u.test(text) ? 2 * card.fontSize : 0;
+    assert.equal(x, origin + indent);
+    assert.equal(pixels(font), card.fontSize);
+    assert.ok(indent + Array.from(text).length * pixels(font) <= 444);
+    assert.ok(!/^[。》]|《$/u.test(text));
+  }
+});
+
+test("E1 trims the column spacer and budgets notes, signatures, dividers and footer", () => {
+  const { canvas, labels, rects } = recorder();
+  const card = drawExcerptCardE1(canvas, {
+    quoteText: "春\n夏\n\n秋\n冬",
+    columns: "double",
+    entries: [{ text: "批注\n续行", attribution: "甲" }, { text: "想法" }],
+    sourceTitle: "书",
+    chapterTitle: "小节",
+    publicUrlLabel: "链接",
+  });
+  const label = (text: string) => labels.find((l) => l.text === text)!;
+  assert.equal(card.columns, 2);
+  assert.equal(label("春").x, 68);
+  assert.equal(label("秋").x, 568);
+  assert.equal(label("春").y, label("秋").y);
+  assert.equal(label("夏").y, label("冬").y);
+  const end = 102 + 2 * card.leading;
+  const top = Math.ceil(end) + 40;
+  const noteHeight = 26 + 2 * 58 + 44 + 40 + 58 + 24;
+  const divider = top + noteHeight + 46;
+  const palette = SHARE_CARD_PALETTES.washi;
+  const background = rects.find((r) => r.color === palette.noteBg)!;
+  assert.deepEqual(background, {
+    x: 68,
+    y: top,
+    width: 944,
+    height: noteHeight,
+    color: palette.noteBg,
+  });
+  assert.ok(rects.some((r) => r.width === 5 && r.y === top && r.height === noteHeight));
+  const rule = rects.find((r) => r.width === 2)!;
+  assert.closeTo(rule.y + rule.height, end + 12, 1e-6);
+  assert.ok(rule.y + rule.height < top);
+  assert.ok(label("批注").font.startsWith("400 34px "));
+  assert.equal(label("批注").y, top + 26 + 29);
+  assert.equal(label("续行").y, label("批注").y + 58);
+  const signature = label("—— 甲");
+  assert.ok(signature.font.startsWith("500 26px "));
+  assert.equal(signature.x, 982);
+  assert.equal(signature.y, top + 26 + 116 + 22);
+  const separator = rects.find((r) => r.width === 884 && r.height === 2)!;
+  assert.equal(separator.y, signature.y + 22 + 20);
+  assert.equal(label("想法").y, separator.y + 20 + 29);
+  assert.equal(label("想法").y + 29 + 24, top + noteHeight);
+  assert.ok(rects.some((r) => r.width === 944 && r.height === 2 && r.y === divider));
+  const footer = divider + 36;
+  assert.equal(label("《书》").y, footer + 25);
+  assert.equal(label("链接").y, footer + 50 + 42 + 19);
+  const imprint = divider + 50 + 42 + 38 + 72 + 18;
+  assert.equal(labels.at(-1)!.y, imprint);
+  assert.equal(card.logicalHeight, imprint + 64 + 24);
+});
+
+test("E1 keeps the last row of tall cards within the physical canvas budget", () => {
+  for (const columns of ["single", "auto"] as const) {
+    const { canvas, labels } = recorder();
+    const card = drawExcerptCardE1(canvas, {
+      quoteText: "行\n".repeat(740) + "末",
+      sourceTitle: "书",
+      columns,
+    });
+    assert.equal(card.columns, columns === "auto" ? 2 : 1);
+    assert.ok(canvas.height <= 12_000 && canvas.width * canvas.height <= 14_000_000);
+    const last = labels.find((l) => l.text === "末")!;
+    assert.equal(last.x, columns === "auto" ? 568 : 68);
+    assert.ok((last.y + card.leading / 2) * card.scale <= canvas.height);
+  }
+});
+
+test("E1 cover opt-in, hidden sources and public links", () => {
   for (const [includeSource, showCover] of [
     [true, true],
     [true, false],

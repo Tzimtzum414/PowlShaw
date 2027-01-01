@@ -120,7 +120,7 @@ export function buildGoogleAuthorizeUrl(input: {
   return url.href;
 }
 
-const credential = z.string().min(1).max(2048);
+const credential = z.string().min(1).max(2048).regex(/^\S+$/);
 const tokenRequest = z.discriminatedUnion("grantType", [
   z.strictObject({
     grantType: z.literal("authorization_code"),
@@ -132,7 +132,7 @@ const tokenRequest = z.discriminatedUnion("grantType", [
 ]);
 
 const tokenResponse = z.object({
-  access_token: z.string().min(1),
+  access_token: z.string().min(1).regex(/^\S+$/),
   refresh_token: credential.optional(),
   expires_in: z.number().int().positive(),
   scope: z.string().optional(),
@@ -210,13 +210,17 @@ export async function exchangeGoogleOAuthToken(
       if (response.status === 400 || response.status === 401) {
         if (result?.error === "invalid_grant") throw new GoogleOAuthError("invalid_grant");
         if (
-          result?.error === "invalid_client" &&
+          (result?.error === "invalid_client" || result?.error === "invalid_request") &&
           typeof result?.error_description === "string" &&
-          /client_secret/i.test(result.error_description)
+          /client[_ ]secret/i.test(result.error_description)
         ) {
           throw new GoogleOAuthError("gdrive_secret_invalid");
         }
-        if (result?.error === "invalid_client" || result?.error === "unauthorized_client") {
+        if (
+          result?.error === "invalid_client" ||
+          result?.error === "unauthorized_client" ||
+          result?.error === "redirect_uri_mismatch"
+        ) {
           throw new GoogleOAuthError("gdrive_client_mismatch");
         }
       }

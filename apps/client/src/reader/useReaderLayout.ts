@@ -9,7 +9,13 @@ import {
 } from "react";
 import { getFontCustomScale } from "../lib/local-fonts";
 import { READING_FONT_PRESETS } from "../lib/v3-tokens";
-import { layoutFingerprint, measureBookPages, scrollLeaves, type BookPages } from "./book-pages";
+import {
+  fontFingerprint,
+  layoutFingerprint,
+  measureBookPages,
+  scrollLeaves,
+  type BookPages,
+} from "./book-pages";
 import { clusterAnnotationDots } from "@powlshaw/reader-core";
 import type { CoReadingBubbleItem, ReaderChapter, ReaderTypographyPrefs } from "@/ports/types";
 import type { ReaderPosition, ReaderSettlement, ReaderViewport } from "./ReaderNavigation";
@@ -94,6 +100,9 @@ type LayoutOptions = {
 };
 
 type Measurement = "resize" | "metrics" | "command" | "content";
+// Page samples outlive a mounted track. Never reuse another mount's load ticket.
+let nextFontGeneration = 0;
+
 type Placement = {
   measure: (reason: Measurement) => void;
   commit: () => void;
@@ -138,25 +147,34 @@ export function useReaderLayout({
     columns,
     columnGap,
   }));
+  const fontGeneration = useRef(0);
+  const presetScale =
+    READING_FONT_PRESETS.find((item) => item.key === prefs.fontKey)?.opticalScale ?? 1;
+  const optical = Math.round(presetScale * getFontCustomScale(prefs.fontKey) * 1000) / 1000;
   const measurePages = useEffectEvent((el: HTMLElement, spread: boolean, leaves: number) => {
-    const presetScale =
-      READING_FONT_PRESETS.find((item) => item.key === prefs.fontKey)?.opticalScale ?? 1;
-    const optical = Math.round(presetScale * getFontCustomScale(prefs.fontKey) * 1000) / 1000;
+    const width = track.current?.getBoundingClientRect().width || el.clientWidth;
+    const height =
+      parseFloat(el.style.getPropertyValue("--reader-paged-height")) ||
+      el.getBoundingClientRect().height ||
+      el.clientHeight;
+    const columnWidth = spread ? (width - columnGap) / 2 : width;
     return measureBookPages(
       bookId,
       chapters,
       ordinal,
       layoutFingerprint(el, prefs, spread, optical, {
-        width: track.current?.getBoundingClientRect().width ?? el.clientWidth,
-        height:
-          parseFloat(el.style.getPropertyValue("--reader-paged-height")) ||
-          el.getBoundingClientRect().height,
+        width,
+        height,
+        publisher: chapter.publisher,
+        typography,
+        fontGeneration: fontGeneration.current,
         translationMode: el.querySelector(".reader-translation-inline")
           ? "translation_only"
           : (el.querySelector<HTMLElement>(".reader-translation-block")?.dataset.mode ?? "off"),
         annotationsVisible: !!el.querySelector(".reader-inline-bubble"),
       }),
       leaves,
+      columnWidth > 0 && height > 0 ? columnWidth / height : 1,
     );
   });
   const frame = useRef<HTMLDivElement>(null);
@@ -221,6 +239,7 @@ export function useReaderLayout({
 
   const metrics = JSON.stringify([
     typography,
+    fontFingerprint(prefs, optical),
     columns,
     columnGap,
     prefs.lineHeight,
@@ -230,7 +249,6 @@ export function useReaderLayout({
     chapter.semanticGeneration,
     prefs.typographyV2?.paragraph,
     prefs.typographyV2?.layout,
-    prefs.typographyV2?.font,
   ]);
   const mode = prefs.pageTurnMode;
   const speed = prefs.typographyV2?.navigation?.motionSpeed;
@@ -512,6 +530,9 @@ export function useReaderLayout({
         dirty = force ? reason : (dirty ?? reason);
         return;
       }
+      // A turn or scroll releases its old anchor. A font event can beat the
+      // next capture frame, so recover the committed destination before sizing.
+      if (reason === "metrics" && !anchor.current) remember();
       if (!pendingMetrics()) useFallback = false;
       else if (!useFallback) {
         cancelQuiet();
@@ -576,11 +597,15 @@ export function useReaderLayout({
       if (spread && paged && total === 1) el.dataset.balanced = "true";
       const leaves = measured?.leaves ?? scrollLeaves(el, vertical);
       const target = anchor.current;
+      const hasCharacter =
+        target?.paragraphIndex !== undefined &&
+        target.paragraphIndex >= 0 &&
+        target.startUtf16 !== undefined;
       let requested: number | undefined;
       if (
         target?.landing === "chapter-end" ||
         target?.atEnd ||
-        target?.chapterFraction !== undefined
+        (target?.chapterFraction !== undefined && !hasCharacter)
       ) {
         const fraction =
           target.landing || target.atEnd ? 1 : Math.max(0, Math.min(1, target.chapterFraction!));
@@ -643,7 +668,17 @@ export function useReaderLayout({
       queueMeasure("resize");
     };
     const changed = () => queueMeasure("metrics");
-    const fontChanged = changed;
+    const fontChanged = () => {
+      if (!alive()) return;
+      remember();
+      fontGeneration.current = ++nextFontGeneration;
+      queueMeasure("metrics");
+    };
+    const publisherReady = (event: Event) => {
+      // PublisherCanvas also bubbles a ready event when its fit changes.
+      if (event.target === article) fontChanged();
+      else changed();
+    };
     const visible = () => {
       if (document.hidden) cancelQuiet();
       else queueMeasure("resize");
@@ -689,7 +724,7 @@ export function useReaderLayout({
     const observer = new ResizeObserver(resize);
     observer.observe(el);
     if (!paged && el.firstElementChild) observer.observe(el.firstElementChild);
-    article.addEventListener("ps-publisher-ready", changed);
+    article.addEventListener("ps-publisher-ready", publisherReady);
     article.addEventListener("load", changed, true);
     article.addEventListener(turnSettled, onTurnSettled);
     document.fonts?.addEventListener("loadingdone", fontChanged);
@@ -712,7 +747,7 @@ export function useReaderLayout({
       cancelAnimationFrame(endFrame);
       cancelAnimationFrame(measureFrame);
       observer.disconnect();
-      article.removeEventListener("ps-publisher-ready", changed);
+      article.removeEventListener("ps-publisher-ready", publisherReady);
       article.removeEventListener("load", changed, true);
       article.removeEventListener(turnSettled, onTurnSettled);
       turns?.dispose();

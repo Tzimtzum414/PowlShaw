@@ -3,8 +3,10 @@ use anyhow::{Context, Result, ensure};
 use ps_db::Partition;
 use ps_keystore::KeyStore;
 use ps_reader_host::ReaderHost;
+use ps_sync_byos::extensions::{self, ExtensionPolicy, encrypted_keys};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value as V, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Manager};
 
@@ -91,6 +93,423 @@ pub fn prepare(p: &Partition) -> Result<()> {
     Ok(())
 }
 
+const EXTENSION_POLICY_KEY: &str = "byos_extension_policy_v1";
+
+// Do not propagate serde diagnostics containing values from the IPC payload.
+fn extension_input<'a, T: serde::Deserialize<'a>>(value: &'a V) -> Result<T> {
+    ensure!(value.is_object(), "invalid_extension_input");
+    T::deserialize(value).map_err(|_| anyhow::anyhow!("invalid_extension_input"))
+}
+
+pub(crate) fn load_extension_policy(p: &Partition) -> Result<ExtensionPolicy> {
+    let default = serde_json::to_value(ExtensionPolicy::default())?;
+    let stored = get(p, EXTENSION_POLICY_KEY, default)?;
+    let mut policy: ExtensionPolicy = extension_input(&stored)?;
+    if policy.encrypted_translation_keys {
+        let target = get(p, "byos_history_destination", V::Null)?;
+        policy.encrypted_translation_keys =
+            translation_keys::granted(p, target.as_str().unwrap_or_default())?;
+    }
+    Ok(policy)
+}
+
+fn get_extension_policy(p: &Partition) -> Result<V> {
+    let policy = load_extension_policy(p)?;
+    let mut view = serde_json::to_value(policy)?;
+    if policy.encrypted_translation_keys {
+        view["translationKeysUnlocked"] = json!(translation_keys::unlocked(p)?);
+    }
+    Ok(view)
+}
+
+fn merge_extension_policy(current: ExtensionPolicy, patch: &V) -> Result<ExtensionPolicy> {
+    let patch = patch
+        .as_object()
+        .filter(|map| !map.is_empty())
+        .context("invalid_extension_input")?;
+    let mut merged = serde_json::to_value(current)?;
+    let object = merged.as_object_mut().context("invalid_extension_input")?;
+    for (key, value) in patch {
+        ensure!(
+            object.contains_key(key.as_str()) && value.is_boolean(),
+            "invalid_extension_input"
+        );
+        // Full DTO round trips may repeat the flag. Only the dedicated
+        // command may change it, in either direction.
+        if key == "encryptedTranslationKeys" {
+            ensure!(object.get(key) == Some(value), "invalid_extension_input");
+        }
+        object.insert(key.clone(), value.clone());
+    }
+    serde_json::from_value(merged).map_err(|_| anyhow::anyhow!("invalid_extension_input"))
+}
+
+fn update_extension_policy(p: &Partition, value: &V) -> Result<V> {
+    let tx = p.db.unchecked_transaction()?;
+    let current = load_extension_policy(p)?;
+    let policy = merge_extension_policy(current, value)?;
+    // Persist only the policy DTO, never arbitrary fields supplied by the caller.
+    let normalized = serde_json::to_value(policy)?;
+    set(p, EXTENSION_POLICY_KEY, &normalized)?;
+    tx.commit()?;
+    Ok(normalized)
+}
+
+fn normalized_translation_origin(base_url: &str) -> Result<String> {
+    let url = reqwest::Url::parse(base_url)?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid_translation_key_input"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+fn translation_key_envelope_key(profile_id: &str, base_url: &str) -> String {
+    format!(
+        "byos_translation_key_envelope:{}:{}",
+        profile_id,
+        extensions::assets::sha256(base_url.as_bytes())
+    )
+}
+
+// The local database is the trust boundary. Downloads can only populate
+// incoming. Only a successful foreground operation creates an upload.
+pub(crate) mod translation_keys {
+    use super::*;
+    use encrypted_keys::{CredentialContext, EncryptedCredentialEnvelopeV1 as Envelope};
+    use extensions::{assets::sha256, translation::PortableTranslationProfileV1 as Profile};
+    use serde::{Deserialize, Serialize};
+
+    const GRANT: &str = "byos_translation_key_grant_v2";
+    const INVALID: &str = "invalid_translation_key_input";
+    const ROTATE: &str = "\u{001e}byos-rotate-v1:";
+    pub(crate) const MAX_BODY: usize = 72 * 1024;
+
+    pub(crate) fn destination(p: &Partition) -> Result<String> {
+        let value = get(p, "byos_history_destination", V::Null)?;
+        Ok(value
+            .as_str()
+            .filter(|s| !s.is_empty() && *s != "unconfigured")
+            .context(INVALID)?
+            .to_owned())
+    }
+
+    pub(crate) fn granted(p: &Partition, destination: &str) -> Result<bool> {
+        Ok(!destination.is_empty()
+            && destination != "unconfigured"
+            && get(p, GRANT, V::Null)? == sha256(destination.as_bytes()))
+    }
+
+    pub(crate) fn binding(destination: &str, profile: &Profile) -> String {
+        let mut hash = Sha256::new();
+        for field in ["personal", destination, &profile.id, &profile.base_url] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Revision {
+        pub(crate) revision: u64,
+        pub(crate) envelope: Envelope,
+    }
+
+    impl Revision {
+        pub(crate) fn digest(&self) -> Result<String> {
+            Ok(sha256(&serde_json::to_vec(&self.envelope)?))
+        }
+    }
+
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct State {
+        pub(crate) current: Option<Revision>,
+        pub(crate) incoming: Option<Revision>,
+        pub(crate) upload: bool,
+        #[serde(default)]
+        pub(crate) migrated: bool,
+    }
+
+    impl State {
+        pub(crate) fn load(p: &Partition, scope: &str) -> Result<Self> {
+            let key = format!("byos_translation_key_v2:{scope}");
+            let Some(raw) =
+                p.db.query_row(
+                    "SELECT value FROM client_settings WHERE key=?",
+                    [key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(Self::default());
+            };
+            ensure!(raw.len() <= MAX_BODY * 2, INVALID);
+            let value: Self = serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!(INVALID))?;
+            for item in value.current.iter().chain(&value.incoming) {
+                item.envelope.validate()?;
+            }
+            ensure!(
+                !value.upload || value.current.as_ref().is_some_and(|v| v.revision > 0),
+                INVALID
+            );
+            Ok(value)
+        }
+
+        pub(crate) fn save(&self, p: &Partition, scope: &str) -> Result<()> {
+            set(
+                p,
+                &format!("byos_translation_key_v2:{scope}"),
+                &serde_json::to_value(self)?,
+            )
+        }
+    }
+
+    pub(crate) fn unlocked(p: &Partition) -> Result<bool> {
+        let target = destination(p)?;
+        let mut found = false;
+        for profile in extensions::translation::export_portable_profiles(&p.db)? {
+            let state = State::load(p, &binding(&target, &profile))?;
+            if state.incoming.is_some() {
+                return Ok(false);
+            }
+            found |= state.current.is_some();
+        }
+        Ok(found)
+    }
+
+    fn vault_binding(scope: &str, revision: u64) -> String {
+        // Revision zero is read-only v1. Never use that AAD for a new upload.
+        if revision == 0 {
+            "personal".to_owned()
+        } else {
+            format!("personal_{scope}_{revision}")
+        }
+    }
+
+    fn context<'a>(profile: &'a Profile, origin: &'a str, vault: &'a str) -> CredentialContext<'a> {
+        CredentialContext {
+            vault_id: vault,
+            profile_id: &profile.id,
+            endpoint_origin: origin,
+        }
+    }
+
+    struct Clear(Vec<u8>);
+
+    impl Clear {
+        fn value(&self) -> Result<&str> {
+            std::str::from_utf8(&self.0)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .context(INVALID)
+        }
+    }
+
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.fill(0);
+        }
+    }
+
+    struct Change {
+        slot: String,
+        before: Option<Clear>,
+        after: Clear,
+    }
+
+    fn commit(
+        vault: &mut impl KeyStore,
+        changes: &[Change],
+        tx: rusqlite::Transaction<'_>,
+    ) -> Result<()> {
+        let mut written = 0;
+        let result = (|| {
+            for change in changes {
+                vault
+                    .set(&change.slot, change.after.value()?)
+                    .map_err(|_| anyhow::anyhow!("vault_error"))?;
+                written += 1;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let mut restored = true;
+            for change in changes[..written].iter().rev() {
+                restored &= match &change.before {
+                    Some(old) => vault.set(&change.slot, std::str::from_utf8(&old.0)?),
+                    None => vault.remove(&change.slot),
+                }
+                .is_ok();
+            }
+            ensure!(restored, "vault_rollback_failed");
+        }
+        result
+    }
+
+    pub(super) fn configure(p: &Partition, vault: &mut impl KeyStore, args: &V) -> Result<()> {
+        let enabled = args["enabled"].as_bool().context(INVALID)?;
+        let tx = p.db.unchecked_transaction()?;
+        let mut policy = load_extension_policy(p)?;
+        let previously_enabled = policy.encrypted_translation_keys;
+        policy.encrypted_translation_keys = enabled;
+        set(p, EXTENSION_POLICY_KEY, &serde_json::to_value(policy)?)?;
+        if !enabled {
+            set(p, GRANT, &V::Null)?;
+            return Ok(tx.commit()?);
+        }
+
+        let target = destination(p)?;
+        let input = key_field(args, "passphrase")?;
+        ensure!(input.len() <= 128 * 1024, INVALID);
+        let rotation = input
+            .strip_prefix(ROTATE)
+            .map(serde_json::from_str::<[String; 2]>)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!(INVALID))?;
+        let (current, next) = match rotation.as_ref() {
+            Some([old, new]) => {
+                ensure!(previously_enabled && unlocked(p)? && old != new, INVALID);
+                (old.as_str(), new.as_str())
+            }
+            None => (input, input),
+        };
+        for phrase in [current, next] {
+            ensure!(
+                !phrase.trim().is_empty()
+                    && phrase.len() <= 16 * 1024
+                    && !phrase.starts_with(ROTATE),
+                INVALID
+            );
+        }
+        set(p, GRANT, &json!(sha256(target.as_bytes())))?;
+        let mut changes = Vec::new();
+        let profiles = extensions::translation::export_portable_profiles(&p.db)?;
+        for profile in profiles {
+            let scope = binding(&target, &profile);
+            let slot = encrypted_keys::translation_slot(&profile.id, &profile.base_url);
+            let origin = normalized_translation_origin(&profile.base_url)?;
+            let mut state = State::load(p, &scope)?;
+            // A legacy local envelope is consumed once, only on explicit unlock.
+            if state.incoming.is_none() && state.current.is_none() {
+                let old = translation_key_envelope_key(&profile.id, &profile.base_url);
+                let raw = get(p, &old, V::Null)?;
+                if !raw.is_null() {
+                    state.incoming = Some(Revision {
+                        revision: 0,
+                        envelope: encrypted_keys::read_legacy_envelope(
+                            &serde_json::to_vec(&raw)?,
+                            &profile,
+                        )?,
+                    });
+                    p.db.execute("DELETE FROM client_settings WHERE key=?", [old])?;
+                }
+            }
+            let incoming = state.incoming.is_some();
+            let previous = state.incoming.take().or(state.current.take());
+            let revision = previous.as_ref().map_or(0, |v| v.revision);
+            let opened = previous
+                .as_ref()
+                .map(|item| {
+                    let vault_id = vault_binding(&scope, revision);
+                    encrypted_keys::open_credential(
+                        context(&profile, &origin, &vault_id),
+                        current.as_bytes(),
+                        &item.envelope,
+                    )
+                    .map(Clear)
+                    .map_err(|_| anyhow::anyhow!(INVALID))
+                })
+                .transpose()?;
+            if let Some(clear) = &opened {
+                clear.value()?;
+            }
+            let local = vault
+                .get(&slot)
+                .map_err(|_| anyhow::anyhow!("vault_error"))?
+                .map(|s| Clear(s.into_bytes()));
+            let local_key = local.as_ref().filter(|key| !key.0.is_empty());
+            // A received update wins only after authentication. Otherwise an
+            // explicit repeat operation can publish an edited local key.
+            let install = incoming || local_key.is_none();
+            let Some(key) = (if install { opened.as_ref() } else { local_key }) else {
+                continue;
+            };
+            key.value()?;
+            let changed = opened.as_ref().is_none_or(|old| old.0 != key.0);
+            if revision == 0 || changed || rotation.is_some() {
+                let revision = revision.checked_add(1).context(INVALID)?;
+                let vault_id = vault_binding(&scope, revision);
+                let envelope = encrypted_keys::seal_credential(
+                    context(&profile, &origin, &vault_id),
+                    next.as_bytes(),
+                    &key.0,
+                )?;
+                state.migrated = incoming && revision == 1;
+                state.current = Some(Revision { revision, envelope });
+                state.upload = true;
+            } else {
+                state.current = previous;
+                if incoming {
+                    state.upload = false;
+                }
+            }
+            state.save(p, &scope)?;
+            if install && local_key.is_none_or(|old| old.0 != key.0) {
+                changes.push(Change {
+                    slot,
+                    before: local,
+                    after: opened.context(INVALID)?,
+                });
+            }
+        }
+        commit(vault, &changes, tx)
+    }
+}
+
+pub(crate) fn set_translation_key_sync(
+    p: &Partition,
+    vault: &mut impl KeyStore,
+    a: &V,
+) -> Result<()> {
+    translation_keys::configure(p, vault, a)
+}
+
+fn translation_tool_endpoint(p: &Partition, a: &V) -> Result<String> {
+    ensure!(
+        load_extension_policy(p)?.encrypted_translation_keys
+            && translation_keys::unlocked(p)?
+            && key_field(a, "vaultId")? == "personal",
+        "invalid_translation_key_input"
+    );
+    let id = key_field(a, "profileId")?;
+    let endpoint = key_field(a, "endpointOrigin")?;
+    let profile = extensions::translation::export_portable_profiles(&p.db)?
+        .into_iter()
+        .find(|profile| profile.id == id)
+        .context("invalid_translation_key_input")?;
+    ensure!(
+        endpoint == profile.base_url
+            || endpoint == normalized_translation_origin(&profile.base_url)?,
+        "invalid_translation_key_input"
+    );
+    Ok(profile.base_url)
+}
+
+fn key_field<'a>(args: &'a V, field: &str) -> Result<&'a str> {
+    args[field]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .context("invalid_translation_key_input")
+}
+
 fn optional_origin(args: &V) -> Result<Option<&str>> {
     match &args["origin"] {
         V::Null => Ok(None),
@@ -139,6 +558,7 @@ impl Client {
         let (root, vault) = native::init(app)?;
         let personal = Partition::open_personal_for_startup(&root.join("personal"))?;
         prepare(&personal)?;
+        let _ = sync::attempts::recover_interrupted_attempts(&personal);
         sync::management::load_and_apply_network_prefs(&personal);
         Ok(Self {
             personal,
@@ -729,6 +1149,16 @@ impl Client {
                 crate::v38_commands::dictionary_remove(self, text(a, "dictionaryId")?)
             }
             "dictionary_lookup" => crate::v38_commands::dictionary_lookup(self, a),
+            "dictionary_export_catalog" => crate::v38_commands::dictionary_export_catalog(self),
+            "dictionary_apply_catalog" => {
+                crate::v38_commands::dictionary_apply_catalog(self, &a["catalog"])
+            }
+            "translation_export_portable" => crate::v38_commands::translation_export_portable(self),
+            "translation_apply_portable" => {
+                crate::v38_commands::translation_apply_portable(self, &a["profiles"])
+            }
+            "font_export_portable" => crate::v38_commands::font_export_portable(self),
+            "font_apply_portable" => crate::v38_commands::font_apply_portable(self, &a["bundle"]),
             n if n.starts_with("reader_")
                 || n.starts_with("stats_")
                 || n.starts_with("storage_") =>
@@ -779,6 +1209,69 @@ impl Client {
             }
             "byos_get_network_prefs" => sync::management::get_network_prefs(p),
             "byos_save_network_prefs" => sync::management::save_network_prefs(p, &a["prefs"]),
+            "byos_list_attempts" => sync::management::list_attempts(p),
+            "byos_get_extension_policy" => get_extension_policy(p),
+            "byos_update_extension_policy" => {
+                update_extension_policy(p, &a["policy"])?;
+                sync::refresh_status(p, &self.vault)
+            }
+            "byos_set_translation_key_sync" => {
+                set_translation_key_sync(p, &mut self.vault, a)?;
+                // Return the authoritative local view with this mutation. It is
+                // never persisted in the portable sync policy.
+                let mut status = sync::refresh_status(p, &self.vault)?;
+                status["translationKeyPolicy"] = get_extension_policy(p)?;
+                Ok(status)
+            }
+            "byos_export_extensions" => {
+                let policy: ExtensionPolicy = extension_input(&a["policy"])?;
+                let bundle = extensions::export_extensions(&p.db, policy)?;
+                Ok(serde_json::to_value(bundle)?)
+            }
+            "byos_apply_extensions" => {
+                let bundle = extension_input(&a["bundle"])?;
+                let policy = load_extension_policy(p)?;
+                let result = extensions::apply_extensions(&p.db, bundle, policy)?;
+                Ok(serde_json::to_value(result)?)
+            }
+            "byos_seal_translation_key" => {
+                let endpoint = translation_tool_endpoint(p, a)?;
+                let envelope = encrypted_keys::seal_translation_key(
+                    &mut self.vault,
+                    key_field(a, "passphrase")?,
+                    key_field(a, "profileId")?,
+                    key_field(a, "apiKey")?,
+                    key_field(a, "vaultId")?,
+                    &endpoint,
+                )?;
+                Ok(serde_json::to_value(envelope)?)
+            }
+            "byos_open_translation_key" => {
+                let endpoint = translation_tool_endpoint(p, a)?;
+                // The key is installed in the OS key store. Never return it over IPC.
+                encrypted_keys::open_translation_key(
+                    &mut self.vault,
+                    key_field(a, "passphrase")?,
+                    &extension_input(&a["envelope"])?,
+                    key_field(a, "vaultId")?,
+                    key_field(a, "profileId")?,
+                    &endpoint,
+                )?;
+                Ok(V::Null)
+            }
+            "byos_rewrap_translation_key" => {
+                let endpoint = translation_tool_endpoint(p, a)?;
+                let envelope = encrypted_keys::rewrap_translation_key(
+                    &mut self.vault,
+                    key_field(a, "oldPassphrase")?,
+                    key_field(a, "newPassphrase")?,
+                    &extension_input(&a["envelope"])?,
+                    key_field(a, "vaultId")?,
+                    key_field(a, "profileId")?,
+                    &endpoint,
+                )?;
+                Ok(serde_json::to_value(envelope)?)
+            }
             n if n.starts_with("byos_")
                 || matches!(n, "backup_export_local" | "backup_import_local") =>
             {
@@ -786,5 +1279,87 @@ impl Client {
             }
             _ => remote::execute(self, name, a, app),
         }
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    fn device() -> Result<(tempfile::TempDir, Partition)> {
+        let root = tempfile::tempdir()?;
+        let partition = Partition::open(&root.path().join("partition"), "device")?;
+        prepare(&partition)?;
+        Ok((root, partition))
+    }
+
+    #[test]
+    fn patch_cannot_change_authorization_or_unlock_status() -> Result<()> {
+        let (_root, p) = device()?;
+        for patch in [
+            json!({"encryptedTranslationKeys":true}),
+            json!({"syncReadingHabits":false, "encryptedTranslationKeys":true}),
+            json!({"translationKeysUnlocked":true}),
+            json!({"encrypted_translation_keys":true}),
+        ] {
+            assert!(update_extension_policy(&p, &patch).is_err());
+        }
+        let mut active = ExtensionPolicy::default();
+        active.encrypted_translation_keys = true;
+        assert!(
+            merge_extension_policy(active, &json!({"encryptedTranslationKeys":false})).is_err()
+        );
+        assert_eq!(get(&p, EXTENSION_POLICY_KEY, V::Null)?, V::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_policy_uses_native_defaults_without_writing_settings() -> Result<()> {
+        let (_root, p) = device()?;
+        let default = serde_json::to_value(ExtensionPolicy::default())?;
+        assert_eq!(get_extension_policy(&p)?, default);
+        assert_eq!(get(&p, EXTENSION_POLICY_KEY, V::Null)?, V::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_update_preserves_saved_policy_and_unrelated_settings() -> Result<()> {
+        let (_root, p) = device()?;
+        set(&p, "unrelated", &json!(true))?;
+        let policy = serde_json::to_value(ExtensionPolicy::default())?;
+        assert_eq!(update_extension_policy(&p, &policy)?, policy);
+        for invalid in [V::Null, json!([]), json!(false), json!("{}")] {
+            assert!(update_extension_policy(&p, &invalid).is_err());
+        }
+        assert_eq!(get(&p, "byos_extension_policy_v1", V::Null)?, policy);
+        assert_eq!(get_extension_policy(&p)?, policy);
+        assert_eq!(get(&p, "unrelated", V::Null)?, true);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_policy_is_not_silently_replaced() -> Result<()> {
+        let (_root, p) = device()?;
+        set(&p, EXTENSION_POLICY_KEY, &json!([]))?;
+        assert!(get_extension_policy(&p).is_err());
+        assert_eq!(get(&p, EXTENSION_POLICY_KEY, V::Null)?, json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_extension_fields_do_not_echo_input_in_errors() {
+        let input = json!({ "version": "<REDACTED>" });
+        let error = extension_input::<HashMap<String, u32>>(&input).unwrap_err();
+        assert_eq!(format!("{error:#}"), "invalid_extension_input");
+    }
+
+    #[test]
+    fn key_fields_reject_missing_or_blank_values_without_trimming_valid_input() -> Result<()> {
+        for invalid in [json!({}), json!({"field": 0}), json!({"field": "  "})] {
+            assert!(key_field(&invalid, "field").is_err());
+        }
+        let input = json!({"field": " <REDACTED> "});
+        assert_eq!(key_field(&input, "field")?, " <REDACTED> ");
+        Ok(())
     }
 }

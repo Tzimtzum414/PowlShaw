@@ -217,7 +217,7 @@ function ExcerptEditor({
     }
   });
   const [fallbackKey, setFallbackKey] = useState("");
-  function change(key: keyof ExcerptPreferences, value: boolean) {
+  function change<K extends keyof ExcerptPreferences>(key: K, value: ExcerptPreferences[K]) {
     setOptions((current) => ({ ...current, [key]: value }));
     setStatusMessage(null);
     setCopiedTick(false);
@@ -272,7 +272,11 @@ function ExcerptEditor({
     }
     return {
       ...seed,
-      ...options,
+      columns: options.columns,
+      firstLineIndent: options.firstLineIndent,
+      followReadingFont: options.followReadingFont,
+      includeSource: options.includeSource,
+      includeDate: options.includeDate,
       noteEntries,
       style,
       readingFont,
@@ -495,17 +499,16 @@ function ExcerptEditor({
   };
 
   const handleCopyImage = () => {
+    const copySeq = renderSeqRef.current;
     setStatusMessage(null);
     const filename = buildFilename(
       options.includeSource ? payload.sourceTitle : "excerpt",
       payload.style,
     );
-    const readyBlob =
-      cachedBlobRef.current && cachedBlobRef.current.seq === renderSeqRef.current
-        ? cachedBlobRef.current.blob
-        : null;
+    const readyBlob = cachedBlobRef.current?.seq === copySeq ? cachedBlobRef.current.blob : null;
 
     const finishCopy = (outcome: "copied_native" | "copied_web" | "unsupported") => {
+      if (copySeq !== renderSeqRef.current) return;
       if (copyFeedbackTimerRef.current !== null) {
         window.clearTimeout(copyFeedbackTimerRef.current);
       }
@@ -548,7 +551,12 @@ function ExcerptEditor({
 
   const showMobileLongPressHint = !isNative && isCoarsePointer && previewReady;
 
-  const switches: [keyof ExcerptPreferences, string, boolean][] = [
+  const columnLabels = {
+    auto: p5.shareCardColumnsAuto,
+    single: p5.shareCardColumnsSingle,
+    double: p5.shareCardColumnsDouble,
+  };
+  const switches = [
     ["includeReader", p5.shareCardIncludeReaderLabel, !!readerDisplayName],
     ["includeDate", p5.shareCardIncludeDateLabel, true],
     ["includeChapter", p5.shareCardIncludeChapterLabel, hasChapter],
@@ -560,7 +568,7 @@ function ExcerptEditor({
     ["includeNote", p5.shareCardIncludeNoteLabel, hasNote],
     ["includePublicUrl", p5.shareCardIncludeLinkLabel, hasPublicUrl],
     ["firstLineIndent", p5.shareCardFirstLineIndentLabel, true],
-  ];
+  ] as const;
   const [editingThought, setEditingThought] = useState(false);
   const privacyId = useId();
   const fontLabel = options.followReadingFont
@@ -568,6 +576,7 @@ function ExcerptEditor({
     : p5.shareCardDefaultFontLabel;
   const summary = [
     fontLabel,
+    options.columns !== "auto" && columnLabels[options.columns],
     attach && p5.shareCardIncludeNoteLabel,
     idea && p5.shareCardThoughtLabel,
     options.includeSource &&
@@ -695,6 +704,25 @@ function ExcerptEditor({
                 >
                   {activeReadingFontLabel}
                 </span>
+              </div>
+              <div
+                className="flex flex-wrap items-center gap-x-2 border-b border-[var(--border-hair)]"
+                role="group"
+                aria-label={p5.shareCardColumnsLabel}
+              >
+                <span className="px-3 text-[var(--ink-secondary)]">{p5.shareCardColumnsLabel}</span>
+                {(["auto", "single", "double"] as const).map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className={toggle + " flex-1"}
+                    disabled={exporting}
+                    aria-pressed={options.columns === value}
+                    onClick={() => change("columns", value)}
+                  >
+                    {columnLabels[value]}
+                  </button>
+                ))}
               </div>
               <div
                 className="flex flex-wrap items-center gap-2 py-2"

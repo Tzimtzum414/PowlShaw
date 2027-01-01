@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ps_db::Partition;
 use ps_keystore::KeyStore;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as V, json};
 use std::{
     collections::HashMap,
@@ -39,31 +40,6 @@ fn prune_tickets(map: &mut HashMap<String, PickTicket>) {
             break;
         }
     }
-}
-
-fn dir_size(path: &Path, depth: usize) -> u64 {
-    if depth > 8 {
-        return 0;
-    }
-    let Ok(meta) = path.symlink_metadata() else {
-        return 0;
-    };
-    if meta.is_symlink() {
-        return 0;
-    }
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| dir_size(&entry.path(), depth + 1))
-        .sum()
 }
 
 fn strip_html_tags(html: &str) -> String {
@@ -176,6 +152,7 @@ fn build_profile_from_json(
         temperature: item["temperature"].as_f64().unwrap_or(0.2) as f32,
         concurrency: concurrency.clamp(1, 4),
         target_language: target_lang.to_owned(),
+        proxy: item.get("proxy").filter(|v| !v.is_null()).cloned(),
         allow_local: item
             .get("allowLocal")
             .and_then(|v| v.as_bool())
@@ -650,6 +627,20 @@ pub(crate) fn reader_upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
     reader::illustrations::upgrade_epub(c, book_id)
 }
 
+pub(crate) fn translation_export_portable(c: &Client) -> Result<V> {
+    let db = &c.personal.db;
+    translation::ensure_schema(db)?;
+    let excluded: Vec<_> = ps_sync_byos::extensions::excluded_books(db)?
+        .into_iter()
+        .collect();
+    translation::Profile::export_portable(db, &excluded)
+}
+
+pub(crate) fn translation_apply_portable(c: &mut Client, profiles: &V) -> Result<V> {
+    translation::ensure_schema(&c.personal.db)?;
+    translation::Profile::apply_portable(&c.personal.db, &mut c.vault, profiles)
+}
+
 pub(crate) fn translation_get_settings(c: &Client) -> Result<V> {
     translation::ensure_schema(&c.personal.db)?;
     let raw_profiles = translation::profiles(&c.personal.db, &c.vault)?;
@@ -688,6 +679,10 @@ pub(crate) fn translation_get_settings(c: &Client) -> Result<V> {
             "baseUrl": item["baseUrl"].as_str().unwrap_or_default(),
             "model": item["model"].as_str().unwrap_or_default(),
             "allowLocal":item["allowLocal"]==true,
+            "enabled": true,
+            "proxy": item["proxy"],
+            "targetLanguage": item["targetLanguage"],
+            "concurrency": item["concurrency"],
             "hasApiKey": item["hasApiKey"] == true
         });
         if let Some(prompt) = item["systemPrompt"].as_str().filter(|s| !s.is_empty()) {
@@ -698,14 +693,10 @@ pub(crate) fn translation_get_settings(c: &Client) -> Result<V> {
         }
         providers.push(obj);
     }
-    if active_id.is_none() {
-        active_id = providers
-            .first()
-            .and_then(|p| p["id"].as_str())
-            .map(str::to_owned);
-    }
     Ok(json!({
         "activeProviderId": active_id,
+        "bookSettings": translation::Profile::reader_book_settings(&c.personal.db)?,
+        "readingHabits": ps_sync_byos::extensions::habits::export_habits(&c.personal.db)?,
         "targetLang": target_lang,
         "concurrency": concurrency,
         "providers": providers
@@ -715,6 +706,24 @@ pub(crate) fn translation_get_settings(c: &Client) -> Result<V> {
 pub(crate) fn translation_save_settings(c: &mut Client, args: &V) -> Result<V> {
     translation::ensure_schema(&c.personal.db)?;
     let settings = &args["settings"];
+    let book_settings = settings
+        .get("bookSettings")
+        .filter(|v| !v.is_null())
+        .map(|rows| rows.as_array().context("invalid_settings"))
+        .transpose()?;
+    let habits = settings
+        .get("readingHabits")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value::<ps_sync_byos::extensions::habits::PortableReadingHabitsV1>(
+                v.clone(),
+            )
+            .map_err(|_| anyhow::anyhow!("invalid reading habits"))
+        })
+        .transpose()?;
+    if let Some(value) = &habits {
+        value.validate()?;
+    }
     let target_lang = settings["targetLang"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -777,6 +786,12 @@ pub(crate) fn translation_save_settings(c: &mut Client, args: &V) -> Result<V> {
         "translation_prefs",
         &json!({ "targetLang": target_lang, "concurrency": concurrency }),
     )?;
+    if let Some(rows) = book_settings {
+        translation::Profile::save_reader_book_settings(&c.personal.db, rows)?;
+    }
+    if let Some(value) = &habits {
+        ps_sync_byos::extensions::habits::apply_habits(&c.personal.db, value)?;
+    }
     translation_get_settings(c)
 }
 
@@ -1091,53 +1106,417 @@ pub(crate) fn translation_clear_cache(c: &Client, args: &V) -> Result<V> {
     Ok(json!({ "removed": removed }))
 }
 
-pub(crate) fn dictionary_list(c: &Client) -> Result<V> {
-    dictionary::ensure_schema(&c.personal.db)?;
-    let rows = {
-        let mut q = c.personal.db.prepare(
-            "SELECT id,name,format,relative_path,enabled,sort_order,word_count,created_at
-             FROM dictionaries ORDER BY sort_order,id",
+const FONT_LISTS: [(&str, &str); 3] = [
+    ("favorites", "font_favorites_v1"),
+    ("recents", "font_recents_v1"),
+    ("groups", "font_groups_v1"),
+];
+
+fn font_setting(db: &Connection, key: &str) -> Result<Option<V>> {
+    ps_sync_byos::extensions::client_setting(db, key)
+}
+
+fn set_font_setting(db: &Connection, key: &str, data: &V) -> Result<()> {
+    db.execute(
+        "INSERT INTO client_settings(key,value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, data.to_string()],
+    )?;
+    Ok(())
+}
+
+fn custom_family(value: &V) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// Match the sparse v2 projection used by the library journal. Construct each
+// group from known portable fields, including when reading an older client.
+fn portable_typography(data: &V) -> Result<V> {
+    ensure!(data["version"] == 2, "invalid_typography");
+    let mut result = json!({"version": 2});
+    for (group, keys) in [
+        (
+            "font",
+            &["family", "weight", "visualScale", "publisherMode"][..],
+        ),
+        (
+            "paragraph",
+            &[
+                "lineHeight",
+                "paragraphBefore",
+                "paragraphAfter",
+                "letterSpacing",
+                "wordSpacing",
+                "firstLineIndent",
+                "textAlign",
+            ][..],
+        ),
+        ("layout", &["writingDirection"][..]),
+    ] {
+        for &key in keys {
+            let Some(value) = data[group].get(key) else {
+                continue;
+            };
+            if key == "family" && (custom_family(value) || !font_identifier(value)) {
+                continue;
+            }
+            result[group][key] = if key == "publisherMode" && value == "body" {
+                json!("smart")
+            } else {
+                value.clone()
+            };
+        }
+    }
+    ensure!(
+        ps_sync_byos::valid_typography_v2(&result),
+        "invalid_typography"
+    );
+    Ok(result)
+}
+
+fn merge_typography(mut local: V, incoming: &V) -> Result<V> {
+    let patch = portable_typography(incoming)?;
+    ensure!(local["version"] == 2, "invalid_typography");
+    for group in ["font", "paragraph", "layout"] {
+        if let Some(fields) = patch[group].as_object() {
+            ensure!(
+                local[group].is_null() || local[group].is_object(),
+                "invalid_typography"
+            );
+            for (key, value) in fields {
+                if key == "family" && custom_family(&local[group][key]) {
+                    continue;
+                }
+                local[group][key] = value.clone();
+            }
+        }
+    }
+    Ok(local)
+}
+
+fn font_identifier(value: &V) -> bool {
+    value.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && !custom_family(value)
+            && ps_sync_byos::extensions::translation::portable_text(s)
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    })
+}
+
+fn portable_font_list(kind: &str, data: &V) -> Result<V> {
+    let items = data.as_array().context("invalid_font_settings")?;
+    ensure!(items.len() <= 4096, "invalid_font_settings");
+    let mut out = Vec::new();
+    for item in items {
+        if font_identifier(item) {
+            out.push(item.clone());
+        } else if kind == "groups" && font_identifier(&item["id"]) {
+            let Some(name) = item["name"].as_str().filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 256
+                    && ps_sync_byos::extensions::translation::portable_text(s)
+                    && !s.contains(['/', '\\', ':', '@', '%'])
+                    && !s.chars().any(char::is_control)
+            }) else {
+                continue;
+            };
+            let mut group = json!({"id":item["id"], "name":name});
+            for key in ["fontKeys", "fontIds", "fonts", "members"] {
+                if let Some(fonts) = item[key].as_array() {
+                    group[key] = V::Array(
+                        fonts
+                            .iter()
+                            .filter(|f| font_identifier(f))
+                            .cloned()
+                            .collect(),
+                    );
+                }
+            }
+            out.push(group);
+        } else if kind == "recents" && font_identifier(&item["fontKey"]) {
+            let mut recent = json!({"fontKey":item["fontKey"]});
+            if let Some(time) = item["usedAt"].as_u64() {
+                recent["usedAt"] = json!(time);
+            }
+            out.push(recent);
+        }
+    }
+    Ok(V::Array(out))
+}
+
+fn has_preferences(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='preferences')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn valid_font_target(kind: &str, id: &str) -> bool {
+    (kind == "global" && id == "reader")
+        || (kind == "book"
+            && !id.is_empty()
+            && id.len() <= 256
+            && !id.contains(['/', '\\', '@'])
+            && ps_sync_byos::extensions::translation::portable_text(id)
+            && !id.chars().any(char::is_control))
+}
+
+fn export_fonts(db: &Connection) -> Result<V> {
+    let mut bundle = json!({});
+    for (field, key) in FONT_LISTS {
+        let data = font_setting(db, key)?.unwrap_or_else(|| json!([]));
+        bundle[field] = portable_font_list(field, &data)?;
+    }
+    let mut prefs = Vec::new();
+    let mut has_global = false;
+    if has_preferences(db)? {
+        let excluded = ps_sync_byos::extensions::excluded_books(db)?;
+        let mut q = db.prepare(
+            "SELECT target_kind,target_id,value_json FROM preferences
+             WHERE key='typography.v2' AND scope_key='device' ORDER BY target_kind,target_id",
         )?;
-        q.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, bool>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let items = rows
-        .into_iter()
-        .map(
-            |(id, name, raw_fmt, rel, enabled, sort_order, word_count, created_at)| {
-                let format = match raw_fmt.as_str() {
-                    "stardict" => "stardict",
-                    "mdict" => "mdict",
-                    "json" => "json",
-                    _ => "tsv",
-                };
-                let byte_size = dir_size(&c.personal.dir.join(&rel), 0);
-                json!({
-                    "id": id,
-                    "name": name,
-                    "format": format,
-                    "byteSize": byte_size,
-                    "entryCount": word_count,
-                    "enabled": enabled,
-                    "sortOrder": sort_order,
-                    "state": "ready",
-                    "importedAt": created_at
-                })
-            },
-        )
-        .collect();
-    Ok(V::Array(items))
+        let mut rows = q.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            if !valid_font_target(&kind, &id) || (kind == "book" && excluded.contains(&id)) {
+                continue;
+            }
+            let data: V = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            has_global |= kind == "global";
+            prefs
+                .push(json!({"targetKind":kind,"targetId":id,"value":portable_typography(&data)?}));
+        }
+    }
+    if !has_global && let Some(data) = font_setting(db, "typography.v2")? {
+        prefs.push(json!({
+            "targetKind":"global","targetId":"reader","value":portable_typography(&data)?
+        }));
+    }
+    bundle["preferences"] = V::Array(prefs);
+    Ok(bundle)
+}
+
+fn apply_fonts(db: &Connection, bundle: &V) -> Result<V> {
+    let prefs = bundle["preferences"]
+        .as_array()
+        .context("invalid_font_settings")?;
+    let tx = db.unchecked_transaction()?;
+    let sparse = has_preferences(&tx)?;
+    let mut seen = std::collections::HashSet::new();
+    for row in prefs {
+        let kind = row["targetKind"].as_str().context("invalid_font_target")?;
+        let id = row["targetId"].as_str().context("invalid_font_target")?;
+        ensure!(
+            valid_font_target(kind, id) && seen.insert((kind, id)),
+            "invalid_font_target"
+        );
+        let global = kind == "global";
+        let setting = if global {
+            font_setting(&tx, "typography.v2")?
+        } else {
+            None
+        };
+        if global {
+            let local = setting.clone().unwrap_or_else(|| json!({"version":2}));
+            set_font_setting(
+                &tx,
+                "typography.v2",
+                &merge_typography(local, &row["value"])?,
+            )?;
+        }
+        if sparse {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM preferences WHERE scope_key='device'
+                 AND target_kind=? AND target_id=? AND key='typography.v2'",
+                    params![kind, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let local = match raw {
+                Some(s) => serde_json::from_str(&s)?,
+                None => setting.unwrap_or_else(|| json!({"version":2})),
+            };
+            let merged = merge_typography(local, &row["value"])?;
+            tx.execute(
+                "INSERT INTO preferences(scope_key,target_kind,target_id,key,value_json)
+                 VALUES('device',?,?,'typography.v2',?)
+                 ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET
+                 value_json=excluded.value_json, revision=preferences.revision+1
+                 WHERE preferences.value_json<>excluded.value_json",
+                params![kind, id, merged.to_string()],
+            )?;
+        } else {
+            ensure!(global, "missing_preferences");
+        }
+    }
+    for (field, key) in FONT_LISTS {
+        let data = portable_font_list(field, &bundle[field])?;
+        ensure!(data == bundle[field], "invalid_font_settings");
+        set_font_setting(&tx, key, &data)?;
+    }
+    tx.commit()?;
+    Ok(json!({"applied": prefs.len()}))
+}
+
+pub(crate) fn font_export_portable(c: &Client) -> Result<V> {
+    export_fonts(&c.personal.db)
+}
+
+pub(crate) fn font_apply_portable(c: &Client, bundle: &V) -> Result<V> {
+    apply_fonts(&c.personal.db, bundle)
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    fn database() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE client_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
+        Ok(db)
+    }
+
+    #[test]
+    fn extension_favorites_and_habits_reach_client_settings() -> Result<()> {
+        use ps_sync_byos::extensions::{self, ExtensionPolicy, habits};
+        let a = database()?;
+        let b = database()?;
+        set_font_setting(&a, "font_favorites_v1", &json!(["wenkai", "sans"]))?;
+        let prefs = habits::PortableReadingHabitsV1 {
+            idle_pause_minutes: Some(10),
+            default_highlight_style: "line".into(),
+            preferred_dictionary_ids: vec![],
+            preferred_translation_profile: None,
+            show_annotations_by_default: false,
+        };
+        habits::apply_habits(&a, &prefs)?;
+        let policy = ExtensionPolicy::default();
+        extensions::apply_extensions(&b, extensions::export_extensions(&a, policy)?, policy)?;
+        assert_eq!(export_fonts(&b)?["favorites"], json!(["wenkai", "sans"]));
+        assert_eq!(habits::export_habits(&b)?, Some(prefs));
+        Ok(())
+    }
+
+    #[test]
+    fn font_bundle_strips_device_fields_paths_and_normalizes_legacy_mode() -> Result<()> {
+        let db = database()?;
+        let data = json!({
+            "version":2, "font":{"family":"wenkai","size":19,"weight":500,"publisherMode":"body"},
+            "layout":{"columns":"double","columnGap":32,"maxLineWidth":34,"margins":{"top":8},
+                      "writingDirection":"vertical-rl"},
+            "paragraph":{"lineHeight":2.1},
+            "navigation":{"turnMode":"slide","motionSpeed":"fast"},
+            "statusBar":true
+        });
+        set_font_setting(&db, "typography.v2", &data)?;
+        set_font_setting(
+            &db,
+            "font_favorites_v1",
+            &json!(["wenkai", "file:///sample.ttf"]),
+        )?;
+        set_font_setting(
+            &db,
+            "font_groups_v1",
+            &json!([{
+                "id":"group","name":"Reading","fontKeys":["sans","../sample.ttf"],"path":"sample.ttf"
+            }]),
+        )?;
+        let bundle = export_fonts(&db)?;
+        assert_eq!(
+            bundle["preferences"][0]["value"],
+            json!({
+                "version":2, "font":{"family":"wenkai","weight":500,"publisherMode":"smart"},
+                "layout":{"writingDirection":"vertical-rl"}, "paragraph":{"lineHeight":2.1}
+            })
+        );
+        assert_eq!(bundle["favorites"], json!(["wenkai"]));
+        assert_eq!(bundle["groups"][0]["fontKeys"], json!(["sans"]));
+        assert!(!bundle.to_string().contains("sample.ttf"));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_and_client_preferences_retain_their_own_sizes() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            "CREATE TABLE preferences(scope_key TEXT,target_kind TEXT,target_id TEXT,key TEXT,
+             value_json TEXT,revision INTEGER DEFAULT 1,PRIMARY KEY(scope_key,target_kind,target_id,key))"
+        )?;
+        set_font_setting(
+            &db,
+            "typography.v2",
+            &json!({"version":2,"font":{"size":18}}),
+        )?;
+        db.execute(
+            "INSERT INTO preferences(scope_key,target_kind,target_id,key,value_json)
+             VALUES('device','global','reader','typography.v2',?)",
+            [json!({"version":2,"font":{"size":22}}).to_string()],
+        )?;
+        let mut bundle = export_fonts(&db)?;
+        assert_eq!(bundle["preferences"].as_array().unwrap().len(), 1);
+        bundle["preferences"][0]["value"]["font"] = json!({"family":"sans","size":44});
+        apply_fonts(&db, &bundle)?;
+        let raw: String = db.query_row("SELECT value_json FROM preferences", [], |r| r.get(0))?;
+        let sparse: V = serde_json::from_str(&raw)?;
+        assert_eq!(sparse["font"], json!({"size":22,"family":"sans"}));
+        let setting = font_setting(&db, "typography.v2")?.unwrap();
+        assert_eq!(setting["font"], json!({"size":18,"family":"sans"}));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_preserves_local_custom_family_and_layout_and_rolls_back_bad_lists() -> Result<()> {
+        let db = database()?;
+        let mut local = json!({
+            "version":2,"font":{"family":"b".repeat(32),"size":17},
+            "layout":{"columns":"single","margins":{"top":4}},
+            "navigation":{"turnMode":"scroll","motionSpeed":"fast"}
+        });
+        set_font_setting(&db, "typography.v2", &local)?;
+        let mut bundle = json!({
+            "preferences":[{"targetKind":"global","targetId":"reader","value":{
+                "version":2,"font":{"family":"sans","size":46,"publisherMode":"uniform"},
+                "navigation":{"turnMode":"slide"},"layout":{"columns":"double"}
+            }}],
+            "favorites":["sans"],"recents":[],"groups":[]
+        });
+        apply_fonts(&db, &bundle)?;
+        local["font"]["publisherMode"] = json!("uniform");
+        assert_eq!(font_setting(&db, "typography.v2")?, Some(local.clone()));
+        bundle["preferences"][0]["value"]["font"]["publisherMode"] = json!("preserve");
+        bundle["groups"] = json!(["../bad"]);
+        assert!(apply_fonts(&db, &bundle).is_err());
+        assert_eq!(font_setting(&db, "typography.v2")?, Some(local));
+        Ok(())
+    }
+}
+
+pub(crate) fn dictionary_export_catalog(c: &Client) -> Result<V> {
+    Ok(serde_json::to_value(dictionary::export_catalog(
+        &c.personal.db,
+        &c.personal.dir,
+    )?)?)
+}
+
+pub(crate) fn dictionary_apply_catalog(c: &Client, catalog: &V) -> Result<V> {
+    let entries: Vec<dictionary::PortableDictionaryV1> = serde_json::from_value(catalog.clone())
+        .map_err(|_| anyhow::anyhow!("invalid_dictionary_catalog"))?;
+    dictionary::apply_catalog(&c.personal.db, &entries)?;
+    Ok(json!({"applied": entries.len()}))
+}
+
+pub(crate) fn dictionary_list(c: &Client) -> Result<V> {
+    Ok(V::Array(dictionary::list_merged(
+        &c.personal.db,
+        &c.personal.dir,
+    )?))
 }
 
 pub(crate) fn dictionary_import(c: &Client, app: &AppHandle, source: &V) -> Result<V> {

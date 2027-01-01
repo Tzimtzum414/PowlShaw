@@ -4,6 +4,8 @@ use super::*;
 use serde_json::{Value as V, json};
 use std::{thread, time::Duration};
 
+const CONTENT_VERSION: i64 = 4;
+
 pub fn upgrade_epub(p: &Partition, book: &str, file: &mut File) -> Result<()> {
     upgrade_epub_prioritized(p, book, file, None, |_| {})
 }
@@ -35,7 +37,7 @@ pub fn upgrade_epub_prioritized(
         let tx = p.db.unchecked_transaction()?;
         verify(&tx)?;
         let sink = Sink::new(&tx, book)?;
-        prepared.presentation.save(&sink)?;
+        prepared.save_presentation(&sink)?;
         for &(index, ch) in &order {
             let digest = format!("{:x}", Sha256::digest(&ch.html));
             let spine=tx.query_row("SELECT id FROM spine_items WHERE book_id=? AND ordinal=? AND href=? AND kind=?",
@@ -55,8 +57,8 @@ pub fn upgrade_epub_prioritized(
                 ps_db::content::write_chapter_content(&tx, &spine, &ch.lines, Some(&ch.html))?;
             }
             tx.execute(
-                "UPDATE spine_items SET content_version=3,content_digest=? WHERE id=?",
-                params![digest, spine],
+                "UPDATE spine_items SET content_version=?,content_digest=? WHERE id=?",
+                params![CONTENT_VERSION, digest, spine],
             )?;
             for edit in edits {
                 edit.apply(&tx, book)?;
@@ -66,6 +68,8 @@ pub fn upgrade_epub_prioritized(
             }
             ch.save_title(&tx, &spine, index)?;
             ch.style(&tx, &spine)?;
+            // Identical prose does not imply identical occurrences. Rebuild even
+            // v3 illustrations and inline slots with a missing UTF-16 offset.
             ch.bind(&sink, &spine)?;
         }
         ensure!(
@@ -139,7 +143,7 @@ struct Reflow<'a> {
     before: Vec<usize>,
     after: Vec<usize>,
     images: HashMap<usize, (usize, usize)>,
-    old_to_new_pos: Option<Vec<usize>>,
+    removed: Vec<RemovedIcon>,
 }
 fn visible(lines: &[String]) -> impl Iterator<Item = char> + '_ {
     lines
@@ -153,53 +157,77 @@ fn starts(lines: &[String]) -> Vec<usize> {
         .iter()
         .map(|s| {
             let start = total;
-            total += s.chars().filter(|c| !c.is_whitespace()).count();
+            total += visible_len(s);
             start
         })
         .collect()
 }
-/// Align legacy books whose icon-only footnote links were previously normalized to synthetic `※`.
-/// Only skip `※` in `old` when it matches a real non-text note position in `new`, never deleting real prose `※`.
-fn align_legacy_note_icons(old: &[String], new: &[String], ch: &Chapter) -> Option<Vec<usize>> {
-    let old_chars: Vec<char> = visible(old).collect();
-    let new_chars: Vec<char> = visible(new).collect();
-    if old_chars.len() <= new_chars.len() {
-        return None;
-    }
-    let after = starts(new);
-    let mut expected_new_positions = HashSet::new();
+struct RemovedIcon {
+    // Non-whitespace scalar index in the old chapter, not a UTF-16 offset.
+    old_pos: usize,
+    target: (usize, usize),
+}
+
+/// A run of identical markers can contain real text on either side of an icon.
+/// Compare the entire run, consuming each DOM point at most once. If only part
+/// of an ambiguous run disappeared we cannot safely choose a user's anchor.
+fn align_legacy_note_icons(
+    old: &[String],
+    ch: &Chapter,
+    starts: &[usize],
+) -> Option<Vec<RemovedIcon>> {
+    let mut points = Vec::new();
     for note in &ch.notes {
-        if (note.image.is_some() || note.point)
-            && let Some(line) = new.get(note.paragraph)
-            && let Some(cut) = byte(line, note.start)
-        {
-            let pos =
-                after[note.paragraph] + line[..cut].chars().filter(|c| !c.is_whitespace()).count();
-            expected_new_positions.insert(pos);
+        if note.image.is_none() && !note.point {
+            continue;
         }
+        let line = ch.lines.get(note.paragraph)?;
+        let cut = byte(line, note.start)?;
+        let pos = starts[note.paragraph] + visible_len(&line[..cut]);
+        points.push((pos, note.paragraph, note.start));
     }
-    if expected_new_positions.is_empty() {
-        return None;
-    }
-    let mut map = Vec::with_capacity(old_chars.len() + 1);
-    let mut j = 0usize;
-    let mut skipped = 0usize;
-    for &c in &old_chars {
-        if j < new_chars.len() && c == new_chars[j] {
-            map.push(j);
-            j += 1;
-        } else if c == '※' && expected_new_positions.contains(&j) {
-            map.push(j);
-            skipped += 1;
-        } else {
+    points.sort_unstable();
+    let mut before = visible(old).peekable();
+    let mut after = visible(&ch.lines).peekable();
+    let mut removed = Vec::new();
+    let mut pos = 0;
+    while let Some(c) = before.next() {
+        if c != '※' {
+            if after.next()? != c {
+                return None;
+            }
+            pos += 1;
+            continue;
+        }
+        let mut count = 1usize;
+        while before.next_if_eq(&'※').is_some() {
+            count += 1;
+        }
+        let start = pos;
+        while after.next_if_eq(&'※').is_some() {
+            count = count.checked_sub(1)?;
+            pos += 1;
+        }
+        if count == 0 {
+            continue;
+        }
+        let left = points.partition_point(|p| p.0 < start);
+        let right = points.partition_point(|p| p.0 <= pos);
+        if right - left != count {
             return None;
         }
+        for &(at, paragraph, offset) in &points[left..right] {
+            removed.push(RemovedIcon {
+                old_pos: at + removed.len(),
+                target: (paragraph, offset),
+            });
+        }
     }
-    if j != new_chars.len() || skipped == 0 {
-        return None;
-    }
-    map.push(new_chars.len());
-    Some(map)
+    after.next().is_none().then_some(removed)
+}
+
+fn visible_len(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace()).count()
 }
 fn byte(s: &str, offset: usize) -> Option<usize> {
     let mut units = 0;
@@ -214,19 +242,28 @@ fn byte(s: &str, offset: usize) -> Option<usize> {
 fn coord(v: &V, k: &str) -> Option<usize> {
     v[k].as_u64()?.try_into().ok()
 }
+
+fn in_chapter(v: &V, index: usize, key: &str) -> bool {
+    coord(v, "paragraphIndex").is_some()
+        && match coord(v, "chapterIndex") {
+            Some(i) => i == index,
+            None => v["chapterKey"].as_str() == Some(key),
+        }
+}
+
 impl<'a> Reflow<'a> {
     fn new(old: &'a [String], ch: &'a Chapter) -> Option<Self> {
         let new = &ch.lines;
         if new.is_empty() {
             return None;
         }
-        let old_to_new_pos = if visible(old).eq(visible(new)) {
-            None
-        } else {
-            Some(align_legacy_note_icons(old, new, ch)?)
-        };
         let before = starts(old);
         let after = starts(new);
+        let removed = if visible(old).eq(visible(new)) {
+            Vec::new()
+        } else {
+            align_legacy_note_icons(old, ch, &after)?
+        };
         // Legacy all-block imports have one empty paragraph per image occurrence.
         // A retained illustration and the following text share a character offset.
         let mut images = HashMap::new();
@@ -235,6 +272,19 @@ impl<'a> Reflow<'a> {
             for ((p, _), (slot, _, _)) in blanks.zip(&ch.slots) {
                 images.insert(p, (slot.paragraph, slot.offset_utf16.unwrap_or(0)));
             }
+        } else {
+            // In mixed imports an inline occurrence has no blank of its own.
+            // Keep a retained illustration at its paragraph, not the following
+            // text with the same visible index. Require matching boundaries.
+            let blocks = ch.slots.iter().filter(|(s, _, _)| s.offset_utf16.is_none());
+            if blanks.clone().count() == blocks.clone().count() {
+                for ((p, _), (slot, _, _)) in blanks.zip(blocks) {
+                    let skipped = removed.partition_point(|icon| icon.old_pos < before[p]);
+                    if before[p] - skipped == *after.get(slot.paragraph)? {
+                        images.insert(p, (slot.paragraph, 0));
+                    }
+                }
+            }
         }
         Some(Self {
             old,
@@ -242,7 +292,7 @@ impl<'a> Reflow<'a> {
             before,
             after,
             images,
-            old_to_new_pos,
+            removed,
         })
     }
     fn point(&self, p: usize, offset: usize) -> Option<(usize, usize)> {
@@ -251,18 +301,29 @@ impl<'a> Reflow<'a> {
         if let Some(image) = self.images.get(&p) {
             return Some(*image);
         }
-        let raw_pos = self.before[p] + line[..cut].chars().filter(|c| !c.is_whitespace()).count();
-        let pos = match &self.old_to_new_pos {
-            Some(map) => *map.get(raw_pos)?,
-            None => raw_pos,
-        };
+        let raw_pos = self.before[p] + visible_len(&line[..cut]);
+        let skipped = self.removed.partition_point(|icon| icon.old_pos < raw_pos);
+        // Both edges of an old placeholder collapse to the very same DOM
+        // point, including when the paragraph now contains only an image.
+        if line[cut..].starts_with('※')
+            && let Some(icon) = self.removed.get(skipped).filter(|i| i.old_pos == raw_pos)
+        {
+            return Some(icon.target);
+        }
+        if line[..cut].ends_with('※') && skipped > 0 {
+            let icon = &self.removed[skipped - 1];
+            if icon.old_pos + 1 == raw_pos {
+                return Some(icon.target);
+            }
+        }
+        let pos = raw_pos - skipped;
         let end = cut == line.len() && cut > 0;
         let target = self
             .after
             .partition_point(|&n| n <= pos - usize::from(end && pos > 0))
             .saturating_sub(1);
         let text = &self.new[target];
-        if self.old_to_new_pos.is_none() && self.before[p] == self.after[target] && line == text {
+        if self.before[p].checked_sub(skipped) == Some(self.after[target]) && line == text {
             return Some((target, offset));
         }
         let local = pos - self.after[target];
@@ -274,13 +335,21 @@ impl<'a> Reflow<'a> {
         Some((target, text[..i].encode_utf16().count()))
     }
     fn move_point(&self, v: &mut V) -> Option<()> {
+        let paragraph = coord(v, "paragraphIndex")?;
         let (p, o) = self.point(
-            coord(v, "paragraphIndex")?,
+            paragraph,
             coord(v, "startUtf16")
                 .or_else(|| coord(v, "offsetUtf16"))
                 .or_else(|| coord(v, "offset"))
                 .unwrap_or(0),
         )?;
+        if let Some(end) = coord(v, "endUtf16") {
+            let (last, end) = self.point(paragraph, end)?;
+            if last != p || end < o {
+                return None;
+            }
+            v["endUtf16"] = json!(end);
+        }
         v["paragraphIndex"] = json!(p);
         v["offsetUtf16"] = json!(o);
         for k in ["startUtf16", "offset"] {
@@ -291,7 +360,43 @@ impl<'a> Reflow<'a> {
         Some(())
     }
 
+    // Derive a new quote only from an exact old selection. A global search
+    // for the old marker could anchor a highlight to unrelated printed text.
+    fn mapped_quote<'q>(&self, span: &V, q: &'q str) -> Option<Cow<'q, str>> {
+        if self.removed.is_empty() || !q.contains('※') {
+            return Some(Cow::Borrowed(q));
+        }
+        let p = coord(span, "paragraphIndex")?;
+        let line = self.old.get(p)?;
+        let start = coord(span, "startUtf16")?;
+        let cut = byte(line, start)?;
+        if !line[cut..].starts_with(q)
+            || coord(span, "endUtf16").is_some_and(|end| end != start + q.encode_utf16().count())
+        {
+            return None;
+        }
+        let mut pos = self.before[p] + visible_len(&line[..cut]);
+        let mut next = self.removed.partition_point(|icon| icon.old_pos < pos);
+        let mut text = String::with_capacity(q.len());
+        for c in q.chars() {
+            if c == '※'
+                && self
+                    .removed
+                    .get(next)
+                    .is_some_and(|icon| icon.old_pos == pos)
+            {
+                next += 1;
+            } else {
+                text.push(c);
+            }
+            pos += usize::from(!c.is_whitespace());
+        }
+        Some(Cow::Owned(text))
+    }
+
     fn range(&self, span: &V, q: &str) -> Option<(usize, usize, usize)> {
+        let mapped = self.mapped_quote(span, q)?;
+        let q = mapped.as_ref();
         let exact = |p: usize, b: usize| {
             let text = self.new.get(p)?;
             let rest = text.get(b..)?;
@@ -306,6 +411,9 @@ impl<'a> Reflow<'a> {
             && let Some(hit) = exact(p, byte(&self.new[p], o)?)
         {
             return Some(hit);
+        }
+        if matches!(mapped, Cow::Owned(_)) {
+            return None;
         }
         let pre = span["prefix"].as_str().unwrap_or_default();
         let post = span["suffix"].as_str().unwrap_or_default();
@@ -345,6 +453,12 @@ impl<'a> Reflow<'a> {
         } else {
             ranges.push(self.range(v, quote)?);
         }
+        if ranges.iter().any(|&(_, a, b)| a < b) {
+            ranges.retain(|&(_, a, b)| a < b);
+        } else {
+            // A note on the icon alone is now a point at the image.
+            ranges.truncate(1);
+        }
         let mut parts = vec![];
         let mut spans = vec![];
         for (p, a, b) in ranges {
@@ -360,6 +474,11 @@ impl<'a> Reflow<'a> {
         }
         *quote = parts.join("\n");
         v["exact"] = json!(quote);
+        for k in ["offsetUtf16", "offset"] {
+            if v.get(k).is_some() {
+                v[k] = spans[0]["startUtf16"].clone();
+            }
+        }
         for k in [
             "paragraphIndex",
             "startUtf16",
@@ -391,9 +510,10 @@ impl<'a> Reflow<'a> {
             let Ok(mut v) = serde_json::from_str::<V>(row.get_ref(1)?.as_str()?) else {
                 continue;
             };
-            if coord(&v, "chapterIndex") != Some(index) || coord(&v, "paragraphIndex").is_none() {
+            if !in_chapter(&v, index, key) {
                 continue;
             }
+            v["chapterIndex"] = json!(index);
             let mut quote = row
                 .get::<_, Option<String>>(2)?
                 .unwrap_or_else(|| v["exact"].as_str().unwrap_or_default().into());
@@ -442,10 +562,10 @@ impl<'a> Reflow<'a> {
                 let Some(mut v) = s.as_ref().and_then(|s| serde_json::from_str::<V>(s).ok()) else {
                     continue;
                 };
-                if coord(&v, "chapterIndex") != Some(index) || coord(&v, "paragraphIndex").is_none()
-                {
+                if !in_chapter(&v, index, key) {
                     continue;
                 }
+                v["chapterIndex"] = json!(index);
                 if v["chapterKey"].is_null() {
                     v["chapterKey"] = json!(key);
                 }

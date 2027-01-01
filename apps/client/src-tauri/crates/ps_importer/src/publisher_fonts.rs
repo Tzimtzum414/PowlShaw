@@ -4,6 +4,7 @@ use crate::archive::{Entries, read};
 use std::collections::{HashMap, HashSet};
 use zip::ZipArchive;
 
+pub(super) const MAX_FONTS: usize = 128;
 const LIMIT: usize = 24 << 20;
 const DECODED: usize = 32 << 20;
 
@@ -166,6 +167,7 @@ fn compressed_font_directory_has_a_decoded_limit() -> Result<()> {
 #[derive(Default)]
 pub(super) struct Fonts<'a> {
     pub allowed: HashSet<&'a str>,
+    pub descriptors: std::collections::BTreeMap<String, serde_json::Value>,
     cache: HashMap<&'a str, Option<String>>,
     pub resources: Vec<(&'a str, String)>,
     decoded: usize,
@@ -189,7 +191,8 @@ impl<'a> Fonts<'a> {
         if let Some(id) = self.cache.get(path) {
             return id.clone();
         }
-        if self.cache.len() >= 64 {
+        // Bound failed probes separately. A damaged entry cannot consume a font id.
+        if self.resources.len() >= MAX_FONTS || self.cache.len() >= MAX_FONTS * 4 {
             return None;
         }
         self.cache.insert(path, None);
@@ -209,5 +212,146 @@ impl<'a> Fonts<'a> {
             .push((path, format!("{:x}", Sha256::digest(&data))));
         self.cache.insert(path, Some(id.clone()));
         Some(id)
+    }
+}
+
+// Keep the wire format compatible with fontRefs. Only validated CSS FontFace
+// descriptors can cross IPC. Family names and source URLs stay in the importer.
+fn weight_range(value: &str) -> Option<(u16, u16)> {
+    let weight = |s: &str| match s {
+        "normal" => Some(400),
+        "bold" => Some(700),
+        _ => s.parse::<u16>().ok().filter(|w| (1..=1000).contains(w)),
+    };
+    let mut parts = value.split_ascii_whitespace();
+    let min = weight(parts.next()?)?;
+    let max = match parts.next() {
+        Some(end) => weight(end)?,
+        None => min,
+    };
+    (min <= max && parts.next().is_none()).then_some((min, max))
+}
+
+fn stretch(value: &str) -> Option<String> {
+    if matches!(
+        value,
+        "normal"
+            | "ultra-condensed"
+            | "extra-condensed"
+            | "condensed"
+            | "semi-condensed"
+            | "semi-expanded"
+            | "expanded"
+            | "extra-expanded"
+            | "ultra-expanded"
+    ) {
+        return Some(value.into());
+    }
+    let mut result = Vec::new();
+    let mut min = 0.;
+    for part in value.split_ascii_whitespace() {
+        let width = part.strip_suffix('%')?.parse::<f64>().ok()?;
+        if result.len() == 2 || !(1.0..=1000.0).contains(&width) || width < min {
+            return None;
+        }
+        min = width;
+        result.push(format!("{width}%"));
+    }
+    (!result.is_empty()).then(|| result.join(" "))
+}
+
+fn unicode_range(value: &str) -> Option<String> {
+    fn point(s: &str) -> Option<u32> {
+        if !(1..=6).contains(&s.len()) || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(s, 16).ok().filter(|n| *n <= 0x10ffff)
+    }
+    if value.len() > 1024 {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for part in value.split(',') {
+        let upper = part.trim().to_ascii_uppercase();
+        let range = upper.strip_prefix("U+")?;
+        if ranges.len() >= 64 {
+            return None;
+        }
+        if let Some((start, end)) = range.split_once('-') {
+            if point(start)? > point(end)? {
+                return None;
+            }
+        } else if range.ends_with('?') {
+            let prefix = range.trim_end_matches('?');
+            point(&format!(
+                "{prefix}{}",
+                "F".repeat(range.len() - prefix.len())
+            ))?;
+        } else {
+            point(range)?;
+        }
+        ranges.push(upper);
+    }
+    Some(ranges.join(", "))
+}
+
+pub(super) fn descriptors(fields: &HashMap<String, String>) -> serde_json::Value {
+    use serde_json::json;
+    let mut out = json!({});
+    if let Some((lo, hi)) = fields.get("font-weight").and_then(|v| weight_range(v)) {
+        out["weight"] = json!(if lo == hi {
+            lo.to_string()
+        } else {
+            format!("{lo} {hi}")
+        });
+    }
+    if let Some(style) = fields.get("font-style").map(String::as_str)
+        && matches!(style, "normal" | "italic" | "oblique")
+    {
+        out["style"] = json!(style);
+    }
+    if let Some(width) = fields.get("font-stretch").and_then(|v| stretch(v)) {
+        out["stretch"] = json!(width);
+    }
+    if let Some(range) = fields.get("unicode-range").and_then(|v| unicode_range(v)) {
+        out["unicodeRange"] = json!(range);
+    }
+    out
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn variable_face_keeps_only_bounded_descriptors() {
+        let mut fields = HashMap::from([
+            ("font-weight".into(), "250 900".into()),
+            ("font-style".into(), "italic".into()),
+            ("font-stretch".into(), "75% 125%".into()),
+            ("unicode-range".into(), "u+4e00-9fff, U+1F6??".into()),
+            ("src".into(), "<REDACTED>".into()),
+        ]);
+        assert_eq!(
+            descriptors(&fields),
+            json!({
+                "weight":"250 900","style":"italic","stretch":"75% 125%",
+                "unicodeRange":"U+4E00-9FFF, U+1F6??"
+            })
+        );
+        fields.insert("font-weight".into(), "900 200".into());
+        fields.insert("unicode-range".into(), "U+FF-00, U+110000".into());
+        fields.insert("font-stretch".into(), "NaN%".into());
+        assert_eq!(descriptors(&fields), json!({"style":"italic"}));
+    }
+
+    #[test]
+    fn invalid_ranges_do_not_admit_arbitrary_css() {
+        for input in ["U+??1?", "U+FFFFFF", "U+20,", "U+41;src:url(x)", "U+1-2-3"] {
+            assert!(unicode_range(input).is_none());
+        }
+        assert_eq!(weight_range("bold"), Some((700, 700)));
+        assert_eq!(weight_range("0 1001"), None);
     }
 }

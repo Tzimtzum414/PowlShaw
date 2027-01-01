@@ -1,7 +1,7 @@
 mod chapter;
 pub(super) mod text;
 use super::*;
-use roxmltree::Document;
+use roxmltree::{Document, Node};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use zip::ZipArchive;
@@ -249,11 +249,18 @@ fn recover_html(raw: &str) -> String {
                     .attrs()
                     .find_map(|(name, v)| matches!(name, "href" | "xlink:href").then_some(v))
             }) {
-                out.push_str("<img src=\"");
+                out.push_str(if tag == "image" {
+                    "<image href=\""
+                } else {
+                    "<img src=\""
+                });
                 escape(&mut out, src);
                 out.push('"');
                 for attr in [
                     "alt",
+                    "aria-label",
+                    "width",
+                    "height",
                     "id",
                     "class",
                     "role",
@@ -274,10 +281,8 @@ fn recover_html(raw: &str) -> String {
             }
             continue;
         }
-        // Unwrap SVG and vendor-specific prefixed elements. Keep the ordinary
-        // HTML structure, including inline links for note alignment.
-        if tag != "svg"
-            && tag.starts_with(|c: char| c.is_ascii_alphabetic())
+        // Keep SVG until its viewport and accessible name have been captured.
+        if tag.starts_with(|c: char| c.is_ascii_alphabetic())
             && tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         {
             out.push('<');
@@ -295,6 +300,11 @@ fn recover_html(raw: &str) -> String {
                 "start",
                 "value",
                 "alt",
+                "aria-label",
+                "width",
+                "height",
+                "viewBox",
+                "data-ps-note-icon",
                 "title",
                 "type",
                 "content",
@@ -329,15 +339,25 @@ pub(super) fn parse_page<'a>(raw: &'a str, repaired: &'a mut String) -> Result<D
     Ok(Document::parse(repaired)?)
 }
 
-fn image_links<'a>(body: roxmltree::Node<'a, '_>) -> impl Iterator<Item = &'a str> {
-    body.descendants()
-        .filter_map(|node| match node.tag_name().name() {
-            "img" => node.attribute("src"),
-            "image" => node
-                .attribute("href")
-                .or_else(|| node.attribute(("http://www.w3.org/1999/xlink", "href"))),
-            _ => None,
-        })
+fn image_source<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    match node.tag_name().name() {
+        "img" => node.attribute("src"),
+        "image" => node
+            .attribute("href")
+            .or_else(|| node.attribute(("http://www.w3.org/1999/xlink", "href"))),
+        _ => None,
+    }
+}
+
+fn image_links<'a>(body: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
+    body.descendants().filter_map(image_source)
+}
+
+fn synthetic_icon(n: Node) -> bool {
+    n.is_text()
+        && n.text().is_some_and(|text| text.trim() == "※")
+        && n.parent_element()
+            .is_some_and(|p| p.has_attribute("data-ps-note-icon"))
 }
 
 fn validate_raster_header(bytes: &[u8], declared: Option<image::ImageFormat>) -> bool {
@@ -451,9 +471,10 @@ pub(super) fn text_nodes<'a, 'input>(
 ) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> {
     body.descendants().filter(|n| {
         n.is_text()
+            && !synthetic_icon(*n)
             && !n
                 .ancestors()
-                .any(|a| a.has_tag_name("script") || a.has_tag_name("style"))
+                .any(|a| matches!(a.tag_name().name(), "script" | "style" | "svg" | "image"))
     })
 }
 
@@ -470,7 +491,7 @@ struct Chapter {
     comic: bool,
     size: Option<(u32, u32)>,
     images: Vec<(usize, String, Option<images::Raster>)>,
-    slots: Vec<(ps_reader_host::ImageSlot, &'static str, String)>,
+    slots: Vec<(ps_reader_host::ImageSlot, images::Classification, String)>,
     presentation: Option<String>,
     notes: Vec<epub_notes::Resolved>,
 }
@@ -485,6 +506,13 @@ impl Chapter {
         }
     }
     fn bind(&self, sink: &Sink, spine: &str) -> Result<()> {
+        text::validate_inline_slots(
+            &self.lines,
+            self.slots
+                .iter()
+                .filter(|(_, detail, _)| detail.placement == "inline")
+                .map(|(slot, detail, _)| (slot, detail.kind)),
+        )?;
         let db = sink.db;
         if let Some((width, height)) = self.size {
             db.execute(
@@ -499,10 +527,33 @@ impl Chapter {
             db.prepare_cached("INSERT INTO spine_images(spine_id,ordinal,href,width,height,mime,digest) VALUES(?,?,?,?,?,?,?)")?
               .execute(params![spine,index,name,r.map(|r|r.width),r.map(|r|r.height),r.map(|r|&r.mime),r.map(|r|&r.digest)])?;
         }
-        for (slot, kind, alt) in &self.slots {
-            db.prepare_cached("INSERT INTO spine_image_slots(spine_id,occurrence,image_ordinal,paragraph_index,offset_utf16,kind,alt)
-                SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM spine_images WHERE spine_id=?1 AND ordinal=?3)")?
-              .execute(params![spine,slot.occurrence,slot.image,slot.paragraph,slot.offset_utf16,kind,alt])?;
+        for (slot, detail, alt) in &self.slots {
+            db.prepare_cached(
+                "INSERT INTO spine_image_slots(
+                    spine_id,occurrence,image_ordinal,paragraph_index,offset_utf16,kind,alt,
+                    semantic,placement,action,confidence,size_source,display_width_em,
+                    display_height_em,vertical_align,classifier_version)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16
+                 WHERE EXISTS(SELECT 1 FROM spine_images WHERE spine_id=?1 AND ordinal=?3)",
+            )?
+            .execute(params![
+                spine,
+                slot.occurrence,
+                slot.image,
+                slot.paragraph,
+                slot.offset_utf16,
+                detail.kind,
+                alt,
+                detail.semantic,
+                detail.placement,
+                detail.action,
+                detail.confidence,
+                detail.size_source,
+                detail.display_width_em,
+                detail.display_height_em,
+                detail.vertical_align,
+                images::CLASSIFIER_VERSION,
+            ])?;
         }
         Ok(())
     }
@@ -527,13 +578,35 @@ impl Chapter {
             // stale style ids, without deleting the whole book under one lock.
             db.execute(
                 "INSERT OR REPLACE INTO publisher_chapters
-                 SELECT id,'inline3:'||content_digest,?2 FROM spine_items WHERE id=?1",
+                 SELECT id,'inline4:'||content_digest,?2 FROM spine_items WHERE id=?1",
                 params![spine, data],
             )?;
         }
         Ok(())
     }
 }
+
+// Notes are resolved after segmentation. A resource ordinal alone cannot
+// identify the link when the same bitmap occurs in several places.
+fn bind_image_refs(db: &Connection, book: &str, generation: i64) -> Result<()> {
+    db.execute(
+        "UPDATE spine_image_slots SET target_ref_id=NULL
+         WHERE target_ref_id IS NOT NULL AND spine_id IN
+           (SELECT id FROM spine_items WHERE book_id=?)",
+        [book],
+    )?;
+    db.execute(
+        "UPDATE spine_image_slots AS x SET target_ref_id=l.link_id
+         FROM (SELECT spine_id,image_occurrence,
+                      coalesce(min(CASE WHEN channel='annotation' THEN link_id END),min(link_id)) AS link_id
+               FROM epub_links WHERE book_id=? AND generation=? AND source_kind='image'
+               GROUP BY spine_id,image_occurrence) AS l
+         WHERE x.spine_id=l.spine_id AND x.occurrence=l.image_occurrence",
+        params![book, generation],
+    )?;
+    Ok(())
+}
+
 pub(super) struct Prepared {
     meta: Meta,
     chapters: Vec<Chapter>,
@@ -554,12 +627,25 @@ impl Prepared {
             chapter.bind(sink, &spine)?;
             chapter.style(sink.db, &spine)?;
         }
-        self.presentation.save(sink)?;
+        self.save_presentation(sink)?;
         if self.semantic_complete {
             self.refresh_notes(sink)?;
         }
         Ok(self.meta)
     }
+
+    fn save_presentation(&self, sink: &Sink) -> Result<()> {
+        self.presentation.save(sink)?;
+        // Only a full bind can certify the book. Readers also check each slot.
+        let stamped = sink.db.execute(
+            "UPDATE publisher_books SET manifest=json_set(manifest,'$._classifier',?2)
+             WHERE book_id=?1",
+            params![sink.id, images::CLASSIFIER_VERSION],
+        )?;
+        ensure!(stamped == 1, "missing EPUB publisher manifest");
+        Ok(())
+    }
+
     pub(super) fn refresh_notes(&self, sink: &Sink) -> Result<()> {
         ensure!(
             self.semantic_complete && !sink.db.is_autocommit(),
@@ -588,8 +674,13 @@ impl Prepared {
                 note.insert(sink, &spine, generation, ordinal, &mut seen)?;
             }
         }
+        bind_image_refs(sink.db, book, generation)?;
         sink.db.execute(
-            "UPDATE local_books SET semantic_version=1,semantic_generation=? WHERE id=?",
+            "DELETE FROM epub_index_entries WHERE book_id=? AND generation<>?",
+            params![book, generation],
+        )?;
+        sink.db.execute(
+            "UPDATE local_books SET semantic_version=2,semantic_generation=? WHERE id=?",
             params![generation, book],
         )?;
         sink.db.execute(
@@ -872,6 +963,7 @@ fn parse_package<'a>(
     let mut titles: HashSet<String> = HashSet::new();
     let mut notes = epub_notes::Notes::default();
     let mut publisher = publisher_layout::Publisher::new(doc, opf, entries);
+    let mut image_styles = ImageStyles::new(doc, opf, entries);
     let mut ordinals = Vec::new();
     let mut has_styles = false;
     let mut incomplete = false;
@@ -925,52 +1017,20 @@ fn parse_package<'a>(
                 .descendants()
                 .find(|n| n.has_tag_name("body"))
                 .unwrap_or(x.root_element());
-            let links = epub_notes::references(body, key, entries, &documents);
             let layout = n.attribute("properties").unwrap_or_default();
             let fixed = layout.contains("layout-pre-paginated")
                 || meta.fixed && !layout.contains("layout-reflowable");
             let (paths, refs) = image_sources(key, body, entries, z, &mut rasters, Some(&manifest));
-            let html = clean_chapter(&x.input_text()[body.range()], body, refs.clone());
-            let mut info = HashMap::new();
-            for (i, name) in paths.iter().enumerate() {
-                if rasters.readable(z, name)
-                    && let Ok(bytes) = read(z, name)
-                    && let Ok(meta) = images::Raster::inspect(&bytes)
-                {
-                    info.insert(i, meta);
-                }
-            }
-            let mut hints = HashMap::<usize, Vec<(&str, &str)>>::new();
-            for node in body
-                .descendants()
-                .filter(|n| matches!(n.tag_name().name(), "img" | "image"))
-            {
-                if let Some(i) = image_links(node).next().and_then(|src| refs.get(src))
-                    && let Some(raster) = info.get(i)
-                {
-                    hints.entry(*i).or_default().push((
-                        images::classify(node, raster, fixed),
-                        node.attribute("alt").unwrap_or(""),
-                    ));
-                }
-            }
-            let mut kinds = Vec::new();
-            let mut seen_images = HashMap::<usize, usize>::new();
-            let segments = ps_reader_host::classified_lines(&html, |_, i| {
-                let occurrence = seen_images.entry(i).or_default();
-                let hint = hints
-                    .get(&i)
-                    .and_then(|h| h.get(*occurrence))
-                    .copied()
-                    .unwrap_or(("illustration", ""));
-                *occurrence += 1;
-                kinds.push(hint);
-                matches!(hint.0, "glyph" | "inline" | "formula")
-            });
-
+            let rules = if paths.is_empty() {
+                ImageRules::default()
+            } else {
+                image_styles.load(body, key, entries, z)
+            };
+            let mut page =
+                SegmentedChapter::extract(body, fixed, paths, refs, z, &mut rasters, rules);
             candidates.extend(image_links(body).filter_map(|src| entries.resolve(key, src)));
-            let has_image = !info.is_empty();
-            let lines = segments.lines.into_iter().map(|l| l.0).collect::<Vec<_>>();
+            let has_image = !page.note_slots.is_empty();
+            let lines = &page.chapter.lines;
             let own_title = x
                 .descendants()
                 .find(|n| {
@@ -980,7 +1040,7 @@ fn parse_package<'a>(
                 .filter(|t| !t.is_empty() && titles.insert(t.clone()));
             let title_meta = chapter::metadata(
                 body,
-                &lines,
+                lines,
                 toc.get(key)
                     .and_then(|entries| chapter::title_from_toc(&x, entries)),
                 own_title,
@@ -1005,7 +1065,7 @@ fn parse_package<'a>(
                 }
                 continue;
             }
-            let mut lines = lines;
+            let mut matching_layout = true;
             let ordinal = if let Some(sink) = existing {
                 let Some((index, spine)) = sink
                     .db
@@ -1018,7 +1078,9 @@ fn parse_package<'a>(
                 else {
                     continue;
                 };
-                lines = ps_db::content::read_chapter_content(sink.db, &spine)?.paragraphs;
+                let stored = ps_db::content::read_chapter_content(sink.db, &spine)?.paragraphs;
+                matching_layout = stored == page.chapter.lines;
+                page.chapter.lines = stored;
                 index
             } else {
                 chapters.len()
@@ -1027,10 +1089,27 @@ fn parse_package<'a>(
             if n.attribute("idref").is_some_and(|id| Some(id) == toc_item) {
                 notes.mark_toc(ordinal);
             }
-            notes.collect(ordinal, body, links, &lines, &segments.slots, &title);
+            let reading = page.reading_source(body);
+            let view = reading.as_deref().map(Document::parse).transpose()?;
+            let body = view
+                .as_ref()
+                .map(|doc| {
+                    doc.descendants()
+                        .find(|n| n.has_tag_name("body"))
+                        .unwrap_or(doc.root_element())
+                })
+                .unwrap_or(body);
+            let links = epub_notes::references(body, key, entries, &documents);
+            let lines = &page.chapter.lines;
+            let slots = if matching_layout {
+                page.note_slots.as_slice()
+            } else {
+                &[]
+            };
+            notes.collect(ordinal, body, links, lines, slots, &title);
             // Empty paragraphs are a successful extraction. A skipped chapter
             // (alignment or resource budget) is explicitly unavailable.
-            let data = match publisher.chapter(z, entries, body, key, &lines, fixed) {
+            let data = match publisher.chapter(z, entries, body, key, lines, fixed) {
                 Some((data, styled)) => {
                     has_styles |= styled;
                     data
@@ -1040,28 +1119,12 @@ fn parse_package<'a>(
                     r#"{"unavailable":true}"#.into()
                 }
             };
-            let images = paths
-                .into_iter()
-                .enumerate()
-                .filter(|(_, name)| rasters.readable(z, name))
-                .map(|(i, name)| (i, name.into(), info.remove(&i)))
-                .collect();
-            let slots = segments
-                .slots
-                .into_iter()
-                .zip(kinds)
-                .map(|(s, (kind, alt))| (s, kind, alt.to_owned()))
-                .collect();
             chapters.push(Chapter {
                 key: key.into(),
                 title,
                 title_meta,
-                html,
-                lines,
-                images,
-                slots,
                 presentation: Some(data),
-                ..Default::default()
+                ..page.finish()
             });
         }
     }
@@ -1131,7 +1194,7 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
     let prepared = prepare(file, false, None)?;
     ensure!(prepared.chapters.len() == count, "EPUB spine changed");
     let tx = p.db.unchecked_transaction()?;
-    let sink = Sink::new(&tx, book)?;
+    let mut sink = Sink::new(&tx, book)?;
     let mut matched = vec![];
     for (i, ch) in prepared.chapters.iter().enumerate() {
         let spine:String=tx.query_row("SELECT id FROM spine_items WHERE book_id=?1 AND ordinal=?2 AND href=?3 AND coalesce(stable_chapter_key,href)=?3
@@ -1142,7 +1205,7 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
     for (ch, spine) in prepared.chapters.iter().zip(matched) {
         ch.style(&tx, &spine)?;
     }
-    prepared.presentation.save(&sink)?;
+    prepared.save_presentation(&mut sink)?;
 
     ensure!(
         file.metadata()?.len() == size && file.metadata()?.modified().ok() == stamp,
@@ -1150,6 +1213,413 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
     );
     tx.commit()?;
     Ok(())
+}
+
+// Sheet::compute exposes typography and absolute boxes, but drops normal-flow
+// dimensions. Read just the sizing declarations from the same local sheets.
+// Never evaluate URLs, functions, imports or publisher-supplied markup.
+#[derive(Default)]
+struct ImageStyles<'a> {
+    sheets: HashSet<&'a str>,
+    budget: usize,
+}
+
+impl<'a> ImageStyles<'a> {
+    fn new(doc: &Document, opf: &str, entries: &Entries<'a>) -> Self {
+        let sheets = doc
+            .descendants()
+            .filter(|n| {
+                n.has_tag_name("item")
+                    && n.parent().is_some_and(|p| p.has_tag_name("manifest"))
+                    && n.attribute("media-type")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("text/css"))
+            })
+            .filter_map(|n| entries.resolve(opf, n.attribute("href")?))
+            .collect();
+        Self {
+            sheets,
+            budget: 128 << 20,
+        }
+    }
+
+    fn load(
+        &mut self,
+        body: Node,
+        key: &str,
+        entries: &Entries,
+        z: &mut ZipArchive<&mut File>,
+    ) -> ImageRules {
+        let mut rules = ImageRules::default();
+        let mut left = self.budget.min(2 << 20);
+        for n in body
+            .document()
+            .descendants()
+            .filter(|n| n.has_tag_name("style") || n.has_tag_name("link"))
+            .take(32)
+        {
+            let bytes;
+            let css = if n.has_tag_name("style") {
+                Cow::Borrowed(n.text().unwrap_or_default())
+            } else {
+                if !n
+                    .attribute("rel")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("stylesheet"))
+                {
+                    continue;
+                }
+                let Some(path) = n
+                    .attribute("href")
+                    .filter(|v| !v.contains(':'))
+                    .and_then(|href| entries.resolve(key, href))
+                    .filter(|path| self.sheets.contains(path))
+                else {
+                    continue;
+                };
+                if z.by_name(path).map_or(true, |f| f.size() > left as u64) {
+                    continue;
+                }
+                let Ok(data) = read(z, path) else { continue };
+                bytes = data;
+                decode_markup(&bytes)
+            };
+            if css.len() <= left {
+                left -= css.len();
+                self.budget -= css.len();
+                rules.parse(&css);
+            }
+        }
+        rules.rules.sort_by_key(|rule| rule.specificity);
+        rules
+    }
+}
+
+type ImageFields = HashMap<String, String>;
+
+fn image_declarations(p: &mut cssparser::Parser) -> ImageFields {
+    use cssparser::{Delimiter, ParseError, Token};
+    let mut fields = HashMap::new();
+    for _ in 0..128 {
+        if p.is_exhausted() {
+            break;
+        }
+        let _: Result<(), ParseError<'_, ()>> =
+            p.parse_until_after(Delimiter::Semicolon, |value| {
+                let key = value.expect_ident_cloned()?.to_ascii_lowercase();
+                if !matches!(
+                    key.as_str(),
+                    "display" | "width" | "height" | "max-width" | "max-height" | "vertical-align"
+                ) {
+                    return Err(value.new_custom_error(()));
+                }
+                value.expect_colon()?;
+                let scalar = match value.next()? {
+                    Token::Ident(v) => v.to_ascii_lowercase().to_string(),
+                    Token::Dimension { value, unit, .. } => {
+                        format!("{value}{}", unit.to_ascii_lowercase())
+                    }
+                    Token::Percentage { unit_value, .. } => format!("{}%", unit_value * 100.),
+                    Token::Number { value, .. } if *value == 0. => "0".into(),
+                    _ => return Err(value.new_custom_error(())),
+                };
+                value.expect_exhausted()?;
+                if scalar.len() <= 64 {
+                    fields.insert(key, scalar);
+                }
+                Ok(())
+            });
+    }
+    fields
+}
+
+// Bound the selector subset to tag, id, class, descendant and child selectors.
+// Unsupported selectors are ignored in full, never broadened to their suffix.
+struct ImageRule {
+    path: Vec<String>,
+    specificity: (usize, usize, usize),
+    fields: std::rc::Rc<ImageFields>,
+}
+
+impl ImageRule {
+    fn matches(&self, mut n: Node) -> bool {
+        fn compound(n: Node, word: &str) -> bool {
+            let tag = word.split(['.', '#']).next().unwrap_or_default();
+            if !matches!(tag, "" | "*") && !n.tag_name().name().eq_ignore_ascii_case(tag) {
+                return false;
+            }
+            let mut suffix = &word[tag.len()..];
+            while !suffix.is_empty() {
+                let rest = &suffix[1..];
+                let end = rest.find(['.', '#']).unwrap_or(rest.len());
+                let name = &rest[..end];
+                let matched = if suffix.starts_with('#') {
+                    n.attribute("id") == Some(name)
+                } else {
+                    n.attribute("class")
+                        .filter(|s| s.len() <= 1024)
+                        .is_some_and(|s| s.split_ascii_whitespace().any(|v| v == name))
+                };
+                if name.is_empty() || !matched {
+                    return false;
+                }
+                suffix = &rest[end..];
+            }
+            true
+        }
+        let mut parts = self.path.iter().rev();
+        if !compound(n, parts.next().unwrap()) {
+            return false;
+        }
+        while let Some(part) = parts.next() {
+            let (word, depth) = if part == ">" {
+                let Some(parent) = parts.next() else {
+                    return false;
+                };
+                (parent, 1)
+            } else {
+                (part, 32)
+            };
+            let Some(parent) = n
+                .ancestors()
+                .skip(1)
+                .take(depth)
+                .find(|p| p.is_element() && compound(*p, word))
+            else {
+                return false;
+            };
+            n = parent;
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct ImageRules {
+    rules: Vec<ImageRule>,
+    work: usize,
+    prose: HashSet<roxmltree::NodeId>,
+}
+
+fn paragraph_id(node: Node) -> Option<roxmltree::NodeId> {
+    for a in node.ancestors() {
+        match a.tag_name().name() {
+            "rt" | "rp" | "rtc" | "template" | "figure" => return None,
+            "p" | "div" | "li" | "td" | "dd" | "figcaption" | "h1" | "h2" | "h3" | "h4" | "h5"
+            | "h6" => return Some(a.id()),
+            _ => {}
+        }
+    }
+    None
+}
+
+impl ImageRules {
+    fn parse(&mut self, css: &str) {
+        use cssparser::{Delimiter, ParseError, Parser, ParserInput, Token};
+        let mut input = ParserInput::new(css);
+        let mut p = Parser::new(&mut input);
+        while !p.is_exhausted() && self.rules.len() < 2048 {
+            let head: Result<_, ParseError<'_, ()>> =
+                p.parse_until_before(Delimiter::CurlyBracketBlock | Delimiter::Semicolon, |p| {
+                    p.skip_whitespace();
+                    let start = p.position();
+                    while p.next().is_ok() {}
+                    Ok(p.slice_from(start))
+                });
+            if !matches!(p.next(), Ok(Token::CurlyBracketBlock)) {
+                continue;
+            }
+            let Ok(head) = head else { continue };
+            if head.len() > 2048 || head.trim_start().starts_with('@') {
+                continue;
+            }
+            let Ok(fields) = p.parse_nested_block::<_, _, ()>(|p| Ok(image_declarations(p))) else {
+                continue;
+            };
+            if fields.is_empty() {
+                continue;
+            }
+            let fields = std::rc::Rc::new(fields);
+            for selector in head.split(',').take(2048 - self.rules.len()) {
+                if selector.len() > 256
+                    || !selector.chars().all(|c| {
+                        c.is_alphanumeric() || c.is_ascii_whitespace() || ".#-_*>".contains(c)
+                    })
+                {
+                    continue;
+                }
+                let path: Vec<_> = selector
+                    .replace('>', " > ")
+                    .split_ascii_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                if path.is_empty() || path.len() > 16 || path.last().is_some_and(|v| v == ">") {
+                    continue;
+                }
+                let tags = path
+                    .iter()
+                    .filter(|s| !s.starts_with(['.', '#', '>', '*']))
+                    .count();
+                self.rules.push(ImageRule {
+                    path,
+                    specificity: (
+                        selector.matches('#').count(),
+                        selector.matches('.').count(),
+                        tags,
+                    ),
+                    fields: fields.clone(),
+                });
+            }
+        }
+    }
+
+    fn compute(&mut self, node: Node) -> ImageFields {
+        let mut fields = ImageFields::new();
+        for key in ["width", "height", "display", "vertical-align"] {
+            if let Some(raw) = node.attribute(key).filter(|v| v.len() <= 64) {
+                fields.insert(key.into(), raw.trim().to_ascii_lowercase());
+            }
+        }
+        self.work += self.rules.len() + 1;
+        if self.work <= 8_000_000 {
+            for rule in &self.rules {
+                if rule.matches(node) {
+                    fields.extend(rule.fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+            }
+        }
+        if let Some(css) = node.attribute("style").filter(|s| s.len() <= 4096) {
+            fields.extend(image_declarations(&mut cssparser::Parser::new(
+                &mut cssparser::ParserInput::new(css),
+            )));
+        }
+        fields
+    }
+}
+
+fn length_em(raw: &str) -> Option<f32> {
+    let (value, scale) = if let Some(n) = raw.strip_suffix("rem").or_else(|| raw.strip_suffix("em"))
+    {
+        (n, 1.)
+    } else if let Some(n) = raw.strip_suffix("pt") {
+        (n, 12.)
+    } else {
+        (raw.strip_suffix("px").unwrap_or(raw), 16.)
+    };
+    let em = value.parse::<f32>().ok()? / scale;
+    (em.is_finite() && em > 0.).then_some(em)
+}
+
+// An SVG image's width/height may be in viewBox coordinates. Prefer the
+// viewport's rendered size and keep the inner box as fallback evidence.
+struct ImageEvidence<'a> {
+    element: ImageFields,
+    viewport: ImageFields,
+    alt: &'a str,
+    linked: bool,
+    figure: bool,
+    definition: bool,
+    reference: bool,
+    prose: bool,
+}
+
+impl<'a> ImageEvidence<'a> {
+    fn capture(node: Node<'a, '_>, rules: &mut ImageRules) -> Self {
+        let svg = node.ancestors().find(|n| n.has_tag_name("svg"));
+        let label = |n: Node<'a, '_>| {
+            ["alt", "aria-label", "title"]
+                .into_iter()
+                .filter_map(|name| n.attribute(name))
+                .find(|s| !s.trim().is_empty())
+        };
+        let alt = label(node)
+            .or_else(|| svg.and_then(label))
+            .or_else(|| svg?.children().find(|n| n.has_tag_name("title"))?.text())
+            .or_else(|| svg?.children().find(|n| n.has_tag_name("desc"))?.text())
+            .unwrap_or_default()
+            .trim();
+        let mut evidence = Self {
+            element: rules.compute(node),
+            viewport: svg.map(|s| rules.compute(s)).unwrap_or_default(),
+            alt,
+            linked: false,
+            figure: false,
+            definition: false,
+            reference: false,
+            prose: false,
+        };
+        for a in node.ancestors().filter(|a| a.is_element()) {
+            let tag = a.tag_name().name();
+            evidence.linked |= tag == "a" && a.has_attribute("href");
+            evidence.reference |= epub_notes::noteref(a);
+            evidence.definition |=
+                crate::publisher_styles::role(a) == Some("footnote") || tag == "dd";
+            evidence.figure |= tag == "figure";
+            for word in [
+                a.attribute("class"),
+                a.attribute("role"),
+                a.attribute(("http://www.idpf.org/2007/ops", "type")),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(str::split_ascii_whitespace)
+            {
+                match word.to_ascii_lowercase().trim_start_matches("doc-") {
+                    "cover" | "cover-image" | "figure" | "illustration" => evidence.figure = true,
+                    "noteref" | "note-icon" | "footnote-ref" | "zhushi" => {
+                        evidence.reference = true
+                    }
+                    "footnote-item" | "endnote-item" | "duokan-footnote-item" => {
+                        evidence.definition = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        evidence.prose = paragraph_id(node).is_some_and(|id| rules.prose.contains(&id));
+        evidence
+    }
+
+    fn field(&self, key: &str) -> Option<&str> {
+        self.viewport
+            .get(key)
+            .or_else(|| self.element.get(key))
+            .map(String::as_str)
+    }
+
+    fn size(&self, dimension: &str, maximum: &str) -> Option<f32> {
+        let natural = self.field(dimension).and_then(length_em);
+        let limit = self.field(maximum).and_then(length_em);
+        match (natural, limit) {
+            (Some(n), Some(max)) => Some(n.min(max)),
+            _ => natural.or(limit),
+        }
+    }
+
+    fn classify(
+        &self,
+        node: Node,
+        raster: Option<&images::Raster>,
+        fixed: bool,
+    ) -> images::Classification {
+        let width = self.size("width", "max-width");
+        let height = self.size("height", "max-height");
+        let display_hint = images::DisplayHint {
+            display: self.field("display").map(Into::into),
+            width_em: width,
+            height_em: height,
+            max_width_em: self.field("max-width").and_then(length_em),
+            max_height_em: self.field("max-height").and_then(length_em),
+            vertical_align: self.field("vertical-align").map(Into::into),
+            in_definition_zone: self.definition,
+            in_reference_zone: self.reference,
+            is_explicit_link: self.linked,
+            is_figure_context: self.figure,
+            in_prose: self.prose,
+        };
+        // A readable header need not yield a decodable raster. Retain DOM/CSS
+        // evidence without fabricating intrinsic dimensions or a glyph mask.
+        let unknown = images::Raster::default();
+        images::classify_detailed(node, raster.unwrap_or(&unknown), fixed, &display_hint)
+    }
 }
 
 fn image_sources<'a>(
@@ -1169,8 +1639,8 @@ fn image_sources<'a>(
         if refs.contains_key(src) {
             continue;
         }
-        // Import and stripped-markup repair reserve the same slots, even for a
-        // broken optional raster. Legacy raw-body repair only adds verified images.
+        // Preserve sparse resource ordinals in every package-backed path.
+        // Without a matching package only verified images can be bound.
         let allowed = match manifest {
             Some(items) => items.contains(name) && (raster(name) || rasters.readable(z, name)),
             None => rasters.readable(z, name),
@@ -1184,67 +1654,234 @@ fn image_sources<'a>(
     (paths, refs)
 }
 
-fn clean_chapter(
-    fragment: &str,
-    body: roxmltree::Node<'_, '_>,
-    refs: HashMap<String, usize>,
-) -> String {
-    let normalized = normalize_image_wrappers(fragment, body, &refs);
-    ps_reader_host::sanitize_images(&normalized, move |src| {
-        refs.get(src).map(|i| format!("psimg:{i}"))
-    })
+struct Occurrence<'a> {
+    source: std::ops::Range<usize>,
+    image: Option<usize>,
+    detail: images::Classification,
+    alt: &'a str,
+    bound: bool,
 }
 
-fn normalize_image_wrappers<'a>(
-    fragment: &'a str,
-    body: roxmltree::Node<'_, '_>,
-    refs: &HashMap<String, usize>,
-) -> Cow<'a, str> {
-    if refs.is_empty() {
-        return Cow::Borrowed(fragment);
-    }
+// The sanitizer may drop an element. Give each source its own temporary URL
+// so even two occurrences of one raster cannot consume one another's hints.
+fn normalize_image_wrappers<'a>(fragment: &'a str, body: Node) -> Cow<'a, str> {
+    use std::fmt::Write;
     let base = body.range().start;
-    let mut normalized = String::new();
+    let mut out = String::new();
     let mut cursor = 0;
-    // Replace the entire SVG once, in document order. An HTML img left
-    // inside the SVG namespace may be discarded by the sanitizer.
-    for node in body
-        .descendants()
-        .filter(|n| n.has_tag_name("svg") || n.has_tag_name("image"))
-    {
-        let range = node.range();
-        let start = range.start - base;
-        if start < cursor {
+    let mut occurrence = 0;
+    for node in body.descendants() {
+        let tag = node.tag_name().name();
+        if !matches!(tag, "svg" | "image" | "img") && !synthetic_icon(node) {
             continue;
         }
-        normalized.push_str(&fragment[cursor..start]);
-        for src in image_links(node).filter(|src| refs.contains_key(*src)) {
-            let escaped = src
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;");
-            normalized.push_str("<img src=\"");
-            normalized.push_str(&escaped);
-            normalized.push_str("\"/>");
+        let range = node.range();
+        if range.start - base < cursor {
+            continue;
+        }
+        if tag == "img" {
+            if let Some(src) = node.attribute_node("src") {
+                let attr = src.range();
+                out.push_str(&fragment[cursor..attr.start - base]);
+                write!(out, "src=\"occ-{occurrence}\"").unwrap();
+                cursor = attr.end - base;
+            }
+            occurrence += 1;
+            continue;
+        }
+        out.push_str(&fragment[cursor..range.start - base]);
+        // Replace the whole SVG, including its non-reading title/description.
+        // Preserve every inner image, including missing sources, in DOM order.
+        for _ in node.descendants().filter(|n| is_image(*n)) {
+            write!(out, "<img src=\"occ-{occurrence}\"/>").unwrap();
+            occurrence += 1;
         }
         cursor = range.end - base;
     }
     if cursor == 0 {
         return Cow::Borrowed(fragment);
     }
-    normalized.push_str(&fragment[cursor..]);
-    Cow::Owned(normalized)
+    out.push_str(&fragment[cursor..]);
+    Cow::Owned(out)
 }
 
-// Double-sanitized imports hashed the stripped HTML, which cannot authenticate
-// image order. Check the entire source once, only for books with orphaned bindings.
+fn is_image(node: Node) -> bool {
+    matches!(node.tag_name().name(), "img" | "image")
+}
+
+fn image_markup(fragment: &str, sources: Vec<Option<usize>>) -> String {
+    ps_reader_host::sanitize_images(fragment, move |src| {
+        let occurrence = src.strip_prefix("occ-")?.parse::<usize>().ok()?;
+        sources.get(occurrence)?.map(|i| format!("psimg:{i}"))
+    })
+}
+
+struct SegmentedChapter {
+    chapter: Chapter,
+    // Parallel only until Notes::collect has consumed its dense DOM view.
+    note_slots: Vec<ps_reader_host::ImageSlot>,
+    hints: Vec<(images::Classification, String)>,
+    skipped: Vec<std::ops::Range<usize>>,
+}
+
+impl SegmentedChapter {
+    fn extract<'a>(
+        body: Node,
+        fixed: bool,
+        paths: Vec<&'a str>,
+        refs: HashMap<String, usize>,
+        z: &mut ZipArchive<&mut File>,
+        rasters: &mut Rasters<'a>,
+        mut rules: ImageRules,
+    ) -> Self {
+        let mut chapter = Chapter::default();
+        let mut readable = HashMap::new();
+        for (i, path) in paths.into_iter().enumerate() {
+            if rasters.readable(z, path) {
+                let raster = read(z, path)
+                    .ok()
+                    .and_then(|bytes| images::Raster::inspect(&bytes).ok());
+                readable.insert(i, chapter.images.len());
+                chapter.images.push((i, path.into(), raster));
+            }
+        }
+
+        // Index prose once even for thousands of images in the same paragraph.
+        if !refs.is_empty() {
+            rules.prose.extend(
+                text_nodes(body)
+                    .filter(|n| n.text().is_some_and(|s| !s.trim().is_empty()))
+                    .filter_map(paragraph_id),
+            );
+        }
+        // Capture evidence on the original nodes, before any SVG flattening.
+        let mut occurrences: Vec<_> = body
+            .descendants()
+            .filter(|n| is_image(*n))
+            .map(|node| {
+                let image = image_source(node).and_then(|src| refs.get(src)).copied();
+                let evidence = ImageEvidence::capture(node, &mut rules);
+                let raster = image
+                    .and_then(|i| readable.get(&i))
+                    .and_then(|&index| chapter.images[index].2.as_ref());
+                Occurrence {
+                    source: node.range(),
+                    image,
+                    detail: evidence.classify(node, raster, fixed),
+                    alt: evidence.alt,
+                    bound: false,
+                }
+            })
+            .collect();
+        let fragment = &body.document().input_text()[body.range()];
+        let normalized = normalize_image_wrappers(fragment, body);
+        let indexed = image_markup(
+            &normalized,
+            occurrences
+                .iter()
+                .enumerate()
+                .map(|(id, hint)| hint.image.map(|_| id))
+                .collect(),
+        );
+        let segments = ps_reader_host::classified_lines(&indexed, |_, id| {
+            occurrences
+                .get(id)
+                .is_some_and(|hint| hint.detail.placement == "inline")
+        });
+        // Only the resource ordinal is persisted. Run the same sanitizer on
+        // the original normalized markup, never on already sanitized HTML.
+        chapter.html = if occurrences
+            .iter()
+            .enumerate()
+            .any(|(id, hint)| hint.image.is_some_and(|i| i != id))
+        {
+            image_markup(
+                &normalized,
+                occurrences.iter().map(|hint| hint.image).collect(),
+            )
+        } else {
+            indexed
+        };
+        chapter.lines = segments.lines.into_iter().map(|l| l.0).collect();
+        let mut bound = Vec::new();
+        for mut slot in segments.slots {
+            let id = slot.image;
+            let Some(hint) = occurrences.get_mut(id) else {
+                continue;
+            };
+            let Some(image) = hint.image else { continue };
+            slot.image = image;
+            if readable.contains_key(&image) && !hint.bound {
+                hint.bound = true;
+                bound.push((id, slot, (hint.detail, hint.alt.to_owned())));
+            } else {
+                // A bad declared raster can still reserve a legacy paragraph.
+                // Keep it for reflow, but never offer it as a note source.
+                chapter.slots.push((slot, hint.detail, String::new()));
+            }
+        }
+        bound.sort_unstable_by_key(|(id, _, _)| *id);
+        let (note_slots, hints) = bound
+            .into_iter()
+            .map(|(_, slot, hint)| (slot, hint))
+            .unzip();
+        let skipped = occurrences
+            .into_iter()
+            .filter(|hint| !hint.bound)
+            .map(|hint| hint.source)
+            .collect();
+        Self {
+            chapter,
+            note_slots,
+            hints,
+            skipped,
+        }
+    }
+
+    // references() indexes every img/image. Mask only skipped nodes and
+    // non-reading text, keeping byte positions stable for destination lookup
+    // when resolve() reopens the original XML. Missing icons become points.
+    fn reading_source(&self, body: Node) -> Option<String> {
+        let mut spans = self.skipped.clone();
+        spans.extend(
+            body.descendants()
+                .filter(|n| {
+                    synthetic_icon(*n)
+                        || n.is_text()
+                            && n.ancestors()
+                                .any(|a| matches!(a.tag_name().name(), "svg" | "image"))
+                })
+                .map(|n| n.range()),
+        );
+        if spans.is_empty() {
+            return None;
+        }
+        let mut xml = body.document().input_text().as_bytes().to_vec();
+        for range in spans {
+            xml[range].fill(b' ');
+        }
+        Some(String::from_utf8(xml).expect("XML node ranges are UTF-8 boundaries"))
+    }
+
+    fn finish(mut self) -> Chapter {
+        self.chapter.slots.extend(
+            self.note_slots
+                .into_iter()
+                .zip(self.hints)
+                .map(|(slot, (detail, alt))| (slot, detail, alt)),
+        );
+        self.chapter
+            .slots
+            .sort_unstable_by_key(|(slot, _, _)| slot.occurrence);
+        self.chapter
+    }
+}
+
+// A stored HTML digest cannot authenticate the original image order or CSS.
 fn original_illustrated_source(p: &Partition, book: &str, file: &mut File) -> Result<bool> {
     let identity: Option<String> =
         p.db.query_row(
-            "SELECT stable_identity FROM local_books b WHERE b.id=? AND b.status!='taken_down'
-         AND EXISTS (SELECT 1 FROM spine_items s WHERE s.book_id=b.id
-           AND instr(coalesce(s.html,ps_inflate(s.html_blob)),'<img')>0 AND instr(coalesce(s.html,ps_inflate(s.html_blob)),'psimg:')=0
-           AND EXISTS (SELECT 1 FROM spine_images i WHERE i.spine_id=s.id))",
+            "SELECT stable_identity FROM local_books WHERE id=? AND status!='taken_down'",
             [book],
             |row| row.get(0),
         )
@@ -1272,41 +1909,98 @@ fn original_illustrated_source(p: &Partition, book: &str, file: &mut File) -> Re
 /// Recover missing image sources without replacing edited text.
 pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<()> {
     ensure!(p.scope == "device" && file.metadata()?.len() <= MAX);
+    let stamp = file.metadata()?.modified().ok();
+    let tx = p.db.unchecked_transaction()?;
+    let rows = tx
+        .prepare(
+            "SELECT s.id,s.href,s.ordinal,s.content_digest FROM spine_items s
+             JOIN local_books b ON b.id=s.book_id
+             WHERE b.id=?1 AND b.status!='taken_down' AND s.kind='chapter'
+               AND (instr(lower(coalesce(s.html,ps_inflate(s.html_blob))),'<img')>0
+                 OR instr(lower(coalesce(s.html,ps_inflate(s.html_blob))),'<image')>0)
+               AND (instr(coalesce(s.html,ps_inflate(s.html_blob)),'psimg:')=0
+                 OR NOT EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=s.id)
+                 OR EXISTS(SELECT 1 FROM spine_images i WHERE i.spine_id=s.id AND NOT EXISTS(
+                    SELECT 1 FROM spine_image_slots x WHERE x.spine_id=s.id AND x.image_ordinal=i.ordinal))
+                 OR EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=s.id
+                    AND (x.classifier_version<?2 OR (
+                         (x.kind IN ('glyph','inline','note-icon') OR
+                          (x.kind='formula' AND coalesce(x.placement,'inline')<>'block')) AND
+                         (typeof(x.offset_utf16)<>'integer' OR x.offset_utf16<0)))))",
+        )?
+        .query_map(params![book, images::CLASSIFIER_VERSION], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, usize>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
     let original = original_illustrated_source(p, book, file)?;
     let mut z = ZipArchive::new(&mut *file).context("import_corrupt_archive")?;
     let names = checked_names(&mut z)?;
     let entries = Entries::new(names.iter().map(String::as_str))?;
-    let tx = &p.db;
-    let rows=tx.prepare("SELECT id,href,ordinal,content_digest FROM spine_items WHERE book_id=? AND (instr(lower(coalesce(html,ps_inflate(html_blob))),'<img')>0 OR instr(lower(coalesce(html,ps_inflate(html_blob))),'<image')>0) AND instr(coalesce(html,ps_inflate(html_blob)),'psimg:')=0")?
-        .query_map([book],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,usize>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     // Use the package that actually describes the stored chapters. An
     // earlier, well-formed but empty rootfile may have been skipped at import.
     let chapters: HashSet<_> = rows.iter().map(|row| row.1.as_str()).collect();
-    let (mut rasters, manifest) = package_paths(&mut z, &entries, &names)
-        .into_iter()
-        .find_map(|opf| {
-            let bytes = read(&mut z, opf).ok()?;
-            let raw = decode_markup(&bytes);
-            let doc = Document::parse(&raw).ok()?;
-            if !doc.root_element().has_tag_name("package") {
-                return None;
-            }
-            // Match the first resolvable item per non-empty id, as in parse_package.
-            let mut ids = HashSet::new();
-            let items: HashSet<_> = doc
-                .descendants()
-                .filter(|n| n.has_tag_name("item"))
-                .filter_map(|n| {
-                    let id = n.attribute("id")?;
-                    let path = entries.resolve(opf, n.attribute("href")?)?;
-                    (!id.is_empty() && ids.insert(id)).then_some(path)
-                })
-                .collect();
-            (!items.is_disjoint(&chapters))
-                .then(|| (Rasters::from_manifest(&doc, &entries, opf), items))
-        })
-        .unwrap_or_default();
+    let (mut rasters, manifest, fixed_paths, mut image_styles) =
+        package_paths(&mut z, &entries, &names)
+            .into_iter()
+            .find_map(|opf| {
+                let bytes = read(&mut z, opf).ok()?;
+                let raw = decode_markup(&bytes);
+                let doc = Document::parse(&raw).ok()?;
+                if !doc.root_element().has_tag_name("package") {
+                    return None;
+                }
+                // Match the first resolvable item per non-empty id, as in parse_package.
+                let mut ids = HashMap::new();
+                let items: HashSet<_> = doc
+                    .descendants()
+                    .filter(|n| n.has_tag_name("item"))
+                    .filter_map(|n| {
+                        let id = n.attribute("id")?;
+                        let path = entries.resolve(opf, n.attribute("href")?)?;
+                        if id.is_empty() || ids.contains_key(id) {
+                            return None;
+                        }
+                        ids.insert(id, path);
+                        Some(path)
+                    })
+                    .collect();
+                if items.is_disjoint(&chapters) {
+                    return None;
+                }
+                let fixed = doc.descendants().any(|n| {
+                    n.has_tag_name("meta")
+                        && n.attribute("property") == Some("rendition:layout")
+                        && value(n) == "pre-paginated"
+                });
+                let fixed_paths: HashSet<_> = doc
+                    .descendants()
+                    .filter(|n| n.has_tag_name("itemref"))
+                    .filter_map(|n| {
+                        let layout = n.attribute("properties").unwrap_or_default();
+                        let path = *ids.get(n.attribute("idref")?)?;
+                        (layout.contains("layout-pre-paginated")
+                            || fixed && !layout.contains("layout-reflowable"))
+                        .then_some(path)
+                    })
+                    .collect();
+                Some((
+                    Rasters::from_manifest(&doc, &entries, opf),
+                    items,
+                    fixed_paths,
+                    ImageStyles::new(&doc, opf, &entries),
+                ))
+            })
+            .unwrap_or_default();
     let mut total = 0;
+    let mut repaired_any = false;
     for (spine, key, ordinal, digest) in rows {
         let bytes = read(&mut z, &key)?;
         total += bytes.len() as u64;
@@ -1340,78 +2034,307 @@ pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<
             &entries,
             &mut z,
             &mut rasters,
-            stored_digest.then_some(&manifest),
+            (stored_digest || manifest.contains(key.as_str())).then_some(&manifest),
         );
         if paths.is_empty() {
             continue;
         }
-        let html = clean_chapter(fragment, body, refs);
-        let lines = ps_reader_host::illustrated_lines(&html)
-            .into_iter()
-            .map(|(text, _)| text)
-            .collect::<Vec<_>>();
-        if stored_digest {
-            // The first pass already recorded the correct slots, index and notes.
-            // Restore only the markup when both paragraphs and bindings still agree.
+        let rules = image_styles.load(body, &key, &entries, &mut z);
+        let chapter = SegmentedChapter::extract(
+            body,
+            fixed_paths.contains(key.as_str()),
+            paths,
+            refs,
+            &mut z,
+            &mut rasters,
+            rules,
+        )
+        .finish();
+        if chapter.images.is_empty() {
+            continue;
+        }
+        // A repair must not move any stored text coordinates. Only the
+        // transactional upgrade has authority to remap marks and bookmarks.
+        let stored = ps_db::content::read_chapter_content(&tx, &spine)?;
+        if (stored_digest || !stored.paragraphs.is_empty()) && stored.paragraphs != chapter.lines {
+            continue;
+        }
+        if stored_digest && stored.html.as_deref() != Some(chapter.html.as_str()) {
+            if stored
+                .html
+                .as_deref()
+                .is_some_and(|html| html.contains("psimg:"))
+            {
+                // A bound chapter with different HTML may contain user edits.
+                continue;
+            }
+            // Authenticate the sparse resource ordinals as well as the source.
+            // An orphaned binding at the wrong ordinal must not authorize repair.
             let bindings = tx
                 .prepare("SELECT ordinal,href FROM spine_images WHERE spine_id=? ORDER BY ordinal")?
                 .query_map([&spine], |row| {
                     Ok((row.get::<_, usize>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if bindings.is_empty() {
+            if !bindings
+                .iter()
+                .map(|(i, path)| (*i, path.as_str()))
+                .eq(chapter
+                    .images
+                    .iter()
+                    .map(|(i, path, _)| (*i, path.as_str())))
+            {
                 continue;
             }
-            // Invalid rasters retain a paragraph slot but have no binding.
-            let mut verified = paths
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|&(_, name)| rasters.readable(&mut z, name));
-            if bindings
-                .iter()
-                .all(|(i, path)| verified.next() == Some((*i, path.as_str())))
-                && verified.next().is_none()
-                && ps_db::content::read_chapter_content(tx, &spine)?.paragraphs == lines
-            {
-                let tx = p.db.unchecked_transaction()?;
-                ps_db::content::write_chapter_content(&tx, &spine, &lines, Some(&html))?;
-                tx.execute(
-                    "UPDATE spine_items SET content_digest=? WHERE id=?",
-                    params![format!("{:x}", Sha256::digest(&html)), spine],
-                )?;
-                tx.commit()?;
-            }
-            continue;
         }
-        // A v3 import may have skipped a picture or split text runs differently.
-        // A repair must never silently move an existing text coordinate.
-        let stored = ps_db::content::read_chapter_content(tx, &spine)?;
-        if !stored.paragraphs.is_empty() && stored.paragraphs != lines {
-            continue;
+        ps_db::content::write_chapter_content(&tx, &spine, &chapter.lines, Some(&chapter.html))?;
+        tx.execute(
+            "UPDATE spine_items SET content_digest=? WHERE id=?",
+            params![format!("{:x}", Sha256::digest(&chapter.html)), spine],
+        )?;
+        if !stored_digest {
+            ps_db::index_chapter(&tx, book, ordinal, &chapter.lines)?;
         }
-        let mut images = Vec::new();
-        for (i, name) in paths.into_iter().enumerate() {
-            if let Ok(info) = read(&mut z, name).and_then(|bytes| images::Raster::inspect(&bytes)) {
-                images.push((i, name.to_owned(), Some(info)));
-            }
-        }
-        let tx = p.db.unchecked_transaction()?;
-        ps_db::content::write_chapter_content(&tx, &spine, &lines, Some(&html))?;
-        ps_db::index_chapter(&tx, book, ordinal, &lines)?;
-        Chapter {
-            images,
-            ..Default::default()
-        }
-        .bind(&Sink::new(&tx, book)?, &spine)?;
-        tx.commit()?;
+        chapter.bind(&Sink::new(&tx, book)?, &spine)?;
+        repaired_any = true;
     }
-    if original {
-        drop(z);
-        let parsed = prepare(file, false, Some(&Sink::new(&p.db, book)?))?;
-        let tx = p.db.unchecked_transaction()?;
-        parsed.refresh_notes(&Sink::new(&tx, book)?)?;
-        tx.commit()?;
+    drop(z);
+    if original && repaired_any {
+        let sink = Sink::new(&tx, book)?;
+        let parsed = prepare(file, false, Some(&sink))?;
+        if !parsed.semantic_complete {
+            // Do not publish a partial set of slots or lose old annotations.
+            return Ok(());
+        }
+        parsed.refresh_notes(&sink)?;
+    } else if repaired_any {
+        let generation = tx.query_row(
+            "SELECT semantic_generation FROM local_books WHERE id=?",
+            [book],
+            |r| r.get(0),
+        )?;
+        bind_image_refs(&tx, book, generation)?;
     }
+    ensure!(
+        file.metadata()?.modified().ok() == stamp,
+        "source changed during repair"
+    );
+    tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod image_pipeline_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn fixture(path: &Path, body: &str, css: &str) -> Result<()> {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(512, 512).write_to(&mut png, image::ImageFormat::Png)?;
+        let mut zip = ZipWriter::new(File::create(path)?);
+        let page =
+            format!("<html><head><link rel='stylesheet' href='book.css'/></head>{body}</html>");
+        for (name, bytes) in [
+            (
+                "book.opf",
+                b"<package><manifest>
+                <item id='p' href='p.xhtml' media-type='application/xhtml+xml'/>
+                <item id='i' href='art.png' media-type='image/png'/>
+                <item id='bad' href='bad.png' media-type='image/png'/>
+                <item id='css' href='book.css' media-type='text/css'/>
+                </manifest><spine><itemref idref='p'/></spine></package>"
+                    .as_slice(),
+            ),
+            ("p.xhtml", page.as_bytes()),
+            ("book.css", css.as_bytes()),
+            ("art.png", png.get_ref().as_slice()),
+            ("bad.png", b"invalid".as_slice()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(bytes)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cascade_constrains_svg_viewport_before_normalization() -> Result<()> {
+        let doc = Document::parse(
+            "<body><section class='note'><svg width='512' height='512' style='max-height:12pt'
+            aria-label='reference'><image href='art.png' width='512' height='512'/></svg></section></body>"
+        )?;
+        let node = doc.descendants().find(|n| is_image(*n)).unwrap();
+        let mut rules = ImageRules::default();
+        rules.parse(
+            ".note > svg {display:inline-block;max-width:1em;vertical-align:middle}
+                     svg {max-width:20em;max-height:320px} .other svg {display:block}",
+        );
+        rules.rules.sort_by_key(|rule| rule.specificity);
+        let evidence = ImageEvidence::capture(node, &mut rules);
+        assert_eq!(evidence.size("width", "max-width"), Some(1.));
+        assert_eq!(evidence.size("height", "max-height"), Some(1.));
+        assert_eq!(evidence.field("vertical-align"), Some("middle"));
+        assert_eq!(evidence.field("display"), Some("inline-block"));
+        assert_eq!(evidence.alt, "reference");
+        assert_eq!(length_em("100%"), None);
+        assert_eq!(length_em("-1em"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_broken_images_do_not_steal_later_references() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let path = dir.path().join("sparse.epub");
+        fixture(
+            &path,
+            "<body><p>𠮷<img/><img src='missing.png'/>\
+            <a role='doc-noteref' href='#fn1'><img src='bad.png'/></a>甲\
+            <a role='doc-noteref' href='#fn2'><img src='art.png'/></a>乙</p>\
+            <aside id='fn1'>one</aside><aside id='fn2'>two</aside></body>",
+            "",
+        )?;
+        let book = import(&mut p, &path, Mode::Link)?;
+        let lines = ps_db::content::read_chapter_content(&p.db, &format!("{book}-0"))?.paragraphs;
+        assert_eq!(lines[0], "𠮷甲乙");
+        let missing: (String, Option<usize>, usize) = p.db.query_row(
+            "SELECT source_kind,image_occurrence,start_utf16 FROM epub_links WHERE target_fragment='fn1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        assert_eq!(missing, ("point".into(), None, 2));
+        let linked: (usize, usize, usize, String) = p.db.query_row(
+            "SELECT l.start_utf16,x.offset_utf16,x.image_ordinal,x.kind FROM epub_links l
+             JOIN spine_image_slots x ON l.spine_id=x.spine_id AND l.image_occurrence=x.occurrence
+             WHERE l.target_fragment='fn2' AND l.source_kind='image' AND l.end_utf16 IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(linked, (3, 3, 1, "note-icon".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn svg_note_uses_viewport_css_and_accessible_name_without_consuming_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("svg.epub");
+        fixture(
+            &path,
+            "<body><section class='notes-in-text'><p>※𠮷\
+            <a role='doc-noteref' href='#fn1'><svg width='512' height='512' viewBox='0 0 512 512'>\
+            <title>note label</title><image href='art.png' width='512' height='512'/></svg>\
+            <span data-ps-note-icon='1'>※</span></a>※乙</p></section><aside id='fn1'>note</aside></body>",
+            ".notes-in-text svg {display:inline-block;max-width:1em;height:16px;vertical-align:middle}",
+        )?;
+        let prepared = prepare(&mut File::open(&path)?, false, None)?;
+        assert!(prepared.semantic_complete);
+        let ch = &prepared.chapters[0];
+        assert_eq!(ch.lines[0], "※𠮷※乙");
+        let (slot, detail, alt) = &ch.slots[0];
+        assert_eq!(
+            (detail.kind, alt.as_str(), slot.offset_utf16),
+            ("note-icon", "note label", Some(3))
+        );
+        assert!(
+            ch.notes
+                .iter()
+                .any(|n| n.point && n.image == Some(slot.occurrence) && n.start == 3)
+        );
+        assert!(!ch.html.contains("<svg"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_raster_has_independent_inline_block_and_figure_slots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mixed.epub");
+        fixture(
+            &path,
+            "<body><section class='story'><p>A<img src='art.png'/>B</p>\
+            <p><img class='small' src='art.png'/></p>\
+            <p>C<img class='plate' src='art.png'/>D</p>\
+            <figure><img src='art.png'/></figure></section></body>",
+            "img.small {height:512px} .story p > img.small {height:1em;vertical-align:baseline} \
+             .story img.plate {display:block}",
+        )?;
+        let prepared = prepare(&mut File::open(&path)?, false, None)?;
+        let ch = &prepared.chapters[0];
+        assert_eq!(ch.images.len(), 1);
+        assert_eq!(ch.lines[0], "AB");
+        assert_eq!(ch.html.matches("psimg:0").count(), 4);
+        assert_eq!(
+            ch.slots
+                .iter()
+                .map(|(s, k, _)| (s.image, k.kind, s.offset_utf16))
+                .collect::<Vec<_>>(),
+            [
+                (0, "inline", Some(1)),
+                (0, "inline", Some(0)),
+                (0, "illustration", None),
+                (0, "illustration", None)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn raw_and_stripped_repairs_restore_inline_slots_but_never_replace_edited_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let path = dir.path().join("repair.epub");
+        let body = "<body><p>𠮷<a role='doc-noteref' href='#fn1'><img src='art.png'/></a>乙</p>\
+            <figure><img src='art.png'/></figure><aside id='fn1'>note</aside></body>";
+        fixture(&path, body, "")?;
+        let book = import(&mut p, &path, Mode::Link)?;
+        let spine = format!("{book}-0");
+        let original = ps_db::content::read_chapter_content(&p.db, &spine)?;
+        let html = original.html.as_deref().unwrap();
+        let stripped = ps_reader_host::sanitize_images(html, |_| None);
+        for raw in [true, false] {
+            p.db.execute("DELETE FROM spine_image_slots WHERE spine_id=?", [&spine])?;
+            if raw {
+                p.db.execute("DELETE FROM spine_images WHERE spine_id=?", [&spine])?;
+            }
+            let tx = p.db.unchecked_transaction()?;
+            ps_db::content::write_chapter_content(
+                &tx,
+                &spine,
+                &original.paragraphs,
+                Some(&stripped),
+            )?;
+            tx.commit()?;
+            let digest = Sha256::digest(if raw { body } else { &stripped });
+            p.db.execute(
+                "UPDATE spine_items SET content_digest=? WHERE id=?",
+                params![format!("{digest:x}"), spine],
+            )?;
+            repair_epub_images(&p, &book, &mut File::open(&path)?)?;
+            let restored = ps_db::content::read_chapter_content(&p.db, &spine)?;
+            assert_eq!(restored.paragraphs, original.paragraphs);
+            assert_eq!(restored.html.as_deref(), Some(html));
+            assert!(p.db.query_row(
+                "SELECT count(*)=2 AND min(classifier_version)=1 AND count(semantic)=2
+                 AND count(placement)=2 AND count(action)=2 AND count(confidence)=2
+                 AND count(size_source)=2 AND sum(kind='note-icon' AND offset_utf16=2)=1
+                 AND sum(kind='illustration' AND offset_utf16 IS NULL)=1 FROM spine_image_slots WHERE spine_id=?",
+                [&spine], |r| r.get::<_, bool>(0))?);
+        }
+        let tx = p.db.unchecked_transaction()?;
+        ps_db::content::write_chapter_content(
+            &tx,
+            &spine,
+            &["edited".to_owned()],
+            Some(&stripped),
+        )?;
+        tx.commit()?;
+        p.db.execute(
+            "UPDATE spine_items SET content_digest=? WHERE id=?",
+            params![format!("{:x}", Sha256::digest(body)), spine],
+        )?;
+        repair_epub_images(&p, &book, &mut File::open(&path)?)?;
+        assert_eq!(
+            ps_db::content::read_chapter_content(&p.db, &spine)?.paragraphs,
+            ["edited"]
+        );
+        Ok(())
+    }
 }

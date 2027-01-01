@@ -53,13 +53,13 @@ it("keeps per-book overrides sparse through merge, serialization and reset", () 
     expect(typographyOverrideSchema.safeParse(bad).success).toBe(false);
 });
 it("accepts only structured book styles and declared font refs", () => {
-  const fonts = ["body", "heading"];
+  const fonts = ["f0", "f1"];
   const manifest = {
     version: 1,
     fontRefs: fonts,
     styles: {
-      body: { fontRef: "body" },
-      heading: { fontRef: "heading", semanticRole: "heading", relativeFontSize: 1.5 },
+      body: { fontRef: "f0" },
+      heading: { fontRef: "f1", semanticRole: "heading", relativeFontSize: 1.5 },
     },
   };
   expect(publisherStyleManifestSchema.parse(manifest)).toEqual(manifest);

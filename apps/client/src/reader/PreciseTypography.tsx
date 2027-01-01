@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import {
   DEFAULT_READER_TYPOGRAPHY_V2 as defaults,
   mergeTypographyOverrides,
@@ -11,88 +11,17 @@ import { fieldPatch, fieldValue } from "../lib/typography";
 import { WarmSwitch } from "@/components/primitives";
 import type { ReadingFontPreset } from "@/lib/v3-tokens";
 
-const WEIGHT_NAMES: Record<number, string> = {
-  100: "极细",
-  200: "特细",
-  300: "细",
-  400: "常规",
-  500: "中等",
-  600: "半粗",
-  700: "粗",
-  800: "特粗",
-  900: "极粗",
-};
-
-function WeightCapabilityControl({
-  activeFont,
-  value,
-  onChange,
-}: {
-  activeFont?: ReadingFontPreset | undefined;
-  value: number;
-  onChange: (weight: number) => void;
-}) {
-  if (activeFont?.isVariable && activeFont.weightMin && activeFont.weightMax) {
-    const min = Math.max(300, activeFont.weightMin);
-    const max = Math.min(700, activeFont.weightMax);
-    return (
-      <div className="type-number">
-        <label htmlFor="reader-variable-weight">
-          可变字重（{min}–{max}）
-        </label>
-        <output className="ps-tabular">{value}</output>
-        <input
-          id="reader-variable-weight"
-          aria-label="可变字重滑杆"
-          type="range"
-          min={min}
-          max={max}
-          step={10}
-          value={Math.max(min, Math.min(max, value))}
-          onChange={(e) => onChange(e.currentTarget.valueAsNumber)}
-        />
-      </div>
-    );
+function weightSupport(font?: ReadingFontPreset) {
+  if (font?.isVariable) {
+    const { weightMin, weightMax } = font;
+    return weightMin && weightMax && weightMin <= weightMax
+      ? `当前字体支持可变字重 ${weightMin}–${weightMax}。`
+      : "当前字体支持可变字重。";
   }
-  const available = (activeFont?.weights ?? [400]).filter((w) => w >= 300 && w <= 700);
-  const effective = available.length ? available : [400];
-  if (effective.length <= 1) {
-    const only = effective[0] ?? 400;
-    return (
-      <div className="flex min-h-11 items-center justify-between gap-2 py-1">
-        <span className="ps-ui-label text-[13px] text-[var(--ink-primary)]">字重</span>
-        <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
-          {WEIGHT_NAMES[only] ?? only} · 此字体仅一种字重
-        </span>
-      </div>
-    );
-  }
-  const nearest = effective.reduce((best, w) =>
-    Math.abs(w - value) < Math.abs(best - value) ? w : best,
-  );
-  return (
-    <div className="flex flex-col gap-1.5 py-1">
-      <div className="flex items-center justify-between gap-2">
-        <span className="ps-ui-label text-[13px] text-[var(--ink-primary)]">字重</span>
-        <span className="ps-ui-label text-[12px] text-[var(--ink-muted)]">
-          {WEIGHT_NAMES[nearest] ?? nearest}（{nearest}）
-        </span>
-      </div>
-      <div className="flex flex-wrap gap-1.5" role="group" aria-label="选择字体字重">
-        {effective.map((w) => (
-          <button
-            key={w}
-            type="button"
-            className="reader-action reader-choice min-h-[44px] text-[13px]"
-            aria-pressed={nearest === w}
-            onClick={() => onChange(w)}
-          >
-            {WEIGHT_NAMES[w] ?? w}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
+  const weights = [...new Set(font?.weights ?? font?.variants?.map((face) => face.weight))]
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  return weights.length ? `当前字体提供 ${weights.join("、")}。` : "";
 }
 
 type Scale = keyof typeof typographyScales;
@@ -113,7 +42,8 @@ const labels: Record<Scale, string> = {
   maxLineWidth: "单栏最大行宽",
 };
 const groups: [string, TypographyField[]][] = [
-  ["字体", ["size", "weight", "family"]],
+  ["字体", ["weight", "family"]],
+  ["字号", ["size"]],
   [
     "段落",
     [
@@ -171,9 +101,10 @@ function Numeric({
       change(next.current);
     }
   }
-  useEffect(
+  useLayoutEffect(
     () => () => {
       cancelAnimationFrame(frame.current);
+      frame.current = 0;
     },
     [],
   );
@@ -242,6 +173,7 @@ function Numeric({
         onChange={(e) => schedule(e.target.valueAsNumber)}
         onPointerUp={flush}
         onPointerCancel={flush}
+        onBlur={flush}
         onKeyUp={flush}
       />
     </div>
@@ -294,16 +226,19 @@ export function PreciseTypography({
   }
   return (
     <div className="precise-type">
-      <p className="ps-ui-label">
-        {local
-          ? "仅本书 · 修改参数自动启用，重置后继承本机默认"
-          : "本机默认 · 字号、边距与分栏按设备独立保存"}
-      </p>
+      <div className="ps-ui-label space-y-1 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
+        <p>
+          {local
+            ? "仅本书 · 修改后自动启用独立排版，重置后沿用全局默认。"
+            : "全局默认 · 适用于未单独设置的书。"}
+        </p>
+        <p>字号、页边距、栏数、栏间距、行宽、翻页方式和速度仅保存在本机。</p>
+      </div>
       {groups
         .filter(
           ([name]) =>
             section === "precision" ||
-            (section === "paragraph" ? ["字体", "段落"] : ["页边距", "版面", "翻页"]).includes(
+            (section === "paragraph" ? ["字体", "字号", "段落"] : ["页边距", "版面", "翻页"]).includes(
               name,
             ),
         )
@@ -311,12 +246,15 @@ export function PreciseTypography({
           <fieldset key={title}>
             <legend>{title}</legend>
             {title === "字体" && (
-              <p className="ps-ui-label">字重取决于字体支持。手动调整的项目优先于原书设置。</p>
+              <p className="ps-ui-label text-[12px] leading-relaxed text-[var(--ink-secondary)]">
+                字体和字重可随阅读偏好同步。{weightSupport(activeFont)}
+                实际字重取决于设备上的字体。
+              </p>
             )}
             {title === "页边距" && (
               <>
                 <WarmSwitch label="左右联动" checked={linked} onCheckedChange={setLinked} />
-                <p className="ps-ui-label">
+                <p className="ps-ui-label text-[12px] text-[var(--ink-secondary)]">
                   上下边距默认随设备调整，不含安全区。开启页眉或页码时会预留位置。
                 </p>
               </>
@@ -327,16 +265,6 @@ export function PreciseTypography({
                   ? (margins?.[field] ?? (automatic[field] || fieldValue(value, field)))
                   : fieldValue(value, field);
               if (field === "family" || field === "publisherMode") return null;
-              if (field === "weight") {
-                return (
-                  <WeightCapabilityControl
-                    key={field}
-                    activeFont={activeFont}
-                    value={typeof v === "number" ? v : 400}
-                    onChange={(weight) => adjust("weight", weight)}
-                  />
-                );
-              }
               if (field in choices) {
                 const [label, options] = choices[field as keyof typeof choices];
                 return (
@@ -380,7 +308,7 @@ export function PreciseTypography({
               );
             })}
             <button type="button" onClick={() => reset(fields)}>
-              重置{title}组
+              重置{title === "字体" ? "字体和字重" : title}
             </button>
           </fieldset>
         ))}
@@ -388,7 +316,7 @@ export function PreciseTypography({
         type="button"
         onClick={() => reset([...groups.flatMap(([, fields]) => fields), "publisherMode"])}
       >
-        全部重置
+        {local ? "重置本书全部排版" : "恢复全局排版初始值"}
       </button>
     </div>
   );

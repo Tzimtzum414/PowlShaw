@@ -23,6 +23,20 @@ fn tokens<'a>(node: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
     .into_iter()
     .flatten()
     .flat_map(str::split_ascii_whitespace)
+    // Preserve structural tokens for the document scan. Also expose the
+    // resolver's canonical source hints before it constructs preview metadata.
+    .flat_map(|s| {
+        let hint = match s {
+            "indexref" | "index-ref" | "index-reference" | "doc-indexref" => {
+                Some("index_reference")
+            }
+            "pageref" | "page-reference" | "doc-pageref" | "doc-page-reference" => {
+                Some("page_reference")
+            }
+            _ => None,
+        };
+        std::iter::once(s).chain(hint)
+    })
 }
 
 mod markers;
@@ -34,31 +48,91 @@ pub(super) fn identifier<'a>(n: Node<'a, '_>) -> Option<&'a str> {
         .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
         .or_else(|| n.attribute("name"))
 }
-fn kind(n: Node) -> Option<&'static str> {
-    tokens(n).find_map(|s| {
-        let word = s.to_ascii_lowercase();
-        let token = word.trim_start_matches("doc-");
-        let token = [
-            "kindle", "duokan", "calibre", "ibooks", "kobo", "weread", "wechat", "ireader",
-            "zhangyue", "pandoc", "mso",
-        ]
-        .into_iter()
-        .find_map(|vendor| token.strip_prefix(vendor))
-        .unwrap_or(token)
-        .trim_start_matches(['-', '_']);
-        Some(match token {
-            "glossref" | "glossdef" | "glossary" => "glossary",
-            "biblioref" | "biblioentry" | "bibliography" | "citation" => "citation",
-            "annotation" | "annoref" => "annotation",
-            "endnote" | "endnotes" | "rearnote" | "rearnotes" | "endnotereference"
-            | "endnotetext" => "endnote",
-            "footnote" | "footnotes" | "notes" | "noteref" | "zhushi" | "footnote-ref"
-            | "footnote-link" | "footnote-item" | "footnote-content" | "note-link"
-            | "footnotemark" | "footnotetext" | "footnotereference" | "fnref" | "note-ref"
-            | "footnote-reference" | "footnote-anchor" => "footnote",
-            _ => return None,
-        })
+const INDEX_REFERENCE: &str = "index_reference";
+const PAGE_REFERENCE: &str = "page_reference";
+const CROSS_REFERENCE: &str = "cross_reference";
+
+// The same vocabulary occurs on sources, destinations and grouping elements.
+// Keep the direction until we know whether we're inspecting a link or its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Semantic {
+    Navigation(&'static str),
+    Reference(&'static str),
+    Definition(&'static str),
+    Group(&'static str),
+    PageBreak,
+}
+
+fn unprefixed(word: &str) -> &str {
+    let token = word.trim_start_matches("doc-");
+    [
+        "kindle", "duokan", "calibre", "ibooks", "kobo", "weread", "wechat", "ireader", "zhangyue",
+        "pandoc", "mso",
+    ]
+    .into_iter()
+    .find_map(|vendor| token.strip_prefix(vendor))
+    .unwrap_or(token)
+    .trim_start_matches(['-', '_'])
+}
+
+fn semantic_token(word: &str) -> Option<Semantic> {
+    use Semantic::*;
+    Some(match unprefixed(&word.to_ascii_lowercase()) {
+        "toc" | "mulu" | "contents" | "table-of-contents" | "toc-item" | "tocentry"
+        | "toc-list" => Navigation("toc"),
+        "landmarks" | "navigation" => Navigation("nav"),
+        "chapterref" | "chapter-ref" | "chapter-reference" | "chapter-link" | "chapter-nav"
+        | "chapter_nav" | "titleref" | "title-ref" | "title-link" => Navigation("chapter_nav"),
+        "index" | "index-entry" | "index-list" => Group(INDEX_REFERENCE),
+        "indexref" | "index-ref" | "index-reference" | "index_reference" | "index-locator" => {
+            Reference(INDEX_REFERENCE)
+        }
+        "page-list" | "pagelist" => Group(PAGE_REFERENCE),
+        "pageref" | "page-ref" | "page-reference" | "page_reference" => Reference(PAGE_REFERENCE),
+        "pagebreak" | "page-break" => PageBreak,
+        "xref" | "crossref" | "cross-ref" | "cross-reference" | "cross_reference" => {
+            Reference(CROSS_REFERENCE)
+        }
+        "backlink" | "footnote-back" | "footnote-backref" | "backref" => Reference("backlink"),
+        "glossref" | "glossary-ref" => Reference("glossary"),
+        "glossdef" | "glossary" | "glossterm" => Definition("glossary"),
+        "biblioref" | "citation" | "cite" => Reference("citation"),
+        "biblioentry" | "bibliography" => Definition("citation"),
+        "annoref" | "annotation-ref" => Reference("annotation"),
+        "annotation" => Definition("annotation"),
+        "endnoteref" | "endnote-ref" | "endnote-reference" | "endnotereference"
+        | "endnote-link" | "ednref" | "rearnoteref" => Reference("endnote"),
+        "endnote" | "endnotes" | "rearnote" | "rearnotes" | "endnotetext" | "endnote-content"
+        | "endnote-item" => Definition("endnote"),
+        "noteref" | "footnote-ref" | "footnote-link" | "note-link" | "footnotemark"
+        | "footnotereference" | "fnref" | "ftnref" | "note-ref" | "footnote-reference"
+        | "footnote-anchor" | "zhushi-ref" | "zhushi-link" | "note-icon" => Reference("footnote"),
+        "footnote" | "footnotes" | "notes" | "zhushi" | "footnote-item" | "footnote-content"
+        | "zhushi-content" | "footnotetext" => Definition("footnote"),
+        _ => return None,
     })
+}
+
+fn semantic(n: Node) -> Option<Semantic> {
+    tokens(n)
+        .filter_map(semantic_token)
+        .min_by_key(|s| match s {
+            Semantic::Reference(_) | Semantic::PageBreak => 0,
+            Semantic::Group(_) | Semantic::Definition(_) => 1,
+            Semantic::Navigation(_) => 2,
+        })
+}
+
+fn kind(n: Node) -> Option<&'static str> {
+    match semantic(n) {
+        Some(Semantic::Navigation(_)) => None,
+        Some(Semantic::PageBreak) => Some(PAGE_REFERENCE),
+        Some(Semantic::Reference(k) | Semantic::Definition(k) | Semantic::Group(k)) => Some(k),
+        None => note_pointer(n).or_else(|| {
+            (n.has_tag_name("a") && n.has_attribute("href") && navigation(n).is_none())
+                .then_some(CROSS_REFERENCE)
+        }),
+    }
 }
 fn conventional(id: &str) -> Option<&'static str> {
     let lower = id.to_ascii_lowercase();
@@ -110,28 +184,202 @@ fn reference_id(id: &str) -> bool {
                 })
         })
 }
-pub(super) fn noteref(n: Node) -> bool {
-    kind(n).is_some()
-        && (matches!(
-            n.tag_name().name(),
-            "a" | "span" | "sup" | "img" | "i" | "b"
-        ))
-        || identifier(n).is_some_and(reference_id)
+fn note_pointer(n: Node) -> Option<&'static str> {
+    if let Some(id) = identifier(n).filter(|id| reference_id(id)) {
+        return Some(
+            if id
+                .trim_start_matches('_')
+                .to_ascii_lowercase()
+                .starts_with("ednref")
+            {
+                "endnote"
+            } else {
+                "footnote"
+            },
+        );
+    }
+    let (path, fragment) = n.attribute("href")?.trim().split_once('#')?;
+    if path.contains(':') || path.starts_with('/') {
+        return None;
+    }
+    conventional(fragment).filter(|k| matches!(*k, "footnote" | "endnote"))
 }
+
+pub(super) fn noteref(n: Node) -> bool {
+    if !matches!(
+        n.tag_name().name(),
+        "a" | "span" | "sup" | "img" | "image" | "i" | "b"
+    ) {
+        return false;
+    }
+    match semantic(n) {
+        Some(Semantic::Reference("footnote" | "endnote" | "annotation")) => true,
+        // Some publishers use the same singular class on a linked icon and
+        // the corresponding aside. Never inherit a definition's class.
+        Some(Semantic::Definition(_)) => {
+            n.has_tag_name("a")
+                && n.attribute("href").is_some_and(|s| !s.trim().is_empty())
+                && tokens(n).any(|s| {
+                    matches!(
+                        unprefixed(&s.to_ascii_lowercase()),
+                        "footnote" | "endnote" | "rearnote" | "annotation" | "zhushi"
+                    )
+                })
+        }
+        Some(_) => false,
+        None => note_pointer(n).is_some(),
+    }
+}
+
 fn navigation(n: Node) -> Option<&'static str> {
-    tokens(n)
-        .find_map(|t| {
-            Some(match t.to_ascii_lowercase().trim_start_matches("doc-") {
-                "toc" | "mulu" | "contents" | "table-of-contents" | "toc-item" | "tocentry"
-                | "toc-list" => "toc",
-                "page-list" | "pageref" | "pagebreak" | "page-reference" => "page_reference",
-                "index" | "indexref" | "index-reference" => "index_reference",
-                "landmarks" | "navigation" => "nav",
-                "backlink" | "footnote-back" | "footnote-backref" => "backlink",
-                _ => return None,
+    match semantic(n) {
+        Some(Semantic::Navigation(k)) => Some(k),
+        None if n.has_tag_name("a")
+            && tokens(n)
+                .any(|s| s.eq_ignore_ascii_case("chapter") || s.eq_ignore_ascii_case("title")) =>
+        {
+            Some("chapter_nav")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn is_toc_container(n: Node) -> bool {
+    !n.has_tag_name("a")
+        && (matches!(navigation(n), Some("toc" | "nav"))
+            || (n.has_tag_name("nav")
+                && semantic(n).is_none()
+                && n.children()
+                    .find(|c| heading_level(*c).is_some())
+                    .and_then(|c| c.text())
+                    .is_some_and(is_toc_heading)))
+}
+
+pub(super) fn is_printed_pagebreak(n: Node) -> bool {
+    identifier(n).is_some_and(|s| !s.trim().is_empty())
+        && tokens(n).any(|s| semantic_token(s) == Some(Semantic::PageBreak))
+}
+
+pub(super) fn is_index_document_heading(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "index"
+            | "general index"
+            | "subject index"
+            | "name index"
+            | "author index"
+            | "事項索引"
+            | "术语索引"
+            | "術語索引"
+            | "index of names"
+            | "索引"
+            | "总索引"
+            | "總索引"
+            | "人名索引"
+            | "主题索引"
+            | "主題索引"
+            | "名词索引"
+            | "名詞索引"
+    )
+}
+
+fn is_toc_heading(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "toc" | "contents" | "table of contents" | "目录" | "目錄" | "目次" | "总目录" | "總目錄"
+    )
+}
+
+// A manifest nav item may include several lists, or even a whole chapter.
+// Only promote a document when its non-heading text belongs to links or lists.
+fn document_kind(body: Node, title: &str, manifest_nav: bool) -> Option<&'static str> {
+    let heading = body
+        .descendants()
+        .find(|n| heading_level(*n).is_some() && !n.ancestors().any(|a| a.has_tag_name("nav")))
+        .and_then(|n| n.text())
+        .unwrap_or_default();
+    if let Some(Semantic::Group(k)) = semantic(body) {
+        return Some(k);
+    }
+    if is_index_document_heading(title) || is_index_document_heading(heading) {
+        return Some(INDEX_REFERENCE);
+    }
+    if !(manifest_nav || is_toc_container(body) || is_toc_heading(title) || is_toc_heading(heading))
+    {
+        return None;
+    }
+    let mut linked = false;
+    for n in body.descendants() {
+        if matches!(
+            semantic(n),
+            Some(Semantic::Definition("footnote" | "endnote" | "annotation"))
+        ) && !n.has_tag_name("a")
+        {
+            return None;
+        }
+        if n.has_tag_name("a") && n.has_attribute("href") {
+            linked = true;
+        }
+        if n.is_text()
+            && n.text().is_some_and(|s| !s.trim().is_empty())
+            && !n.ancestors().any(|a| {
+                a.has_tag_name("a")
+                    || heading_level(a).is_some()
+                    || excluded(a)
+                    || matches!(a.tag_name().name(), "li" | "nav")
             })
+        {
+            return None;
+        }
+    }
+    linked.then_some("toc")
+}
+
+fn link_kind(a: Node, document: Option<&'static str>) -> Option<&'static str> {
+    // Legacy TOCs sometimes label every chapter link as a noteref.
+    let whole_chapter =
+        document == Some("toc") && a.attribute("href").is_some_and(|s| !s.contains('#'));
+    for n in a.descendants().filter(|n| n.is_element()) {
+        match semantic(n) {
+            Some(Semantic::Reference("footnote")) if whole_chapter => continue,
+            Some(Semantic::Reference(k) | Semantic::Group(k)) => return Some(k),
+            Some(Semantic::PageBreak) => return Some(PAGE_REFERENCE),
+            Some(Semantic::Definition(k))
+                if n == a && (noteref(n) || matches!(k, "glossary" | "citation")) =>
+            {
+                return Some(k);
+            }
+            _ => {}
+        }
+    }
+    for n in a.ancestors().skip(1) {
+        match semantic(n) {
+            Some(Semantic::Group(k)) => return Some(k),
+            Some(Semantic::Reference(k @ (INDEX_REFERENCE | PAGE_REFERENCE))) => return Some(k),
+            Some(Semantic::Reference(k))
+                if matches!(n.tag_name().name(), "span" | "sup" | "i" | "b") =>
+            {
+                return Some(k);
+            }
+            _ => {}
+        }
+    }
+    if matches!(document, Some(INDEX_REFERENCE | PAGE_REFERENCE)) {
+        return document;
+    }
+    if a.attribute("rel").is_some_and(|s| {
+        s.split_ascii_whitespace()
+            .any(|r| matches!(r, "next" | "prev" | "chapter"))
+    }) {
+        return Some("chapter_nav");
+    }
+    a.ancestors()
+        .take_while(|n| !n.has_tag_name("body"))
+        .find_map(|n| {
+            navigation(n)
+                .or_else(|| (n.has_tag_name("nav") && is_toc_container(n)).then_some("toc"))
         })
-        .or_else(|| n.has_tag_name("nav").then_some("nav"))
+        .or(document)
 }
 fn backlink(s: &str) -> bool {
     matches!(
@@ -191,7 +439,255 @@ fn destination<'z>(
 }
 
 mod resolve;
-pub(super) use resolve::{Notes, Resolved, references};
+pub(super) use resolve::{Resolved, references};
+
+// The resolver validates destinations, aligns image slots and recovers unlinked
+// markers. Keep the source semantics separately: several links to one target
+// can have different actions, even within the same paragraph.
+#[derive(Default)]
+pub(super) struct Notes<'z> {
+    inner: resolve::Notes<'z>,
+    manifest_nav: HashSet<usize>,
+    sources: HashMap<(usize, usize, usize, bool), &'static str>,
+    targets: HashMap<usize, HashMap<String, &'static str>>,
+    self_links: HashMap<usize, HashSet<String>>,
+}
+
+impl<'z> Notes<'z> {
+    pub(super) fn mark_toc(&mut self, chapter: usize) {
+        self.manifest_nav.insert(chapter);
+    }
+
+    pub(super) fn collect(
+        &mut self,
+        chapter: usize,
+        body: Node,
+        links: Vec<resolve::Reference<'z>>,
+        lines: &[String],
+        slots: &[ps_reader_host::ImageSlot],
+        title: &str,
+    ) {
+        let document = document_kind(body, title, self.manifest_nav.remove(&chapter));
+        if document == Some("toc") {
+            self.inner.mark_toc(chapter);
+        }
+        let mut anchors = Vec::new();
+        let mut image = 0;
+        for n in body.descendants().filter(|n| n.is_element()) {
+            if let Some(id) = identifier(n) {
+                let target = match semantic(n) {
+                    Some(Semantic::PageBreak) if is_printed_pagebreak(n) => Some(PAGE_REFERENCE),
+                    Some(Semantic::Definition(k) | Semantic::Group(k)) => Some(k),
+                    _ => None,
+                };
+                if let Some(k) = target {
+                    self.targets
+                        .entry(chapter)
+                        .or_default()
+                        .insert(id.to_owned(), k);
+                }
+            }
+            if n.has_tag_name("a")
+                && let Some(id) = identifier(n)
+                && n.attribute("href").and_then(|s| s.strip_prefix('#')) == Some(id)
+            {
+                self.self_links
+                    .entry(chapter)
+                    .or_default()
+                    .insert(id.to_owned());
+            }
+            if n.has_tag_name("a")
+                && n.has_attribute("href")
+                && !n.ancestors().any(excluded)
+                && let Some(k) = link_kind(n, document)
+            {
+                let slot = n
+                    .descendants()
+                    .any(|d| matches!(d.tag_name().name(), "img" | "image"))
+                    .then(|| slots.get(image))
+                    .flatten();
+                anchors.push((n.range(), k, slot));
+            }
+            if matches!(n.tag_name().name(), "img" | "image") {
+                image += 1;
+            }
+        }
+        if !anchors.is_empty() {
+            // Use exactly the resolver's alignment rule, including the legacy
+            // ruby retry and point references immediately before visible text.
+            for skip_ruby in [true, false] {
+                let mut hints = HashMap::new();
+                let mut iter = anchors.iter().peekable();
+                let aligned = walk_text(body, lines, skip_ruby, |n, p, _, offset, _| {
+                    let pos = n.range().start;
+                    while let Some((range, k, slot)) = iter.next_if(|(r, _, _)| r.start <= pos) {
+                        let point = !range.contains(&pos);
+                        let (p, offset) = slot
+                            .filter(|_| point)
+                            .map_or((p, offset), |s| (s.paragraph, s.offset_utf16.unwrap_or(0)));
+                        hints.insert((chapter, p, offset, point), *k);
+                    }
+                });
+                if aligned {
+                    for (_, k, slot) in iter {
+                        let (p, offset) = slot.map_or_else(
+                            || {
+                                lines
+                                    .last()
+                                    .map_or((0, 0), |s| (lines.len() - 1, s.encode_utf16().count()))
+                            },
+                            |s| (s.paragraph, s.offset_utf16.unwrap_or(0)),
+                        );
+                        hints.insert((chapter, p, offset, true), *k);
+                    }
+                    self.sources.extend(hints);
+                    break;
+                }
+            }
+        }
+        self.inner
+            .collect(chapter, body, links, lines, slots, title);
+    }
+
+    pub(super) fn resolve(
+        self,
+        zip: &mut ZipArchive<&mut File>,
+        entries: &archive::Entries<'z>,
+        chapters: &HashMap<&str, (usize, &[String])>,
+    ) -> Result<(Vec<Resolved>, bool)> {
+        let (mut rows, complete) = self.inner.resolve(zip, entries, chapters)?;
+        let mut previews = HashMap::new();
+        let mut auxiliary: HashMap<String, Vec<&mut Resolved>> = HashMap::new();
+        for r in &mut rows {
+            // Expanded index entries already carry the resolver's printed-page
+            // candidates. Their offsets may coincide with an original link.
+            if r.kind == "index" {
+                continue;
+            }
+            if r.target.is_some_and(|(c, _, _)| {
+                self.self_links
+                    .get(&c)
+                    .is_some_and(|ids| ids.contains(&r.fragment))
+            }) {
+                r.definition = None;
+                r.kind = CROSS_REFERENCE;
+                continue;
+            }
+            let source = self
+                .sources
+                .get(&(r.chapter, r.paragraph, r.start, r.point))
+                .copied();
+            if let Some(k @ ("toc" | "nav" | "chapter_nav")) = source
+                && r.target.is_some()
+                && !r.is_image_preview()
+            {
+                r.kind = k;
+                r.definition = None;
+                continue;
+            }
+            // Only source-side navigation evidence authorizes a jump. A target
+            // at offset zero or a high density of chapter links isn't enough.
+            let target = r
+                .target
+                .and_then(|(c, _, _)| self.targets.get(&c)?.get(&r.fragment))
+                .copied();
+            r.kind = match source {
+                Some("toc" | "nav" | "chapter_nav") => CROSS_REFERENCE,
+                Some(INDEX_REFERENCE) => "index",
+                Some("footnote") if target == Some("endnote") => "endnote",
+                Some(k) => k,
+                None if r.kind == "chapter_nav" && r.target.is_some() => continue,
+                None if r.kind == "backlink" || backlink(&r.label) => "backlink",
+                None if r.kind == "toc" => target
+                    .or_else(|| conventional(&r.fragment))
+                    .unwrap_or(CROSS_REFERENCE),
+                None => target.unwrap_or(match r.kind {
+                    "internal_link" | "nav" | "chapter_nav" => CROSS_REFERENCE,
+                    k => k,
+                }),
+            };
+            if r.definition.is_some() {
+                continue;
+            }
+            if let Some((_, p, _)) = r.target {
+                let Some((_, lines)) = chapters.get(r.doc.as_str()) else {
+                    continue;
+                };
+                if let Some(text) = lines
+                    .get(p..)
+                    .and_then(|tail| tail.iter().take(8).find(|s| !s.trim().is_empty()))
+                {
+                    let def = previews
+                        .entry((r.doc.clone(), r.fragment.clone()))
+                        .or_insert_with(|| {
+                            resolve::Definition::new(
+                                text,
+                                format!("{}:{}", r.doc, r.kind),
+                                r.label.clone(),
+                            )
+                        });
+                    r.definition = Some(def.clone());
+                }
+            } else if !chapters.contains_key(r.doc.as_str()) {
+                auxiliary.entry(r.doc.clone()).or_default().push(r);
+            }
+        }
+        // A non-spine XHTML target has no stored paragraph. Only revisit
+        // documents with validated links for which no definition was found.
+        for (path, links) in auxiliary {
+            let Ok(raw) = archive::read(zip, &path).and_then(archive::page_xml) else {
+                continue;
+            };
+            let mut repaired = String::new();
+            let Ok(doc) = archive::parse_page(&raw, &mut repaired) else {
+                continue;
+            };
+            let body = doc
+                .descendants()
+                .find(|n| n.has_tag_name("body"))
+                .unwrap_or(doc.root_element());
+            let mut targets = HashMap::new();
+            for n in body.descendants().filter(|n| n.is_element()) {
+                if let Some(id) = identifier(n) {
+                    targets.insert(id, n);
+                }
+            }
+            targets.insert("", body);
+            for r in links {
+                let Some(&node) = targets.get(r.fragment.as_str()) else {
+                    continue;
+                };
+                let key = (path.clone(), r.fragment.clone());
+                if let Some(def) = previews.get(&key) {
+                    r.definition = Some(def.clone());
+                } else if let Some(text) = note_text(node, &path, entries, &HashSet::new()) {
+                    let def = resolve::Definition::new(
+                        &text,
+                        format!("{path}:{}", r.kind),
+                        r.label.clone(),
+                    );
+                    previews.insert(key, def.clone());
+                    r.definition = Some(def);
+                }
+            }
+        }
+        // An empty or unresolved preview must never fall through to the
+        // resolver's definition-less (navigation) database representation.
+        // Reapply the per-channel limit after converting unresolved jumps to previews.
+        let mut counts = HashMap::new();
+        rows.retain(|r| {
+            let annotation = r.definition.is_some();
+            if !annotation && !matches!(r.kind, "toc" | "nav" | "chapter_nav") {
+                return false;
+            }
+            let count = counts.entry((r.chapter, annotation)).or_insert(0usize);
+            *count += 1;
+            *count <= MAX_REFERENCES
+        });
+        Ok((rows, complete))
+    }
+}
+
 // Compare non-space characters in document order. Only the stored paragraphs
 // define real offsets, including image slots and legacy ruby readings.
 fn walk_text(
@@ -253,12 +749,40 @@ fn walk_text(
     output.next().is_none()
 }
 
+const HEIMU: &str = "[黑幕]";
+
+// Detect a manual marker even when inline markup splits it across text nodes.
+// Scan without allocating a second copy of an unbounded note or caption.
+fn marked(node: Node) -> bool {
+    let mut matched = 0;
+    let marker = HEIMU.as_bytes();
+    for byte in node
+        .descendants()
+        .filter(|n| n.is_text() && !n.ancestors().any(excluded))
+        .filter_map(|n| n.text())
+        .flat_map(str::bytes)
+    {
+        if byte == marker[matched] {
+            matched += 1;
+            if matched == marker.len() {
+                return true;
+            }
+        } else {
+            matched = usize::from(byte == marker[0]);
+        }
+    }
+    false
+}
+
 fn note_text(
     node: Node,
     path: &str,
     entries: &archive::Entries,
     origins: &HashSet<(&str, String)>,
 ) -> Option<String> {
+    if marked(node) {
+        return Some(HEIMU.into());
+    }
     let mut body = String::new();
     let mut space = false;
     let mut paragraph = false;
@@ -278,7 +802,7 @@ fn note_text(
                 .filter(|n| n.is_text())
                 .filter_map(|n| n.text())
                 .collect();
-            if tokens(n).any(|s| matches!(s, "backlink" | "doc-backlink"))
+            if kind(n) == Some("backlink")
                 || backlink(&label)
                 || n.attribute("href")
                     .and_then(|h| destination(path, h, entries))
@@ -372,20 +896,207 @@ mod tests {
     }
 
     #[test]
-    fn copyright_and_toc_links_override_numeric_note_ids() -> Result<()> {
+    fn only_contents_landmarks_and_explicit_chapter_links_navigate() -> Result<()> {
+        let doc = roxmltree::Document::parse(
+            r##"<body xmlns:epub="http://www.idpf.org/2007/ops">
+            <nav epub:type="toc"><a href="#ch">Contents</a></nav>
+            <nav epub:type="landmarks"><a href="#ch">Start</a></nav>
+            <a class="chapter-ref" href="#ch">Chapter</a>
+            <nav role="doc-index"><a href="#ch">Index</a></nav>
+            <nav epub:type="page-list" role="navigation"><a href="#ch">Page</a></nav>
+            <a href="#ch">See also</a>
+        </body>"##,
+        )?;
+        let actual: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("a"))
+            .map(|a| link_kind(a, None).unwrap_or(CROSS_REFERENCE))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                "toc",
+                "nav",
+                "chapter_nav",
+                INDEX_REFERENCE,
+                PAGE_REFERENCE,
+                CROSS_REFERENCE
+            ]
+        );
+        for token in [
+            "index",
+            "indexref",
+            "index-reference",
+            "doc-index",
+            "page-list",
+            "pageref",
+            "pagebreak",
+            "page-reference",
+        ] {
+            let xml = format!("<nav role='{token}'/>");
+            let xml = roxmltree::Document::parse(&xml)?;
+            let n = xml.root_element();
+            assert_eq!(navigation(n), None);
+            assert_eq!(
+                kind(n),
+                Some(if token.contains("index") {
+                    INDEX_REFERENCE
+                } else {
+                    PAGE_REFERENCE
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn definition_markup_does_not_turn_nested_images_or_links_into_note_triggers() -> Result<()> {
+        let doc = roxmltree::Document::parse(
+            r##"<body>
+            <div class="footnotes"><span class="duokan-footnote-content"><a href="#other"><img/></a></span></div>
+            <span class="zhushi-content"><img/></span>
+            <a class="footnote-backref" href="#fnref1"><img/></a>
+            <sup class="footnote-ref"><a href="#other"><img/></a></sup>
+            <a href="#ftn2"><img/></a><img role="doc-noteref"/>
+            <span id="ednref_3"><img/></span>
+        </body>"##,
+        )?;
+        let triggers: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("img"))
+            .map(|n| n.ancestors().any(noteref))
+            .collect();
+        assert_eq!(triggers, [false, false, false, true, true, true, true]);
+        assert_eq!(
+            doc.descendants()
+                .find(|n| identifier(*n) == Some("ednref_3"))
+                .and_then(kind),
+            Some("endnote")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glossary_citation_and_backlink_types_are_independent_of_note_icons() -> Result<()> {
+        for (token, expected) in [
+            ("glossref", "glossary"),
+            ("doc-glossary", "glossary"),
+            ("doc-biblioref", "citation"),
+            ("citation", "citation"),
+            ("doc-backlink", "backlink"),
+            ("cross-reference", CROSS_REFERENCE),
+        ] {
+            let xml = format!("<a role='{token}' href='#target'/>");
+            let doc = roxmltree::Document::parse(&xml)?;
+            let a = doc.root_element();
+            assert_eq!(link_kind(a, None), Some(expected));
+            assert!(!noteref(a));
+            assert_eq!(navigation(a), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn index_prose_and_embedded_contents_do_not_change_chapter_role() -> Result<()> {
+        let doc = roxmltree::Document::parse(
+            r##"<body><h1>Chapter one</h1>
+            <nav role="doc-toc"><h2>Contents</h2><a href="#start">Start</a></nav>
+            <p>See the index for details.<a role="doc-noteref" href="#fn1">1</a></p>
+            <aside id="fn1">Explanation</aside><span id="p2" role="doc-pagebreak"/>
+            <a role="doc-pageref" href="#p2">2</a></body>"##,
+        )?;
+        let body = doc.root_element();
+        assert_eq!(document_kind(body, "An index of ideas", false), None);
+        assert_eq!(document_kind(body, "Contents", true), None);
+        assert!(!is_index_document_heading("See the index"));
+        assert!(is_index_document_heading("  INDEX  "));
+        assert!(is_index_document_heading("人名索引"));
+        assert_eq!(
+            body.descendants()
+                .filter(|n| is_printed_pagebreak(*n))
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_navigation_and_previews_keep_their_channels_even_for_shared_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let path = fixture(
+            dir.path(),
+            r##"<h1>Chapter one</h1>
+            <nav epub:type="toc"><h2>Contents</h2><a href="#start">Start</a></nav>
+            <p>𠮷<a class="indexref" href="#start">Index</a>
+            <a href="#start">Other</a><a href="#print">Page</a>
+            <a epub:type="noteref" href="#fn1">Note</a><a epub:type="noteref" href="#end">End</a></p>
+            <h2 id="start">The chapter</h2><p><span id="print" role="doc-pagebreak"/>Text</p>
+            <aside id="fn1">Explanation</aside><aside id="end" role="doc-endnote">Later</aside>"##,
+            "<body/>",
+        )?;
+        import(&mut p, &path, Mode::Link)?;
+        let mut stmt = p.db.prepare(
+            "SELECT label,channel,l.kind,d.body_text FROM epub_links l
+            LEFT JOIN epub_definitions d USING(book_id,generation,definition_id) ORDER BY ordinal",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 6);
+        for (row, (label, channel, k, body)) in rows.iter().zip([
+            ("Start", "navigation", "toc", None),
+            ("Index", "annotation", "index", Some("The chapter")),
+            ("Other", "annotation", CROSS_REFERENCE, Some("The chapter")),
+            ("Page", "annotation", PAGE_REFERENCE, Some("Text")),
+            ("Note", "annotation", "footnote", Some("Explanation")),
+            ("End", "annotation", "endnote", Some("Later")),
+        ]) {
+            assert_eq!(
+                (
+                    row.0.as_str(),
+                    row.1.as_str(),
+                    row.2.as_str(),
+                    row.3.as_deref()
+                ),
+                (label, channel, k, body)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_toc_links_override_numeric_note_ids() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut p = Partition::open(dir.path(), "device")?;
         for title in ["版权页", "目錄", "Contents"] {
             let body = format!(
-                r#"<h1>{title}</h1><p><a href="../end%20notes.xhtml#fn1">1</a><a href="../end%20notes.xhtml#fn1">标题</a></p><p>甲①</p><p>① 乙</p>"#
+                r#"<h1>{title}</h1><p><a href="../end%20notes.xhtml#fn1">1</a><a href="../end%20notes.xhtml#fn1">标题</a></p>"#
             );
-            let path = fixture(
+            let path = fixture_spine(
                 dir.path(),
                 &body,
-                r#"<body><aside id="fn1">不应提取</aside></body>"#,
+                r#"<body><aside id="fn1">目标</aside></body>"#,
+                true,
             )?;
             let id = import(&mut p, &path, Mode::Link)?;
-            assert!(p.db.query_row("SELECT count(*)=2 AND min(channel='navigation')=1 AND NOT EXISTS(SELECT 1 FROM epub_definitions) FROM epub_links WHERE book_id=?",[id],|r|r.get::<_,bool>(0))?);
+            let (channel, k) = if title == "版权页" {
+                ("annotation", "footnote")
+            } else {
+                ("navigation", "toc")
+            };
+            assert!(p.db.query_row(
+                "SELECT count(*)=2 AND min(channel=? AND kind=?)=1 FROM epub_links WHERE book_id=?",
+                params![channel, k, id],
+                |r| r.get::<_, bool>(0)
+            )?);
         }
         Ok(())
     }
@@ -474,8 +1185,8 @@ mod tests {
             true,
         )?;
         import(&mut p, &file, Mode::Link)?;
-        assert!(p.db.query_row("SELECT count(*)=3 AND count(DISTINCT series_key)=3 AND min(target_chapter)=1 AND max(target_chapter)=1 AND max(body_text='丁')=0 FROM epub_definitions",[],|r|r.get::<_,bool>(0))?);
-        assert!(p.db.query_row("SELECT count(*)=1 FROM epub_links WHERE channel='navigation' AND target_chapter=1 AND target_paragraph IS NULL",[],|r|r.get::<_,bool>(0))?);
+        assert!(p.db.query_row("SELECT count(*)=3 AND count(DISTINCT series_key)=3 AND min(target_chapter)=1 AND max(target_chapter)=1 AND max(body_text='丁')=0 FROM epub_definitions WHERE kind='endnote'",[],|r|r.get::<_,bool>(0))?);
+        assert!(p.db.query_row("SELECT count(*)=1 FROM epub_links WHERE channel='navigation' AND kind='chapter_nav' AND target_chapter=1 AND target_paragraph IS NULL",[],|r|r.get::<_,bool>(0))?);
         let file = fixture(
             dir.path(),
             r#"<p>书<a epub:type="noteref" href="../end%20notes.xhtml">①</a></p>"#,
@@ -594,11 +1305,12 @@ mod tests {
         )?;
         import(&mut p, &file, Mode::Link)?;
         let labels: String = p.db.query_row(
-            "SELECT group_concat(label || body_text) FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)",
+            "SELECT group_concat(label || body_text) FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id) WHERE l.kind='footnote'",
             [],
             |r| r.get(0),
         )?;
         assert_eq!(labels, "yesverified");
+        assert!(p.db.query_row("SELECT count(*)=0 FROM epub_links WHERE label IN ('a','b','c','d','e','f','i','j','k','self') OR channel='navigation'", [], |r| r.get::<_,bool>(0))?);
         Ok(())
     }
 
@@ -616,19 +1328,21 @@ mod tests {
         )?;
         import(&mut p, &file, Mode::Link)?;
         let rows=p.db.prepare("SELECT l.kind,body_text,l.target_paragraph FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id) WHERE l.target_chapter=0 ORDER BY ordinal")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,usize>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(rows.len(), 5);
+        // The resolver filters the return link from the preview list.
+        assert_eq!(rows.len(), 6);
         assert_eq!(rows[0], ("footnote".into(), "上\n\n下".into(), 1));
         assert_eq!(rows[1], ("citation".into(), "见书名".into(), 3));
         assert_eq!(rows[2].0, "glossary");
         assert_eq!(rows[3].0, "annotation");
-        assert_eq!(rows[4].0, "footnote");
+        assert_eq!(rows[4].0, CROSS_REFERENCE);
+        assert_eq!(rows[5].0, "footnote");
         assert_eq!(
             p.db.query_row(
                 "SELECT kind FROM epub_links WHERE label='另见'",
                 [],
                 |r| r.get::<_, String>(0)
             )?,
-            "internal_link"
+            CROSS_REFERENCE
         );
         Ok(())
     }
@@ -648,7 +1362,7 @@ mod tests {
             params![r#"["甲乙参照"]"#, book],
         )?;
         import(&mut p, &file, Mode::Link)?;
-        let count:usize=p.db.query_row("SELECT count(*) FROM epub_links WHERE target_chapter=1 AND ((source_kind='point' AND target_paragraph=1) OR (kind='internal_link' AND target_paragraph=2 AND start_utf16=2))",[],|r|r.get(0))?;
+        let count:usize=p.db.query_row("SELECT count(*) FROM epub_links WHERE channel='annotation' AND target_chapter=1 AND ((source_kind='point' AND target_paragraph=1) OR (kind='cross_reference' AND target_paragraph=2 AND start_utf16=2))",[],|r|r.get(0))?;
         assert_eq!(count, 2);
         Ok(())
     }

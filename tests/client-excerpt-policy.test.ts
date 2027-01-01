@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 // Exercise only the shared policy, without a renderer, native bridge or canvas.
@@ -68,6 +69,41 @@ describe("excerpt source policy", () => {
       "",
       "末",
     ]);
+  });
+});
+
+describe("client excerpt layout", () => {
+  const moduleText = readFileSync(new URL(excerptModule, import.meta.url), "utf8");
+  const studio = moduleText.slice(moduleText.indexOf("function ReadyExcerpt("));
+
+  it("offers three accessible column choices and persists the selected preference", () => {
+    const choices = moduleText.match(/const EXCERPT_COLUMNS\s*=\s*\[([\s\S]*?)\]\s*as const/)?.[1];
+    const pairs = choices?.matchAll(/\["(\w+)",\s*"([^"]+)"\]/g);
+    expect(Array.from(pairs ?? [], (m) => m.slice(1))).toEqual([
+      ["auto", "自动"],
+      ["single", "单栏"],
+      ["double", "双栏"],
+    ]);
+    const group = studio.match(/<SegmentTrack\b[^>]*aria-label="列数"[\s\S]*?<\/SegmentTrack>/)?.[0];
+    expect(group).toContain('role="group"');
+    expect(group).toContain("EXCERPT_COLUMNS.map");
+    expect(group).toContain("min-h-[44px]");
+    expect(group).toContain("disabled={busy}");
+    expect(group).toContain("aria-pressed={options.columns === value}");
+    expect(group).toMatch(/change\("columns",\s*value\)/);
+    expect(studio).toContain("readExcerptPreferences(localStorage.getItem(excerptPreferenceKey))");
+    expect(studio).toContain("localStorage.setItem(excerptPreferenceKey, JSON.stringify(options))");
+  });
+
+  it("invalidates the PNG when the column preference changes", () => {
+    const callback = studio.slice(
+      studio.indexOf("const draw = useCallback"),
+      studio.indexOf("const fontSample"),
+    );
+    const [draw, dependencies] = callback.split(/},\s*\[/);
+    expect(draw).toMatch(/drawExcerptCardE1\([\s\S]*?columns:\s*options\.columns\b/);
+    expect(dependencies).toMatch(/\boptions\.columns\b/);
+    expect(studio).toMatch(/useCardPng\(\s*"excerpt",[\s\S]*?\bdraw,/);
   });
 });
 

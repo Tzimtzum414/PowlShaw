@@ -22,6 +22,23 @@ fn is_heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
+// An SVG title or a MathML annotation describes an inline
+// object. Counting it again can also make a chapter-start anchor look late.
+fn chapter_text(n: Node) -> bool {
+    n.is_text()
+        && !super::synthetic_icon(n)
+        && !n.ancestors().any(|a| match local(a) {
+            "script" | "style" | "head" | "rt" | "rp" | "rtc" | "img" | "image" => true,
+            "title" | "desc" => a.ancestors().any(|p| local(p) == "svg"),
+            "annotation" | "annotation-xml" => a.ancestors().any(|p| local(p) == "math"),
+            _ => false,
+        })
+}
+
+fn has_chapter_text(n: Node) -> bool {
+    chapter_text(n) && !n.text().unwrap_or_default().trim().is_empty()
+}
+
 fn label(n: Node) -> String {
     if n.descendants()
         .filter(|n| n.is_text())
@@ -35,11 +52,7 @@ fn label(n: Node) -> String {
     for d in n.descendants() {
         if d.has_tag_name("br") {
             title.push(' ');
-        } else if d.is_text()
-            && !d
-                .ancestors()
-                .any(|a| matches!(local(a), "sup" | "rt" | "rp" | "script" | "style"))
-        {
+        } else if chapter_text(d) && !d.ancestors().any(|a| local(a) == "sup") {
             title.push_str(d.text().unwrap_or_default());
         }
     }
@@ -65,13 +78,10 @@ pub(super) fn metadata(
     if let Some(h) = body
         .descendants()
         .find(|n| is_heading(local(*n)) && !label(*n).is_empty())
-        && !body.descendants().take_while(|n| *n != h).any(|n| {
-            n.is_text()
-                && !n.text().unwrap_or_default().trim().is_empty()
-                && !n
-                    .ancestors()
-                    .any(|a| matches!(local(a), "script" | "style" | "rt" | "rp" | "rtc" | "head"))
-        })
+        && !body
+            .descendants()
+            .take_while(|n| *n != h)
+            .any(has_chapter_text)
         && let Some(p) = first
     {
         let name = label(h);
@@ -135,14 +145,11 @@ pub(super) fn title_from_toc(doc: &Document, entries: &[Entry]) -> Option<String
         .descendants()
         .take_while(|n| *n != target)
         .any(|n| is_heading(local(n)) && !target.ancestors().any(|a| a == n));
-    let before: usize = body
+    let text_before = body
         .descendants()
         .take_while(|n| *n != target)
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .map(|s| s.trim().chars().count())
-        .sum();
-    (!heading_before && before == 0).then(|| first.label.clone())
+        .any(has_chapter_text);
+    (!heading_before && !text_before).then(|| first.label.clone())
 }
 pub(super) fn toc(
     doc: &Document,
@@ -178,4 +185,45 @@ pub(super) fn toc(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_skips_image_descriptions_and_formula_annotations() {
+        let xml = r#"<h2>※「𠀀，<svg><title>图</title><image href="g"/></svg>。」
+            <math><semantics><mi>x</mi><annotation>x</annotation></semantics></math>※</h2>"#;
+        let doc = Document::parse(xml).unwrap();
+        assert_eq!(label(doc.root_element()), "※「𠀀，。」 x※");
+    }
+
+    #[test]
+    fn synthetic_icon_does_not_supply_a_title_or_hide_a_chapter_start() {
+        let doc = Document::parse(
+            r#"<body><span data-ps-note-icon="1">※</span><h1 id="start">※𠀀<span data-ps-note-icon="1">※</span>※</h1></body>"#,
+        )
+        .unwrap();
+        let entries = [Entry {
+            id: "start".into(),
+            label: "第一章".into(),
+        }];
+        assert_eq!(title_from_toc(&doc, &entries).as_deref(), Some("第一章"));
+        assert_eq!(label(doc.root_element()), "※𠀀※");
+    }
+
+    #[test]
+    fn toc_anchor_ignores_svg_description_but_counts_real_reference_marks() {
+        let entries = [Entry {
+            id: "start".into(),
+            label: "第一章".into(),
+        }];
+        for (prefix, expected) in [("", Some("第一章")), ("※", None)] {
+            let xml =
+                format!(r#"<body><svg><desc>图</desc></svg>{prefix}<h1 id="start">章</h1></body>"#);
+            let doc = Document::parse(&xml).unwrap();
+            assert_eq!(title_from_toc(&doc, &entries).as_deref(), expected);
+        }
+    }
 }

@@ -1,0 +1,152 @@
+import { describe, expect, it } from "vitest";
+import {
+  MOBILE_EXCERPT,
+  balanceCjkLines,
+  balanceMobileColumns,
+  mobileExcerptGeometry,
+  mobileExcerptTypography,
+  mobileQuoteMetrics,
+  mobileQuoteRowLimit,
+} from "../apps/mobile/src/stats/excerpt-layout.ts";
+
+describe("mobile excerpt typography", () => {
+  it("applies every size and leading threshold before column scaling", () => {
+    const boundaries = [
+      [60, 21, 1.78],
+      [61, 19, 1.78],
+      [90, 19, 1.78],
+      [91, 19, 1.84],
+      [130, 19, 1.84],
+      [131, 17.5, 1.84],
+      [240, 17.5, 1.84],
+      [241, 16.5, 1.88],
+      [420, 16.5, 1.88],
+      [421, 15.5, 1.88],
+    ] as const;
+    for (const [count, size, ratio] of boundaries) {
+      const metrics = mobileExcerptTypography(count, "single");
+      expect(metrics.fontSize).toBe(size);
+      expect(metrics.leading).toBeCloseTo(size * ratio);
+    }
+  });
+
+  it("counts code points and switches auto at 220", () => {
+    expect(mobileQuoteMetrics("  " + "𠀀".repeat(219) + "\n").columns).toBe(1);
+    expect(mobileQuoteMetrics("𠀀".repeat(220))).toEqual(mobileExcerptTypography(220, "double"));
+  });
+
+  it("honors both explicit overrides and scales double-column leading", () => {
+    expect(mobileExcerptTypography(500, "single").columns).toBe(1);
+    const metrics = mobileExcerptTypography(40, "double");
+    expect(metrics.columns).toBe(2);
+    expect(metrics.fontSize).toBeCloseTo(21 * 0.96);
+    expect(metrics.leading).toBeCloseTo(21 * 0.96 * 1.78);
+  });
+
+  it("uses the single-column font when a requested double fits one measured line", () => {
+    const quote = "甲乙丙";
+    const atLimit = mobileQuoteMetrics(quote, "double", (text, font) => {
+      expect(text).toBe(quote);
+      expect(font).toBe('400 20.16px "Noto Serif SC", serif');
+      return 220;
+    });
+    expect(atLimit).toEqual(mobileExcerptTypography(3, "single"));
+    expect(mobileQuoteMetrics(quote, "double", () => 220.1).columns).toBe(2);
+    expect(mobileQuoteMetrics("甲\n乙", "double", () => 42).columns).toBe(2);
+  });
+});
+
+describe("mobile excerpt columns", () => {
+  const split = (weights: readonly number[]) => balanceMobileColumns(weights, (value) => value);
+
+  it("minimizes height difference without reordering or mutating rows", () => {
+    const rows = Object.freeze([2, 1, 2, 3, 2]);
+    expect(split(rows)).toEqual([[2, 1, 2], [3, 2]]);
+    expect(split([1, 1, 1, 1, 1]).map((part) => part.length)).toEqual([3, 2]);
+    expect(split([7, 2, 1, 3])).toEqual([[7], [2, 1, 3]]);
+  });
+
+  it("handles empty, singleton and heavily skewed columns", () => {
+    expect(split([])).toEqual([[], []]);
+    expect(split([3])).toEqual([[3], []]);
+    expect(split([500, 1, 1])).toEqual([[500], [1, 1]]);
+    expect(split([1, 1, 500])).toEqual([[1, 1], [500]]);
+  });
+});
+
+describe("mobile excerpt wrapping", () => {
+  const ctx = { measureText: (s: string) => ({ width: Array.from(s).length * 10 }) };
+  const wrap = (text: string, limit = 4) => balanceCjkLines(ctx, text, 40, limit);
+
+  it("keeps closing and opening marks off the wrong edge", () => {
+    expect(wrap("甲乙丙丁，戊")).toEqual(["甲乙丙", "丁，戊"]);
+    expect(wrap("甲乙丙《丁》")).toEqual(["甲乙丙", "《丁》"]);
+    expect(wrap("甲乙丙丁 ，戊")).toEqual(["甲乙丙", "丁 ，戊"]);
+    expect(balanceCjkLines(ctx, "甲乙丙《 丁》", 50)).toEqual(["甲乙丙", "《 丁》"]);
+  });
+
+  it("keeps contractions intact and fits punctuation around full-width Latin runs", () => {
+    expect(balanceCjkLines(ctx, "甲乙don't", 50)).toEqual(["甲乙", "don't"]);
+    expect(wrap("ABCD，甲")).toEqual(["ABC", "D，甲"]);
+    expect(wrap("ABCD ，甲")).toEqual(["ABC", "D ，甲"]);
+    expect(wrap("ABC。”")).toEqual(["AB", "C。”"]);
+    expect(wrap("《ABCD》")).toEqual(["《ABC", "D》"]);
+  });
+
+  it("breaks oversized Latin tokens and leaves short words intact", () => {
+    expect(wrap("ABCDEFGHIJ")).toEqual(["ABCD", "EFGH", "IJ"]);
+    expect(wrap("甲乙 ABC")).toEqual(["甲乙", "ABC"]);
+    expect(wrap("ABCD戊")).toEqual(["ABCD", "戊"]);
+  });
+
+  it("preserves paragraphs and pulls back a whole Han glyph before a widow", () => {
+    expect(wrap("甲乙丙𠀀戊\r\n\r\n甲乙丙丁戊》", 5)).toEqual([
+      "甲乙丙",
+      "𠀀戊",
+      "",
+      "甲乙丙",
+      "丁戊》",
+    ]);
+    expect(wrap("甲乙丙丁\n戊")).toEqual(["甲乙丙丁", "戊"]);
+    expect(wrap("甲乙丙，戊")).toEqual(["甲乙丙，", "戊"]);
+  });
+
+  it("fits an ellipsis on the last visible row, including before a spacer", () => {
+    expect(wrap("ABCDEFGHIJ", 2)).toEqual(["ABCD", "EFG…"]);
+    expect(wrap("甲乙\n\n丙丁", 2)).toEqual(["甲乙…"]);
+    expect(wrap("甲", 0)).toEqual([]);
+    expect(wrap(" \n ")).toEqual([]);
+  });
+});
+
+describe("mobile excerpt canvas", () => {
+  it("fits two 220px columns in the 560px logical sheet at 2x", () => {
+    const { margin, gap, contentWidth, columnWidth, width, scale } = MOBILE_EXCERPT;
+    expect([margin, gap, contentWidth, columnWidth]).toEqual([48, 24, 464, 220]);
+    expect(2 * margin + 2 * columnWidth + gap).toBe(width);
+    expect([width, width * scale]).toEqual([560, 1120]);
+  });
+
+  it("keeps body, notes and footer apart within the WebView pixel budget", () => {
+    expect(mobileExcerptGeometry(1, 37.38, 0).logicalH).toBe(300);
+    for (const count of [1, 220, 421]) {
+      const { leading } = mobileExcerptTypography(count);
+      for (const notes of [0, 1, 6]) {
+        const rows = mobileQuoteRowLimit(leading, notes);
+        const { quoteBottom, noteTop, noteHeight, footerY, logicalH } = mobileExcerptGeometry(
+          rows,
+          leading,
+          notes,
+        );
+        expect(quoteBottom).toBeCloseTo(44 + leading * rows);
+        expect(noteTop - quoteBottom).toBeCloseTo(18);
+        expect(noteHeight).toBe(notes * 22);
+        const bottom = notes ? noteTop + noteHeight : quoteBottom;
+        expect(logicalH).toBe(Math.ceil(bottom + 54));
+        expect(footerY).toBe(logicalH - 36);
+        expect(footerY - bottom).toBeGreaterThanOrEqual(18);
+        expect(logicalH * 560 * 4).toBeLessThanOrEqual(1080 * 1440);
+      }
+    }
+  });
+});

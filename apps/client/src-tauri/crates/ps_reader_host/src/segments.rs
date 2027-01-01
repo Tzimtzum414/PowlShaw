@@ -35,6 +35,9 @@ pub fn classified_lines(html: &str, mut inline: impl FnMut(usize, usize) -> bool
                     {
                         let occurrence = slots.len();
                         let offset_utf16 = if inline(occurrence, i) {
+                            if lines.buf.trim().is_empty() {
+                                lines.empty_inline = true;
+                            }
                             Some(lines.buf.trim_start().encode_utf16().count())
                         } else {
                             lines.flush();
@@ -133,6 +136,7 @@ struct Lines {
     gap: Option<bool>,
     pre: usize,
     skip: usize,
+    empty_inline: bool,
 }
 impl Lines {
     fn open(&mut self, tag: &str) {
@@ -196,7 +200,10 @@ impl Lines {
         };
         if !line.trim().is_empty() {
             self.out.push((line.to_owned(), None));
+        } else if self.empty_inline {
+            self.out.push((String::new(), None));
         }
+        self.empty_inline = false;
         self.buf.clear();
     }
     fn finish(mut self) -> Vec<(String, Option<usize>)> {

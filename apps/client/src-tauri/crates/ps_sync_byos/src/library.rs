@@ -197,16 +197,25 @@ fn columns(db: &Connection, table: &str) -> Result<Vec<String>> {
         .query_map([table], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
+// Use the SQLite storage class for forward compatibility. Omit unsupported
+// values entirely: a synthetic null would overwrite a device's local data.
+fn portable_field(value: rusqlite::types::ValueRef<'_>) -> Result<Option<Value>> {
+    use rusqlite::types::ValueRef;
+    Ok(match value {
+        ValueRef::Null => Some(Value::Null),
+        ValueRef::Integer(n) => Some(json!(n)),
+        ValueRef::Text(s) => Some(Value::String(std::str::from_utf8(s)?.to_owned())),
+        ValueRef::Real(_) | ValueRef::Blob(_) => None,
+    })
+}
+
 fn json_row(r: &rusqlite::Row<'_>, cols: &[String]) -> Result<Value> {
     let mut row = json!({});
     // Generated columns are visible to SELECT * but absent from table_info.
     for key in cols {
-        row[key] = match r.get::<_, SqlValue>(key.as_str())? {
-            SqlValue::Null => Value::Null,
-            SqlValue::Integer(n) => json!(n),
-            SqlValue::Text(s) => Value::String(s),
-            _ => anyhow::bail!("unexpected personal field"),
-        };
+        if let Some(value) = portable_field(r.get_ref(key.as_str())?)? {
+            row[key] = value;
+        }
     }
     Ok(row)
 }
@@ -244,10 +253,16 @@ fn remember(db: &Connection, op: &Operation) -> Result<()> {
 
 fn enqueue(db: &Connection, op: Operation) -> Result<()> {
     merge_version(db, op.clone(), true)?;
-    db.prepare_cached(
-        "INSERT OR IGNORE INTO journal_outbox SELECT id FROM journal_ops WHERE id=? AND live=1",
-    )?
-    .execute([&op.operation_id])?;
+    if op.table != "preferences" || cloud_preference(&op) {
+        db.prepare_cached(
+            "INSERT OR IGNORE INTO journal_outbox SELECT id FROM journal_ops WHERE id=? AND live=1",
+        )?
+        .execute([&op.operation_id])?;
+        db.prepare_cached(
+            "INSERT OR IGNORE INTO journal_publications SELECT id FROM journal_outbox WHERE id=?",
+        )?
+        .execute([&op.operation_id])?;
+    }
     // This local row already represents the version just enqueued.
     db.prepare_cached("DELETE FROM journal_project WHERE entity=?")?
         .execute([op.key()?])?;
@@ -365,11 +380,27 @@ const SCREEN_FIELDS: [&str; 5] = [
     "immersiveHideStatusBar",
 ];
 
+fn local_preference(key: &str) -> bool {
+    SCREEN_FIELDS.contains(&key)
+        || matches!(
+            key,
+            "fontSize"
+                | "marginLevel"
+                | "margins"
+                | "columns"
+                | "columnGap"
+                | "spreadColumns"
+                | "maxLineWidth"
+                | "pageTurnAnimation"
+                | "statusBar"
+                | "sourcePath"
+                | "localPath"
+        )
+}
+
 fn restore_typography(mut input: Value, local: Option<&str>) -> Result<Value> {
     let fields = input.as_object_mut().context("typography")?;
-    for key in SCREEN_FIELDS {
-        fields.remove(key);
-    }
+    fields.retain(|key, _| !local_preference(key));
     let mut prefs = portable_typography(&input);
     if input.get("fontKey").is_none() || typography::custom_font(&input["fontKey"]) {
         prefs.as_object_mut().unwrap().remove("fontKey");
@@ -383,6 +414,13 @@ fn restore_typography(mut input: Value, local: Option<&str>) -> Result<Value> {
     let defaults = typography_defaults();
     for key in SCREEN_FIELDS {
         prefs[key] = current.get(key).unwrap_or(&defaults[key]).clone();
+    }
+    if let Some(fields) = current.as_object() {
+        for (key, value) in fields {
+            if local_preference(key) && !matches!(key.as_str(), "sourcePath" | "localPath") {
+                prefs[key] = value.clone();
+            }
+        }
     }
     if typography::custom_font(&current["fontKey"]) || prefs.get("fontKey").is_none() {
         prefs["fontKey"] = current
@@ -412,6 +450,128 @@ fn is_typography(row: &Value) -> bool {
     row["target_kind"] == "global" && row["target_id"] == "reader" && row["key"] == "typography.v1"
 }
 
+// Store only the local key. Its value may contain a device font identifier.
+fn defer_local(db: &Connection, row: &Value) -> Result<()> {
+    let entity = json!([
+        "personal-backup",
+        "preferences",
+        row["target_kind"],
+        row["target_id"],
+        row["key"]
+    ]);
+    db.execute(
+        "INSERT OR IGNORE INTO journal_compat_pending VALUES('local',?1,?1,NULL,?2)",
+        params![
+            entity.to_string(),
+            JournalIssue::UnsupportedEntityVersion.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+fn supported_typography(row: &Value) -> bool {
+    let Some(data) = row["value_json"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    else {
+        return false;
+    };
+    if is_typography(row) {
+        restore_typography(data, None).is_ok()
+    } else {
+        typography::sparse(row) && typography::portable_value(row, &data).is_some()
+    }
+}
+
+// Retain a remote operation for a newer reader without retiring its applied
+// parent or publishing unknown values to another destination.
+pub(super) fn defer_incoming(db: &Connection, op: &Operation) -> Result<bool> {
+    if op.table != "preferences"
+        || !typography::is_versioned(&op.row)
+        || (!op.deleted() && supported_typography(&op.row))
+    {
+        return Ok(false);
+    }
+    let entity = op.key()?;
+    let data = serde_json::to_string(op)?;
+    let collision: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM journal_ops WHERE id=? AND data<>?)")?
+        .query_row(params![op.operation_id, data], |r| r.get(0))?;
+    ensure!(!collision, JournalIssue::JournalCollision);
+    let inserted = db.execute(
+        "INSERT INTO journal_compat_pending VALUES('remote',?1,?2,?3,?4)
+         ON CONFLICT(direction,id) DO UPDATE SET data=excluded.data WHERE data=excluded.data",
+        params![
+            op.operation_id,
+            entity,
+            data,
+            JournalIssue::UnsupportedEntityVersion.to_string()
+        ],
+    )?;
+    ensure!(inserted == 1, JournalIssue::JournalCollision);
+    Ok(true)
+}
+
+// Retry newly supported records through normal conflict handling and
+// projection on a schema upgrade. Use an id cursor to bound memory.
+pub(super) fn retry_compatible(db: &Connection) -> Result<()> {
+    let mut next = db.prepare(
+        "SELECT id,data FROM journal_compat_pending WHERE direction='remote' AND id>? ORDER BY id LIMIT 1"
+    )?;
+    let mut cursor = String::new();
+    while let Some((id, data)) = next
+        .query_row([&cursor], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+    {
+        let op: Operation = serde_json::from_str(&data)?;
+        ensure!(op.operation_id == id, JournalIssue::JournalCollision);
+        cursor = id;
+        if op.deleted() || !supported_typography(&op.row) {
+            continue;
+        }
+        let entity = op.key()?;
+        db.execute(
+            "DELETE FROM journal_compat_pending WHERE direction='remote' AND id=?",
+            [&cursor],
+        )?;
+        merge(db, op)?;
+        db.execute("INSERT OR IGNORE INTO journal_project VALUES(?)", [entity])?;
+    }
+    Ok(())
+}
+
+// A portable archive can include legacy settings. Never forward a device
+// override or rewrite immutable operation hashes during cloud delivery.
+pub(super) fn device_setting(row: &Value) -> bool {
+    row["key"].as_str().is_some_and(local_preference)
+}
+
+pub(super) fn cloud_preference(op: &Operation) -> bool {
+    let row = &op.row;
+    if device_setting(row) {
+        return false;
+    }
+    if !typography::is_versioned(row) {
+        return true;
+    }
+    let Some(data) = row["value_json"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    else {
+        return false;
+    };
+    if is_typography(row) {
+        return supported_typography(row)
+            && !typography::custom_font(&data["fontKey"])
+            && data
+                .as_object()
+                .is_some_and(|fields| !fields.keys().any(|k| local_preference(k)));
+    }
+    typography::sparse(row) && typography::portable_value(row, &data).as_ref() == Some(&data)
+}
+
 // Represent this singleton as a virtual preferences row. Reading one indexed
 // key also covers upgrades where incremental capture was already initialized.
 fn typography_row(db: &Connection) -> Result<Option<Value>> {
@@ -422,16 +582,26 @@ fn typography_row(db: &Connection) -> Result<Option<Value>> {
             |r| r.get::<_, String>(0),
         )
         .optional()?;
-    raw.map(|raw| {
-        let local = serde_json::from_str(&raw)?;
-        let mut prefs = portable_typography(&local);
-        let mut row = json!({"scope_key":"device","target_kind":"global","target_id":"reader",
-            "key":"typography.v1","revision":1});
-        typography::preserve_family(db, &row, &local, &mut prefs)?;
-        row["value_json"] = json!(prefs.to_string());
-        Ok(row)
-    })
-    .transpose()
+    let Some(raw) = raw else { return Ok(None) };
+    let mut row = json!({"scope_key":"device","target_kind":"global","target_id":"reader",
+        "key":"typography.v1","revision":1});
+    let defaults = typography_defaults();
+    let Ok(local) = serde_json::from_str::<Value>(&raw) else {
+        defer_local(db, &row)?;
+        return Ok(None);
+    };
+    if !local.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|k| defaults.get(k).is_some() || local_preference(k))
+    }) {
+        defer_local(db, &row)?;
+        return Ok(None);
+    }
+    let mut prefs = portable_typography(&local);
+    typography::preserve_family(db, &row, &local, &mut prefs)?;
+    row["value_json"] = json!(prefs.to_string());
+    Ok(Some(row))
 }
 
 fn normalize(db: &Connection, table: &str, row: &mut Value) -> Result<bool> {
@@ -458,8 +628,17 @@ fn normalize(db: &Connection, table: &str, row: &mut Value) -> Result<bool> {
             true
         }
         "marks" => row["owned"] == 1,
-        "preferences" if typography::sparse(row) => typography::portable(db, row)?,
-        "preferences" => row["key"] != "golden_metadata" && !is_typography(row),
+        "preferences" if row["scope_key"] != "device" => false,
+        "preferences" if is_typography(row) => false,
+        "preferences" if typography::is_versioned(row) => {
+            if typography::sparse(row) && typography::portable(db, row)? {
+                true
+            } else {
+                defer_local(db, row)?;
+                false
+            }
+        }
+        "preferences" => row["key"] != "golden_metadata",
         "local_books" => {
             if row["availability"] == "quarantine" || row["status"] == "taken_down" {
                 return Ok(false);
@@ -531,10 +710,16 @@ fn clear_changes(db: &Connection, tables: &[&str]) -> Result<()> {
 fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
     let writer = writer(db)?;
     let full = changes::needs_full_capture(db)?;
-    if tables.contains(&"preferences")
-        && let Some(row) = typography_row(db)?
-    {
-        snapshot_row(db, &writer, "preferences", row, false)?;
+    if tables.contains(&"preferences") {
+        // Recheck pending keys even if no change trigger fired since upgrade.
+        db.execute_batch(
+            "INSERT OR IGNORE INTO journal_changes
+            SELECT 'preferences',entity FROM journal_compat_pending WHERE direction='local';
+            DELETE FROM journal_compat_pending WHERE direction='local';",
+        )?;
+        if let Some(row) = typography_row(db)? {
+            snapshot_row(db, &writer, "preferences", row, false)?;
+        }
     }
     if tables.contains(&"marks") {
         for record in db
@@ -579,6 +764,12 @@ fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
     // that key. In particular, a newly downloaded put is never a local delete.
     for (table, source, condition) in [
         (
+            "preferences",
+            "preferences",
+            "scope_key='device' AND target_kind=json_extract(o.data,'$.row.target_kind')
+             AND target_id=json_extract(o.data,'$.row.target_id') AND key=json_extract(o.data,'$.row.key')",
+        ),
+        (
             "bookmarks",
             "bookmarks",
             "id=json_extract(o.data,'$.row.id')",
@@ -618,6 +809,11 @@ fn capture_tables(db: &Connection, tables: &[&str]) -> Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for data in removed {
             let old: Operation = serde_json::from_str(&data)?;
+            if table == "preferences" && typography::is_versioned(&old.row) {
+                // Global v1 lives in client_settings. Sparse resets must
+                // preserve device layout and are represented by values.
+                continue;
+            }
             let mut key = json!({});
             for field in old.key_fields()? {
                 key[*field] = old.row[*field].clone();
@@ -642,6 +838,8 @@ fn predicate(op: &Operation) -> Result<String> {
         .collect::<Vec<_>>();
     if op.table == "marks" {
         conditions.push("owned=1".into())
+    } else if op.table == "preferences" {
+        conditions.push("scope_key='device'".into())
     }
     Ok(conditions.join(" AND "))
 }
@@ -689,7 +887,7 @@ fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Resu
         let key = op.row["key"].as_str().context("preference key")?;
         let raw: Option<String> = db
             .query_row(
-                "SELECT value_json FROM preferences WHERE target_kind=? AND target_id=? AND key=?",
+                "SELECT value_json FROM preferences WHERE scope_key='device' AND target_kind=? AND target_id=? AND key=?",
                 params![kind, id, key],
                 |r| r.get(0),
             )
@@ -701,7 +899,7 @@ fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Resu
             .unwrap_or_default();
         let merged = typography::merge(&op.row, &local).context("invalid portable typography")?;
         db.execute(
-            "INSERT INTO preferences(target_kind,target_id,key,value_json) VALUES(?,?,?,?)
+            "INSERT INTO preferences(scope_key,target_kind,target_id,key,value_json) VALUES('device',?,?,?,?)
              ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET
              value_json=excluded.value_json,revision=preferences.revision+1",
             params![kind, id, key, merged.to_string()],
@@ -732,7 +930,7 @@ fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Resu
     } else if op.deleted() {
         ensure!(matches!(
             table.as_str(),
-            "bookmarks" | "reading_progress" | "chapter_completions" | "marks"
+            "bookmarks" | "reading_progress" | "chapter_completions" | "marks" | "preferences"
         ));
         db.execute(
             &format!("DELETE FROM {table} WHERE {}", predicate(op)?),
@@ -745,7 +943,7 @@ fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Resu
         let assignments = cols
             .iter()
             .map(String::as_str)
-            .filter(|c| !keys.contains(c) && op.row.get(*c).is_some())
+            .filter(|c| !keys.contains(c) && *c != "scope_key" && op.row.get(*c).is_some())
             .filter(|c| {
                 table != "local_books"
                     || !matches!(
@@ -768,6 +966,9 @@ fn apply(db: &Connection, op: &Operation, cols: &[String], exists: bool) -> Resu
         ensure!(db.execute(&sql, [op.row.to_string()])? == 1, "missing row");
     } else {
         let mut row = op.row.clone();
+        if table == "preferences" {
+            row["scope_key"] = json!("device");
+        }
         ensure!(normalize(db, table, &mut row)?, "protected row");
         ensure!(insert_row(db, table, cols, &row)? == 1, "row unavailable");
     }
@@ -845,6 +1046,19 @@ fn materialize_table(
         if !locator_available(db, &op)? {
             // A bookmark tombstone also retires its optional locator.
             continue;
+        }
+        if table == "preferences" {
+            if defer_incoming(db, &op)? {
+                db.execute("DELETE FROM journal_project WHERE entity=?", [op.key()?])?;
+                continue;
+            }
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal_compat_pending WHERE direction='local' AND id=?)",
+                [op.key()?], |r| r.get::<_, bool>(0),
+            )? {
+                // Do not overwrite an unprojectable local value.
+                continue;
+            }
         }
         if cloud {
             db.prepare_cached("DELETE FROM journal_project WHERE entity=?")?
@@ -990,6 +1204,7 @@ impl Journal<'_> {
                                 | "reading_progress"
                                 | "chapter_completions"
                                 | "book_settings"
+                                | "preferences"
                         ) || (remote.table == "marks"
                             && tx.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM mark_tombstones WHERE id=?)",

@@ -17,7 +17,7 @@ export interface ReaderInlineNote {
   readonly id: string;
   readonly label: string;
   readonly body: string;
-  readonly kind?: "footnote" | "endnote" | "citation" | "annotation" | "glossary" | "reference";
+  readonly kind?: ReaderAnnotationKind;
   readonly targetChapterIndex?: number | null;
   readonly targetParagraphIndex?: number | null;
   readonly targetOffsetUtf16?: number | null;
@@ -27,9 +27,20 @@ export interface ReaderInlineNote {
   readonly truncated?: boolean;
 }
 
-export type ReaderAnnotationKind = "footnote" | "endnote" | "citation" | "glossary" | "annotation";
+export type ReaderAnnotationKind =
+  | "footnote"
+  | "endnote"
+  | "citation"
+  | "glossary"
+  | "annotation"
+  | "index"
+  | "cross_reference"
+  | "reference";
+export type ReaderPreviewKind = "definition" | "excerpt" | "image" | "candidates" | "unavailable";
+
+/** Legacy navigation kinds may survive as originalKind on in-place previews. */
 export type ReaderNavigationKind =
-  "toc" | "nav" | "internal_link" | "backlink" | "page_reference" | "index_reference";
+  "toc" | "nav" | "chapter_nav" | "internal_link" | "backlink" | "page_reference" | "index_reference";
 
 export type ReaderInlineAnchor =
   | {
@@ -47,6 +58,7 @@ export type ReaderInlineAnchor =
   | {
       readonly type: "point";
       readonly offsetUtf16: number;
+      readonly occurrence?: number;
       readonly label: string;
     };
 
@@ -62,6 +74,7 @@ export type ReaderInternalTarget =
       readonly chapterIndex: number;
       readonly paragraphIndex: number;
       readonly startUtf16: number;
+      readonly endUtf16?: number;
       readonly exact?: string;
     }
   | {
@@ -69,6 +82,10 @@ export type ReaderInternalTarget =
       readonly chapterKey: string;
       readonly chapterIndex: number;
       readonly occurrence: number;
+      readonly alt?: string;
+      readonly caption?: string;
+      readonly paragraphIndex?: number;
+      readonly offsetUtf16?: number;
     }
   | {
       readonly type: "auxiliary";
@@ -76,13 +93,26 @@ export type ReaderInternalTarget =
       readonly fragment?: string | null;
     };
 
+export interface ReaderInlineTargetCandidate {
+  readonly id: string;
+  readonly label: string;
+  readonly target: ReaderInternalTarget;
+  readonly previewKind: ReaderPreviewKind;
+  readonly excerpt?: string;
+  readonly printedPageLabel?: string;
+  readonly imageOccurrence?: number;
+  readonly hasHeimu?: boolean;
+}
+
 export interface ReaderInlineRefBase {
   readonly id: string;
   readonly anchor: ReaderInlineAnchor;
   readonly groupId?: string;
   readonly generation?: number;
+  readonly semanticGeneration?: number;
 }
 
+/** Preview in place. A resolved target or originalKind never implies navigation. */
 export interface ReaderAnnotationRef extends ReaderInlineRefBase {
   readonly channel: "annotation";
   readonly kind: ReaderAnnotationKind;
@@ -90,8 +120,16 @@ export interface ReaderAnnotationRef extends ReaderInlineRefBase {
   readonly seriesKey?: string;
   readonly presentation?: "marker" | "term" | "phrase" | "icon";
   readonly target?: ReaderInternalTarget;
+  readonly originalKind?: ReaderNavigationKind;
+  readonly previewKind?: ReaderPreviewKind;
+  readonly printedPageLabel?: string;
+  readonly targetOccurrence?: number;
+  readonly sourceRange?: { readonly startUtf16: number; readonly endUtf16: number };
+  readonly candidates?: readonly ReaderInlineTargetCandidate[];
+  readonly hasHeimu?: boolean;
 }
 
+/** New producers reserve this channel for TOC entries and explicit chapter/title links. */
 export interface ReaderNavigationRef extends ReaderInlineRefBase {
   readonly channel: "navigation";
   readonly kind: ReaderNavigationKind;
@@ -106,6 +144,37 @@ export interface ReaderAnnotationBody {
   readonly runs?: readonly PureFootnoteRun[];
   readonly truncated?: boolean;
   readonly target?: ReaderInternalTarget;
+  readonly kind?: ReaderAnnotationKind;
+  readonly previewKind?: ReaderPreviewKind;
+  readonly printedPageLabel?: string;
+  readonly sourceRange?: { readonly startUtf16: number; readonly endUtf16: number };
+  readonly candidates?: readonly ReaderInlineTargetCandidate[];
+  readonly image?: { readonly occurrence: number; readonly alt?: string; readonly caption?: string };
+  readonly hasHeimu?: boolean;
+}
+
+/** Printed labels (including Roman numerals and ranges) are never reader page numbers.
+ * An unresolved label can still be displayed without inventing a destination.
+ */
+export interface ReaderIndexPageRef {
+  readonly printedPageLabel: string;
+  readonly definitionId?: string;
+  readonly previewKind?: ReaderPreviewKind;
+  readonly target?: ReaderInternalTarget;
+  readonly candidates?: readonly ReaderInlineTargetCandidate[];
+  readonly hasHeimu?: boolean;
+}
+
+/** Back-of-book entries are previews. A see-also entry can have no page references. */
+export interface ReaderIndexEntry {
+  /** Identifies an entry within a publication, even when terms repeat. */
+  readonly id: string;
+  readonly paragraphIndex?: number;
+  readonly term: string;
+  /** In source order. Repeated labels can refer to distinct previews. */
+  readonly pages: readonly ReaderIndexPageRef[];
+  readonly subentries?: readonly ReaderIndexEntry[];
+  readonly seeAlso?: readonly string[];
 }
 
 export type ChapterTitleSource =

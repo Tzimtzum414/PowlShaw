@@ -6,6 +6,7 @@ import {
   excerptDisplayName,
   safeExcerptText,
   wrapKinsokuLines as wrapCardLines,
+  type ExcerptColumnMode,
   type ShareCardPalette,
 } from "@powlshaw/reader-core";
 import type { ReadingFont } from "@powlshaw/contracts";
@@ -48,6 +49,7 @@ export interface ExcerptCardInput {
   readonly readingFont?: ReadingFont | null;
   /** Optional 2-em first-line paragraph indentation for prose paragraphs. */
   readonly firstLineIndent?: boolean;
+  readonly columns?: ExcerptColumnMode;
 }
 
 export const READING_BOOK_EXCERPT_MAX_CHARS = 900;
@@ -234,6 +236,7 @@ export function drawExcerptCardSync(
     {
       ...input,
       quoteText: text,
+      columns: input.columns ?? "auto",
       entries: excerptEntries(input),
       paper: input.style,
       kind: input.sourceKind === "reading_book" ? "coreading" : "library_work",

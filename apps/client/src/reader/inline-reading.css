@@ -17,7 +17,7 @@
 
 /* 注音由属性生成，不进入正文的文字节点；复制、划线和搜索都只看到原文 */
 .reader-paragraph rt {
-  font-size: 0.5em;
+  font-size: max(12px, 0.5em);
   font-weight: 400;
   text-indent: 0;
   user-select: none;
@@ -45,7 +45,13 @@
 }
 .reader-em-cjk {
   font-style: normal;
-  font-weight: 500;
+  font-synthesis-style: none;
+  font-weight: 600;
+}
+.reader-small-caps {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.92em;
 }
 .reader-em-upright {
   font-style: normal;
@@ -54,7 +60,7 @@
   font-weight: 600;
 }
 .reader-small {
-  font-size: 0.88em;
+  font-size: max(12px, 0.88em);
 }
 /* 上下标零行高相对位移，绝不撑高行盒导致行距不均或分页半行裁切 */
 .reader-sup,
@@ -77,22 +83,23 @@
 .reader-strike {
   text-decoration: line-through;
 }
-.reader-paragraph[data-caption] > p {
-  text-indent: 0;
-  text-align: center;
-  font-size: max(12px, 0.88em);
-  line-height: 1.6;
-  color: var(--ink-secondary);
-}
-
-/* 行内生僻字与行内小图：保持正文流不换行，透明遮罩随 10 套阅读纸和纯黑 DK2 墨色变化 */
-.reader-inline-glyph {
+/* Inline slots never inherit the sizing or hit box of a block illustration. */
+.reader-inline-glyph,
+.reader-inline-icon,
+.reader-inline-ornament,
+.reader-inline-img,
+.reader-inline-image,
+.reader-inline-formula {
   display: inline-block;
+  max-inline-size: 100%;
+  object-fit: contain;
+  vertical-align: -0.12em;
+  line-height: 1;
+  text-indent: 0;
+}
+.reader-inline-glyph {
   width: 1em;
   height: 1em;
-  vertical-align: -0.14em;
-  margin-inline: 0.04em;
-  line-height: 1;
   user-select: none;
   -webkit-user-select: none;
   pointer-events: none;
@@ -110,9 +117,6 @@
   -webkit-mask-position: center;
   mask-position: center;
 }
-.reader-inline-glyph--img {
-  object-fit: contain;
-}
 .reader-inline-glyph--blend {
   mix-blend-mode: multiply;
 }
@@ -120,42 +124,86 @@
   filter: invert(1) contrast(1.08);
   mix-blend-mode: screen;
 }
+.reader-inline-icon {
+  width: 1em;
+  height: 1em;
+}
+.reader-inline-ornament {
+  max-width: 1.1em;
+  max-height: 1.1em;
+  vertical-align: middle;
+}
+.reader-inline-img,
 .reader-inline-image {
-  display: inline-block;
-  height: 1.15em;
   width: auto;
-  max-width: max(0px, calc(100% - 0.24em));
-  vertical-align: -0.18em;
-  margin-inline: 0.12em;
-  object-fit: contain;
+  height: auto;
+  max-height: 2.4em;
+  max-width: min(2.4em, 100%);
+}
+.reader-inline-image {
+  height: 1.15em;
 }
 .reader-inline-formula {
-  display: inline-block;
+  width: auto;
   height: auto;
   max-height: 2.2em;
-  max-width: max(0px, calc(100% - 0.3em));
+  max-width: 100%;
   vertical-align: middle;
-  margin-inline: 0.15em;
-  object-fit: contain;
 }
 [data-reading-dark="true"] .reader-inline-formula--blend {
   filter: invert(1) hue-rotate(180deg);
   mix-blend-mode: screen;
 }
-.reader-track .reader-subhead {
-  font-size: 1.12em;
-  padding-block: 0.6em 0;
+/* Keep the note's visible glyph small. resolveInlineHit expands the reference
+   rectangle on coarse pointers without creating overflow in a paged column. */
+.reader-inline-note-icon,
+.inline-note-anchor[data-note-marker] > :is(.reader-inline-image, .reader-inline-img) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 0.86em;
+  height: 0.86em;
+  min-width: 0;
+  min-height: 0;
+  max-inline-size: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--reader-note-ink, var(--accent-vermilion-ink));
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1;
   text-indent: 0;
+  vertical-align: 0.22em;
+  object-fit: contain;
+  touch-action: manipulation;
+}
+.reader-inline-note-icon > :is(img, svg) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+/* The image owns the baseline and em size. Leave hit expansion to resolveInlineHit. */
+.reader-canvas .inline-note-anchor[data-ps-skip]:has(> .reader-inline-note-icon) {
+  display: inline;
+  vertical-align: baseline;
+  font-size: inherit;
+  margin-inline: 0;
+}
+.reader-inline-note-icon.reader-inline-glyph--masked {
+  background-color: currentColor;
 }
 
 /* Keep the text fragments inert while the reader measures and restores position. */
 .reader-cue {
   --cue-wash: color-mix(
     in oklab,
-    var(--accent-vermilion) var(--reader-resume-strength, 6%),
+    var(--reader-note-ink, var(--accent-vermilion-ink)) var(--reader-resume-strength, 6%),
     var(--bg-sheet)
   );
-  --cue-ink: var(--accent-vermilion-ink);
+  --cue-ink: var(--reader-note-ink, var(--accent-vermilion-ink));
   --cue-halo: color-mix(in oklab, var(--cue-ink) 22%, transparent);
   --cue-shadow: none;
 }
@@ -226,12 +274,18 @@
    of the paragraph's UTF-16 text stream. Coarse-pointer 44px hit expansion is
    handled geometrically without overflowing pseudo-elements. */
 .inline-note-anchor {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
   cursor: pointer;
   touch-action: manipulation;
-  color: var(--accent-vermilion-ink);
-  position: relative;
-  text-decoration: underline dotted var(--accent-vermilion);
+  color: var(--reader-note-ink, var(--accent-vermilion-ink));
+  text-decoration: underline dotted currentColor;
   text-underline-offset: 0.16em;
+}
+.inline-note-anchor[data-note-marker] {
+  text-decoration: none;
 }
 .inline-note-anchor[data-keyboard-focus="true"] {
   outline: 2px solid var(--ink-primary);
@@ -255,78 +309,98 @@
   touch-action: manipulation;
   text-decoration: none;
 }
-.reader-internal-link[data-kind="internal_link"],
-.reader-internal-link[data-kind="index_reference"],
-.reader-internal-link[data-kind="backlink"] {
-  text-decoration: underline solid color-mix(in oklab, var(--ink-secondary) 48%, transparent);
+.reader-internal-link:is([data-kind="internal_link"], [data-kind="backlink"]) {
+  text-decoration: underline solid var(--ink-secondary);
   text-underline-offset: 0.2em;
 }
+.reader-internal-link:is([data-kind="index_reference"], [data-kind="page_reference"],
+  [data-kind="cross_reference"], [data-kind="glossary"]),
+.reader-index-term,
+.reader-page-ref,
+.reader-index-entry [data-inline-ref-id],
+.reader-paragraph[data-role="index_entry"] [data-inline-ref-id] {
+  color: var(--reader-note-ink, var(--accent-vermilion-ink));
+  text-decoration: underline dotted currentColor;
+  text-underline-offset: 0.18em;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.reader-page-ref,
+[data-kind="page_reference"] {
+  font-variant-numeric: tabular-nums;
+}
 @media (hover: hover) and (pointer: fine) {
-  .reader-internal-link:hover {
-    text-decoration: underline solid var(--ink-secondary);
+  :is(.reader-internal-link, .reader-index-term, .reader-page-ref, .inline-note-anchor):hover {
+    text-decoration: underline solid currentColor;
     text-underline-offset: 0.2em;
   }
 }
-.reader-internal-link:focus-visible {
+:is(.reader-internal-link, .reader-index-term, .reader-page-ref, .reader-chip):focus-visible {
   outline: 2px solid var(--ink-primary);
   outline-offset: 2px;
   border-radius: 2px;
 }
 
-.inline-note-popover[open] {
+/* Notes and index previews share the same portal and viewport limits.
+   Inline positioning from getPopoverLayout still owns the anchor and safe area. */
+:is(.inline-note-popover, .reader-preview-popover):is([open], :popover-open) {
   display: flex;
   flex-direction: column;
 }
-.inline-note-popover::backdrop {
+:is(.inline-note-popover, .reader-preview-popover)::backdrop {
   background: transparent;
 }
-.inline-note-popover {
+:is(.inline-note-popover, .reader-preview-popover) {
   position: fixed;
   box-sizing: border-box;
   inset: auto;
+  z-index: 80;
+  max-width: min(420px, 100vw - 32px);
+  max-height: min(480px, 100dvh - 32px);
+  margin: 0;
+  padding: 10px 14px 8px;
   writing-mode: horizontal-tb;
   overflow-wrap: anywhere;
   text-indent: 0;
-  z-index: 80;
-  margin: 0;
-  overflow: hidden;
-  padding: 10px 14px 8px;
-  border: 1px solid var(--border-control);
-  border-inline-start: 2.5px solid var(--accent-vermilion);
-  border-radius: var(--ps-radius-float, 12px);
+  overflow: auto;
   overscroll-behavior: contain;
+  border: 1px solid var(--reader-rule, var(--ink-secondary));
+  border-radius: var(--ps-radius-float, 12px);
   background: var(--bg-sheet);
   color: var(--ink-primary);
   box-shadow: var(--ps-shadow-float);
   font: 400 14.5px/1.78 var(--font-marginalia);
 }
-.inline-note-popover[data-compact] {
-  padding: 9px 13px 6px;
+@media (max-width: 639px) {
+  :is(.inline-note-popover, .reader-preview-popover) {
+    max-width: min(344px, 100vw - 32px);
+    padding: 9px 13px 6px;
+  }
 }
-.inline-note-popover[data-sheet] {
-  border-inline-start-width: 1px;
-  border-top: 2px solid var(--accent-vermilion);
+:is(.inline-note-popover, .reader-preview-popover)[data-sheet] {
   border-radius: var(--ps-radius-drawer, 16px) var(--ps-radius-drawer, 16px) 0 0;
 }
-
-.inline-note-head {
+:is(.inline-note-head, .reader-preview-head) {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-block-end: 8px;
   padding-block-end: 6px;
-  border-block-end: 1px solid var(--border-hair);
+  border-block-end: 1px solid var(--reader-rule, var(--ink-secondary));
 }
 
-.inline-note-head strong {
+:is(.inline-note-head, .reader-preview-head) strong {
   font-size: 14.5px;
   letter-spacing: 0.02em;
   color: var(--ink-primary);
 }
 
-.inline-note-body {
-  min-height: 0;
+:is(.inline-note-body, .reader-preview-body) {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: min(3em, 20dvh);
   overflow: auto;
   overscroll-behavior: contain;
   white-space: pre-wrap;
@@ -334,26 +408,43 @@
   -webkit-user-select: text;
   touch-action: pan-y;
 }
-.inline-note-body p + p {
+:is(.inline-note-body, .reader-preview-body) p + p {
   margin-top: 0.8em;
 }
-.inline-note-popover footer {
+:is(.inline-note-body, .reader-preview-body) img,
+.reader-preview-thumbnail {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: min(180px, 30dvh);
+  margin-inline: auto;
+  object-fit: contain;
+}
+:is(.inline-note-popover, .reader-preview-popover) footer {
+  flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  border-top: 1px solid var(--border-hair);
+  border-top: 1px solid var(--reader-rule, var(--ink-secondary));
   margin-top: 8px;
   font: 500 13px/1.5 var(--font-ui);
   color: var(--ink-secondary);
 }
-.inline-note-popover .reader-action {
+:is(.inline-note-popover, .reader-preview-popover) :is(button, .reader-action, [role="button"]) {
   min-width: 44px;
   min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.inline-note-popover[data-sheet] {
-  border-top: 2px solid var(--accent-vermilion);
+:is(.inline-note-popover, .reader-preview-popover) button[aria-pressed="true"] {
+  color: var(--reader-note-ink, var(--accent-vermilion-ink));
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .inline-note-popover[open] {
+  :is(.inline-note-popover, .reader-preview-popover):is([open], :popover-open) {
     transition:
       opacity 180ms,
       translate 180ms;
@@ -410,7 +501,7 @@
 .reader-translation-block {
   margin-block: 0.42em 0.18em;
   padding-inline-start: 0.85em;
-  border-inline-start: 1.5px solid color-mix(in oklab, var(--ink-secondary) 32%, transparent);
+  border-inline-start: 1.5px solid var(--reader-rule, var(--ink-secondary));
   color: var(--ink-secondary);
   font-size: 0.94em;
   line-height: inherit;
@@ -435,16 +526,16 @@
   align-items: center;
   gap: 8px;
   font: 500 12px/1.5 var(--font-ui);
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 .reader-translation-retry {
   min-height: 44px;
   min-width: 44px;
   padding: 4px 12px;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--reader-rule, var(--ink-secondary));
   border-radius: var(--ps-radius-control);
   background: transparent;
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink, var(--accent-vermilion-ink));
   font: 500 12.5px/1.4 var(--font-ui);
   cursor: pointer;
 }
@@ -472,19 +563,18 @@
   display: block;
   width: 12px;
   height: 26px;
-  background: var(--accent-vermilion);
+  background: var(--reader-note-ink, var(--accent-vermilion-ink));
   clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 76%, 0 100%);
-  opacity: 0.9;
 }
 
 .reader-remaining-time {
   margin-inline-end: auto;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 .reader-tabs-track {
   gap: 2px;
   padding: 3px;
-  border: 1px solid var(--border-hair);
+  border: 1px solid var(--reader-rule, var(--ink-secondary));
   border-radius: var(--ps-radius-control);
   background: var(--bg-whisper);
 }

@@ -11,6 +11,18 @@
 import { Capacitor } from "@capacitor/core";
 import { computePaperIndex } from "@/lib/mobile-tokens";
 import { DeviceBridge } from "@/native/device-bridge";
+import {
+  MOBILE_EXCERPT,
+  balanceCjkLines,
+  balanceMobileColumns,
+  mobileExcerptGeometry,
+  mobileQuoteFont,
+  mobileQuoteMetrics,
+  mobileQuoteRowLimit,
+  type MobileExcerptColumns,
+} from "./excerpt-layout";
+
+export { balanceCjkLines };
 
 export interface ExLibrisExportOptions {
   readonly stableIdentity: string;
@@ -27,6 +39,7 @@ export type ExcerptCardStyle = "washi" | "vermilion" | "ink" | "celadon";
 
 export interface ExcerptExportOptions {
   readonly style: ExcerptCardStyle;
+  readonly columns?: MobileExcerptColumns;
   readonly quote: string;
   readonly bookTitle: string;
   readonly author: string;
@@ -34,71 +47,6 @@ export interface ExcerptExportOptions {
 }
 
 const PAPER_MAT_HEX: readonly string[] = ["#FEFDFB", "#F2EFE8", "#F0F4F3", "#F0F2F5", "#F6F2EB"];
-
-const NO_START_PUNCT = new Set([
-  "，",
-  "。",
-  "、",
-  "；",
-  "：",
-  "？",
-  "！",
-  "》",
-  "」",
-  "』",
-  "）",
-  "”",
-  "’",
-]);
-
-/**
- * Kinsoku-aware line wrapper with widow-character pullback (`visual-system.md §3.2 V-26`).
- * If the final line contains only 1 CJK character and the preceding line has >= 4 characters,
- * pulls 1 non-kinsoku character down into the last line.
- */
-export function balanceCjkLines(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  maxLines = 4,
-): string[] {
-  const chars = Array.from(text.trim());
-  if (chars.length === 0) return [];
-  const lines: string[] = [];
-  let current = "";
-
-  for (const ch of chars) {
-    const next = current + ch;
-    if (current && ctx.measureText(next).width > maxWidth && !NO_START_PUNCT.has(ch)) {
-      lines.push(current);
-      current = ch;
-    } else {
-      current = next;
-    }
-  }
-  if (current) lines.push(current);
-
-  if (lines.length >= 2) {
-    const lastIdx = lines.length - 1;
-    const lastChars = Array.from(lines[lastIdx]!);
-    const prevChars = Array.from(lines[lastIdx - 1]!);
-    if (lastChars.length === 1 && prevChars.length >= 4) {
-      const pulled = prevChars.pop()!;
-      if (!NO_START_PUNCT.has(pulled)) {
-        lines[lastIdx - 1] = prevChars.join("");
-        lines[lastIdx] = pulled + lastChars.join("");
-      }
-    }
-  }
-
-  if (lines.length > maxLines) {
-    const trimmed = lines.slice(0, maxLines);
-    const tail = Array.from(trimmed[maxLines - 1]!);
-    trimmed[maxLines - 1] = tail.slice(0, Math.max(1, tail.length - 1)).join("") + "…";
-    return trimmed;
-  }
-  return lines;
-}
 
 function drawSunBirdMark(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number) {
   const scale = size / 64;
@@ -269,7 +217,7 @@ export async function renderExLibrisPng(options: ExLibrisExportOptions): Promise
   });
 }
 
-const EXCERPT_PALETTES: Readonly<
+export const EXCERPT_PALETTES: Readonly<
   Record<
     ExcerptCardStyle,
     {
@@ -334,26 +282,39 @@ export async function renderExcerptCardPng(options: ExcerptExportOptions): Promi
     await document.fonts.ready;
   }
   const p = EXCERPT_PALETTES[options.style];
-  const logicalW = 560;
-  const probe = document.createElement("canvas").getContext("2d")!;
-  probe.font = '400 18px "Noto Serif SC", serif';
-  const quoteLines = balanceCjkLines(probe, options.quote, logicalW - 96, 12);
-  const noteLines = options.note?.trim()
-    ? balanceCjkLines(probe, options.note.trim(), logicalW - 112, 6)
-    : [];
-
-  const logicalH = Math.max(
-    320,
-    136 + quoteLines.length * 32 + (noteLines.length ? 36 + noteLines.length * 24 : 0),
-  );
-  const dpr = 2;
+  const { width: logicalW, scale, margin, gap, contentWidth, columnWidth, quoteTop, noteLeading } =
+    MOBILE_EXCERPT;
   const canvas = document.createElement("canvas");
-  canvas.width = logicalW * dpr;
-  canvas.height = logicalH * dpr;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("无法创建书摘图画布");
-  ctx.scale(dpr, dpr);
 
+  const noteFont = '400 13.5px "Zhuque Fangsong", "Noto Serif SC", serif';
+  ctx.font = noteFont;
+  const noteLines = balanceCjkLines(ctx, options.note ?? "", contentWidth - 14, 6);
+  const quote = options.quote.trim();
+  const { fontSize, leading, columns } = mobileQuoteMetrics(quote, options.columns, (text, font) => {
+    ctx.font = font;
+    return ctx.measureText(text).width;
+  });
+  const font = mobileQuoteFont(fontSize);
+  ctx.font = font;
+  const limit = mobileQuoteRowLimit(leading, noteLines.length) * columns;
+  const width = columns === 2 ? columnWidth : contentWidth;
+  const lines = balanceCjkLines(ctx, quote, width, limit);
+  const [left, right]: [string[], string[]] =
+    columns === 2 ? balanceMobileColumns(lines, () => 1) : [lines, []];
+  if (left.at(-1) === "") left.pop();
+  if (right[0] === "") right.shift();
+  const { logicalH, quoteBottom, noteTop, noteHeight, footerY } = mobileExcerptGeometry(
+    Math.max(left.length, right.length),
+    leading,
+    noteLines.length,
+  );
+
+  // Resizing clears the measurement context, including its transform and fonts.
+  canvas.width = logicalW * scale;
+  canvas.height = logicalH * scale;
+  ctx.scale(scale, scale);
   ctx.fillStyle = p.bg;
   ctx.fillRect(0, 0, logicalW, logicalH);
   ctx.fillStyle = p.sheet;
@@ -361,35 +322,44 @@ export async function renderExcerptCardPng(options: ExcerptExportOptions): Promi
   ctx.fillStyle = p.accent;
   ctx.fillRect(20, 20, logicalW - 40, 2);
 
-  let y = 66;
   ctx.fillStyle = p.ink;
-  ctx.font = '400 18px "Noto Serif SC", serif';
+  ctx.font = font;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  for (const line of quoteLines) {
-    ctx.fillText(line, 48, y);
-    y += 32;
-  }
-
-  if (noteLines.length > 0) {
-    y += 12;
-    ctx.fillStyle = p.accent;
-    ctx.fillRect(48, y - 10, 2, noteLines.length * 24 + 4);
+  const drawColumn = (lines: string[], x: number) => {
+    lines.forEach((line, i) => ctx.fillText(line, x, quoteTop + (i + 0.5) * leading));
+  };
+  drawColumn(left, margin);
+  if (left.length && right.length) {
+    drawColumn(right, margin + columnWidth + gap);
+    ctx.save();
+    ctx.globalAlpha = 0.22;
     ctx.fillStyle = p.muted;
-    ctx.font = '400 14px "Zhuque Fangsong", "Noto Serif SC", serif';
-    for (const line of noteLines) {
-      ctx.fillText(line, 62, y);
-      y += 24;
-    }
+    ctx.fillRect((logicalW - 1) / 2, quoteTop, 1, quoteBottom - quoteTop);
+    ctx.restore();
   }
 
-  const footerY = logicalH - 44;
+  if (noteHeight) {
+    ctx.fillStyle = p.accent;
+    ctx.fillRect(margin, noteTop, 2, noteHeight);
+    ctx.fillStyle = p.muted;
+    ctx.font = noteFont;
+    ctx.textBaseline = "alphabetic";
+    noteLines.forEach((line, i) => ctx.fillText(line, margin + 14, noteTop + 14 + i * noteLeading));
+  }
+
+  const signature = "POWLSHAW · EST. 2017";
   ctx.fillStyle = p.muted;
-  ctx.font = "500 12px system-ui, -apple-system, sans-serif";
-  ctx.fillText(`《${options.bookTitle}》 · ${options.author || "佚名"}`, 48, footerY);
+  ctx.textBaseline = "middle";
   ctx.textAlign = "right";
   ctx.font = '500 11px "Newsreader", Georgia, serif';
-  ctx.fillText("POWLSHAW · EST. 2017", logicalW - 48, footerY);
+  ctx.fillText(signature, logicalW - margin, footerY);
+  const sourceWidth = contentWidth - ctx.measureText(signature).width - 12;
+  ctx.textAlign = "left";
+  ctx.font = "500 12px system-ui, -apple-system, sans-serif";
+  const source = `《${options.bookTitle}》 · ${options.author || "佚名"}`;
+  const [sourceLine] = balanceCjkLines(ctx, source, sourceWidth, 1);
+  if (sourceLine) ctx.fillText(sourceLine, margin, footerY);
 
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(

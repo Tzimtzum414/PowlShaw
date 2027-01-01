@@ -21,8 +21,127 @@ const missingConfiguration = "Google Drive 授权配置缺失，请改用其他�
 export const googleDriveTestingGuidance =
   "如果 Google 提示 403 或应用正在测试，请换用已获邀请的测试账号，或联系破晓管理员将你的 Google 账号加入测试名单。";
 
-// Never display the original error. It can contain private connection details.
+export type ByosFailure = {
+  code?: string;
+  phase?: string;
+  action?: string;
+  retryable?: boolean;
+  httpStatus?: number;
+  attemptId?: string;
+  message: string;
+};
+
+const failureAdvice: Record<string, string> = {
+  auth_expired: "云盘授权已过期，请重新连接云盘。",
+  refresh_unavailable: "无法续期云盘授权，请重新连接云盘。",
+  scope_insufficient: "云盘授权范围不足，请重新连接并允许访问同步文件夹。",
+  root_ambiguous: "找到多个同步文件夹，请检查文件夹并确认使用原来的目录。",
+  root_missing: "找不到同步文件夹，请检查目录是否已被移动或删除。",
+  root_invalid: "同步文件夹不可用，请检查目录和访问权限。",
+  root_inaccessible: "无法访问同步文件夹，请检查文件夹的读写权限。",
+  quota_exceeded: "云盘空间不足，请释放空间后重试。",
+  journal_gap: "同步日志缺少记录，请修复同步索引后重试。",
+  journal_corrupt: "同步日志校验失败，请修复同步索引后重试。",
+  typography_invalid: "阅读排版设置无效，请检查字体与排版偏好后重试。",
+  database_busy: "本机数据库正忙，请稍后重试。",
+  database_error: "无法读写本机数据库，请检查本机存储空间后重试。",
+  original_integrity_failure: "原书文件校验失败，请在「原书管理」检查原文件后重试。",
+  network_error: "无法连接云盘，请检查网络后重试。",
+  network_timeout: "连接超时，请检查网络后重试。",
+  network_unreachable: "当前设备似乎处于离线状态，请检查网络连接后重试。",
+  rate_limited: "请求过于频繁，请稍后重试，或开启「弱网稳健模式」减少并行传输。",
+  server_unavailable: "云盘服务暂时不可用，请稍后重试。",
+  sync_cancelled: "已取消同步。",
+};
+
+const stages: Record<string, string> = {
+  preparing: "准备同步",
+  auth: "验证云盘授权",
+  authenticate: "验证云盘授权",
+  refresh_auth: "续期云盘授权",
+  resolve_root: "定位同步文件夹",
+  root: "定位同步文件夹",
+  read_local: "读取本机数据",
+  read_local_data: "读取本机数据",
+  load_local: "读取本机数据",
+  local_snapshot: "读取本机数据",
+  read_remote: "读取云端数据",
+  remote_read: "读取云端数据",
+  read_manifest: "读取同步索引",
+  write_manifest: "写入同步索引",
+  download_journal: "下载同步日志",
+  upload_journal: "上传同步日志",
+  apply_journal: "应用同步日志",
+  upload_originals: "上传原书文件",
+  download_originals: "下载原书文件",
+  sync_extensions: "同步扩展数据",
+  local_read: "读取本机数据",
+  read_journal: "读取同步日志",
+  write_journal: "写入同步日志",
+  journal: "同步日志",
+  metadata_upload: "上传进度与笔记",
+  metadata_download: "拉取云端变动",
+  upload: "上传数据",
+  download: "下载数据",
+  apply_remote: "应用云端变动",
+  originals_upload: "上传原书文件",
+  originals_download: "下载原书文件",
+  extensions: "同步扩展数据",
+  typography: "同步阅读排版",
+  commit: "提交同步结果",
+  committing: "提交同步结果",
+  auditing: "核查云端空间",
+  pruning: "清理云端碎片",
+  deleting: "删除云端原书",
+};
+
+function identifier(value: unknown) {
+  if (typeof value !== "string" || !/^[\w-]{1,80}$/.test(value)) return undefined;
+  return value.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/-/g, "_");
+}
+
+export function syncStageLabel(phase?: string) {
+  const key = identifier(phase);
+  if (key && Object.hasOwn(stages, key)) return stages[key];
+  return phase && /^[\p{Script=Han}]{2,16}$/u.test(phase) ? phase : "";
+}
+
+// The native DTO is sanitized. Still restrict display to short reader-facing
+// summaries, including when reading history produced by older clients.
+export function safeCloudSummary(value: unknown) {
+  if (typeof value !== "string") return "";
+  const summary = value.trim();
+  if (
+    !summary || summary.length > 160 ||
+    /密钥|口令|密码|凭据|令牌|调试|联调|开发(?:模式|专用|中)|占位|(?:模拟|演示|假)数据|待接入/.test(summary) ||
+    /零网页|零演示|实色净纸|官方精选|让第一本书|离线写下的随笔|精选书单/.test(summary) ||
+    !/^(?:[\p{Script=Han}，。！？、：；（）「」《》“”·—\- ]|Google Drive|OneDrive|WebDAV|SOCKS5h?|HTTPS?|DNS|TLS|SSL|VPN|Wi-Fi|Client ID|PAC|S3|R2|\d{1,4}(?= ?[本份项次秒条处毫秒]))+$/u.test(summary)
+  ) return "";
+  return summary;
+}
+
+function failureCode(value: string) {
+  const normalized = identifier(value)?.replace(/^byos_/, "");
+  if (normalized && Object.hasOwn(failureAdvice, normalized)) return normalized;
+  const text = value.toLowerCase();
+  const code = Object.keys(failureAdvice).find((key) => text.includes(key));
+  if (code) return code;
+  if (/sqlite_busy|sqlite_locked|database is locked|数据库正忙/.test(text)) return "database_busy";
+  if (/sqlite|database_error/.test(text)) return "database_error";
+  if (/journal|同步日志/.test(text)) return "journal_gap";
+  if (/typography/.test(text)) return "typography_invalid";
+  if (/insufficient.scope|scope_denied/.test(text)) return "scope_insufficient";
+  if (/root_not_found|root_missing/.test(text)) return "root_missing";
+  if (/root_(?:invalid|denied|unavailable)|folder_not_found/.test(text)) return "root_inaccessible";
+  return undefined;
+}
+
+// Never display the original diagnostic. It can contain private connection details.
 export function classifyCloudNetworkError(message: string): string {
+  const code = failureCode(message);
+  if (code && !code.startsWith("network_") && code !== "rate_limited") {
+    return failureAdvice[code] ?? "";
+  }
   if (/offline|network_unreachable|enetunreach|没有网络|离线/i.test(message))
     return "当前设备似乎处于离线状态，请检查网络连接后重试。";
   if (/\b407\b|proxy_auth|proxy_error|proxy|socks|代理/i.test(message))
@@ -37,7 +156,118 @@ export function classifyCloudNetworkError(message: string): string {
     return "请求过于频繁，请稍后重试，或开启「弱网稳健模式」减少并行传输。";
   if (/timed?\s*out|etimedout|超时/i.test(message))
     return "连接超时，请检查网络或代理链路，或开启「弱网稳健模式」后重试。";
-  return "";
+  if (/\b401\b|invalid_grant/i.test(message)) return failureAdvice.auth_expired ?? "";
+  return code ? failureAdvice[code] ?? "" : "";
+}
+
+function unpackFailure(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === "string" && value.length <= 8192 && value.trimStart().startsWith("{")) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+export function cloudError(error: unknown, fallback: string): ByosFailure {
+  let data = unpackFailure(error);
+  // Native rejections can be plain objects, wrapped payloads or Error instances
+  // with non-enumerable message/cause. Bound the walk for cyclic causes.
+  for (let depth = 0; data && depth < 4; depth++) {
+    const inner: Record<string, unknown> | undefined =
+      unpackFailure(data.failure) ?? unpackFailure(data.payload) ??
+      unpackFailure(data.error) ?? unpackFailure(data.cause) ?? unpackFailure(data.message);
+    if (!inner) break;
+    data = {
+      ...data,
+      failure: null,
+      payload: null,
+      error: null,
+      cause: null,
+      ...inner,
+      message: inner.message ?? inner.errorSummary ?? data.message,
+    };
+  }
+  const raw = data?.message ?? data?.errorSummary ?? data?.error ?? data?.payload ?? error;
+  const message = typeof raw === "string" ? raw : "";
+  const status = data?.httpStatus ?? data?.http_status ?? data?.status;
+  const httpStatus =
+    typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
+      ? status : undefined;
+  const rawCode = data?.code ?? data?.errorCode;
+  const code = identifier(rawCode)?.replace(/^byos_/, "") ?? failureCode(message);
+  const action = identifier(data?.action);
+  const phase = data?.phase ?? data?.stage;
+  const attemptId = data?.attemptId ?? data?.attempt_id;
+  const knownCode = (code && failureCode(code)) || failureCode(message);
+  const advice = knownCode ? failureAdvice[knownCode] : undefined;
+  const legacy =
+    !data?.phase && !data?.stage && !data?.action && typeof data?.retryable !== "boolean" &&
+    (!rawCode || !advice);
+  const diagnostic = [typeof rawCode === "string" ? rawCode : "", message, httpStatus].join(" ");
+  const summary = data && (safeCloudSummary(message) || safeCloudSummary(data.errorSummary));
+  const reason =
+    (summary && !/^同步失败(?:，请检查网络和云盘配置后重试)?[。！]?$/.test(summary) && summary) ||
+    (legacy && classifyCloudNetworkError(diagnostic)) ||
+    advice ||
+    (httpStatus === 401 && failureAdvice.auth_expired) ||
+    (httpStatus === 403 && failureAdvice.scope_insufficient) ||
+    (httpStatus === 429 && "请求过于频繁，请稍后重试。") ||
+    (httpStatus && "云盘请求失败（HTTP " + httpStatus + "）。") ||
+    fallback;
+  return {
+    message: reason,
+    ...(code && { code }),
+    ...(typeof phase === "string" && phase.length <= 80 && { phase }),
+    ...(typeof data?.retryable === "boolean" && { retryable: data.retryable }),
+    ...(action && { action }),
+    ...(httpStatus && { httpStatus }),
+    ...(typeof attemptId === "string" && /^[\w.-]{1,128}$/.test(attemptId) && { attemptId }),
+  };
+}
+
+// In-source Vitest cases share the exact production parser without a runtime import.
+const cloudTests = (import.meta as ImportMeta & { vitest?: typeof import("vitest") }).vitest;
+if (cloudTests) {
+  const { it, expect } = cloudTests;
+
+  it("keeps a nested native failure and its stage ahead of transport diagnostics", () => {
+    const failure = {
+      code: "database_busy",
+      phase: "read_local",
+      retryable: true,
+      action: "retry",
+      httpStatus: 503,
+      attemptId: "attempt-a",
+      message: "本机数据库正忙，请稍后重试。",
+    };
+    const error = Object.assign(new Error("timeout"), { payload: { failure } });
+    expect(cloudError(error, "未完成")).toEqual(failure);
+    expect(syncStageLabel(failure.phase)).toBe("读取本机数据");
+  });
+
+  it("does not display raw diagnostics or replace journal repair with a proxy tip", () => {
+    const failure = cloudError(
+      { code: "journal_gap", message: "<REDACTED> proxy", retryable: false },
+      "未完成",
+    );
+    expect(failure.message).toContain("修复同步索引");
+    expect(failure.retryable).toBe(false);
+    expect(cloudError(new Error("<REDACTED>"), "未完成").message).toBe("未完成");
+  });
+
+  it("classifies legacy database failures separately from offline and quota failures", () => {
+    expect(classifyCloudNetworkError("SQLITE_BUSY")).toContain("数据库");
+    expect(classifyCloudNetworkError("offline")).toContain("离线");
+    expect(classifyCloudNetworkError("quota_exceeded")).toContain("空间不足");
+    expect(classifyCloudNetworkError("unknown")).toBe("");
+    expect(cloudError({ code: "proxy_error" }, "未完成").message).toContain("代理");
+  });
 }
 
 export function classifyGoogleDriveError(error: unknown): GoogleDriveFailure {

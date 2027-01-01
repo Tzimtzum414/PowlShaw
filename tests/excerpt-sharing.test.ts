@@ -10,6 +10,7 @@ import {
   safeExcerptText,
 } from "@powlshaw/reader-core";
 import {
+  EXCERPT_CARD_PALETTES,
   drawExcerptCardSync,
   ensureExcerptFontsReady,
   type ExcerptCardInput,
@@ -187,13 +188,17 @@ const input: ExcerptCardInput = {
 
 function paint(data: ExcerptCardInput) {
   const rows: { text: string; font: string; x: number }[] = [];
+  const rects: { color: string; width: number; height: number }[] = [];
   const ctx = {
     font: "",
+    fillStyle: "",
     measureText: (s: string) => ({ width: s.length * 15 }),
     fillText(text: string, x: number) {
       rows.push({ text, font: this.font, x });
     },
-    fillRect: vi.fn(),
+    fillRect(_x: number, _y: number, width: number, height: number) {
+      rects.push({ color: this.fillStyle, width, height });
+    },
     strokeRect: vi.fn(),
     save: vi.fn(),
     scale: vi.fn(),
@@ -201,10 +206,52 @@ function paint(data: ExcerptCardInput) {
   };
   const canvas = { getContext: () => ctx } as unknown as HTMLCanvasElement;
   const { logicalHeight } = drawExcerptCardSync(canvas, data);
-  return { rows, height: logicalHeight, labels: rows.map((row) => row.text) };
+  return { rows, rects, height: logicalHeight, labels: rows.map((row) => row.text) };
 }
 
 describe("client and web excerpt options", () => {
+  it("switches old and auto Web inputs to two columns only at 420 characters and 14 rows", () => {
+    const line = "字".repeat(29);
+    const quoteText = (line + "\n").repeat(13) + line + "末";
+    expect(quoteText).toHaveLength(420);
+    const data = { ...input, quoteText };
+    const hasDivider = (card: ReturnType<typeof paint>) =>
+      card.rects.some(
+        ({ color, width, height }) =>
+          color === EXCERPT_CARD_PALETTES.washi.borderHair && height > width,
+      );
+    for (const card of [paint(data), paint({ ...data, columns: "auto" })]) {
+      expect(card.rows.some((row) => row.x === 568 && row.text.includes("字"))).toBe(true);
+      expect(hasDivider(card)).toBe(true);
+      expect(card.labels.filter((text) => /^[字末]+$/.test(text)).join("")).toBe(
+        quoteText.replaceAll("\n", ""),
+      );
+    }
+    expect(hasDivider(paint({ ...data, quoteText: quoteText.slice(0, -1) }))).toBe(false);
+    const thirteenRows = (line + "\n").repeat(12) + "字".repeat(60);
+    expect(hasDivider(paint({ ...data, quoteText: thirteenRows }))).toBe(false);
+    const single = paint({ ...data, columns: "single" });
+    expect(hasDivider(single)).toBe(false);
+    const quoteRows = single.rows.filter((row) => row.text.includes("字"));
+    expect(quoteRows).toHaveLength(14);
+    expect(quoteRows.every((row) => row.x === 68)).toBe(true);
+    const double = paint({ ...input, quoteText: "甲\n乙\n丙\n丁", columns: "double" });
+    expect(double.rows.find((row) => row.text === "丁")?.x).toBe(568);
+    expect(hasDivider(double)).toBe(true);
+  });
+
+  it("sizes the Web note panel for three lines and one inter-entry gap", () => {
+    const { rows, rects } = paint({
+      ...input,
+      includeNote: true,
+      noteEntries: [{ text: "甲\n乙" }, { text: "丙" }],
+    });
+    expect(rows.find((row) => row.text === "甲")?.font).toContain("34px");
+    expect(rects.find((rect) => rect.color === EXCERPT_CARD_PALETTES.washi.noteBg)?.height).toBe(
+      26 + 3 * 58 + 40 + 24,
+    );
+  });
+
   it("scales tall Web cards without cutting short dialogue below the character limit", () => {
     const card = paint({ ...input, quoteText: "答\n".repeat(740) + "最后一句" });
     expect(card.height).toBeGreaterThan(12_000);
@@ -368,7 +415,27 @@ describe("client and web excerpt options", () => {
       selectionAnnotation(selection, [{ ...bubble, anchor: { ...bubble.anchor, start: 1 } }]),
     ).toEqual({});
   });
-  it("only restores booleans, never text or identity", () => {
+  it("defaults old preferences to auto and restores only supported column modes", () => {
+    expect(excerptDefaults.columns).toBe("auto");
+    expect(readExcerptPreferences('{"firstLineIndent":true}')).toEqual({
+      ...excerptDefaults,
+      firstLineIndent: true,
+      columns: "auto",
+    });
+    for (const columns of ["auto", "single", "double"]) {
+      const raw = JSON.stringify({ columns, includeDate: false, quote: "忽略" });
+      expect(readExcerptPreferences(raw)).toEqual({
+        ...excerptDefaults,
+        columns,
+        includeDate: false,
+      });
+    }
+    for (const columns of [true, 2, null, "DOUBLE", "triple", ["single"]]) {
+      expect(readExcerptPreferences(JSON.stringify({ columns }))).toEqual(excerptDefaults);
+    }
+  });
+
+  it("restores boolean switches without text or identity", () => {
     expect(
       readExcerptPreferences(
         '{"includeDate":false,"readerDisplayName":"private","includeReader":"yes","quote":"text"}',
@@ -415,7 +482,7 @@ describe("client and web excerpt options", () => {
     const body = (data: ExcerptCardInput) => paint(data).rows[0]!;
     const original = body(fontData);
     expect(original.font).toContain("Source Han Serif SC");
-    expect(body({ ...fontData, firstLineIndent: true }).x - original.x).toBe(100);
+    expect(body({ ...fontData, firstLineIndent: true }).x - original.x).toBe(104);
     expect(body({ ...fontData, followReadingFont: true }).font).toContain("system-ui");
     const imported = { ...input, readingFont: "custom:abcd" as const, followReadingFont: true };
     expect(body(imported).font).toBe(original.font);

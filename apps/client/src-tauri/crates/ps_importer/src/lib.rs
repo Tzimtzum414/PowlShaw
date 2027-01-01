@@ -745,7 +745,7 @@ pub fn import_with_options(
     restore::reanchor(&tx, &id, prior_marks)?;
     if format == "EPUB" {
         tx.execute(
-            "UPDATE spine_items SET content_version=3 WHERE book_id=?",
+            "UPDATE spine_items SET content_version=4 WHERE book_id=?",
             [&id],
         )?;
     }

@@ -893,6 +893,12 @@ function ExcerptPreview(props: PreviewProps) {
 
 type ExcerptStudioTab = "style" | "content" | "thought";
 
+const EXCERPT_COLUMNS = [
+  ["auto", "自动"],
+  ["single", "单栏"],
+  ["double", "双栏"],
+] as const;
+
 function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
   const {
     source,
@@ -919,7 +925,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       return readExcerptPreferences(null);
     }
   });
-  function change(key: keyof ExcerptPreferences, value: boolean) {
+  function change<K extends keyof ExcerptPreferences>(key: K, value: ExcerptPreferences[K]) {
     setOptions((current) => ({ ...current, [key]: value }));
   }
   useEffect(() => {
@@ -995,6 +1001,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
           entries,
           paper: theme.key,
           kind: brandKind,
+          columns: options.columns,
           firstLineIndent: options.firstLineIndent,
           includeChapter: options.includeChapter,
           includeSource: options.includeSource,
@@ -1018,6 +1025,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
       entries,
       theme.key,
       brandKind,
+      options.columns,
       options.firstLineIndent,
       options.includeChapter,
       options.includeSource,
@@ -1052,13 +1060,13 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
     follow,
   );
 
-  const contentSwitches: [keyof ExcerptPreferences, string, boolean][] = [
+  const contentSwitches = [
     ["includeSource", "出处", !!(bookTitle.trim() || normalizeExcerptAuthor(author))],
     ["includeChapter", "章节", !!chapterTitle?.trim()],
     ["includeDate", "日期", true],
     ["includeReader", "读者署名", !!cleanReader],
     ["includeNote", props.personalNote ? "笔记" : "批注", !!permittedNote],
-  ];
+  ] as const;
   const privacyId = useId();
   const chipClass = "ps-choice w-full justify-start min-h-[44px] disabled:cursor-wait";
   const tabList: readonly [ExcerptStudioTab, string][] = [
@@ -1131,7 +1139,7 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
               </SegmentTrack>
             </div>
 
-            {/* Section 1: Style (Font + Indent + Optional Cover) */}
+            {/* Section 1: Style (Font + Columns + Indent + Optional Cover) */}
             <section
               aria-label="样式"
               className={
@@ -1165,6 +1173,29 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                   </p>
                 </div>
               )}
+
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-[12px] text-[var(--ink-muted)]">列数</span>
+                <SegmentTrack
+                  role="group"
+                  aria-label="列数"
+                  count={EXCERPT_COLUMNS.length}
+                  index={EXCERPT_COLUMNS.findIndex(([value]) => value === options.columns)}
+                >
+                  {EXCERPT_COLUMNS.map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className="ps-choice min-h-[44px] min-w-[44px] whitespace-nowrap disabled:cursor-wait"
+                      disabled={busy}
+                      aria-pressed={options.columns === value}
+                      onClick={() => change("columns", value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </SegmentTrack>
+              </div>
 
               <div className="grid grid-cols-2 gap-2" role="group" aria-label="排版样式">
                 <button

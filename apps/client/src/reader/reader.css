@@ -8,9 +8,18 @@ html:has(.ps-reader-root) {
   --reader-right: var(--ps-safe-right, 0px);
   --reader-bottom: var(--ps-safe-bottom, 0px);
   --reader-pane-width: 0px;
-  --reader-rule: color-mix(in oklab, var(--ink-primary) 13%, transparent);
-  --reader-wash: color-mix(in oklab, var(--accent-vermilion) 9%, var(--bg-sheet));
+  /* Surface variables are scoped to the reader, including its dialog portal. */
+  --reader-rule: color-mix(in oklab, var(--ink-primary) 62%, var(--bg-sheet));
+  --reader-note-ink: color-mix(
+    in oklab,
+    var(--reading-accent, var(--accent-vermilion-ink)) 65%,
+    var(--ink-primary)
+  );
+  --reader-wash: color-mix(in oklab, var(--reader-note-ink) 6%, var(--bg-sheet));
+  --reader-fangsong: "Zhuque Fangsong", STFangsong, FangSong, var(--font-body-serif, serif);
+  --reader-kai: "Kaiti SC", KaiTi, STKaiti, "LXGW WenKai", var(--font-body-serif, serif);
   background-color: var(--bg-sheet);
+  color: var(--ink-primary);
 }
 @media (prefers-reduced-motion: no-preference) {
   .ps-reader-root {
@@ -279,7 +288,7 @@ html:has(.ps-reader-root) {
 }
 .reader-frame[data-spread] .reader-track {
   column-count: 2;
-  column-rule: 1px solid color-mix(in oklab, var(--ink-primary) 11%, transparent);
+  column-rule: 1px solid var(--reader-rule);
 }
 .reader-frame[data-balanced] .reader-track {
   column-fill: balance;
@@ -303,17 +312,45 @@ html:has(.ps-reader-root) {
   height: 100%;
   margin: 0;
 }
-.reader-track :is(h1, h2, h3, h4, h5, h6) {
+/* Match headingScale. Only the line consumes the scale, never its section.
+   Inline resolver sizes (including large-font compression) take precedence. */
+.reader-track :is(h1, .reader-h1, [data-heading-level="1"]) {
+  --reader-heading-size: 1.38em;
+}
+.reader-track :is(h2, .reader-h2, [data-heading-level="2"]) {
+  --reader-heading-size: 1.24em;
+}
+.reader-track :is(h3, .reader-h3, [data-heading-level="3"]) {
+  --reader-heading-size: 1.14em;
+}
+.reader-track :is(h4, .reader-h4, [data-heading-level="4"]) {
+  --reader-heading-size: 1.06em;
+}
+.reader-track :is(h5, .reader-h5, [data-heading-level="5"]) {
+  --reader-heading-size: 1.02em;
+}
+.reader-track :is(h6, .reader-h6, [data-heading-level="6"]) {
+  --reader-heading-size: 1em;
+}
+.reader-track :is(h1, h2, h3, h4, h5, h6),
+.reader-track :is(.reader-h1, .reader-h2, .reader-h3, .reader-h4, .reader-h5, .reader-h6):not(
+  .reader-paragraph, :is(h1, h2, h3, h4, h5, h6) *
+),
+.reader-track .reader-paragraph[data-heading-level] > p {
   font-family: inherit;
   font-weight: 600;
-  font-size: 1.38em;
+  font-size: var(--reader-heading-size, 1em);
   line-height: 1.42;
   text-wrap: balance;
   margin: 0;
   padding-block-end: 0.72em;
   text-align: start;
   text-indent: 0;
+  break-inside: avoid;
   break-after: avoid-column;
+}
+.reader-track .reader-subhead {
+  padding-block: 0.6em 0;
 }
 .reader-paragraph {
   margin-block-end: var(--type-after, 0.9em);
@@ -322,27 +359,63 @@ html:has(.ps-reader-root) {
   min-inline-size: 0;
   box-sizing: border-box;
 }
-/* 流式结构分组容器：同组引用共用平直克制竖线，绝无圆角弯钩与逐段断裂 */
+/* Preserve inline publisher styles. Uniform mode keeps the role geometry
+   while the track supplies the reader's chosen family, size and ink. */
+.reader-frame[data-mode="vertical"] .reader-track {
+  --reader-fangsong: "PS Vertical Punct", "Zhuque Fangsong", STFangsong, FangSong, serif;
+  --reader-kai: "PS Vertical Punct", "Kaiti SC", KaiTi, STKaiti, "LXGW WenKai", serif;
+}
+.reader-frame .reader-track[data-publisher-mode="uniform"],
+[data-publisher-mode="uniform"] .reader-frame .reader-track,
+.reader-frame[data-publisher-mode="uniform"] .reader-track {
+  --reader-subtitle-size: 1em;
+  --reader-fangsong: var(--ps-reader-font, inherit);
+  --reader-kai: var(--ps-reader-font, inherit);
+  --reader-caption-size: 1em;
+  --reader-secondary: var(--ink-primary);
+}
 .reader-flow-group {
   border-radius: 0;
   min-inline-size: 0;
   box-sizing: border-box;
   margin-block: 0.75em 0.95em;
 }
-.reader-flow-group[data-rule="subtle"] {
-  border-inline-start: 1.5px solid color-mix(in oklab, var(--ink-secondary) 38%, transparent);
-  padding-inline-start: 1.05em;
-  padding-inline-end: 0.2em;
+.reader-flow-group:is([data-kind="quote"], [data-kind="epigraph"], [data-kind="letter"]),
+.reader-paragraph[data-caption],
+.reader-paragraph:is([data-quoted], [data-epigraph], [data-role="letter"]):not(.reader-flow-group > *) {
+  font-family: var(--reader-fangsong);
+}
+.reader-flow-group[data-kind="quote"] {
+  padding-inline: min(1.1em, 8%);
+}
+/* The resolver distinguishes long passages from short, opening quotations.
+   A rule belongs to the outer group only, including across column breaks. */
+.reader-flow-group[data-kind="quote"][data-rule="subtle"],
+:where([data-publisher-mode="uniform"]) .reader-flow-group[data-kind="quote"]:has(
+  > [data-quoted] ~ [data-quoted]
+) {
+  border-inline-start: 1.5px solid var(--reader-rule);
   border-radius: 0;
 }
-.reader-flow-group[data-kind="epigraph"] {
-  margin-block: 0.9em 1.15em;
-  padding-inline: 1.1em;
+.reader-flow-group[data-kind="quote"] .reader-flow-group[data-kind="quote"] {
+  border-inline-start: 0;
+  padding-inline: min(0.75em, 6%) 0;
 }
-.reader-flow-group[data-kind="letter"],
-.reader-flow-group[data-kind="verse"] {
+.reader-flow-group[data-kind="quote"] .reader-flow-group[data-kind="quote"]
+  .reader-flow-group[data-kind="quote"] .reader-flow-group[data-kind="quote"] {
+  padding-inline: 0;
+}
+.reader-flow-group[data-kind="epigraph"] {
+  margin-block: 1.35em;
+  padding-inline: min(1.5em, 10%);
+}
+.reader-flow-group:is([data-kind="letter"], [data-kind="verse"]) {
   margin-block: 0.8em 1em;
-  padding-inline: 0.9em;
+  padding-inline: min(0.9em, 7%);
+}
+.reader-flow-group[data-kind="verse"],
+.reader-paragraph[data-poetry]:not(.reader-flow-group > *) {
+  font-family: var(--reader-kai);
 }
 .reader-flow-group[data-kind="list"] {
   padding-inline-start: 1.35em;
@@ -350,24 +423,36 @@ html:has(.ps-reader-root) {
 .reader-flow-group[data-kind="table"] {
   overflow-x: auto;
   overscroll-behavior-x: contain;
-  border-block: 1px solid color-mix(in oklab, var(--ink-primary) 16%, transparent);
+  border-block: 1px solid var(--reader-rule);
   padding-block: 0.35em;
 }
 .reader-flow-group > .reader-paragraph {
   margin-block-end: calc(var(--type-after, 0.9em) * 0.65);
   padding-block-start: 0;
 }
-.reader-flow-group > .reader-paragraph:last-child {
+.reader-flow-group > .reader-paragraph:last-child,
+.reader-flow-group > .reader-paragraph:has(+ [data-role="attribution"]) {
   margin-block-end: 0;
 }
-.reader-paragraph[data-role="attribution"],
-.reader-paragraph[data-role="signature"],
-.reader-paragraph[data-role="date"],
-.reader-paragraph[data-role="byline"] {
-  margin-block-start: 0.3em;
-  color: var(--ink-secondary);
+.reader-paragraph:is(
+  [data-role="attribution"], [data-role="signature"], [data-role="date"], [data-role="byline"]
+) {
+  margin-block-start: 0.35em;
+  color: var(--reader-secondary, var(--ink-secondary));
   break-before: avoid;
   break-before: avoid-column;
+}
+.reader-paragraph:is(
+  [data-role="attribution"], [data-role="signature"], [data-role="date"],
+  [data-role="byline"], [data-role="closing"]
+) > p {
+  text-align: end;
+  text-indent: 0;
+}
+.reader-paragraph:not([data-publisher]):is(
+  [data-role="attribution"], [data-role="signature"], [data-role="date"], [data-role="byline"]
+) > p {
+  text-align-last: end;
 }
 .reader-paragraph[data-role="toc"] {
   margin-block-end: 0.45em;
@@ -389,7 +474,7 @@ html:has(.ps-reader-root) {
   top: var(--guide-y);
   width: 1px;
   height: var(--guide-length);
-  background: color-mix(in oklab, var(--ink-secondary) 42%, transparent);
+  background: var(--reader-rule, var(--ink-secondary));
   border-radius: 2px;
   @media (forced-colors: active) {
     background: CanvasText;
@@ -411,7 +496,7 @@ html:has(.ps-reader-root) {
   width: 2.5px;
   height: var(--cue-length, 0px);
   border-radius: 2px;
-  background: var(--accent-vermilion-ink);
+  background: var(--reader-note-ink);
   pointer-events: none;
   -webkit-user-select: none;
   user-select: none;
@@ -489,19 +574,99 @@ html:has(.ps-reader-root) {
 .reader-paragraph:not([data-special], [data-poetry], [data-quoted], [data-caption]) > p {
   text-align: var(--type-align);
 }
-.reader-paragraph:is([data-special], [data-poetry], [data-quoted]) {
-  padding-block-start: var(--type-before, 0);
-  margin-block-end: var(--type-after, 0.9em);
-}
-.reader-paragraph:is([data-caption], [data-epigraph]) > p {
+.reader-paragraph:is([data-no-indent], [data-special], [data-poetry], [data-quoted], [data-epigraph], [data-caption]) > p {
   text-indent: 0;
 }
 .reader-paragraph[data-caption] {
   break-before: avoid;
   break-inside: avoid;
+  line-height: 1.6;
+  color: var(--reader-secondary, var(--ink-secondary));
 }
-.reader-paragraph:is([data-special], [data-poetry], [data-quoted]) > p {
+/* A preserved line may already have a relative publisher size. Scale only
+   one box, even when the legacy caption line explicitly inherits its size. */
+.reader-paragraph[data-caption]:not([data-publisher]),
+.reader-paragraph[data-caption][data-publisher] > p {
+  font-size: var(--reader-caption-size, max(12px, 0.86em));
+}
+.reader-paragraph[data-caption] > p {
+  text-align: center;
+}
+.reader-paragraph[data-role="subtitle"] > p {
+  font-size: var(--reader-subtitle-size, 1.06em);
+  font-weight: 500;
+  text-align: center;
+  line-height: 1.5;
+  break-after: avoid;
+}
+.reader-paragraph[data-poetry] > p {
+  white-space: pre-wrap;
+  padding-inline-start: min(1em, 8%);
+  line-height: 1.8;
+}
+.reader-flow-group[data-kind="verse"] > [data-role="verse"] {
+  margin-block-end: 0;
+}
+.reader-paragraph[data-role="stanza"] + [data-role="stanza"] {
+  margin-block-start: 1em;
+}
+.reader-paragraph[data-role="salutation"] {
+  break-after: avoid;
+}
+.reader-paragraph[data-role="dialogue"] > p {
+  padding-inline-start: min(1em, 8%);
+  white-space: pre-wrap;
+}
+.reader-paragraph[data-role="monologue"] > p {
+  padding-inline: min(1em, 6%);
+  white-space: pre-wrap;
+}
+.reader-index-entry:not(.reader-paragraph),
+.reader-paragraph:is([data-role="index_entry"], .reader-index-entry) > p {
+  --reader-hang: min(1.5em, 8vw);
+  padding-inline-start: var(--reader-hang);
+  text-indent: calc(-1 * var(--reader-hang));
+  overflow-wrap: anywhere;
+}
+.reader-flow-group:is([data-kind="box"], [data-kind="aside"], [data-kind="callout"]),
+.reader-paragraph:is([data-role="box"], [data-role="aside"], [data-role="callout"]),
+.reader-box,
+.reader-aside,
+.reader-callout {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  margin-block: 1em;
+  padding: 0.85em 1em;
+  border: 1px solid var(--reader-rule);
+  border-radius: 0;
+  background: color-mix(in oklab, var(--ink-primary) 4%, var(--bg-sheet));
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+/* Use native two-line initials only when there is room for two lines of
+   prose. The frame's em follows the user's font size. No floats in columns. */
+p.reader-drop-cap::first-letter,
+.reader-paragraph.reader-drop-cap > p::first-letter,
+span.reader-drop-cap {
+  font-weight: 600;
+}
+.reader-paragraph.reader-drop-cap > p,
+.reader-paragraph > p.reader-drop-cap {
   text-indent: 0;
+}
+@supports (initial-letter: 2) {
+  @container (min-width: 22em) and (min-height: 7em) {
+    .reader-frame:not([data-mode="vertical"], [data-spread])
+      .reader-paragraph:not([data-publisher-vertical], [data-large-font="true"] *) {
+      &.reader-drop-cap > p::first-letter,
+      & > p.reader-drop-cap::first-letter,
+      & > p:has([data-para-index] > .reader-drop-cap:first-child)::first-letter {
+        initial-letter: 2;
+        margin-inline-end: 0.12em;
+      }
+    }
+  }
 }
 .reader-frame[data-full-image] .reader-measure {
   width: 100%;
@@ -621,9 +786,10 @@ html:has(.ps-reader-root) {
   margin-block: -0.35em 0.9em;
   text-align: center;
   text-indent: 0;
-  font: 400 0.86em/1.6 var(--font-marginalia);
-  color: var(--ink-secondary);
+  font: 400 var(--reader-caption-size, max(12px, 0.86em))/1.6 var(--reader-fangsong);
+  color: var(--reader-secondary, var(--ink-secondary));
   break-before: avoid-column;
+  break-inside: avoid;
 }
 .reader-frame[data-full-image] .reader-paragraph,
 .reader-frame[data-full-image] .reader-figure {
@@ -639,17 +805,25 @@ html:has(.ps-reader-root) {
   position: absolute;
   inset: 0 auto auto 0;
 }
+/* These buttons participate in inlineHitTest, never in control sizing. */
 .reader-chip {
-  font: 500 0.75rem var(--font-ui);
-  margin-inline: 0.3em;
-  padding: 0.15em 0.5em;
-  border-radius: var(--ps-radius-control);
+  display: inline;
+  appearance: none;
+  min-width: 0;
+  min-height: 0;
+  max-inline-size: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--reader-note-ink);
+  font: 500 max(12px, 0.8em)/1 var(--font-ui);
   text-indent: 0;
-  vertical-align: super;
-  border: 1px solid var(--border-control);
-  background: var(--reader-wash);
-  color: var(--accent-vermilion-ink);
+  vertical-align: 0.22em;
+  overflow-wrap: anywhere;
   cursor: pointer;
+  touch-action: manipulation;
 }
 .reader-inline-bubble {
   position: relative;
@@ -664,8 +838,8 @@ html:has(.ps-reader-root) {
   text-indent: 0;
   border-radius: 50%;
   border: none;
-  background: color-mix(in oklab, var(--accent-vermilion) 8%, transparent);
-  color: var(--accent-vermilion-ink);
+  background: none;
+  color: var(--reader-note-ink);
   font: 500 12px/1 var(--font-ui);
   user-select: none;
   -webkit-user-select: none;
@@ -687,7 +861,7 @@ html:has(.ps-reader-root) {
   font: 500 13px/1.5 var(--font-ui);
 }
 .reader-back button + button {
-  border-left: 1px solid var(--border-hair);
+  border-left: 1px solid var(--reader-rule);
   padding-inline: 8px;
   color: var(--ink-secondary);
 }
@@ -716,7 +890,7 @@ html:has(.ps-reader-root) {
   position: absolute;
   inset: 4px 2px;
   z-index: -1;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--reader-rule);
   border-radius: 6px;
   background: var(--bg-sheet);
   box-shadow: var(--ps-segment-shadow);
@@ -746,7 +920,7 @@ html:has(.ps-reader-root) {
 }
 .reader-thread {
   padding-block: 8px 12px;
-  border-bottom: 1px solid var(--border-hair);
+  border-bottom: 1px solid var(--reader-rule);
   overflow-wrap: anywhere;
 }
 .reader-thread header {
@@ -761,8 +935,9 @@ html:has(.ps-reader-root) {
   font: 500 12px/1.6 var(--font-ui);
 }
 .reader-thread blockquote {
-  border-left: 2px solid var(--accent-vermilion);
-  padding-left: 12px;
+  border-inline-start: 1.5px solid var(--reader-rule);
+  border-radius: 0;
+  padding-inline-start: 12px;
   color: var(--ink-secondary);
   font: 400 14px/1.8 var(--font-body-serif);
   margin: 4px 0 12px;
@@ -787,7 +962,7 @@ html:has(.ps-reader-root) {
 }
 .reader-composer {
   padding-top: 8px;
-  border-top: 1px solid var(--border-hair);
+  border-top: 1px solid var(--reader-rule);
   background: var(--bg-sheet);
 }
 .reader-composer textarea.reader-field {
@@ -837,7 +1012,7 @@ html:has(.ps-reader-root) {
   min-height: 44px;
   background: transparent;
   border: 0;
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
   font: inherit;
   cursor: pointer;
 }
@@ -932,12 +1107,12 @@ html:has(.ps-reader-root) {
   white-space: nowrap;
   text-overflow: ellipsis;
   font: 500 12px/16px var(--font-ui);
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
   pointer-events: none;
   user-select: none;
 }
 .reader-folio {
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   justify-content: flex-end;
   top: auto;
   bottom: var(--reader-bottom);
@@ -1019,9 +1194,9 @@ html:has(.ps-reader-root) {
   [data-edge="prev"] .reader-edge-nav--prev,
   [data-edge="next"] .reader-edge-nav--next,
   .reader-edge-nav:focus-visible {
-    opacity: 0.92;
+    opacity: 1;
     pointer-events: auto;
-    border-color: var(--border-hair);
+    border-color: var(--reader-rule);
     background: color-mix(in oklab, var(--bg-sheet) 88%, var(--bg-whisper));
     color: var(--ink-primary);
   }
@@ -1104,7 +1279,7 @@ html:has(.ps-reader-root) {
   background: var(--bg-whisper);
 }
 .reader-top button[aria-pressed="true"]:not(.ps-choice) {
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
 }
 .reader-float:where(:not(.inline-note-popover)),
 .reader-hud .reader-float {
@@ -1147,7 +1322,7 @@ html:has(.ps-reader-root) {
   padding-inline: 10px;
   background: var(--bg-sheet);
   color: inherit;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--reader-rule);
   border-radius: var(--ps-radius-control);
   font: inherit;
 }
@@ -1289,7 +1464,7 @@ html:has(.ps-reader-root) {
 }
 .reader-drill,
 .reader-font-import {
-  border-bottom: 1px solid var(--border-hair);
+  border-bottom: 1px solid var(--reader-rule);
   padding-inline: 0;
 }
 .reader-drill span {
@@ -1310,7 +1485,7 @@ html:has(.ps-reader-root) {
 }
 .reader-font-import progress {
   width: min(30vw, 120px);
-  accent-color: var(--accent-vermilion);
+  accent-color: var(--reader-note-ink);
 }
 .reader-type-label {
   min-width: 56px;
@@ -1375,7 +1550,7 @@ html:has(.ps-reader-root) {
 .ps-work-more h3 {
   margin: 12px 0 0;
   padding: 8px 0 4px;
-  border-top: 1px solid var(--border-hair);
+  border-top: 1px solid var(--reader-rule);
   color: var(--ink-secondary);
   font: 500 12px/1.5 var(--font-ui);
 }
@@ -1397,7 +1572,7 @@ html:has(.ps-reader-root) {
   padding: 0 8px;
   line-height: 30px;
   font-size: 13px;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--reader-rule);
   border-radius: var(--ps-radius-control);
   background: var(--bg-sheet);
   color: var(--ink-primary);
@@ -1448,7 +1623,7 @@ html:has(.ps-reader-root) {
 }
 .reader-quick-row,
 .reader-quick-pair {
-  border-bottom: 1px solid var(--border-hair);
+  border-bottom: 1px solid var(--reader-rule);
 }
 .reader-quick-pair {
   display: grid;
@@ -1555,7 +1730,7 @@ html:has(.ps-reader-root) {
   .reader-step,
   .reader-quick-pair .reader-drill,
   .reader-more-type .reader-drill {
-    border-bottom: 1px solid var(--border-hair);
+    border-bottom: 1px solid var(--reader-rule);
     min-height: 48px;
   }
   .reader-quick-pair {
@@ -1585,7 +1760,7 @@ html:has(.ps-reader-root) {
   }
 }
 .reader-quick-papers {
-  border-bottom: 1px solid var(--border-hair);
+  border-bottom: 1px solid var(--reader-rule);
   padding-bottom: 8px;
 }
 .reader-font-picker {
@@ -1595,7 +1770,7 @@ html:has(.ps-reader-root) {
   padding-bottom: 16px;
 }
 .reader-font-specimen {
-  border: 1px solid var(--border-hair);
+  border: 1px solid var(--reader-rule);
   border-radius: var(--ps-radius-control);
   background: var(--bg-whisper);
   padding: 12px 14px;
@@ -1622,7 +1797,7 @@ html:has(.ps-reader-root) {
   display: flex;
   align-items: center;
   gap: 8px;
-  border-bottom: 1px solid var(--border-hair);
+  border-bottom: 1px solid var(--reader-rule);
 }
 .reader-font-group {
   margin-top: 6px;
@@ -1632,7 +1807,7 @@ html:has(.ps-reader-root) {
   padding: 4px 2px 0;
   font: 500 12px/1.4 var(--font-ui);
   letter-spacing: 0.04em;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 .reader-font-row {
   display: flex;
@@ -1641,7 +1816,7 @@ html:has(.ps-reader-root) {
   gap: 6px 8px;
   min-height: 56px;
   padding-inline: 2px 0;
-  border-bottom: 1px solid var(--border-hair);
+  border-bottom: 1px solid var(--reader-rule);
   content-visibility: auto;
   contain-intrinsic-size: auto 56px;
 }
@@ -1653,7 +1828,7 @@ html:has(.ps-reader-root) {
   background: transparent;
 }
 .reader-font-row[data-active="true"] {
-  box-shadow: inset 2.5px 0 var(--accent-vermilion);
+  box-shadow: inset 2.5px 0 var(--reader-note-ink);
   background: color-mix(in oklab, var(--bg-whisper) 70%, transparent);
 }
 .reader-font-row-main {
@@ -1670,7 +1845,7 @@ html:has(.ps-reader-root) {
   cursor: pointer;
 }
 .reader-font-row[data-active="true"] .reader-font-row-title {
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
 }
 .reader-font-row-names {
   display: flex;
@@ -1689,8 +1864,8 @@ html:has(.ps-reader-root) {
   text-overflow: ellipsis;
 }
 .reader-font-row-sub {
-  font: 400 11px/1.3 var(--font-ui);
-  color: var(--ink-muted);
+  font: 400 12px/1.3 var(--font-ui);
+  color: var(--ink-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1702,7 +1877,7 @@ html:has(.ps-reader-root) {
   height: 32px;
   min-height: 32px;
   padding: 0 8px;
-  border: 1px solid var(--border-hair);
+  border: 1px solid var(--reader-rule);
   border-radius: var(--ps-radius-control);
   background: var(--bg-sheet);
   color: var(--ink-secondary);
@@ -1711,7 +1886,7 @@ html:has(.ps-reader-root) {
   cursor: pointer;
 }
 .reader-font-row[data-active="true"] .reader-font-variant-select {
-  border-color: var(--border-control);
+  border-color: var(--reader-rule);
   color: var(--ink-primary);
 }
 .reader-font-variant-badge {
@@ -1719,7 +1894,7 @@ html:has(.ps-reader-root) {
   padding: 2px 8px;
   border-radius: var(--ps-radius-control);
   font: 500 12px/1.4 var(--font-ui);
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 @media (pointer: coarse) {
   .reader-font-variant-select {
@@ -1738,7 +1913,7 @@ html:has(.ps-reader-root) {
     .reader-choice,
     .reader-scope
   ):focus-visible {
-  outline: 2px solid var(--accent-vermilion);
+  outline: 2px solid var(--reader-note-ink);
   outline-offset: 2px;
 }
 .reader-font {
@@ -1755,7 +1930,7 @@ html:has(.ps-reader-root) {
   font: 500 16px/1.55 var(--font-ui);
   color: var(--ink-primary);
   padding: 9px 12px;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--reader-rule);
   border-radius: var(--ps-radius-control);
   background: var(--bg-sheet);
 }
@@ -1801,7 +1976,7 @@ html:has(.ps-reader-root) {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid var(--border-hair);
+  border-bottom: 1px solid var(--reader-rule);
 }
 @media (max-height: 420px) {
   .reader-toc-header {
@@ -1832,9 +2007,9 @@ html:has(.ps-reader-root) {
   font-size: 14px;
 }
 .reader-toc[aria-current="location"] {
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
   font-weight: 500;
-  box-shadow: inset 2px 0 var(--accent-vermilion);
+  box-shadow: inset 2px 0 var(--reader-note-ink);
 }
 .reader-toc-meta {
   display: flex;
@@ -1852,7 +2027,7 @@ html:has(.ps-reader-root) {
   white-space: nowrap;
 }
 .reader-entry mark {
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
   background: var(--reader-wash);
   text-decoration: underline;
 }
@@ -1896,7 +2071,6 @@ html:has(.ps-reader-root) {
     inset: auto 0 0;
     min-height: 44px;
   }
-  .reader-chip,
   .reader-field,
   .reader-rest-setting select,
   .reader-menu .reader-rest-setting select {
@@ -1914,14 +2088,14 @@ html:has(.ps-reader-root) {
   bottom: 0;
   width: 100%;
   height: 1.5px;
-  background: var(--accent-vermilion);
+  background: var(--reader-note-ink);
   transform-origin: left center;
 }
 .reader-filament[data-quiet] {
   top: var(--ps-safe-top, 0px);
   bottom: auto;
   height: 1px;
-  opacity: 0.5;
+  background: var(--reader-rule);
 }
 @media (prefers-reduced-motion: no-preference) {
   .reader-filament {
@@ -1936,7 +2110,7 @@ html:has(.ps-reader-root) {
   display: block;
   inline-size: min(100%, clamp(3em, 16%, 6em));
   block-size: 1px;
-  background: color-mix(in oklab, var(--ink-primary) 20%, transparent);
+  background: var(--reader-rule);
   margin-block-start: 0.72em;
 }
 @media (min-width: 1024px) {
@@ -1951,7 +2125,6 @@ html:has(.ps-reader-root) {
     );
   }
   .reader-frame:not([data-spread]):not([data-mode="vertical"]) .reader-chapter-title {
-    font-size: 1.55em;
     padding-block: 0.25em 1.25em;
     line-height: 1.5;
     letter-spacing: 0.035em;
@@ -1978,7 +2151,7 @@ html:has(.ps-reader-root) {
 }
 .reader-reaction[aria-pressed="true"],
 .reader-reaction[aria-expanded="true"] {
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
 }
 .reader-reaction[aria-pressed="true"] {
   text-decoration: underline;
@@ -2096,7 +2269,7 @@ html:has(.ps-reader-root) {
   outline-offset: -3px;
 }
 .ps-dock-capsule button:not(.ps-ink-button, .ps-choice, .reader-choice)[aria-pressed="true"] {
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
   text-decoration: underline;
   text-underline-offset: 5px;
 }
@@ -2118,14 +2291,17 @@ html:has(.ps-reader-root) {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  color: #161412;
+  color: var(--ink-primary);
   @media (forced-colors: active) {
     forced-color-adjust: none;
   }
 }
+[data-reading-dark="true"] .ps-ink-dot {
+  color: var(--bg-sheet);
+}
 .ps-custom-ink[aria-pressed="false"] .ps-ink-dot {
   color: var(--ink-primary);
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--reader-rule);
 }
 .reader-color-picker {
   display: grid;
@@ -2134,13 +2310,13 @@ html:has(.ps-reader-root) {
 }
 .reader-color-picker .ps-ink-apply {
   padding-inline: 20px;
-  border: 1px solid var(--border-control);
-  color: var(--accent-vermilion-ink);
+  border: 1px solid var(--reader-rule);
+  color: var(--reader-note-ink);
 }
 .reader-color-picker input {
   height: 44px;
   padding: 4px 8px;
-  border: 1px solid var(--border-control);
+  border: 1px solid var(--reader-rule);
   background: var(--bg-sheet);
   border-radius: var(--ps-radius-control);
   color: inherit;
@@ -2164,7 +2340,7 @@ html:has(.ps-reader-root) {
   font: 500 13px/1.4 var(--font-ui);
 }
 .ps-dock-feedback button {
-  color: var(--accent-vermilion-ink);
+  color: var(--reader-note-ink);
 }
 @container (width < 320px) {
   .ps-dock-capsule {
@@ -2213,7 +2389,7 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
   bottom: 0;
   z-index: 10;
   padding-block: 12px var(--ps-safe-bottom, 0px);
-  border-top: 1px solid var(--border-hair);
+  border-top: 1px solid var(--reader-rule);
   background: var(--bg-sheet);
 }
 .reader-bookplate {
@@ -2227,7 +2403,7 @@ body:has([data-selection-bottom]) [data-toast-viewport] {
   opacity: 1;
 }
 .ps-reader-root .reader-note textarea:focus-visible {
-  outline: 2px solid var(--border-control);
+  outline: 2px solid var(--reader-rule);
   outline-offset: 1px;
 }
 

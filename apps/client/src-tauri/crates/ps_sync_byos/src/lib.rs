@@ -1,6 +1,8 @@
 mod changes;
 #[path = "gdrive.rs"]
 pub mod drive;
+pub mod error;
+pub mod extensions;
 mod library;
 pub mod onedrive;
 pub mod originals;
@@ -9,6 +11,7 @@ pub mod system_proxy;
 mod transport;
 use anyhow::{Context, Result, ensure};
 pub use drive::{DriveAccountInfo, GoogleDriveRemote};
+pub use error::{ByosFailure, SyncErrorCode, SyncStage};
 use library::review::Restoring;
 pub use library::review::{
     BackupReview, NoteUndo, import_notes, preview_library, restore_reviewed,
@@ -244,10 +247,147 @@ impl Operation {
         Ok(serde_json::to_string(&key)?)
     }
 }
+/// Stable, payload-free failure markers for journal callers and adapters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalIssue {
+    JournalGap,
+    JournalCollision,
+    SegmentInvalid,
+    OperationTooLarge,
+    UnsupportedEntityVersion,
+}
+
+impl std::fmt::Display for JournalIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::JournalGap => "journal_gap",
+            Self::JournalCollision => "journal_collision",
+            Self::SegmentInvalid => "segment_invalid",
+            Self::OperationTooLarge => "operation_too_large",
+            Self::UnsupportedEntityVersion => "unsupported_entity_version",
+        })
+    }
+}
+impl std::error::Error for JournalIssue {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CompatibilityStatus {
+    Complete,
+    Partial {
+        pending: usize,
+        reason: JournalIssue,
+    },
+}
+
+const MAX_OPERATIONS: usize = 100;
+
+fn valid_sequence(n: u64) -> bool {
+    (1..=i64::MAX as u64).contains(&n)
+}
+
+/// The digest is borrowed from the key. Epoch and sequence must also fit
+/// SQLite's signed integer columns.
+pub fn parse_segment_path(path: &str) -> Result<(&str, u64, u64, &str)> {
+    let (device, name) = path
+        .strip_prefix("vault/journals/")
+        .and_then(|s| s.strip_suffix(".ndjson"))
+        .and_then(|s| s.split_once('/'))
+        .context(JournalIssue::SegmentInvalid)?;
+    let mut parts = name.split('-');
+    let number = |part: Option<&str>| {
+        part.filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| valid_sequence(*n))
+            .context(JournalIssue::SegmentInvalid)
+    };
+    let epoch = number(parts.next())?;
+    let seq = number(parts.next())?;
+    let hash = parts.next().context(JournalIssue::SegmentInvalid)?;
+    ensure!(
+        valid_id(device) && valid_digest(hash) && parts.next().is_none(),
+        JournalIssue::SegmentInvalid
+    );
+    Ok((device, epoch, seq, hash))
+}
+
+pub fn sort_segment_keys(keys: &mut [String]) -> Result<()> {
+    for key in keys.iter() {
+        parse_segment_path(key)?;
+    }
+    keys.sort_by_cached_key(|key| {
+        let (device, epoch, seq, _) = parse_segment_path(key).expect("validated segment path");
+        (device.to_owned(), epoch, seq)
+    });
+    Ok(())
+}
+
+#[derive(Debug)]
 pub struct Segment {
     pub path: String,
     pub bytes: Vec<u8>,
 }
+
+fn validate_chain(device: &str, epoch: u64, seq: u64, previous: Option<&str>) -> Result<()> {
+    ensure!(
+        valid_id(device)
+            && valid_sequence(epoch)
+            && valid_sequence(seq)
+            && previous.is_none_or(valid_digest),
+        JournalIssue::SegmentInvalid
+    );
+    ensure!((seq == 1) == previous.is_none(), JournalIssue::JournalGap);
+    Ok(())
+}
+
+// The first line alone carries a predecessor (null for genesis). Measure
+// actual encoded bytes so escaping, UTF-8 and every newline count.
+fn append_line(bytes: &mut Vec<u8>, op: &Operation, previous: Option<&str>) -> Result<bool> {
+    op.key().context(JournalIssue::SegmentInvalid)?;
+    let mut line = serde_json::to_value(op)?;
+    let start = bytes.len();
+    if start == 0 {
+        line["previous"] = json!(previous);
+    }
+    serde_json::to_writer(&mut *bytes, &line)?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_SEGMENT {
+        ensure!(start > 0, JournalIssue::OperationTooLarge);
+        bytes.truncate(start);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub fn pack_segments(
+    device: &str,
+    epoch: u64,
+    mut seq: u64,
+    previous: Option<&str>,
+    ops: &[Operation],
+) -> Result<Vec<Segment>> {
+    validate_chain(device, epoch, seq, previous)?;
+    let mut prior = previous.map(str::to_owned);
+    let mut segments = Vec::new();
+    let mut bytes = Vec::new();
+    let mut count = 0;
+    for op in ops {
+        if count == MAX_OPERATIONS || !append_line(&mut bytes, op, prior.as_deref())? {
+            let segment = Segment::encoded(device, epoch, seq, std::mem::take(&mut bytes));
+            prior = Some(segment.digest());
+            segments.push(segment);
+            seq += 1;
+            ensure!(valid_sequence(seq), JournalIssue::SegmentInvalid);
+            append_line(&mut bytes, op, prior.as_deref())?;
+            count = 0;
+        }
+        count += 1;
+    }
+    if count > 0 {
+        segments.push(Segment::encoded(device, epoch, seq, bytes));
+    }
+    Ok(segments)
+}
+
 impl Segment {
     pub fn new(
         device: &str,
@@ -256,35 +396,37 @@ impl Segment {
         previous: Option<&str>,
         ops: &[Operation],
     ) -> Result<Self> {
+        validate_chain(device, epoch, seq, previous)?;
         ensure!(
-            valid_id(device)
-                && epoch > 0
-                && seq > 0
-                && (1..=100).contains(&ops.len())
-                && previous.is_none_or(valid_digest)
+            (1..=MAX_OPERATIONS).contains(&ops.len()),
+            JournalIssue::SegmentInvalid
         );
         let mut bytes = Vec::new();
-        for (i, op) in ops.iter().enumerate() {
-            op.key()?;
-            let mut line = serde_json::to_value(op)?;
-            if i == 0 {
-                line["previous"] = json!(previous);
-            }
-            serde_json::to_writer(&mut bytes, &line)?;
-            bytes.push(b'\n');
-            ensure!(bytes.len() <= MAX_SEGMENT);
+        for op in ops {
+            ensure!(
+                append_line(&mut bytes, op, previous)?,
+                JournalIssue::SegmentInvalid
+            );
         }
+        Ok(Self::encoded(device, epoch, seq, bytes))
+    }
+
+    fn encoded(device: &str, epoch: u64, seq: u64, bytes: Vec<u8>) -> Self {
         let path = format!(
             "vault/journals/{device}/{epoch}-{seq}-{}.ndjson",
             digest(&bytes)
         );
-        Ok(Self { path, bytes })
+        Self { path, bytes }
     }
     pub fn digest(&self) -> String {
         digest(&self.bytes)
     }
     pub fn upload(&self, cloud: &impl Cloud) -> Result<()> {
-        ensure!(self.path.ends_with(&format!("-{}.ndjson", self.digest())));
+        let (_, _, _, hash) = parse_segment_path(&self.path)?;
+        ensure!(
+            !self.bytes.is_empty() && self.bytes.len() <= MAX_SEGMENT && hash == self.digest(),
+            JournalIssue::SegmentInvalid
+        );
         cloud.put_new(&self.path, &self.bytes)
     }
 }
@@ -427,6 +569,26 @@ fn conflict_summary(op: &Operation) -> String {
         table => format!("{}已更新", conflict_label(table)),
     }
 }
+// One newline and the longest possible first-line predecessor field. The
+// outgoing cursor does not yet know whether this will be a genesis segment.
+const MAX_FRAMING: usize = b",\"previous\":\"\"\n".len() + 64;
+
+// Keep the local publication set even after the legacy global outbox drains.
+// Retired parents are required on a new destination to join concurrent edits.
+const PENDING: &str = "WITH RECURSIVE lineage(hash) AS (
+    SELECT hash FROM journal_ops WHERE live=1 OR id IN (SELECT id FROM journal_publications)
+    UNION
+    SELECT parent.value FROM lineage
+    JOIN journal_ops ancestor ON ancestor.hash=lineage.hash
+    JOIN json_each(ancestor.data,'$.parents') parent
+)
+SELECT o.data,json_extract(o.data,'$.table')='preferences'
+FROM journal_ops o
+WHERE o.rowid>?2 AND json_extract(o.data,'$.table') IN (SELECT value FROM json_each(?3))
+    AND o.hash IN (SELECT hash FROM lineage)
+    AND NOT EXISTS(SELECT 1 FROM journal_delivered d WHERE d.destination=?1 AND d.id=o.id)
+ORDER BY o.rowid";
+
 pub struct Journal<'a>(&'a Connection);
 impl<'a> Journal<'a> {
     pub fn open(db: &'a Connection) -> Result<Self> {
@@ -468,8 +630,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS journal_hash ON journal_ops(hash);
 CREATE TABLE IF NOT EXISTS journal_applied(entity TEXT PRIMARY KEY,hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS journal_outbox(id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS journal_delivered(destination TEXT,id TEXT,PRIMARY KEY(destination,id));
+CREATE TABLE IF NOT EXISTS byos_stream_checkpoint(
+    destination_id TEXT NOT NULL, stream_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+    sequence INTEGER NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(destination_id,stream_id,epoch)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS journal_compat_pending(
+    direction TEXT NOT NULL, id TEXT NOT NULL, entity TEXT NOT NULL,
+    data TEXT, reason TEXT NOT NULL, PRIMARY KEY(direction,id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS journal_writer(singleton INTEGER PRIMARY KEY,writer TEXT NOT NULL);
 INSERT OR IGNORE INTO journal_writer VALUES(1,lower(hex(randomblob(16))));")?;
+        if !db.table_exists(None, "journal_publications")? {
+            db.execute_batch(
+                "CREATE TABLE journal_publications(id TEXT PRIMARY KEY) WITHOUT ROWID;
+                INSERT INTO journal_publications SELECT id FROM journal_outbox;",
+            )?;
+        }
+        if db.table_exists(None, "journal_capture")? {
+            changes::ensure_schema(db)?;
+        }
         db.execute(
             "DELETE FROM journal_conflicts WHERE id NOT IN (SELECT id FROM journal_ops WHERE live=1)",
             [],
@@ -557,25 +737,66 @@ INSERT OR IGNORE INTO journal_writer VALUES(1,lower(hex(randomblob(16))));")?;
         after: i64,
         tables: &[&str],
     ) -> Result<Vec<Operation>> {
-        self.0
-            .prepare_cached(
-                "WITH RECURSIVE lineage(hash) AS (
-          SELECT hash FROM journal_ops WHERE live=1 OR id IN (SELECT id FROM journal_outbox)
-          UNION
-          SELECT parent.value
-          FROM lineage
-          JOIN journal_ops ancestor ON ancestor.hash=lineage.hash
-          JOIN json_each(ancestor.data,'$.parents') parent
-        )
-      SELECT o.data FROM journal_ops o
-      WHERE o.rowid>?2 AND json_extract(o.data,'$.table') IN (SELECT value FROM json_each(?3)) AND (o.live=1 OR o.id IN (SELECT id FROM journal_outbox)
-             OR o.hash IN (SELECT hash FROM lineage))
-        AND NOT EXISTS(SELECT 1 FROM journal_delivered d WHERE d.destination=?1 AND d.id=o.id)
-      ORDER BY o.rowid LIMIT 100",
-            )?
-            .query_map(params![destination, after, serde_json::to_string(tables)?], |r| r.get::<_, String>(0))?
-            .map(|data| Ok(serde_json::from_str(&data?)?))
-            .collect()
+        let mut result = Vec::new();
+        let mut bytes = MAX_FRAMING - 1;
+        self.visit_pending(destination, after, tables, |data| {
+            let length = data.len() + 1;
+            if bytes + length > MAX_SEGMENT {
+                ensure!(!result.is_empty(), JournalIssue::OperationTooLarge);
+                return Ok(false);
+            }
+            bytes += length;
+            result.push(serde_json::from_str(data)?);
+            Ok(result.len() < MAX_OPERATIONS)
+        })?;
+        Ok(result)
+    }
+
+    fn visit_pending(
+        &self,
+        destination: &str,
+        after: i64,
+        tables: &[&str],
+        mut visit: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<()> {
+        let mut stmt = self.0.prepare_cached(PENDING)?;
+        let mut rows = stmt.query(params![destination, after, serde_json::to_string(tables)?])?;
+        while let Some(row) = rows.next()? {
+            let data = row.get_ref(0)?.as_str()?;
+            if row.get::<_, bool>(1)? && !library::cloud_preference(&serde_json::from_str(data)?) {
+                continue;
+            }
+            if !visit(data)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// All eligible operations still needed by this destination, across pages.
+    pub fn queued_for(&self, destination: &str) -> Result<usize> {
+        let mut count = 0;
+        self.visit_pending(destination, 0, TABLES, |_| {
+            count += 1;
+            Ok(true)
+        })?;
+        Ok(count)
+    }
+
+    pub fn compatibility_status(&self) -> Result<CompatibilityStatus> {
+        let pending = self
+            .0
+            .query_row("SELECT count(*) FROM journal_compat_pending", [], |r| {
+                r.get::<_, usize>(0)
+            })?;
+        Ok(if pending == 0 {
+            CompatibilityStatus::Complete
+        } else {
+            CompatibilityStatus::Partial {
+                pending,
+                reason: JournalIssue::UnsupportedEntityVersion,
+            }
+        })
     }
 
     pub fn queued(&self) -> Result<usize> {
@@ -604,47 +825,63 @@ INSERT OR IGNORE INTO journal_writer VALUES(1,lower(hex(randomblob(16))));")?;
         destination: Option<&str>,
     ) -> Result<()> {
         ensure!(std::ptr::eq(self.0, &**tx));
-        ensure!(bytes.len() <= MAX_SEGMENT);
-        let (device, name) = path
-            .strip_prefix("vault/journals/")
-            .and_then(|s| s.strip_suffix(".ndjson"))
-            .and_then(|s| s.split_once('/'))
-            .context("path")?;
-        let mut parts = name.split('-');
-        let epoch = parts.next().context("epoch")?.parse::<u64>()?;
-        let seq = parts.next().context("seq")?.parse::<u64>()?;
-        let hash = digest(bytes);
         ensure!(
-            valid_id(device)
-                && epoch > 0
-                && seq > 0
-                && parts.next() == Some(&hash)
-                && parts.next().is_none()
+            !bytes.is_empty() && bytes.len() <= MAX_SEGMENT,
+            JournalIssue::SegmentInvalid
         );
-        let head = |n: u64| {
+        let (device, epoch, seq, hash) = parse_segment_path(path)?;
+        ensure!(digest(bytes) == hash, JournalIssue::SegmentInvalid);
+
+        // A destination can have its own sequence for the same writer. Slash
+        // cannot occur in a valid stream id, so legacy heads remain distinct.
+        let stream = destination.map(|dest| format!("{dest}/{device}"));
+        let head_key = stream.as_deref().unwrap_or(device);
+        let head = |key: &str, n: u64| {
             tx.query_row(
                 "SELECT digest FROM journal_heads WHERE device=? AND epoch=? AND seq=?",
-                params![device, epoch, n],
+                params![key, epoch, n],
                 |r| r.get::<_, String>(0),
             )
             .optional()
         };
-        if let Some(old) = head(seq)? {
-            ensure!(old == hash, "immutable segment");
+        if let Some(old) = head(head_key, seq)? {
+            ensure!(old == hash, JournalIssue::JournalCollision);
             return Ok(());
         }
-        ensure!(!bytes.is_empty());
-        for (i, line) in std::str::from_utf8(bytes)?.lines().enumerate() {
-            ensure!(i < 100);
-            let v: Value = serde_json::from_str(line)?;
+        let checkpoint = if let Some(dest) = destination {
+            tx.query_row(
+                "SELECT sequence,digest FROM byos_stream_checkpoint
+                 WHERE destination_id=? AND stream_id=? AND epoch=?",
+                params![dest, device, epoch],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let previous = if let Some((last, prior)) = checkpoint {
+            ensure!(seq == last + 1, JournalIssue::JournalGap);
+            Some(prior)
+        } else if seq == 1 {
+            None
+        } else {
+            // A pre-migration destination can resume at its existing head.
+            let prior = head(device, seq - 1)?;
+            ensure!(prior.is_some(), JournalIssue::JournalGap);
+            prior
+        };
+        for (i, line) in std::str::from_utf8(bytes)
+            .context(JournalIssue::SegmentInvalid)?
+            .lines()
+            .enumerate()
+        {
+            ensure!(i < MAX_OPERATIONS, JournalIssue::SegmentInvalid);
+            let v: Value = serde_json::from_str(line).context(JournalIssue::SegmentInvalid)?;
             if i == 0 {
-                let previous = head(seq - 1)?;
-                ensure!(
-                    (seq == 1 || previous.is_some()) && v["previous"] == json!(previous),
-                    "journal gap"
-                );
+                ensure!(v["previous"] == json!(previous), JournalIssue::JournalGap);
             }
-            let op: Operation = serde_json::from_value(v)?;
+            let op: Operation = serde_json::from_value(v).context(JournalIssue::SegmentInvalid)?;
+            op.key().context(JournalIssue::SegmentInvalid)?;
             if let Some(dest) = destination {
                 tx.execute(
                     "INSERT OR IGNORE INTO journal_delivered VALUES(?,?)",
@@ -652,12 +889,22 @@ INSERT OR IGNORE INTO journal_writer VALUES(1,lower(hex(randomblob(16))));")?;
                 )?;
                 tx.execute("DELETE FROM journal_outbox WHERE id=?", [&op.operation_id])?;
             }
-            merge(tx, op)?;
+            if op.table != "preferences" || !library::device_setting(&op.row) {
+                merge(tx, op)?;
+            }
         }
         tx.execute(
             "INSERT INTO journal_heads VALUES(?,?,?,?)",
-            params![device, epoch, seq, hash],
+            params![head_key, epoch, seq, hash],
         )?;
+        if let Some(dest) = destination {
+            tx.execute(
+                "INSERT INTO byos_stream_checkpoint VALUES(?,?,?,?,?)
+                 ON CONFLICT(destination_id,stream_id,epoch) DO UPDATE SET
+                 sequence=excluded.sequence,digest=excluded.digest",
+                params![dest, device, epoch, seq, hash],
+            )?;
+        }
         Ok(())
     }
 }
@@ -709,8 +956,8 @@ fn descendant(mut op: Operation, writer: &str, parents: &[Version]) -> Result<Op
         &op.row,
     ))?);
     ensure!(
-        serde_json::to_vec(&op)?.len() + 100 <= MAX_SEGMENT,
-        "operation too large"
+        serde_json::to_vec(&op)?.len() + MAX_FRAMING <= MAX_SEGMENT,
+        JournalIssue::OperationTooLarge
     );
     Ok(op)
 }
@@ -790,6 +1037,9 @@ fn refresh_conflicts(db: &Connection, entity: &str) -> Result<()> {
     Ok(())
 }
 fn merge(db: &Connection, op: Operation) -> Result<()> {
+    if library::defer_incoming(db, &op)? {
+        return Ok(());
+    }
     merge_version(db, op, false)
 }
 
@@ -797,12 +1047,21 @@ fn merge_version(db: &Connection, op: Operation, local: bool) -> Result<()> {
     let entity = op.key()?;
     let data = serde_json::to_string(&op)?;
     let hash = digest(data.as_bytes());
+    if op.table == "preferences" {
+        let collision: bool = db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM journal_compat_pending
+             WHERE direction='remote' AND id=? AND data<>?)",
+            )?
+            .query_row(params![op.operation_id, data], |r| r.get(0))?;
+        ensure!(!collision, JournalIssue::JournalCollision);
+    }
     if let Some(old) = db
         .prepare_cached("SELECT hash FROM journal_ops WHERE id=?")?
         .query_row([&op.operation_id], |r| r.get::<_, String>(0))
         .optional()?
     {
-        ensure!(old == hash, "operation collision");
+        ensure!(old == hash, JournalIssue::JournalCollision);
         return Ok(());
     }
     let book = op.book_id();
@@ -1063,6 +1322,9 @@ impl Journal<'_> {
                 continue;
             }
             if personal && op.vault_id != "personal-backup" {
+                continue;
+            }
+            if library::defer_incoming(&tx, &op)? {
                 continue;
             }
             tx.prepare_cached("INSERT INTO restore_input VALUES(?,?,?)")?

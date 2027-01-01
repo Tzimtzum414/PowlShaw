@@ -58,7 +58,13 @@ fn large_v3_upgrade_queues_only_readable_text_and_reopens_without_writes() -> Re
     let start = Instant::now();
     let reopened = Partition::open(root.path(), "acct:test")?;
     let elapsed = start.elapsed();
-    eprintln!("v4 reopen under a WAL writer: {elapsed:?}");
+    eprintln!("v5 reopen under a WAL writer: {elapsed:?}");
+    assert_eq!(
+        reopened
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        5
+    );
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     assert_eq!(reopened.pending_fts_count()?, 2);
     assert_eq!(reopened.db.total_changes(), 0);
@@ -114,7 +120,7 @@ fn device_startup_leaves_pending_files_to_the_purge_worker() -> Result<()> {
 }
 
 #[test]
-fn empty_partition_stays_empty_and_v4_rejects_wrong_identity_or_fts_settings() -> Result<()> {
+fn empty_partition_stays_empty_and_rejects_wrong_identity_or_fts_settings() -> Result<()> {
     let root = tempfile::tempdir()?;
     let p = Partition::open(root.path(), "acct:test")?;
     assert_eq!(p.pending_fts_count()?, 0);
@@ -128,7 +134,9 @@ fn empty_partition_stays_empty_and_v4_rejects_wrong_identity_or_fts_settings() -
 fn old_v4_adds_semantics_atomically_and_reopens_read_only() -> Result<()> {
     let root = tempfile::tempdir()?;
     let p = Partition::open(root.path(), "device")?;
-    p.db.execute_batch("DROP TABLE epub_links; DROP TABLE epub_definitions;
+    p.db.execute_batch("PRAGMA user_version=4;
+ DROP TABLE epub_index_entries; DROP TABLE byos_sync_attempts;
+ DROP TABLE epub_links; DROP TABLE epub_definitions;
  ALTER TABLE local_books DROP COLUMN semantic_generation;
  ALTER TABLE local_books DROP COLUMN semantic_version;
  ALTER TABLE spine_items DROP COLUMN title_meta_json;
@@ -140,6 +148,14 @@ fn old_v4_adds_semantics_atomically_and_reopens_read_only() -> Result<()> {
     p.navigate("a", 0, 1)?;
     drop(p);
     let p = Partition::open(root.path(), "device")?;
+    assert!(p.db.query_row(
+        "SELECT user_version=5
+         AND EXISTS(SELECT 1 FROM pragma_table_info('epub_links') WHERE name='target_occurrence')
+         AND EXISTS(SELECT 1 FROM pragma_table_info('epub_definitions') WHERE name='has_heimu')
+         FROM pragma_user_version",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
     assert!(p.db.query_row("SELECT semantic_version=0 AND semantic_generation=0 AND (SELECT title='第 1 章' AND title_meta_json IS NULL FROM spine_items)
  AND (SELECT count(*) FROM epub_links)=0 AND (SELECT count(*) FROM epub_definitions)=0 AND (SELECT count(*) FROM marks)=1 AND (SELECT count(*) FROM bookmarks)=1 AND (SELECT count(*) FROM reading_progress)=1 FROM local_books",[],|r|r.get::<_,bool>(0))?);
     p.db.execute_batch("BEGIN IMMEDIATE")?;

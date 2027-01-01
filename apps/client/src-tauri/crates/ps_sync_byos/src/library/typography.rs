@@ -38,6 +38,7 @@ fn valid_group(group: &str, data: &Value) -> bool {
                 ("font", "family") => builtin_font(value) || custom_font(value),
                 ("font", "size") => on_scale(value, 12.00, 48.00, 0.50),
                 ("font", "weight") => on_scale(value, 300.00, 700.00, 50.00),
+                ("font", "visualScale") => on_scale(value, 0.70, 1.50, 0.05),
                 ("font", "publisherMode") => {
                     matches!(
                         value.as_str(),
@@ -105,39 +106,90 @@ fn parse(row: &Value) -> Option<Value> {
     serde_json::from_str(row["value_json"].as_str()?).ok()
 }
 
-fn portable_value(row: &Value, data: &Value) -> Option<Value> {
+pub(super) fn is_versioned(row: &Value) -> bool {
+    row["key"]
+        .as_str()
+        .is_some_and(|k| k.starts_with("typography.v"))
+}
+
+const BOOK_SCREEN: &[&str] = &[
+    "fontSizePx",
+    "marginLevel",
+    "spreadColumns",
+    "pageTurnAnimation",
+    "maxLineWidth",
+    "pageTurnMode",
+    "immersiveHideStatusBar",
+];
+const LAYOUT_SCREEN: &[&str] = &["margins", "maxLineWidth", "columnGap", "columns"];
+
+pub(super) fn portable_value(row: &Value, data: &Value) -> Option<Value> {
     if row["key"] == "typography.v1" {
         // Book v1 mirrors v2 and carries the opt-in. Null explicitly resets it.
         if data.is_null() {
             return Some(Value::Null);
         }
         let mut fields = data.as_object()?.clone();
-        if fields.get("enabled").is_some_and(|v| !v.is_boolean()) {
+        for key in BOOK_SCREEN {
+            fields.remove(*key);
+        }
+        if !fields.iter().all(|(key, v)| match key.as_str() {
+            "fontFamily" => builtin_font(v) || custom_font(v),
+            "enabled" | "usePublisherStyles" => v.is_boolean(),
+            "lineHeight" => v.as_f64().is_some_and(|n| (1.0..=3.0).contains(&n)),
+            "layoutMode" => v.is_string(),
+            _ => false,
+        }) {
             return None;
         }
-        fields.retain(|key, v| match key.as_str() {
-            "fontFamily" => builtin_font(v),
-            "enabled" | "usePublisherStyles" | "lineHeight" | "layoutMode" => true,
-            _ => false,
-        });
+        if fields.get("fontFamily").is_some_and(custom_font) {
+            fields.remove("fontFamily");
+        }
         return Some(Value::Object(fields));
     }
-    if !valid_typography_v2(data) {
+    // Validate only the portable leaves. A screen value accepted by another
+    // device (or a future layout range) cannot invalidate a paragraph edit.
+    let mut result = data.clone();
+    let groups = result.as_object_mut()?;
+    if groups.get("version")? != 2 {
         return None;
     }
-    let mut result = json!({"version":2});
-    for key in ["family", "weight", "publisherMode"] {
-        if let Some(v) = data["font"].get(key)
-            && !(key == "family" && custom_font(v))
-        {
-            result["font"][key] = v.clone();
+    for (group, value) in groups.iter_mut() {
+        match group.as_str() {
+            "version" | "navigation" => continue,
+            "font" => {
+                let font = value.as_object_mut()?;
+                font.remove("size");
+                if font.get("family").is_some_and(custom_font) {
+                    font.remove("family");
+                }
+                if font.get("publisherMode").and_then(Value::as_str) == Some("body") {
+                    font.insert("publisherMode".into(), json!("smart"));
+                }
+                // family, weight, publisherMode and visualScale are portable.
+            }
+            "layout" => {
+                let layout = value.as_object_mut()?;
+                for key in LAYOUT_SCREEN {
+                    layout.remove(*key);
+                }
+            }
+            "paragraph" => {}
+            _ => return None,
+        }
+        if !valid_group(group, value) {
+            return None;
         }
     }
-    if let Some(v) = data.get("paragraph") {
-        result["paragraph"] = v.clone();
-    }
-    if let Some(v) = data["layout"].get("writingDirection") {
-        result["layout"]["writingDirection"] = v.clone();
+    groups.remove("navigation");
+    for group in ["font", "layout"] {
+        if groups
+            .get(group)
+            .and_then(Value::as_object)
+            .is_some_and(|v| v.is_empty())
+        {
+            groups.remove(group);
+        }
     }
     Some(result)
 }
@@ -200,12 +252,7 @@ pub(super) fn portable(db: &Connection, row: &mut Value) -> Result<bool> {
 pub(super) fn merge(row: &Value, local: &Value) -> Option<Value> {
     let mut data = portable_value(row, &parse(row)?)?;
     if row["key"] == "typography.v1" {
-        for key in [
-            "fontSizePx",
-            "marginLevel",
-            "spreadColumns",
-            "pageTurnAnimation",
-        ] {
+        for &key in BOOK_SCREEN {
             if let Some(v) = local.get(key) {
                 data[key] = v.clone();
             }
@@ -214,7 +261,7 @@ pub(super) fn merge(row: &Value, local: &Value) -> Option<Value> {
             data["fontFamily"] = local["fontFamily"].clone();
         }
     } else {
-        if !local.is_null() && !valid_typography_v2(local) {
+        if !local.is_null() && portable_value(row, local).is_none() {
             return None;
         }
         if let Some(v) = local["font"].get("size") {
@@ -223,7 +270,7 @@ pub(super) fn merge(row: &Value, local: &Value) -> Option<Value> {
         if custom_font(&local["font"]["family"]) {
             data["font"]["family"] = local["font"]["family"].clone();
         }
-        for key in ["margins", "maxLineWidth", "columnGap", "columns"] {
+        for &key in LAYOUT_SCREEN {
             if let Some(v) = local["layout"].get(key) {
                 data["layout"][key] = v.clone();
             }

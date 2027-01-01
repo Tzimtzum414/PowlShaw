@@ -440,7 +440,10 @@ fn illustrated_books() -> Result<()> {
             )?,
             html
         );
-        assert_eq!(p.search(Some(&id), "after")?[0].paragraph_index, 2);
+        assert_eq!(
+            p.search(Some(&id), "after")?[0].paragraph_index,
+            if fixed { 2 } else { 0 }
+        );
         assert!(html.contains(r#"forest<img src="psimg:0">after"#), "{html}");
         assert_eq!(book.title, "Paper");
         assert_eq!(book.author, "Alice");
@@ -620,7 +623,7 @@ fn extensionless_epub_rasters_require_a_matching_manifest_signature() -> Result<
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].0, "photo");
     assert!(rows[0].1.is_empty());
-    assert_eq!(rows[1].1, ["Before", "", "After"]);
+    assert_eq!(rows[1].1, ["BeforeAfter"]);
     assert_eq!(rows[2].1, [""]);
     // Simulate an older cache with a lost illustration binding.
     p.db.execute("DELETE FROM spine_images WHERE href='icon'", [])?;
@@ -701,11 +704,11 @@ fn epub_repeated_illustrations_preserve_reader_fts_and_note_positions() -> Resul
         .filter_map(|(_, i)| i.map(|j| bindings[j].as_str()))
         .collect();
     assert_eq!(images, ["a.png", "b.png", "a.png"]);
-    let expected = ["Start", "", "中1", "", "next", "", "𠮷2end"];
+    let expected = ["Start中1next𠮷2end"];
     assert_eq!(chapters(&p, &id)?[0].1, expected);
     assert_eq!(
         slots.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
-        expected
+        ["Start", "", "中1", "", "next", "", "𠮷2end"]
     );
     let indexed = p.db.prepare(
         "SELECT paragraph,json_extract(coalesce(s.paragraphs_json,ps_inflate(s.paragraphs_blob)),'$['||m.paragraph||']') FROM fts_map m JOIN spine_items s ON s.id=m.spine_id WHERE book_id=? AND ordinal=0 ORDER BY paragraph",
@@ -736,8 +739,8 @@ fn epub_repeated_illustrations_preserve_reader_fts_and_note_positions() -> Resul
     assert_eq!(
         notes,
         [
-            (2, 1, 2, "First".to_owned()),
-            (6, 2, 3, "Second".to_owned())
+            (0, 6, 7, "First".to_owned()),
+            (0, 13, 14, "Second".to_owned())
         ]
     );
     Ok(())
@@ -773,7 +776,7 @@ fn epub_repair_keeps_sparse_bindings_for_repeated_images() -> Result<()> {
     };
     let html = read_html()?;
     assert_eq!(html.matches("psimg:1").count(), 2);
-    assert_eq!(chapters(&p, &id)?[0].1, ["Before", "", "", "After", ""]);
+    assert_eq!(chapters(&p, &id)?[0].1, ["Before", "", "After"]);
     let stripped = ps_reader_host::sanitize_images(&html, |_| None);
     let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&stripped));
     p.db.execute(

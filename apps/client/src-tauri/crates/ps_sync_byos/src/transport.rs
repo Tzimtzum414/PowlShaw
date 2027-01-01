@@ -111,52 +111,114 @@ pub fn default_network_config() -> NetworkConfig {
         .clone()
 }
 
+// Resolve the OS proxy once. A protocol retry must use exactly the same route,
+// bypass list and certificate policy as the original connection.
+#[derive(Clone)]
+struct NetworkSnapshot {
+    config: NetworkConfig,
+    proxy: Option<reqwest::Proxy>,
+    http1: Arc<OnceLock<Client>>,
+}
+
+impl NetworkSnapshot {
+    fn resolve(config: &NetworkConfig) -> Result<Self> {
+        let proxy = match config.proxy_mode {
+            ProxyMode::System => {
+                let snapshot = crate::system_proxy::current_system_network_snapshot();
+                crate::system_proxy::effective_system_proxy(&snapshot)
+                    .map(|p| {
+                        crate::system_proxy::build_reqwest_proxy(&p.url, p.no_proxy.as_deref())
+                    })
+                    .transpose()?
+            }
+            ProxyMode::Direct => None,
+            ProxyMode::Custom => Some(crate::system_proxy::build_reqwest_proxy(
+                config.proxy_url.as_deref().unwrap_or_default(),
+                None,
+            )?),
+        };
+        Ok(Self {
+            config: config.clone(),
+            proxy,
+            http1: Arc::default(),
+        })
+    }
+
+    fn configure(&self, builder: ClientBuilder) -> ClientBuilder {
+        // Explicit direct fallback for PAC-only snapshots is reported by the resolver.
+        let mut builder = builder.no_proxy();
+        if let Some(proxy) = &self.proxy {
+            builder = builder.proxy(proxy.clone());
+        }
+        let (connect, timeout, keepalive, idle) = if self.config.weak_network_mode {
+            builder = builder.http1_only();
+            (20, 90, 20, 30)
+        } else {
+            (12, 45, 30, 45)
+        };
+        builder
+            .connect_timeout(Duration::from_secs(connect))
+            .timeout(Duration::from_secs(timeout))
+            .tcp_keepalive(Duration::from_secs(keepalive))
+            .pool_idle_timeout(Duration::from_secs(idle))
+    }
+
+    fn client(&self, http1: bool) -> Result<Client> {
+        let builder = self.configure(Client::builder().https_only(true).redirect(Policy::none()));
+        let builder = if http1 { builder.http1_only() } else { builder };
+        Ok(builder.build().map_err(reqwest::Error::without_url)?)
+    }
+
+    fn http1_client(&self) -> Result<Client> {
+        if let Some(client) = self.http1.get() {
+            return Ok(client.clone());
+        }
+        let client = self.client(true)?;
+        Ok(self.http1.get_or_init(|| client).clone())
+    }
+}
+
 pub fn apply_network_config(
     builder: ClientBuilder,
     config: &NetworkConfig,
 ) -> Result<ClientBuilder> {
-    let builder = match config.proxy_mode {
-        ProxyMode::System => {
-            // Use our 5-OS system proxy resolver first so Windows `https=127.0.0.1:7890`
-            // (HTTP CONNECT, not TLS-to-proxy) and `socks=` -> `socks5h://` work reliably,
-            // and Android/iOS/Linux snapshots apply transparently.
-            let snapshot = crate::system_proxy::current_system_network_snapshot();
-            if let Some(resolved) = crate::system_proxy::effective_system_proxy(&snapshot) {
-                let proxy = crate::system_proxy::build_reqwest_proxy(
-                    &resolved.url,
-                    resolved.no_proxy.as_deref(),
-                )?;
-                builder.no_proxy().proxy(proxy)
-            } else {
-                // No explicit proxy detected (e.g. direct or TUN/VPN mode). Bypass hyper-util's
-                // Windows parser while keeping macOS SystemConfiguration fallback intact.
-                #[cfg(target_os = "macos")]
-                {
-                    builder
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    builder.no_proxy()
-                }
-            }
-        }
-        ProxyMode::Direct => builder.no_proxy(),
-        ProxyMode::Custom => {
-            let url = validate_proxy_url(config.proxy_url.as_deref().unwrap_or_default())?;
-            let proxy = crate::system_proxy::build_reqwest_proxy(&url, None)?;
-            builder.no_proxy().proxy(proxy)
-        }
-    };
-    let (builder, connect, timeout, keepalive, idle) = if config.weak_network_mode {
-        (builder.http1_only(), 20, 90, 20, 30)
-    } else {
-        (builder, 12, 45, 30, 45)
-    };
-    Ok(builder
-        .connect_timeout(Duration::from_secs(connect))
-        .timeout(Duration::from_secs(timeout))
-        .tcp_keepalive(Duration::from_secs(keepalive))
-        .pool_idle_timeout(Duration::from_secs(idle)))
+    Ok(NetworkSnapshot::resolve(config)?.configure(builder))
+}
+
+pub(crate) struct CloudClient {
+    client: Client,
+    network: NetworkSnapshot,
+}
+
+impl CloudClient {
+    pub(crate) fn new(config: &NetworkConfig) -> Result<Self> {
+        let network = NetworkSnapshot::resolve(config)?;
+        Ok(Self {
+            client: network.client(false)?,
+            network,
+        })
+    }
+
+    pub(crate) fn config(&self) -> &NetworkConfig {
+        &self.network.config
+    }
+
+    pub(crate) fn send(&self, request: RequestBuilder, repeatable: bool) -> Result<Response> {
+        RetryState::start(
+            request,
+            repeatable,
+            current_active_control(),
+            self.config(),
+            Some(self.network.clone()),
+        )
+    }
+}
+
+impl std::ops::Deref for CloudClient {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        &self.client
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -259,37 +321,68 @@ pub fn sleep_cancellable(delay: Duration, control: Option<&SyncControl>) -> Resu
     }
 }
 
-pub fn object_limit(key: &str) -> usize {
-    if key
-        .strip_prefix("vault/books/")
-        .and_then(|s| s.split_once('/'))
-        .is_some_and(|(hash, index)| hash.len() == 64 && index.parse::<usize>().is_ok())
+fn large_chunk(key: &str) -> bool {
+    let (tail, asset) = if let Some(tail) = key.strip_prefix("vault/books/") {
+        (tail, false)
+    } else if let Some(tail) = key
+        .strip_prefix("vault/assets/v1/dictionaries/")
+        .or_else(|| key.strip_prefix("vault/assets/v1/fonts/"))
     {
+        (tail, true)
+    } else {
+        return false;
+    };
+    let Some((hash, name)) = tail.split_once('/') else {
+        return false;
+    };
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    // Only a single numbered chunk can claim the larger bound. Metadata,
+    // escaped separators, path components and signed indices never qualify.
+    let index = if asset {
+        let name = name.strip_prefix("chunk-").unwrap_or(name);
+        name.strip_suffix(".bin")
+            .or_else(|| name.strip_suffix(".chunk"))
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    !index.is_empty()
+        && index.len() <= 10
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && index.parse::<u32>().is_ok()
+}
+
+pub fn object_limit(key: &str) -> usize {
+    if large_chunk(key) {
         2 << 20
     } else {
         MAX_SEGMENT
     }
 }
+
+impl NetworkConfig {
+    pub(crate) fn chunk_timeout(&self) -> Duration {
+        Duration::from_secs(if self.weak_network_mode { 120 } else { 60 })
+    }
+    pub(crate) fn quota_timeout(&self) -> Duration {
+        Duration::from_secs(if self.weak_network_mode { 25 } else { 15 })
+    }
+    fn probe_timeout(&self) -> Duration {
+        Duration::from_secs(if self.weak_network_mode { 20 } else { 12 })
+    }
+}
+
+// Compatibility entry points for adapters that construct their own reqwest Client.
 pub fn chunk_timeout() -> Duration {
-    Duration::from_secs(if default_network_config().weak_network_mode {
-        120
-    } else {
-        60
-    })
+    default_network_config().chunk_timeout()
 }
 pub fn quota_timeout() -> Duration {
-    Duration::from_secs(if default_network_config().weak_network_mode {
-        25
-    } else {
-        15
-    })
+    default_network_config().quota_timeout()
 }
 pub fn probe_timeout() -> Duration {
-    Duration::from_secs(if default_network_config().weak_network_mode {
-        20
-    } else {
-        12
-    })
+    default_network_config().probe_timeout()
 }
 pub trait Cloud {
     // Flat Graph folders and Depth:1 WebDAV cannot list a single key prefix.
@@ -384,7 +477,7 @@ pub enum Credentials {
 }
 pub struct Remote {
     base: Url,
-    client: Client,
+    client: CloudClient,
     credentials: Credentials,
 }
 fn hmac(key: &[u8], s: &str) -> Vec<u8> {
@@ -509,99 +602,212 @@ fn gateway_errors_retry_only_reads_and_writes_require_explicit_throttling() {
     );
 }
 
-pub fn is_transient_transport_error(error: &reqwest::Error) -> bool {
-    use std::error::Error;
-
-    if error.is_builder() {
-        return false;
-    }
-    transient_error_chain(
-        error.source(),
-        error.is_timeout() || error.is_connect() || error.is_body(),
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportFailure {
+    ProxyAuth,
+    Certificate,
+    Http2,
+    Dns,
+    Timeout,
+    Reset,
+    Interrupted,
+    Other,
 }
 
-fn transient_error_chain(
-    mut source: Option<&(dyn std::error::Error + 'static)>,
-    mut transient: bool,
-) -> bool {
-    use io::ErrorKind;
+impl TransportFailure {
+    fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Http2 | Self::Dns | Self::Timeout | Self::Reset | Self::Interrupted
+        )
+    }
 
+    fn label(self) -> &'static str {
+        match self {
+            Self::ProxyAuth => "cloud HTTP 407 proxy authentication required",
+            Self::Certificate => "cloud TLS certificate verification failed",
+            Self::Http2 => "cloud HTTP/2 protocol error",
+            Self::Dns => "cloud DNS lookup failed",
+            Self::Timeout => "cloud network timeout",
+            Self::Reset => "cloud connection reset",
+            Self::Interrupted => "cloud connection interrupted",
+            Self::Other => "cloud transport error",
+        }
+    }
+}
+
+fn classify_transport(
+    mut source: Option<&(dyn std::error::Error + 'static)>,
+    transient: bool,
+) -> TransportFailure {
+    use TransportFailure::*;
+    use io::ErrorKind;
+    let mut kind = if transient { Interrupted } else { Other };
     while let Some(cause) = source {
         let message = cause.to_string().to_ascii_lowercase();
-        // Certificate validation failures are also reported as connect errors.
-        if [
+        let has = |markers: &[&str]| markers.iter().any(|s| message.contains(s));
+        let io = cause.downcast_ref::<io::Error>().map(io::Error::kind);
+        let req = cause.downcast_ref::<reqwest::Error>();
+        // Examine the entire chain: a TLS failure can be wrapped as a reset or
+        // a connect error. Never try a different protocol for certificate errors.
+        if has(&[
             "certificate",
             "unknownissuer",
             "unknown issuer",
             "certnotvalid",
-        ]
-        .iter()
-        .any(|marker| message.contains(marker))
-        {
-            return false;
+            "cert_verify_failed",
+        ]) {
+            return Certificate;
         }
-        // Hyper can report a peer closing before the headers without an io::Error.
-        transient |= message.contains("connection closed before message completed")
-            || cause.downcast_ref::<io::Error>().is_some_and(|err| {
-                matches!(
-                    err.kind(),
-                    ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::BrokenPipe
-                        | ErrorKind::UnexpectedEof
-                        | ErrorKind::TimedOut
-                        | ErrorKind::Interrupted
-                        | ErrorKind::WouldBlock
-                )
-            });
+        if has(&[
+            "proxy authentication",
+            "proxy auth",
+            "proxy_auth",
+            "http 407",
+            "407 proxy",
+        ]) || req
+            .and_then(reqwest::Error::status)
+            .is_some_and(|s| s.as_u16() == 407)
+        {
+            kind = ProxyAuth;
+        } else if kind != ProxyAuth {
+            if has(&[
+                "http2",
+                "http/2",
+                "stream reset",
+                "reset stream",
+                "goaway",
+                "go_away",
+                "protocol_error",
+                "h2 protocol",
+            ]) {
+                kind = Http2;
+            } else if kind != Http2 {
+                if has(&[
+                    "dns",
+                    "failed to lookup address",
+                    "name or service not known",
+                    "no such host",
+                ]) {
+                    kind = Dns;
+                } else if req.is_some_and(reqwest::Error::is_timeout)
+                    || io == Some(ErrorKind::TimedOut)
+                    || has(&["timed out", "timeout"])
+                {
+                    kind = Timeout;
+                } else if matches!(
+                    io,
+                    Some(
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    )
+                ) || has(&[
+                    "connection reset",
+                    "connection closed before message completed",
+                    "broken pipe",
+                ]) {
+                    kind = Reset;
+                } else if kind == Other
+                    && (matches!(
+                        io,
+                        Some(
+                            ErrorKind::UnexpectedEof
+                                | ErrorKind::Interrupted
+                                | ErrorKind::WouldBlock
+                        )
+                    ) || has(&[
+                        "unexpected eof",
+                        "unexpected end of file",
+                        "body write aborted",
+                        "end of file before message length reached",
+                    ]))
+                {
+                    kind = Interrupted;
+                }
+            }
+        }
         source = cause.source();
     }
-    transient
+    kind
+}
+
+pub fn is_transient_transport_error(error: &reqwest::Error) -> bool {
+    !error.is_builder() && request_failure(error).retryable()
+}
+
+#[cfg(test)]
+fn transient_error_chain(
+    source: Option<&(dyn std::error::Error + 'static)>,
+    transient: bool,
+) -> bool {
+    classify_transport(source, transient).retryable()
 }
 
 pub fn send_cloud_request(request: RequestBuilder, idempotent: bool) -> Result<Response> {
     send_cloud_request_controlled(request, idempotent, None)
 }
 
-/// Retry repeatable requests only. An ambiguous create must never be replayed.
+/// Compatibility API for externally built requests. Never replace an unknown
+/// client's proxy, TLS or redirect policy with a newly constructed client.
 pub fn send_cloud_request_controlled(
     request: RequestBuilder,
     idempotent: bool,
     control: Option<&SyncControl>,
 ) -> Result<Response> {
-    let control = control.cloned().or_else(current_active_control);
-    let budget = if default_network_config().weak_network_mode {
-        WEAK
-    } else {
-        NORMAL
-    };
-    let mut attempt = 0;
-    loop {
-        if let Some(control) = &control {
-            control.check_cancelled()?;
-        }
-        let result = request
-            .try_clone()
-            .context("unrepeatable cloud request")?
-            .send();
-        let delay = match &result {
-            Ok(response) => budget.response_retry_delay(
-                response.status().as_u16(),
-                idempotent,
-                attempt,
-                response.headers().get(reqwest::header::RETRY_AFTER),
-            ),
-            Err(e) if idempotent && is_transient_transport_error(e) => {
-                budget.retry_delay(attempt, None)
+    RetryState::start(
+        request,
+        idempotent,
+        control.cloned().or_else(current_active_control),
+        &default_network_config(),
+        None,
+    )
+}
+
+struct RetryState {
+    request: RequestBuilder,
+    control: Option<SyncControl>,
+    budget: RetryBudget,
+    attempt: usize,
+    network: Option<NetworkSnapshot>,
+    http1: bool,
+}
+
+// Keep the continuation on the response, never in a global map. RequestBuilder
+// can own a Send-only reader. The mutex satisfies Extensions' Sync requirement.
+type BodyRetry = Arc<std::sync::Mutex<RetryState>>;
+
+impl RetryState {
+    fn start(
+        request: RequestBuilder,
+        repeatable: bool,
+        control: Option<SyncControl>,
+        config: &NetworkConfig,
+        network: Option<NetworkSnapshot>,
+    ) -> Result<Response> {
+        if !repeatable {
+            if let Some(c) = &control {
+                c.check_cancelled()?;
             }
-            _ => None,
-        };
-        let Some(delay) = delay else {
-            return Ok(result.map_err(reqwest::Error::without_url)?);
-        };
-        drop(result);
-        attempt += 1;
+            return request.send().map_err(send_error);
+        }
+        Self {
+            request,
+            control,
+            network,
+            budget: if config.weak_network_mode {
+                WEAK
+            } else {
+                NORMAL
+            },
+            attempt: 0,
+            http1: false,
+        }
+        .send()
+    }
+
+    fn backoff(&mut self, delay: Duration) -> Result<()> {
+        self.attempt += 1;
         let jitter = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -609,23 +815,151 @@ pub fn send_cloud_request_controlled(
             % 180;
         sleep_cancellable(
             delay + Duration::from_millis(jitter.into()),
-            control.as_ref(),
-        )?;
+            self.control.as_ref(),
+        )
+    }
+
+    fn retry(&mut self, kind: TransportFailure) -> Result<bool> {
+        if !kind.retryable() {
+            return Ok(false);
+        }
+        let Some(delay) = self.budget.retry_delay(self.attempt, None) else {
+            return Ok(false);
+        };
+        if kind == TransportFailure::Http2 {
+            if self.http1
+                || self
+                    .network
+                    .as_ref()
+                    .is_some_and(|n| n.config.weak_network_mode)
+            {
+                return Ok(false);
+            }
+            self.http1 = self.network.is_some();
+        }
+        self.backoff(delay)?;
+        Ok(true)
+    }
+
+    fn send(mut self) -> Result<Response> {
+        loop {
+            if let Some(control) = &self.control {
+                control.check_cancelled()?;
+            }
+            let request = self
+                .request
+                .try_clone()
+                .context("unrepeatable cloud request")?;
+            let result = if self.http1 {
+                let client = self
+                    .network
+                    .as_ref()
+                    .context("missing HTTP/1 client")?
+                    .http1_client()?;
+                let mut request = request.build().map_err(send_error)?;
+                *request.version_mut() = reqwest::Version::HTTP_11;
+                client.execute(request)
+            } else {
+                request.send()
+            };
+            match result {
+                Ok(mut response) => {
+                    if let Some(delay) = self.budget.response_retry_delay(
+                        response.status().as_u16(),
+                        true,
+                        self.attempt,
+                        response.headers().get(reqwest::header::RETRY_AFTER),
+                    ) {
+                        drop(response);
+                        self.backoff(delay)?;
+                        continue;
+                    }
+                    if response.status().is_success() && self.attempt < self.budget.delays_ms.len()
+                    {
+                        response
+                            .extensions_mut()
+                            .insert(BodyRetry::new(std::sync::Mutex::new(self)));
+                    }
+                    return Ok(response);
+                }
+                Err(error) => {
+                    let error = error.without_url();
+                    if error.is_builder() || !self.retry(request_failure(&error))? {
+                        return Err(send_error(error));
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Require a successful status and enforce the limit even for chunked responses.
-pub fn read_cloud_response(resp: Response, limit: usize) -> Result<Vec<u8>> {
-    ensure!(
-        resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT,
-        "cloud HTTP {}",
-        resp.status()
-    );
-    let mut b = Vec::new();
-    resp.take(limit.saturating_add(1) as u64)
-        .read_to_end(&mut b)?;
-    ensure!(b.len() <= limit, "cloud response too large");
-    Ok(b)
+fn request_failure(error: &reqwest::Error) -> TransportFailure {
+    classify_transport(
+        Some(error),
+        error.is_timeout() || error.is_connect() || error.is_body(),
+    )
+}
+
+fn send_error(error: reqwest::Error) -> anyhow::Error {
+    let error = error.without_url();
+    let label = request_failure(&error).label();
+    anyhow::Error::new(error).context(label)
+}
+
+pub(crate) fn status_error(response: &Response) -> anyhow::Error {
+    let status = response.status();
+    let message = match status.as_u16() {
+        407 => TransportFailure::ProxyAuth.label().to_owned(),
+        429 | 503 => {
+            let delay = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            match delay {
+                Some(seconds) => format!("cloud HTTP {status}; Retry-After {seconds}s"),
+                None => format!("cloud HTTP {status}"),
+            }
+        }
+        _ => format!("cloud HTTP {status}"),
+    };
+    match response.error_for_status_ref() {
+        Err(e) => anyhow::Error::new(e.without_url()).context(message),
+        Ok(_) => anyhow::anyhow!(message),
+    }
+}
+
+/// Retry from byte zero, sharing the send budget. Never concatenate a partial
+/// read, reinterpret a changed status, or retry a size/validation failure.
+pub fn read_cloud_response(mut resp: Response, limit: usize) -> Result<Vec<u8>> {
+    let expected = resp.status();
+    loop {
+        if !expected.is_success()
+            || expected == reqwest::StatusCode::PARTIAL_CONTENT
+            || resp.status() != expected
+        {
+            return Err(status_error(&resp));
+        }
+        let retry = resp.extensions_mut().remove::<BodyRetry>();
+        let mut bytes = Vec::new();
+        let read = resp
+            .take(limit.saturating_add(1) as u64)
+            .read_to_end(&mut bytes);
+        ensure!(bytes.len() <= limit, "cloud response too large");
+        let Err(error) = read else { return Ok(bytes) };
+        drop(bytes);
+        let kind = classify_transport(Some(&error), error.kind() == io::ErrorKind::Other);
+        if let Some(mut state) = retry
+            .and_then(Arc::into_inner)
+            .and_then(|m| m.into_inner().ok())
+            && state.retry(kind)?
+        {
+            resp = state.send()?;
+            continue;
+        }
+        // Body errors can contain signed URLs. Expose only a stable diagnostic.
+        anyhow::bail!("cloud response body interrupted: {}", kind.label());
+    }
 }
 fn encode(s: &str) -> String {
     const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
@@ -640,7 +974,7 @@ impl Remote {
     pub fn collection(&self, path: &str) -> Result<()> {
         if matches!(self.credentials, Credentials::Basic(..)) {
             ensure!(path.ends_with('/') && safe_cloud_path(path));
-            let status = send_cloud_request(
+            let response = self.client.send(
                 self.request(
                     Method::from_bytes(b"MKCOL")?,
                     path,
@@ -649,12 +983,10 @@ impl Remote {
                     OffsetDateTime::now_utc(),
                 )?,
                 true,
-            )?
-            .status();
-            ensure!(
-                status.is_success() || status.as_u16() == 405,
-                "collection unavailable"
-            );
+            )?;
+            if !response.status().is_success() && response.status().as_u16() != 405 {
+                return Err(status_error(&response));
+            }
         }
         Ok(())
     }
@@ -684,10 +1016,7 @@ impl Remote {
         Ok(Self {
             base,
             credentials,
-            client: apply_network_config(Client::builder().https_only(true), config.borrow())?
-                .redirect(Policy::none())
-                .build()
-                .map_err(reqwest::Error::without_url)?,
+            client: CloudClient::new(config.borrow())?,
         })
     }
     fn request(
@@ -762,7 +1091,7 @@ impl Remote {
             .header("Depth", "0")
             .header("Content-Length", "0")
         };
-        Ok(request.timeout(probe_timeout()))
+        Ok(request.timeout(self.client.config().probe_timeout()))
     }
 
     /// Test the configured root once without writing, listing children or invoking
@@ -802,11 +1131,14 @@ pub fn proxy_failure(
             .status()
             .map(|s| s.as_u16())
     });
+    let kind = error.map(|e| classify_transport(Some(e.as_ref()), false));
+    let status = status.or((kind == Some(TransportFailure::ProxyAuth)).then_some(407));
     let proxy = status == Some(407)
-        || error.is_some_and(|e| {
-            e.chain()
-                .any(|cause| cause.to_string().to_ascii_lowercase().contains("proxy"))
-        });
+        || (kind != Some(TransportFailure::Certificate)
+            && error.is_some_and(|e| {
+                e.chain()
+                    .any(|cause| cause.to_string().to_ascii_lowercase().contains("proxy"))
+            }));
     proxy.then(|| ConnectionTestError {
         ok: false,
         latency_ms: started.elapsed().as_millis() as u64,
@@ -824,9 +1156,8 @@ fn probe_failure(
     if let Some(failure) = proxy_failure(started, status, error) {
         return failure;
     }
-    let timeout = error
-        .and_then(|e| e.downcast_ref::<reqwest::Error>())
-        .is_some_and(reqwest::Error::is_timeout);
+    let kind = error.map(|e| classify_transport(Some(e.as_ref()), false));
+    let timeout = kind == Some(TransportFailure::Timeout);
     let tls = error.is_some_and(|e| {
         e.chain().any(|cause| {
             let message = cause.to_string().to_ascii_lowercase();
@@ -836,6 +1167,13 @@ fn probe_failure(
         })
     });
     let (error_code, detail) = match status {
+        Some(429) => ("rate_limited", "请求过于频繁，请稍后重试"),
+        Some(503) => ("service_unavailable", "服务暂时不可用，请稍后重试"),
+        _ if kind == Some(TransportFailure::Dns) => ("dns_error", "域名解析失败，请检查网络设置"),
+        _ if kind == Some(TransportFailure::Reset) => {
+            ("connection_reset", "连接已重置，请稍后重试")
+        }
+        _ if kind == Some(TransportFailure::Http2) => ("http2_error", "HTTP/2 协议错误"),
         Some(401 | 403) => ("auth_failed", "验证失败，请检查账号、凭据和访问权限"),
         Some(404 | 410) => ("not_found", "找不到目录或存储桶，请检查地址"),
         _ if timeout || matches!(status, Some(408 | 504)) => ("timeout", "连接超时，请稍后重试"),
@@ -894,39 +1232,33 @@ impl Cloud for Remote {
     }
     fn delete(&self, key: &str) -> Result<()> {
         ensure!(!key.is_empty() && !key.ends_with('/'));
-        let response = send_cloud_request(
+        let response = self.client.send(
             self.request(Method::DELETE, key, "", &[], OffsetDateTime::now_utc())?,
             true,
         )?;
-        ensure!(
-            response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND,
-            "delete failed: {}",
-            response.status()
-        );
+        if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
+            return Err(status_error(&response));
+        }
         Ok(())
     }
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
         ensure!(body.len() <= object_limit(key));
-        let response = send_cloud_request(
+        let response = self.client.send(
             self.request(Method::PUT, key, "", body, OffsetDateTime::now_utc())?
-                .timeout(chunk_timeout()),
+                .timeout(self.client.config().chunk_timeout()),
             true,
         )?;
         if response.status().as_u16() == 412 {
             ensure!(self.get(key)? == body, "cloud conflict");
-        } else {
-            ensure!(
-                response.status().is_success(),
-                "upload failed: {}",
-                response.status()
-            );
+        } else if !response.status().is_success() {
+            return Err(status_error(&response));
         }
         Ok(())
     }
     fn get(&self, key: &str) -> Result<Vec<u8>> {
-        let response = send_cloud_request(
+        let response = self.client.send(
             self.request(Method::GET, key, "", &[], OffsetDateTime::now_utc())?
-                .timeout(chunk_timeout()),
+                .timeout(self.client.config().chunk_timeout()),
             true,
         )?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -956,12 +1288,15 @@ impl Cloud for Remote {
                 .header("Content-Type", "application/xml")
                 .body("<d:propfind xmlns:d='DAV:'><d:prop><d:getetag/></d:prop></d:propfind>")
             };
-            let response = send_cloud_request(req, true)?;
+            let response = self.client.send(req, true)?;
             if !s3
                 && prefix.starts_with("vault/books/")
                 && response.status() == reqwest::StatusCode::NOT_FOUND
             {
                 return Ok(Vec::new());
+            }
+            if !response.status().is_success() {
+                return Err(status_error(&response));
             }
             if !s3 {
                 ensure!(
@@ -1012,6 +1347,202 @@ impl Cloud for Remote {
             token = next;
         }
         Ok(keys)
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    #[test]
+    fn only_numbered_chunks_in_known_namespaces_get_large_limits() {
+        let digest = "a5".repeat(32);
+        for kind in ["dictionaries", "fonts"] {
+            let prefix = format!("vault/assets/v1/{kind}/{digest}");
+            for chunk in ["0", "000001.bin", "chunk-42.bin", "3.chunk"] {
+                assert_eq!(object_limit(&format!("{prefix}/{chunk}")), 2 << 20);
+            }
+            for invalid in [
+                "",
+                ".",
+                "..",
+                "../0",
+                "0/1",
+                "%2e%2e",
+                "0\\1",
+                "manifest.json",
+                "chunk-.bin",
+                "+1",
+                "4294967296",
+                "1.bin?x",
+                "1.bin/..",
+                "0.bin.bin",
+            ] {
+                assert_eq!(object_limit(&format!("{prefix}/{invalid}")), MAX_SEGMENT);
+            }
+        }
+        assert_eq!(object_limit(&format!("vault/books/{digest}/0")), 2 << 20);
+        for bad in ["a".repeat(63), "g".repeat(64), "0".repeat(65)] {
+            for prefix in ["vault/books", "vault/assets/v1/fonts"] {
+                assert_eq!(object_limit(&format!("{prefix}/{bad}/1")), MAX_SEGMENT);
+            }
+        }
+        for prefix in [
+            "vault/assets/v2/fonts",
+            "vault/assets/v1/images",
+            "vault/extensions/v1/fonts",
+        ] {
+            assert_eq!(object_limit(&format!("{prefix}/{digest}/1")), MAX_SEGMENT);
+        }
+    }
+
+    #[test]
+    fn protocol_markers_are_retryable_but_auth_and_certificates_win() {
+        use TransportFailure::*;
+        for message in [
+            "http2 error",
+            "HTTP/2 protocol",
+            "stream reset",
+            "GOAWAY",
+            "PROTOCOL_ERROR",
+        ] {
+            let kind = classify_transport(Some(&io::Error::other(message)), false);
+            assert_eq!(kind, Http2);
+            assert!(kind.retryable());
+        }
+        for (message, expected) in [
+            ("HTTP/2 invalid peer certificate", Certificate),
+            ("proxy authentication required", ProxyAuth),
+            ("DNS lookup failed", Dns),
+            ("connection reset", Reset),
+            ("timed out", Timeout),
+        ] {
+            let kind = classify_transport(Some(&io::Error::other(message)), true);
+            assert_eq!(kind, expected);
+            assert_eq!(kind.retryable(), !matches!(kind, Certificate | ProxyAuth));
+        }
+    }
+
+    #[test]
+    fn proxy_and_throttle_diagnostics_preserve_status_without_raw_headers() -> Result<()> {
+        let auth = anyhow::anyhow!("proxy authentication required");
+        let failure = probe_failure(Instant::now(), None, Some(&auth));
+        assert_eq!(failure.status, Some(407));
+        assert_eq!(failure.error_code, "proxy_error");
+        for (status, expected) in [(429, "rate_limited"), (503, "service_unavailable")] {
+            let failure = probe_failure(Instant::now(), Some(status), None);
+            assert_eq!(failure.error_code, expected);
+            assert_eq!(failure.status, Some(status));
+        }
+        let cert = anyhow::anyhow!("proxy TLS certificate verification failed");
+        assert_eq!(
+            probe_failure(Instant::now(), None, Some(&cert)).error_code,
+            "tls_error"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn configured_client_owns_its_timeouts_and_protocol_fallback() -> Result<()> {
+        let mut network = NetworkConfig {
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        };
+        let client = CloudClient::new(&network)?;
+        network.weak_network_mode = true;
+        assert_eq!(client.config().chunk_timeout(), Duration::from_secs(60));
+        assert_eq!(client.config().quota_timeout(), Duration::from_secs(15));
+        assert_eq!(client.config().probe_timeout(), Duration::from_secs(12));
+        assert_eq!(network.chunk_timeout(), Duration::from_secs(120));
+        let mut state = RetryState {
+            request: client.get("https://example.test/"),
+            control: None,
+            budget: RetryBudget {
+                delays_ms: &[0, 0],
+                max_after_secs: 1,
+            },
+            attempt: 0,
+            network: Some(client.network.clone()),
+            http1: false,
+        };
+        assert!(state.retry(TransportFailure::Http2)?);
+        assert!(state.http1);
+        assert!(!state.retry(TransportFailure::Http2)?);
+        assert!(!state.retry(TransportFailure::Certificate)?);
+        assert_eq!(state.attempt, 1);
+        Ok(())
+    }
+
+    // Send a truncated body after successful headers. No external networking.
+    fn interrupted_read(repeatable: bool, limit: usize) -> Result<Vec<u8>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/chunk", listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            let start = Instant::now();
+            for bytes in ["bad", "good"] {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(4) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                ensure!(line.starts_with("GET /chunk "));
+                loop {
+                    line.clear();
+                    ensure!(reader.read_line(&mut line)? > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{bytes}"
+                )?;
+                if !repeatable || limit < 3 {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let result = send_cloud_request(client.get(url), repeatable)
+            .and_then(|response| read_cloud_response(response, limit));
+        server.join().expect("loopback responder")?;
+        result
+    }
+
+    #[test]
+    fn interrupted_get_restarts_from_zero_and_respects_limits() -> Result<()> {
+        assert_eq!(interrupted_read(true, 4)?, b"good");
+        assert!(
+            interrupted_read(false, 4)
+                .unwrap_err()
+                .to_string()
+                .contains("interrupted")
+        );
+        assert!(
+            interrupted_read(true, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        Ok(())
     }
 }
 
@@ -1331,7 +1862,7 @@ fn requests() -> Result<()> {
     let probe = s.probe_request()?.build()?;
     assert_eq!(probe.method(), Method::HEAD);
     assert!(probe.headers().contains_key("authorization"));
-    assert_eq!(probe.timeout(), Some(&probe_timeout()));
+    assert_eq!(probe.timeout(), Some(&s.client.config().probe_timeout()));
     let req = s.request(Method::PUT, "a.ndjson", "", b"abc", t)?.build()?;
     assert_eq!(req.headers()["if-none-match"], "*");
     assert_eq!(req.headers()["x-amz-date"], "20130524T000000Z");
@@ -1349,7 +1880,7 @@ fn requests() -> Result<()> {
     assert_eq!(probe.method().as_str(), "PROPFIND");
     assert_eq!(probe.headers()["Depth"], "0");
     assert!(probe.headers().contains_key("authorization"));
-    assert_eq!(probe.timeout(), Some(&probe_timeout()));
+    assert_eq!(probe.timeout(), Some(&d.client.config().probe_timeout()));
     for (status, expected) in [
         (401, "auth_failed"),
         (403, "auth_failed"),

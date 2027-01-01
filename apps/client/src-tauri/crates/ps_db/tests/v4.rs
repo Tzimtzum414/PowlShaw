@@ -43,7 +43,7 @@ fn v3_upgrade_preserves_index_only_text_and_notes_across_reopen() -> Result<()> 
         }
         assert_eq!(rows(&p)?, (2, 2));
         assert_eq!(p.pending_fts_count()?, 0);
-        assert!(p.db.query_row("SELECT user_version=4 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('chapter_fts_content','idx_chapter_fts_book_ordinal')) AND (SELECT body_text FROM epub_notes)='说明' AND (SELECT note FROM marks)='keep' FROM pragma_user_version",[],|r|r.get::<_,bool>(0))?);
+        assert!(p.db.query_row("SELECT user_version=5 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('chapter_fts_content','idx_chapter_fts_book_ordinal')) AND (SELECT body_text FROM epub_notes)='说明' AND (SELECT note FROM marks)='keep' FROM pragma_user_version",[],|r|r.get::<_,bool>(0))?);
         assert_eq!(p.search(None, "needle")?[0].snippet, "第一段 needle");
         assert_eq!(p.search(None, "段")?.len(), 2);
         maintenance::compact_partition(&p)?;

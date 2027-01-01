@@ -16,8 +16,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Mutex, PoisonError, RwLock},
-    time::Instant,
+    io::Read,
+    sync::{Arc, Mutex, PoisonError, RwLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const API: &str = "https://www.googleapis.com/drive/v3";
@@ -27,7 +28,199 @@ const FOLDER: &str = "application/vnd.google-apps.folder";
 const MAX_JSON: usize = 4 << 20;
 const MAX_DRIVE_PAGES: usize = 100;
 const MAX_KEYS: usize = 100_000;
-type Refresher = Box<dyn Fn() -> Result<String> + Send + Sync>;
+
+pub type Refresher = Box<dyn Fn() -> Result<String> + Send + Sync>;
+
+/// Response to a refresh grant. Never derive Debug for credential material.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveRefresh {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in: u64,
+}
+
+pub struct DriveCredential {
+    pub access_token: String,
+    pub refresh_token: String,
+    /// Unix seconds, with a 60-second clock skew allowance.
+    pub expires_at: u64,
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Bind these callbacks to the same account and destination. Load from the
+/// credential store on every rotation and atomically persist the complete
+/// replacement before allowing any waiting request to use it.
+pub fn credential_refresher(
+    load: impl Fn() -> Result<String> + Send + Sync + 'static,
+    exchange: impl Fn(&str) -> Result<DriveRefresh> + Send + Sync + 'static,
+    persist: impl Fn(&DriveCredential) -> Result<()> + Send + Sync + 'static,
+) -> Refresher {
+    Box::new(move || {
+        let previous = load()?;
+        ensure!(valid_token(&previous), "refresh_unavailable");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let grant = exchange(&previous)?;
+        let refresh_token = grant.refresh_token.unwrap_or(previous);
+        ensure!(
+            valid_token(&grant.access_token) && valid_token(&refresh_token) && grant.expires_in > 0,
+            "invalid Drive refresh response"
+        );
+        let expires_at = now
+            .checked_add(grant.expires_in.saturating_sub(60))
+            .context("invalid Drive expiry")?;
+        let credential = DriveCredential {
+            access_token: grant.access_token,
+            refresh_token,
+            expires_at,
+        };
+        persist(&credential)?;
+        Ok(credential.access_token)
+    })
+}
+
+/// Only fixed codes, status and parsed delay may leave the adapter.
+#[derive(Debug)]
+pub struct DriveHttpError {
+    pub code: &'static str,
+    pub status: u16,
+    pub retry_after: Option<u64>,
+}
+
+impl std::fmt::Display for DriveHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (Drive HTTP {})", self.code, self.status)?;
+        if let Some(seconds) = self.retry_after {
+            write!(f, " retry_after={seconds}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for DriveHttpError {}
+
+fn forbidden(response: Response) -> &'static str {
+    if response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("insufficient_scope"))
+    {
+        return "insufficient_scope";
+    }
+    let Ok(body) = serde_json::from_reader::<_, serde_json::Value>(response.take(64 << 10)) else {
+        return "file_permission";
+    };
+    let error = &body["error"];
+    for reason in ["errors", "details"]
+        .into_iter()
+        .filter_map(|key| error[key].as_array())
+        .flatten()
+        .filter_map(|item| item["reason"].as_str())
+        .chain(error["reason"].as_str())
+    {
+        match reason {
+            "storageQuotaExceeded" | "STORAGE_QUOTA_EXCEEDED" => return "storage_quota",
+            "rateLimitExceeded"
+            | "userRateLimitExceeded"
+            | "dailyLimitExceeded"
+            | "sharingRateLimitExceeded"
+            | "quotaExceeded"
+            | "RATE_LIMIT_EXCEEDED" => return "rate_limited",
+            "insufficientPermissions"
+            | "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+            | "insufficient_scope" => return "insufficient_scope",
+            _ => {}
+        }
+    }
+    "file_permission"
+}
+
+fn checked(response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        // Preserve the typed proxy status used by test_connection.
+        response
+            .error_for_status_ref()
+            .map_err(reqwest::Error::without_url)?;
+    }
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok());
+    let code = match status.as_u16() {
+        401 => "auth_expired",
+        403 => forbidden(response),
+        404 => "drive_not_found",
+        410 => "drive_gone",
+        429 => "rate_limited",
+        503 => "gdrive_unavailable",
+        _ => "drive_http_error",
+    };
+    Err(DriveHttpError {
+        code,
+        status: status.as_u16(),
+        retry_after,
+    }
+    .into())
+}
+
+fn stale(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DriveHttpError>()
+        .is_some_and(|e| matches!(e.status, 404 | 410))
+}
+
+// Compare the stream first, then the numeric epoch and sequence. Keep a total
+// order even when old or malformed names occur alongside canonical segments.
+fn journal_order(path: &str) -> (&str, Option<(u64, u64)>, &str) {
+    let Some((stream, file)) = path.rsplit_once('/') else {
+        return (path, None, path);
+    };
+    let segment = || {
+        let mut parts = file.strip_suffix(".ndjson")?.split('-');
+        let epoch = parts.next()?.parse::<u64>().ok()?;
+        let seq = parts.next()?.parse::<u64>().ok()?;
+        let digest = parts.next()?;
+        (epoch > 0 && seq > 0 && !digest.is_empty() && parts.next().is_none())
+            .then_some((epoch, seq))
+    };
+    (stream, segment(), path)
+}
+
+#[derive(Debug)]
+struct AmbiguousUpload;
+
+impl std::fmt::Display for AmbiguousUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ambiguous Drive upload")
+    }
+}
+impl std::error::Error for AmbiguousUpload {}
+
+fn reconciliation_delay(error: &anyhow::Error) -> Option<Duration> {
+    if let Some(http) = error.downcast_ref::<DriveHttpError>() {
+        if !matches!(http.status, 404 | 408 | 410 | 429 | 500..=599) {
+            return None;
+        }
+        let seconds = http.retry_after.unwrap_or(0);
+        // Leave long cooldowns to the caller with the original retry_after.
+        if seconds > 10 {
+            return None;
+        }
+        return Some(Duration::from_secs(seconds).max(Duration::from_millis(400)));
+    }
+    (error.is::<AmbiguousUpload>()
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| !e.is_builder() && e.status().is_none()))
+    .then_some(Duration::from_millis(400))
+}
 
 fn poisoned<T>(_: PoisonError<T>) -> anyhow::Error {
     anyhow::anyhow!("Drive state lock poisoned")
@@ -60,6 +253,8 @@ pub(super) struct Page {
 pub(super) struct DriveFile {
     id: String,
     name: String,
+    mime_type: Option<String>,
+    trashed: Option<bool>,
     #[serde(default)]
     app_properties: HashMap<String, String>,
 }
@@ -184,20 +379,51 @@ fn multipart(root: &str, key: &str, body: &[u8]) -> (String, Vec<u8>) {
     (format!("multipart/related; boundary={boundary}"), data)
 }
 
+const ROOT_FIELDS: &str = "id,name,mimeType,trashed,appProperties";
+
+#[derive(Default)]
+struct RootCandidates {
+    marked: Option<String>,
+    unmarked: Option<String>,
+}
+
+#[derive(Default)]
+enum DriveRoot {
+    #[default]
+    Unknown,
+    Cached(String),
+    Confirmed(String),
+}
+
+type ObjectIds = HashMap<String, Vec<String>>;
+
+struct AccessToken {
+    value: String,
+    refresh_failed: bool,
+}
+
+#[derive(PartialEq)]
+enum RootIdentity {
+    Marked,
+    Legacy,
+    Stale,
+}
+
 pub struct GoogleDriveRemote {
     client: Client,
     api: String,
     upload: String,
-    access_token: RwLock<String>,
+    access_token: RwLock<Arc<AccessToken>>,
     refresher: Option<Refresher>,
-    root: RwLock<Option<String>>,
+    root: RwLock<DriveRoot>,
     ids: RwLock<BTreeMap<String, String>>,
     // Lock stripes keep each key's live lookup and create/delete together.
     creating: Box<[Mutex<()>; 32]>,
 }
 
 impl GoogleDriveRemote {
-    /// The optional callback supplies a new access token for the same account.
+    /// The callback must persist credentials before returning the new access
+    /// token for this account. Use [credential_refresher] for relay responses.
     pub fn new(access_token: String, refresher: Option<Refresher>) -> Result<Self> {
         Self::new_with_network(access_token, refresher, default_network_config())
     }
@@ -234,10 +460,7 @@ impl GoogleDriveRemote {
         access_token: String,
         refresher: Option<Refresher>,
     ) -> Result<Self> {
-        ensure!(
-            !access_token.trim().is_empty(),
-            "missing Drive access token"
-        );
+        ensure!(valid_token(&access_token), "missing Drive access token");
         Ok(Self {
             client: client
                 .redirect(Policy::none())
@@ -245,7 +468,10 @@ impl GoogleDriveRemote {
                 .map_err(reqwest::Error::without_url)?,
             api,
             upload,
-            access_token: RwLock::new(access_token),
+            access_token: RwLock::new(Arc::new(AccessToken {
+                value: access_token,
+                refresh_failed: false,
+            })),
             refresher,
             root: RwLock::default(),
             ids: RwLock::default(),
@@ -255,116 +481,268 @@ impl GoogleDriveRemote {
 
     fn send(&self, request: RequestBuilder, idempotent: bool) -> Result<Response> {
         let token = self.access_token.read().map_err(poisoned)?.clone();
-        // All bodies are bounded byte buffers. Keep the unauthenticated builder
-        // for one replay so the old Authorization header cannot be appended.
-        let send = |req: RequestBuilder, token: &str| {
-            send_cloud_request(req.bearer_auth(token), idempotent)
-        };
         let Some(refresh) = &self.refresher else {
-            return send(request, &token);
+            return checked(send_cloud_request(
+                request.bearer_auth(&token.value),
+                idempotent,
+            )?);
         };
-        let first = send(
-            request.try_clone().context("invalid Drive request")?,
-            &token,
+        // Clone before attaching authorization so the replay has one header.
+        let first = send_cloud_request(
+            request
+                .try_clone()
+                .context("invalid Drive request")?
+                .bearer_auth(&token.value),
+            idempotent,
         )?;
         if first.status() != StatusCode::UNAUTHORIZED {
-            return Ok(first);
+            return checked(first);
         }
         drop(first);
         let fresh = {
             let mut current = self.access_token.write().map_err(poisoned)?;
-            if *current == token {
-                let next = refresh()?;
-                ensure!(
-                    !next.trim().is_empty(),
-                    "missing refreshed Drive access token"
-                );
-                *current = next;
+            // Identity distinguishes refresh generations even if the provider
+            // returns the same token value to two successive exchanges.
+            if Arc::ptr_eq(&current, &token) {
+                let result = refresh().and_then(|next| {
+                    ensure!(valid_token(&next), "invalid refreshed Drive access token");
+                    Ok(next)
+                });
+                // Advance the generation on failure too. In-flight requests
+                // must not race a second exchange or replay unsaved credentials.
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        *current = Arc::new(AccessToken {
+                            value: token.value.clone(),
+                            refresh_failed: true,
+                        });
+                        return Err(error);
+                    }
+                };
+                *current = Arc::new(AccessToken {
+                    value,
+                    refresh_failed: false,
+                });
             }
+            ensure!(!current.refresh_failed, "Drive refresh failed");
             current.clone()
         };
-        send(request, &fresh)
+        checked(send_cloud_request(
+            request.bearer_auth(&fresh.value),
+            idempotent,
+        )?)
     }
 
     fn json<T: DeserializeOwned>(&self, request: RequestBuilder, read: bool) -> Result<T> {
-        let response = self.send(request, read)?;
-        // Keep the proxy status typed for the probe, including root-folder requests.
-        if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            response
-                .error_for_status_ref()
-                .map_err(reqwest::Error::without_url)?;
-        }
-        let bytes = read_cloud_response(response, MAX_JSON)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let bytes = read_cloud_response(self.send(request, read)?, MAX_JSON)?;
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Drive response"))
     }
 
-    fn files(&self, query: &str, visit: impl FnMut(DriveFile) -> Result<()>) -> Result<()> {
-        visit_pages(
-            |token| {
-                let mut request = self.client.get(format!("{}/files", self.api)).query(&[
-                    ("q", query),
-                    ("spaces", "drive"),
-                    ("pageSize", "1000"),
-                    (
-                        "fields",
-                        "nextPageToken,incompleteSearch,files(id,name,appProperties)",
-                    ),
-                ]);
-                if let Some(t) = token {
-                    request = request.query(&[("pageToken", t)]);
+    // A rejected page token invalidates the entire partial result. Always
+    // restart with a fresh accumulator and never publish a partial listing.
+    fn files<T: Default>(
+        &self,
+        query: &str,
+        visit: impl Fn(&mut T, DriveFile) -> Result<()>,
+    ) -> Result<T> {
+        let mut restarted = false;
+        loop {
+            let mut result = T::default();
+            let mut continuation = false;
+            let loaded = visit_pages(
+                |token| {
+                    continuation = token.is_some();
+                    let mut request = self.client.get(format!("{}/files", self.api)).query(&[
+                        ("q", query),
+                        ("spaces", "drive"),
+                        ("pageSize", "1000"),
+                        ("fields", "nextPageToken,incompleteSearch,files(id,name,mimeType,trashed,appProperties)"),
+                    ]);
+                    if let Some(t) = token {
+                        request = request.query(&[("pageToken", t)]);
+                    }
+                    self.json(request, true)
+                },
+                |file| visit(&mut result, file),
+            );
+            match loaded {
+                Err(e)
+                    if continuation
+                        && !restarted
+                        && e.downcast_ref::<DriveHttpError>()
+                            .is_some_and(|e| e.status == 410) =>
+                {
+                    restarted = true;
                 }
-                self.json(request, true)
+                other => {
+                    other?;
+                    return Ok(result);
+                }
+            }
+        }
+    }
+
+    /// Supply a previously confirmed ID for this account and destination.
+    /// Verification is deferred until vault access, so probes stay read-only.
+    pub fn with_cached_root(mut self, id: String) -> Result<Self> {
+        check_id(&id)?;
+        *self.root.get_mut().map_err(poisoned)? = DriveRoot::Cached(id);
+        self.ids.get_mut().map_err(poisoned)?.clear();
+        Ok(self)
+    }
+
+    fn verify_root(&self, id: &str) -> Result<RootIdentity> {
+        let request = self
+            .client
+            .get(format!("{}/files/{id}", self.api))
+            .query(&[("fields", ROOT_FIELDS)]);
+        let file: DriveFile = match self.json(request, true) {
+            Err(e) if stale(&e) => return Ok(RootIdentity::Stale),
+            result => result?,
+        };
+        if file.id != id
+            || file.name != ROOT
+            || file.mime_type.as_deref() != Some(FOLDER)
+            || file.trashed != Some(false)
+        {
+            return Ok(RootIdentity::Stale);
+        }
+        Ok(
+            match file.app_properties.get("powlshawRoot").map(String::as_str) {
+                Some("v3") => RootIdentity::Marked,
+                None => RootIdentity::Legacy,
+                Some(_) => RootIdentity::Stale,
             },
-            visit,
         )
     }
 
-    pub fn ensure_root_folder(&self) -> Result<String> {
-        if let Some(id) = self.root.read().map_err(poisoned)?.as_ref() {
-            return Ok(id.clone());
-        }
-        // Only the first caller may perform a search followed by folder creation.
-        let mut cached = self.root.write().map_err(poisoned)?;
-        if let Some(id) = cached.as_ref() {
-            return Ok(id.clone());
-        }
+    fn discover_root(&self) -> Result<RootCandidates> {
         let query = format!("name='{ROOT}' and mimeType='{FOLDER}' and trashed=false");
-        let mut marked = None;
-        let mut unmarked = None;
-        let mut ambiguous = false;
-        self.files(&query, |file| {
-            ensure!(file.name == ROOT, "unexpected Drive folder");
-            match file.app_properties.get("powlshawRoot").map(String::as_str) {
-                Some("v3") => {
-                    ensure!(marked.is_none(), "multiple PowlShaw v3 folders");
-                    marked = Some(file.id);
+        let search = || {
+            self.files(&query, |roots: &mut RootCandidates, file| {
+                ensure!(
+                    file.name == ROOT
+                        && file.mime_type.as_deref().is_none_or(|m| m == FOLDER)
+                        && file.trashed != Some(true),
+                    "unexpected Drive folder"
+                );
+                check_id(&file.id)?;
+                let candidate = match file.app_properties.get("powlshawRoot").map(String::as_str) {
+                    Some("v3") => &mut roots.marked,
+                    None => &mut roots.unmarked,
+                    Some(_) => return Ok(()), // Another vault version.
+                };
+                ensure!(
+                    candidate.as_ref().is_none_or(|id| *id == file.id),
+                    "root_ambiguous"
+                );
+                *candidate = Some(file.id);
+                Ok(())
+            })
+        };
+        let roots = match search() {
+            Err(e) if stale(&e) => search()?,
+            result => result?,
+        };
+        Ok(roots)
+    }
+
+    fn initialize_root(&self) -> Result<String> {
+        let create = || -> Result<DriveFile> {
+            self.json(
+                self.client
+                    .post(format!("{}/files", self.api))
+                    .query(&[("fields", ROOT_FIELDS)])
+                    .json(&json!({
+                        "name": ROOT, "mimeType": FOLDER, "appProperties": {"powlshawRoot": "v3"}
+                    })),
+                false,
+            )
+        };
+        let folder = match create() {
+            Err(error)
+                if error
+                    .downcast_ref::<DriveHttpError>()
+                    .is_some_and(|e| matches!(e.status, 429 | 503)) =>
+            {
+                let Some(delay) = reconciliation_delay(&error) else {
+                    return Err(error);
+                };
+                super::sleep_cancellable(delay, super::current_active_control().as_ref())?;
+                // Creation may have committed despite the error response.
+                // Recheck all pages before considering a second POST.
+                let roots = self.discover_root()?;
+                if let Some(id) = roots.marked.or(roots.unmarked) {
+                    return Ok(id);
                 }
-                None => ambiguous |= unmarked.replace(file.id).is_some(),
-                Some(_) => {} // A different vault version owns this folder.
+                create()?
             }
-            Ok(())
-        })?;
+            result => result?,
+        };
         ensure!(
-            marked.is_some() || !ambiguous,
-            "multiple unmarked PowlShaw folders"
+            folder.name == ROOT
+                && folder.trashed != Some(true)
+                && folder.mime_type.as_deref().is_none_or(|m| m == FOLDER)
+                && folder
+                    .app_properties
+                    .get("powlshawRoot")
+                    .is_none_or(|v| v == "v3"),
+            "unexpected Drive folder"
         );
-        let id = match marked.or(unmarked) {
+        Ok(folder.id)
+    }
+
+    pub fn ensure_root_folder(&self) -> Result<String> {
+        if let DriveRoot::Confirmed(id) = &*self.root.read().map_err(poisoned)? {
+            return Ok(id.clone());
+        }
+        self.resolve_root(None)
+    }
+
+    fn resolve_root(&self, stale_parent: Option<&str>) -> Result<String> {
+        // Serialize discovery and creation. A concurrent recovery may already
+        // have replaced the parent while this request was in flight.
+        let mut root = self.root.write().map_err(poisoned)?;
+        if let DriveRoot::Confirmed(id) = &*root {
+            if stale_parent != Some(id.as_str()) {
+                return Ok(id.clone());
+            }
+            *root = DriveRoot::Cached(id.clone());
+            self.ids.write().map_err(poisoned)?.clear();
+        }
+        // A valid ID alone cannot rule out competing roots. Check uniqueness
+        // before accepting a persisted hint, including legacy unmarked roots.
+        let previous = match &*root {
+            DriveRoot::Cached(id) => Some((id.as_str(), self.verify_root(id)?)),
+            _ => None,
+        };
+        let candidates = self.discover_root()?;
+        if let Some((old, identity)) = previous {
+            if candidates.marked.as_deref() == Some(old) {
+                ensure!(
+                    identity == RootIdentity::Marked,
+                    "invalid cached Drive root"
+                );
+            } else if candidates.unmarked.as_deref() == Some(old) {
+                ensure!(
+                    identity == RootIdentity::Legacy,
+                    "invalid cached Drive root"
+                );
+            } else if identity == RootIdentity::Marked {
+                anyhow::bail!("root_ambiguous");
+            }
+        }
+        let id = match candidates.marked.or(candidates.unmarked) {
             Some(id) => id,
             None => {
-                let folder: DriveFile = self.json(
-                    self.client.post(format!("{}/files", self.api))
-                        .query(&[("fields", "id,name")])
-                        .json(&json!({
-                            "name": ROOT, "mimeType": FOLDER, "appProperties": {"powlshawRoot": "v3"}
-                        })),
-                    false,
-                )?;
-                ensure!(folder.name == ROOT, "unexpected Drive folder");
-                folder.id
+                // Never turn a lost vault or a failed listing into an empty one.
+                ensure!(matches!(*root, DriveRoot::Unknown), "root_missing");
+                self.initialize_root()?
             }
         };
         check_id(&id)?;
-        *cached = Some(id.clone());
+        *root = DriveRoot::Confirmed(id.clone());
         Ok(id)
     }
 
@@ -414,49 +792,90 @@ impl GoogleDriveRemote {
         let about: About = self.json(
             self.client
                 .get(format!("{}/about", self.api))
-                .query(&[("fields", "user(emailAddress,displayName)")]),
+                .query(&[("fields", "user(emailAddress,displayName)")])
+                .timeout(super::probe_timeout()),
             true,
         )?;
-        self.ensure_root_folder()?;
         Ok(about.user)
     }
 
-    fn download(&self, id: &str) -> Result<Response> {
+    fn media(&self, id: &str, key: &str) -> Result<Vec<u8>> {
         let request = self
             .client
             .get(format!("{}/files/{id}", self.api))
             .query(&[("alt", "media")])
             .timeout(chunk_timeout());
         let response = self.send(request, true)?;
-        // A range was never requested. A partial or bodyless success cannot
-        // establish equality for immutable objects, including empty ones.
         ensure!(
-            !response.status().is_success() || response.status() == StatusCode::OK,
+            response.status() == StatusCode::OK,
             "unexpected Drive media HTTP {}",
             response.status()
         );
-        Ok(response)
+        read_cloud_response(response, object_limit(key))
     }
 
-    fn media(&self, id: &str, key: &str) -> Result<Vec<u8>> {
-        read_cloud_response(self.download(id)?, object_limit(key))
-    }
-
-    // Drive permits duplicate names, e.g. simultaneous creates on two devices.
-    // Only collapse equivalent copies, never let listing order hide a conflict.
-    fn record(&self, ids: &mut HashMap<String, String>, file: DriveFile) -> Result<()> {
-        check_id(&file.id)?;
-        if let Some(old) = ids.get(&file.name) {
-            if *old != file.id {
+    fn objects(&self, key: &str, exact: bool) -> Result<(String, ObjectIds)> {
+        let search = |root: &str| {
+            let parent = literal(root);
+            let mut query = format!("{parent} in parents and trashed=false");
+            if exact {
+                query = format!(
+                    "{parent} in parents and name={} and trashed=false",
+                    literal(key)
+                );
+            } else if ["vault/journals/", "vault/books/", "vault/book-deletions/"]
+                .iter()
+                .any(|prefix| key.starts_with(*prefix))
+            {
+                query.push_str(&format!(" and name contains {}", literal(key)));
+            }
+            self.files(&query, |ids: &mut ObjectIds, file| {
+                if exact {
+                    ensure!(file.name == key, "cloud conflict");
+                } else if !file.name.starts_with(key) || !valid_key(&file.name) {
+                    return Ok(());
+                }
                 ensure!(
-                    self.media(old, &file.name)? == self.media(&file.id, &file.name)?,
+                    file.matches_key() && file.trashed != Some(true),
                     "cloud conflict"
                 );
+                check_id(&file.id)?;
+                ids.entry(file.name).or_default().push(file.id);
+                Ok(())
+            })
+        };
+        let mut root = self.ensure_root_folder()?;
+        let ids = match search(&root) {
+            Err(e) if stale(&e) => {
+                root = self.resolve_root(Some(&root))?;
+                search(&root)?
             }
-        } else {
-            ids.insert(file.name, file.id);
+            result => result?,
+        };
+        Ok((root, ids))
+    }
+
+    // A missing media ID may have been replaced between the search and GET.
+    // Only a complete exact-name search may establish absence.
+    fn identical_media(&self, key: &str, ids: &[String]) -> Result<Vec<u8>> {
+        let (first, others) = ids.split_first().context("missing Drive object")?;
+        let bytes = self.media(first, key)?;
+        for id in others {
+            ensure!(
+                *id == *first || self.media(id, key)? == bytes,
+                "cloud conflict"
+            );
         }
-        Ok(())
+        Ok(bytes)
+    }
+
+    fn check_parent(&self, parent: &str) -> Result<std::sync::RwLockReadGuard<'_, DriveRoot>> {
+        let root = self.root.read().map_err(poisoned)?;
+        ensure!(
+            matches!(&*root, DriveRoot::Confirmed(id) if id == parent),
+            "Drive root changed"
+        );
+        Ok(root)
     }
 
     fn mutation_lock(&self, key: &str) -> &Mutex<()> {
@@ -491,24 +910,45 @@ impl GoogleDriveRemote {
         Ok(())
     }
 
-    fn find_by_name(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let parent = literal(&self.ensure_root_folder()?);
-        let query = format!(
-            "{parent} in parents and name={} and trashed=false",
-            literal(key)
-        );
-        let mut ids = HashMap::new();
-        self.files(&query, |file| {
-            ensure!(file.name == key && file.matches_key(), "cloud conflict");
-            self.record(&mut ids, file)
-        })?;
-        let Some(id) = ids.remove(key) else {
-            self.ids.write().map_err(poisoned)?.remove(key);
-            return Ok(None);
-        };
-        let bytes = self.media(&id, key)?;
-        self.remember(key, id)?;
-        Ok(Some(bytes))
+    fn find_by_name(&self, key: &str) -> Result<(String, Option<Vec<u8>>)> {
+        let mut retried = false;
+        loop {
+            let (parent, mut objects) = self.objects(key, true)?;
+            let Some(ids) = objects.remove(key) else {
+                let _root = self.check_parent(&parent)?;
+                self.ids.write().map_err(poisoned)?.remove(key);
+                return Ok((parent, None));
+            };
+            match self.identical_media(key, &ids) {
+                Err(e) if stale(&e) && !retried => retried = true,
+                result => {
+                    let bytes = result?;
+                    let _root = self.check_parent(&parent)?;
+                    self.remember(key, ids[0].clone())?;
+                    return Ok((parent, Some(bytes)));
+                }
+            }
+        }
+    }
+
+    fn upload_once(&self, parent: &str, key: &str, body: &[u8]) -> Result<String> {
+        let (content_type, bytes) = multipart(parent, key, body);
+        let request = self
+            .client
+            .post(format!("{}/files", self.upload))
+            .query(&[("uploadType", "multipart"), ("fields", "id,name")])
+            .header(CONTENT_TYPE, content_type)
+            .body(bytes)
+            .timeout(chunk_timeout());
+        let response = self.send(request, false)?;
+        // A successful status with a lost or malformed receipt is ambiguous too.
+        let receipt = read_cloud_response(response, MAX_JSON)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<DriveFile>(&data).ok())
+            .filter(|file| file.name == key && check_id(&file.id).is_ok());
+        receipt
+            .map(|file| file.id)
+            .ok_or_else(|| AmbiguousUpload.into())
     }
 }
 
@@ -525,54 +965,70 @@ impl Cloud for GoogleDriveRemote {
     fn delete(&self, key: &str) -> Result<()> {
         ensure!(valid_key(key), "invalid Drive key");
         let _guard = self.mutation_lock(key).lock().map_err(poisoned)?;
-        let parent = literal(&self.ensure_root_folder()?);
-        let query = format!(
-            "{parent} in parents and name={} and trashed=false",
-            literal(key)
-        );
-        // Finish pagination before deleting any duplicates.
-        let mut ids = Vec::new();
-        self.files(&query, |file| {
-            ensure!(file.name == key && file.matches_key(), "cloud conflict");
-            check_id(&file.id)?;
-            ids.push(file.id);
-            Ok(())
-        })?;
-        self.ids.write().map_err(poisoned)?.remove(key);
-        for id in ids {
-            let response =
-                self.send(self.client.delete(format!("{}/files/{id}", self.api)), true)?;
-            ensure!(
-                response.status().is_success() || response.status() == StatusCode::NOT_FOUND,
-                "Drive delete failed: {}",
-                response.status()
-            );
+        let mut retried = false;
+        loop {
+            let (parent, mut objects) = self.objects(key, true)?;
+            self.ids.write().map_err(poisoned)?.remove(key);
+            let Some(ids) = objects.remove(key) else {
+                return Ok(());
+            };
+            // Finish pagination and compare *all* copies before the first DELETE.
+            let remove = || -> Result<()> {
+                if ids.len() > 1 {
+                    self.identical_media(key, &ids)?;
+                }
+                let _root = self.check_parent(&parent)?;
+                for id in &ids {
+                    let request = self.client.delete(format!("{}/files/{id}", self.api));
+                    match self.send(request, true) {
+                        Err(e)
+                            if e.downcast_ref::<DriveHttpError>()
+                                .is_some_and(|e| e.status == 404) => {}
+                        result => {
+                            result?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            match remove() {
+                Err(e) if stale(&e) && !retried => retried = true,
+                result => return result,
+            }
         }
-        Ok(())
     }
+
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
         ensure!(valid_path(prefix), "invalid Drive prefix");
-        let parent = literal(&self.ensure_root_folder()?);
-        let mut ids = HashMap::new();
-        // Drive's name contains operator matches prefixes. Older objects have
-        // only the path as their name, without a MIME type or psKey property.
-        let mut query = format!("{parent} in parents and trashed=false");
-        if prefix.starts_with("vault/journals/")
-            || prefix.starts_with("vault/books/")
-            || prefix.starts_with("vault/book-deletions/")
-        {
-            query.push_str(&format!(" and name contains {}", literal(prefix)));
-        }
-        self.files(&query, |file| {
-            if file.name.starts_with(prefix) && valid_key(&file.name) {
-                ensure!(file.matches_key(), "cloud conflict");
-                self.record(&mut ids, file)?;
+        let (parent, objects) = self.objects(prefix, false)?;
+        let mut ids = HashMap::with_capacity(objects.len());
+        for (key, copies) in objects {
+            if copies.len() > 1 {
+                match self.identical_media(&key, &copies) {
+                    Err(e) if stale(&e) => {
+                        let (root, mut live) = self.objects(&key, true)?;
+                        ensure!(root == parent, "Drive root changed");
+                        let Some(current) = live.remove(&key) else {
+                            continue;
+                        };
+                        self.identical_media(&key, &current)?;
+                        ids.insert(key, current[0].clone());
+                        continue;
+                    }
+                    result => {
+                        result?;
+                    }
+                }
             }
-            Ok(())
-        })?;
+            ids.insert(key, copies[0].clone());
+        }
         let mut keys: Vec<_> = ids.keys().cloned().collect();
-        keys.sort_unstable();
-        // Publish only a complete listing. A cycle or failed page cannot poison the cache.
+        if prefix.starts_with("vault/journals/") {
+            keys.sort_unstable_by(|a, b| journal_order(a).cmp(&journal_order(b)));
+        } else {
+            keys.sort_unstable();
+        }
+        let _root = self.check_parent(&parent)?;
         self.cache_listing(prefix, ids)?;
         Ok(keys)
     }
@@ -581,14 +1037,15 @@ impl Cloud for GoogleDriveRemote {
         ensure!(valid_key(key), "invalid Drive key");
         let cached = self.ids.read().map_err(poisoned)?.get(key).cloned();
         if let Some(id) = cached {
-            let response = self.download(&id)?;
-            if response.status() != StatusCode::NOT_FOUND {
-                return read_cloud_response(response, object_limit(key));
+            match self.media(&id, key) {
+                Err(e) if stale(&e) => {
+                    self.ids.write().map_err(poisoned)?.remove(key);
+                }
+                result => return result,
             }
-            // Another client may have restored the same name under a new id.
-            self.ids.write().map_err(poisoned)?.remove(key);
         }
         self.find_by_name(key)?
+            .1
             .ok_or_else(|| CloudObjectMissing.into())
     }
 
@@ -596,25 +1053,44 @@ impl Cloud for GoogleDriveRemote {
         ensure!(valid_key(key), "invalid Drive key");
         ensure!(body.len() <= object_limit(key), "Drive segment too large");
         let _guard = self.mutation_lock(key).lock().map_err(poisoned)?;
-        // A cached id can still serve bytes after a move, rename or trash.
-        // Verify the live parent and name before acknowledging a write.
-        if let Some(existing) = self.find_by_name(key)? {
-            ensure!(existing == body, "cloud conflict");
+        let (mut parent, existing) = self.find_by_name(key)?;
+        if let Some(bytes) = existing {
+            ensure!(bytes == body, "cloud conflict");
             return Ok(());
         }
-        let (content_type, bytes) = multipart(&self.ensure_root_folder()?, key, body);
-        let file: DriveFile = self.json(
-            self.client
-                .post(format!("{}/files", self.upload))
-                .query(&[("uploadType", "multipart"), ("fields", "id,name")])
-                .header(CONTENT_TYPE, content_type)
-                .body(bytes)
-                .timeout(chunk_timeout()),
-            false,
-        )?;
-        ensure!(file.name == key, "unexpected Drive upload name");
-        check_id(&file.id)?;
-        self.remember(key, file.id)
+        let mut retried = false;
+        loop {
+            let upload = {
+                let _root = self.check_parent(&parent)?;
+                self.upload_once(&parent, key, body)
+            };
+            let error = match upload {
+                Ok(id) => {
+                    let _root = self.check_parent(&parent)?;
+                    return self.remember(key, id);
+                }
+                Err(error) => error,
+            };
+            let Some(delay) = reconciliation_delay(&error) else {
+                return Err(error);
+            };
+            super::sleep_cancellable(delay, super::current_active_control().as_ref())?;
+            if stale(&error) {
+                self.resolve_root(Some(&parent))?;
+            }
+            // Even after the last attempt, a lost reply may mean a committed
+            // write. Never issue another create without a complete live search.
+            let (root, existing) = self.find_by_name(key)?;
+            if let Some(bytes) = existing {
+                ensure!(bytes == body, "cloud conflict");
+                return Ok(());
+            }
+            if retried {
+                return Err(error);
+            }
+            parent = root;
+            retried = true;
+        }
     }
 }
 

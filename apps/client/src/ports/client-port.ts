@@ -55,6 +55,18 @@ import type {
   BookTypographyOverride,
   BookTypographyPatch,
   ByosActiveSyncState,
+  ByosAttemptsResult,
+  ByosSyncAttempt,
+  ByosTranslationKeySyncInput,
+  ByosExtensionBundle,
+  ByosExtensionPolicy,
+  OpenTranslationKeyInput,
+  PortableDictionaryCatalog,
+  PortableFontPreferences,
+  PortableTranslationProfiles,
+  RewrapTranslationKeyInput,
+  SealTranslationKeyInput,
+  TranslationKeyEnvelope,
   ByosApiProxyMode,
   ByosDiagnosis,
   ByosLocalProxyDetectionResult,
@@ -195,7 +207,7 @@ function errorNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function authErrorRecord(value: unknown): Record<string, unknown> {
+function errorRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
@@ -216,8 +228,8 @@ function transportErrorCode(detail: string): string | undefined {
 }
 
 function normalizeAuthError(error: unknown, command: string): Error {
-  const outer = authErrorRecord(error);
-  const nested = authErrorRecord(outer.error);
+  const outer = errorRecord(error);
+  const nested = errorRecord(outer.error);
   const message = [nested.message, outer.message, error].find((v) => typeof v === "string");
   const explicit = nested.code ?? outer.code;
   const raw = (typeof explicit === "string" ? explicit : (message ?? "")).trim();
@@ -253,12 +265,105 @@ function normalizeAuthError(error: unknown, command: string): Error {
   });
 }
 
+function normalizeByosError(error: unknown): Error {
+  if (error instanceof Error) return error;
+  const outer = errorRecord(error);
+  const nested = errorRecord(outer.error);
+  const failure = outer.failure ?? nested.failure;
+  const detail = errorRecord(failure);
+  const code = outer.code ?? nested.code ?? detail.code;
+  const status = outer.status ?? nested.status ?? detail.status;
+  const message = [outer.message, nested.message, detail.message, error, code].find(
+    (value): value is string => typeof value === "string",
+  );
+  // Copy only public error fields. Never stringify the rejection or attach invoke arguments.
+  return Object.assign(new Error(message ?? "byos_failed"), {
+    ...(code !== undefined && { code }),
+    ...(status !== undefined && { status }),
+    ...(failure !== undefined && { failure }),
+  });
+}
+
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
   try {
     return await invoke<T>(cmd, args);
   } catch (error) {
     if (cmd.startsWith("auth_") || cmd === "profile_update") throw normalizeAuthError(error, cmd);
+    if (cmd.startsWith("byos_") || cmd.endsWith("_catalog") || cmd.endsWith("_portable")) {
+      throw normalizeByosError(error);
+    }
+    throw error;
+  }
+}
+
+function attemptTime(value: unknown): string | null {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
+    return Number.isFinite(Date.parse(value)) ? value : null;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  return new Date(value).toJSON();
+}
+
+// Match the native attempt log's tag format. Never forward diagnostic text or raw rows.
+function attemptTag(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value) ? value : undefined;
+}
+
+function normalizeByosAttempts(value: unknown): ByosAttemptsResult {
+  const rows = Array.isArray(value) ? value : errorRecord(value).entries;
+  if (!Array.isArray(rows)) throw new Error("invalid_byos_attempts");
+
+  const entries: ByosSyncAttempt[] = [];
+  for (const item of rows) {
+    const row = errorRecord(item);
+    const id = attemptTag(row.attemptId ?? row.id);
+    const trigger = attemptTag(row.triggerKind ?? row.trigger);
+    const outcome = attemptTag(row.outcome);
+    const startedAt = attemptTime(row.startedAt);
+    if (!id || !trigger || !outcome || !startedAt) continue;
+
+    const prior = errorRecord(row.failure);
+    const code = attemptTag(row.errorCode ?? prior.code);
+    const status = errorNumber(row.httpStatus ?? prior.status);
+    const retryable = row.retryable ?? prior.retryable;
+    const failure =
+      code || outcome === "failed" || outcome === "error" || outcome === "interrupted"
+        ? {
+            code: code ?? "byos_failed",
+            stage: attemptTag(row.phase ?? prior.stage) ?? "unknown",
+            ...(status !== undefined && status >= 100 && status <= 599 && { status }),
+            ...(typeof retryable === "boolean" && { retryable }),
+          }
+        : null;
+
+    entries.push({
+      id,
+      trigger,
+      outcome,
+      startedAt,
+      finishedAt: attemptTime(row.finishedAt),
+      failure,
+    });
+  }
+  return { entries };
+}
+
+// Older native builds may lack a read command. Never mask a sync or storage failure.
+async function optionalNativeRead<T, F>(read: Promise<T>, fallback: F): Promise<T | F> {
+  try {
+    return await read;
+  } catch (error) {
+    const { code, message, failure, status } = errorRecord(error);
+    const detail = code ?? message ?? error;
+    if (
+      !failure &&
+      status == null &&
+      typeof detail === "string" &&
+      /^(?:unknown[_ ]command\b|command[_ ]not[_ ]found\b|command \S+ not found$)/i.test(detail)
+    ) {
+      return fallback;
+    }
     throw error;
   }
 }
@@ -285,13 +390,18 @@ export function readerWindowBindings() {
     current?.abort();
   }
   function bind(book: string, view: ReaderChapterWindow): ReaderChapterWindow {
-    if (!view.windowId || !view.chapters?.length) return view;
-    const key = JSON.stringify([book, view.windowId]);
+    const windowId = view.windowId;
+    if (!windowId || !view.chapters?.length) return view;
+    const key = JSON.stringify([book, windowId]);
     const controller = new AbortController();
     live.set(key, controller);
     return {
       ...view,
-      chapters: view.chapters.map((ch) => ({ ...ch, windowInvalidated: controller.signal })),
+      chapters: view.chapters.map((ch) => ({
+        ...ch,
+        windowId,
+        windowInvalidated: controller.signal,
+      })),
     };
   }
   return { bind, release };
@@ -621,6 +731,25 @@ export interface ClientPort {
     readonly audit: ByosCloudAudit;
   }>;
   listByosHistory?(): Promise<ByosHistoryResult>;
+  listByosAttempts?(): Promise<ByosAttemptsResult>;
+  getByosExtensionPolicy?(): Promise<ByosExtensionPolicy | null>;
+  updateByosExtensionPolicy?(
+    policy: Partial<ByosExtensionPolicy>,
+  ): Promise<ByosStatus>;
+  setByosTranslationKeySync?(
+    input: ByosTranslationKeySyncInput,
+  ): Promise<ByosStatus>;
+  exportByosExtensions?(policy: ByosExtensionPolicy): Promise<ByosExtensionBundle | null>;
+  applyByosExtensions?(bundle: ByosExtensionBundle): Promise<void>;
+  sealTranslationKey?(input: SealTranslationKeyInput): Promise<TranslationKeyEnvelope>;
+  openTranslationKey?(input: OpenTranslationKeyInput): Promise<void>;
+  rewrapTranslationKey?(input: RewrapTranslationKeyInput): Promise<TranslationKeyEnvelope>;
+  exportPortableTranslationProfiles?(): Promise<PortableTranslationProfiles | null>;
+  applyPortableTranslationProfiles?(profiles: PortableTranslationProfiles): Promise<void>;
+  exportPortableDictionaries?(): Promise<PortableDictionaryCatalog | null>;
+  applyPortableDictionaries?(catalog: PortableDictionaryCatalog): Promise<void>;
+  exportPortableFontPreferences?(): Promise<PortableFontPreferences | null>;
+  applyPortableFontPreferences?(bundle: PortableFontPreferences): Promise<void>;
   resolveAllByosConflicts?(
     resolution: "keep_both" | "keep_local" | "keep_remote",
   ): Promise<ByosStatus>;
@@ -741,7 +870,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.9.0";
+const CURRENT_APP_VERSION = "3.9.1";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -2951,6 +3080,8 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     async listByosHistory() {
       return { entries: [], lastAudit: null };
     },
+    listByosAttempts: async () => ({ entries: [] }),
+    getByosExtensionPolicy: async () => null,
     resolveAllByosConflicts: previewByosStatus,
     onByosSyncProgress: () => () => undefined,
     async testByosConnection() {
@@ -3604,7 +3735,7 @@ function createTauriClientAdapter(): ClientPort {
       try {
         return await readCustomFonts(hints);
       } catch (error) {
-        const detail = authErrorRecord(error);
+        const detail = errorRecord(error);
         const code = detail.code ?? detail.message ?? error;
         if (hints === undefined || code !== "invalid_input") throw error;
         return readCustomFonts();
@@ -4123,12 +4254,10 @@ function createTauriClientAdapter(): ClientPort {
     getByosStatus: () => tauriInvoke("byos_get_status"),
     getByosSyncState: () =>
       shareRead(["getByosSyncState"], () =>
-        tauriInvoke<ByosActiveSyncState | null>("byos_get_sync_state")
-          .catch((error) => {
-            if (/unknown.command|not found/i.test(String(error))) return null;
-            throw error;
-          })
-          .then(normalizeByosSyncState),
+        optionalNativeRead(
+          tauriInvoke<ByosActiveSyncState | null>("byos_get_sync_state"),
+          null,
+        ).then(normalizeByosSyncState),
       ),
     getByosNetworkPrefs: () =>
       tauriInvoke<ByosNetworkPrefs | null>("byos_get_network_prefs").then(
@@ -4183,6 +4312,77 @@ function createTauriClientAdapter(): ClientPort {
     auditByosCloud: () => tauriInvoke("byos_audit_cloud"),
     pruneByosOrphans: () => tauriInvoke("byos_prune_orphans"),
     listByosHistory: () => tauriInvoke("byos_list_history"),
+    listByosAttempts: () =>
+      optionalNativeRead(tauriInvoke<unknown>("byos_list_attempts"), []).then(
+        normalizeByosAttempts,
+      ),
+    getByosExtensionPolicy: () =>
+      optionalNativeRead(tauriInvoke<ByosExtensionPolicy>("byos_get_extension_policy"), null),
+    // The unlock status belongs to this device and is never a sync preference.
+    updateByosExtensionPolicy: ({ translationKeysUnlocked: _unlocked, ...policy }) =>
+      tauriInvoke<ByosStatus>("byos_update_extension_policy", { policy }),
+    setByosTranslationKeySync: (input) =>
+      tauriInvoke<ByosStatus>("byos_set_translation_key_sync", {
+        enabled: input.enabled,
+        ...(input.enabled ? { passphrase: input.passphrase } : {}),
+      }).catch(() => {
+        // A native rejection can echo the supplied passphrase. Never retry this write.
+        throw new Error("byos_translation_key_sync_failed");
+      }),
+    exportByosExtensions: ({ translationKeysUnlocked: _unlocked, ...policy }) =>
+      optionalNativeRead(tauriInvoke<ByosExtensionBundle>("byos_export_extensions", { policy }), null),
+    applyByosExtensions: mutation((bundle) => tauriInvoke<void>("byos_apply_extensions", { bundle })),
+    sealTranslationKey: ({ passphrase, profileId, apiKey, vaultId, endpointOrigin }) =>
+      tauriInvoke<TranslationKeyEnvelope>("byos_seal_translation_key", {
+        passphrase,
+        profileId,
+        apiKey,
+        vaultId,
+        endpointOrigin,
+      }),
+    async openTranslationKey({ passphrase, envelope, vaultId, profileId, endpointOrigin }) {
+      await tauriInvoke<void>("byos_open_translation_key", {
+        passphrase,
+        envelope,
+        vaultId,
+        profileId,
+        endpointOrigin,
+      });
+    },
+    rewrapTranslationKey: ({
+      oldPassphrase,
+      newPassphrase,
+      envelope,
+      vaultId,
+      profileId,
+      endpointOrigin,
+    }) =>
+      tauriInvoke<TranslationKeyEnvelope>("byos_rewrap_translation_key", {
+        oldPassphrase,
+        newPassphrase,
+        envelope,
+        vaultId,
+        profileId,
+        endpointOrigin,
+      }),
+    exportPortableTranslationProfiles: () =>
+      optionalNativeRead(
+        tauriInvoke<PortableTranslationProfiles>("translation_export_portable"),
+        null,
+      ),
+    applyPortableTranslationProfiles: mutation((profiles) =>
+      tauriInvoke<void>("translation_apply_portable", { profiles }),
+    ),
+    exportPortableDictionaries: () =>
+      optionalNativeRead(tauriInvoke<PortableDictionaryCatalog>("dictionary_export_catalog"), null),
+    applyPortableDictionaries: mutation((catalog) =>
+      tauriInvoke<void>("dictionary_apply_catalog", { catalog }),
+    ),
+    exportPortableFontPreferences: () =>
+      optionalNativeRead(tauriInvoke<PortableFontPreferences>("font_export_portable"), null),
+    applyPortableFontPreferences: mutation((bundle) =>
+      tauriInvoke<void>("font_apply_portable", { bundle }),
+    ),
     resolveAllByosConflicts: (resolution) =>
       tauriInvoke("byos_resolve_all_conflicts", { resolution }),
     onByosSyncProgress: (listener) =>

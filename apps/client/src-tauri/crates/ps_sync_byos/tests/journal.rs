@@ -17,6 +17,11 @@ fn op(key: &str, note: &str) -> Operation {
     }
 }
 #[test]
+fn non_genesis_requires_a_predecessor() {
+    assert!(Segment::new("two", 1, 3, None, &[op("x", "skipped")]).is_err());
+}
+
+#[test]
 fn replay_and_archive() -> Result<()> {
     let db = Connection::open_in_memory()?;
     let journal = Journal::open(&db)?;
@@ -28,7 +33,8 @@ fn replay_and_archive() -> Result<()> {
     assert_eq!(serde_json::to_value(&conflict[0])?["remoteText"], "second");
     assert_eq!(journal.versions()?.len(), 2);
     assert!(journal.replay(&a.path, &b.bytes).is_err());
-    let gap = Segment::new("two", 1, 3, None, &[op("x", "skipped")])?;
+    let missing = Segment::new("two", 1, 2, Some(&b.digest()), &[op("y", "missing")])?;
+    let gap = Segment::new("two", 1, 3, Some(&missing.digest()), &[op("x", "skipped")])?;
     assert!(journal.replay(&gap.path, &gap.bytes).is_err());
     let t = tempfile::tempdir()?;
     let original = t.path().join("file");

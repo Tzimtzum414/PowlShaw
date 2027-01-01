@@ -20,7 +20,7 @@ pub fn presets() -> Value {
         {"id":"deepl-pro","protocol":"deepl","baseUrl":"https://api.deepl.com"}
     ])
 }
-fn concurrency() -> usize {
+pub(super) fn concurrency() -> usize {
     if cfg!(any(target_os = "ios", target_os = "android")) {
         2
     } else {
@@ -48,7 +48,44 @@ pub struct Profile {
     pub target_language: String,
     #[serde(default)]
     pub allow_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Value>,
 }
+
+pub(super) fn proxy_intent(profile: &Profile) -> Result<Option<ps_sync_byos::NetworkConfig>> {
+    use ps_sync_byos::extensions::translation::{PortableProxyPreference, RuntimeProxy};
+    use ps_sync_byos::{NetworkConfig, ProxyMode};
+    let Some(value) = &profile.proxy else {
+        return Ok(None);
+    };
+    let legacy;
+    let value = if value.is_string() {
+        legacy = PortableProxyPreference::from_runtime(value)?.runtime();
+        &legacy
+    } else {
+        value
+    };
+    let (proxy_mode, proxy_url, weak_network_mode) = match RuntimeProxy::parse(value)? {
+        RuntimeProxy::Inherit => return Ok(None),
+        RuntimeProxy::Direct(weak) => (ProxyMode::Direct, None, weak),
+        RuntimeProxy::System(weak) => (ProxyMode::System, None, weak),
+        RuntimeProxy::Custom(raw, weak) => {
+            let url =
+                ps_sync_byos::validate_proxy_url(&raw).map_err(|_| anyhow!("invalid_proxy"))?;
+            (ProxyMode::Custom, Some(url), weak)
+        }
+    };
+    Ok(Some(NetworkConfig {
+        proxy_mode,
+        proxy_url,
+        weak_network_mode,
+    }))
+}
+
+pub fn resolve_translation_network(profile: &Profile) -> Result<ps_sync_byos::NetworkConfig> {
+    Ok(proxy_intent(profile)?.unwrap_or_else(crate::sync::management::updater_config))
+}
+
 impl Profile {
     fn base(&self) -> Result<Url> {
         ensure!(
@@ -226,7 +263,7 @@ impl Http {
         Self::at(p, store, p.endpoint()?)
     }
     fn at(p: &Profile, store: &impl KeyStore, url: Url) -> Result<Self> {
-        Self::with_config(p, store, url, crate::sync::management::updater_config())
+        Self::with_config(p, store, url, resolve_translation_network(p)?)
     }
     pub(super) fn with_config(
         p: &Profile,
