@@ -52,18 +52,32 @@ export function chapterNavigation(
   destination: ReaderChapter | undefined,
 ) {
   const { channel, kind, target } = reference;
-  if (channel !== "navigation" || !target || !destination || destination.windowInvalidated?.aborted ||
-      (target.type !== "chapter" && target.type !== "text") || !target.chapterKey ||
-      target.chapterKey !== destination.key || target.chapterIndex !== destination.index) return false;
-  if (reference.hasHeimu || ("hasHeimu" in target && target.hasHeimu) ||
-      (target.type === "text" && destination.paragraphs.some(
-        (line) => line.index === target.paragraphIndex && line.hasHeimu,
-      ))) return false;
+  if (
+    channel !== "navigation" ||
+    !target ||
+    !destination ||
+    destination.windowInvalidated?.aborted ||
+    (target.type !== "chapter" && target.type !== "text") ||
+    !target.chapterKey ||
+    target.chapterKey !== destination.key ||
+    target.chapterIndex !== destination.index
+  )
+    return false;
+  if (
+    reference.hasHeimu ||
+    ("hasHeimu" in target && target.hasHeimu) ||
+    (target.type === "text" &&
+      destination.paragraphs.some((line) => line.index === target.paragraphIndex && line.hasHeimu))
+  )
+    return false;
   if (kind === "toc" || kind === "chapter_nav") return true;
-  return (kind === "nav" || kind === "internal_link") &&
-    (target.type === "chapter" || (destination.titleMetadata?.display === "existing_heading" &&
-      destination.titleMetadata.headingParagraphIndex === target.paragraphIndex &&
-      target.startUtf16 === 0));
+  return (
+    (kind === "nav" || kind === "internal_link") &&
+    (target.type === "chapter" ||
+      (destination.titleMetadata?.display === "existing_heading" &&
+        destination.titleMetadata.headingParagraphIndex === target.paragraphIndex &&
+        target.startUtf16 === 0))
+  );
 }
 
 // An image owns its callbacks only until its window is released or it unmounts.
@@ -101,44 +115,58 @@ export interface ReaderPreviewWindow {
 export interface ReaderPreviewScope {
   readonly bookId: string;
   readonly chapters: readonly ReaderChapter[];
-  readonly getPreviewWindow?: ((chapter: ReaderChapter) => ReaderPreviewWindow | undefined) | undefined;
+  readonly getPreviewWindow?:
+    ((chapter: ReaderChapter) => ReaderPreviewWindow | undefined) | undefined;
 }
 
 export function previewChapter(chapters: readonly ReaderChapter[], target: ReaderInternalTarget) {
   if (target.type === "auxiliary" || !target.chapterKey) return;
-  return chapters.find((item) =>
-    item.key === target.chapterKey && item.index === target.chapterIndex &&
-    !item.deferred && !item.windowInvalidated?.aborted
+  return chapters.find(
+    (item) =>
+      item.key === target.chapterKey &&
+      item.index === target.chapterIndex &&
+      !item.deferred &&
+      !item.windowInvalidated?.aborted,
   );
 }
 
 function mountedImage(chapter: ReaderChapter, target: ImageTarget) {
   if (!Number.isSafeInteger(target.occurrence) || target.occurrence < 0) return;
-  let match: {
-    paragraph: ReaderParagraph;
-    url: string;
-    alt: string | undefined;
-    ordinal: unknown;
-    fixed: boolean;
-  } | undefined;
+  let match:
+    | {
+        paragraph: ReaderParagraph;
+        url: string;
+        alt: string | undefined;
+        ordinal: unknown;
+        fixed: boolean;
+      }
+    | undefined;
   for (const paragraph of chapter.paragraphs) {
     for (const slot of paragraph.inlineImages ?? []) {
       if (slot?.occurrence !== target.occurrence) continue;
       if (match || (target.offsetUtf16 != null && slot.offsetUtf16 !== target.offsetUtf16)) return;
       if ("paragraph" in slot && slot.paragraph !== paragraph.index) return;
       match = {
-        paragraph, url: slot.url, alt: slot.alt,
+        paragraph,
+        url: slot.url,
+        alt: slot.alt,
         ordinal: "ordinal" in slot ? slot.ordinal : undefined,
         fixed: false,
       };
     }
     const meta = "imageMetadata" in paragraph ? paragraph.imageMetadata : undefined;
     if (!record(meta) || meta.occurrence !== target.occurrence) continue;
-    if (match || !paragraph.imageUrl || (meta.paragraph != null && meta.paragraph !== paragraph.index))
+    if (
+      match ||
+      !paragraph.imageUrl ||
+      (meta.paragraph != null && meta.paragraph !== paragraph.index)
+    )
       return;
     if ("imageOccurrence" in paragraph && paragraph.imageOccurrence !== target.occurrence) return;
     match = {
-      paragraph, url: paragraph.imageUrl, alt: trimmed(meta.alt) || paragraph.imageAlt,
+      paragraph,
+      url: paragraph.imageUrl,
+      alt: trimmed(meta.alt) || paragraph.imageAlt,
       ordinal: meta.ordinal,
       fixed: paragraph.imageKind === "fixed-page" || meta.kind === "fixed-page",
     };
@@ -154,9 +182,10 @@ export function previewTargetHidden(
   if (!target || (target.type !== "image" && target.type !== "text")) return false;
   const chapter = previewChapter(chapters, target);
   if (!chapter) return false;
-  const paragraph = target.type === "image"
-    ? mountedImage(chapter, target)?.paragraph
-    : chapter.paragraphs.find((line) => line.index === target.paragraphIndex);
+  const paragraph =
+    target.type === "image"
+      ? mountedImage(chapter, target)?.paragraph
+      : chapter.paragraphs.find((line) => line.index === target.paragraphIndex);
   return !!paragraph?.hasHeimu;
 }
 
@@ -169,49 +198,85 @@ function chapterImageResource(
   ordinal: unknown,
   fixed: boolean,
 ) {
-  if (chapter.deferred || !chapter.windowId || !chapter.windowInvalidated ||
-      chapter.windowInvalidated.aborted || !Number.isSafeInteger(chapter.index) || chapter.index < 0)
+  if (
+    chapter.deferred ||
+    !chapter.windowId ||
+    !chapter.windowInvalidated ||
+    chapter.windowInvalidated.aborted ||
+    !Number.isSafeInteger(chapter.index) ||
+    chapter.index < 0
+  )
     return false;
-  const native = /^(?:http:\/\/psreader\.localhost|psreader:\/\/localhost)\/v3\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/.exec(url);
+  const native =
+    /^(?:http:\/\/psreader\.localhost|psreader:\/\/localhost)\/v3\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/.exec(
+      url,
+    );
   if (!native || native[1] !== chapter.windowId) return false;
   const key = native[2]!;
   if (fixed && key === "item" + chapter.index) return true;
   const asset = /^image(0|[1-9]\d*)_(0|[1-9]\d*)$/.exec(key);
-  return !!asset && asset[1] === String(chapter.index) &&
-    (ordinal === undefined || (Number.isSafeInteger(ordinal) && asset[2] === String(ordinal)));
+  return (
+    !!asset &&
+    asset[1] === String(chapter.index) &&
+    (ordinal === undefined || (Number.isSafeInteger(ordinal) && asset[2] === String(ordinal)))
+  );
 }
 
 export function galleryBlockResource(chapter: ReaderChapter, paragraph: ReaderParagraph) {
   const url = paragraph.imageUrl;
-  if (!url || paragraph.hasHeimu || chapter.deferred || chapter.windowInvalidated?.aborted ||
-      (paragraph.imageKind !== "illustration" && paragraph.imageKind !== "fixed-page")) return false;
+  if (
+    !url ||
+    paragraph.hasHeimu ||
+    chapter.deferred ||
+    chapter.windowInvalidated?.aborted ||
+    (paragraph.imageKind !== "illustration" && paragraph.imageKind !== "fixed-page")
+  )
+    return false;
   const meta = "imageMetadata" in paragraph ? paragraph.imageMetadata : undefined;
   if (record(meta) && meta.paragraph != null && meta.paragraph !== paragraph.index) return false;
-  if (chapterImageResource(chapter, url, record(meta) ? meta.ordinal : undefined,
-    paragraph.imageKind === "fixed-page")) return true;
+  if (
+    chapterImageResource(
+      chapter,
+      url,
+      record(meta) ? meta.ordinal : undefined,
+      paragraph.imageKind === "fixed-page",
+    )
+  )
+    return true;
   return localGalleryResource(url);
 }
 
 export function localGalleryResource(url: string) {
   if (/^asset:\/\/localhost\/[A-Za-z0-9_/-]+(?:\.[A-Za-z0-9]+)?$/.test(url)) return true;
-  return typeof window !== "undefined" && window.location.origin !== "null" &&
-    url.startsWith("blob:" + window.location.origin + "/");
+  return (
+    typeof window !== "undefined" &&
+    window.location.origin !== "null" &&
+    url.startsWith("blob:" + window.location.origin + "/")
+  );
 }
 
-export function previewImage(
-  scope: ReaderPreviewScope,
-  target: ImageTarget,
-) {
+export function previewImage(scope: ReaderPreviewScope, target: ImageTarget) {
   const chapter = previewChapter(scope.chapters, target);
   if (!chapter || !scope.bookId) return;
   if ("bookId" in target && target.bookId !== scope.bookId) return;
   const slot = mountedImage(chapter, target);
-  if (!slot || typeof slot.url !== "string" ||
-      !chapterImageResource(chapter, slot.url, slot.ordinal, slot.fixed)) return;
+  if (
+    !slot ||
+    typeof slot.url !== "string" ||
+    !chapterImageResource(chapter, slot.url, slot.ordinal, slot.fixed)
+  )
+    return;
   const binding = scope.getPreviewWindow?.(chapter);
-  if (!binding || binding.bookId !== scope.bookId || binding.chapterKey !== chapter.key ||
-      binding.chapterIndex !== chapter.index || !binding.signal || binding.signal.aborted ||
-      binding.signal !== chapter.windowInvalidated) return;
+  if (
+    !binding ||
+    binding.bookId !== scope.bookId ||
+    binding.chapterKey !== chapter.key ||
+    binding.chapterIndex !== chapter.index ||
+    !binding.signal ||
+    binding.signal.aborted ||
+    binding.signal !== chapter.windowInvalidated
+  )
+    return;
   if (binding.windowId !== chapter.windowId) return;
   return { src: slot.url, alt: slot.alt || "插图", signal: binding.signal };
 }
@@ -305,7 +370,11 @@ export function readerIndexEntries(
       if (id) score = row.id === id ? 4 : 0;
       else if (row.paragraphIndex != null) score = row.paragraphIndex === paragraph?.index ? 3 : 0;
       else if (term) score = name === term.trim() ? 2 : 0;
-      else if (name && text?.startsWith(name) && /^(?:$|[\s,，、.。…·:：])/u.test(text.slice(name.length)))
+      else if (
+        name &&
+        text?.startsWith(name) &&
+        /^(?:$|[\s,，、.。…·:：])/u.test(text.slice(name.length))
+      )
         score = 1 + name.length / (name.length + 1);
       if (score && score >= best) {
         if (score > best) matches.length = 0;
@@ -340,11 +409,29 @@ export function readerIndexEntries(
  * 正文以 ReaderParagraph.text 为准，未能逐字对齐的块不套用原书样式。
  */
 export type InlineStyle =
-  | "em" | "i" | "cite" | "dfn" | "strong" | "small" | "abbr" | "small-caps"
-  | "sup" | "sub" | "code" | "strike";
+  | "em"
+  | "i"
+  | "cite"
+  | "dfn"
+  | "strong"
+  | "small"
+  | "abbr"
+  | "small-caps"
+  | "sup"
+  | "sub"
+  | "code"
+  | "strike";
 export type RichRole =
-  | "attribution" | "signature" | "byline" | "date" | "dialogue"
-  | "box" | "callout" | "aside" | "index_entry" | "footnote";
+  | "attribution"
+  | "signature"
+  | "byline"
+  | "date"
+  | "dialogue"
+  | "box"
+  | "callout"
+  | "aside"
+  | "index_entry"
+  | "footnote";
 export interface TextRange {
   readonly start: number;
   readonly end: number;
@@ -444,7 +531,10 @@ function readHints(node: MarkupNode, tag: string, from: number, to: number, flow
     .map((s) => s.replace(/^doc-/u, ""));
   const has = (...keys: string[]) => keys.some((key) => labels.includes(key));
   const style = attr("style");
-  if (has("small-caps", "smallcaps") || /(?:^|;)\s*font-variant(?:-caps)?\s*:\s*small-caps\b/iu.test(style))
+  if (
+    has("small-caps", "smallcaps") ||
+    /(?:^|;)\s*font-variant(?:-caps)?\s*:\s*small-caps\b/iu.test(style)
+  )
     flow.styles.push({ from, to, style: "small-caps" });
 
   // Inline element classes never promote surrounding prose to epigraphs,
@@ -452,19 +542,24 @@ function readHints(node: MarkupNode, tag: string, from: number, to: number, flow
   const blockHas = (...keys: string[]) => block && has(...keys);
   const role = markupRole(tag, blockHas);
   const epigraph = blockHas("epigraph", "epigraph-text");
-  const quoted = block && (epigraph || tag === "blockquote" || has("quote", "blockquote", "citation"));
+  const quoted =
+    block && (epigraph || tag === "blockquote" || has("quote", "blockquote", "citation"));
   const caption =
-    block && (tag === "figcaption" || has("caption", "img-caption", "duokan-image-des", "pic-note"));
+    block &&
+    (tag === "figcaption" || has("caption", "img-caption", "duokan-image-des", "pic-note"));
   const level = block && /^h[1-6]$/u.test(tag) ? Number(tag[1]) : 0;
   const initial =
-    block && (has("drop-cap", "dropcap", "drop-caps", "dropcaps") ||
+    block &&
+    (has("drop-cap", "dropcap", "drop-caps", "dropcaps") ||
       node.getAttribute?.("data-drop-cap") != null);
   if (!level && !role && !quoted && !caption && !initial) return;
   const hint: BlockHint = { from, to, level, quoted, caption, epigraph };
   if (role) hint.role = role;
   if (initial) {
     const chars = Number(attr("data-drop-cap-chars") || attr("data-chars"));
-    const lines = Number(attr("data-drop-cap-lines") || attr("data-lines") || attr("data-drop-cap"));
+    const lines = Number(
+      attr("data-drop-cap-lines") || attr("data-lines") || attr("data-drop-cap"),
+    );
     hint.dropCap = {
       chars: Number.isInteger(chars) && chars >= 1 && chars <= 4 ? chars : 1,
       lines: Number.isInteger(lines) && lines >= 2 && lines <= 4 ? lines : 2,
@@ -540,7 +635,9 @@ function readFlow(root: MarkupNode): Flow {
 
 type TitleMetadata = ReaderChapter["titleMetadata"];
 function protectedHeading(meta: TitleMetadata | undefined) {
-  return meta?.display === "existing_heading" ? meta.headingParagraphIndex ?? undefined : undefined;
+  return meta?.display === "existing_heading"
+    ? (meta.headingParagraphIndex ?? undefined)
+    : undefined;
 }
 
 interface AlignedHint extends Omit<BlockHint, "from" | "to"> {
@@ -554,7 +651,11 @@ interface AlignedHint extends Omit<BlockHint, "from" | "to"> {
 // the entire grapheme. Never move the canvas's annotation or image boundaries.
 function alignInlineRanges(text: string, hint: AlignedHint) {
   if (!hint.styles.length && !hint.rubies.length) return;
-  if (!/[\p{Mark}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\u1100-\u11ff]/u.test(text))
+  if (
+    !/[\p{Mark}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\u1100-\u11ff]/u.test(
+      text,
+    )
+  )
     return;
   const interior = new Map<number, number>();
   for (const { segment, index } of scriptGraphemes(text)) {
@@ -617,8 +718,12 @@ export function alignMarkup(
     ends.push(owner.length);
     ranges.push({ start: from, end: owner.length });
     return {
-      level: 0, quoted: false, caption: false, epigraph: false,
-      styles: [], rubies: [],
+      level: 0,
+      quoted: false,
+      caption: false,
+      epigraph: false,
+      styles: [],
+      rubies: [],
     };
   });
   if (chars !== flow.chars) {
@@ -672,7 +777,8 @@ export function alignMarkup(
     if (!owner.some((p) => p >= 0)) return null;
   }
   function split(
-    from: number, to: number,
+    from: number,
+    to: number,
     use: (p: number, range: TextRange, whole: boolean) => void,
   ) {
     for (let a = from; a < to;) {
@@ -718,8 +824,16 @@ export function alignMarkup(
   const result = new Map<number, RichParagraph>();
   rich.forEach((r, i) => {
     alignInlineRanges(paragraphs[i]!.text, r);
-    if (r.level || r.quoted || r.caption || r.role || r.dropCap || r.smallCaps ||
-        r.styles.length || r.rubies.length)
+    if (
+      r.level ||
+      r.quoted ||
+      r.caption ||
+      r.role ||
+      r.dropCap ||
+      r.smallCaps ||
+      r.styles.length ||
+      r.rubies.length
+    )
       result.set(paragraphs[i]!.index, r);
   });
   return result;
@@ -749,7 +863,8 @@ const hasMarkup =
 
 /** Parse sanitized HTML once per immutable paragraph list and title decision. */
 export function richChapter(
-  chapter: Pick<ReaderChapter, "html" | "paragraphs"> & Partial<Pick<ReaderChapter, "titleMetadata">>,
+  chapter: Pick<ReaderChapter, "html" | "paragraphs"> &
+    Partial<Pick<ReaderChapter, "titleMetadata">>,
 ): RichChapter | null {
   const { html, paragraphs, titleMetadata } = chapter;
   const protectedIndex = protectedHeading(titleMetadata);

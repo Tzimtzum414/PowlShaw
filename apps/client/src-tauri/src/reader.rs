@@ -840,18 +840,18 @@ fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
             }
         }
         let chapter_index = v["chapterIndex"].as_u64().unwrap_or_default() as usize;
-        if let Some(book_id) = v["bookId"].as_str() {
-            if let Ok((title, meta)) = title_st.query_row(params![book_id, chapter_index], |r| {
+        if let Some(book_id) = v["bookId"].as_str()
+            && let Ok((title, meta)) = title_st.query_row(params![book_id, chapter_index], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            }) {
-                let resolved = meta
-                    .as_deref()
-                    .and_then(|m| serde_json::from_str::<V>(m).ok())
-                    .and_then(|m| m["navigationTitle"].as_str().map(str::to_owned))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(title);
-                v["chapterTitle"] = json!(ps_db::safe_chapter_title(&resolved, chapter_index));
-            }
+            })
+        {
+            let resolved = meta
+                .as_deref()
+                .and_then(|m| serde_json::from_str::<V>(m).ok())
+                .and_then(|m| m["navigationTitle"].as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(title);
+            v["chapterTitle"] = json!(ps_db::safe_chapter_title(&resolved, chapter_index));
         }
         if let Some(title) = v["chapterTitle"].as_str().filter(|s| s.contains("[黑幕]")) {
             v["chapterTitle"] = json!(ps_db::safe_chapter_title(title, chapter_index));

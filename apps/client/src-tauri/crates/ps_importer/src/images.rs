@@ -1046,11 +1046,7 @@ mod tests {
                 "note-icon"
             ]
         );
-        let last = doc
-            .descendants()
-            .filter(|n| n.has_tag_name("img"))
-            .last()
-            .unwrap();
+        let last = doc.descendants().rfind(|n| n.has_tag_name("img")).unwrap();
         assert_eq!(classify(last, &r, true), "fixed-page");
     }
 

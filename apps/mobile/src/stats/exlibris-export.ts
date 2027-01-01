@@ -282,8 +282,16 @@ export async function renderExcerptCardPng(options: ExcerptExportOptions): Promi
     await document.fonts.ready;
   }
   const p = EXCERPT_PALETTES[options.style];
-  const { width: logicalW, scale, margin, gap, contentWidth, columnWidth, quoteTop, noteLeading } =
-    MOBILE_EXCERPT;
+  const {
+    width: logicalW,
+    scale,
+    margin,
+    gap,
+    contentWidth,
+    columnWidth,
+    quoteTop,
+    noteLeading,
+  } = MOBILE_EXCERPT;
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("无法创建书摘图画布");
@@ -292,10 +300,14 @@ export async function renderExcerptCardPng(options: ExcerptExportOptions): Promi
   ctx.font = noteFont;
   const noteLines = balanceCjkLines(ctx, options.note ?? "", contentWidth - 14, 6);
   const quote = options.quote.trim();
-  const { fontSize, leading, columns } = mobileQuoteMetrics(quote, options.columns, (text, font) => {
-    ctx.font = font;
-    return ctx.measureText(text).width;
-  });
+  const { fontSize, leading, columns } = mobileQuoteMetrics(
+    quote,
+    options.columns,
+    (text, font) => {
+      ctx.font = font;
+      return ctx.measureText(text).width;
+    },
+  );
   const font = mobileQuoteFont(fontSize);
   ctx.font = font;
   const limit = mobileQuoteRowLimit(leading, noteLines.length) * columns;

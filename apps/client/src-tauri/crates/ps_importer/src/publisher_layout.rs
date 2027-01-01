@@ -955,7 +955,7 @@ mod tests {
         assert_eq!(rows["2"]["runs"][0]["end"], 4);
         let groups = layout["groups"].as_array().unwrap();
         assert_eq!(groups.len(), 4);
-        for (pair, i) in groups.chunks_exact(2).zip([0, 2]) {
+        for (pair, i) in groups.as_chunks::<2>().0.iter().zip([0, 2]) {
             assert_eq!(pair[0]["kind"], "letter");
             assert_eq!(pair[1]["kind"], "quote");
             assert_eq!(pair[1]["parentId"], pair[0]["id"]);

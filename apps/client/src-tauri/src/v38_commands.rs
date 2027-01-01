@@ -1373,6 +1373,107 @@ pub(crate) fn font_apply_portable(c: &Client, bundle: &V) -> Result<V> {
     apply_fonts(&c.personal.db, bundle)
 }
 
+pub(crate) fn dictionary_export_catalog(c: &Client) -> Result<V> {
+    Ok(serde_json::to_value(dictionary::export_catalog(
+        &c.personal.db,
+        &c.personal.dir,
+    )?)?)
+}
+
+pub(crate) fn dictionary_apply_catalog(c: &Client, catalog: &V) -> Result<V> {
+    let entries: Vec<dictionary::PortableDictionaryV1> = serde_json::from_value(catalog.clone())
+        .map_err(|_| anyhow::anyhow!("invalid_dictionary_catalog"))?;
+    dictionary::apply_catalog(&c.personal.db, &entries)?;
+    Ok(json!({"applied": entries.len()}))
+}
+
+pub(crate) fn dictionary_list(c: &Client) -> Result<V> {
+    Ok(V::Array(dictionary::list_merged(
+        &c.personal.db,
+        &c.personal.dir,
+    )?))
+}
+
+pub(crate) fn dictionary_import(c: &Client, app: &AppHandle, source: &V) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    let folder = source.as_str() == Some("folder");
+    let tmp_root = c.personal.dir.join("tmp");
+    std::fs::create_dir_all(&tmp_root)?;
+    let stage = tempfile::tempdir_in(&tmp_root)?;
+    let Some((paths, name)) = native::pick_dictionary_sources(app, folder, stage.path())? else {
+        return Ok(json!({ "imported": 0, "cancelled": true }));
+    };
+    let id = dictionary::import(&c.personal.db, &c.personal.dir, &paths, &name)?;
+    let list = dictionary_list(c)?;
+    if let Some(found) = list
+        .as_array()
+        .and_then(|arr| arr.iter().find(|item| item["id"] == id))
+    {
+        return Ok(found.clone());
+    }
+    Ok(json!({ "imported": 1 }))
+}
+
+pub(crate) fn dictionary_configure(c: &Client, items_val: &V) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    let items = items_val.as_array().context("invalid_items")?;
+    let mut parsed: Vec<(String, bool, i64)> = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item["id"].as_str().context("invalid_id")?.to_owned();
+        let enabled = item["enabled"].as_bool().unwrap_or(true);
+        let sort_order = item["sortOrder"].as_i64().unwrap_or(0);
+        parsed.push((id, enabled, sort_order));
+    }
+    dictionary::configure(&c.personal.db, &parsed)?;
+    dictionary_list(c)
+}
+
+pub(crate) fn dictionary_remove(c: &Client, dictionary_id: &str) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    dictionary::remove(&c.personal.db, &c.personal.dir, dictionary_id)?;
+    Ok(V::Null)
+}
+
+pub(crate) fn dictionary_lookup(c: &Client, args: &V) -> Result<V> {
+    dictionary::ensure_schema(&c.personal.db)?;
+    let term = text(args, "term")?.trim();
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16)
+        .clamp(1, 64) as usize;
+    let raw = dictionary::lookup(&c.personal.db, &c.personal.dir, term)?;
+    let folded_term = term.to_lowercase();
+    let entries: Vec<V> = raw["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(limit)
+        .map(|item| {
+            let headword = item["word"].as_str().unwrap_or(term);
+            let html = item["html"].as_str().unwrap_or_default();
+            let matched_lemma = if headword.to_lowercase() != folded_term {
+                Some(headword)
+            } else {
+                None
+            };
+            json!({
+                "dictionaryId": item["dictionaryId"],
+                "dictionaryName": item["name"],
+                "headword": headword,
+                "matchedLemma": matched_lemma,
+                "definitionHtml": html,
+                "definitionText": strip_html_tags(html)
+            })
+        })
+        .collect();
+    Ok(json!({
+        "term": term,
+        "entries": entries,
+        "suggestions": raw["suggestions"]
+    }))
+}
+
 #[cfg(test)]
 mod font_tests {
     use super::*;
@@ -1496,105 +1597,4 @@ mod font_tests {
         assert_eq!(font_setting(&db, "typography.v2")?, Some(local));
         Ok(())
     }
-}
-
-pub(crate) fn dictionary_export_catalog(c: &Client) -> Result<V> {
-    Ok(serde_json::to_value(dictionary::export_catalog(
-        &c.personal.db,
-        &c.personal.dir,
-    )?)?)
-}
-
-pub(crate) fn dictionary_apply_catalog(c: &Client, catalog: &V) -> Result<V> {
-    let entries: Vec<dictionary::PortableDictionaryV1> = serde_json::from_value(catalog.clone())
-        .map_err(|_| anyhow::anyhow!("invalid_dictionary_catalog"))?;
-    dictionary::apply_catalog(&c.personal.db, &entries)?;
-    Ok(json!({"applied": entries.len()}))
-}
-
-pub(crate) fn dictionary_list(c: &Client) -> Result<V> {
-    Ok(V::Array(dictionary::list_merged(
-        &c.personal.db,
-        &c.personal.dir,
-    )?))
-}
-
-pub(crate) fn dictionary_import(c: &Client, app: &AppHandle, source: &V) -> Result<V> {
-    dictionary::ensure_schema(&c.personal.db)?;
-    let folder = source.as_str() == Some("folder");
-    let tmp_root = c.personal.dir.join("tmp");
-    std::fs::create_dir_all(&tmp_root)?;
-    let stage = tempfile::tempdir_in(&tmp_root)?;
-    let Some((paths, name)) = native::pick_dictionary_sources(app, folder, stage.path())? else {
-        return Ok(json!({ "imported": 0, "cancelled": true }));
-    };
-    let id = dictionary::import(&c.personal.db, &c.personal.dir, &paths, &name)?;
-    let list = dictionary_list(c)?;
-    if let Some(found) = list
-        .as_array()
-        .and_then(|arr| arr.iter().find(|item| item["id"] == id))
-    {
-        return Ok(found.clone());
-    }
-    Ok(json!({ "imported": 1 }))
-}
-
-pub(crate) fn dictionary_configure(c: &Client, items_val: &V) -> Result<V> {
-    dictionary::ensure_schema(&c.personal.db)?;
-    let items = items_val.as_array().context("invalid_items")?;
-    let mut parsed: Vec<(String, bool, i64)> = Vec::with_capacity(items.len());
-    for item in items {
-        let id = item["id"].as_str().context("invalid_id")?.to_owned();
-        let enabled = item["enabled"].as_bool().unwrap_or(true);
-        let sort_order = item["sortOrder"].as_i64().unwrap_or(0);
-        parsed.push((id, enabled, sort_order));
-    }
-    dictionary::configure(&c.personal.db, &parsed)?;
-    dictionary_list(c)
-}
-
-pub(crate) fn dictionary_remove(c: &Client, dictionary_id: &str) -> Result<V> {
-    dictionary::ensure_schema(&c.personal.db)?;
-    dictionary::remove(&c.personal.db, &c.personal.dir, dictionary_id)?;
-    Ok(V::Null)
-}
-
-pub(crate) fn dictionary_lookup(c: &Client, args: &V) -> Result<V> {
-    dictionary::ensure_schema(&c.personal.db)?;
-    let term = text(args, "term")?.trim();
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(16)
-        .clamp(1, 64) as usize;
-    let raw = dictionary::lookup(&c.personal.db, &c.personal.dir, term)?;
-    let folded_term = term.to_lowercase();
-    let entries: Vec<V> = raw["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(limit)
-        .map(|item| {
-            let headword = item["word"].as_str().unwrap_or(term);
-            let html = item["html"].as_str().unwrap_or_default();
-            let matched_lemma = if headword.to_lowercase() != folded_term {
-                Some(headword)
-            } else {
-                None
-            };
-            json!({
-                "dictionaryId": item["dictionaryId"],
-                "dictionaryName": item["name"],
-                "headword": headword,
-                "matchedLemma": matched_lemma,
-                "definitionHtml": html,
-                "definitionText": strip_html_tags(html)
-            })
-        })
-        .collect();
-    Ok(json!({
-        "term": term,
-        "entries": entries,
-        "suggestions": raw["suggestions"]
-    }))
 }

@@ -36,17 +36,27 @@ const next = "<REDACTED-2>";
 describe("translation key consent and recovery", () => {
   it("excludes consent, unlock status and binary flags from the editable metadata", () => {
     const groups = between(sheet, "const extensionGroups =", "type ExtensionKey");
-    const flags = evaluate(groups + between(sheet, "function extensionFlags(", "function isSyncCancelled(") +
-      "\nextensionFlags") as (value: Record<string, boolean>) => Record<string, boolean>;
-    expect(flags({
-      encryptedTranslationKeys: true, translationKeysUnlocked: true,
-      syncFontFiles: true, syncDictionaryFiles: true,
-      syncDictionaryCatalog: true, syncFontPreferences: false,
-    })).toEqual({ syncDictionaryCatalog: true, syncFontPreferences: false });
+    const flags = evaluate(
+      groups +
+        between(sheet, "function extensionFlags(", "function isSyncCancelled(") +
+        "\nextensionFlags",
+    ) as (value: Record<string, boolean>) => Record<string, boolean>;
+    expect(
+      flags({
+        encryptedTranslationKeys: true,
+        translationKeysUnlocked: true,
+        syncFontFiles: true,
+        syncDictionaryFiles: true,
+        syncDictionaryCatalog: true,
+        syncFontPreferences: false,
+      }),
+    ).toEqual({ syncDictionaryCatalog: true, syncFontPreferences: false });
     const policy = read("packages/contracts/src/mobile/v3/byos-policy.ts");
     expect(policy.includes("encryptedTranslationKeys: false")).toBe(true);
     expect(commands.includes("object.get(key) == Some(value)")).toBe(true);
-    expect(cloud.indexOf("if !policy.encrypted_translation_keys") < cloud.indexOf("remote.collection(")).toBe(true);
+    expect(
+      cloud.indexOf("if !policy.encrypted_translation_keys") < cloud.indexOf("remote.collection("),
+    ).toBe(true);
     expect(cloud.includes("KeyStore")).toBe(false);
   });
 
@@ -57,21 +67,27 @@ describe("translation key consent and recovery", () => {
       input("rotate", "", next, next),
       input("rotate", next, next, next),
       input("enable", "", "\u001ebyos-rotate-v1:[]", "\u001ebyos-rotate-v1:[]"),
-    ]) expect(typeof result === "string").toBe(true);
+    ])
+      expect(typeof result === "string").toBe(true);
   });
 
   it("preserves literal unlock input and uses exactly one existing adapter call per action", () => {
     const calls: { name: string; input: Change }[] = [];
-    const adapter = evaluate("({" + between(service, "setByosTranslationKeySync: (input)", "exportByosExtensions:") +
-      "})", {
-      tauriInvoke: (name: string, input: Change) => {
-        calls.push({ name, input });
-        return Promise.resolve();
+    const adapter = evaluate(
+      "({" + between(service, "setByosTranslationKeySync: (input)", "exportByosExtensions:") + "})",
+      {
+        tauriInvoke: (name: string, input: Change) => {
+          calls.push({ name, input });
+          return Promise.resolve();
+        },
       },
-    }) as { setByosTranslationKeySync(value: Change): void };
+    ) as { setByosTranslationKeySync(value: Change): void };
     for (const action of [
-      input("enable", "", dummy, dummy), input("unlock", "", " " + dummy),
-      input("refresh", "", dummy), input("rotate", dummy, next, next), { enabled: false },
+      input("enable", "", dummy, dummy),
+      input("unlock", "", " " + dummy),
+      input("refresh", "", dummy),
+      input("rotate", dummy, next, next),
+      { enabled: false },
     ]) {
       if (typeof action === "string") throw new Error("Unexpected rejection");
       adapter.setByosTranslationKeySync(action);
@@ -80,9 +96,11 @@ describe("translation key consent and recovery", () => {
     expect(calls.every((c) => c.name === "byos_set_translation_key_sync")).toBe(true);
     expect(calls[1]?.input.passphrase === " " + dummy).toBe(true);
     expect(calls[2]?.input.passphrase === dummy).toBe(true);
-    expect(calls[3]?.input.passphrase === "\u001ebyos-rotate-v1:" + JSON.stringify([dummy, next])).toBe(true);
+    expect(
+      calls[3]?.input.passphrase === "\u001ebyos-rotate-v1:" + JSON.stringify([dummy, next]),
+    ).toBe(true);
     expect(calls[4]?.input.passphrase === undefined && !calls[4]?.input.enabled).toBe(true);
-    expect(commands.includes('\\u{001e}byos-rotate-v1:')).toBe(true);
+    expect(commands.includes("\\u{001e}byos-rotate-v1:")).toBe(true);
   });
 
   it("uses the original endpoint-first cloud path and account-bound migration", () => {
@@ -106,14 +124,32 @@ describe("translation key consent and recovery", () => {
     let safeError = false;
     let visibleError = "";
     const save = evaluate(
-      "const port = ({" + adapter + "});\n" + handler +
-      "\nconst onChange = changeEncryption;\n" + submit + "\nsave",
+      "const port = ({" +
+        adapter +
+        "});\n" +
+        handler +
+        "\nconst onChange = changeEncryption;\n" +
+        submit +
+        "\nsave",
       {
-        ready: true, bookBusy: false, busy: false, destination: "test",
-        extensionRequest: { current: 1 }, submitting: { current: false }, extensionView: null,
-        setPending: () => {}, setEdit: () => {}, publish: () => {},
-        setError: (message: string) => { visibleError = message; },
-        content: { refresh: () => { extraReads++; } },
+        ready: true,
+        bookBusy: false,
+        busy: false,
+        destination: "test",
+        extensionRequest: { current: 1 },
+        submitting: { current: false },
+        extensionView: null,
+        setPending: () => {},
+        setEdit: () => {},
+        publish: () => {},
+        setError: (message: string) => {
+          visibleError = message;
+        },
+        content: {
+          refresh: () => {
+            extraReads++;
+          },
+        },
         setExtensionRead: ({ view }: { view: { translationKeysUnlocked: boolean } }) => {
           views.push(view.translationKeysUnlocked);
         },
@@ -133,16 +169,20 @@ describe("translation key consent and recovery", () => {
           calls.push(change);
           if (failure === "sync") throw new Error(dummy);
           if (failure === "async") return Promise.reject(new Error(dummy));
-          return Promise.resolve({ translationKeyPolicy: {
-            encryptedTranslationKeys: change.enabled,
-            translationKeysUnlocked: change.enabled && calls.length > 1,
-          } });
+          return Promise.resolve({
+            translationKeyPolicy: {
+              encryptedTranslationKeys: change.enabled,
+              translationKeysUnlocked: change.enabled && calls.length > 1,
+            },
+          });
         },
       },
     ) as (change: Change) => Promise<void>;
     for (const action of [
-      input("enable", "", dummy, dummy), input("unlock", "", dummy),
-      input("rotate", dummy, next, next), { enabled: false },
+      input("enable", "", dummy, dummy),
+      input("unlock", "", dummy),
+      input("rotate", dummy, next, next),
+      { enabled: false },
     ]) {
       if (typeof action === "string") throw new Error("Unexpected rejection");
       await Promise.all([save(action), save(action)]);
@@ -161,7 +201,9 @@ describe("translation key consent and recovery", () => {
     expect(calls.length).toBe(6);
     expect(views.length).toBe(4);
     expect(extraReads).toBe(0);
-    expect(commands.includes('status["translationKeyPolicy"] = get_extension_policy(p)?')).toBe(true);
+    expect(commands.includes('status["translationKeyPolicy"] = get_extension_policy(p)?')).toBe(
+      true,
+    );
   });
 
   it("uses the exact runtime slot and native byte array format", () => {
@@ -170,8 +212,14 @@ describe("translation key consent and recovery", () => {
     expect(crypto.includes('"translation-{}-{}"')).toBe(true);
     expect(crypto.includes("sha256(base_url.as_bytes())")).toBe(true);
     expect(crypto.includes("byos_tkey:")).toBe(false);
-    expect(crypto.includes("Algorithm::Argon2id") && crypto.includes("XChaCha20Poly1305")).toBe(true);
-    const current = between(contract, "interface EncryptedCredentialEnvelopeV1", "interface LegacyEncrypted");
+    expect(crypto.includes("Algorithm::Argon2id") && crypto.includes("XChaCha20Poly1305")).toBe(
+      true,
+    );
+    const current = between(
+      contract,
+      "interface EncryptedCredentialEnvelopeV1",
+      "interface LegacyEncrypted",
+    );
     for (const field of ["mCost", "tCost", "pCost"]) {
       expect(current.includes(field + ": number")).toBe(true);
     }
@@ -197,7 +245,9 @@ describe("translation key consent and recovery", () => {
 
   it("clears fields before submission and keeps diagnostics and file promises out of the sheet", () => {
     const form = between(sheet, "function TranslationKeySync(", "function SyncPolicySettings(");
-    expect(form.indexOf("event.currentTarget.reset()") < form.indexOf("void save(input)")).toBe(true);
+    expect(form.indexOf("event.currentTarget.reset()") < form.indexOf("void save(input)")).toBe(
+      true,
+    );
     for (const copy of ["未开启", "待解锁", "已解锁", "失败", "输入口令解锁", "更换口令"]) {
       expect(form.includes(copy)).toBe(true);
     }

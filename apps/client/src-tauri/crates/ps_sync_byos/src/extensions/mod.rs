@@ -207,11 +207,11 @@ impl ExtensionBundle {
         if !policy.font_preferences {
             self.fonts = None;
         }
-        if !policy.font_files {
-            if let Some(fonts) = &mut self.fonts {
-                for face in &mut fonts.faces {
-                    face.asset = None;
-                }
+        if !policy.font_files
+            && let Some(fonts) = &mut self.fonts
+        {
+            for face in &mut fonts.faces {
+                face.asset = None;
             }
         }
         if !policy.reading_habits {

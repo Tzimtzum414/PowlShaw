@@ -40,10 +40,11 @@ fn decimal(s: &str) -> Option<u32> {
 pub(super) fn labels(raw: &str) -> Vec<String> {
     let raw = raw.trim();
     if let Some((first, last)) = raw.split_once(dash) {
-        if let (Some(a), Some(b)) = (decimal(first.trim()), decimal(last.trim())) {
-            if b >= a && b - a < MAX_RANGE {
-                return (a..=b).map(|page| page.to_string()).collect();
-            }
+        if let (Some(a), Some(b)) = (decimal(first.trim()), decimal(last.trim()))
+            && b >= a
+            && b - a < MAX_RANGE
+        {
+            return (a..=b).map(|page| page.to_string()).collect();
         }
         return Vec::new();
     }

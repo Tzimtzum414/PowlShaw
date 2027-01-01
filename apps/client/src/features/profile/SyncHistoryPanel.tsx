@@ -75,13 +75,15 @@ export function mergeSyncHistory(entries: readonly unknown[], attempts: readonly
       (key): key is string => typeof key === "string" && !!key.trim(),
     );
     const time = historyTime(row.startedAt);
-    if (!keys.length && !time && !historyTime(row.finishedAt) && !row.outcome && !row.failure) return;
+    if (!keys.length && !time && !historyTime(row.finishedAt) && !row.outcome && !row.failure)
+      return;
     let index = keys.map((key) => ids.get(key)).find((id) => id !== undefined);
     if (durable && index === undefined && time) {
       const candidate = legacyTimes.get(time);
       if (candidate !== undefined && !matched.has(candidate)) {
         const previous = rows[candidate];
-        if (!previous?.trigger || !row.trigger || previous.trigger === row.trigger) index = candidate;
+        if (!previous?.trigger || !row.trigger || previous.trigger === row.trigger)
+          index = candidate;
       }
     }
     index ??= rows.length;
@@ -93,36 +95,41 @@ export function mergeSyncHistory(entries: readonly unknown[], attempts: readonly
   if (Array.isArray(entries)) entries.forEach((row) => add(row, false));
   if (Array.isArray(attempts)) attempts.forEach((row) => add(row, true));
 
-  return rows.map((row, index) => {
-    const time = historyTime(row.startedAt) ?? historyTime(row.finishedAt);
-    const trigger = typeof row.trigger === "string" && Object.hasOwn(triggers, row.trigger)
-      ? triggers[row.trigger as keyof typeof triggers] : "云盘同步";
-    const outcome = outcomeKey(row.outcome ?? row.status);
-    const failed = outcome === "error" || (
-      outcome !== "success" && outcome !== "cancelled" &&
-      !!(row.failure || row.errorSummary || row.errorCode || row.error)
-    );
-    const failure = failed ? cloudError(row, "操作未能完成，请稍后重试。") : null;
-    const phase = syncStageLabel(
-      failure?.phase ?? (typeof row.phase === "string" ? row.phase : undefined),
-    );
-    return {
-      key: index,
-      trigger,
-      outcome,
-      label: outcomes[outcome],
-      time,
-      ended: historyTime(row.finishedAt) ?? time,
-      phase,
-      failure,
-      duration: syncCount(row.durationMs),
-      uploaded: syncCount(row.uploadedBooks),
-      downloaded: syncCount(row.downloadedBooks),
-      bytes: syncCount(row.bytesTransferred),
-      omitted: syncCount(row.omittedCount),
-      conflicts: syncCount(row.conflictsCount),
-    };
-  }).sort((a, b) => (b.time ? Date.parse(b.time) : 0) - (a.time ? Date.parse(a.time) : 0));
+  return rows
+    .map((row, index) => {
+      const time = historyTime(row.startedAt) ?? historyTime(row.finishedAt);
+      const trigger =
+        typeof row.trigger === "string" && Object.hasOwn(triggers, row.trigger)
+          ? triggers[row.trigger as keyof typeof triggers]
+          : "云盘同步";
+      const outcome = outcomeKey(row.outcome ?? row.status);
+      const failed =
+        outcome === "error" ||
+        (outcome !== "success" &&
+          outcome !== "cancelled" &&
+          !!(row.failure || row.errorSummary || row.errorCode || row.error));
+      const failure = failed ? cloudError(row, "操作未能完成，请稍后重试。") : null;
+      const phase = syncStageLabel(
+        failure?.phase ?? (typeof row.phase === "string" ? row.phase : undefined),
+      );
+      return {
+        key: index,
+        trigger,
+        outcome,
+        label: outcomes[outcome],
+        time,
+        ended: historyTime(row.finishedAt) ?? time,
+        phase,
+        failure,
+        duration: syncCount(row.durationMs),
+        uploaded: syncCount(row.uploadedBooks),
+        downloaded: syncCount(row.downloadedBooks),
+        bytes: syncCount(row.bytesTransferred),
+        omitted: syncCount(row.omittedCount),
+        conflicts: syncCount(row.conflictsCount),
+      };
+    })
+    .sort((a, b) => (b.time ? Date.parse(b.time) : 0) - (a.time ? Date.parse(a.time) : 0));
 }
 
 const historyTests = (import.meta as ImportMeta & { vitest?: typeof import("vitest") }).vitest;
@@ -156,7 +163,10 @@ if (historyTests) {
     const startedAt = "2025-01-01T00:00:00Z";
     const rows = mergeSyncHistory(
       [{ id: "legacy", startedAt }],
-      [{ attemptId: "a", startedAt }, { attemptId: "b", startedAt }],
+      [
+        { attemptId: "a", startedAt },
+        { attemptId: "b", startedAt },
+      ],
     );
     expect(rows.length).toBe(2);
   });
@@ -253,7 +263,9 @@ export function SyncHistoryPanel({
               <div className="profile-hint ps-tabular flex flex-wrap gap-x-3">
                 {entry.time ? (
                   <time dateTime={entry.time}>{formatTime(entry.time)}</time>
-                ) : "时间未知"}
+                ) : (
+                  "时间未知"
+                )}
                 {entry.duration != null && <span>用时 {formatDuration(entry.duration)}</span>}
                 {entry.phase && <span>阶段 · {entry.phase}</span>}
                 {entry.failure?.retryable != null && (

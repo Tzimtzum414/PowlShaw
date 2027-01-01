@@ -101,10 +101,9 @@ function editorialFields(source: Editorial) {
   return fields;
 }
 
-function projectRecord<T extends Editorial & { role?: Role | undefined; semanticRole?: Role | undefined }>(
-  record: Record<string, T>,
-  key: "role" | "semanticRole",
-) {
+function projectRecord<
+  T extends Editorial & { role?: Role | undefined; semanticRole?: Role | undefined },
+>(record: Record<string, T>, key: "role" | "semanticRole") {
   const extras = new Map<
     string,
     Editorial & { role?: Role | undefined; semanticRole?: Role | undefined }
@@ -185,9 +184,14 @@ function validatePublisher(chapter: ReaderChapter): Publication | undefined {
   if (parsed.success) return parsed.data;
   const { manifest, layout } = input;
   if (
-    !manifest?.styles || typeof manifest.styles !== "object" || Array.isArray(manifest.styles) ||
-    !layout?.paragraphs || typeof layout.paragraphs !== "object" || Array.isArray(layout.paragraphs)
-  ) return;
+    !manifest?.styles ||
+    typeof manifest.styles !== "object" ||
+    Array.isArray(manifest.styles) ||
+    !layout?.paragraphs ||
+    typeof layout.paragraphs !== "object" ||
+    Array.isArray(layout.paragraphs)
+  )
+    return;
   const styles = projectRecord<Style>(manifest.styles, "semanticRole");
   const rows = projectRecord<Row>(layout.paragraphs, "role");
   const projected = projectFonts(input, styles.clean);
@@ -203,8 +207,14 @@ function validatePublisher(chapter: ReaderChapter): Publication | undefined {
     const invalid = new Map<string, Set<number>>();
     for (const { path } of checked.error.issues) {
       const [section, paragraphs, key, runs, index] = path;
-      if (section !== "layout" || paragraphs !== "paragraphs" || typeof key !== "string" ||
-          runs !== "runs" || typeof index !== "number") return;
+      if (
+        section !== "layout" ||
+        paragraphs !== "paragraphs" ||
+        typeof key !== "string" ||
+        runs !== "runs" ||
+        typeof index !== "number"
+      )
+        return;
       const indices = invalid.get(key) ?? new Set<number>();
       indices.add(index);
       invalid.set(key, indices);
@@ -307,7 +317,8 @@ function boxCss(s: Style, flat: boolean) {
   if (s.backgroundColor === "none") css.backgroundColor = "transparent";
   else if (s.backgroundColor) {
     const strength = s.backgroundColor === "panel" ? 6 : 4;
-    css.backgroundColor = "color-mix(in oklab, var(--ink-primary) " + strength + "%, var(--bg-sheet))";
+    css.backgroundColor =
+      "color-mix(in oklab, var(--ink-primary) " + strength + "%, var(--bg-sheet))";
   }
   for (const key of [
     "marginLeft",
@@ -399,9 +410,15 @@ function signedSource(text: string) {
   const clean = name.replace(/[….]+$/u, "").trim();
   if (!clean) return false;
   // A short cross-reference or a sentence ending in a title can look like a name.
-  if (/[我你他她它的读看写在说是有了]|推荐|提到|引用|出自|来自|喜欢|翻开|这本|一本|关于/u.test(name))
+  if (
+    /[我你他她它的读看写在说是有了]|推荐|提到|引用|出自|来自|喜欢|翻开|这本|一本|关于/u.test(name)
+  )
     return false;
-  if (/参见|详见|另见|可见|参考|参阅|翻阅|查阅|摘自|例如|比如|讨论|提及|包括|收录|本书|本文/u.test(name))
+  if (
+    /参见|详见|另见|可见|参考|参阅|翻阅|查阅|摘自|例如|比如|讨论|提及|包括|收录|本书|本文/u.test(
+      name,
+    )
+  )
     return false;
   if (/^\p{Script=Han}{2,5}$/u.test(clean)) return true;
   if (/^\p{Script=Han}+(?:[·・]\p{Script=Han}+)+$/u.test(clean)) return true;
@@ -436,8 +453,14 @@ function paragraphHint(p: ReaderParagraph): Role | undefined {
   if (kind === "blockquote") return "quote";
   if (kind === "poetry") return "verse";
   if (kind === "pre") return "code";
-  if (kind && (Object.hasOwn(roleGroup, kind) || ends.has(kind as Role) ||
-      ["subtitle", "dialogue", "monologue", "caption", "code", "index_entry", "drop_cap"].includes(kind)))
+  if (
+    kind &&
+    (Object.hasOwn(roleGroup, kind) ||
+      ends.has(kind as Role) ||
+      ["subtitle", "dialogue", "monologue", "caption", "code", "index_entry", "drop_cap"].includes(
+        kind,
+      ))
+  )
     return kind as Role;
 }
 
@@ -473,10 +496,13 @@ function blocksFor(
       else if (style.tableRow !== undefined) role = "table";
       else if (style.listDepth !== undefined || style.listOrdinal !== undefined) role = "list_item";
       else if (!p.hasHeimu && /^(?:[*＊·•—\-]\s*){3,}$/u.test(text)) role = "separator";
-      else if (!p.hasHeimu && text.length <= 32 && date.test(text.replace(/\s+/gu, ""))) role = "date";
+      else if (!p.hasHeimu && text.length <= 32 && date.test(text.replace(/\s+/gu, "")))
+        role = "date";
       else if (hint?.epigraph || doc === "epigraph") role = "epigraph";
       else if (hint?.quoted) role = "quote";
-      else if (hint?.styles.some((s) => s.style === "code" && s.start === 0 && s.end === p.text.length))
+      else if (
+        hint?.styles.some((s) => s.style === "code" && s.start === 0 && s.end === p.text.length)
+      )
         role = "code";
       else {
         role = paragraphHint(p) ?? (hasInitial(style, row) ? "drop_cap" : "body");
@@ -569,7 +595,10 @@ function groupBlocks(blocks: Block[], pub: Publication | undefined) {
     while (declared[cursor]?.start === i) {
       const source = declared[cursor++]!;
       const parent = stack.at(-1);
-      if (ids.has(source.id) || source.endExclusive > (parent?.source.endExclusive ?? blocks.length))
+      if (
+        ids.has(source.id) ||
+        source.endExclusive > (parent?.source.endExclusive ?? blocks.length)
+      )
         continue;
       ids.add(source.id);
       const group = add({ ...source, parentId: parent?.group.id });
@@ -577,7 +606,9 @@ function groupBlocks(blocks: Block[], pub: Publication | undefined) {
     }
     const owner = stack.at(-1)?.group;
     const adjacent =
-      previous && prior && !ends.has(prior.role) &&
+      previous &&
+      prior &&
+      !ends.has(prior.role) &&
       (owner === previous || previous.parentId === owner?.id || !owner);
     if (previous && adjacent && quoteKind(previous.kind) && isCredit(block)) {
       block.role = "attribution";
@@ -672,8 +703,19 @@ function styleGroups(
 }
 
 const fangRoles = new Set<Role>([
-  "quote", "epigraph", "dedication", "letter", "salutation", "closing",
-  "attribution", "signature", "byline", "date", "caption", "index", "index_entry",
+  "quote",
+  "epigraph",
+  "dedication",
+  "letter",
+  "salutation",
+  "closing",
+  "attribution",
+  "signature",
+  "byline",
+  "date",
+  "caption",
+  "index",
+  "index_entry",
 ]);
 
 function semanticFamily(role: Role) {
@@ -747,8 +789,7 @@ function paragraphStyle(
     if (role === "salutation") container.breakAfter = "avoid";
     line.lineHeight = 1.8;
   } else if (role === "dialogue" || role === "monologue") {
-    if (preserve)
-      line.textIndent = role === "dialogue" ? "1em" : "var(--type-indent, 2em)";
+    if (preserve) line.textIndent = role === "dialogue" ? "1em" : "var(--type-indent, 2em)";
     if (role === "monologue") container.paddingInlineStart = "1em";
     container.marginBlockEnd = "0.55em";
   } else if (role === "code") {
@@ -783,22 +824,28 @@ function paragraphStyle(
     if (edits?.paragraph) {
       if (edits.paragraph.textAlign && edits.paragraph.textAlign !== "publisher")
         line.textAlign = edits.paragraph.textAlign;
-      if (!level && edits.paragraph.firstLineIndent !== undefined &&
-          (edits.paragraph.textAlign === "left" || edits.paragraph.textAlign === "justify"))
+      if (
+        !level &&
+        edits.paragraph.firstLineIndent !== undefined &&
+        (edits.paragraph.textAlign === "left" || edits.paragraph.textAlign === "justify")
+      )
         line.textIndent = "var(--type-indent)";
-      if (edits.paragraph.letterSpacing !== undefined)
-        line.letterSpacing = "var(--type-letter)";
-      if (edits.paragraph.wordSpacing !== undefined)
-        line.wordSpacing = "var(--type-word)";
-      if (edits.paragraph.lineHeight !== undefined)
-        line.lineHeight = "var(--type-leading)";
+      if (edits.paragraph.letterSpacing !== undefined) line.letterSpacing = "var(--type-letter)";
+      if (edits.paragraph.wordSpacing !== undefined) line.wordSpacing = "var(--type-word)";
+      if (edits.paragraph.lineHeight !== undefined) line.lineHeight = "var(--type-leading)";
     }
   }
   // Unedited prose inherits the bounded CSS preference (or the book's indent).
   // A per-book edit, including zero, wins only on an ordinary flowing line.
   const indent = edits?.paragraph?.firstLineIndent;
-  if (role === "body" && !level && indent !== undefined && line.textAlign !== "center" &&
-      line.textAlign !== "end" && line.textAlign !== "right")
+  if (
+    role === "body" &&
+    !level &&
+    indent !== undefined &&
+    line.textAlign !== "center" &&
+    line.textAlign !== "end" &&
+    line.textAlign !== "right"
+  )
     line.textIndent = indent + "em";
   return { line, container };
 }
@@ -849,14 +896,17 @@ function inlineRuns(
       continue;
     valid.push(run);
   }
-  const hints = rich?.styles.filter(
-    (s) => ["em", "i", "cite", "dfn", "code"].includes(s.style) &&
-      isGraphemeRange(p.text, s.start, s.end),
-  ) ?? [];
+  const hints =
+    rich?.styles.filter(
+      (s) =>
+        ["em", "i", "cite", "dfn", "code"].includes(s.style) &&
+        isGraphemeRange(p.text, s.start, s.end),
+    ) ?? [];
   const baseCaps = row.fontVariantCaps ?? style.fontVariantCaps;
-  let initial = block.role === "drop_cap" || hasInitial(style, row)
-    ? initialRange(block, { ...style, ...editorialFields(row) }, 0, p.text.length)
-    : undefined;
+  let initial =
+    block.role === "drop_cap" || hasInitial(style, row)
+      ? initialRange(block, { ...style, ...editorialFields(row) }, 0, p.text.length)
+      : undefined;
   if (!valid.length && !hints.length && !baseCaps && !initial && style.fontStyle !== "italic")
     return runs;
 
@@ -880,7 +930,8 @@ function inlineRuns(
   }
   // Emphasis treats Greek, Cyrillic and Latin as one Western run. Keep
   // adjacent scripts separate when a publisher requested Latin small caps.
-  const usesCaps = baseCaps || valid.some((run) => pub?.manifest.styles[run.styleId]?.fontVariantCaps);
+  const usesCaps =
+    baseCaps || valid.some((run) => pub?.manifest.styles[run.styleId]?.fontVariantCaps);
   if (usesCaps && /[\p{Script=Greek}\p{Script=Cyrillic}]/u.test(p.text)) {
     let latin = false;
     for (const { segment, index } of scriptGraphemes(p.text)) {
@@ -918,7 +969,8 @@ function inlineRuns(
     }
     if (semantic === "small") props.fontSize ??= "0.86em";
     if (position === "code" || hint?.style === "code") {
-      props.fontFamily ??= mode === "uniform" || block.role === "code" ? "inherit" : fallbacks.monospace;
+      props.fontFamily ??=
+        mode === "uniform" || block.role === "code" ? "inherit" : fallbacks.monospace;
       if (mode === "uniform" || block.role === "code") props.fontSize ??= "inherit";
     }
     if (initial && start >= initial.start && end <= initial.end) {
@@ -954,7 +1006,8 @@ function inlineRuns(
       const spanCss = { ...props };
       // Request OpenType smcp/c2sc only on Latin spans. Never rewrite the text.
       if (
-        caps && caps !== "normal" &&
+        caps &&
+        caps !== "normal" &&
         span.kind === "latin-italic" &&
         /^\p{Script=Latin}/u.test(span.text)
       )
@@ -1049,9 +1102,14 @@ export function resolveChapterTypography(
   const cursive =
     preserve &&
     (blocks.some(({ role }) => fangRoles.has(role) || role === "verse" || role === "stanza") ||
-      (preserve && !!pub && Object.values(pub.manifest.styles).some(
-        (s) => s.fallbackFamily === "cursive" || s.fallbackFamily === "kaiti" || s.fallbackFamily === "fangsong",
-      )));
+      (preserve &&
+        !!pub &&
+        Object.values(pub.manifest.styles).some(
+          (s) =>
+            s.fallbackFamily === "cursive" ||
+            s.fallbackFamily === "kaiti" ||
+            s.fallbackFamily === "fangsong",
+        )));
   return {
     mode,
     fixed,

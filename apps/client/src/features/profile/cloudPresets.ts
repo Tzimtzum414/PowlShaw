@@ -97,7 +97,10 @@ const stages: Record<string, string> = {
 
 function identifier(value: unknown) {
   if (typeof value !== "string" || !/^[\w-]{1,80}$/.test(value)) return undefined;
-  return value.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/-/g, "_");
+  return value
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/-/g, "_");
 }
 
 export function syncStageLabel(phase?: string) {
@@ -112,11 +115,17 @@ export function safeCloudSummary(value: unknown) {
   if (typeof value !== "string") return "";
   const summary = value.trim();
   if (
-    !summary || summary.length > 160 ||
-    /密钥|口令|密码|凭据|令牌|调试|联调|开发(?:模式|专用|中)|占位|(?:模拟|演示|假)数据|待接入/.test(summary) ||
+    !summary ||
+    summary.length > 160 ||
+    /密钥|口令|密码|凭据|令牌|调试|联调|开发(?:模式|专用|中)|占位|(?:模拟|演示|假)数据|待接入/.test(
+      summary,
+    ) ||
     /零网页|零演示|实色净纸|官方精选|让第一本书|离线写下的随笔|精选书单/.test(summary) ||
-    !/^(?:[\p{Script=Han}，。！？、：；（）「」《》“”·—\- ]|Google Drive|OneDrive|WebDAV|SOCKS5h?|HTTPS?|DNS|TLS|SSL|VPN|Wi-Fi|Client ID|PAC|S3|R2|\d{1,4}(?= ?[本份项次秒条处毫秒]))+$/u.test(summary)
-  ) return "";
+    !/^(?:[\p{Script=Han}，。！？、：；（）「」《》“”·—\- ]|Google Drive|OneDrive|WebDAV|SOCKS5h?|HTTPS?|DNS|TLS|SSL|VPN|Wi-Fi|Client ID|PAC|S3|R2|\d{1,4}(?= ?[本份项次秒条处毫秒]))+$/u.test(
+      summary,
+    )
+  )
+    return "";
   return summary;
 }
 
@@ -157,7 +166,7 @@ export function classifyCloudNetworkError(message: string): string {
   if (/timed?\s*out|etimedout|超时/i.test(message))
     return "连接超时，请检查网络或代理链路，或开启「弱网稳健模式」后重试。";
   if (/\b401\b|invalid_grant/i.test(message)) return failureAdvice.auth_expired ?? "";
-  return code ? failureAdvice[code] ?? "" : "";
+  return code ? (failureAdvice[code] ?? "") : "";
 }
 
 function unpackFailure(value: unknown): Record<string, unknown> | undefined {
@@ -180,8 +189,11 @@ export function cloudError(error: unknown, fallback: string): ByosFailure {
   // with non-enumerable message/cause. Bound the walk for cyclic causes.
   for (let depth = 0; data && depth < 4; depth++) {
     const inner: Record<string, unknown> | undefined =
-      unpackFailure(data.failure) ?? unpackFailure(data.payload) ??
-      unpackFailure(data.error) ?? unpackFailure(data.cause) ?? unpackFailure(data.message);
+      unpackFailure(data.failure) ??
+      unpackFailure(data.payload) ??
+      unpackFailure(data.error) ??
+      unpackFailure(data.cause) ??
+      unpackFailure(data.message);
     if (!inner) break;
     data = {
       ...data,
@@ -198,7 +210,8 @@ export function cloudError(error: unknown, fallback: string): ByosFailure {
   const status = data?.httpStatus ?? data?.http_status ?? data?.status;
   const httpStatus =
     typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
-      ? status : undefined;
+      ? status
+      : undefined;
   const rawCode = data?.code ?? data?.errorCode;
   const code = identifier(rawCode)?.replace(/^byos_/, "") ?? failureCode(message);
   const action = identifier(data?.action);
@@ -207,7 +220,10 @@ export function cloudError(error: unknown, fallback: string): ByosFailure {
   const knownCode = (code && failureCode(code)) || failureCode(message);
   const advice = knownCode ? failureAdvice[knownCode] : undefined;
   const legacy =
-    !data?.phase && !data?.stage && !data?.action && typeof data?.retryable !== "boolean" &&
+    !data?.phase &&
+    !data?.stage &&
+    !data?.action &&
+    typeof data?.retryable !== "boolean" &&
     (!rawCode || !advice);
   const diagnostic = [typeof rawCode === "string" ? rawCode : "", message, httpStatus].join(" ");
   const summary = data && (safeCloudSummary(message) || safeCloudSummary(data.errorSummary));

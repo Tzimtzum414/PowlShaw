@@ -238,9 +238,10 @@ export function PreciseTypography({
         .filter(
           ([name]) =>
             section === "precision" ||
-            (section === "paragraph" ? ["字体", "字号", "段落"] : ["页边距", "版面", "翻页"]).includes(
-              name,
-            ),
+            (section === "paragraph"
+              ? ["字体", "字号", "段落"]
+              : ["页边距", "版面", "翻页"]
+            ).includes(name),
         )
         .map(([title, fields]) => (
           <fieldset key={title}>

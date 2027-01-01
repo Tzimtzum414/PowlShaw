@@ -137,7 +137,8 @@ export type PublisherStyle = z.infer<typeof publisherStyleSchema>;
 
 const faceWeight = z.union([
   z.number().int().min(1).max(1000),
-  z.string()
+  z
+    .string()
     .regex(/^(?:[1-9]\d{0,2}|1000)(?: (?:[1-9]\d{0,2}|1000))?$/)
     .refine((value) => {
       const [lo, hi] = value.split(" ").map(Number);
@@ -246,45 +247,47 @@ const paragraph = z.strictObject({
   breaks: z.array(offset).max(32768).optional(),
   box: box.optional(),
 });
-export const publisherChapterSchema = z.strictObject({
-  manifest: publisherStyleManifestSchema,
-  fonts: z.record(fontRef, z.string().max(160)),
-  layout: z.strictObject({
-    presentation: z.enum(["reflowable", "fixed", "fixed_fallback"]).optional(),
-    documentRole: z
-      .enum([
-        "body",
-        "toc",
-        "title_page",
-        "copyright",
-        "epigraph",
-        "notes",
-        "index",
-        "frontmatter",
-        "backmatter",
-      ])
-      .optional(),
-    paragraphs: z.record(z.string().regex(/^\d{1,5}$/), paragraph),
-    groups: z.array(publisherFlowGroupSchema).max(4096).optional(),
-    canvas: canvas.nullish(),
-    // Position each container once. Its half-open paragraph range stays in flow.
-    fixedFlow: z
-      .strictObject({
-        canvas,
-        containers: z
-          .array(
-            z
-              .strictObject({ start: offset, endExclusive: offset, box })
-              .refine((v) => v.start < v.endExclusive && v.endExclusive <= 65536),
-          )
-          .max(65536)
-          .refine((groups) =>
-            groups.every((g, i) => g.start === (groups[i - 1]?.endExclusive ?? 0)),
-          ),
-      })
-      .optional(),
-  }),
-}).refine(({ fonts, manifest }) =>
-  Object.keys(fonts).every((ref) => manifest.fontRefs.includes(ref)),
-);
+export const publisherChapterSchema = z
+  .strictObject({
+    manifest: publisherStyleManifestSchema,
+    fonts: z.record(fontRef, z.string().max(160)),
+    layout: z.strictObject({
+      presentation: z.enum(["reflowable", "fixed", "fixed_fallback"]).optional(),
+      documentRole: z
+        .enum([
+          "body",
+          "toc",
+          "title_page",
+          "copyright",
+          "epigraph",
+          "notes",
+          "index",
+          "frontmatter",
+          "backmatter",
+        ])
+        .optional(),
+      paragraphs: z.record(z.string().regex(/^\d{1,5}$/), paragraph),
+      groups: z.array(publisherFlowGroupSchema).max(4096).optional(),
+      canvas: canvas.nullish(),
+      // Position each container once. Its half-open paragraph range stays in flow.
+      fixedFlow: z
+        .strictObject({
+          canvas,
+          containers: z
+            .array(
+              z
+                .strictObject({ start: offset, endExclusive: offset, box })
+                .refine((v) => v.start < v.endExclusive && v.endExclusive <= 65536),
+            )
+            .max(65536)
+            .refine((groups) =>
+              groups.every((g, i) => g.start === (groups[i - 1]?.endExclusive ?? 0)),
+            ),
+        })
+        .optional(),
+    }),
+  })
+  .refine(({ fonts, manifest }) =>
+    Object.keys(fonts).every((ref) => manifest.fontRefs.includes(ref)),
+  );
 export type PublisherChapter = z.infer<typeof publisherChapterSchema>;

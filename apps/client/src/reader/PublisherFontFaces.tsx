@@ -74,7 +74,10 @@ export function parseFontDescriptor(input: unknown) {
     if (parsed) result.stretch = parsed;
   }
   if (typeof unicodeRange === "string") {
-    const ranges = unicodeRange.toUpperCase().split(",").map((range) => range.trim());
+    const ranges = unicodeRange
+      .toUpperCase()
+      .split(",")
+      .map((range) => range.trim());
     if (ranges.every(validUnicodeRange)) result.unicodeRange = ranges.join(", ");
   }
   const settings = variationSettings(variationAxes);

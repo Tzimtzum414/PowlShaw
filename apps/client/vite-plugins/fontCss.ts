@@ -58,13 +58,7 @@ function minifyCss(source: string): string {
     }
     if (/\s/.test(ch)) {
       const next = source[i + 1];
-      if (
-        out &&
-        next &&
-        !/[\s{}:;,]/.test(next) &&
-        !/[\s{}:;,(]$/.test(out)
-      )
-        out += " ";
+      if (out && next && !/[\s{}:;,]/.test(next) && !/[\s{}:;,(]$/.test(out)) out += " ";
       continue;
     }
     if ("{}:;,".includes(ch)) {

@@ -1377,67 +1377,67 @@ pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
         .join(" ");
     let kind = failure_kind(error, http_status(error));
     if kind == FailureKind::Cancelled {
-        return "已取消同步".into();
+        "已取消同步".into()
     } else if kind == FailureKind::Interrupted {
-        return "上次同步意外中断，请重试".into();
+        "上次同步意外中断，请重试".into()
     } else if kind == FailureKind::CloudObjectMissing {
-        return "云端文件缺失".into();
+        "云端文件缺失".into()
     } else if kind == FailureKind::DatabaseBusy {
-        return "本地数据库忙，请稍后重试".into();
+        "本地数据库忙，请稍后重试".into()
     } else if kind == FailureKind::DatabaseSchema {
-        return "本地数据库结构不兼容，请更新应用".into();
+        "本地数据库结构不兼容，请更新应用".into()
     } else if kind == FailureKind::DatabaseError {
-        return "本地数据库读写失败".into();
+        "本地数据库读写失败".into()
     } else if kind == FailureKind::JournalGap {
-        return "云端同步日志不连续，请检查缺失的日志".into();
+        "云端同步日志不连续，请检查缺失的日志".into()
     } else if kind == FailureKind::JournalCollision {
-        return "云端同步日志冲突，请检查日志版本".into();
+        "云端同步日志冲突，请检查日志版本".into()
     } else if kind == FailureKind::JournalInvalid {
-        return "同步日志格式无效".into();
+        "同步日志格式无效".into()
     } else if kind == FailureKind::OperationTooLarge {
-        return "单条同步操作过大，请缩小内容后重试".into();
+        "单条同步操作过大，请缩小内容后重试".into()
     } else if kind == FailureKind::TypographyInvalid {
-        return "阅读排版设置无效，请检查排版设置".into();
+        "阅读排版设置无效，请检查排版设置".into()
     } else if kind == FailureKind::OriginalManifestInvalid {
-        return "云端原书清单无效".into();
+        "云端原书清单无效".into()
     } else if kind == FailureKind::OriginalIntegrity {
-        return "原书完整性校验失败".into();
+        "原书完整性校验失败".into()
     } else if kind == FailureKind::RootAmbiguous {
-        return "发现多个同步文件夹，请确认同步目录".into();
+        "发现多个同步文件夹，请确认同步目录".into()
     } else if kind == FailureKind::RootMissing {
-        return "找不到云端同步文件夹".into();
+        "找不到云端同步文件夹".into()
     } else if kind == FailureKind::ScopeInsufficient {
-        return "云盘授权范围不足，请重新授权".into();
+        "云盘授权范围不足，请重新授权".into()
     } else if kind == FailureKind::AuthExpired {
-        return "云盘授权已过期，请重新授权".into();
+        "云盘授权已过期，请重新授权".into()
     } else if kind == FailureKind::RefreshUnavailable {
-        return "无法刷新云盘授权，请重新授权".into();
+        "无法刷新云盘授权，请重新授权".into()
     } else if kind == FailureKind::QuotaExceeded {
-        return "云盘空间不足，请清理空间后重试".into();
+        "云盘空间不足，请清理空间后重试".into()
     } else if kind == FailureKind::ProxyError {
-        return "代理连接失败，请检查代理设置".into();
+        "代理连接失败，请检查代理设置".into()
     } else if kind == FailureKind::TlsError {
-        return "安全连接失败，请检查代理或系统时间".into();
+        "安全连接失败，请检查代理或系统时间".into()
     } else if kind == FailureKind::DnsError {
-        return "无法解析云盘域名，请检查网络或代理".into();
+        "无法解析云盘域名，请检查网络或代理".into()
     } else if detail.contains("401") || kind == FailureKind::Unauthorized {
-        return "云端认证失败".into();
+        "云端认证失败".into()
     } else if kind == FailureKind::Forbidden {
-        return "云端权限不足".into();
+        "云端权限不足".into()
     } else if kind == FailureKind::RateLimited {
-        return "云端请求过于频繁".into();
+        "云端请求过于频繁".into()
     } else if kind == FailureKind::Timeout {
-        return "云端请求超时".into();
+        "云端请求超时".into()
     } else if kind == FailureKind::ConnectionReset {
-        return "云盘连接已重置".into();
+        "云盘连接已重置".into()
     } else if kind == FailureKind::Offline {
-        return "网络已离线".into();
+        "网络已离线".into()
     } else if kind == FailureKind::NetworkError {
-        return "网络连接失败".into();
+        "网络连接失败".into()
     } else if kind == FailureKind::Conflict {
-        return "云端数据冲突".into();
+        "云端数据冲突".into()
     } else if kind == FailureKind::ServiceUnavailable {
-        return "云端服务暂时不可用".into();
+        "云端服务暂时不可用".into()
     } else {
         "同步失败".into()
     }

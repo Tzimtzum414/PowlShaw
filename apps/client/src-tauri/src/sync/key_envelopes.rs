@@ -167,18 +167,17 @@ fn exchange(
                     state.upload = false;
                 }
             }
-        } else if known.is_none() || (first_upload && !state.migrated) {
-            if let Some(path) = legacy_paths(&profile)
+        } else if (known.is_none() || (first_upload && !state.migrated))
+            && let Some(path) = legacy_paths(&profile)
                 .iter()
                 .find(|path| paths.contains(path))
-            {
-                let legacy = Revision {
-                    revision: 0,
-                    envelope: read_legacy_envelope(&remote.get(path)?, &profile)?,
-                };
-                state.incoming = Some(legacy);
-                state.upload = false;
-            }
+        {
+            let legacy = Revision {
+                revision: 0,
+                envelope: read_legacy_envelope(&remote.get(path)?, &profile)?,
+            };
+            state.incoming = Some(legacy);
+            state.upload = false;
         }
         if state.upload && state.incoming.is_none() {
             let current = state

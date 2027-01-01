@@ -15,13 +15,17 @@ import {
   type TextRange,
 } from "./rich-text";
 import {
-  type EmbeddedFace as BaseFace,
   resolveChapterTypography as resolveBaseTypography,
   type PublisherParagraph as BaseParagraph,
   type ResolvedFlowGroup as BaseGroup,
 } from "./typographyResolver";
 export { publisherMessages } from "./publisherMessages";
-export { embeddedFaceKey, headingScale, type EmbeddedFace, type PublisherRun } from "./typographyResolver";
+export {
+  embeddedFaceKey,
+  headingScale,
+  type EmbeddedFace,
+  type PublisherRun,
+} from "./typographyResolver";
 
 export type PublisherMode = ReaderTypographyV2["font"]["publisherMode"];
 export function publisherMode(
@@ -63,13 +67,28 @@ function initial(value: unknown): Initial | undefined {
   if (value === true) return { chars: 1, lines: 2 };
   if (!value || typeof value !== "object") return;
   const { chars, lines } = value as Partial<Initial>;
-  if (typeof chars === "number" && Number.isInteger(chars) && chars >= 1 && chars <= 4 &&
-      typeof lines === "number" && Number.isInteger(lines) && lines >= 2 && lines <= 4)
+  if (
+    typeof chars === "number" &&
+    Number.isInteger(chars) &&
+    chars >= 1 &&
+    chars <= 4 &&
+    typeof lines === "number" &&
+    Number.isInteger(lines) &&
+    lines >= 2 &&
+    lines <= 4
+  )
     return { chars, lines };
 }
 
 type Extras = { smallCaps?: unknown; dropCap?: unknown };
 type Row = PublisherChapter["layout"]["paragraphs"][string];
+
+function stripExtras<T extends Extras>(value: T): Omit<T, keyof Extras> {
+  const base = { ...value };
+  delete base.dropCap;
+  delete base.smallCaps;
+  return base;
+}
 
 // Let the native resolver own every contracted role and group. Only translate
 // older field aliases and the dialogue group missing from the flow schema.
@@ -82,10 +101,13 @@ function compatibleChapter(chapter: ReaderChapter): ReaderChapter {
   if (!input?.manifest?.styles || !input.layout?.paragraphs) return chapter;
   const { manifest, layout } = input;
   if (
-    typeof manifest.styles !== "object" || Array.isArray(manifest.styles) ||
-    typeof layout.paragraphs !== "object" || Array.isArray(layout.paragraphs) ||
+    typeof manifest.styles !== "object" ||
+    Array.isArray(manifest.styles) ||
+    typeof layout.paragraphs !== "object" ||
+    Array.isArray(layout.paragraphs) ||
     (layout.groups !== undefined && !Array.isArray(layout.groups))
-  ) return chapter;
+  )
+    return chapter;
   let changed = false;
   const styles = { ...manifest.styles };
   const paragraphs = { ...layout.paragraphs };
@@ -94,7 +116,7 @@ function compatibleChapter(chapter: ReaderChapter): ReaderChapter {
     const notes = (style.semanticRole as unknown) === "notes";
     if (!("dropCap" in style || "smallCaps" in style || notes)) continue;
     changed = true;
-    const { dropCap: _cap, smallCaps: _caps, ...base } = style as PublisherStyle & Extras;
+    const base = stripExtras(style as PublisherStyle & Extras);
     if (notes) base.semanticRole = "footnote";
     styles[id] = base;
   }
@@ -103,7 +125,7 @@ function compatibleChapter(chapter: ReaderChapter): ReaderChapter {
     const notes = (row.role as unknown) === "notes";
     if (!("dropCap" in row || "smallCaps" in row || notes)) continue;
     changed = true;
-    const { dropCap: _cap, smallCaps: _caps, ...base } = row as Row & Extras;
+    const base = stripExtras(row as Row & Extras);
     if (notes) base.role = "footnote";
     paragraphs[id] = base;
   }
@@ -148,14 +170,23 @@ function applyFallback(
       line.textIndent = "-1.5em";
     if (source?.paddingLeft === undefined) container.paddingInlineStart ??= "1.5em";
   }
-  if (role === "dialogue" && source?.textIndent === undefined && source?.textIndentPercent === undefined)
+  if (
+    role === "dialogue" &&
+    source?.textIndent === undefined &&
+    source?.textIndentPercent === undefined
+  )
     line.textIndent = "1em";
   if ((role === "box" || role === "callout" || role === "aside") && role !== group?.kind) {
     if (!container.borderLeft) container.borderInlineStart ??= "1px solid currentColor";
     if (!container.paddingLeft) container.paddingInlineStart ??= "0.85em";
   }
-  if (mode !== "uniform" && (role === "index_entry" || endings.has(role)) &&
-      !source?.fontRef && !source?.fallbackFamily && !group?.style.fontFamily)
+  if (
+    mode !== "uniform" &&
+    (role === "index_entry" || endings.has(role)) &&
+    !source?.fontRef &&
+    !source?.fallbackFamily &&
+    !group?.style.fontFamily
+  )
     line.fontFamily = fangSong;
 }
 
@@ -179,17 +210,24 @@ export function resolveChapterTypography(
     const base = resolved.paragraphs.get(p.index)!;
     const hint = rich?.get(p.index);
     const row: (Row & Extras) | undefined = pub?.layout.paragraphs[p.index];
-    const style: (PublisherStyle & Extras) | undefined =
-      row?.styleId ? pub?.manifest.styles[row.styleId] : undefined;
+    const style: (PublisherStyle & Extras) | undefined = row?.styleId
+      ? pub?.manifest.styles[row.styleId]
+      : undefined;
     const group = base.groupId ? owners.get(base.groupId) : undefined;
     const groupStyle = group?.styleId ? pub?.manifest.styles[group.styleId] : undefined;
-    let role: Role = base.role === "index" ? "index_entry" : base.role ?? "body";
+    let role: Role = base.role === "index" ? "index_entry" : (base.role ?? "body");
     if (!base.headingLevel && role !== "caption" && !p.hasHeimu) {
       const explicit = row?.role ?? style?.semanticRole;
-      const fallback = extraRole(explicit) ?? hint?.role ??
-        extraRole(group?.kind) ?? extraRole(pub?.layout.documentRole);
-      if (fallback && (!explicit || explicit === "body" || extraRole(explicit)) &&
-          (role === "body" || role === "quote" || role === "epigraph" || role === "attribution"))
+      const fallback =
+        extraRole(explicit) ??
+        hint?.role ??
+        extraRole(group?.kind) ??
+        extraRole(pub?.layout.documentRole);
+      if (
+        fallback &&
+        (!explicit || explicit === "body" || extraRole(explicit)) &&
+        (role === "body" || role === "quote" || role === "epigraph" || role === "attribution")
+      )
         role = fallback;
     }
 
@@ -199,10 +237,15 @@ export function resolveChapterTypography(
     if (Array.isArray(row?.runs)) {
       for (const run of row.runs) {
         if (
-          !run || typeof run.styleId !== "string" ||
-          !Number.isInteger(run.start) || !Number.isInteger(run.end) ||
-          run.start < lastEnd || run.end <= run.start || run.end > p.text.length
-        ) continue;
+          !run ||
+          typeof run.styleId !== "string" ||
+          !Number.isInteger(run.start) ||
+          !Number.isInteger(run.end) ||
+          run.start < lastEnd ||
+          run.end <= run.start ||
+          run.end > p.text.length
+        )
+          continue;
         const inline: (PublisherStyle & Extras) | undefined = pub?.manifest.styles[run.styleId];
         if (!inline || !isGraphemeRange(p.text, run.start, run.end)) continue;
         lastEnd = run.end;
@@ -212,9 +255,11 @@ export function resolveChapterTypography(
       }
     }
     dropCap ??= hint?.dropCap;
-    const caps = row?.smallCaps ?? style?.smallCaps ?? (groupStyle as Extras | undefined)?.smallCaps;
+    const caps =
+      row?.smallCaps ?? style?.smallCaps ?? (groupStyle as Extras | undefined)?.smallCaps;
     const smallCaps = typeof caps === "boolean" ? caps : hint?.smallCaps;
-    const range = !p.hasHeimu && !base.headingLevel && dropCap && dropCapRange(p.text, dropCap.chars);
+    const range =
+      !p.hasHeimu && !base.headingLevel && dropCap && dropCapRange(p.text, dropCap.chars);
     const paragraph: PublisherParagraph = {
       ...base,
       role,

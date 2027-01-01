@@ -121,5 +121,4 @@ export interface LegacyEncryptedCredentialEnvelopeV1 {
 }
 
 export type ReadableCredentialEnvelopeV1 =
-  | EncryptedCredentialEnvelopeV1
-  | LegacyEncryptedCredentialEnvelopeV1;
+  EncryptedCredentialEnvelopeV1 | LegacyEncryptedCredentialEnvelopeV1;

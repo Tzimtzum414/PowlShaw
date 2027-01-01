@@ -210,12 +210,12 @@ function paragraphImages(para: ReaderParagraph): CanvasImage[] {
       url: para.imageUrl,
       alt: para.imageAlt,
       maskUrl: legacy.imageMaskUrl,
-      ...("displayWidthEm" in para && typeof para.displayWidthEm === "number" &&
-        { displayWidthEm: para.displayWidthEm }),
-      ...("displayHeightEm" in para && typeof para.displayHeightEm === "number" &&
-        { displayHeightEm: para.displayHeightEm }),
-      ...("verticalAlign" in para && typeof para.verticalAlign === "string" &&
-        { verticalAlign: para.verticalAlign }),
+      ...("displayWidthEm" in para &&
+        typeof para.displayWidthEm === "number" && { displayWidthEm: para.displayWidthEm }),
+      ...("displayHeightEm" in para &&
+        typeof para.displayHeightEm === "number" && { displayHeightEm: para.displayHeightEm }),
+      ...("verticalAlign" in para &&
+        typeof para.verticalAlign === "string" && { verticalAlign: para.verticalAlign }),
       publisherStyle: legacy.publisherStyle ?? legacy.publisherImageStyle,
     },
   ];
@@ -270,8 +270,7 @@ function referencePreview(
     if (!excerpt) return;
     definition = { id: ref.id, body: excerpt };
   }
-  if (ref.channel === "navigation")
-    return { ...definition, id: ref.id, label, kind: "annotation" };
+  if (ref.channel === "navigation") return { ...definition, id: ref.id, label, kind: "annotation" };
   const note = annotationNote(ref, definition);
   // Older InlineNote titles only know the original annotation vocabulary.
   const kind = ["footnote", "endnote", "citation", "glossary", "reference"].includes(ref.kind)
@@ -397,8 +396,7 @@ function projectInline(
       const point: InlinePart = { start: para.text.length, end: para.text.length, notes: [] };
       // The segmenter sends all anchors in an empty paragraph to fallback.
       // Offset zero is still a valid boundary for an image-only paragraph.
-      const atOrigin =
-        !para.text && ref.anchor.type === "image" && ref.anchor.offsetUtf16 === 0;
+      const atOrigin = !para.text && ref.anchor.type === "image" && ref.anchor.offsetUtf16 === 0;
       addReference(point, ref, atOrigin);
       if (point.notes.length || point.navigation) points.push(point);
     }
@@ -438,7 +436,11 @@ function projectInline(
   return parts.concat(points.slice(i));
 }
 
-function InlineArtwork({ image, smart, blockStyle }: {
+function InlineArtwork({
+  image,
+  smart,
+  blockStyle,
+}: {
   image: CanvasImage;
   smart: boolean;
   blockStyle: object | undefined;
@@ -474,7 +476,9 @@ function InlineArtwork({ image, smart, blockStyle }: {
         data-ps-skip="true"
         role="img"
         aria-label={alt}
-        className={note ? "reader-inline-recovery reader-inline-note-icon" : "reader-inline-recovery"}
+        className={
+          note ? "reader-inline-recovery reader-inline-note-icon" : "reader-inline-recovery"
+        }
         style={style}
         data-label={note ? "注" : glyph && image.alt ? image.alt : "◇"}
       />
@@ -559,15 +563,15 @@ export function hasReadableContent(chapter: ReaderChapter) {
   const layout = chapter.publisher?.layout;
   return Boolean(
     chapter.imageUrl ||
-      layout?.groups?.length ||
-      layout?.fixedFlow?.containers?.length ||
-      chapter.paragraphs.some(
-        (p) =>
-          p.text.trim() ||
-          p.imageUrl ||
-          p.inlineImages?.length ||
-          p.inlineRefs?.some(({ anchor }) => anchor.type === "point" || anchor.type === "image"),
-      ),
+    layout?.groups?.length ||
+    layout?.fixedFlow?.containers?.length ||
+    chapter.paragraphs.some(
+      (p) =>
+        p.text.trim() ||
+        p.imageUrl ||
+        p.inlineImages?.length ||
+        p.inlineRefs?.some(({ anchor }) => anchor.type === "point" || anchor.type === "image"),
+    ),
   );
 }
 
@@ -619,8 +623,9 @@ function extractParagraphs(chapter: ReaderChapter): readonly ReaderParagraph[] {
       id: `${chapter.key}-image`,
       text: "",
       imageUrl: chapter.imageUrl,
-      imageKind: (chapter as ReaderChapter & { imageKind?: ReaderParagraph["imageKind"] })
-        .imageKind ?? "illustration",
+      imageKind:
+        (chapter as ReaderChapter & { imageKind?: ReaderParagraph["imageKind"] }).imageKind ??
+        "illustration",
     });
   }
   return paragraphs;
@@ -693,14 +698,30 @@ function flowGroupStyle({ kind, style }: ResolvedFlowGroup): CSSProperties {
 const fangsong = '"PS-CJK-Punct-Fangsong", "Zhuque Fangsong", STFangsong, FangSong, serif';
 const kaiti = '"PS-CJK-Punct-Wenkai", "LXGW WenKai", "Kaiti SC", KaiTi, STKaiti, serif';
 const proseRoles = new Set([
-  "quote", "epigraph", "letter", "salutation", "closing", "caption", "attribution", "signature", "date",
+  "quote",
+  "epigraph",
+  "letter",
+  "salutation",
+  "closing",
+  "caption",
+  "attribution",
+  "signature",
+  "date",
 ]);
 
 // The staged resolver may predate these roles. Read only known semantic
 // flags here. All CSS, resources and flow ranges still come from the resolver.
 const extendedRoles = new Set([
-  "box", "callout", "aside", "index", "index_entry", "index-entry",
-  "dropCap", "drop_cap", "smallCaps", "small_caps",
+  "box",
+  "callout",
+  "aside",
+  "index",
+  "index_entry",
+  "index-entry",
+  "dropCap",
+  "drop_cap",
+  "smallCaps",
+  "small_caps",
 ]);
 
 type SemanticHints = { dropCap?: boolean; smallCaps?: boolean; role?: string };
@@ -717,7 +738,7 @@ function paragraphHints(
   const role: string =
     (!publisher?.role || publisher.role === "body") && hint && extendedRoles.has(hint)
       ? hint
-      : publisher?.role ?? "body";
+      : (publisher?.role ?? "body");
   return {
     role,
     dropCap: role === "dropCap" || role === "drop_cap" || flags.some((v) => v?.dropCap === true),
@@ -1593,8 +1614,8 @@ function ReadyReaderCanvas({
   const needsSemanticFonts = useMemo(
     () =>
       resolved.mode === "smart" &&
-      [...blocks.values()].some(({ role }) =>
-        role && (proseRoles.has(role) || role === "verse" || role === "stanza"),
+      [...blocks.values()].some(
+        ({ role }) => role && (proseRoles.has(role) || role === "verse" || role === "stanza"),
       ),
     [blocks, resolved.mode],
   );
@@ -1605,10 +1626,10 @@ function ReadyReaderCanvas({
   const first = chapter.paragraphs[0];
   const standalone = Boolean(
     first &&
-      blockImage(first) &&
-      !first.inlineImages?.length &&
-      !first.inlineRefs?.length &&
-      isStandaloneImage(chapter),
+    blockImage(first) &&
+    !first.inlineImages?.length &&
+    !first.inlineRefs?.length &&
+    isStandaloneImage(chapter),
   );
   const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
   const bubbleCountsByParagraph = useMemo(() => {

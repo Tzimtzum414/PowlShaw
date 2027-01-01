@@ -333,9 +333,11 @@ html:has(.ps-reader-root) {
   --reader-heading-size: 1em;
 }
 .reader-track :is(h1, h2, h3, h4, h5, h6),
-.reader-track :is(.reader-h1, .reader-h2, .reader-h3, .reader-h4, .reader-h5, .reader-h6):not(
-  .reader-paragraph, :is(h1, h2, h3, h4, h5, h6) *
-),
+.reader-track
+  :is(.reader-h1, .reader-h2, .reader-h3, .reader-h4, .reader-h5, .reader-h6):not(
+    .reader-paragraph,
+    :is(h1, h2, h3, h4, h5, h6) *
+  ),
 .reader-track .reader-paragraph[data-heading-level] > p {
   font-family: inherit;
   font-weight: 600;
@@ -382,7 +384,9 @@ html:has(.ps-reader-root) {
 }
 .reader-flow-group:is([data-kind="quote"], [data-kind="epigraph"], [data-kind="letter"]),
 .reader-paragraph[data-caption],
-.reader-paragraph:is([data-quoted], [data-epigraph], [data-role="letter"]):not(.reader-flow-group > *) {
+.reader-paragraph:is([data-quoted], [data-epigraph], [data-role="letter"]):not(
+    .reader-flow-group > *
+  ) {
   font-family: var(--reader-fangsong);
 }
 .reader-flow-group[data-kind="quote"] {
@@ -391,9 +395,8 @@ html:has(.ps-reader-root) {
 /* The resolver distinguishes long passages from short, opening quotations.
    A rule belongs to the outer group only, including across column breaks. */
 .reader-flow-group[data-kind="quote"][data-rule="subtle"],
-:where([data-publisher-mode="uniform"]) .reader-flow-group[data-kind="quote"]:has(
-  > [data-quoted] ~ [data-quoted]
-) {
+:where([data-publisher-mode="uniform"])
+  .reader-flow-group[data-kind="quote"]:has(> [data-quoted] ~ [data-quoted]) {
   border-inline-start: 1.5px solid var(--reader-rule);
   border-radius: 0;
 }
@@ -401,8 +404,10 @@ html:has(.ps-reader-root) {
   border-inline-start: 0;
   padding-inline: min(0.75em, 6%) 0;
 }
-.reader-flow-group[data-kind="quote"] .reader-flow-group[data-kind="quote"]
-  .reader-flow-group[data-kind="quote"] .reader-flow-group[data-kind="quote"] {
+.reader-flow-group[data-kind="quote"]
+  .reader-flow-group[data-kind="quote"]
+  .reader-flow-group[data-kind="quote"]
+  .reader-flow-group[data-kind="quote"] {
   padding-inline: 0;
 }
 .reader-flow-group[data-kind="epigraph"] {
@@ -435,7 +440,10 @@ html:has(.ps-reader-root) {
   margin-block-end: 0;
 }
 .reader-paragraph:is(
-  [data-role="attribution"], [data-role="signature"], [data-role="date"], [data-role="byline"]
+  [data-role="attribution"],
+  [data-role="signature"],
+  [data-role="date"],
+  [data-role="byline"]
 ) {
   margin-block-start: 0.35em;
   color: var(--reader-secondary, var(--ink-secondary));
@@ -443,15 +451,23 @@ html:has(.ps-reader-root) {
   break-before: avoid-column;
 }
 .reader-paragraph:is(
-  [data-role="attribution"], [data-role="signature"], [data-role="date"],
-  [data-role="byline"], [data-role="closing"]
-) > p {
+    [data-role="attribution"],
+    [data-role="signature"],
+    [data-role="date"],
+    [data-role="byline"],
+    [data-role="closing"]
+  )
+  > p {
   text-align: end;
   text-indent: 0;
 }
 .reader-paragraph:not([data-publisher]):is(
-  [data-role="attribution"], [data-role="signature"], [data-role="date"], [data-role="byline"]
-) > p {
+    [data-role="attribution"],
+    [data-role="signature"],
+    [data-role="date"],
+    [data-role="byline"]
+  )
+  > p {
   text-align-last: end;
 }
 .reader-paragraph[data-role="toc"] {
@@ -574,7 +590,15 @@ html:has(.ps-reader-root) {
 .reader-paragraph:not([data-special], [data-poetry], [data-quoted], [data-caption]) > p {
   text-align: var(--type-align);
 }
-.reader-paragraph:is([data-no-indent], [data-special], [data-poetry], [data-quoted], [data-epigraph], [data-caption]) > p {
+.reader-paragraph:is(
+    [data-no-indent],
+    [data-special],
+    [data-poetry],
+    [data-quoted],
+    [data-epigraph],
+    [data-caption]
+  )
+  > p {
   text-indent: 0;
 }
 .reader-paragraph[data-caption] {

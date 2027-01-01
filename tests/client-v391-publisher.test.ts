@@ -13,7 +13,8 @@ import {
 // Rust asserts equality against this exact JSON after running project_chapter.
 // reader.rs replaces the resource key with the current window's URL after that.
 const rust = readFileSync(
-  new URL("../apps/client/src-tauri/src/reader/publisher.rs", import.meta.url), "utf8",
+  new URL("../apps/client/src-tauri/src/reader/publisher.rs", import.meta.url),
+  "utf8",
 );
 const fixture = /const PROJECTED_CHAPTER: &str = r#"([\s\S]*?)"#;/.exec(rust)![1]!;
 const local = (key: string) => "psreader://localhost/v3/" + "a".repeat(32) + "/" + key;
@@ -22,9 +23,16 @@ function chapter(count = 1): ReaderChapter & { publisher: PublisherChapter } {
   const { publisher } = JSON.parse(fixture) as { publisher: PublisherChapter };
   publisher.fonts.f0 = local(publisher.fonts.f0!);
   return {
-    index: 0, key: "synthetic", title: "", html: "", wordCount: count * 4, publisher,
+    index: 0,
+    key: "synthetic",
+    title: "",
+    html: "",
+    wordCount: count * 4,
+    publisher,
     paragraphs: Array.from({ length: count }, (_, index) => ({
-      id: String(index), index, text: "Text",
+      id: String(index),
+      index,
+      text: "Text",
     })),
   };
 }
@@ -85,7 +93,9 @@ describe("publisher bridge and canvas", () => {
     const fallback = chapter();
     fallback.publisher.layout.presentation = "fixed_fallback";
     expect(resolveChapterTypography(fallback, "smart")).toMatchObject({
-      invalidPublisher: false, fixed: false, mode: "smart",
+      invalidPublisher: false,
+      fixed: false,
+      mode: "smart",
     });
     const flow = chapter(2);
     flow.publisher.layout.fixedFlow = {
@@ -113,7 +123,9 @@ describe("publisher bridge and canvas", () => {
     expect(first.fonts).toHaveLength(2);
     expect(first.fonts.find((face) => face.url === fonts.f0)?.weight).toBeUndefined();
     expect(first.fonts.find((face) => face.url === fonts.f1)).toMatchObject({
-      fontRef: "f1", weight: 650, style: "italic",
+      fontRef: "f1",
+      weight: 650,
+      style: "italic",
     });
     expect(first.paragraphs.get(1)?.line).toMatchObject({ fontWeight: 650, fontStyle: "italic" });
     for (const mode of ["smart", "uniform"] as const) {
@@ -138,15 +150,22 @@ describe("publisher bridge and canvas", () => {
     const fingerprint = (mode: "body" | "smart" | "uniform" | "preserve", book = before) =>
       layoutFingerprint(
         { clientWidth: 640, clientHeight: 800 },
-        { typographyV2: { version: 2, font: { publisherMode: mode } } } as Parameters<typeof layoutFingerprint>[1],
-        false, 1, { chapter: book },
+        { typographyV2: { version: 2, font: { publisherMode: mode } } } as Parameters<
+          typeof layoutFingerprint
+        >[1],
+        false,
+        1,
+        { chapter: book },
       );
     expect(fingerprint("body")).toBe(fingerprint("smart"));
-    expect(new Set([fingerprint("smart"), fingerprint("uniform"), fingerprint("preserve")]).size).toBe(3);
+    expect(
+      new Set([fingerprint("smart"), fingerprint("uniform"), fingerprint("preserve")]).size,
+    ).toBe(3);
     expect(fingerprint("preserve", before) === fingerprint("preserve", after)).toBe(false);
     const control = { ...before, key: "control" };
     const pages = (book: typeof before, ordinal: number, leaves: number) =>
-      measureBookPages("legacy-change", [control, book], ordinal, "same-layout", leaves).chapterPages[1];
+      measureBookPages("legacy-change", [control, book], ordinal, "same-layout", leaves)
+        .chapterPages[1];
     expect(pages(before, 1, 7)).toBe(7);
     expect(pages(legacy(400), 0, 1)).toBe(7);
     expect(pages(after, 0, 1)).toBe(1);
@@ -171,13 +190,17 @@ describe("publisher bridge and canvas", () => {
     it(`keeps 0, 2 and 4em prose indents and structural hierarchy in ${mode}`, () => {
       const book = chapter(9);
       const rows = book.publisher.layout.paragraphs;
-      for (let level = 1; level <= 6; level++) rows[level] = { role: "heading", headingLevel: level };
+      for (let level = 1; level <= 6; level++)
+        rows[level] = { role: "heading", headingLevel: level };
       rows[7] = { role: "quote" };
       book.publisher.layout.groups = [{ id: "q", kind: "quote", start: 7, endExclusive: 8 }];
       book.publisher.manifest.styles.end = { textAlign: "right", ruby: "over" };
       rows[8] = { styleId: "end" };
       for (const firstLineIndent of [0, 2, 4]) {
-        const view = resolveChapterTypography(book, mode, { version: 2, paragraph: { firstLineIndent } });
+        const view = resolveChapterTypography(book, mode, {
+          version: 2,
+          paragraph: { firstLineIndent },
+        });
         expect(view.mode).toBe(mode === "body" ? "smart" : mode);
         const body = view.paragraphs.get(0)!.line;
         expect(body.textIndent).toBe(firstLineIndent + "em");
@@ -194,43 +217,78 @@ describe("publisher bridge and canvas", () => {
         expect(new Set(headings.map((p) => p.line.fontSize)).size).toBe(6);
         expect(headings.every((p) => p.line.textIndent === "0em")).toBe(true);
         expect(view.paragraphs.get(7)).toMatchObject({ role: "quote", groupId: "q" });
-        expect(view.paragraphs.get(8)?.line).toMatchObject({ textIndent: "0em", rubyPosition: "over" });
+        expect(view.paragraphs.get(8)?.line).toMatchObject({
+          textIndent: "0em",
+          rubyPosition: "over",
+        });
       }
-      expect(resolveChapterTypography(book, mode).paragraphs.get(0)?.line.textIndent).toBeUndefined();
+      expect(
+        resolveChapterTypography(book, mode).paragraphs.get(0)?.line.textIndent,
+      ).toBeUndefined();
     });
   }
 });
 
 describe("inline artwork", () => {
   for (const [kind, maxWidth, maxHeight] of [
-    ["glyph", 1.2, 1.2], ["note-icon", 1, 1], ["formula", 8, 2.2],
+    ["glyph", 1.2, 1.2],
+    ["note-icon", 1, 1],
+    ["formula", 8, 2.2],
   ] as const) {
     it(`shares bounded ${kind} dimensions and alignment with page estimates`, () => {
       const legacy = { widthEm: 0.7, heightEm: 0.8, verticalAlign: "sub" };
       for (const [width, height, w, h] of [
-        [0.9, 0.95, 0.9, 0.95], [-1, NaN, 0.7, 0.8], [1e9, 1e9, maxWidth, maxHeight],
+        [0.9, 0.95, 0.9, 0.95],
+        [-1, NaN, 0.7, 0.8],
+        [1e9, 1e9, maxWidth, maxHeight],
       ] as const) {
         const slot = {
-          kind, width: 24000, height: 16000, alt: "注", url: "synthetic",
-          displayWidthEm: width, displayHeightEm: height, publisherStyle: legacy,
-          verticalAlign: "baseline", offsetUtf16: 0,
+          kind,
+          width: 24000,
+          height: 16000,
+          alt: "注",
+          url: "synthetic",
+          displayWidthEm: width,
+          displayHeightEm: height,
+          publisherStyle: legacy,
+          verticalAlign: "baseline",
+          offsetUtf16: 0,
         };
         const metrics = inlineImageMetrics(kind, slot);
-        expect(metrics.style).toMatchObject({ width: w + "em", height: h + "em", verticalAlign: "baseline" });
-        const sample = { ...chapter(), key: "sample", paragraphs: [{ id: "p", index: 0, text: "x".repeat(40) }] };
+        expect(metrics.style).toMatchObject({
+          width: w + "em",
+          height: h + "em",
+          verticalAlign: "baseline",
+        });
+        const sample = {
+          ...chapter(),
+          key: "sample",
+          paragraphs: [{ id: "p", index: 0, text: "x".repeat(40) }],
+        };
         const target = chapter();
         Object.assign(target.paragraphs[0]!, {
-          text: "", inlineImages: Array.from({ length: 100 }, (_, occurrence) => ({ ...slot, occurrence })),
+          text: "",
+          inlineImages: Array.from({ length: 100 }, (_, occurrence) => ({ ...slot, occurrence })),
         });
         const pages = measureBookPages(kind, [sample, target], 0, "synthetic", 1);
-        expect(pages.chapterPages[1]).toBe(Math.round(100 * w * Math.max(1, h) / 40));
+        expect(pages.chapterPages[1]).toBe(Math.round((100 * w * Math.max(1, h)) / 40));
       }
       const old = inlineImageMetrics(kind, { displayWidthEm: Infinity, publisherStyle: legacy });
       expect(old.style).toMatchObject({ width: "0.7em", height: "0.8em", verticalAlign: "sub" });
-      expect(inlineImageMetrics(kind, { verticalAlign: "invalid" }, {
-        imageWidthEm: 0.6, imageHeightEm: 0.9, imageVerticalAlign: "text-bottom",
-      }).style).toMatchObject({ width: "0.6em", height: "0.9em", verticalAlign: "text-bottom" });
-      expect(inlineImageMetrics(kind, { width: 24000, height: 16000 })).toEqual(inlineImageMetrics(kind));
+      expect(
+        inlineImageMetrics(
+          kind,
+          { verticalAlign: "invalid" },
+          {
+            imageWidthEm: 0.6,
+            imageHeightEm: 0.9,
+            imageVerticalAlign: "text-bottom",
+          },
+        ).style,
+      ).toMatchObject({ width: "0.6em", height: "0.9em", verticalAlign: "text-bottom" });
+      expect(inlineImageMetrics(kind, { width: 24000, height: 16000 })).toEqual(
+        inlineImageMetrics(kind),
+      );
     });
   }
 });

@@ -57,8 +57,7 @@ export function resetClientTypographyFields(
   fields: readonly ClientTypographyField[],
 ): ClientTypographyOverride {
   let next = contractFields(value);
-  for (const field of fields)
-    if (field !== "visualScale") next = resetTypographyField(next, field);
+  for (const field of fields) if (field !== "visualScale") next = resetTypographyField(next, field);
   return withScale(next, fields.includes("visualScale") ? undefined : value.font?.visualScale);
 }
 

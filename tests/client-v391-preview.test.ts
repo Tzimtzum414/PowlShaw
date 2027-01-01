@@ -34,20 +34,37 @@ function fixture(prefix = http, hidden = false) {
     hasHeimu: hidden,
   };
   const chapter = {
-    index: 1, key: "c", title: "chapter", html: "", wordCount: 0,
-    windowId: "demo", windowInvalidated: signal,
+    index: 1,
+    key: "c",
+    title: "chapter",
+    html: "",
+    wordCount: 0,
+    windowId: "demo",
+    windowInvalidated: signal,
     imageUrl: prefix + "first",
     paragraphs: [
       { ...row, index: 0, imageUrl: prefix + "first", imageMetadata: { occurrence: 5 } },
-      { ...row, index: 1, inlineImages: [
-        { occurrence: 2, kind: "inline" as const, url: prefix + image, offsetUtf16: 0, alt: "inline" },
-      ] },
+      {
+        ...row,
+        index: 1,
+        inlineImages: [
+          {
+            occurrence: 2,
+            kind: "inline" as const,
+            url: prefix + image,
+            offsetUtf16: 0,
+            alt: "inline",
+          },
+        ],
+      },
       paragraph,
     ],
   };
   const binding = { bookId: "book", chapterKey: "c", chapterIndex: 1, windowId: "demo", signal };
   const scope: ReaderPreviewScope = {
-    bookId: "book", chapters: [chapter], getPreviewWindow: () => binding,
+    bookId: "book",
+    chapters: [chapter],
+    getPreviewWindow: () => binding,
   };
   return { controller, scope, chapter, binding, paragraph };
 }
@@ -56,28 +73,52 @@ describe("reader preview boundaries", () => {
   it("selects nested pages, repeated terms and legacy printed labels", () => {
     const entries = [
       { id: "one", term: "Term", printedLabel: "x", excerpt: "old" },
-      { subentries: [{ subentries: [{ id: "two", term: "Term", pages: [
-        { printedPageLabel: " iv " }, { printedPageLabel: "5–7", target },
-      ] }] }] },
+      {
+        subentries: [
+          {
+            subentries: [
+              {
+                id: "two",
+                term: "Term",
+                pages: [{ printedPageLabel: " iv " }, { printedPageLabel: "5–7", target }],
+              },
+            ],
+          },
+        ],
+      },
     ];
     const pages = readerIndexEntries(entries, row, "two")[0]!.pages;
     expect(pages.map((p) => p.printedPageLabel)).toEqual(["iv", "5–7"]);
     expect(pages[1]?.target).toEqual(target);
     expect(readerIndexEntries(entries, row)[0]?.pages[0]).toMatchObject({
-      printedPageLabel: "x", excerpt: "old",
+      printedPageLabel: "x",
+      excerpt: "old",
     });
     expect(readerIndexEntries(entries, row, "unknown")).toEqual([]);
   });
 
   it("bounds cycles and retains unresolved, see-also and partially damaged rows", () => {
-    const entries: unknown[] = [null, { id: "a", paragraphIndex: 2, seeAlso: [1, "Other"] },
-      { id: "b", term: "Term", pages: [] }, { id: "c", term: "Term", pages: [
-        null, {}, { printedPageLabel: 1 }, { printedLabel: "  " },
-        { printedPageLabel: "v", candidates: [null] },
-      ] }];
+    const entries: unknown[] = [
+      null,
+      { id: "a", paragraphIndex: 2, seeAlso: [1, "Other"] },
+      { id: "b", term: "Term", pages: [] },
+      {
+        id: "c",
+        term: "Term",
+        pages: [
+          null,
+          {},
+          { printedPageLabel: 1 },
+          { printedLabel: "  " },
+          { printedPageLabel: "v", candidates: [null] },
+        ],
+      },
+    ];
     entries.push({ subentries: entries });
     expect(readerIndexEntries(entries, row)[0]).toMatchObject({
-      term: "索引", pages: [], seeAlso: ["Other"],
+      term: "索引",
+      pages: [],
+      seeAlso: ["Other"],
     });
     expect(readerIndexEntries(entries, row, "b")[0]?.pages).toEqual([]);
     expect(readerIndexEntries(entries, row, "c")[0]?.pages).toEqual([{ printedPageLabel: "v" }]);
@@ -108,57 +149,73 @@ describe("reader preview boundaries", () => {
     const stale = { ...binding, signal: new AbortController().signal };
     expect(previewImage({ ...scope, getPreviewWindow: () => stale }, target)).toBeUndefined();
     for (const prefix of [
-      "http://psreader.localhost.invalid/v3/demo/", "http://psreader.localhost:80/v3/demo/",
-      "psreader://localhost:7/v3/demo/", "psreader://x@localhost/v3/demo/",
-      "https://example.invalid/v3/demo/", "psreader://localhost/v3/other/",
-      http + "%2e%2e/", native + "a%252f", native + "../", http + "?",
+      "http://psreader.localhost.invalid/v3/demo/",
+      "http://psreader.localhost:80/v3/demo/",
+      "psreader://localhost:7/v3/demo/",
+      "psreader://x@localhost/v3/demo/",
+      "https://example.invalid/v3/demo/",
+      "psreader://localhost/v3/other/",
+      http + "%2e%2e/",
+      native + "a%252f",
+      native + "../",
+      http + "?",
     ]) {
       paragraph.imageUrl = prefix + image;
       expect(previewImage(scope, target)).toBeUndefined();
     }
   });
 
-  it.each(["mouse", "keyboard", "touch"])("isolates %s preview activation and permits 下章", (input) => {
-    const { chapter } = fixture();
-    const destination = { type: "chapter", chapterKey: "c", chapterIndex: 1 } as const;
-    const button = new EventTarget();
-    const close = vi.fn();
-    const open = vi.fn(() => {
-      bindPreviewDismissal(button, chapter.windowInvalidated, close);
-      return true;
-    });
-    const navigate = vi.fn();
-    const progress = vi.fn();
-    let channel = "annotation";
-    let kind = "glossary";
-    button.addEventListener("click", (event) => {
-      if (activateReaderPreview(event, () =>
-        !chapterNavigation({ channel, kind, target: destination }, chapter) && open(),
-      )) return;
-      navigate();
-    });
-    const click = () => {
-      const event = Object.assign(new Event("click", { cancelable: true }), {
-        detail: input === "keyboard" ? 0 : 1, pointerType: input,
+  it.each(["mouse", "keyboard", "touch"])(
+    "isolates %s preview activation and permits 下章",
+    (input) => {
+      const { chapter } = fixture();
+      const destination = { type: "chapter", chapterKey: "c", chapterIndex: 1 } as const;
+      const button = new EventTarget();
+      const close = vi.fn();
+      const open = vi.fn(() => {
+        bindPreviewDismissal(button, chapter.windowInvalidated, close);
+        return true;
       });
-      if (button.dispatchEvent(event)) progress();
-      else {
-        const escape = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
-        expect(button.dispatchEvent(escape)).toBe(false);
-      }
-    };
-    for (kind of ["footnote", "annotation", "glossary", "index", "page_reference"]) click();
-    channel = "navigation";
-    kind = "index_reference";
-    click();
-    expect(open).toHaveBeenCalledTimes(6);
-    expect(close).toHaveBeenCalledTimes(6);
-    expect(navigate).not.toHaveBeenCalled();
-    expect(progress).not.toHaveBeenCalled();
-    kind = "nav";
-    click();
-    expect(navigate).toHaveBeenCalledOnce();
-  });
+      const navigate = vi.fn();
+      const progress = vi.fn();
+      let channel = "annotation";
+      let kind = "glossary";
+      button.addEventListener("click", (event) => {
+        if (
+          activateReaderPreview(
+            event,
+            () => !chapterNavigation({ channel, kind, target: destination }, chapter) && open(),
+          )
+        )
+          return;
+        navigate();
+      });
+      const click = () => {
+        const event = Object.assign(new Event("click", { cancelable: true }), {
+          detail: input === "keyboard" ? 0 : 1,
+          pointerType: input,
+        });
+        if (button.dispatchEvent(event)) progress();
+        else {
+          const escape = Object.assign(new Event("keydown", { cancelable: true }), {
+            key: "Escape",
+          });
+          expect(button.dispatchEvent(escape)).toBe(false);
+        }
+      };
+      for (kind of ["footnote", "annotation", "glossary", "index", "page_reference"]) click();
+      channel = "navigation";
+      kind = "index_reference";
+      click();
+      expect(open).toHaveBeenCalledTimes(6);
+      expect(close).toHaveBeenCalledTimes(6);
+      expect(navigate).not.toHaveBeenCalled();
+      expect(progress).not.toHaveBeenCalled();
+      kind = "nav";
+      click();
+      expect(navigate).toHaveBeenCalledOnce();
+    },
+  );
 
   it("reports load errors once and discards callbacks after leaving the image", () => {
     const { controller } = fixture();
@@ -188,7 +245,9 @@ describe("reader preview boundaries", () => {
     const block = () => ({ ...paragraph, imageKind: "illustration" as const });
     expect(previewImage(scope, target)).toBeUndefined();
     expect(galleryBlockResource(chapter, block())).toBe(false);
-    expect(previewImage({ ...scope, getPreviewWindow: old.scope.getPreviewWindow }, target)).toBeUndefined();
+    expect(
+      previewImage({ ...scope, getPreviewWindow: old.scope.getPreviewWindow }, target),
+    ).toBeUndefined();
     paragraph.imageUrl = prefix.replace("/demo/", "/new/") + image;
     expect(previewImage(scope, target)?.src).toBe(paragraph.imageUrl);
     expect(galleryBlockResource(chapter, block())).toBe(true);
@@ -221,14 +280,22 @@ describe("reader preview boundaries", () => {
   });
 
   it("keeps W02 duplicate labels distinct and tolerates malformed target fields", () => {
-    const entries = readerIndexEntries([
-      { id: "other", term: "Term", paragraphIndex: 1, pages: [] },
-      { id: "here", term: "Term", paragraphIndex: 2, pages: [
-        { printedPageLabel: "12", definitionId: "a", target },
-        { printedPageLabel: "12", definitionId: "b", hasHeimu: true },
-        { printedPageLabel: "xiv", target: { ...target, caption: {} } },
-      ] },
-    ], row);
+    const entries = readerIndexEntries(
+      [
+        { id: "other", term: "Term", paragraphIndex: 1, pages: [] },
+        {
+          id: "here",
+          term: "Term",
+          paragraphIndex: 2,
+          pages: [
+            { printedPageLabel: "12", definitionId: "a", target },
+            { printedPageLabel: "12", definitionId: "b", hasHeimu: true },
+            { printedPageLabel: "xiv", target: { ...target, caption: {} } },
+          ],
+        },
+      ],
+      row,
+    );
     expect(entries.length).toBe(1);
     expect(selectIndexPages(entries, "Term").length).toBe(3);
     expect(selectIndexPages(entries, "12", "b")).toEqual([entries[0]!.pages[1]]);
@@ -238,9 +305,17 @@ describe("reader preview boundaries", () => {
 
   it("blocks hidden source and destination jumps without swallowing explicit chapter nav", () => {
     const { chapter, paragraph } = fixture(http, true);
-    const ref = { channel: "navigation", kind: "toc", target: {
-      type: "text" as const, chapterKey: "c", chapterIndex: 1, paragraphIndex: 2, startUtf16: 0,
-    } };
+    const ref = {
+      channel: "navigation",
+      kind: "toc",
+      target: {
+        type: "text" as const,
+        chapterKey: "c",
+        chapterIndex: 1,
+        paragraphIndex: 2,
+        startUtf16: 0,
+      },
+    };
     expect(chapterNavigation(ref, chapter)).toBe(false);
     expect(galleryBlockResource(chapter, { ...paragraph, imageKind: "illustration" })).toBe(false);
     paragraph.hasHeimu = false;
@@ -262,14 +337,22 @@ describe("reader preview boundaries", () => {
   it("hides body, title, source, image and alt until manual reveal", () => {
     const { scope } = fixture(http, true);
     const note = {
-      id: "n", label: "covered-label", term: "covered-term", hasHeimu: true,
-      body: "covered-body", alt: "covered-alt", source: "covered-source", target,
+      id: "n",
+      label: "covered-label",
+      term: "covered-term",
+      hasHeimu: true,
+      body: "covered-body",
+      alt: "covered-alt",
+      source: "covered-source",
+      target,
     };
     expect(previewTargetHidden(scope.chapters, target)).toBe(true);
     const trigger = renderToStaticMarkup(createElement(InlineNote, { note, triggerId: "test" }));
     const closed = renderToStaticMarkup(createElement(InlineNoteBody, { note, scope }));
     expect(trigger + closed).not.toMatch(/covered-|<img|psreader/);
-    const opened = renderToStaticMarkup(createElement(InlineNoteBody, { note, scope, revealed: true }));
+    const opened = renderToStaticMarkup(
+      createElement(InlineNoteBody, { note, scope, revealed: true }),
+    );
     expect(opened).toContain("covered-alt");
     expect(opened).toContain("covered-body");
     expect(opened).toContain(http + image);
@@ -277,9 +360,15 @@ describe("reader preview boundaries", () => {
 
   it("conceals the target's paragraph even without a note-level flag", () => {
     const { scope, controller } = fixture(http, true);
-    const note = { id: "n", label: "covered-label", body: "covered-body",
-      target: { ...target, caption: "covered-caption" } };
-    const trigger = renderToStaticMarkup(createElement(InlineNote, { note, scope, triggerId: "test" }));
+    const note = {
+      id: "n",
+      label: "covered-label",
+      body: "covered-body",
+      target: { ...target, caption: "covered-caption" },
+    };
+    const trigger = renderToStaticMarkup(
+      createElement(InlineNote, { note, scope, triggerId: "test" }),
+    );
     const body = () => renderToStaticMarkup(createElement(InlineNoteBody, { note, scope }));
     expect(trigger + body()).not.toMatch(/covered-|<img|psreader/);
     controller.abort();
@@ -289,7 +378,12 @@ describe("reader preview boundaries", () => {
 
   it("ignores annotation URLs and fails closed after release or a late old-book lookup", () => {
     const { scope, controller } = fixture();
-    const note = { id: "n", label: "picture", body: "", target: { ...target, url: http + "first" } };
+    const note = {
+      id: "n",
+      label: "picture",
+      body: "",
+      target: { ...target, url: http + "first" },
+    };
     const render = (active: ReaderPreviewScope) =>
       renderToStaticMarkup(createElement(InlineNoteBody, { note, scope: active }));
     expect(render(scope)).not.toContain(http + "first");

@@ -84,7 +84,9 @@ describe("client excerpt layout", () => {
       ["single", "单栏"],
       ["double", "双栏"],
     ]);
-    const group = studio.match(/<SegmentTrack\b[^>]*aria-label="列数"[\s\S]*?<\/SegmentTrack>/)?.[0];
+    const group = studio.match(
+      /<SegmentTrack\b[^>]*aria-label="列数"[\s\S]*?<\/SegmentTrack>/,
+    )?.[0];
     expect(group).toContain('role="group"');
     expect(group).toContain("EXCERPT_COLUMNS.map");
     expect(group).toContain("min-h-[44px]");

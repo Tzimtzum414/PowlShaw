@@ -417,9 +417,9 @@ function PublisherOptions({
                 borderColor: active ? "var(--accent-vermilion)" : "var(--border-hair)",
                 backgroundColor: active ? "var(--bg-whisper)" : "transparent",
               }}
-                onClick={() => {
-                  if (!active) reader.onUpdatePrefs(modePatch(opt.value));
-                }}
+              onClick={() => {
+                if (!active) reader.onUpdatePrefs(modePatch(opt.value));
+              }}
             >
               <span className="ps-ui-label text-[14px] font-medium text-[var(--ink-primary)]">
                 {opt.title} {active && <Icon name="check" size={16} />}
@@ -442,9 +442,7 @@ function PublisherOptions({
             </button>
           )}
           {local && (
-            <p className="text-[var(--ink-secondary)]">
-              本书未指定的字体和字重会沿用全局设置。
-            </p>
+            <p className="text-[var(--ink-secondary)]">本书未指定的字体和字重会沿用全局设置。</p>
           )}
         </div>
       )}
@@ -914,9 +912,7 @@ function FontList({
     <div className="reader-font-picker" ref={picker}>
       <div className="ps-ui-label space-y-1 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
         <p>{local ? "仅本书" : "全局默认"} · 字体按字族分组，所有书共用收藏和视觉比例。</p>
-        <p>
-          字体同步包括字体选择、字重、视觉比例、收藏和分组。本机字体需要在其他设备上匹配。
-        </p>
+        <p>字体同步包括字体选择、字重、视觉比例、收藏和分组。本机字体需要在其他设备上匹配。</p>
         {!current && isEpub(reader) && (
           <p role="status" className="text-[var(--ink-primary)]">
             原文排版优先使用原书内嵌字体。选择下方字体将切换到智能排版。
@@ -1238,7 +1234,7 @@ function TypographyEditor(props: Props) {
   const controls = { ...reader, onUpdatePrefs: update };
   const global = source.globalPrefs ?? source.prefs;
   // Inspect sparse edits, never a projection with inherited family and weight filled in.
-  const fontEdits = local ? (stored && bookFields(stored).font) : global.typographyV2?.font;
+  const fontEdits = local ? stored && bookFields(stored).font : global.typographyV2?.font;
   const hasFontEdits =
     fontEdits?.family !== undefined ||
     fontEdits?.weight !== undefined ||
@@ -1337,14 +1333,14 @@ function TypographyEditor(props: Props) {
           <button
             type="button"
             aria-label={
-                local ? "编辑范围为仅本书，切换到全局默认" : "编辑范围为全局默认，切换到仅本书"
+              local ? "编辑范围为仅本书，切换到全局默认" : "编辑范围为全局默认，切换到仅本书"
             }
             aria-pressed={local}
             className="reader-action reader-scope"
-              title="切换编辑范围。字号、边距、栏数、行宽和翻页方式仅保存在本机"
-              onClick={() => setBookScope(!local)}
-            >
-              {local ? "仅本书" : "全局默认"}
+            title="切换编辑范围。字号、边距、栏数、行宽和翻页方式仅保存在本机"
+            onClick={() => setBookScope(!local)}
+          >
+            {local ? "仅本书" : "全局默认"}
             <Icon name={local ? "check" : "chevron-right"} size={16} />
           </button>
         )
@@ -1362,11 +1358,7 @@ function TypographyEditor(props: Props) {
               }}
             />
             {stored && (
-              <button
-                className="reader-action"
-                type="button"
-                onClick={resetBook}
-              >
+              <button className="reader-action" type="button" onClick={resetBook}>
                 恢复全局默认
               </button>
             )}

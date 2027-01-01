@@ -1304,8 +1304,10 @@ mod extension_tests {
         ] {
             assert!(update_extension_policy(&p, &patch).is_err());
         }
-        let mut active = ExtensionPolicy::default();
-        active.encrypted_translation_keys = true;
+        let active = ExtensionPolicy {
+            encrypted_translation_keys: true,
+            ..Default::default()
+        };
         assert!(
             merge_extension_policy(active, &json!({"encryptedTranslationKeys":false})).is_err()
         );

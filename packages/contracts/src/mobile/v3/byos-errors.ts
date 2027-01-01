@@ -75,12 +75,7 @@ export interface ByosFailure {
 }
 
 export type ByosAttemptOutcome =
-  | "running"
-  | "success"
-  | "partial"
-  | "failure"
-  | "cancelled"
-  | "interrupted";
+  "running" | "success" | "partial" | "failure" | "cancelled" | "interrupted";
 
 /** One local attempt, including unfinished work recovered after restart. */
 export interface ByosSyncAttemptRecord {

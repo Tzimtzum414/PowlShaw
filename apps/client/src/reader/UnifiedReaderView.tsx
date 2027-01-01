@@ -516,15 +516,24 @@ function previewChoices({ chapter, reference, indexEntries, definition }: Refere
   const label = typeof rawLabel === "string" ? rawLabel.trim() : "";
   const selected = selectIndexPages(indexEntries, label, reference.definitionId);
   const single = selected.length <= 1;
-  const hidden = !!(reference.hasHeimu || definition?.hasHeimu ||
-    indexEntries.some((entry) => entry.hasHeimu || entry.term.includes("[黑幕]")));
+  const hidden = !!(
+    reference.hasHeimu ||
+    definition?.hasHeimu ||
+    indexEntries.some((entry) => entry.hasHeimu || entry.term.includes("[黑幕]"))
+  );
   const related = indexEntries.flatMap((entry) => entry.seeAlso ?? []);
   for (const page of selected.length ? selected : [undefined]) {
-    const body = previewDefinition(chapter, page?.definitionId) ?? (single ? definition : undefined);
+    const body =
+      previewDefinition(chapter, page?.definitionId) ?? (single ? definition : undefined);
     const printed = page?.printedPageLabel ?? label;
-    const concealed = hidden || !!page?.hasHeimu || !!body?.hasHeimu ||
-      printed.includes("[黑幕]") || !!body?.body?.includes("[黑幕]");
-    const candidates = page?.candidates ?? (single ? reference.candidates : undefined) ?? body?.candidates;
+    const concealed =
+      hidden ||
+      !!page?.hasHeimu ||
+      !!body?.hasHeimu ||
+      printed.includes("[黑幕]") ||
+      !!body?.body?.includes("[黑幕]");
+    const candidates =
+      page?.candidates ?? (single ? reference.candidates : undefined) ?? body?.candidates;
     const before = choices.length;
     if (page?.previewKind !== "unavailable" && Array.isArray(candidates)) {
       for (const candidate of candidates) {
@@ -541,10 +550,13 @@ function previewChoices({ chapter, reference, indexEntries, definition }: Refere
     }
     if (choices.length === before) {
       const unavailable = page?.previewKind === "unavailable";
-      const excerpt = page?.excerpt || (!page && related.length ? "另见 " + related.join("、") : "");
+      const excerpt =
+        page?.excerpt || (!page && related.length ? "另见 " + related.join("、") : "");
       choices.push({
         label: printed,
-        target: unavailable ? undefined : page?.target ?? (single ? reference.target : undefined) ?? body?.target,
+        target: unavailable
+          ? undefined
+          : (page?.target ?? (single ? reference.target : undefined) ?? body?.target),
         definition: unavailable ? undefined : body,
         ...(!unavailable && excerpt && { excerpt }),
         concealed,
@@ -598,7 +610,7 @@ function inlinePreview(
   const row = element.closest<HTMLElement>(
     '[data-index-entry-id], [data-index-entry], [data-index-row], [data-role="index"], ' +
       '[data-role="index-entry"], [data-role="index_entry"], .reader-index-row, ' +
-      '.reader-index-entry, .index-entry',
+      ".reader-index-entry, .index-entry",
   );
   const line =
     element.closest<HTMLElement>("[data-para-index]") ??
@@ -625,12 +637,18 @@ function inlinePreview(
     return ref.kind === "index_reference" || ref.kind === "page_reference";
   });
   const target = reference?.target ?? definition?.target;
-  const entries = reference && target?.type === "image" && !pages.includes(reference)
-    ? []
-    : matchingIndexEntries(chapter, paragraph, row);
+  const entries =
+    reference && target?.type === "image" && !pages.includes(reference)
+      ? []
+      : matchingIndexEntries(chapter, paragraph, row);
   // A semantic chapter button remains a chapter button even inside an index.
-  if (reference?.channel === "navigation" && control?.matches(".reader-internal-link") &&
-      (reference.kind === "toc" || reference.kind === "nav" || String(reference.kind) === "chapter_nav"))
+  if (
+    reference?.channel === "navigation" &&
+    control?.matches(".reader-internal-link") &&
+    (reference.kind === "toc" ||
+      reference.kind === "nav" ||
+      String(reference.kind) === "chapter_nav")
+  )
     return;
   const indexRow =
     !!row ||
@@ -679,7 +697,12 @@ function inlinePreview(
     chapter,
     reference: reference
       ? { ...reference, ...(paragraph?.hasHeimu && { hasHeimu: true }) }
-      : { channel: "annotation", kind: "index_reference", anchor: { label }, hasHeimu: !!paragraph?.hasHeimu },
+      : {
+          channel: "annotation",
+          kind: "index_reference",
+          anchor: { label },
+          hasHeimu: !!paragraph?.hasHeimu,
+        },
     definition,
     indexEntries: entries,
     trigger: control ?? page ?? row ?? line ?? null,
@@ -722,26 +745,46 @@ function ReferencePopover({
   const [revealed, setRevealed] = useState<number | null>(null);
   const choices = previewChoices(preview).map((item) => ({
     ...item,
-    concealed: item.concealed || item.label.includes("[黑幕]") ||
-      !!item.excerpt?.includes("[黑幕]") || previewTargetHidden(chapters, item.target),
+    concealed:
+      item.concealed ||
+      item.label.includes("[黑幕]") ||
+      !!item.excerpt?.includes("[黑幕]") ||
+      previewTargetHidden(chapters, item.target),
   }));
   const choice = choices[selected] ?? choices[0]!;
   const { trigger, focus } = preview;
   const covered = choice.concealed && revealed !== selected;
   const body = covered ? "" : previewContent(choice, chapters);
   const label = preview.indexEntries[0]?.term || preview.reference.anchor?.label;
-  const title = !choices.some((item) => item.concealed) &&
-    typeof label === "string" && label && !label.includes("[黑幕]")
-    ? label : "引用预览";
+  const title =
+    !choices.some((item) => item.concealed) &&
+    typeof label === "string" &&
+    label &&
+    !label.includes("[黑幕]")
+      ? label
+      : "引用预览";
   const targetChapter = choice.target && previewChapter(chapters, choice.target);
-  const [originalTarget] = useState(() => new Map(
-    chapters.filter((item) => !item.deferred).map((item) => [item.index, {
-      key: item.key, signal: item.windowInvalidated, windowId: item.windowId,
-    }]),
-  ));
-  const initial = choice.target && choice.target.type !== "auxiliary"
-    ? originalTarget.get(choice.target.chapterIndex) : undefined;
-  const changedWindow = initial?.signal !== targetChapter?.windowInvalidated ||
+  const [originalTarget] = useState(
+    () =>
+      new Map(
+        chapters
+          .filter((item) => !item.deferred)
+          .map((item) => [
+            item.index,
+            {
+              key: item.key,
+              signal: item.windowInvalidated,
+              windowId: item.windowId,
+            },
+          ]),
+      ),
+  );
+  const initial =
+    choice.target && choice.target.type !== "auxiliary"
+      ? originalTarget.get(choice.target.chapterIndex)
+      : undefined;
+  const changedWindow =
+    initial?.signal !== targetChapter?.windowInvalidated ||
     initial?.windowId !== targetChapter?.windowId ||
     (targetChapter && initial?.key !== targetChapter.key);
   useLayoutEffect(() => {
@@ -813,7 +856,12 @@ function ReferencePopover({
     >
       <header className="inline-note-head">
         <strong className="ps-display-title">{title}</strong>
-        <button type="button" className="reader-action min-h-[44px] min-w-[44px]" aria-label="关闭" onClick={close}>
+        <button
+          type="button"
+          className="reader-action min-h-[44px] min-w-[44px]"
+          aria-label="关闭"
+          onClick={close}
+        >
           ×
         </button>
       </header>
@@ -1470,16 +1518,18 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
           break;
         }
       }
-      const location = reference.id && !indexEntries.length
-        ? referenceLocation(reference, displayedChapters)
-        : undefined;
+      const location =
+        reference.id && !indexEntries.length
+          ? referenceLocation(reference, displayedChapters)
+          : undefined;
       if (location) {
         openInternalLink.current(location);
         return;
       }
       const links = stage.current.querySelectorAll<HTMLElement>(".reader-internal-link");
       const trigger =
-        Array.from(links).find((link) => link.dataset.inlineRefId === reference.id) ?? stage.current;
+        Array.from(links).find((link) => link.dataset.inlineRefId === reference.id) ??
+        stage.current;
       setPreview({
         chapter,
         reference,
@@ -2401,7 +2451,11 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       {preview && preview.chapter === chapter && !chapter.windowInvalidated?.aborted && (
         <ReferencePopover
           preview={preview}
-          scope={{ bookId: book.id, chapters: displayedChapters, getPreviewWindow: reader.getPreviewWindow }}
+          scope={{
+            bookId: book.id,
+            chapters: displayedChapters,
+            getPreviewWindow: reader.getPreviewWindow,
+          }}
           close={() => setPreview((active) => (active === preview ? null : active))}
         />
       )}

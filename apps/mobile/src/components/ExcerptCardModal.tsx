@@ -13,7 +13,11 @@ import {
   saveOrDownloadBlob,
   type ExcerptCardStyle,
 } from "@/stats/exlibris-export";
-import { MOBILE_EXCERPT, mobileQuoteMetrics, type MobileExcerptColumns } from "@/stats/excerpt-layout";
+import {
+  MOBILE_EXCERPT,
+  mobileQuoteMetrics,
+  type MobileExcerptColumns,
+} from "@/stats/excerpt-layout";
 
 const COLUMN_OPTIONS = [
   { key: "auto", label: "自动" },
@@ -64,7 +68,11 @@ export function ExcerptCardModal({
   }, [onClose]);
 
   const theme = EXCERPT_PALETTES[style];
-  const { fontSize, leading, columns: columnCount } = useMemo(
+  const {
+    fontSize,
+    leading,
+    columns: columnCount,
+  } = useMemo(
     () =>
       mobileQuoteMetrics(quote, columns, (text, font) => {
         if (typeof document === "undefined") return Infinity;
@@ -176,7 +184,11 @@ export function ExcerptCardModal({
             </div>
           </div>
 
-          <div role="group" aria-label="列数" className="flex shrink-0 flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="列数"
+            className="flex shrink-0 flex-wrap items-center gap-2"
+          >
             <span className="ps-ui-micro">列数</span>
             <div className="grid flex-1 grid-cols-3 gap-2">
               {COLUMN_OPTIONS.map((item) => (
@@ -194,7 +206,11 @@ export function ExcerptCardModal({
             </div>
           </div>
 
-          <div role="group" aria-label="风格" className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-4">
+          <div
+            role="group"
+            aria-label="风格"
+            className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-4"
+          >
             {EXCERPT_STYLE_LIST.map((item) => (
               <button
                 key={item.key}

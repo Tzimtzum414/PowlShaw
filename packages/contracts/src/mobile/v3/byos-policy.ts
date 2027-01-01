@@ -117,8 +117,6 @@ export type ByosPolicyContractTests = [
       : false
   >,
   noDeviceLayout: Expect<
-    Extract<PortableSetting, (typeof BYOS_DEVICE_LOCAL_FIELDS)[number]> extends never
-      ? true
-      : false
+    Extract<PortableSetting, (typeof BYOS_DEVICE_LOCAL_FIELDS)[number]> extends never ? true : false
   >,
 ];

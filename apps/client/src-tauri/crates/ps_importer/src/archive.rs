@@ -1194,7 +1194,7 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
     let prepared = prepare(file, false, None)?;
     ensure!(prepared.chapters.len() == count, "EPUB spine changed");
     let tx = p.db.unchecked_transaction()?;
-    let mut sink = Sink::new(&tx, book)?;
+    let sink = Sink::new(&tx, book)?;
     let mut matched = vec![];
     for (i, ch) in prepared.chapters.iter().enumerate() {
         let spine:String=tx.query_row("SELECT id FROM spine_items WHERE book_id=?1 AND ordinal=?2 AND href=?3 AND coalesce(stable_chapter_key,href)=?3
@@ -1205,7 +1205,7 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
     for (ch, spine) in prepared.chapters.iter().zip(matched) {
         ch.style(&tx, &spine)?;
     }
-    prepared.save_presentation(&mut sink)?;
+    prepared.save_presentation(&sink)?;
 
     ensure!(
         file.metadata()?.len() == size && file.metadata()?.modified().ok() == stamp,

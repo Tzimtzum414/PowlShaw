@@ -52,11 +52,12 @@ interface PreviewFields {
   readonly caption?: string;
 }
 
-type PreviewTarget = PreviewFields & (
-  | ReaderInternalTarget
-  | { readonly type: "candidates"; readonly candidates: readonly PreviewCandidate[] }
-  | { readonly type: "unavailable" }
-);
+type PreviewTarget = PreviewFields &
+  (
+    | ReaderInternalTarget
+    | { readonly type: "candidates"; readonly candidates: readonly PreviewCandidate[] }
+    | { readonly type: "unavailable" }
+  );
 type ImageTarget = Extract<PreviewTarget, { type: "image" }>;
 
 interface PreviewCandidate extends PreviewFields {
@@ -74,16 +75,18 @@ interface PreviewDetails extends PreviewFields {
   readonly candidates?: readonly PreviewCandidate[];
 }
 
-export type InlineFootnote = Omit<ReaderInlineNote, "kind"> & PreviewDetails & {
-  readonly kind?: PreviewKind;
-  readonly referenceKind?: PreviewKind;
-  readonly runs?: readonly PureFootnoteRun[];
-  readonly alternatives?: readonly InlineFootnote[];
-  readonly point?: boolean;
-};
+export type InlineFootnote = Omit<ReaderInlineNote, "kind"> &
+  PreviewDetails & {
+    readonly kind?: PreviewKind;
+    readonly referenceKind?: PreviewKind;
+    readonly runs?: readonly PureFootnoteRun[];
+    readonly alternatives?: readonly InlineFootnote[];
+    readonly point?: boolean;
+  };
 
 export function annotationNote(
-  ref: Omit<ReaderAnnotationRef, "kind" | "target"> & PreviewDetails & { readonly kind: PreviewKind },
+  ref: Omit<ReaderAnnotationRef, "kind" | "target"> &
+    PreviewDetails & { readonly kind: PreviewKind },
   definition?: Omit<ReaderAnnotationBody, "target"> & PreviewDetails,
 ): InlineFootnote {
   const target = ref.target ?? definition?.target;
@@ -319,7 +322,6 @@ export function segmentInlineFootnotes(
   };
 }
 
-
 interface InlineNoteProps {
   readonly scope?: ReaderPreviewScope | undefined;
   readonly note: InlineFootnote;
@@ -414,28 +416,37 @@ function previewKind(note: InlineFootnote): PreviewKind {
 
 function hiddenTarget(note: InlineFootnote, scope?: ReaderPreviewScope) {
   const target = note.target;
-  return !!scope && !!target && target.type !== "candidates" && target.type !== "unavailable" &&
-    previewTargetHidden(scope.chapters, target);
+  return (
+    !!scope &&
+    !!target &&
+    target.type !== "candidates" &&
+    target.type !== "unavailable" &&
+    previewTargetHidden(scope.chapters, target)
+  );
 }
 
 function noteTitle(note: InlineFootnote, scope?: ReaderPreviewScope) {
   const kind = previewKind(note);
   const title = titles[kind] ?? "预览";
-  if (previewContent(note).covered || hiddenTarget(note, scope) ||
-      (Array.isArray(note.candidates) && note.candidates.some((item) => item?.hasHeimu)))
+  if (
+    previewContent(note).covered ||
+    hiddenTarget(note, scope) ||
+    (Array.isArray(note.candidates) && note.candidates.some((item) => item?.hasHeimu))
+  )
     return title;
   const term = note.term ?? note.target?.term;
   const page = note.printedPageLabel ?? note.target?.printedPageLabel;
   const label = [term, page].filter(Boolean).join(" · ") || note.label;
   return typeof label === "string" && label && !label.includes(spoiler)
-    ? title + " · " + label : title;
+    ? title + " · " + label
+    : title;
 }
 
 function expandCandidates(notes: readonly InlineFootnote[]): InlineFootnote[] {
   return notes.flatMap((note) => {
     if (previewKind(note) === "unavailable") return [note];
-    const raw = note.candidates ??
-      (note.target?.type === "candidates" ? note.target.candidates : undefined);
+    const raw =
+      note.candidates ?? (note.target?.type === "candidates" ? note.target.candidates : undefined);
     const candidates = Array.isArray(raw)
       ? raw.filter((item): item is PreviewCandidate => !!item && typeof item === "object")
       : undefined;
@@ -479,11 +490,7 @@ function previewContent(note: InlineFootnote) {
   const target = note.target;
   const runs = note.runs;
   const runText = runs?.map((run) => (run.type === "break" ? "\n" : run.text)).join("") ?? "";
-  const body = runText.trim()
-    ? runText
-    : note.body.trim()
-      ? note.body
-      : note.text || target?.text;
+  const body = runText.trim() ? runText : note.body.trim() ? note.body : note.text || target?.text;
   const source = note.source ?? target?.source;
   const chapter = note.chapterTitle ?? target?.chapterTitle;
   const caption = note.caption ?? target?.caption ?? note.image?.caption;
@@ -503,8 +510,19 @@ function previewContent(note: InlineFootnote) {
       : body || note.excerpt || target?.excerpt || exact || "";
   const text = kind === "unavailable" || !full.trim() ? "" : location ? excerpt(full) : full;
   const protectedText = [
-    note.body, runText, full, source, chapter, caption, alt, note.label,
-    note.term, note.printedPageLabel, target?.term, target?.printedPageLabel, exact,
+    note.body,
+    runText,
+    full,
+    source,
+    chapter,
+    caption,
+    alt,
+    note.label,
+    note.term,
+    note.printedPageLabel,
+    target?.term,
+    target?.printedPageLabel,
+    exact,
   ];
   return {
     kind,
@@ -514,7 +532,9 @@ function previewContent(note: InlineFootnote) {
     source,
     caption,
     alt,
-    covered: !!note.hasHeimu || !!target?.hasHeimu ||
+    covered:
+      !!note.hasHeimu ||
+      !!target?.hasHeimu ||
       protectedText.some((value) => typeof value === "string" && value.includes(spoiler)),
   };
 }
@@ -649,7 +669,8 @@ function mountPointMarker(anchor: HTMLElement, label: string) {
     (placeholder.nodeType !== Node.TEXT_NODE ||
       placeholder.nextSibling ||
       placeholder.nodeValue !== label)
-  ) return;
+  )
+    return;
   const marker = anchor.ownerDocument.createElement("span");
   marker.setAttribute("data-ps-skip", "true");
   marker.setAttribute("aria-hidden", "true");
@@ -956,12 +977,7 @@ export function InlineNote({
                 ×
               </button>
             </header>
-            <div
-              className="inline-note-body"
-              ref={bodyRef}
-              tabIndex={0}
-              style={{ minHeight: 44 }}
-            >
+            <div className="inline-note-body" ref={bodyRef} tabIndex={0} style={{ minHeight: 44 }}>
               {group.length > 1 && (
                 <div
                   role="group"

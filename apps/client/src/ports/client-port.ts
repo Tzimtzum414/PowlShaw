@@ -310,6 +310,15 @@ function attemptTag(value: unknown): string | undefined {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value) ? value : undefined;
 }
 
+// Device-local unlock status must never be forwarded as a sync policy field.
+function stripUnlockStatus<T extends ByosExtensionPolicy>(
+  policy: T,
+): Omit<T, "translationKeysUnlocked"> {
+  const copy = { ...policy };
+  delete (copy as { translationKeysUnlocked?: boolean }).translationKeysUnlocked;
+  return copy;
+}
+
 function normalizeByosAttempts(value: unknown): ByosAttemptsResult {
   const rows = Array.isArray(value) ? value : errorRecord(value).entries;
   if (!Array.isArray(rows)) throw new Error("invalid_byos_attempts");
@@ -733,12 +742,8 @@ export interface ClientPort {
   listByosHistory?(): Promise<ByosHistoryResult>;
   listByosAttempts?(): Promise<ByosAttemptsResult>;
   getByosExtensionPolicy?(): Promise<ByosExtensionPolicy | null>;
-  updateByosExtensionPolicy?(
-    policy: Partial<ByosExtensionPolicy>,
-  ): Promise<ByosStatus>;
-  setByosTranslationKeySync?(
-    input: ByosTranslationKeySyncInput,
-  ): Promise<ByosStatus>;
+  updateByosExtensionPolicy?(policy: Partial<ByosExtensionPolicy>): Promise<ByosStatus>;
+  setByosTranslationKeySync?(input: ByosTranslationKeySyncInput): Promise<ByosStatus>;
   exportByosExtensions?(policy: ByosExtensionPolicy): Promise<ByosExtensionBundle | null>;
   applyByosExtensions?(bundle: ByosExtensionBundle): Promise<void>;
   sealTranslationKey?(input: SealTranslationKeyInput): Promise<TranslationKeyEnvelope>;
@@ -4319,8 +4324,10 @@ function createTauriClientAdapter(): ClientPort {
     getByosExtensionPolicy: () =>
       optionalNativeRead(tauriInvoke<ByosExtensionPolicy>("byos_get_extension_policy"), null),
     // The unlock status belongs to this device and is never a sync preference.
-    updateByosExtensionPolicy: ({ translationKeysUnlocked: _unlocked, ...policy }) =>
-      tauriInvoke<ByosStatus>("byos_update_extension_policy", { policy }),
+    updateByosExtensionPolicy: (policy) =>
+      tauriInvoke<ByosStatus>("byos_update_extension_policy", {
+        policy: stripUnlockStatus(policy),
+      }),
     setByosTranslationKeySync: (input) =>
       tauriInvoke<ByosStatus>("byos_set_translation_key_sync", {
         enabled: input.enabled,
@@ -4329,9 +4336,16 @@ function createTauriClientAdapter(): ClientPort {
         // A native rejection can echo the supplied passphrase. Never retry this write.
         throw new Error("byos_translation_key_sync_failed");
       }),
-    exportByosExtensions: ({ translationKeysUnlocked: _unlocked, ...policy }) =>
-      optionalNativeRead(tauriInvoke<ByosExtensionBundle>("byos_export_extensions", { policy }), null),
-    applyByosExtensions: mutation((bundle) => tauriInvoke<void>("byos_apply_extensions", { bundle })),
+    exportByosExtensions: (policy) =>
+      optionalNativeRead(
+        tauriInvoke<ByosExtensionBundle>("byos_export_extensions", {
+          policy: stripUnlockStatus(policy),
+        }),
+        null,
+      ),
+    applyByosExtensions: mutation((bundle) =>
+      tauriInvoke<void>("byos_apply_extensions", { bundle }),
+    ),
     sealTranslationKey: ({ passphrase, profileId, apiKey, vaultId, endpointOrigin }) =>
       tauriInvoke<TranslationKeyEnvelope>("byos_seal_translation_key", {
         passphrase,

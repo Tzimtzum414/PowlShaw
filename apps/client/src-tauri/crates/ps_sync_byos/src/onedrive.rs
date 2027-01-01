@@ -97,7 +97,12 @@ fn compact_journal(key: &str) -> Option<String> {
 fn expand_journal(name: &str) -> Option<String> {
     let (packed, file) = if let Some(encoded) = name.strip_prefix("pj-") {
         let (id, words) = encoded.split_at(encoded.len().checked_sub(72)?);
-        let mut words = words.as_bytes().chunks_exact(12).map(decode_word);
+        let mut words = words
+            .as_bytes()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|chunk| decode_word(chunk));
         let epoch = words.next()??;
         let seq = words.next()??;
         let mut hash = String::new();
@@ -113,7 +118,7 @@ fn expand_journal(name: &str) -> Option<String> {
         return None;
     }
     let mut device = String::new();
-    for digits in packed.as_bytes().chunks_exact(9) {
+    for digits in packed.as_bytes().as_chunks::<9>().0 {
         let mut value = decode_word(digits)?;
         let mut block = Vec::with_capacity(8);
         while value != 0 {

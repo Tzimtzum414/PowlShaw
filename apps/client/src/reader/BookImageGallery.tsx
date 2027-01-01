@@ -18,7 +18,10 @@ function isGalleryKind(kind: unknown) {
 // The gallery owns a separate native window. Its manifest maps each row ID
 // to that exact key, independently of chapter image occurrences.
 function galleryResource(url: string, id: string) {
-  const native = /^(?:http:\/\/psreader\.localhost|psreader:\/\/localhost)\/v3\/[A-Za-z0-9_-]+\/(gallery_[0-9]+)$/.exec(url);
+  const native =
+    /^(?:http:\/\/psreader\.localhost|psreader:\/\/localhost)\/v3\/[A-Za-z0-9_-]+\/(gallery_[0-9]+)$/.exec(
+      url,
+    );
   return native ? native[1] === id : localGalleryResource(url);
 }
 
@@ -46,7 +49,8 @@ function galleryItems(items: readonly BookImageItem[], chapters: readonly Reader
     if (imageKind !== undefined && !isGalleryKind(imageKind)) return false;
     if (kind !== undefined && !isGalleryKind(kind)) return false;
     const chapter = directory.get(item.chapterIndex);
-    if (!chapter || chapter.key !== item.chapterKey || chapter.windowInvalidated?.aborted) return false;
+    if (!chapter || chapter.key !== item.chapterKey || chapter.windowInvalidated?.aborted)
+      return false;
     if ("hasHeimu" in item && item.hasHeimu) return false;
     const blocks = loaded.get(item.chapterIndex);
     return blocks ? blocks.has(item.paragraphIndex) : isGalleryKind(imageKind ?? kind);
@@ -184,13 +188,21 @@ function GallerySession({
               disabled={!onPreviewImage || broken.has(item.url)}
               onClick={(event) => {
                 event.stopPropagation();
-                const owner = chapters.find((chapter) =>
-                  chapter.index === item.chapterIndex && chapter.key === item.chapterKey);
+                const owner = chapters.find(
+                  (chapter) =>
+                    chapter.index === item.chapterIndex && chapter.key === item.chapterKey,
+                );
                 if (!owner || owner.windowInvalidated?.aborted) return;
-                if (shouldScanFallback && !owner.paragraphs.some((paragraph) =>
-                  paragraph.index === item.paragraphIndex && paragraph.imageUrl === item.url &&
-                  galleryBlockResource(owner, paragraph),
-                )) return;
+                if (
+                  shouldScanFallback &&
+                  !owner.paragraphs.some(
+                    (paragraph) =>
+                      paragraph.index === item.paragraphIndex &&
+                      paragraph.imageUrl === item.url &&
+                      galleryBlockResource(owner, paragraph),
+                  )
+                )
+                  return;
                 onPreviewImage?.(item.url, item.alt || item.chapterTitle);
               }}
             >

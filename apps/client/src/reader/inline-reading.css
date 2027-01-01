@@ -313,8 +313,12 @@
   text-decoration: underline solid var(--ink-secondary);
   text-underline-offset: 0.2em;
 }
-.reader-internal-link:is([data-kind="index_reference"], [data-kind="page_reference"],
-  [data-kind="cross_reference"], [data-kind="glossary"]),
+.reader-internal-link:is(
+  [data-kind="index_reference"],
+  [data-kind="page_reference"],
+  [data-kind="cross_reference"],
+  [data-kind="glossary"]
+),
 .reader-index-term,
 .reader-page-ref,
 .reader-index-entry [data-inline-ref-id],

@@ -40,7 +40,13 @@ export type ReaderPreviewKind = "definition" | "excerpt" | "image" | "candidates
 
 /** Legacy navigation kinds may survive as originalKind on in-place previews. */
 export type ReaderNavigationKind =
-  "toc" | "nav" | "chapter_nav" | "internal_link" | "backlink" | "page_reference" | "index_reference";
+  | "toc"
+  | "nav"
+  | "chapter_nav"
+  | "internal_link"
+  | "backlink"
+  | "page_reference"
+  | "index_reference";
 
 export type ReaderInlineAnchor =
   | {
@@ -149,7 +155,11 @@ export interface ReaderAnnotationBody {
   readonly printedPageLabel?: string;
   readonly sourceRange?: { readonly startUtf16: number; readonly endUtf16: number };
   readonly candidates?: readonly ReaderInlineTargetCandidate[];
-  readonly image?: { readonly occurrence: number; readonly alt?: string; readonly caption?: string };
+  readonly image?: {
+    readonly occurrence: number;
+    readonly alt?: string;
+    readonly caption?: string;
+  };
   readonly hasHeimu?: boolean;
 }
 

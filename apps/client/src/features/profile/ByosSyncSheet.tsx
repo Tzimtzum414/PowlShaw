@@ -108,9 +108,7 @@ const extensionGroups = [
   },
   {
     title: "离线词典",
-    options: [
-      ["syncDictionaryCatalog", "词典目录、启用状态、顺序、来源与校验信息"],
-    ],
+    options: [["syncDictionaryCatalog", "词典目录、启用状态、顺序、来源与校验信息"]],
   },
   {
     title: "字体与阅读习惯",
@@ -150,8 +148,10 @@ function extensionFlags(value: ByosExtensionPolicy | undefined): ExtensionPatch 
 
 function isSyncCancelled(error: unknown) {
   const detail = error as { code?: unknown; message?: unknown } | null;
-  return (detail?.code ?? detail?.message ?? error) === "byos_sync_cancelled" ||
-    cloudError(error, "").code === "sync_cancelled";
+  return (
+    (detail?.code ?? detail?.message ?? error) === "byos_sync_cancelled" ||
+    cloudError(error, "").code === "sync_cancelled"
+  );
 }
 
 function failureText(failure: ByosFailure) {
@@ -961,12 +961,21 @@ function TranslationKeySync({
       {!onChange && <p className="profile-hint">请更新客户端后再设置加密同步。</p>}
       {active && !edit && onChange && (
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={button} disabled={busy}
-            onClick={() => begin(locked ? "unlock" : "refresh")}>
+          <button
+            type="button"
+            className={button}
+            disabled={busy}
+            onClick={() => begin(locked ? "unlock" : "refresh")}
+          >
             {label}
           </button>
           {!locked && (
-            <button type="button" className={button} disabled={busy} onClick={() => begin("rotate")}>
+            <button
+              type="button"
+              className={button}
+              disabled={busy}
+              onClick={() => begin("rotate")}
+            >
               更换口令
             </button>
           )}
@@ -997,17 +1006,35 @@ function TranslationKeySync({
           {edit === "rotate" && (
             <label className="profile-field">
               原口令
-              <input ref={current} className="min-h-[44px]" type="password" autoComplete="off" disabled={busy} />
+              <input
+                ref={current}
+                className="min-h-[44px]"
+                type="password"
+                autoComplete="off"
+                disabled={busy}
+              />
             </label>
           )}
           <label className="profile-field">
             {edit === "rotate" ? "新口令" : "加密口令"}
-            <input ref={first} className="min-h-[44px]" type="password" autoComplete="new-password" disabled={busy} />
+            <input
+              ref={first}
+              className="min-h-[44px]"
+              type="password"
+              autoComplete="new-password"
+              disabled={busy}
+            />
           </label>
           {changing && (
             <label className="profile-field">
               确认口令
-              <input ref={confirm} className="min-h-[44px]" type="password" autoComplete="new-password" disabled={busy} />
+              <input
+                ref={confirm}
+                className="min-h-[44px]"
+                type="password"
+                autoComplete="new-password"
+                disabled={busy}
+              />
             </label>
           )}
           <div className="flex flex-wrap gap-2">
@@ -1020,7 +1047,11 @@ function TranslationKeySync({
           </div>
         </form>
       )}
-      {error && <p className="profile-status" data-state="error" role="alert">{error}</p>}
+      {error && (
+        <p className="profile-status" data-state="error" role="alert">
+          {error}
+        </p>
+      )}
     </div>
   );
 }
@@ -1077,7 +1108,13 @@ function SyncPolicySettings({
           })}
           {title === "翻译接口" && (
             <TranslationKeySync
-              key={policy.translationKeysUnlocked ? "unlocked" : policy.encryptedTranslationKeys ? "locked" : "off"}
+              key={
+                policy.translationKeysUnlocked
+                  ? "unlocked"
+                  : policy.encryptedTranslationKeys
+                    ? "locked"
+                    : "off"
+              }
               enabled={policy.encryptedTranslationKeys}
               unlocked={policy.translationKeysUnlocked}
               disabled={disabled}
@@ -2418,8 +2455,16 @@ function useCloudRecords(port: CloudPort, tab: SyncTab, destination: string | nu
     }
   }
   return {
-    entries, attempts, loading, historyError: [historyError, attemptError].filter(Boolean).join(" "),
-    refresh, audit, operation, error, manageSpace, clear,
+    entries,
+    attempts,
+    loading,
+    historyError: [historyError, attemptError].filter(Boolean).join(" "),
+    refresh,
+    audit,
+    operation,
+    error,
+    manageSpace,
+    clear,
   };
 }
 
@@ -2463,20 +2508,23 @@ function useSyncInventory(enabled: boolean, byos: Props["byos"], list: Props["on
   return { inventory, loading, error, refresh, replace };
 }
 
-function pendingForDestination(status: ByosStatus & {
-  destinationPendingOps?: number;
-  pendingOpsForDestination?: number;
-  destination?: { pendingOps?: number };
-  destinationId?: string;
-  pendingOpsByDestination?: Record<string, number>;
-}) {
+function pendingForDestination(
+  status: ByosStatus & {
+    destinationPendingOps?: number;
+    pendingOpsForDestination?: number;
+    destination?: { pendingOps?: number };
+    destinationId?: string;
+    pendingOpsByDestination?: Record<string, number>;
+  },
+) {
   const byId = status.destinationId ? status.pendingOpsByDestination?.[status.destinationId] : null;
   return (
     syncCount(status.destinationPendingOps) ??
     syncCount(status.pendingOpsForDestination) ??
     syncCount(status.destination?.pendingOps) ??
     syncCount(byId) ??
-    syncCount(status.pendingOps) ?? 0
+    syncCount(status.pendingOps) ??
+    0
   );
 }
 
@@ -2519,14 +2567,21 @@ function SyncRecovery({
           {recovery === "folder" ? "检查文件夹" : "重新连接"}
         </button>
       )}
-      {recovery === "repair" && (repair ? (
-        <button type="button" className="profile-button" disabled={busy} onClick={repair}>
-          修复同步索引
-        </button>
-      ) : <p className="profile-hint">请更新客户端后修复同步索引。</p>)}
+      {recovery === "repair" &&
+        (repair ? (
+          <button type="button" className="profile-button" disabled={busy} onClick={repair}>
+            修复同步索引
+          </button>
+        ) : (
+          <p className="profile-hint">请更新客户端后修复同步索引。</p>
+        ))}
       {(recovery === "storage" || recovery === "books" || recovery === "settings") && (
         <button type="button" className="profile-button" onClick={() => navigate(recovery)}>
-          {recovery === "storage" ? "查看云端空间" : recovery === "books" ? "检查原书" : "查看同步设置"}
+          {recovery === "storage"
+            ? "查看云端空间"
+            : recovery === "books"
+              ? "检查原书"
+              : "查看同步设置"}
         </button>
       )}
       {(recovery === "retry" || failure.retryable === true) && (
@@ -2605,8 +2660,12 @@ export function ByosSyncSheet(props: Props) {
   const ready = connected && available && byos.available !== false && isTauriRuntime();
   const content = useSyncInventory(ready, byos, props.onListByosContent);
   const destination =
-    available && byos.available !== false && isTauriRuntime() && !showForm &&
-    !disconnect && !auth.exchanging
+    available &&
+    byos.available !== false &&
+    isTauriRuntime() &&
+    !showForm &&
+    !disconnect &&
+    !auth.exchanging
       ? JSON.stringify([
           byos.provider,
           byos.endpointLabel,
@@ -2631,22 +2690,24 @@ export function ByosSyncSheet(props: Props) {
   // Keep the book-specific retry target until a subsequent attempt supersedes it.
   const live =
     localFailure && (!latest?.time || latest.time <= localFailure.finishedAt) ? localFailure : null;
-  const recorded = live && latest?.failure && (
-    (live.failure.attemptId && live.failure.attemptId === latest.failure.attemptId) ||
-    (latest.time && latest.time >= live.startedAt)
-  );
+  const recorded =
+    live &&
+    latest?.failure &&
+    ((live.failure.attemptId && live.failure.attemptId === latest.failure.attemptId) ||
+      (latest.time && latest.time >= live.startedAt));
   const attemptTime = live?.startedAt ?? latest?.time;
-  const attempts = live && !recorded
-    ? [
-        ...records.attempts,
-        {
-          ...live.failure,
-          startedAt: live.startedAt,
-          outcome: "error",
-          trigger: live.book ? "book" : "manual",
-        },
-      ]
-    : records.attempts;
+  const attempts =
+    live && !recorded
+      ? [
+          ...records.attempts,
+          {
+            ...live.failure,
+            startedAt: live.startedAt,
+            outcome: "error",
+            trigger: live.book ? "book" : "manual",
+          },
+        ]
+      : records.attempts;
   const outdated = latest?.ended && lastSyncAt && latest.ended < lastSyncAt;
   const failure =
     live?.failure ??
@@ -2677,7 +2738,9 @@ export function ByosSyncSheet(props: Props) {
         },
       );
     }
-    return () => { extensionRequest.current++; };
+    return () => {
+      extensionRequest.current++;
+    };
   }, [destination, inventory, port, ready, syncing, tab]);
   const keyPolicy = extensionView ?? inventory?.policy?.extensions ?? byos.syncPolicy?.extensions;
   const policy: SyncPolicy = {
@@ -2864,12 +2927,13 @@ export function ByosSyncSheet(props: Props) {
           void records.refresh(true);
         }
       },
-      (failure) => setLocalFailure({
-        failure,
-        startedAt: time,
-        finishedAt: new Date().toISOString(),
-        ...(item && { book: item }),
-      }),
+      (failure) =>
+        setLocalFailure({
+          failure,
+          startedAt: time,
+          finishedAt: new Date().toISOString(),
+          ...(item && { book: item }),
+        }),
     );
   }
 
@@ -2879,18 +2943,25 @@ export function ByosSyncSheet(props: Props) {
     const extension = extensionGroups.some(({ options }) =>
       options.some(([key]) => Object.hasOwn(patch, key)),
     );
-    void runCloudAction(action, "正在保存…", "已保存同步设置。", "未能保存同步设置，请重试。", async () => {
-      try {
-        const status = extension && port.updateByosExtensionPolicy
-          ? await port.updateByosExtensionPolicy(patch)
-          : props.onUpdateByosPolicy
-            ? await props.onUpdateByosPolicy(patch)
-            : await port.updateByosPolicy(patch);
-        if (status) publish(status);
-      } finally {
-        await content.refresh();
-      }
-    });
+    void runCloudAction(
+      action,
+      "正在保存…",
+      "已保存同步设置。",
+      "未能保存同步设置，请重试。",
+      async () => {
+        try {
+          const status =
+            extension && port.updateByosExtensionPolicy
+              ? await port.updateByosExtensionPolicy(patch)
+              : props.onUpdateByosPolicy
+                ? await props.onUpdateByosPolicy(patch)
+                : await port.updateByosPolicy(patch);
+          if (status) publish(status);
+        } finally {
+          await content.refresh();
+        }
+      },
+    );
   }
 
   function changeEncryption(change: EncryptionChange) {
@@ -3158,17 +3229,24 @@ export function ByosSyncSheet(props: Props) {
                   <div className="profile-hint ps-tabular space-y-1">
                     <p>上次成功同步 · {lastSyncAt ? formatTime(lastSyncAt) : "尚未成功同步"}</p>
                     <p>
-                      最近一次尝试 · {live || latest
-                        ? (attemptTime ? formatTime(attemptTime) : "时间未知") + " · " +
+                      最近一次尝试 ·{" "}
+                      {live || latest
+                        ? (attemptTime ? formatTime(attemptTime) : "时间未知") +
+                          " · " +
                           (live ? "失败" : latest?.label)
-                        : records.loading ? "正在读取…" : records.historyError ? "暂时无法读取" : "暂无尝试"}
+                        : records.loading
+                          ? "正在读取…"
+                          : records.historyError
+                            ? "暂时无法读取"
+                            : "暂无尝试"}
                     </p>
                     {lastStage && <p>上次失败发生在“{lastStage}”阶段</p>}
                     <p>
                       冲突 {conflicts.length} 处 · 跳过{" "}
                       {byos.omittedBookFiles == null && !omittedBooks.length
-                        ? latest?.omitted ?? 0
-                        : omitted} 项
+                        ? (latest?.omitted ?? 0)
+                        : omitted}{" "}
+                      项
                     </p>
                   </div>
                   {records.historyError && (

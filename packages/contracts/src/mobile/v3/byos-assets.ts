@@ -22,8 +22,4 @@ export interface AssetManifestV1 {
 
 /** Local transfer state is separate from the portable manifest. */
 export type AssetTransferStatus =
-  | "not_present"
-  | "available_cloud"
-  | "downloading"
-  | "installed"
-  | "corrupt";
+  "not_present" | "available_cloud" | "downloading" | "installed" | "corrupt";

@@ -3482,8 +3482,8 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 let update = attempts::AttemptUpdate {
                     outcome: if partial { "partial" } else { "success" },
                     phase: "originals",
-                    upload_count: report.uploaded_books as usize,
-                    download_count: report.downloaded_books as usize,
+                    upload_count: report.uploaded_books,
+                    download_count: report.downloaded_books,
                     omitted_count: omitted,
                     ..attempts::AttemptUpdate::success()
                 };
@@ -3563,8 +3563,8 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                         let update = attempts::AttemptUpdate {
                             outcome: if partial { "partial" } else { "success" },
                             phase: "completed",
-                            upload_count: report.uploaded_books as usize,
-                            download_count: report.downloaded_books as usize,
+                            upload_count: report.uploaded_books,
+                            download_count: report.downloaded_books,
                             omitted_count,
                             ..attempts::AttemptUpdate::success()
                         };

@@ -48,12 +48,14 @@ function verifyVersions(files: typeof sources) {
   const code = major! * 10000 + minor! * 100 + patch!;
   equal(code, 30901);
   const gradle = files.gradle.split(/\r?\n/).map((line) => line.trim());
-  deepStrictEqual(gradle.filter((line) => /^versionCode\s*=/.test(line)), [
-    `versionCode = ${code}`,
-  ]);
-  deepStrictEqual(gradle.filter((line) => /^versionName\s*=/.test(line)), [
-    `versionName = "${version}"`,
-  ]);
+  deepStrictEqual(
+    gradle.filter((line) => /^versionCode\s*=/.test(line)),
+    [`versionCode = ${code}`],
+  );
+  deepStrictEqual(
+    gradle.filter((line) => /^versionName\s*=/.test(line)),
+    [`versionName = "${version}"`],
+  );
   deepStrictEqual(files.port.match(/^const CURRENT_APP_VERSION\s*=.*$/gm), [
     `const CURRENT_APP_VERSION = "${version}";`,
   ]);
@@ -230,10 +232,13 @@ describe("BYOS client port", () => {
       },
     ]);
     const { entries } = await nativePort().listByosAttempts!();
-    deepStrictEqual(entries.map((row) => row.failure), [
-      { code: "rate_limited", stage: "journal", status: 429, retryable: true },
-      { code: "interrupted", stage: "unknown", retryable: true },
-    ]);
+    deepStrictEqual(
+      entries.map((row) => row.failure),
+      [
+        { code: "rate_limited", stage: "journal", status: 429, retryable: true },
+        { code: "interrupted", stage: "unknown", retryable: true },
+      ],
+    );
     equal(JSON.stringify(entries).includes("<REDACTED>"), false);
   });
 

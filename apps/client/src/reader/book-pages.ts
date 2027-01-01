@@ -152,13 +152,21 @@ function positive(value: unknown) {
 }
 
 function imageFields(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? value as Record<string, unknown> : {};
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
 function alignment(value: unknown) {
-  if (value === "baseline" || value === "middle" || value === "super" ||
-      value === "sub" || value === "text-bottom" || value === "text-top" ||
-      value === "top" || value === "bottom") return value;
+  if (
+    value === "baseline" ||
+    value === "middle" ||
+    value === "super" ||
+    value === "sub" ||
+    value === "text-bottom" ||
+    value === "text-top" ||
+    value === "top" ||
+    value === "bottom"
+  )
+    return value;
 }
 
 const inlineKinds = new Set(["glyph", "rare-char", "inline", "formula", "note-icon", "emoji"]);
@@ -364,9 +372,7 @@ export function measureBookPages(
   const current = chapters[ordinal]!;
   const body = current.deferred ? undefined : bodyMetrics(current);
   const chapterTotal =
-    body?.fixedPages && !body.weight && !body.blocks.length
-      ? body.fixedPages
-      : Math.max(1, leaves);
+    body?.fixedPages && !body.weight && !body.blocks.length ? body.fixedPages : Math.max(1, leaves);
   const { last, samples: measured } = layout;
   if (
     last?.generation === generation &&
@@ -408,9 +414,7 @@ export function measureBookPages(
   const prose = body?.prose ?? current.wordCount;
   const nonTextLeaves = body ? body.fixedPages + illustrationLeaves(body, columnAspect) : 0;
   const textLeaves =
-    prose && (prose >= 32 || chapterTotal > 1)
-      ? Math.max(0, chapterTotal - nonTextLeaves)
-      : 0;
+    prose && (prose >= 32 || chapterTotal > 1) ? Math.max(0, chapterTotal - nonTextLeaves) : 0;
   measured.set(current.key, {
     weight,
     textLeaves,

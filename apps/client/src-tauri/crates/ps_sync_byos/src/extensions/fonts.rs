@@ -415,10 +415,10 @@ fn clear_portable_font(data: &mut Value) {
     for key in ["weight", "publisherMode", "visualScale"] {
         font.remove(key);
     }
-    if font.is_empty() {
-        if let Some(fields) = data.as_object_mut() {
-            fields.remove("font");
-        }
+    if font.is_empty()
+        && let Some(fields) = data.as_object_mut()
+    {
+        fields.remove("font");
     }
 }
 

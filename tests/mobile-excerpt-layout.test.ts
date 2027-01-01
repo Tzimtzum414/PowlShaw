@@ -61,7 +61,10 @@ describe("mobile excerpt columns", () => {
 
   it("minimizes height difference without reordering or mutating rows", () => {
     const rows = Object.freeze([2, 1, 2, 3, 2]);
-    expect(split(rows)).toEqual([[2, 1, 2], [3, 2]]);
+    expect(split(rows)).toEqual([
+      [2, 1, 2],
+      [3, 2],
+    ]);
     expect(split([1, 1, 1, 1, 1]).map((part) => part.length)).toEqual([3, 2]);
     expect(split([7, 2, 1, 3])).toEqual([[7], [2, 1, 3]]);
   });

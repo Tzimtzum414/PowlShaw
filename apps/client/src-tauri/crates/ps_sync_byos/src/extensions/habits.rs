@@ -49,7 +49,7 @@ impl PortableReadingHabitsV1 {
                 && self
                     .preferred_translation_profile
                     .as_deref()
-                    .map_or(true, super::valid_id),
+                    .is_none_or(super::valid_id),
             "invalid reading habits"
         );
         Ok(())
