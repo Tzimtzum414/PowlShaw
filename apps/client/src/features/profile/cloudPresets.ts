@@ -22,6 +22,7 @@ export const googleDriveTestingGuidance =
   "如果 Google 提示 403 或应用正在测试，请换用已获邀请的测试账号，或联系破晓管理员将你的 Google 账号加入测试名单。";
 
 export type ByosFailure = {
+  retryAfterSeconds?: number;
   code?: string;
   phase?: string;
   action?: string;
@@ -40,8 +41,20 @@ const failureAdvice: Record<string, string> = {
   root_invalid: "同步文件夹不可用，请检查目录和访问权限。",
   root_inaccessible: "无法访问同步文件夹，请检查文件夹的读写权限。",
   quota_exceeded: "云盘空间不足，请释放空间后重试。",
-  journal_gap: "同步日志缺少记录，请修复同步索引后重试。",
-  journal_corrupt: "同步日志校验失败，请修复同步索引后重试。",
+  journal_gap: "同步日志缺少记录，请检查云盘目录和文件是否完整。",
+  journal_corrupt: "同步日志校验失败，请检查云盘中的日志副本。",
+  journal_invalid: "同步日志格式无效，请检查云盘中的日志副本。",
+  journal_collision: "同步日志存在冲突，请检查云盘中的文件版本。",
+  extension_listing_incomplete: "扩展目录未完整列出，请检查云盘目录后重试。",
+  invalid_translation_key_envelope: "翻译密钥同步文件无效，请检查云盘中的副本。",
+  original_manifest_invalid: "云端原书清单无效，请在「原书管理」中重新同步。",
+  original_integrity: "原书校验失败，请检查本机文件后重新同步。",
+  cloud_object_missing: "云端文件缺失，请检查云盘目录。",
+  database_schema: "本机数据库结构不兼容，请更新应用。",
+  service_unavailable: "云盘服务暂时不可用，请稍后重试。",
+  unauthorized: "云盘认证失败，请重新连接云盘。",
+  forbidden: "云盘权限不足，请检查访问权限。",
+  interrupted: "上次同步意外中断，请重试。",
   typography_invalid: "阅读排版设置无效，请检查字体与排版偏好后重试。",
   database_busy: "本机数据库正忙，请稍后重试。",
   database_error: "无法读写本机数据库，请检查本机存储空间后重试。",
@@ -93,6 +106,17 @@ const stages: Record<string, string> = {
   auditing: "核查云端空间",
   pruning: "清理云端碎片",
   deleting: "删除云端原书",
+  deletion: "删除云端原书",
+  deletions: "处理云端删除记录",
+  reconcile: "核对云端记录",
+  credentials: "读取云盘授权",
+  refresh: "续期云盘授权",
+  vault: "访问云盘目录",
+  metadata: "同步进度与笔记",
+  database: "保存同步结果",
+  originals: "同步原书文件",
+  write: "测试写入权限",
+  diagnose: "网络诊断",
 };
 
 function identifier(value: unknown) {
@@ -217,6 +241,14 @@ export function cloudError(error: unknown, fallback: string): ByosFailure {
   const action = identifier(data?.action);
   const phase = data?.phase ?? data?.stage;
   const attemptId = data?.attemptId ?? data?.attempt_id;
+  const retryAfterRaw = data?.retryAfterSeconds ?? data?.retry_after_seconds;
+  const retryAfterSeconds =
+    typeof retryAfterRaw === "number" &&
+    Number.isInteger(retryAfterRaw) &&
+    retryAfterRaw >= 0 &&
+    retryAfterRaw <= 86400
+      ? retryAfterRaw
+      : undefined;
   const knownCode = (code && failureCode(code)) || failureCode(message);
   const advice = knownCode ? failureAdvice[knownCode] : undefined;
   const legacy =
@@ -229,7 +261,10 @@ export function cloudError(error: unknown, fallback: string): ByosFailure {
   const summary = data && (safeCloudSummary(message) || safeCloudSummary(data.errorSummary));
   const reason =
     (summary && !/^同步失败(?:，请检查网络和云盘配置后重试)?[。！]?$/.test(summary) && summary) ||
-    (legacy && classifyCloudNetworkError(diagnostic)) ||
+    ((legacy ||
+      (code &&
+        /^(?:timeout|offline|dns_error|proxy_error|tls_error|connection_reset)$/.test(code))) &&
+      classifyCloudNetworkError(diagnostic)) ||
     advice ||
     (httpStatus === 401 && failureAdvice.auth_expired) ||
     (httpStatus === 403 && failureAdvice.scope_insufficient) ||
@@ -241,6 +276,7 @@ export function cloudError(error: unknown, fallback: string): ByosFailure {
     ...(code && { code }),
     ...(typeof phase === "string" && phase.length <= 80 && { phase }),
     ...(typeof data?.retryable === "boolean" && { retryable: data.retryable }),
+    ...(retryAfterSeconds !== undefined && { retryAfterSeconds }),
     ...(action && { action }),
     ...(httpStatus && { httpStatus }),
     ...(typeof attemptId === "string" && /^[\w.-]{1,128}$/.test(attemptId) && { attemptId }),
@@ -272,7 +308,7 @@ if (cloudTests) {
       { code: "journal_gap", message: "<REDACTED> proxy", retryable: false },
       "未完成",
     );
-    expect(failure.message).toContain("修复同步索引");
+    expect(failure.message).toContain("检查云盘目录");
     expect(failure.retryable).toBe(false);
     expect(cloudError(new Error("<REDACTED>"), "未完成").message).toBe("未完成");
   });
@@ -448,32 +484,49 @@ export function readAutoSyncOnLaunch(initial = false) {
   }
 }
 
+const callbackEncoder = new TextEncoder();
+
+function validCallbackValue(value: string) {
+  return (
+    value.length > 0 &&
+    callbackEncoder.encode(value).length <= 2048 &&
+    !/[\p{Cc}\p{White_Space}\uFFFD]/u.test(value)
+  );
+}
+
 export function driveCallback(url: string, provider: DriveProvider) {
   try {
-    const parsed = new URL(url.trim());
-    const mobile =
-      parsed.protocol === "com.powlshaw.app:" &&
-      parsed.host === "oauth" &&
-      parsed.pathname === "/" + provider;
+    const raw = url.trim();
+    if (raw.includes("#") || /\p{Cc}|%(?![\da-f]{2})/iu.test(raw)) return null;
+    const parsed = new URL(raw);
+    const target = raw.slice(0, raw.indexOf("?"));
+    const mobile = target === `com.powlshaw.app://oauth/${provider}`;
     const desktop =
-      parsed.protocol === "http:" &&
-      parsed.hostname === "127.0.0.1" &&
-      !!parsed.port &&
-      parsed.pathname === "/oauth/" + provider;
+      Number(parsed.port) >= 1024 && target === `http://127.0.0.1:${parsed.port}/oauth/${provider}`;
+    if (!mobile && !desktop) return null;
+
     const params = parsed.searchParams;
-    if (
-      (!mobile && !desktop) ||
-      parsed.username ||
-      parsed.password ||
-      params.getAll("nonce").length !== 1 ||
-      params.getAll("code").length > 1
-    )
-      return null;
-    return {
-      nonce: params.get("nonce"),
-      code: params.get("code"),
-      error: params.has("error") ? params.get("error") || "access_denied" : null,
-    };
+    const direct = params.has("state");
+    if (direct && provider !== "onedrive") return null;
+    const key = direct ? "state" : "nonce";
+    const value = params.get(key);
+    if (!value || !/^[A-Za-z0-9_-]{16,128}$/.test(value)) return null;
+    const code = params.get("code");
+    const error = params.get("error");
+    if ((code === null) === (error === null)) return null;
+    for (const [name, field] of params) {
+      if (params.getAll(name).length !== 1) return null;
+      if (name === key) continue;
+      if (name === "code" || name === "error" || (direct && name === "session_state")) {
+        if (!validCallbackValue(field)) return null;
+      } else if (direct && error && name === "error_description") {
+        if (!field || callbackEncoder.encode(field).length > 4096) return null;
+      } else return null;
+    }
+    // Match sync.rs direct_nonce. Existing live, paste and restart consumers
+    // compare this opaque value with the one returned by the pending attempt.
+    const nonce = direct ? `direct_pkce:${mobile ? "mobile" : parsed.port}:${value}` : value;
+    return { nonce, code, error };
   } catch {
     return null;
   }

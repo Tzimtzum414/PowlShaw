@@ -124,7 +124,7 @@ commands!(
     byos_onedrive_auth_start("customClientId"),
     byos_onedrive_auth_finish("code","nonce","syncBookFiles","autoSyncOnLaunch"),
     byos_onedrive_auth_cancel("nonce"),
-    byos_diagnose_network("provider"),
+    byos_diagnose_network("provider","checkWrite"),
     byos_detect_local_proxies(),
     byos_cloud_quota(),
     byos_clear_history("clearAudit","clearHistory"),

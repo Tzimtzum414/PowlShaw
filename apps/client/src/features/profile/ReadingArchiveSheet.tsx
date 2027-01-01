@@ -1,13 +1,23 @@
 // 层次：时长与连续天数优先，年度热力图与时段分布次之，单书与完读书墙再次。
 // 沿用 --bg-sheet、--ink-primary、--border-hair、--ps-cal-tier1..3，文案清晰直白。
-import { memo, useCallback, useLayoutEffect, useRef, useMemo, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Icon, WarmDrawer } from "@/components/primitives";
-import { useBackHandler } from "@/ports/client-port";
+import { getClientPort, useBackHandler } from "@/ports/client-port";
 import type { ReadingStatsSummary, ShelfBook } from "@/ports/types";
 import {
   loadReadingIdleMinutes,
+  refreshReadingHabits,
   saveReadingIdleMinutes,
-  type ReadingIdleMinutes,
+  subscribeReadingHabits,
 } from "@/reader/readingTracker";
 import { Choices } from "./ProfileShared";
 import {
@@ -120,7 +130,29 @@ export function ReadingArchiveSheet({
   const handleSelectHeatDay = useCallback((date: string) => {
     setSelectedHeatDay((prev) => (prev === date ? null : date));
   }, []);
-  const [idleMin, setIdleMin] = useState<ReadingIdleMinutes>(() => loadReadingIdleMinutes());
+  const idleMin = useSyncExternalStore(
+    subscribeReadingHabits,
+    loadReadingIdleMinutes,
+    loadReadingIdleMinutes,
+  );
+  const [savingIdle, setSavingIdle] = useState(false);
+  const [idleError, setIdleError] = useState("");
+  useEffect(() => {
+    const port = getClientPort().readingHabits;
+    if (!open || !port) return;
+    let active = true;
+    void refreshReadingHabits(port).then(
+      () => {
+        if (active) setIdleError("");
+      },
+      () => {
+        if (active) setIdleError("读取计时设置失败，请稍后重试。");
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   const archive = useMemo(() => buildArchive(stats, books, period), [books, period, stats]);
   const bookMap = useMemo(() => new Map(books.map((b) => [b.id, b])), [books]);
@@ -459,16 +491,24 @@ export function ReadingArchiveSheet({
           <p className="profile-hint m-0">
             停留页面且未翻页或滑动超过设定时长后，自动暂停累计阅读时长。
           </p>
-          <Choices
+          <Choices<string>
             label="阅读计时静止暂停"
-            options={IDLE_OPTIONS}
-            value={String(idleMin) as "0" | "3" | "5" | "10"}
+            options={
+              IDLE_OPTIONS.some(([key]) => Number(key) === idleMin)
+                ? IDLE_OPTIONS
+                : [...IDLE_OPTIONS, [String(idleMin), `${idleMin} 分钟`]]
+            }
+            value={String(idleMin)}
+            disabled={savingIdle}
             onChange={(value) => {
-              const next = Number(value) as ReadingIdleMinutes;
-              setIdleMin(next);
-              saveReadingIdleMinutes(next);
+              setIdleError("");
+              setSavingIdle(true);
+              void saveReadingIdleMinutes(Number(value), getClientPort().readingHabits)
+                .catch(() => setIdleError("保存计时设置失败，请重试。"))
+                .finally(() => setSavingIdle(false));
             }}
           />
+          {idleError && <p role="alert">{idleError}</p>}
         </section>
       </div>
     </WarmDrawer>

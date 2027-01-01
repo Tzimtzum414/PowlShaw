@@ -319,6 +319,60 @@ fn quarantine_also_filters_previously_materialized_rows() -> Result<()> {
 }
 
 #[test]
+fn reading_habits_migrate_once_and_replay_zero_with_the_latest_style() -> Result<()> {
+    let a = database()?;
+    let b = database()?;
+    setting(
+        &a,
+        habits::SETTINGS_KEY,
+        json!({
+            "preferredDictionaryIds":["local"],"showAnnotationsByDefault":false,
+            "preferredTranslationProfile":"demo","localOnly":7,"defaultHighlightStyle":"wave"
+        }),
+    )?;
+    assert_eq!(habits::save_idle_minutes(&a, 3, true)?, 3);
+    assert_eq!(habits::save_idle_minutes(&a, 0, false)?, 0);
+    assert_eq!(habits::save_idle_minutes(&a, 10, true)?, 0);
+    assert!(extensions::client_setting(&a, "typography")?.is_none());
+    setting(
+        &a,
+        "typography",
+        json!({"defaultHighlightStyle":"line","fontSizePx":19}),
+    )?;
+    assert_eq!(export_habits(&a)?.unwrap().default_highlight_style, "line");
+    habits::sync_highlight_style(&a)?;
+    let local = extensions::client_setting(&a, habits::SETTINGS_KEY)?.unwrap();
+    assert_eq!(local["defaultHighlightStyle"], "line");
+    assert_eq!(local["localOnly"], 7);
+    let raw: String = a.query_row("SELECT habits_json FROM reading_habits_ext", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw)?,
+        json!(export_habits(&a)?)
+    );
+    let policy = ExtensionPolicy::default();
+    assert!(capture_snapshot(&a, "device", "writer", policy)? > 0);
+    transfer(&a, &b, ExtensionStream::Habits)?;
+    let mut incoming = export_habits(&b)?.unwrap();
+    assert_eq!(incoming.idle_pause_minutes, Some(0));
+    assert_eq!(incoming.preferred_dictionary_ids, ["local"]);
+    assert_eq!(
+        incoming.preferred_translation_profile.as_deref(),
+        Some("demo")
+    );
+    assert!(!incoming.show_annotations_by_default);
+    assert_eq!(
+        extensions::client_setting(&b, "typography")?.unwrap()["defaultHighlightStyle"],
+        "line"
+    );
+    incoming.idle_pause_minutes = None;
+    apply_habits(&b, &incoming)?;
+    assert_eq!(export_habits(&b)?.unwrap().idle_pause_minutes, None);
+    Ok(())
+}
+
+#[test]
 fn highlight_style_uses_native_fallback_and_clears_on_delete() -> Result<()> {
     let db = database()?;
     let layout =
@@ -353,6 +407,7 @@ fn highlight_style_uses_native_fallback_and_clears_on_delete() -> Result<()> {
     );
     native["defaultHighlightStyle"] = json!("fill");
     setting(&db, "typography", native)?;
+    prefs.default_highlight_style = "fill".into();
     assert_eq!(export_habits(&db)?, Some(prefs));
 
     replay_delete(&db, ExtensionEntityKind::ReadingHabits, "default")?;

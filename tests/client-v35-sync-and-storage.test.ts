@@ -113,12 +113,13 @@ it("sends scoped references without note content to the native snapshot validato
 });
 
 it("limits callback consumption to a matching provider and one nonce", () => {
-  const url = "com.powlshaw.app://oauth/onedrive?nonce=n&code=c";
-  expect(driveCallback(url, "onedrive")).toMatchObject({ nonce: "n", code: "c" });
+  const nonce = "expected01234567";
+  const url = `com.powlshaw.app://oauth/onedrive?nonce=${nonce}&code=c`;
+  expect(driveCallback(url, "onedrive")).toMatchObject({ nonce, code: "c" });
   expect(driveCallback(url, "gdrive")).toBeNull();
   expect(driveCallback(url + "&nonce=n", "onedrive")).toBeNull();
   expect(
-    driveCallback("http://127.0.0.1:31415/oauth/gdrive?nonce=x&error=denied", "gdrive"),
+    driveCallback(`http://127.0.0.1:31415/oauth/gdrive?nonce=${nonce}&error=denied`, "gdrive"),
   ).toMatchObject({ error: "denied", code: null });
   expect(
     driveCallback("https://example.invalid/oauth/onedrive?nonce=x&code=y", "onedrive"),
@@ -127,6 +128,53 @@ it("limits callback consumption to a matching provider and one nonce", () => {
   expect(currentPreset({ provider: "onedrive", connected: true, endpointLabel: "" })).toBe(
     "onedrive",
   );
+});
+
+it.each([
+  ["com.powlshaw.app://oauth/onedrive", "mobile"],
+  ["http://127.0.0.1:49152/oauth/onedrive", "49152"],
+])("binds pasted OneDrive callbacks to the correct attempt at %s", (target, destination) => {
+  const state = "expected01234567";
+  const direct = `direct_pkce:${destination}:${state}`;
+  const parse = (query: string) => driveCallback(`  ${target}?${query}  `, "onedrive");
+  expect(parse(`state=${state}&code=a%2Fb%2Bc&session_state=s`)).toEqual({
+    nonce: direct,
+    code: "a/b+c",
+    error: null,
+  });
+  expect(parse(`error=access_denied&error_description=no+consent&state=${state}`)).toEqual({
+    nonce: direct,
+    code: null,
+    error: "access_denied",
+  });
+  expect(parse(`nonce=${state}&code=c`)).toEqual({ nonce: state, code: "c", error: null });
+  expect(parse(`nonce=${state}&error=access_denied`)).toEqual({
+    nonce: state,
+    code: null,
+    error: "access_denied",
+  });
+  expect(parse("state=previous01234567&code=c")?.nonce).not.toBe(direct);
+  expect(parse("state=previous01234567&error=denied")?.nonce).not.toBe(direct);
+  expect(driveCallback(`${target}?state=${state}&code=c`, "gdrive")).toBeNull();
+  for (const invalid of [
+    `nonce=${state}&code=c&session_state=s`,
+    `nonce=${state}&error=e&error_description=bad`,
+    `state=${state}&nonce=${state}&code=c`,
+    `state=${state}&state=${state}&code=c`,
+    `state=${state}&code=c&code=d`,
+    `state=${state}&code=c&error=e`,
+    `state=${state}&error=e&error=e`,
+    `state=${state}&code=c&error_description=bad`,
+    `state=${state}&code=c&extra=x`,
+    `state=${state}&code=%xz`,
+    `state=${state}&code=c#`,
+    `nonce=${state}&code=%00`,
+    `nonce=${direct}&code=c`,
+    "state=short&code=c",
+    "code=c",
+  ]) {
+    expect(parse(invalid)).toBeNull();
+  }
 });
 
 it("sends OneDrive grants through the shared callback slot", async () => {
@@ -167,7 +215,7 @@ it("preserves independent proxy routes, automatic data limits and diagnostic seg
     ["byos_save_network_prefs", { prefs }],
     ["byos_network_changed", { networkType: "cellular" }],
     ["byos_trigger_sync", { automatic: true, trigger: "auto_launch", networkType: "cellular" }],
-    ["byos_diagnose_network", { provider: "onedrive" }],
+    ["byos_diagnose_network", { provider: "onedrive", checkWrite: false }],
   ]);
   for (const url of [
     "socks5h://user@localhost",
@@ -217,4 +265,23 @@ it("passes public coauthors and OpenType metadata through without dropping face 
   expect((await port.getSalonPostDetail("work")).authors).toEqual(authors);
   expect(await port.listSystemFonts!()).toEqual([{ ...font, stretch: "90%" }]);
   expect(await port.listCustomFonts()).toEqual([font]);
+});
+
+it("refreshes the SQLite timer after successful sync even if the progress event is lost", async () => {
+  const port = native();
+  const { loadReadingIdleMinutes } = await import("../apps/client/src/reader/readingTracker");
+  invoke
+    .mockResolvedValueOnce({ connected: true })
+    .mockResolvedValueOnce({ readingHabits: { idlePauseMinutes: 0 } });
+  await port.triggerByosSync("manual");
+  expect(loadReadingIdleMinutes()).toBe(0);
+  expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "byos_trigger_sync",
+    "prefs_get_typography",
+  ]);
+  invoke
+    .mockResolvedValueOnce({ connected: true })
+    .mockResolvedValueOnce({ readingHabits: { idlePauseMinutes: null } });
+  await port.triggerByosSync("manual");
+  expect(loadReadingIdleMinutes()).toBe(5);
 });

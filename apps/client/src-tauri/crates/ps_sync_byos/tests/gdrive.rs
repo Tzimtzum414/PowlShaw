@@ -3,10 +3,9 @@ use ps_sync_byos::MAX_SEGMENT;
 use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, ConnectionTestError, GoogleDrive, Journal,
     NetworkConfig, Operation, ProxyMode, Segment, SyncCancelled, SyncControl, apply_network_config,
-    chunk_timeout, current_active_control, default_network_config, object_limit, probe_timeout,
-    proxy_failure, quota_timeout, read_cloud_response, safe_cloud_path, send_cloud_request,
-    send_cloud_request_controlled, set_default_network_config, sleep_cancellable,
-    with_active_control,
+    current_active_control, default_network_config, object_limit, proxy_failure,
+    read_cloud_response, safe_cloud_path, send_cloud_request, send_cloud_request_controlled,
+    set_default_network_config, sleep_cancellable, system_proxy, with_active_control,
 };
 use reqwest::{Method, Url, blocking::Client};
 use serde_json::{Value, json};
@@ -1139,6 +1138,63 @@ fn cached_root_requires_identity_folder_type_marker_and_live_state() -> Result<(
         assert_eq!(requests[0].url.path(), "/drive/v3/files/folder_1");
         assert!(requests.iter().all(|r| r.method == "GET"));
     }
+    Ok(())
+}
+
+#[test]
+fn pinned_attempt_rejects_a_replacement_on_lookup_and_upload_recovery() -> Result<()> {
+    for upload in [false, true] {
+        let replacement = || {
+            ok(
+                json!({"files":[{"id":"other","name":"PowlShaw","appProperties":{"powlshawRoot":"v3"}}]}),
+            )
+        };
+        let mut replies = vec![root()];
+        if upload {
+            replies.push(ok(json!({"files":[]})));
+        }
+        replies.extend([(404, vec![]), (404, vec![]), replacement()]);
+        // A subsequent worker must not adopt the rejected folder either.
+        replies.extend([(404, vec![]), replacement()]);
+        let requests = exchange(replies, |port| {
+            let mut drive = GoogleDriveRemote::loopback(port, "test".into(), None)?;
+            assert_eq!(drive.pin_root_folder()?, "folder_1");
+            let error = if upload {
+                drive.put_new("x", b"data").unwrap_err()
+            } else {
+                drive.list("").unwrap_err()
+            };
+            assert_eq!(error.to_string(), "root_missing");
+            assert_eq!(drive.delete("x").unwrap_err().to_string(), "root_missing");
+            Ok(())
+        })?;
+        assert_eq!(
+            requests.iter().filter(|r| r.method == "POST").count(),
+            usize::from(upload)
+        );
+        assert!(requests.iter().all(|r| r.method != "DELETE"));
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_attempt_can_retry_a_transient_lookup_in_the_same_root() -> Result<()> {
+    let requests = exchange(
+        vec![
+            root(),
+            (404, vec![]),
+            ok(root_metadata()),
+            root(),
+            ok(json!({"files":[]})),
+        ],
+        |port| {
+            let mut drive = GoogleDriveRemote::loopback(port, "test".into(), None)?;
+            drive.pin_root_folder()?;
+            assert!(drive.list("")?.is_empty());
+            Ok(())
+        },
+    )?;
+    assert_eq!(requests[1].url, requests[4].url);
     Ok(())
 }
 

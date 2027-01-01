@@ -18,11 +18,15 @@ const triggers: Record<ByosSyncHistoryEntry["trigger"], string> = {
   auto_debounced: "阅读后自动同步",
   book: "单本同步",
   prune: "碎片清理",
+  audit: "云端核查",
+  delete: "删除云端原书",
 };
+const HISTORY_LIMIT = 30;
 const outcomes = {
   success: "已完成",
   partial: "部分未同步",
   cancelled: "已取消",
+  interrupted: "已中断",
   error: "失败",
   running: "同步中",
   unknown: "结果未知",
@@ -51,6 +55,7 @@ function outcomeKey(value: unknown): keyof typeof outcomes {
     case "cancelled":
       return "cancelled";
     case "partial":
+    case "interrupted":
     case "running":
       return value;
     default:
@@ -90,7 +95,7 @@ export function mergeSyncHistory(entries: readonly unknown[], attempts: readonly
     rows[index] = { ...rows[index], ...row };
     for (const key of keys) ids.set(key, index);
     if (durable) matched.add(index);
-    else if (time) legacyTimes.set(time, index);
+    else if (time && !keys.length) legacyTimes.set(time, index);
   }
   if (Array.isArray(entries)) entries.forEach((row) => add(row, false));
   if (Array.isArray(attempts)) attempts.forEach((row) => add(row, true));
@@ -112,6 +117,7 @@ export function mergeSyncHistory(entries: readonly unknown[], attempts: readonly
       const phase = syncStageLabel(
         failure?.phase ?? (typeof row.phase === "string" ? row.phase : undefined),
       );
+      const retryAfter = failure?.retryAfterSeconds ?? syncCount(row.retryAfterSeconds);
       return {
         key: index,
         trigger,
@@ -122,14 +128,16 @@ export function mergeSyncHistory(entries: readonly unknown[], attempts: readonly
         phase,
         failure,
         duration: syncCount(row.durationMs),
-        uploaded: syncCount(row.uploadedBooks),
-        downloaded: syncCount(row.downloadedBooks),
+        uploaded: syncCount(row.uploadedBooks) ?? syncCount(row.uploadCount),
+        downloaded: syncCount(row.downloadedBooks) ?? syncCount(row.downloadCount),
         bytes: syncCount(row.bytesTransferred),
         omitted: syncCount(row.omittedCount),
         conflicts: syncCount(row.conflictsCount),
+        retryAfterSeconds: retryAfter !== undefined && retryAfter <= 86400 ? retryAfter : undefined,
       };
     })
-    .sort((a, b) => (b.time ? Date.parse(b.time) : 0) - (a.time ? Date.parse(a.time) : 0));
+    .sort((a, b) => (b.time ? Date.parse(b.time) : 0) - (a.time ? Date.parse(a.time) : 0))
+    .slice(0, HISTORY_LIMIT);
 }
 
 const historyTests = (import.meta as ImportMeta & { vitest?: typeof import("vitest") }).vitest;
@@ -168,7 +176,7 @@ if (historyTests) {
         { attemptId: "b", startedAt },
       ],
     );
-    expect(rows.length).toBe(2);
+    expect(rows.length).toBe(3);
   });
 }
 
@@ -268,6 +276,9 @@ export function SyncHistoryPanel({
                 )}
                 {entry.duration != null && <span>用时 {formatDuration(entry.duration)}</span>}
                 {entry.phase && <span>阶段 · {entry.phase}</span>}
+                {!!entry.retryAfterSeconds && (
+                  <span>建议等待 {entry.retryAfterSeconds} 秒后重试</span>
+                )}
                 {entry.failure?.retryable != null && (
                   <span className="rounded border border-current px-1 text-[12px]">
                     {entry.failure.retryable ? "可重试" : "需先处理"}

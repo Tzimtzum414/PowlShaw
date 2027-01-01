@@ -1,6 +1,6 @@
 //! Only local, authenticated revisions are uploadable. Remote objects stay
 //! quarantined until the foreground command authenticates every profile.
-use super::{Cloud, ExtensionPolicy, SyncControl};
+use super::{Cloud, ExtensionPolicy, SyncCancelled, SyncControl};
 use crate::commands::{
     load_extension_policy,
     translation_keys::{self, MAX_BODY, Revision, State},
@@ -33,13 +33,14 @@ impl Version {
     }
 
     fn parse(prefix: &str, path: &str) -> Result<Self> {
+        let invalid = || anyhow::anyhow!(INVALID);
         let (serial, digest) = path
             .strip_prefix(prefix)
             .and_then(|s| s.strip_suffix(".json"))
             .and_then(|s| s.split_once('-'))
-            .ok_or_else(|| anyhow::anyhow!(INVALID))?;
-        validate_digest(digest)?;
-        let revision: u64 = serial.parse()?;
+            .ok_or_else(invalid)?;
+        validate_digest(digest).map_err(|_| invalid())?;
+        let revision: u64 = serial.parse().map_err(|_| invalid())?;
         let version = Self {
             revision,
             digest: digest.to_owned(),
@@ -69,11 +70,15 @@ fn legacy_paths(profile: &PortableTranslationProfileV1) -> Vec<String> {
 fn download(remote: &impl Cloud, path: &str, revision: u64) -> Result<Revision> {
     let bytes = remote.get(path)?;
     ensure!(bytes.len() <= MAX_BODY, INVALID);
-    let envelope: EncryptedCredentialEnvelopeV1 = serde_json::from_slice(&bytes)?;
-    envelope.validate()?;
+    let envelope: EncryptedCredentialEnvelopeV1 =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(INVALID))?;
+    envelope.validate().map_err(|_| anyhow::anyhow!(INVALID))?;
     // A serde struct can also decode from a JSON sequence. The content
     // address for new objects must cover the exact bytes received.
-    ensure!(bytes == serde_json::to_vec(&envelope)?, INVALID);
+    ensure!(
+        bytes == serde_json::to_vec(&envelope).map_err(|_| anyhow::anyhow!(INVALID))?,
+        INVALID
+    );
     Ok(Revision { revision, envelope })
 }
 
@@ -95,8 +100,20 @@ pub(super) fn sync_extension_envelopes(
     }
     let result = exchange(p, remote, destination, control);
     control.check_cancelled()?;
-    // Parser and transport diagnostics may contain untrusted paths or payloads.
-    result.map_err(|_| anyhow::anyhow!(INVALID))
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if error.is::<SyncCancelled>() || error.is::<crate::privacy::Locked>() {
+                return Err(error);
+            }
+            if let Some(kind) = super::management::transport_failure(&error) {
+                return Err(super::management::classified_error(kind, &error));
+            }
+            // Parser and validation failures are deliberately collapsed to a
+            // fixed code so untrusted paths or payloads never surface.
+            Err(anyhow::anyhow!(INVALID))
+        }
+    }
 }
 
 fn exchange(
@@ -148,6 +165,9 @@ fn exchange(
         // Before this device's first publication, an existing cloud key
         // takes precedence over an unrelated key already in its keychain.
         let first_upload = state.upload && known.as_ref().is_some_and(|v| v.revision == 1);
+        // A cloud rollback can leave only an older revision. Never let it
+        // replace the authenticated local one, even on a fresh peer.
+        let current_not_listed = latest.as_ref() < known.as_ref();
         if let Some(version) = latest {
             // Revision is authenticated in the AAD. Break concurrent ties by
             // canonical ciphertext digest, independent of provider list order.
@@ -172,12 +192,33 @@ fn exchange(
                 .iter()
                 .find(|path| paths.contains(path))
         {
+            let raw = remote.get(path)?;
             let legacy = Revision {
                 revision: 0,
-                envelope: read_legacy_envelope(&remote.get(path)?, &profile)?,
+                envelope: read_legacy_envelope(&raw, &profile)
+                    .map_err(|_| anyhow::anyhow!(INVALID))?,
             };
             state.incoming = Some(legacy);
             state.upload = false;
+        }
+        // Confirm absence by exact name. Do not publish quarantined material.
+        if current_not_listed
+            && !state.upload
+            && state.incoming.is_none()
+            && state.current.is_some()
+        {
+            let version = known.as_ref().ok_or_else(|| anyhow::anyhow!(INVALID))?;
+            let path = version.path(&prefix);
+            match super::object_if_present(remote.get(&path))? {
+                None => state.upload = true,
+                Some(bytes) => {
+                    let current = state
+                        .current
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!(INVALID))?;
+                    ensure!(bytes == serde_json::to_vec(&current.envelope)?, INVALID);
+                }
+            }
         }
         if state.upload && state.incoming.is_none() {
             let current = state
@@ -265,6 +306,8 @@ mod tests {
         offline: Cell<bool>,
         fail_put: Cell<Option<usize>>,
         reverse: Cell<bool>,
+        hide_latest: Cell<bool>,
+        probe_failure: Cell<bool>,
     }
 
     impl Cloud for Remote {
@@ -280,17 +323,21 @@ mod tests {
                 .filter(|k| k.starts_with(prefix))
                 .cloned()
                 .collect::<Vec<_>>();
+            if self.hide_latest.get() {
+                keys.pop();
+            }
             if self.reverse.get() {
                 keys.reverse();
             }
             Ok(keys)
         }
         fn get(&self, key: &str) -> Result<Vec<u8>> {
+            ensure!(!self.probe_failure.get(), "HTTP 429 Retry-After: 120");
             self.objects
                 .borrow()
                 .get(key)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("missing"))
+                .ok_or_else(|| anyhow::anyhow!(ps_sync_byos::CloudObjectMissing))
         }
         fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
             self.puts.set(self.puts.get() + 1);
@@ -448,10 +495,47 @@ mod tests {
         sync(&b, &cloud)?;
         assert!(enable(&b, &mut receiver, PHRASE).is_err());
         enable(&b, &mut receiver, NEXT)?;
+        cloud.hide_latest.set(true);
+        cloud.probe_failure.set(true);
+        let err = sync(&b, &cloud).unwrap_err();
+        let failure = super::super::management::classify_failure(&err, "", "s3", "metadata");
+        assert_eq!(failure["code"], "rate_limited");
+        assert_eq!(failure["retryAfterSeconds"], 120);
+        cloud.probe_failure.set(false);
+        sync(&b, &cloud)?;
+        assert_eq!(cloud.puts.get(), 3);
+        cloud.hide_latest.set(false);
+        let expected = cloud.objects.borrow().clone();
         *cloud.objects.borrow_mut() = original;
         sync(&b, &cloud)?;
         enable(&b, &mut receiver, NEXT)?;
-        assert_eq!(cloud.puts.get(), 3);
+        assert_eq!(cloud.puts.get(), 4);
+        assert!(*cloud.objects.borrow() == expected);
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_republishes_authenticated_revision_but_root_change_revokes_grant() -> Result<()> {
+        let (_root, p) = device(&["demo"])?;
+        let mut store = Store::default();
+        store.set(&translation_slot("demo", URL), MATERIAL)?;
+        let cloud = Remote::default();
+        enable(&p, &mut store, PHRASE)?;
+        sync(&p, &cloud)?;
+        let saved = cloud.objects.borrow().clone();
+        assert_eq!(saved.len(), 1);
+        cloud.objects.borrow_mut().clear();
+        sync(&p, &cloud)?;
+        assert!(*cloud.objects.borrow() == saved);
+        for root in ["old", "replacement"] {
+            let id = super::super::management::begin_attempt_early(&p, TARGET, "gdrive", "manual")?;
+            super::super::attempts::bind_account(&p, &id, TARGET)?;
+            super::super::management::bind_attempt_root(&p, &id, TARGET, root)?;
+            assert_eq!(translation_keys::granted(&p, TARGET)?, root == "old");
+        }
+        cloud.objects.borrow_mut().clear();
+        sync(&p, &cloud)?;
+        assert!(cloud.objects.borrow().is_empty());
         Ok(())
     }
 

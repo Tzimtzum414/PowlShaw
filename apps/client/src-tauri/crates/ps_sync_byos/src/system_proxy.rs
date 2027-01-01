@@ -3,6 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+
+// Shared with the standalone Drive adapter test target (see tests/gdrive.rs).
+#[doc(hidden)]
+pub use crate::transport::CloudClient;
 use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
@@ -35,6 +39,17 @@ impl SystemNetworkSnapshot {
     pub fn pac_direct_fallback(&self) -> bool {
         self.pac_available() && effective_system_proxy(self).is_none()
     }
+
+    /// Only system mode consults this snapshot. A VPN can still route direct sockets.
+    pub fn pac_route_hint(&self, mode: crate::ProxyMode) -> Option<&'static str> {
+        (mode == crate::ProxyMode::System && self.pac_direct_fallback()).then_some(
+            if self.vpn_active {
+                "检测到 PAC，云同步不执行 PAC 脚本。当前云盘请求实际直连，仍受系统 VPN 路由影响。"
+            } else {
+                "检测到 PAC，云同步不执行 PAC 脚本。当前云盘请求实际直连。"
+            },
+        )
+    }
 }
 
 // Derive diagnostics from the actual route at serialization time. Keep the
@@ -42,7 +57,7 @@ impl SystemNetworkSnapshot {
 impl Serialize for SystemNetworkSnapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("SystemNetworkSnapshot", 12)?;
+        let mut state = serializer.serialize_struct("SystemNetworkSnapshot", 13)?;
         state.serialize_field("networkType", &self.network_type)?;
         state.serialize_field("metered", &self.metered)?;
         state.serialize_field("vpnActive", &self.vpn_active)?;
@@ -63,6 +78,10 @@ impl Serialize for SystemNetworkSnapshot {
         state.serialize_field("pacAvailable", &pac.is_some())?;
         state.serialize_field("pacDirectFallback", &self.pac_direct_fallback())?;
         state.serialize_field("pacSupported", &false)?;
+        state.serialize_field(
+            "systemPacRouteHint",
+            &self.pac_route_hint(crate::ProxyMode::System),
+        )?;
         state.end()
     }
 }
@@ -982,10 +1001,22 @@ mod tests {
         assert_eq!(report["pacAvailable"], true);
         assert_eq!(report["pacSupported"], false);
         assert_eq!(report["pacDirectFallback"], true);
+        let hint = report["systemPacRouteHint"].as_str().unwrap();
+        assert!(hint.contains("检测到 PAC") && hint.contains("当前云盘请求实际直连"));
+        assert!(!hint.contains(pac));
+        assert_eq!(snap.pac_route_hint(crate::ProxyMode::Direct), None);
+        assert_eq!(snap.pac_route_hint(crate::ProxyMode::Custom), None);
+        snap.vpn_active = true;
+        assert!(
+            snap.pac_route_hint(crate::ProxyMode::System)
+                .unwrap()
+                .contains("VPN")
+        );
         snap.socks_proxy = Some("localhost:1080".into());
         snap.http_proxy = Some("localhost:8080".into());
         snap.https_proxy = Some("localhost:8888".into());
         assert!(!snap.pac_direct_fallback());
+        assert!(serde_json::to_value(&snap)?["systemPacRouteHint"].is_null());
         assert_eq!(
             effective_system_proxy(&snap).unwrap().url,
             "http://localhost:8888"
@@ -1000,6 +1031,76 @@ mod tests {
             effective_system_proxy(&snap).unwrap().url,
             "socks5h://localhost:1080"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_and_vpn_without_pac_do_not_report_a_pac_fallback() -> Result<()> {
+        for vpn_active in [false, true] {
+            let snapshot = SystemNetworkSnapshot {
+                vpn_active,
+                ..Default::default()
+            };
+            assert!(effective_system_proxy(&snapshot).is_none());
+            let report = serde_json::to_value(snapshot)?;
+            assert_eq!(report["vpnActive"], vpn_active);
+            assert_eq!(report["pacDirectFallback"], false);
+            assert!(report["systemPacRouteHint"].is_null());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn system_bypass_reaches_origin_and_manual_http_overrides_it() -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!(
+            "http://drive.example.test:{}/object",
+            origin.local_addr()?.port()
+        );
+        let endpoint = format!("http://{}", proxy.local_addr()?);
+        let snapshot = SystemNetworkSnapshot {
+            http_proxy: Some(endpoint.clone()),
+            bypass_list: normalize_bypass_list("*.example.test"),
+            ..Default::default()
+        };
+        let route = effective_system_proxy(&snapshot).unwrap();
+        let system = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .resolve("drive.example.test", origin.local_addr()?)
+            .proxy(build_reqwest_proxy(&route.url, route.no_proxy.as_deref())?)
+            .build()?;
+        let custom = CloudClient::from_builder(
+            &crate::NetworkConfig {
+                proxy_mode: crate::ProxyMode::Custom,
+                proxy_url: Some(endpoint),
+                ..Default::default()
+            },
+            reqwest::blocking::Client::builder(),
+        )?;
+        for (listener, client, prefix) in [
+            (origin, &system, "GET /object "),
+            (proxy, &*custom, "GET http://drive.example.test:"),
+        ] {
+            let reply = thread::spawn(move || -> Result<()> {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = [0; 2048];
+                let len = socket.read(&mut request)?;
+                ensure!(request[..len].starts_with(prefix.as_bytes()));
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
+                Ok(())
+            });
+            assert!(
+                client
+                    .get(&url)
+                    .timeout(Duration::from_secs(3))
+                    .send()?
+                    .status()
+                    .is_success()
+            );
+            reply.join().unwrap()?;
+        }
         Ok(())
     }
 

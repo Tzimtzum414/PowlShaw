@@ -5,9 +5,9 @@ export interface ByosExtensionPolicy {
   readonly syncTranslationProfiles: boolean;
   readonly syncTranslationBookSettings: boolean;
   readonly syncDictionaryCatalog: boolean;
-  readonly syncDictionaryFiles: boolean;
+  readonly syncDictionaryFiles: false;
   readonly syncFontPreferences: boolean;
-  readonly syncFontFiles: boolean;
+  readonly syncFontFiles: false;
   readonly syncReadingHabits: boolean;
   /** Changed only through byos_set_translation_key_sync. */
   readonly encryptedTranslationKeys: boolean;
@@ -102,6 +102,14 @@ export type ByosPolicyContractTests = [
       syncBookFiles: true;
       excludedBookIds: readonly [];
     } extends ByosSyncPolicy
+      ? true
+      : false
+  >,
+  binaryTransferDisabled: Expect<
+    ByosExtensionPolicy extends { syncDictionaryFiles: false; syncFontFiles: false } ? true : false
+  >,
+  binaryTransferNotEditable: Expect<
+    Extract<keyof ByosExtensionPolicyPatch, "syncDictionaryFiles" | "syncFontFiles"> extends never
       ? true
       : false
   >,

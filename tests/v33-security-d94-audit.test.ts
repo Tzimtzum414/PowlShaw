@@ -219,8 +219,9 @@ describe("v3.3 cloud sync", () => {
       block(sync, "fn resolve_all_conflicts("),
       '"keep_both" => journal.keep_both(&item.id)?',
       '"keep_local" | "keep_remote" => {',
-      'if journal.resolve_mark(&item.id, resolution == "keep_remote").is_err()',
-      "{ journal.keep_both(&item.id)?; }",
+      'match journal.resolve_mark(&item.id, resolution == "keep_remote")',
+      "Err(error) if unsupported_conflict_resolution(&error) => { journal.keep_both(&item.id)?; }",
+      "Err(error) => return Err(error)",
     );
   });
 

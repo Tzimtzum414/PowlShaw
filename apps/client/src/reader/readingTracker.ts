@@ -1,29 +1,82 @@
-import type { ReadingInterval } from "@/ports/types";
-
-export type ReadingIdleMinutes = 0 | 3 | 5 | 10;
+import type { ReadingHabitsPort, ReadingInterval } from "@/ports/types";
 
 const IDLE_PREF_KEY = "ps_v3_reading_idle_min";
 const MAX_SEGMENT_SECONDS = 300;
 
-export function loadReadingIdleMinutes(): ReadingIdleMinutes {
+let currentMinutes: number | undefined;
+let revision = 0;
+let pending = Promise.resolve();
+const listeners = new Set<() => void>();
+
+function legacyMinutes(): number | null {
   try {
     const raw = localStorage.getItem(IDLE_PREF_KEY);
-    // Explicitly check for null/empty so Number(null) === 0 never disables idle pause for new users.
-    if (raw === null || raw.trim() === "") return 5;
-    const value = Number(raw);
-    if (value === 0 || value === 3 || value === 5 || value === 10) return value;
+    if (raw && /^(0|3|5|10)$/.test(raw.trim())) return Number(raw);
   } catch {
-    // Default 5 minutes idle pause.
+    // Storage is optional in private webviews.
   }
-  return 5;
+  return null;
 }
 
-export function saveReadingIdleMinutes(minutes: ReadingIdleMinutes) {
-  try {
-    localStorage.setItem(IDLE_PREF_KEY, String(minutes));
-  } catch {
-    // Ignore storage quota / private mode failures.
-  }
+export function loadReadingIdleMinutes(): number {
+  return currentMinutes ?? legacyMinutes() ?? 5;
+}
+
+export function subscribeReadingHabits(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function publish(minutes: number | null) {
+  const next = minutes ?? 5;
+  if (!Number.isInteger(next) || next < 0 || next > 65535) throw new Error("invalid_reading_idle");
+  if (currentMinutes === next) return;
+  currentMinutes = next;
+  revision++;
+  for (const listener of listeners) listener();
+}
+
+// Serialize migration, replay refreshes and user edits. A slow read cannot
+// overwrite a later edit, and a rejected write must not block the next one.
+function enqueue(operation: () => Promise<void>) {
+  const result = pending.then(operation);
+  pending = result.catch(() => undefined);
+  return result;
+}
+
+export function refreshReadingHabits(port: ReadingHabitsPort) {
+  return enqueue(async () => {
+    const saved = await port.read();
+    if (!saved) return;
+    const legacy = legacyMinutes();
+    const habits =
+      saved.idlePauseMinutes === null && legacy !== null ? await port.save(legacy, true) : saved;
+    publish(habits.idlePauseMinutes);
+    if (legacy !== null) {
+      try {
+        localStorage.removeItem(IDLE_PREF_KEY);
+      } catch {
+        // The native preference has already been confirmed.
+      }
+    }
+  });
+}
+
+export function saveReadingIdleMinutes(minutes: number, port?: ReadingHabitsPort) {
+  return enqueue(async () => {
+    if (port && (await port.read())) {
+      publish((await port.save(minutes, false)).idlePauseMinutes);
+      return;
+    }
+    try {
+      localStorage.setItem(IDLE_PREF_KEY, String(minutes));
+    } catch {
+      // Web fallback still works for this session.
+    }
+    publish(minutes);
+  });
 }
 
 export function formatLocalDay(epochMs: number): string {
@@ -135,18 +188,20 @@ export class ReadingSessionTracker {
   private queued: ReadingInterval[] = [];
   private totalSessionSeconds = 0;
   private lastActivityMs: number;
-  private idleMinutes: ReadingIdleMinutes;
+  private idleMinutes: number;
+  private idleRevision = revision;
   private paused = false;
   private readonly now: () => number;
 
-  constructor(idleMinutes: ReadingIdleMinutes = loadReadingIdleMinutes(), now = () => Date.now()) {
+  constructor(idleMinutes = loadReadingIdleMinutes(), now = () => Date.now()) {
     this.idleMinutes = idleMinutes;
     this.now = now;
     this.lastActivityMs = now();
   }
 
-  setIdleMinutes(minutes: ReadingIdleMinutes) {
+  setIdleMinutes(minutes: number) {
     this.idleMinutes = minutes;
+    this.idleRevision = revision;
   }
 
   touchActivity(readChars = 0) {
@@ -182,6 +237,7 @@ export class ReadingSessionTracker {
   }
 
   private effectiveEndMs(now: number): { endMs: number; idledOut: boolean } {
+    if (this.idleRevision !== revision) this.setIdleMinutes(loadReadingIdleMinutes());
     if (this.idleMinutes <= 0) return { endMs: now, idledOut: false };
     const idleDeadline = this.lastActivityMs + this.idleMinutes * 60_000;
     if (now > idleDeadline) {

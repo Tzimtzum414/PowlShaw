@@ -60,6 +60,22 @@ impl Default for ExtensionPolicy {
 }
 
 impl ExtensionPolicy {
+    /// Binary dictionary/font transfer is not implemented yet. Reject enabling
+    /// those flags instead of advertising a capability that cannot complete.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.dictionary_files && !self.font_files,
+            "binary extension asset sync is not supported"
+        );
+        Ok(())
+    }
+
+    /// Normalize legacy persisted configurations that enabled unsupported flags.
+    pub fn normalize_unsupported(&mut self) {
+        self.dictionary_files = false;
+        self.font_files = false;
+    }
+
     /// Key material has a separate namespace and an explicit user interaction.
     /// Ordinary export never asks a key store for credentials.
     pub fn seal_translation_key(

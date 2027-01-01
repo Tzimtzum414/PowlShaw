@@ -150,30 +150,31 @@ impl NetworkSnapshot {
         if let Some(proxy) = &self.proxy {
             builder = builder.proxy(proxy.clone());
         }
-        let (connect, timeout, keepalive, idle) = if self.config.weak_network_mode {
+        let (keepalive, pool_idle) = if self.config.weak_network_mode {
             builder = builder.http1_only();
-            (20, 90, 20, 30)
+            (20, 30)
         } else {
-            (12, 45, 30, 45)
+            (30, 45)
         };
         builder
-            .connect_timeout(Duration::from_secs(connect))
-            .timeout(Duration::from_secs(timeout))
+            .connect_timeout(self.config.connect_timeout())
+            .timeout(self.config.request_timeout())
             .tcp_keepalive(Duration::from_secs(keepalive))
-            .pool_idle_timeout(Duration::from_secs(idle))
+            .pool_idle_timeout(Duration::from_secs(pool_idle))
     }
 
-    fn client(&self, http1: bool) -> Result<Client> {
-        let builder = self.configure(Client::builder().https_only(true).redirect(Policy::none()));
-        let builder = if http1 { builder.http1_only() } else { builder };
-        Ok(builder.build().map_err(reqwest::Error::without_url)?)
+    fn client(&self, builder: ClientBuilder) -> Result<Client> {
+        Ok(self
+            .configure(builder.redirect(Policy::none()))
+            .build()
+            .map_err(reqwest::Error::without_url)?)
     }
 
     fn http1_client(&self) -> Result<Client> {
         if let Some(client) = self.http1.get() {
             return Ok(client.clone());
         }
-        let client = self.client(true)?;
+        let client = self.client(Client::builder().https_only(true).http1_only())?;
         Ok(self.http1.get_or_init(|| client).clone())
     }
 }
@@ -185,25 +186,29 @@ pub fn apply_network_config(
     Ok(NetworkSnapshot::resolve(config)?.configure(builder))
 }
 
-pub(crate) struct CloudClient {
+pub struct CloudClient {
     client: Client,
     network: NetworkSnapshot,
 }
 
 impl CloudClient {
-    pub(crate) fn new(config: &NetworkConfig) -> Result<Self> {
+    pub fn new(config: &NetworkConfig) -> Result<Self> {
+        Self::from_builder(config, Client::builder().https_only(true))
+    }
+
+    pub fn from_builder(config: &NetworkConfig, builder: ClientBuilder) -> Result<Self> {
         let network = NetworkSnapshot::resolve(config)?;
         Ok(Self {
-            client: network.client(false)?,
+            client: network.client(builder)?,
             network,
         })
     }
 
-    pub(crate) fn config(&self) -> &NetworkConfig {
+    pub fn config(&self) -> &NetworkConfig {
         &self.network.config
     }
 
-    pub(crate) fn send(&self, request: RequestBuilder, repeatable: bool) -> Result<Response> {
+    pub fn send(&self, request: RequestBuilder, repeatable: bool) -> Result<Response> {
         RetryState::start(
             request,
             repeatable,
@@ -363,14 +368,28 @@ pub fn object_limit(key: &str) -> usize {
 }
 
 impl NetworkConfig {
-    pub(crate) fn chunk_timeout(&self) -> Duration {
+    fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(if self.weak_network_mode { 20 } else { 12 })
+    }
+    // Absolute deadlines per HTTP attempt, including connection and response body.
+    fn request_timeout(&self) -> Duration {
+        Duration::from_secs(if self.weak_network_mode { 90 } else { 45 })
+    }
+    // Maximum gap between body reads. Unrelated to idle connection pooling.
+    fn read_idle_timeout(&self) -> Duration {
+        Duration::from_secs(if self.weak_network_mode { 30 } else { 15 })
+    }
+    pub fn chunk_timeout(&self) -> Duration {
         Duration::from_secs(if self.weak_network_mode { 120 } else { 60 })
     }
-    pub(crate) fn quota_timeout(&self) -> Duration {
+    pub fn quota_timeout(&self) -> Duration {
         Duration::from_secs(if self.weak_network_mode { 25 } else { 15 })
     }
-    fn probe_timeout(&self) -> Duration {
-        Duration::from_secs(if self.weak_network_mode { 20 } else { 12 })
+    pub fn probe_timeout(&self) -> Duration {
+        self.connect_timeout()
+    }
+    pub fn max_retry_after_seconds(&self) -> u64 {
+        if self.weak_network_mode { WEAK } else { NORMAL }.max_after_secs
     }
 }
 
@@ -507,6 +526,117 @@ impl std::fmt::Display for CloudObjectMissing {
 }
 impl std::error::Error for CloudObjectMissing {}
 
+// time is built without its parsing feature. Validate the three HTTP-date
+// forms with its calendar checks, including the obsolete two-digit year rule.
+fn http_date(value: &str, now: OffsetDateTime) -> Option<i64> {
+    fn digits(s: &str, width: usize) -> Option<u8> {
+        (s.len() == width && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
+    }
+    let mut words = value.split_ascii_whitespace();
+    let weekday = words.next()?;
+    let first = words.next()?;
+    let (day, month, year, clock) = if weekday.ends_with(',') {
+        let date = if first.contains('-') {
+            let mut parts = first.split('-');
+            let day = digits(parts.next()?, 2)?;
+            let month = parts.next()?;
+            let short = i32::from(digits(parts.next()?, 2)?);
+            if parts.next().is_some() {
+                return None;
+            }
+            let year = now.year() + 50 - (now.year() + 50 - short).rem_euclid(100);
+            (day, month, year, words.next()?)
+        } else {
+            let month = words.next()?;
+            let year = words.next()?;
+            if year.len() != 4 {
+                return None;
+            }
+            (digits(first, 2)?, month, year.parse().ok()?, words.next()?)
+        };
+        if words.next()? != "GMT" {
+            return None;
+        }
+        date
+    } else {
+        let day = words.next()?;
+        let clock = words.next()?;
+        let year = words.next()?;
+        if day.len() > 2 || year.len() != 4 {
+            return None;
+        }
+        (digits(day, day.len())?, first, year.parse().ok()?, clock)
+    };
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == month)?;
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month as u8 + 1).ok()?, day)
+            .ok()?;
+    let mut hms = clock.split(':');
+    let timestamp = date
+        .with_hms(
+            digits(hms.next()?, 2)?,
+            digits(hms.next()?, 2)?,
+            digits(hms.next()?, 2)?,
+        )
+        .ok()?;
+    let name = date.weekday().to_string();
+    let weekday = weekday.strip_suffix(',').unwrap_or(weekday);
+    if words.next().is_some() || hms.next().is_some() || (weekday != name && weekday != &name[..3])
+    {
+        return None;
+    }
+    Some(timestamp.assume_utc().unix_timestamp())
+}
+
+fn parse_retry_after(value: &str, now: OffsetDateTime) -> Option<u64> {
+    let value = value.trim();
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    // HTTP dates have second precision. Subtracting whole seconds rounds the
+    // remaining wait up, so an automatic retry never runs before the date.
+    Some((http_date(value, now)? - now.unix_timestamp()).max(0) as u64)
+}
+
+impl CloudClient {
+    pub fn retry_after(response: &Response) -> Option<u64> {
+        let header = response.headers().get(reqwest::header::RETRY_AFTER)?;
+        parse_retry_after(header.to_str().ok()?, OffsetDateTime::now_utc())
+    }
+}
+
+#[derive(Debug)]
+struct RetryAfter {
+    status: reqwest::StatusCode,
+    seconds: u64,
+}
+
+impl std::fmt::Display for RetryAfter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cloud HTTP {}; Retry-After: {}",
+            self.status, self.seconds
+        )
+    }
+}
+
+impl ByosFailure {
+    /// Extract a server cooldown through anyhow contexts without parsing diagnostics.
+    pub fn retry_after_seconds(error: &anyhow::Error) -> Option<u64> {
+        if let Some(after) = error.downcast_ref::<RetryAfter>() {
+            return Some(after.seconds);
+        }
+        error
+            .downcast_ref::<crate::drive::DriveHttpError>()?
+            .retry_after
+    }
+}
+
 struct RetryBudget {
     delays_ms: &'static [u64],
     max_after_secs: u64,
@@ -531,7 +661,7 @@ impl RetryBudget {
         let Some(header) = retry_after else {
             return Some(delay);
         };
-        let seconds = header.to_str().ok()?.trim().parse::<u64>().ok()?;
+        let seconds = parse_retry_after(header.to_str().ok()?, OffsetDateTime::now_utc())?;
         (seconds <= self.max_after_secs).then_some(delay.max(Duration::from_secs(seconds)))
     }
 
@@ -777,6 +907,43 @@ struct RetryState {
 // can own a Send-only reader. The mutex satisfies Extensions' Sync requirement.
 type BodyRetry = Arc<std::sync::Mutex<RetryState>>;
 
+#[derive(Clone)]
+struct BodyPolicy {
+    idle: Duration,
+    control: Option<SyncControl>,
+}
+
+fn send_attempt(
+    request: RequestBuilder,
+    network: Option<&NetworkSnapshot>,
+    fallback: Option<Client>,
+    control: Option<&SyncControl>,
+) -> reqwest::Result<Response> {
+    let (client, request) = request.build_split();
+    let mut request = request?;
+    let client = if let Some(fallback) = fallback {
+        *request.version_mut() = reqwest::Version::HTTP_11;
+        fallback
+    } else {
+        client
+    };
+    // Blocking ClientBuilder::timeout caps individual waits. Set the underlying
+    // request deadline too, preserving explicit chunk, quota and probe limits.
+    if let Some(network) = network {
+        request
+            .timeout_mut()
+            .get_or_insert(network.config.request_timeout());
+    }
+    let mut response = client.execute(request)?;
+    if let Some(network) = network {
+        response.extensions_mut().insert(BodyPolicy {
+            idle: network.config.read_idle_timeout(),
+            control: control.cloned(),
+        });
+    }
+    Ok(response)
+}
+
 impl RetryState {
     fn start(
         request: RequestBuilder,
@@ -789,7 +956,8 @@ impl RetryState {
             if let Some(c) = &control {
                 c.check_cancelled()?;
             }
-            return request.send().map_err(send_error);
+            return send_attempt(request, network.as_ref(), None, control.as_ref())
+                .map_err(send_error);
         }
         Self {
             request,
@@ -850,18 +1018,22 @@ impl RetryState {
                 .request
                 .try_clone()
                 .context("unrepeatable cloud request")?;
-            let result = if self.http1 {
-                let client = self
-                    .network
-                    .as_ref()
-                    .context("missing HTTP/1 client")?
-                    .http1_client()?;
-                let mut request = request.build().map_err(send_error)?;
-                *request.version_mut() = reqwest::Version::HTTP_11;
-                client.execute(request)
+            let fallback = if self.http1 {
+                Some(
+                    self.network
+                        .as_ref()
+                        .context("missing HTTP/1 client")?
+                        .http1_client()?,
+                )
             } else {
-                request.send()
+                None
             };
+            let result = send_attempt(
+                request,
+                self.network.as_ref(),
+                fallback,
+                self.control.as_ref(),
+            );
             match result {
                 Ok(mut response) => {
                     if let Some(delay) = self.budget.response_retry_delay(
@@ -908,24 +1080,100 @@ fn send_error(error: reqwest::Error) -> anyhow::Error {
 
 pub(crate) fn status_error(response: &Response) -> anyhow::Error {
     let status = response.status();
+    if matches!(status.as_u16(), 429 | 503)
+        && let Some(seconds) = CloudClient::retry_after(response)
+        && let Err(error) = response.error_for_status_ref()
+    {
+        return anyhow::Error::new(error.without_url()).context(RetryAfter { status, seconds });
+    }
     let message = match status.as_u16() {
         407 => TransportFailure::ProxyAuth.label().to_owned(),
-        429 | 503 => {
-            let delay = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            match delay {
-                Some(seconds) => format!("cloud HTTP {status}; Retry-After {seconds}s"),
-                None => format!("cloud HTTP {status}"),
-            }
-        }
         _ => format!("cloud HTTP {status}"),
     };
     match response.error_for_status_ref() {
         Err(e) => anyhow::Error::new(e.without_url()).context(message),
         Ok(_) => anyhow::anyhow!(message),
+    }
+}
+
+// The blocking reqwest client has no separate read_timeout. Keep one bounded
+// progress signal per response. If the caller cancels or times out, the reader
+// exits on its next read or at the request deadline. It never issues requests.
+fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+    let policy = response.extensions_mut().remove::<BodyPolicy>();
+    let mut reader = response.take(limit.saturating_add(1) as u64);
+    let Some(policy) = policy else {
+        // Externally built clients own their timeouts, including unbounded ones.
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    };
+    if let Some(control) = &policy.control {
+        control.check_cancelled()?;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("byos-read".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let mut block = [0; 16 * 1024];
+            let result = loop {
+                match reader.read(&mut block) {
+                    Ok(0) => break Ok(bytes),
+                    Ok(n) => {
+                        if matches!(tx.try_send(None), Err(TrySendError::Disconnected(_))) {
+                            return;
+                        }
+                        bytes.extend_from_slice(&block[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(e),
+                }
+            };
+            let _ = tx.send(Some(result));
+        })?;
+    let mut progress = Instant::now();
+    loop {
+        if let Some(control) = &policy.control {
+            control.check_cancelled()?;
+        }
+        let remaining = policy.idle.saturating_sub(progress.elapsed());
+        let wait = if policy.control.is_some() {
+            remaining.min(Duration::from_millis(50))
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Some(result)) => {
+                if let Some(control) = &policy.control {
+                    control.check_cancelled()?;
+                }
+                return Ok(result?);
+            }
+            Ok(None) => progress = Instant::now(),
+            Err(RecvTimeoutError::Timeout) if progress.elapsed() >= policy.idle => {
+                return Err(
+                    io::Error::new(io::ErrorKind::TimedOut, "cloud read idle timeout").into(),
+                );
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("cloud response body interrupted"),
+        }
+    }
+}
+
+impl CloudClient {
+    pub fn read_error_body(response: Response, limit: usize) -> Result<Vec<u8>> {
+        let bytes = read_body(response, limit).map_err(|error| {
+            if error.is::<SyncCancelled>() {
+                error
+            } else {
+                anyhow::anyhow!("cloud error body interrupted")
+            }
+        })?;
+        ensure!(bytes.len() <= limit, "cloud response too large");
+        Ok(bytes)
     }
 }
 
@@ -941,14 +1189,20 @@ pub fn read_cloud_response(mut resp: Response, limit: usize) -> Result<Vec<u8>> 
             return Err(status_error(&resp));
         }
         let retry = resp.extensions_mut().remove::<BodyRetry>();
-        let mut bytes = Vec::new();
-        let read = resp
-            .take(limit.saturating_add(1) as u64)
-            .read_to_end(&mut bytes);
-        ensure!(bytes.len() <= limit, "cloud response too large");
-        let Err(error) = read else { return Ok(bytes) };
-        drop(bytes);
-        let kind = classify_transport(Some(&error), error.kind() == io::ErrorKind::Other);
+        let error = match read_body(resp, limit) {
+            Ok(bytes) => {
+                ensure!(bytes.len() <= limit, "cloud response too large");
+                return Ok(bytes);
+            }
+            Err(error) if error.is::<SyncCancelled>() => return Err(error),
+            Err(error) => error,
+        };
+        let kind = classify_transport(
+            Some(error.as_ref()),
+            error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::Other),
+        );
         if let Some(mut state) = retry
             .and_then(Arc::into_inner)
             .and_then(|m| m.into_inner().ok())
@@ -1356,6 +1610,216 @@ mod transport_tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
+    fn local_client() -> Result<CloudClient> {
+        CloudClient::from_builder(
+            &NetworkConfig {
+                proxy_mode: ProxyMode::Direct,
+                ..Default::default()
+            },
+            Client::builder(),
+        )
+    }
+
+    fn respond(
+        server: impl FnOnce(std::net::TcpStream) -> io::Result<()> + Send + 'static,
+    ) -> Result<(String, std::thread::JoinHandle<io::Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/private", listener.local_addr()?);
+        let thread = std::thread::spawn(move || {
+            let (socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut input = BufReader::new(&socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if input.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            server(socket)
+        });
+        Ok((url, thread))
+    }
+
+    #[test]
+    fn retry_after_http_dates_round_up_and_never_wait_for_past_dates() {
+        let now = time::macros::datetime!(1994-11-06 08:49:17.5 UTC);
+        for value in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(parse_retry_after(value, now), Some(20));
+        }
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:16 GMT", now),
+            Some(0)
+        );
+        for invalid in [
+            "-1",
+            "+2",
+            "1.2",
+            "",
+            "Sun, 31 Feb 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT private",
+        ] {
+            assert_eq!(parse_retry_after(invalid, now), None);
+        }
+    }
+
+    #[test]
+    fn long_cooldowns_pass_through_typed_and_legacy_classification() -> Result<()> {
+        let client = local_client()?;
+        for status in [429, 503] {
+            let date = (OffsetDateTime::now_utc() + time::Duration::seconds(120)).format(
+                format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT")
+            )?;
+            for header in ["120".to_owned(), date] {
+                let (url, server) = respond(move |mut socket| {
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status} Busy\r\nRetry-After: {header}\r\nContent-Length: 0\r\n\r\n"
+                    )
+                })?;
+                let response = client.send(client.get(url), true)?;
+                server.join().unwrap()?;
+                let error = read_cloud_response(response, 1)
+                    .unwrap_err()
+                    .context("transfer");
+                let delay = ByosFailure::retry_after_seconds(&error).unwrap();
+                assert!((115..=120).contains(&delay));
+                assert!(format!("{error:#}").contains(&format!("Retry-After: {delay}")));
+                assert!(!format!("{error:#}").contains("private"));
+                let failure = crate::error::classify_sync_error(
+                    &error,
+                    SyncStage::DownloadingSegments,
+                    "onedrive",
+                );
+                assert_eq!(failure.http_status, Some(status));
+                assert_eq!(failure.retry_after_seconds, Some(delay));
+            }
+        }
+        let drive = anyhow::Error::new(crate::drive::DriveHttpError {
+            status: 429,
+            retry_after: Some(20),
+            code: "rate_limited",
+        })
+        .context("Drive");
+        assert_eq!(ByosFailure::retry_after_seconds(&drive), Some(20));
+        assert!(format!("{drive:#}").contains("Retry-After: 20"));
+        assert_eq!(
+            ByosFailure::retry_after_seconds(&anyhow::anyhow!("Retry-After: 6")),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_interrupts_server_cooldown() -> Result<()> {
+        let client = local_client()?;
+        let control = SyncControl::default();
+        let cancel = control.cancel.clone();
+        let (url, server) = respond(move |mut socket| {
+            write!(
+                socket,
+                "HTTP/1.1 503 Busy\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n"
+            )?;
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        })?;
+        let started = Instant::now();
+        let error =
+            with_active_control(&control, || client.send(client.get(url), true)).unwrap_err();
+        server.join().unwrap()?;
+        assert!(error.is::<SyncCancelled>());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_headers_and_continuous_slow_body_reset_idle_timer() -> Result<()> {
+        let client = local_client()?;
+        let (url, server) = respond(|mut socket| {
+            std::thread::sleep(Duration::from_millis(400));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n")?;
+            for c in b"abcdef" {
+                std::thread::sleep(Duration::from_millis(120));
+                socket.write_all(&[*c])?;
+            }
+            Ok(())
+        })?;
+        let mut response = client.send(client.get(url), false)?;
+        response
+            .extensions_mut()
+            .get_mut::<BodyPolicy>()
+            .unwrap()
+            .idle = Duration::from_millis(450);
+        assert_eq!(read_cloud_response(response, 6)?, b"abcdef");
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_body_times_out_or_cancels_before_request_deadline() -> Result<()> {
+        let client = local_client()?;
+        for cancel in [false, true] {
+            let control = SyncControl::default();
+            let signal = control.cancel.clone();
+            let (done, release) = std::sync::mpsc::channel();
+            let (url, server) = respond(move |mut socket| {
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")?;
+                if cancel {
+                    std::thread::sleep(Duration::from_millis(100));
+                    signal.store(true, Ordering::Release);
+                }
+                let _ = release.recv_timeout(Duration::from_secs(3));
+                Ok(())
+            })?;
+            let mut response =
+                with_active_control(&control, || client.send(client.get(url), false))?;
+            if !cancel {
+                response
+                    .extensions_mut()
+                    .get_mut::<BodyPolicy>()
+                    .unwrap()
+                    .idle = Duration::from_millis(250);
+            }
+            let start = Instant::now();
+            let error = read_cloud_response(response, 2).unwrap_err();
+            assert!(start.elapsed() < Duration::from_secs(2));
+            done.send(())?;
+            server.join().unwrap()?;
+            if cancel {
+                assert!(error.is::<SyncCancelled>());
+            } else {
+                assert!(error.to_string().contains("timeout"), "{error}");
+                assert!(start.elapsed() >= Duration::from_millis(240));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_bytes_do_not_extend_absolute_deadline() -> Result<()> {
+        let client = local_client()?;
+        let (url, server) = respond(|mut socket| {
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")?;
+            for _ in 0..20 {
+                if socket.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(75));
+            }
+            Ok(())
+        })?;
+        let response = client.send(client.get(url).timeout(Duration::from_millis(500)), false)?;
+        let error = read_cloud_response(response, 20).unwrap_err();
+        server.join().unwrap()?;
+        assert!(error.to_string().contains("timeout"), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn only_numbered_chunks_in_known_namespaces_get_large_limits() {
         let digest = "a5".repeat(32);
@@ -1452,6 +1916,12 @@ mod transport_tests {
         };
         let client = CloudClient::new(&network)?;
         network.weak_network_mode = true;
+        assert_eq!(client.config().connect_timeout(), Duration::from_secs(12));
+        assert_eq!(client.config().request_timeout(), Duration::from_secs(45));
+        assert_eq!(client.config().read_idle_timeout(), Duration::from_secs(15));
+        assert_eq!(network.connect_timeout(), Duration::from_secs(20));
+        assert_eq!(network.request_timeout(), Duration::from_secs(90));
+        assert_eq!(network.read_idle_timeout(), Duration::from_secs(30));
         assert_eq!(client.config().chunk_timeout(), Duration::from_secs(60));
         assert_eq!(client.config().quota_timeout(), Duration::from_secs(15));
         assert_eq!(client.config().probe_timeout(), Duration::from_secs(12));
@@ -1495,6 +1965,9 @@ mod transport_tests {
                         Err(e) => return Err(e.into()),
                     }
                 };
+                // Winsock can inherit nonblocking mode from the polling listener.
+                // The request reader below expects blocking I/O with a deadline.
+                socket.set_nonblocking(false)?;
                 socket.set_read_timeout(Some(Duration::from_secs(2)))?;
                 let mut reader = BufReader::new(&socket);
                 let mut line = String::new();
@@ -1619,9 +2092,12 @@ fn weak_clients_ignore_inactive_proxies_and_sanitize_invalid_custom_urls() -> Re
         assert!(!diagnostic.contains("proxy.example"));
         assert!(!diagnostic.contains("<REDACTED>"));
     }
-    config.proxy_url = Some("http://[::1]:7890".into());
-    remote(&config)?;
-    drive(&config)?;
+    for proxy in ["http://[::1]:7890", "socks5://localhost:1080"] {
+        config.proxy_url = Some(proxy.into());
+        remote(&config)?;
+        drive(&config)?;
+        OneDriveRemote::new_with_network("<REDACTED>".into(), None, &config)?;
+    }
     Ok(())
 }
 

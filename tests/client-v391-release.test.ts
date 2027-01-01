@@ -115,6 +115,29 @@ describe("3.9.1 candidate preflight", () => {
     match(candidate.highlights.join(""), /同步记录/);
     match(candidate.highlights.join(""), /不.*重试/);
     match(candidate.highlights.join(""), /书摘图/);
+    const summary = candidate.highlights[0];
+    match(summary, /OneDrive.*四种云盘.*原书分块.*翻译密钥.*词典和字体文件需本机安装/);
+    const changelog = read("CHANGELOG.md").split(/^## /m)[1]!;
+    const bulletin = read("apps/web/scripts/sync-changelog-bulletin.ts").split("<h3>")[1]!;
+    const heading = `v${version}（2027-01-01）`;
+    equal(changelog.split(/\r?\n/)[0], heading);
+    equal(bulletin.split("</h3>")[0], heading);
+    deepStrictEqual(
+      changelog.split(/\r?\n/).filter((line) => line.includes(summary)),
+      [`  - ${summary}`],
+    );
+    deepStrictEqual(
+      bulletin.split(/\r?\n/).filter((line) => line.includes(summary)),
+      [`<li><strong>云同步恢复与网络诊断</strong>：${summary}</li>`],
+    );
+    for (const workflow of ["client-v3-release", "client-v3-publish-from-run"]) {
+      const yaml = read(`.github/workflows/${workflow}.yml`);
+      const input = yaml.match(/^      version:\r?\n(?:^        .*\r?\n)+/gm);
+      equal(input?.length, 1, workflow);
+      deepStrictEqual(input![0]!.match(/^        default: .*$/gm), [
+        `        default: "${version}"`,
+      ]);
+    }
     equal(previous.version, "3.9.0");
     match(server, /import release from ".*\/mobile-releases\/3\.9\.1\.json"/);
     match(server, /const FALLBACK_PAYLOAD:[^}]*latestVersion: release\.version,/);
@@ -205,6 +228,9 @@ describe("BYOS client port", () => {
         outcome: "error",
         startedAt: "1970-01-01T00:00:01.000Z",
         finishedAt: "1970-01-01T00:00:01.234Z",
+        errorCode: "quota_exceeded",
+        phase: "metadataUpload",
+        retryable: false,
         failure: { code: "quota_exceeded", stage: "metadataUpload", status: 429, retryable: false },
       },
     ]);
@@ -256,7 +282,9 @@ describe("BYOS client port", () => {
         { ...row, extra: "<REDACTED>", failure: { ...row.failure, message: "<REDACTED>" } },
       ],
     });
-    deepStrictEqual(await nativePort().listByosAttempts!(), { entries: [row] });
+    deepStrictEqual(await nativePort().listByosAttempts!(), {
+      entries: [{ ...row, errorCode: "network", phase: "preparing", retryable: true }],
+    });
   });
 
   it("skips invalid starts without losing valid rows or inventing end times", async () => {

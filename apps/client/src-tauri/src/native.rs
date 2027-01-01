@@ -17,16 +17,11 @@ pub type Vault = ps_keystore::native::SystemStore;
 pub struct Vault(AppHandle);
 
 pub fn platform_script() -> String {
-    let default_online = if cfg!(any(target_os = "android", target_os = "ios")) {
-        "unknown"
-    } else {
-        "ethernet"
-    };
     format!(
         r#"Object.defineProperty(window,'__PS_PLATFORM__',{{value:'{}'}});if (window === window.top) {{
           const network = navigator.connection;
           const refresh = () => {{
-            const networkType = navigator.onLine === false ? 'offline' : network?.type || '{default_online}';
+            const networkType = navigator.onLine === false ? 'offline' : network?.type || 'unknown';
             window.__TAURI_INTERNALS__?.invoke('byos_network_changed', {{networkType}}).catch(() => {{}});
           }};
           window.addEventListener('online', refresh);
@@ -47,7 +42,7 @@ pub fn platform_script() -> String {
 }
 
 #[cfg(mobile)]
-pub fn refresh_mobile_network_snapshot(app: &AppHandle) {
+pub fn refresh_mobile_network_snapshot(app: &AppHandle) -> bool {
     if let Ok(raw) = call(app, "getNetworkSnapshot", json!({})) {
         let bypass_list = raw["bypassList"]
             .as_array()
@@ -73,11 +68,16 @@ pub fn refresh_mobile_network_snapshot(app: &AppHandle) {
             bypass_list,
             source: raw["source"].as_str().unwrap_or("mobile-native").to_owned(),
         });
+        return true;
     }
+    // A failed native query cannot attest that the last Wi-Fi snapshot is still current.
+    false
 }
 
 #[cfg(not(mobile))]
-pub fn refresh_mobile_network_snapshot(_app: &AppHandle) {}
+pub fn refresh_mobile_network_snapshot(_app: &AppHandle) -> bool {
+    true
+}
 
 #[cfg(mobile)]
 pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -332,10 +332,7 @@ const OAUTH_TIMEOUT_MS: i64 = 300_000;
 /// The PKCE verifier and all tokens remain in the personal partition.
 pub(crate) fn pending_oauth_metadata(p: &ps_db::Partition) -> Result<Option<V>> {
     let state = crate::commands::get(p, PENDING_OAUTH_KEY, V::Null)?;
-    let Some(nonce) = state["nonce"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-    else {
+    let Ok(nonce) = crate::sync::pending_nonce(&state) else {
         return Ok(None);
     };
     let Some(created_at_ms) = state["createdAtMs"].as_i64() else {

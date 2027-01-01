@@ -110,7 +110,9 @@ describe("translation key consent and recovery", () => {
     expect(commands.includes('"byos_translation_key_envelope:{}:{}"')).toBe(true);
     expect(commands.includes('get(p, "byos_history_destination", V::Null)')).toBe(true);
     expect(cloud.includes("translation_keys::destination(p)? == destination")).toBe(true);
-    expect(cloud.includes("read_legacy_envelope(&remote.get(path)?, &profile)?")).toBe(true);
+    expect(cloud).toMatch(
+      /let raw = remote\.get\(path\)\?;[\s\S]*read_legacy_envelope\(&raw, &profile\)/,
+    );
   });
 
   it("executes the sheet and adapter once per action, even on rejection or double submit", async () => {
@@ -232,10 +234,21 @@ describe("translation key consent and recovery", () => {
     const receive = between(cloud, "fn download(", "fn authorized(");
     expect(receive.includes("bytes.len() <= MAX_BODY")).toBe(true);
     expect(receive.indexOf("bytes.len()") < receive.indexOf("serde_json::from_slice")).toBe(true);
-    expect(receive.includes("envelope.validate()?")).toBe(true);
+    expect(receive).toMatch(
+      /envelope\.validate\(\)\.map_err\(\|_\| anyhow::anyhow!\(INVALID\)\)\?/,
+    );
     expect(cloud.includes("translation_keys::granted(p, destination)")).toBe(true);
     expect(cloud.includes("state.upload && state.incoming.is_none()")).toBe(true);
-    expect(cloud.includes("state.upload = true")).toBe(false);
+    const republish = between(
+      cloud,
+      "if current_not_listed",
+      "if state.upload && state.incoming.is_none()",
+    );
+    expect(republish).toContain("state.incoming.is_none()");
+    expect(republish).toContain("state.current.is_some()");
+    expect(cloud).toContain("let current_not_listed = latest.as_ref() < known.as_ref()");
+    expect(republish).toContain("object_if_present(remote.get(&path))?");
+    expect(republish).toContain("None => state.upload = true");
     expect(cloud.includes("version.digest == record.digest()?")).toBe(true);
     expect(cloud.includes("latest.max(Some(version))")).toBe(true);
     expect(cloud.includes("remote.put_new(")).toBe(true);
@@ -254,6 +267,10 @@ describe("translation key consent and recovery", () => {
     expect(/syncDictionaryFiles|syncFontFiles|按需下载/.test(sheet)).toBe(false);
     expect(/localStorage|sessionStorage|console\.|error\.message/.test(form)).toBe(false);
     expect(history.includes("口令|私钥|密钥内容")).toBe(true);
-    expect(cloud.includes("result.map_err(|_| anyhow::anyhow!(INVALID))")).toBe(true);
+    const exchange = between(cloud, "let result = exchange(", "fn exchange(");
+    expect(exchange).toContain("transport_failure(&error)");
+    expect(exchange).toContain("classified_error(");
+    expect(exchange).toContain("Err(anyhow::anyhow!(INVALID))");
+    expect(exchange).not.toMatch(/format!|println!|error\.to_string/);
   });
 });

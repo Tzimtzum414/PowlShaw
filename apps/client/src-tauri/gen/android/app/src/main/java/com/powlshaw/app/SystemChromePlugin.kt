@@ -445,40 +445,44 @@ class SystemChromePlugin(host: Activity) : Plugin(host) {
             val uri = intent?.data ?: return
             if (intent.action != Intent.ACTION_VIEW || uri.scheme != "com.powlshaw.app" ||
                 uri.host != "oauth" || uri.encodedAuthority != "oauth" ||
-                (uri.encodedPath != "/gdrive" && uri.encodedPath != "/onedrive") || !uri.fragment.isNullOrEmpty()) return
+                (uri.encodedPath != "/gdrive" && uri.encodedPath != "/onedrive") || uri.fragment != null) return
 
             // Match Rust's form decoding. Split before decoding so escaped separators stay in the value.
             val rawQuery = uri.encodedQuery?.takeIf { it.isNotEmpty() } ?: return
             val fields = rawQuery.split('&')
             if (fields.size < 2 || fields.size > 16) return
-            val nonces = mutableListOf<String>()
-            val codes = mutableListOf<String>()
-            val errors = mutableListOf<String>()
+            val params = mutableMapOf<String, String>()
             try {
                 for (field in fields) {
                     if (field.isEmpty()) continue
                     val key = URLDecoder.decode(field.substringBefore('='), "UTF-8")
                     val value = URLDecoder.decode(field.substringAfter('=', ""), "UTF-8")
-                    when (key) {
-                        "nonce" -> nonces.add(value)
-                        "code" -> codes.add(value)
-                        "error" -> errors.add(value)
-                    }
+                    if (params.put(key, value) != null) return
                 }
             } catch (_: IllegalArgumentException) {
                 return
             }
-            if (nonces.size != 1 || codes.size > 1 || errors.size > 1) return
-            val nonce = nonces[0]
-            if (!oauthNonce.matches(nonce)) return
-            val result = codes.firstOrNull() ?: errors.firstOrNull() ?: return
-            if (result.isEmpty() || result.toByteArray().size > 2048 ||
-                result.any { it.isWhitespace() || it.isISOControl() || it == '\uFFFD' }) return
+            val direct = "state" in params
+            if (direct && uri.encodedPath != "/onedrive") return
+            val key = if (direct) "state" else "nonce"
+            val allowed = if (direct) setOf(key, "code", "error", "session_state", "error_description")
+                          else setOf(key, "code", "error")
+            if (params.keys.any { it !in allowed } || ("code" in params) == ("error" in params)) return
+            val state = params[key] ?: return
+            if (!oauthNonce.matches(state)) return
+            val nonce = if (direct) "direct_pkce:mobile:$state" else state
+            for (result in listOfNotNull(params["code"], params["error"], params["session_state"])) {
+                if (result.isEmpty() || result.toByteArray().size > 2048 ||
+                    result.any { it.isWhitespace() || it.isISOControl() || it == '\uFFFD' }) return
+            }
+            params["error_description"]?.let {
+                if ("error" !in params || it.toByteArray().size !in 1..4096) return
+            }
 
             // Reinsert retries at the newest position without displacing a different attempt.
             pendingOAuth.remove(nonce)
             // Rust requires an absent fragment. Preserve the encoded query verbatim.
-            val url = uri.toString().removeSuffix("#")
+            val url = uri.toString()
             pendingOAuth[nonce] = PendingOAuth(url, SystemClock.elapsedRealtime() + OAUTH_TTL_MS)
             if (pendingOAuth.size > OAUTH_LIMIT) pendingOAuth.remove(pendingOAuth.keys.first())
             prunePendingOAuth()

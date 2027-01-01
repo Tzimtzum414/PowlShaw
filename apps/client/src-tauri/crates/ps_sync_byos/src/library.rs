@@ -1177,6 +1177,11 @@ impl Journal<'_> {
             .context("expired conflict")?;
         let remote = &other.0;
         ensure!(remote.vault_id == "personal-backup");
+        // Singleton records can only keep the local value and a detached copy.
+        ensure!(
+            both || remote.table == "marks",
+            JournalIssue::UnsupportedConflict
+        );
         let cols = columns(&tx, &remote.table)?;
         let local = current(&tx, remote, &cols)?;
         let baseline = applied(&tx, &entity)?;

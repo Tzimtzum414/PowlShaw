@@ -56,7 +56,7 @@ describe("BYOS management port", () => {
   it("maps triggerByosSync and cancelByosSync with v3.5.0 trigger/jobId payloads", () => {
     expect(port).toContain(
       compact(
-        'tauriInvoke("byos_trigger_sync",{trigger,automatic:trigger!=="manual",networkType:networkType()})',
+        'tauriInvoke<ByosStatus>("byos_trigger_sync",{trigger,automatic:trigger!=="manual",networkType:networkType()})',
       ),
     );
     expect(port).toContain(
@@ -67,8 +67,14 @@ describe("BYOS management port", () => {
   it("routes progress through the listener with cleanup", () => {
     const subscription = compact(`
       onByosSyncProgress: (listener) =>
-        subscribeProgress(listener, (listen, receive) =>
-          listen<ByosSyncProgress>("ps-byos-sync-progress", receive),
+        subscribeProgress<ByosSyncProgress>(
+          (progress) => {
+            if (["completed", "partial", "failed", "cancelled"].includes(progress.phase)) {
+              void refreshTimer();
+            }
+            listener(progress);
+          },
+          (listen, receive) => listen<ByosSyncProgress>("ps-byos-sync-progress", receive),
         )
     `);
     expect(port.includes(subscription)).toBe(true);

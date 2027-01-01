@@ -1,22 +1,19 @@
 //! Drive's drive.file namespace is flat. The complete BYOS path is the file name.
 use super::{
-    Cloud, CloudObjectMissing, GoogleDrive, NetworkConfig, apply_network_config, chunk_timeout,
-    default_network_config, object_limit, proxy_failure, quota_timeout, read_cloud_response,
-    safe_cloud_path as safe, send_cloud_request,
+    Cloud, CloudObjectMissing, GoogleDrive, NetworkConfig, default_network_config, object_limit,
+    proxy_failure, read_cloud_response, safe_cloud_path as safe, system_proxy::CloudClient,
 };
 use anyhow::{Context, Result, ensure};
 use reqwest::{
     StatusCode,
-    blocking::{Client, ClientBuilder, RequestBuilder, Response},
+    blocking::{RequestBuilder, Response},
     header::CONTENT_TYPE,
-    redirect::Policy,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::Read,
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -94,24 +91,35 @@ impl std::fmt::Display for DriveHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} (Drive HTTP {})", self.code, self.status)?;
         if let Some(seconds) = self.retry_after {
-            write!(f, " retry_after={seconds}")?;
+            write!(f, " retry_after={seconds}; Retry-After: {seconds}")?;
         }
         Ok(())
     }
 }
 impl std::error::Error for DriveHttpError {}
 
-fn forbidden(response: Response) -> &'static str {
+// Missing diagnostic bodies and ambiguous receipts have provider-specific
+// fallbacks, but neither should swallow cancellation while reading.
+fn optional_body(result: Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    match result {
+        Err(error) if error.is::<super::SyncCancelled>() => Err(error),
+        other => Ok(other.ok()),
+    }
+}
+
+fn forbidden(response: Response) -> Result<&'static str> {
     if response
         .headers()
         .get(reqwest::header::WWW_AUTHENTICATE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("insufficient_scope"))
     {
-        return "insufficient_scope";
+        return Ok("insufficient_scope");
     }
-    let Ok(body) = serde_json::from_reader::<_, serde_json::Value>(response.take(64 << 10)) else {
-        return "file_permission";
+    let Some(body) = optional_body(CloudClient::read_error_body(response, 64 << 10))?
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return Ok("file_permission");
     };
     let error = &body["error"];
     for reason in ["errors", "details"]
@@ -122,20 +130,20 @@ fn forbidden(response: Response) -> &'static str {
         .chain(error["reason"].as_str())
     {
         match reason {
-            "storageQuotaExceeded" | "STORAGE_QUOTA_EXCEEDED" => return "storage_quota",
+            "storageQuotaExceeded" | "STORAGE_QUOTA_EXCEEDED" => return Ok("storage_quota"),
             "rateLimitExceeded"
             | "userRateLimitExceeded"
             | "dailyLimitExceeded"
             | "sharingRateLimitExceeded"
             | "quotaExceeded"
-            | "RATE_LIMIT_EXCEEDED" => return "rate_limited",
+            | "RATE_LIMIT_EXCEEDED" => return Ok("rate_limited"),
             "insufficientPermissions"
             | "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
-            | "insufficient_scope" => return "insufficient_scope",
+            | "insufficient_scope" => return Ok("insufficient_scope"),
             _ => {}
         }
     }
-    "file_permission"
+    Ok("file_permission")
 }
 
 fn checked(response: Response) -> Result<Response> {
@@ -149,13 +157,10 @@ fn checked(response: Response) -> Result<Response> {
             .error_for_status_ref()
             .map_err(reqwest::Error::without_url)?;
     }
-    let retry_after = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok());
+    let retry_after = CloudClient::retry_after(&response);
     let code = match status.as_u16() {
         401 => "auth_expired",
-        403 => forbidden(response),
+        403 => forbidden(response)?,
         404 => "drive_not_found",
         410 => "drive_gone",
         429 => "rate_limited",
@@ -203,14 +208,14 @@ impl std::fmt::Display for AmbiguousUpload {
 }
 impl std::error::Error for AmbiguousUpload {}
 
-fn reconciliation_delay(error: &anyhow::Error) -> Option<Duration> {
+fn reconciliation_delay(error: &anyhow::Error, config: &NetworkConfig) -> Option<Duration> {
     if let Some(http) = error.downcast_ref::<DriveHttpError>() {
         if !matches!(http.status, 404 | 408 | 410 | 429 | 500..=599) {
             return None;
         }
         let seconds = http.retry_after.unwrap_or(0);
         // Leave long cooldowns to the caller with the original retry_after.
-        if seconds > 10 {
+        if seconds > config.max_retry_after_seconds() {
             return None;
         }
         return Some(Duration::from_secs(seconds).max(Duration::from_millis(400)));
@@ -410,12 +415,13 @@ enum RootIdentity {
 }
 
 pub struct GoogleDriveRemote {
-    client: Client,
+    client: CloudClient,
     api: String,
     upload: String,
     access_token: RwLock<Arc<AccessToken>>,
     refresher: Option<Refresher>,
     root: RwLock<DriveRoot>,
+    pinned_root: Option<String>,
     ids: RwLock<BTreeMap<String, String>>,
     // Lock stripes keep each key's live lookup and create/delete together.
     creating: Box<[Mutex<()>; 32]>,
@@ -434,7 +440,7 @@ impl GoogleDriveRemote {
         config: impl std::borrow::Borrow<NetworkConfig>,
     ) -> Result<Self> {
         Self::build(
-            apply_network_config(Client::builder().https_only(true), config.borrow())?,
+            CloudClient::new(config.borrow())?,
             API.into(),
             UPLOAD.into(),
             access_token,
@@ -445,7 +451,13 @@ impl GoogleDriveRemote {
     #[cfg(test)]
     pub fn loopback(port: u16, access_token: String, refresher: Option<Refresher>) -> Result<Self> {
         Self::build(
-            apply_network_config(Client::builder().no_proxy(), &NetworkConfig::default())?,
+            CloudClient::from_builder(
+                &NetworkConfig {
+                    proxy_mode: super::ProxyMode::Direct,
+                    ..Default::default()
+                },
+                reqwest::blocking::Client::builder(),
+            )?,
             format!("http://127.0.0.1:{port}/drive/v3"),
             format!("http://127.0.0.1:{port}/upload/drive/v3"),
             access_token,
@@ -454,7 +466,7 @@ impl GoogleDriveRemote {
     }
 
     fn build(
-        client: ClientBuilder,
+        client: CloudClient,
         api: String,
         upload: String,
         access_token: String,
@@ -462,10 +474,7 @@ impl GoogleDriveRemote {
     ) -> Result<Self> {
         ensure!(valid_token(&access_token), "missing Drive access token");
         Ok(Self {
-            client: client
-                .redirect(Policy::none())
-                .build()
-                .map_err(reqwest::Error::without_url)?,
+            client,
             api,
             upload,
             access_token: RwLock::new(Arc::new(AccessToken {
@@ -474,6 +483,7 @@ impl GoogleDriveRemote {
             })),
             refresher,
             root: RwLock::default(),
+            pinned_root: None,
             ids: RwLock::default(),
             creating: Box::new(std::array::from_fn(|_| Mutex::new(()))),
         })
@@ -482,13 +492,13 @@ impl GoogleDriveRemote {
     fn send(&self, request: RequestBuilder, idempotent: bool) -> Result<Response> {
         let token = self.access_token.read().map_err(poisoned)?.clone();
         let Some(refresh) = &self.refresher else {
-            return checked(send_cloud_request(
-                request.bearer_auth(&token.value),
-                idempotent,
-            )?);
+            return checked(
+                self.client
+                    .send(request.bearer_auth(&token.value), idempotent)?,
+            );
         };
         // Clone before attaching authorization so the replay has one header.
-        let first = send_cloud_request(
+        let first = self.client.send(
             request
                 .try_clone()
                 .context("invalid Drive request")?
@@ -528,10 +538,10 @@ impl GoogleDriveRemote {
             ensure!(!current.refresh_failed, "Drive refresh failed");
             current.clone()
         };
-        checked(send_cloud_request(
-            request.bearer_auth(&fresh.value),
-            idempotent,
-        )?)
+        checked(
+            self.client
+                .send(request.bearer_auth(&fresh.value), idempotent)?,
+        )
     }
 
     fn json<T: DeserializeOwned>(&self, request: RequestBuilder, read: bool) -> Result<T> {
@@ -666,7 +676,7 @@ impl GoogleDriveRemote {
                     .downcast_ref::<DriveHttpError>()
                     .is_some_and(|e| matches!(e.status, 429 | 503)) =>
             {
-                let Some(delay) = reconciliation_delay(&error) else {
+                let Some(delay) = reconciliation_delay(&error, self.client.config()) else {
                     return Err(error);
                 };
                 super::sleep_cancellable(delay, super::current_active_control().as_ref())?;
@@ -691,6 +701,14 @@ impl GoogleDriveRemote {
             "unexpected Drive folder"
         );
         Ok(folder.id)
+    }
+
+    /// Bind before sharing this remote with the attempt's transfer workers.
+    /// A replacement folder needs a new checkpoint and a fresh grant check.
+    pub fn pin_root_folder(&mut self) -> Result<String> {
+        let id = self.ensure_root_folder()?;
+        self.pinned_root = Some(id.clone());
+        Ok(id)
     }
 
     pub fn ensure_root_folder(&self) -> Result<String> {
@@ -742,6 +760,10 @@ impl GoogleDriveRemote {
             }
         };
         check_id(&id)?;
+        ensure!(
+            self.pinned_root.as_ref().is_none_or(|pinned| pinned == &id),
+            "root_missing"
+        );
         *root = DriveRoot::Confirmed(id.clone());
         Ok(id)
     }
@@ -773,7 +795,7 @@ impl GoogleDriveRemote {
                     "fields",
                     "storageQuota(limit,usage,usageInDrive,usageInDriveTrash)",
                 )])
-                .timeout(quota_timeout()),
+                .timeout(self.client.config().quota_timeout()),
             true,
         )?;
         let q = &v["storageQuota"];
@@ -793,7 +815,7 @@ impl GoogleDriveRemote {
             self.client
                 .get(format!("{}/about", self.api))
                 .query(&[("fields", "user(emailAddress,displayName)")])
-                .timeout(super::probe_timeout()),
+                .timeout(self.client.config().probe_timeout()),
             true,
         )?;
         Ok(about.user)
@@ -804,7 +826,7 @@ impl GoogleDriveRemote {
             .client
             .get(format!("{}/files/{id}", self.api))
             .query(&[("alt", "media")])
-            .timeout(chunk_timeout());
+            .timeout(self.client.config().chunk_timeout());
         let response = self.send(request, true)?;
         ensure!(
             response.status() == StatusCode::OK,
@@ -939,11 +961,10 @@ impl GoogleDriveRemote {
             .query(&[("uploadType", "multipart"), ("fields", "id,name")])
             .header(CONTENT_TYPE, content_type)
             .body(bytes)
-            .timeout(chunk_timeout());
+            .timeout(self.client.config().chunk_timeout());
         let response = self.send(request, false)?;
         // A successful status with a lost or malformed receipt is ambiguous too.
-        let receipt = read_cloud_response(response, MAX_JSON)
-            .ok()
+        let receipt = optional_body(read_cloud_response(response, MAX_JSON))?
             .and_then(|data| serde_json::from_slice::<DriveFile>(&data).ok())
             .filter(|file| file.name == key && check_id(&file.id).is_ok());
         receipt
@@ -1071,7 +1092,7 @@ impl Cloud for GoogleDriveRemote {
                 }
                 Err(error) => error,
             };
-            let Some(delay) = reconciliation_delay(&error) else {
+            let Some(delay) = reconciliation_delay(&error, self.client.config()) else {
                 return Err(error);
             };
             super::sleep_cancellable(delay, super::current_active_control().as_ref())?;

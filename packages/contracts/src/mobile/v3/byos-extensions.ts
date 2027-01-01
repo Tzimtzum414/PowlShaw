@@ -1,5 +1,5 @@
 /** Entity tags for the translation, dictionaries, fonts and habits streams under
- * vault/extensions/v1. Binary files and sealed credentials use separate stores.
+ * vault/extensions/v1. Font and dictionary files stay local. Sealed credentials use a separate store.
  */
 export type ExtensionEntityKind =
   | "translation_profile"
@@ -45,7 +45,7 @@ export interface PortableDictionaryV1 {
   readonly sortOrder: number;
   readonly entryCount?: number;
   readonly byteSize?: number;
-  /** Catalog-only sync does not require an uploaded bundle. */
+  /** Legacy metadata only. Dictionary and font files must be installed locally. */
   readonly assetDigest?: string;
 }
 
@@ -79,6 +79,8 @@ export interface PortableFontFaceV1 {
 
 export interface PortableReadingHabitsV1 {
   readonly version: 1;
+  /** Zero disables idle pause. Null selects the reader default. */
+  readonly idlePauseMinutes?: number | null;
   readonly dailyGoalMinutes?: number;
   readonly defaultHighlightStyle?: "fill" | "line" | "wave";
   readonly targetLang?: string;

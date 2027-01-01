@@ -27,6 +27,7 @@ fn read_style<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::E
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PortableReadingHabitsV1 {
+    /// None uses the reader default (5 minutes). Some(0) disables idle pause.
     pub idle_pause_minutes: Option<u16>,
     #[serde(deserialize_with = "read_style")]
     pub default_highlight_style: String,
@@ -39,8 +40,7 @@ impl PortableReadingHabitsV1 {
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::new();
         ensure!(
-            self.idle_pause_minutes != Some(0)
-                && valid_style(&self.default_highlight_style)
+            valid_style(&self.default_highlight_style)
                 && self.preferred_dictionary_ids.len() <= 256
                 && self
                     .preferred_dictionary_ids
@@ -60,30 +60,57 @@ impl PortableReadingHabitsV1 {
     }
 }
 
-pub fn apply_habits(db: &Connection, habits: &PortableReadingHabitsV1) -> Result<()> {
+fn store_habits(db: &Connection, habits: &PortableReadingHabitsV1) -> Result<()> {
     habits.validate()?;
+    let mut local = super::client_setting(db, SETTINGS_KEY)?.unwrap_or_else(|| json!({}));
+    let fields = local
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("invalid reading habits"))?;
+    let Value::Object(portable) = serde_json::to_value(habits)? else {
+        anyhow::bail!("invalid reading habits")
+    };
+    fields.extend(portable);
+    super::set_client_setting(db, SETTINGS_KEY, &local)?;
+    db.execute(
+        "INSERT INTO reading_habits_ext(singleton,habits_json) VALUES (1,?1)
+         ON CONFLICT(singleton) DO UPDATE SET habits_json=excluded.habits_json",
+        [serde_json::to_string(habits)?],
+    )?;
+    Ok(())
+}
+
+pub fn apply_habits(db: &Connection, habits: &PortableReadingHabitsV1) -> Result<()> {
     super::schema::ensure_schema(db)?;
     super::atomic(db, || {
-        let mut local = super::client_setting(db, SETTINGS_KEY)?.unwrap_or_else(|| json!({}));
-        let fields = local
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("invalid reading habits"))?;
-        let Value::Object(portable) = serde_json::to_value(habits)? else {
-            anyhow::bail!("invalid reading habits")
-        };
-        fields.extend(portable);
-        super::set_client_setting(db, SETTINGS_KEY, &local)?;
+        store_habits(db, habits)?;
         let mut typography = super::client_setting(db, TYPOGRAPHY)?.unwrap_or_else(|| json!({}));
         ensure!(typography.is_object(), "invalid typography");
         typography[STYLE] = json!(habits.default_highlight_style);
         super::set_client_setting(db, TYPOGRAPHY, &typography)?;
-        db.execute(
-            "INSERT INTO reading_habits_ext(singleton,habits_json) VALUES (1,?1)
-         ON CONFLICT(singleton) DO UPDATE SET habits_json=excluded.habits_json",
-            [serde_json::to_string(habits)?],
-        )?;
         Ok(())
     })
+}
+
+/// Merge only the timer setting. Recheck migration under the same savepoint
+/// so a replay between the UI read and write always wins over legacy storage.
+pub fn save_idle_minutes(db: &Connection, minutes: u16, migrate: bool) -> Result<u16> {
+    super::atomic(db, || {
+        let mut habits = export_habits(db)?.unwrap_or_else(default_habits);
+        if migrate && let Some(current) = habits.idle_pause_minutes {
+            return Ok(current);
+        }
+        habits.idle_pause_minutes = Some(minutes);
+        store_habits(db, &habits)?;
+        Ok(minutes)
+    })
+}
+
+/// Called inside the global typography save transaction, never for book overrides.
+pub fn sync_highlight_style(db: &Connection) -> Result<()> {
+    if let Some(habits) = export_habits(db)? {
+        store_habits(db, &habits)?;
+    }
+    Ok(())
 }
 
 const PORTABLE_FIELDS: [&str; 5] = [
@@ -122,14 +149,20 @@ pub(super) fn remove_habits(db: &Connection) -> Result<()> {
     })
 }
 
+fn default_habits() -> PortableReadingHabitsV1 {
+    PortableReadingHabitsV1 {
+        idle_pause_minutes: None,
+        default_highlight_style: "fill".into(),
+        preferred_dictionary_ids: Vec::new(),
+        preferred_translation_profile: None,
+        show_annotations_by_default: true,
+    }
+}
+
 pub fn export_habits(db: &Connection) -> Result<Option<PortableReadingHabitsV1>> {
     super::schema::ensure_schema(db)?;
     let data = super::client_setting(db, SETTINGS_KEY)?.unwrap_or(Value::Null);
-    let mut value = json!({
-        "idlePauseMinutes": null, "defaultHighlightStyle": "fill",
-        "preferredDictionaryIds": [], "preferredTranslationProfile": null,
-        "showAnnotationsByDefault": true
-    });
+    let mut value = serde_json::to_value(default_habits())?;
     let mut present = false;
     for (key, field) in value.as_object_mut().unwrap() {
         if let Some(setting) = data.get(key) {
@@ -137,25 +170,23 @@ pub fn export_habits(db: &Connection) -> Result<Option<PortableReadingHabitsV1>>
             *field = setting.clone();
         }
     }
-    if data.get(STYLE).is_none()
-        && let Some(typography) = super::client_setting(db, TYPOGRAPHY)?
+    let mut result = if present {
+        Some(super::decode::<PortableReadingHabitsV1>(
+            &value.to_string(),
+        )?)
+    } else {
+        super::json_rows(db, "SELECT habits_json FROM reading_habits_ext")?.pop()
+    };
+    // A global typography edit may be newer than either copy of the habits.
+    if let Some(typography) = super::client_setting(db, TYPOGRAPHY)?
         && let Some(style) = typography[STYLE].as_str().filter(|s| valid_style(s))
     {
-        value[STYLE] = json!(style);
-        present = true;
+        result
+            .get_or_insert_with(default_habits)
+            .default_highlight_style = style.into();
     }
-    if present {
-        let habits: PortableReadingHabitsV1 = super::decode(&value.to_string())?;
-        habits.validate()?;
-        return Ok(Some(habits));
-    }
-    let value = super::json_rows::<PortableReadingHabitsV1>(
-        db,
-        "SELECT habits_json FROM reading_habits_ext",
-    )?
-    .pop();
-    if let Some(habits) = &value {
+    if let Some(habits) = &result {
         habits.validate()?;
     }
-    Ok(value)
+    Ok(result)
 }

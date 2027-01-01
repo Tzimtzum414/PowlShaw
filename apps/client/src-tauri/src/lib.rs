@@ -261,7 +261,16 @@ async fn dispatch(
         }
         let run = || app.state::<State>().execute(name, &args, &app);
         match job {
-            Some(job) => job.run(run),
+            Some(job) => {
+                let state = app.state::<State>();
+                state.init_privacy(&app)?;
+                state
+                    .privacy
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("app_locked"))?
+                    .begin(name)?;
+                job.run_queued(&state, name, &args, run)
+            }
             None => run(),
         }
     })

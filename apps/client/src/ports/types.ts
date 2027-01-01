@@ -115,6 +115,17 @@ export interface TextLocator {
   readonly offsetUtf16: number;
 }
 
+export interface ReadingHabits {
+  /** null follows the five-minute default, zero disables idle pause. */
+  readonly idlePauseMinutes: number | null;
+}
+
+export interface ReadingHabitsPort {
+  /** Older native builds do not expose a timer patch. */
+  read(): Promise<ReadingHabits | null>;
+  save(minutes: number, migrate: boolean): Promise<ReadingHabits>;
+}
+
 export interface ReadingInterval {
   readonly sessionId: string;
   readonly segmentIndex: number;
@@ -1074,6 +1085,14 @@ export interface ByosDiagnosis {
   effectiveSystemProxy?: string | null;
   relay: ByosNetworkSegment;
   cloud: ByosNetworkSegment;
+  authState?: "authorized" | "expired" | "forbidden" | "unconfigured" | "unknown";
+  vaultAccess?: boolean | null;
+  journalReadable?: boolean | null;
+  writeCapability?: boolean | null;
+  capabilityErrors?: Partial<
+    Record<"vaultAccess" | "journalReadable" | "writeCapability", ByosFailure>
+  >;
+  pacNotice?: string | null;
 }
 export interface ByosQuota {
   provider: ByosProviderKind;
@@ -1164,7 +1183,8 @@ export interface ByosSyncHistoryEntry {
   readonly startedAt: string;
   readonly finishedAt: string;
   readonly durationMs: number;
-  readonly trigger: "manual" | "auto_launch" | "auto_debounced" | "book" | "prune";
+  readonly trigger:
+    "manual" | "auto_launch" | "auto_debounced" | "book" | "prune" | "audit" | "delete";
   readonly outcome: "success" | "partial" | "cancelled" | "error";
   readonly uploadedBooks: number;
   readonly downloadedBooks: number;
@@ -1218,6 +1238,9 @@ export interface ByosFailure {
   readonly message?: string;
   readonly status?: number;
   readonly retryable?: boolean;
+  readonly retryAfterSeconds?: number | null;
+  readonly action?: string;
+  readonly attemptId?: string;
 }
 
 export interface ByosInvokeError extends Error {
@@ -1232,6 +1255,13 @@ export interface ByosSyncAttempt {
   readonly finishedAt?: string | null;
   readonly trigger: string;
   readonly outcome: string;
+  readonly phase?: string;
+  readonly errorCode?: string;
+  readonly retryable?: boolean;
+  readonly retryAfterSeconds?: number | null;
+  readonly uploadCount?: number;
+  readonly downloadCount?: number;
+  readonly omittedCount?: number;
   readonly failure?: ByosFailure | null;
 }
 
@@ -1242,6 +1272,8 @@ export interface ByosAttemptsResult {
 // The native policy owns the stream flags and their defaults.
 export type ByosExtensionPolicy = Readonly<Record<string, boolean | number | undefined>> & {
   readonly encryptedTranslationKeys?: boolean;
+  readonly syncDictionaryFiles?: false;
+  readonly syncFontFiles?: false;
   /** Local status from getByosExtensionPolicy, never sent as a patch. */
   readonly translationKeysUnlocked?: boolean;
 };
@@ -1376,7 +1408,17 @@ export interface ByosStatus {
   readonly syncBookFiles: boolean;
   readonly autoSyncOnLaunch?: boolean;
   readonly lastSyncAt: string | null;
+  readonly latestAttempt?: {
+    readonly outcome?: string;
+    readonly finishedAt?: number | null;
+    readonly retryAfterSeconds?: number | null;
+  } | null;
+  readonly pendingKnown?: boolean;
   readonly pendingOps: number;
+  readonly pendingOpsForDestination?: number;
+  readonly pendingMainOps?: number;
+  readonly pendingExtensionOps?: number;
+  readonly pendingDeletions?: number;
   readonly conflicts: readonly SyncConflictItem[];
 }
 

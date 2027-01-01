@@ -21,6 +21,7 @@ use std::{
 use tauri::{AppHandle, Emitter};
 
 struct Job {
+    attempt: Option<String>,
     id: String,
     control: SyncControl,
     phase: SyncPhase,
@@ -99,6 +100,55 @@ impl ActiveSyncGuard {
         control.emit(update);
         Some(job)
     }
+    pub(crate) fn run_queued(
+        self,
+        state: &crate::State,
+        name: &str,
+        args: &V,
+        task: impl FnOnce() -> Result<V>,
+    ) -> Result<V> {
+        // Record the job before parsing book IDs or the trigger argument.
+        // Invalid arguments use the command's fixed category, never user text.
+        let trigger = match name {
+            "byos_sync_book" => "book",
+            "byos_delete_cloud_book" | "byos_batch_update_books" => "delete",
+            "byos_audit_cloud" => "audit",
+            "byos_prune_orphans" => "prune",
+            "byos_trigger_sync" => super::job_trigger(name, args)
+                .ok()
+                .flatten()
+                .unwrap_or("manual"),
+            _ => anyhow::bail!("missing job trigger"),
+        };
+        let attempt = state.local(|c| {
+            attempts::record_start(
+                &c.personal,
+                &super::attempt_account_early(c),
+                "unknown",
+                trigger,
+            )
+        })?;
+        if let Some(job) = recover_lock(&JOBS).iter_mut().find(|job| job.id == self.id) {
+            job.attempt = Some(attempt.clone());
+        }
+        let result = self.run(task);
+        if let Err(error) = &result {
+            // Queue and execution-lock cancellations occur before sync::execute.
+            // The conditional UPDATE cannot overwrite a more specific terminal phase.
+            let failure = classify_failure(error, "", "unknown", "preparing");
+            // Keep the original error even if the partition has since been
+            // locked or closed. Crash recovery retires any remaining row.
+            let _ = state.local(|c| {
+                attempts::finalize_attempt(
+                    &c.personal,
+                    &attempt,
+                    attempts::AttemptUpdate::failure(&failure),
+                )
+            });
+        }
+        result
+    }
+
     pub fn run(mut self, task: impl FnOnce() -> Result<V>) -> Result<V> {
         let result = ps_sync_byos::with_active_control(&self.control, || {
             loop {
@@ -283,6 +333,15 @@ fn progress_edge(partial: Option<bool>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn queued_attempt() -> Option<String> {
+    let control = active_control()?;
+    recover_lock(&JOBS)
+        .iter()
+        .find(|job| Arc::ptr_eq(&job.control.cancel, &control.cancel))?
+        .attempt
+        .clone()
+}
+
 pub fn started() -> Result<()> {
     progress_edge(None)
 }
@@ -387,6 +446,7 @@ fn begin_sync_with_emitter(
         })),
     };
     let mut job = Job {
+        attempt: None,
         id: job_id.clone(),
         control: control.clone(),
         phase: SyncPhase::Preparing,
@@ -547,7 +607,6 @@ pub fn load_and_apply_network_prefs(p: &ps_db::Partition) {
 }
 
 static UPDATER: Mutex<Option<NetworkConfig>> = Mutex::new(None);
-static WIFI: AtomicBool = AtomicBool::new(!cfg!(any(target_os = "android", target_os = "ios")));
 pub fn network_changed(p: &ps_db::Partition, a: &V) -> Result<V> {
     let raw_type = a["networkType"].as_str().unwrap_or("unknown");
     let metered = a["metered"].as_bool().unwrap_or_else(|| {
@@ -557,7 +616,6 @@ pub fn network_changed(p: &ps_db::Partition, a: &V) -> Result<V> {
             raw_type == "cellular"
         }
     });
-    WIFI.store(!metered && raw_type != "offline", Ordering::Release);
     let has_native_proxy_fields = a.get("httpProxy").is_some()
         || a.get("httpsProxy").is_some()
         || a.get("socksProxy").is_some()
@@ -584,45 +642,58 @@ pub fn network_changed(p: &ps_db::Partition, a: &V) -> Result<V> {
             bypass_list,
             source: a["source"].as_str().unwrap_or("runtime").to_owned(),
         });
-    } else {
-        let existing = ps_sync_byos::current_system_network_snapshot();
-        if existing.source != "none" && cfg!(any(target_os = "android", target_os = "ios")) {
-            WIFI.store(
-                !existing.metered && existing.network_type != "offline",
-                Ordering::Release,
-            );
-        }
     }
     load_and_apply_network_prefs(p);
     let snapshot = ps_sync_byos::current_system_network_snapshot();
     Ok(json!({ "rebuilt": true, "systemNetwork": snapshot }))
 }
-pub fn allow_originals(p: &ps_db::Partition, a: &V) -> Result<bool> {
-    if a["automatic"] != true
-        && !matches!(
+pub(super) fn automatic_sync(a: &V) -> bool {
+    a["automatic"] == true
+        || matches!(
             a["trigger"].as_str(),
             Some("auto_launch" | "auto_debounced")
         )
+}
+
+pub fn allow_originals(p: &ps_db::Partition, a: &V) -> Result<bool> {
+    if !automatic_sync(a) {
+        return Ok(true);
+    }
+    let snapshot = ps_sync_byos::current_system_network_snapshot();
+    Ok(automatic_originals(
+        &snapshot,
+        a["networkType"].as_str(),
+        get_network_prefs(p)?["mobileDataOriginals"] == true,
+    ))
+}
+
+fn automatic_originals(
+    snapshot: &ps_sync_byos::SystemNetworkSnapshot,
+    hint: Option<&str>,
+    consent: bool,
+) -> bool {
+    if snapshot.network_type == "offline" || hint == Some("offline") {
+        return false;
+    }
+    if consent {
+        return true;
+    }
+    if snapshot.metered
+        || snapshot.vpn_active
+        || snapshot.network_type == "cellular"
+        || hint == Some("cellular")
     {
-        return Ok(true);
+        return false;
     }
-    if get_network_prefs(p)?["mobileDataOriginals"] == true {
-        return Ok(true);
+    // Desktop proxy detection supplies a synthetic "ethernet" even when
+    // no interface was observed. Never infer an unmetered link from a proxy.
+    if matches!(
+        snapshot.source.as_str(),
+        "none" | "env" | "wininet" | "macos" | "linux_gsettings" | "linux_kde"
+    ) {
+        return !cfg!(mobile) && matches!(hint, Some("wifi" | "ethernet"));
     }
-    if let Some(net) = a["networkType"].as_str() {
-        if matches!(net, "wifi" | "ethernet") {
-            return Ok(true);
-        }
-        if net == "cellular" {
-            return Ok(false);
-        }
-        // On desktop OSes, navigator.connection?.type is frequently "unknown".
-        // Treat desktop online networks as unmetered unless explicitly cellular.
-        if !cfg!(any(target_os = "android", target_os = "ios")) && net == "unknown" {
-            return Ok(true);
-        }
-    }
-    Ok(WIFI.load(Ordering::Acquire))
+    matches!(snapshot.network_type.as_str(), "wifi" | "ethernet")
 }
 pub fn updater_config() -> NetworkConfig {
     recover_lock(&UPDATER).clone().unwrap_or_default()
@@ -981,7 +1052,9 @@ pub fn diagnose_with_options(
     if let Some(value) = &access {
         direct = direct.bearer_auth(value);
     }
-    let cloud_route = match ps_sync_byos::default_network_config().proxy_mode {
+    let mode = ps_sync_byos::default_network_config().proxy_mode;
+    let pac_notice = snapshot.pac_route_hint(mode);
+    let cloud_route = match mode {
         ProxyMode::Direct => "direct",
         ProxyMode::Custom => "proxy",
         ProxyMode::System => {
@@ -1012,6 +1085,7 @@ pub fn diagnose_with_options(
         let mut report = json!({
             "provider": provider,
             "systemNetwork": snapshot,
+            "pacNotice": pac_notice,
             "effectiveSystemProxy": effective_proxy,
             "relay": relay,
             "cloud": cloud,
@@ -1067,9 +1141,9 @@ pub struct SyncHistoryEntry {
 
 // Keep the wire vocabulary closed. Never serialize an error chain, endpoint,
 // provider message, destination identifier or local filesystem path.
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum FailureKind {
+pub(super) enum FailureKind {
     Cancelled,
     Interrupted,
     CloudObjectMissing,
@@ -1079,6 +1153,8 @@ enum FailureKind {
     JournalGap,
     JournalCollision,
     JournalInvalid,
+    ExtensionListingIncomplete,
+    InvalidTranslationKeyEnvelope,
     OperationTooLarge,
     TypographyInvalid,
     OriginalManifestInvalid,
@@ -1116,6 +1192,16 @@ impl FailureKind {
             Self::JournalGap => (false, "check_vault", "云端同步日志不连续，请检查缺失的日志"),
             Self::JournalCollision => (false, "check_vault", "云端同步日志冲突，请检查日志版本"),
             Self::JournalInvalid => (false, "check_vault", "同步日志格式无效"),
+            Self::ExtensionListingIncomplete => (
+                true,
+                "check_vault",
+                "扩展目录未完整列出，请检查云盘目录后重试",
+            ),
+            Self::InvalidTranslationKeyEnvelope => (
+                false,
+                "check_vault",
+                "翻译密钥同步文件无效，请检查云盘中的副本",
+            ),
             Self::OperationTooLarge => (false, "reduce_size", "单条同步操作过大，请缩小内容后重试"),
             Self::TypographyInvalid => {
                 (false, "check_settings", "阅读排版设置无效，请检查排版设置")
@@ -1161,7 +1247,7 @@ impl FailureKind {
 
 // The transport also emits errors such as "cloud HTTP 403 Forbidden".
 // Require a status boundary rather than matching digits inside object names.
-fn http_status(error: &anyhow::Error) -> Option<u16> {
+pub(super) fn http_status(error: &anyhow::Error) -> Option<u16> {
     error.chain().find_map(|cause| {
         if let Some(status) = cause
             .downcast_ref::<reqwest::Error>()
@@ -1192,10 +1278,56 @@ fn http_status(error: &anyhow::Error) -> Option<u16> {
     })
 }
 
-fn failure_kind(error: &anyhow::Error, status: Option<u16>) -> FailureKind {
+#[derive(Debug)]
+pub(super) struct ClassifiedFailure(pub(super) FailureKind, Option<u16>, Option<u32>);
+impl std::fmt::Display for ClassifiedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.details().2)
+    }
+}
+impl std::error::Error for ClassifiedFailure {}
+
+pub(super) fn transport_failure(error: &anyhow::Error) -> Option<FailureKind> {
+    use FailureKind::*;
+    let kind = failure_kind(error, http_status(error));
+    matches!(
+        kind,
+        Unauthorized
+            | Forbidden
+            | RateLimited
+            | Timeout
+            | ConnectionReset
+            | Offline
+            | NetworkError
+            | ServiceUnavailable
+            | ProxyError
+            | TlsError
+            | DnsError
+            | AuthExpired
+            | RefreshUnavailable
+            | ScopeInsufficient
+            | QuotaExceeded
+            | CloudObjectMissing
+            | Conflict
+    )
+    .then_some(kind)
+}
+
+pub(super) fn classified_error(kind: FailureKind, error: &anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(ClassifiedFailure(
+        kind,
+        http_status(error),
+        parse_retry_after_seconds(error),
+    ))
+}
+
+pub(super) fn failure_kind(error: &anyhow::Error, status: Option<u16>) -> FailureKind {
     use FailureKind::*;
     if error.is::<SyncCancelled>() {
         return Cancelled;
+    }
+    if let Some(classified) = error.downcast_ref::<ClassifiedFailure>() {
+        return classified.0;
     }
     if error.is::<ps_sync_byos::CloudObjectMissing>() {
         return FailureKind::CloudObjectMissing;
@@ -1245,6 +1377,12 @@ fn failure_kind(error: &anyhow::Error, status: Option<u16>) -> FailureKind {
         DatabaseSchema
     } else if error.is::<rusqlite::Error>() || has(&["sqlite error", "database disk image"]) {
         DatabaseError
+    } else if has(&["extension_listing_incomplete"]) {
+        ExtensionListingIncomplete
+    } else if has(&["invalid_translation_key_envelope"]) {
+        InvalidTranslationKeyEnvelope
+    } else if has(&["segment_invalid", "invalid generation marker"]) {
+        JournalInvalid
     } else if has(&["journal gap", "journal_gap", "missing segment"]) {
         JournalGap
     } else if has(&[
@@ -1342,12 +1480,13 @@ fn failure_kind(error: &anyhow::Error, status: Option<u16>) -> FailureKind {
         TlsError
     } else if has(&["dns", "resolve", "enotfound"]) {
         DnsError
+    } else if status == Some(429) || has(&["too many requests", "rate limit", "rate_limited"]) {
+        // Google Drive also reports userRateLimitExceeded as HTTP 403.
+        RateLimited
     } else if status == Some(401) || has(&["unauthorized", "auth_failed"]) {
         Unauthorized
     } else if status == Some(403) || has(&["forbidden"]) {
         Forbidden
-    } else if status == Some(429) || has(&["too many requests", "rate limit"]) {
-        RateLimited
     } else if status == Some(408) || has(&["timeout", "timed out"]) {
         Timeout
     } else if has(&["reset", "10054"]) {
@@ -1394,6 +1533,10 @@ pub fn sanitize_error_summary(error: &anyhow::Error) -> String {
         "云端同步日志冲突，请检查日志版本".into()
     } else if kind == FailureKind::JournalInvalid {
         "同步日志格式无效".into()
+    } else if kind == FailureKind::ExtensionListingIncomplete {
+        "扩展目录未完整列出，请检查云盘目录后重试".into()
+    } else if kind == FailureKind::InvalidTranslationKeyEnvelope {
+        "翻译密钥同步文件无效，请检查云盘中的副本".into()
     } else if kind == FailureKind::OperationTooLarge {
         "单条同步操作过大，请缩小内容后重试".into()
     } else if kind == FailureKind::TypographyInvalid {
@@ -1450,7 +1593,10 @@ pub fn classify_failure(
     provider: &str,
     phase: &str,
 ) -> V {
-    let status = http_status(error);
+    let status = error
+        .downcast_ref::<ClassifiedFailure>()
+        .and_then(|c| c.1)
+        .or_else(|| http_status(error));
     let kind = match (phase, status) {
         ("root" | "vault", Some(404 | 410)) if !error.is::<SyncCancelled>() => {
             FailureKind::RootMissing
@@ -1462,19 +1608,61 @@ pub fn classify_failure(
         kind,
         FailureKind::RateLimited | FailureKind::ServiceUnavailable
     ) {
-        let delay = error.chain().find_map(|cause| {
-            let text = cause.to_string().to_ascii_lowercase();
-            let (_, value) = text.split_once("retry-after:")?;
-            value
-                .split_whitespace()
-                .next()?
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n <= 86400)
-        });
-        failure["retryAfterSeconds"] = json!(delay);
+        failure["retryAfterSeconds"] = json!(parse_retry_after_seconds(error));
     }
     failure
+}
+
+pub(super) fn parse_retry_after_seconds(error: &anyhow::Error) -> Option<u32> {
+    if let Some(classified) = error.downcast_ref::<ClassifiedFailure>() {
+        return classified.2;
+    }
+    if let Some(seconds) = ps_sync_byos::ByosFailure::retry_after_seconds(error) {
+        return Some(seconds.min(86400) as u32);
+    }
+    for cause in error.chain() {
+        let text = cause.to_string().to_ascii_lowercase();
+        for separator in ["retry-after:", "retry-after=", "retry-after "] {
+            let Some((_, rest)) = text.split_once(separator) else {
+                continue;
+            };
+            let value = rest.trim().trim_end_matches('.');
+            let token = value
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | ')' | '(' | ']' | '}')
+                })
+                .next()
+                .unwrap_or("");
+            if let Ok(seconds) = token.trim_end_matches('s').parse::<u32>()
+                && seconds <= 86400
+            {
+                return Some(seconds);
+            }
+            let normalized = value
+                .strip_suffix(" gmt")
+                .map(|prefix| format!("{prefix} +0000"))
+                .unwrap_or_else(|| value.to_owned());
+            if let Ok(date) = time::OffsetDateTime::parse(
+                &normalized,
+                &time::format_description::well_known::Rfc2822,
+            ) {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                return Some((date.unix_timestamp() - now).clamp(0, 86400) as u32);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn current_phase() -> String {
+    let Some(control) = ps_sync_byos::current_active_control() else {
+        return "metadata".into();
+    };
+    recover_lock(&JOBS)
+        .iter()
+        .find(|job| Arc::ptr_eq(&job.control.cancel, &control.cancel))
+        .and_then(|job| json!(job.phase).as_str().map(str::to_owned))
+        .unwrap_or_else(|| "metadata".into())
 }
 
 pub(super) fn attempt_phase(phase: &str) -> &str {
@@ -1519,6 +1707,21 @@ pub fn begin_attempt(
     let id = attempts::record_start(p, account, provider, trigger)?;
     tx.commit()?;
     Ok(id)
+}
+
+/// Begin an attempt as early as the job identity is known, before any vault
+/// credential read. An unknown account is adopted once root discovery binds it.
+pub fn begin_attempt_early(
+    p: &ps_db::Partition,
+    account: &str,
+    provider: &str,
+    trigger: &str,
+) -> Result<String> {
+    if account == "unconfigured" {
+        attempts::record_start(p, account, provider, trigger)
+    } else {
+        begin_attempt(p, account, provider, trigger)
+    }
 }
 
 /// Wrap credential lookup, open_target and root binding separately. Success
@@ -1569,6 +1772,11 @@ pub fn bind_attempt_root(
     let owner = get(p, &owner_key, V::Null)?;
     ensure!(owner.is_null() || owner == account, "invalid root scope");
     attempts::bind_root(p, id, account, destination)?;
+    let previous = get(p, &format!("byos_history_root:{account}"), V::Null)?;
+    if previous.as_str().is_some_and(|prior| prior != destination) {
+        crate::commands::translation_keys::revoke_root(p, account)?;
+    }
+    set(p, "byos_history_destination", &json!(account))?;
     set(p, &owner_key, &json!(account))?;
     set(
         p,
@@ -1639,6 +1847,7 @@ pub fn clear_history(p: &ps_db::Partition, a: &V) -> Result<V> {
     tx.commit()?;
     list_history(p)
 }
+#[cfg(test)]
 pub fn append_history(p: &ps_db::Partition, entry: SyncHistoryEntry) -> Result<()> {
     append_history_for_account(p, &history_destination(p)?, entry)
 }
@@ -1750,6 +1959,7 @@ fn attempt_failure(row: V) -> V {
             .and_then(|n| u16::try_from(n).ok()),
     );
     failure["attemptId"] = row["attemptId"].clone();
+    failure["retryAfterSeconds"] = row["retryAfterSeconds"].clone();
     failure["retryable"] = row["retryable"].clone();
     failure
 }
@@ -1785,7 +1995,13 @@ pub fn get_sync_overview(p: &ps_db::Partition) -> Result<V> {
     }
     // A fresh partition has no journal yet. Do not initialize or repair it
     // merely to render management information.
-    let queued: usize = if p.db.table_exists(None, "journal_outbox")? {
+    let connected = get(p, "byos", V::Null)?["connected"] == true;
+    let pending_known = connected && !root.is_null() && account != "unconfigured";
+    let policy = super::SyncPolicy::load(p)?;
+    let tables = policy.tables();
+    let main_queued: usize = if p.db.table_exists(None, "journal_ops")? {
+        Journal::count_pending(&p.db, destination, &tables)?
+    } else if p.db.table_exists(None, "journal_outbox")? {
         p.db.query_row(
             "SELECT count(*) FROM journal_outbox o WHERE NOT EXISTS (
                 SELECT 1 FROM journal_delivered d WHERE d.destination=? AND d.id=o.id)",
@@ -1795,6 +2011,8 @@ pub fn get_sync_overview(p: &ps_db::Partition) -> Result<V> {
     } else {
         0
     };
+    let extension_queued =
+        ps_sync_byos::extensions::journal::pending_count(&p.db, destination, policy.extensions)?;
     let conflicts: usize = if p.db.table_exists(None, "journal_conflicts")? {
         p.db.query_row(
             "SELECT count(*) FROM journal_conflicts c JOIN journal_ops o ON c.id=o.id WHERE o.live=1",
@@ -1804,10 +2022,15 @@ pub fn get_sync_overview(p: &ps_db::Partition) -> Result<V> {
         0
     };
     let (pending_deletions, warnings) = super::deletions::pending_summary(p, destination)?;
+    let total_pending = main_queued + extension_queued + pending_deletions;
     Ok(json!({
         "lastSyncAt": last_sync,
-        "pendingCount": queued + pending_deletions,
-        "pendingOperations": queued,
+        "pendingKnown": pending_known,
+        "pendingCount": total_pending,
+        "pendingOps": total_pending,
+        "pendingOpsForDestination": total_pending,
+        "pendingOperations": main_queued,
+        "pendingExtensionOperations": extension_queued,
         "pendingDeletions": pending_deletions,
         "conflictsCount": conflicts,
         "latestAttempt": latest_attempt,
@@ -1871,12 +2094,10 @@ pub fn audit_cloud(
 
 pub fn prune_orphans(
     p: &ps_db::Partition,
-    remote: &impl Cloud,
+    remote: &(impl Cloud + Sync),
     known_books: &[LocalBookSummary],
     control: &SyncControl,
 ) -> Result<V> {
-    let started_at = now();
-    let started = Instant::now();
     let known_hashes = known_hashes(known_books);
     let report = originals::prune_cloud_orphans(
         &super::deletions::BookCloud(remote),
@@ -1885,25 +2106,13 @@ pub fn prune_orphans(
     )?;
     let bytes_transferred = report.freed_estimated_bytes;
     let audit = audit_cloud(p, remote, known_books, control)?;
-    let finished_at = now();
-    append_history(
-        p,
-        SyncHistoryEntry {
-            id: id(),
-            started_at,
-            finished_at,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            trigger: "prune".into(),
-            outcome: "success".into(),
-            uploaded_books: 0,
-            downloaded_books: 0,
-            bytes_transferred,
-            conflicts_count: 0,
-            omitted_count: 0,
-            error_summary: None,
-        },
-    )?;
-    Ok(json!({ "report": report, "audit": audit }))
+    // The durable attempt ledger owns prune history now. Do not append a
+    // second random-id legacy row for the same operation.
+    Ok(json!({
+        "report": report,
+        "audit": audit,
+        "bytesTransferred": bytes_transferred
+    }))
 }
 
 pub struct BookTransferInfo<'a> {
@@ -1979,11 +2188,12 @@ pub fn resolve_all_conflicts(p: &ps_db::Partition, resolution: &str) -> Result<u
         match resolution {
             "keep_both" => journal.keep_both(&item.id)?,
             "keep_local" | "keep_remote" => {
-                if journal
-                    .resolve_mark(&item.id, resolution == "keep_remote")
-                    .is_err()
-                {
-                    journal.keep_both(&item.id)?;
+                match journal.resolve_mark(&item.id, resolution == "keep_remote") {
+                    Ok(()) => {}
+                    Err(error) if unsupported_conflict_resolution(&error) => {
+                        journal.keep_both(&item.id)?;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             _ => unreachable!(),
@@ -1991,6 +2201,11 @@ pub fn resolve_all_conflicts(p: &ps_db::Partition, resolution: &str) -> Result<u
         resolved += 1;
     }
     Ok(resolved)
+}
+
+fn unsupported_conflict_resolution(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ps_sync_byos::JournalIssue>()
+        == Some(&ps_sync_byos::JournalIssue::UnsupportedConflict)
 }
 
 pub fn parse_batch_book_ids(args: &V) -> Result<(Vec<String>, &'static str)> {
@@ -2451,6 +2666,26 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn invalid_envelope_and_unlisted_stream_have_distinct_safe_codes() {
+        for (raw, code) in [
+            (
+                "invalid_translation_key_envelope",
+                "invalid_translation_key_envelope",
+            ),
+            (
+                "extension_listing_incomplete",
+                "extension_listing_incomplete",
+            ),
+            ("segment_invalid", "journal_invalid"),
+        ] {
+            let error = anyhow::anyhow!("{raw}: arbitrary_untrusted_text");
+            let failure = classify_failure(&error, "", "s3", "metadata");
+            assert_eq!(failure["code"], code);
+            assert_eq!(attempt_code(code), code);
+            assert!(!sanitize_error_summary(&error).contains("arbitrary_untrusted_text"));
+        }
+    }
+    #[test]
     fn routes_validate_socks_and_mobile_policy() -> Result<()> {
         let (_root, p) = test_partition()?;
         for scheme in ["socks5", "socks5h", "https", "http"] {
@@ -2475,16 +2710,34 @@ mod tests {
             &p,
             &json!({"networkType":"cellular","trigger":"auto_launch"})
         )?);
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        assert!(!allow_originals(
-            &p,
-            &json!({"networkType":"unknown","trigger":"auto_debounced"})
-        )?);
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        assert!(allow_originals(
-            &p,
-            &json!({"networkType":"unknown","trigger":"auto_debounced"})
-        )?);
+        let mut network = ps_sync_byos::SystemNetworkSnapshot {
+            source: "android".into(),
+            network_type: "wifi".into(),
+            metered: true,
+            ..Default::default()
+        };
+        assert!(!automatic_originals(&network, Some("wifi"), false));
+        network.metered = false;
+        assert!(automatic_originals(&network, Some("wifi"), false));
+        network.vpn_active = true;
+        assert!(!automatic_originals(&network, Some("ethernet"), false));
+        network.vpn_active = false;
+        network.source = "android-fallback".into();
+        network.network_type = "unknown".into();
+        assert!(!automatic_originals(&network, Some("wifi"), false));
+        network.source = "wininet".into();
+        network.network_type = "ethernet".into();
+        assert!(!automatic_originals(&network, Some("unknown"), false));
+        network.network_type = "cellular".into();
+        assert!(!automatic_originals(&network, Some("wifi"), false));
+        assert!(automatic_originals(&network, Some("cellular"), true));
+        network.network_type = "offline".into();
+        assert!(!automatic_originals(&network, Some("wifi"), true));
+        assert!(!automatic_originals(
+            &Default::default(),
+            Some("unknown"),
+            false
+        ));
         Ok(())
     }
     #[test]
@@ -2584,9 +2837,12 @@ mod tests {
         let (_root, p) = test_partition()?;
         Journal::open(&p.db)?;
         p.db.execute_batch(
-            "INSERT INTO journal_outbox VALUES('pending');
+            "INSERT INTO journal_ops(id,hash,entity,data,live)
+             VALUES('pending','h1','e1','{\"table\":\"marks\"}',1);
+             INSERT INTO journal_publications VALUES('pending');
              INSERT INTO journal_delivered VALUES('a-one','pending');",
         )?;
+        set(&p, "byos", &json!({"connected":true}))?;
         let old = attempts::record_start(&p, "a-one", "gdrive", "auto")?;
         attempts::finalize_attempt(&p, &old, attempts::AttemptUpdate::success())?;
         append_history_for_account(&p, "a-one", history_entry("prior"))?;
@@ -2603,6 +2859,8 @@ mod tests {
         assert!(bind_attempt_root(&p, &later, "a", "a-one").is_err());
         let overview = get_sync_overview(&p)?;
         assert_eq!(overview["pendingOperations"], 1);
+        assert_eq!(overview["pendingKnown"], true);
+        assert_eq!(overview["pendingOpsForDestination"], 1);
         assert!(overview["lastSyncAt"].is_null());
         let other = begin_attempt(&p, "b", "gdrive", "auto")?;
         assert!(bind_attempt_root(&p, &other, "b", "a-one").is_err());
@@ -2625,14 +2883,125 @@ mod tests {
     }
 
     #[test]
+    fn batch_resolution_only_replaces_marks_and_preserves_progress_as_a_copy() -> Result<()> {
+        for (choice, expected) in [("keep_local", "local"), ("keep_remote", "remote")] {
+            let (_local_dir, local) = test_partition()?;
+            let (_peer_dir, peer) = test_partition()?;
+            for (p, text, chapter) in [(&local, "local", 1), (&peer, "remote", 2)] {
+                p.db.execute_batch(
+                    "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+                     VALUES('book','local','book','Reading','TXT',1)",
+                )?;
+                p.db.execute(
+                    "INSERT INTO reading_progress(book_id,current_locator,updated_at)
+                     VALUES('book',?,1)",
+                    [json!({"chapterIndex":chapter,"paragraphIndex":0}).to_string()],
+                )?;
+                p.db.execute(
+                    "INSERT INTO marks(id,kind,note,updated_at) VALUES('m','note',?,1)",
+                    [text],
+                )?;
+                Journal::open(&p.db)?.capture_local()?;
+            }
+            let ops = Journal::open(&peer.db)?.versions()?;
+            let segment = ps_sync_byos::Segment::new("peer", 1, 1, None, &ops)?;
+            let journal = Journal::open(&local.db)?;
+            journal.replay(&segment.path, &segment.bytes)?;
+            journal.apply_cloud()?;
+            assert_eq!(resolve_all_conflicts(&local, choice)?, 2);
+            assert!(journal.pending_conflicts()?.is_empty());
+            let note: String =
+                local
+                    .db
+                    .query_row("SELECT note FROM marks WHERE id='m'", [], |r| r.get(0))?;
+            assert_eq!(note, expected);
+            let chapter: i64 = local.db.query_row(
+                "SELECT json_extract(current_locator,'$.chapterIndex') FROM reading_progress WHERE book_id='book'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(chapter, 1);
+            let copy: String = local.db.query_row(
+                "SELECT note FROM marks WHERE id LIKE 'conflict_%' AND anchor_state='detached'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(copy.contains("第3章"));
+        }
+        assert!(!unsupported_conflict_resolution(&anyhow::anyhow!(
+            "unsupported conflict"
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn drive_cooldowns_keep_the_transfer_phase_and_retry_delay() -> Result<()> {
+        for (status, code, expected) in [
+            (403, "rate_limited", "rate_limited"),
+            (429, "rate_limited", "rate_limited"),
+            (503, "gdrive_unavailable", "service_unavailable"),
+        ] {
+            let raw = anyhow::Error::new(ps_sync_byos::drive::DriveHttpError {
+                status,
+                code,
+                retry_after: Some(20),
+            });
+            let public = ps_sync_byos::error::classify_sync_error(
+                &raw,
+                ps_sync_byos::SyncStage::UploadingSegments,
+                "gdrive",
+            );
+            assert!(public.retryable);
+            assert_eq!(public.retry_after_seconds, Some(20));
+            let safe = classified_error(transport_failure(&raw).context("transport")?, &raw);
+            let failure = classify_failure(&safe, "a", "gdrive", "metadataUpload");
+            let update = attempts::AttemptUpdate::failure(&failure);
+            assert_eq!(update.phase, "metadataUpload");
+            assert_eq!(update.error_code, Some(expected));
+            assert_eq!(update.http_status, Some(status));
+            assert!(update.retryable);
+            assert_eq!(update.retry_after_seconds, Some(20));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classified_cooldown_survives_ledger_and_overview() -> Result<()> {
+        let (_root, p) = test_partition()?;
+        for status in [429, 503] {
+            let raw = anyhow::anyhow!("cloud HTTP {status} Retry-After 20s private");
+            let safe = classified_error(transport_failure(&raw).unwrap(), &raw);
+            let failure = classify_failure(&safe, "a", "webdav", "journal");
+            assert_eq!(failure["retryAfterSeconds"], 20);
+            assert_eq!(failure["httpStatus"], status);
+            let id = begin_attempt(&p, "a", "webdav", "manual")?;
+            attempts::finalize_attempt(&p, &id, attempts::AttemptUpdate::failure(&failure))?;
+            let overview = get_sync_overview(&p)?;
+            assert_eq!(overview["latestFailure"]["retryAfterSeconds"], 20);
+            assert!(!overview.to_string().contains("private"));
+        }
+        assert!(!unsupported_conflict_resolution(&anyhow::anyhow!(
+            "missing resolution parent"
+        )));
+        assert!(!unsupported_conflict_resolution(&anyhow::anyhow!(
+            "expired conflict"
+        )));
+        Ok(())
+    }
+    #[test]
     fn overview_scopes_failures_counts_and_last_success() -> Result<()> {
         let (_root, p) = test_partition()?;
         set(&p, "byos_history_destination", &json!("one"))?;
+        set(&p, "byos_history_root:one", &json!("one"))?;
+        set(&p, "byos_history_root:two", &json!("two"))?;
+        set(&p, "byos", &json!({"connected":true}))?;
         assert!(get_sync_overview(&p)?["latestAttempt"].is_null());
         Journal::open(&p.db)?;
         p.db.execute_batch(
-            "INSERT INTO journal_outbox VALUES('pending');
-            INSERT INTO journal_delivered VALUES('two','pending');",
+            "INSERT INTO journal_ops(id,hash,entity,data,live)
+             VALUES('pending','h1','e1','{\"table\":\"marks\"}',1);
+             INSERT INTO journal_publications VALUES('pending');
+             INSERT INTO journal_delivered VALUES('two','pending');",
         )?;
         let failed = attempts::record_start(&p, "one", "webdav", "manual")?;
         let failure = classify_failure(&anyhow::anyhow!("journal gap"), "one", "webdav", "journal");
@@ -2641,6 +3010,8 @@ mod tests {
         attempts::finalize_attempt(&p, &success, attempts::AttemptUpdate::success())?;
         let overview = get_sync_overview(&p)?;
         assert_eq!(overview["pendingOperations"], 1);
+        assert_eq!(overview["pendingKnown"], true);
+        assert_eq!(overview["pendingCount"], 1);
         assert_eq!(overview["latestAttempt"]["attemptId"], success);
         assert_eq!(overview["latestFailure"]["attemptId"], failed);
         assert_eq!(overview["latestFailure"]["code"], "journal_gap");

@@ -105,6 +105,7 @@ pub(crate) fn load_extension_policy(p: &Partition) -> Result<ExtensionPolicy> {
     let default = serde_json::to_value(ExtensionPolicy::default())?;
     let stored = get(p, EXTENSION_POLICY_KEY, default)?;
     let mut policy: ExtensionPolicy = extension_input(&stored)?;
+    policy.normalize_unsupported();
     if policy.encrypted_translation_keys {
         let target = get(p, "byos_history_destination", V::Null)?;
         policy.encrypted_translation_keys =
@@ -141,7 +142,10 @@ fn merge_extension_policy(current: ExtensionPolicy, patch: &V) -> Result<Extensi
         }
         object.insert(key.clone(), value.clone());
     }
-    serde_json::from_value(merged).map_err(|_| anyhow::anyhow!("invalid_extension_input"))
+    let policy: ExtensionPolicy =
+        serde_json::from_value(merged).map_err(|_| anyhow::anyhow!("invalid_extension_input"))?;
+    policy.validate()?;
+    Ok(policy)
 }
 
 fn update_extension_policy(p: &Partition, value: &V) -> Result<V> {
@@ -203,6 +207,15 @@ pub(crate) mod translation_keys {
         Ok(!destination.is_empty()
             && destination != "unconfigured"
             && get(p, GRANT, V::Null)? == sha256(destination.as_bytes()))
+    }
+
+    // Keep the account-bound envelope format readable. A newly discovered
+    // replacement root needs fresh consent before any envelope I/O.
+    pub(crate) fn revoke_root(p: &Partition, account: &str) -> Result<()> {
+        if granted(p, account)? {
+            set(p, GRANT, &V::Null)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn binding(destination: &str, profile: &Profile) -> String {
@@ -537,6 +550,14 @@ fn defaults(k: &str) -> V {
         }
     }
 }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadingTimerPatch {
+    idle_pause_minutes: u16,
+    #[serde(default)]
+    migrate: bool,
+}
+
 fn settings(k: &str, input: &V) -> V {
     let mut result = defaults(k);
     for (name, v) in result.as_object_mut().unwrap() {
@@ -829,12 +850,38 @@ impl Client {
                 }
                 let mut prefs = get(p, key, fallback)?;
                 if key == "typography" {
+                    // Replay may have created a partial row containing only the highlight style.
+                    if let Some(fields) = prefs.as_object_mut() {
+                        for (name, value) in defaults(key).as_object().unwrap() {
+                            fields.entry(name).or_insert_with(|| value.clone());
+                        }
+                    }
+                    // Distinguish an unreadable database from an older shell
+                    // (missing field) and an unset timer (null minutes).
+                    prefs["readingHabits"] = match extensions::habits::export_habits(&p.db) {
+                        Ok(habits) => json!({
+                            "idlePauseMinutes": habits.and_then(|h| h.idle_pause_minutes)
+                        }),
+                        Err(_) => V::Null,
+                    };
                     let extra = typography_v2(p, "global", "reader", None)?;
                     if ps_sync_byos::valid_typography_v2(&extra) {
                         prefs["typographyV2"] = extra;
                     }
                 }
                 Ok(prefs)
+            }
+            // Dedicated patch on the registered preferences IPC. Never replace
+            // typography or translation profiles when changing only the timer.
+            "prefs_save_typography" if a["prefs"].get("readingHabits").is_some() => {
+                let patch = &a["prefs"]["readingHabits"];
+                let minutes = extension_input::<ReadingTimerPatch>(patch)?;
+                let saved = extensions::habits::save_idle_minutes(
+                    &p.db,
+                    minutes.idle_pause_minutes,
+                    minutes.migrate,
+                )?;
+                Ok(json!({"idlePauseMinutes": saved}))
             }
             "prefs_save_appearance" | "prefs_save_typography" => {
                 let key = &name[11..];
@@ -845,6 +892,9 @@ impl Client {
                     typography_v2(p, "global", "reader", Some(extra))?;
                 }
                 set(p, key, &settings(key, &a["prefs"]))?;
+                if key == "typography" {
+                    extensions::habits::sync_highlight_style(&p.db)?;
+                }
                 tx.commit()?;
                 Ok(null)
             }
@@ -1225,6 +1275,7 @@ impl Client {
             }
             "byos_export_extensions" => {
                 let policy: ExtensionPolicy = extension_input(&a["policy"])?;
+                policy.validate()?;
                 let bundle = extensions::export_extensions(&p.db, policy)?;
                 Ok(serde_json::to_value(bundle)?)
             }
@@ -1348,6 +1399,24 @@ mod extension_tests {
         Ok(())
     }
 
+    #[test]
+    fn unsupported_binary_flags_are_normalized_on_read_and_rejected_on_write() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        for field in ["syncDictionaryFiles", "syncFontFiles"] {
+            let mut legacy = json!(ExtensionPolicy::default());
+            legacy[field] = json!(true);
+            set(&p, EXTENSION_POLICY_KEY, &legacy)?;
+            assert_eq!(get_extension_policy(&p)?[field], false);
+            assert!(update_extension_policy(&p, &legacy).is_err());
+            assert_eq!(
+                update_extension_policy(&p, &json!({"syncReadingHabits":false}))?[field],
+                false
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn malformed_extension_fields_do_not_echo_input_in_errors() {
         let input = json!({ "version": "<REDACTED>" });

@@ -303,14 +303,34 @@ function SyncTabs({
   children: ReactNode;
 }) {
   const id = useId();
+  const [horizontal, setHorizontal] = useState(
+    () => window.matchMedia?.("(max-width: 639px)").matches ?? false,
+  );
+  useEffect(() => {
+    const query = window.matchMedia?.("(max-width: 639px)");
+    if (!query) return;
+    const update = () => setHorizontal(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
   return (
     <div className="ps-cloud-layout">
-      <div role="tablist" aria-label="云同步管理" className="ps-cloud-nav">
+      <div
+        role="tablist"
+        aria-orientation={horizontal ? "horizontal" : "vertical"}
+        aria-label="云同步管理"
+        className="ps-cloud-nav"
+      >
         {tabs.map(([key, label], index) => (
           <button
             type="button"
             key={key}
             role="tab"
+            aria-label={
+              key === "books" && attentionCount > 0
+                ? label + "，有 " + attentionCount + " 本需处理"
+                : undefined
+            }
             id={`${id}-tab-${key}`}
             aria-controls={`${id}-panel-${key}`}
             aria-selected={active === key}
@@ -650,12 +670,13 @@ function NetworkDiagnosis({ disabled }: { disabled: boolean }) {
   const [result, setResult] = useState<ByosDiagnosis | null>(null);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [checkWrite, setCheckWrite] = useState(false);
   async function diagnose(provider: DriveProvider) {
     setPending(true);
     setFailed(false);
     setResult(null);
     try {
-      setResult(await getClientPort().diagnoseByosNetwork(provider));
+      setResult(await getClientPort().diagnoseByosNetwork(provider, checkWrite));
     } catch {
       setFailed(true);
     } finally {
@@ -665,6 +686,13 @@ function NetworkDiagnosis({ disabled }: { disabled: boolean }) {
   return (
     <div className="flex flex-col gap-2">
       <h3 className="ps-display-title m-0 text-[14px]">三段式网络诊断</h3>
+      <WarmSwitch
+        label="同时测试写入权限"
+        checked={checkWrite}
+        disabled={pending || disabled}
+        onCheckedChange={setCheckWrite}
+        description="在已授权的云盘写入并删除一个临时测试文件。"
+      />
       <div className="flex flex-wrap gap-x-4">
         {(["gdrive", "onedrive"] as const).map((provider) => (
           <button
@@ -692,11 +720,44 @@ function NetworkDiagnosis({ disabled }: { disabled: boolean }) {
                   {systemNetworkSummary(result.systemNetwork, result.effectiveSystemProxy)}
                 </p>
               )}
+              {result.pacNotice && (
+                <p>{result.pacNotice} 可在网络设置中手动指定 HTTP 或 SOCKS5 代理。</p>
+              )}
               <p className="m-0">2. 破晓主站授权中继 · {segmentText(result.relay)}</p>
               <p className="m-0">
                 3. {result.provider === "gdrive" ? "Google Drive" : "OneDrive"} 文件接口 ·{" "}
                 {segmentText(result.cloud)}
               </p>
+              <p>
+                授权状态 ·{" "}
+                {
+                  {
+                    authorized: "已授权",
+                    expired: "授权过期",
+                    forbidden: "没有权限",
+                    unconfigured: "未授权",
+                    unknown: "待核查",
+                  }[result.authState ?? "unknown"]
+                }
+              </p>
+              {(["vaultAccess", "journalReadable", "writeCapability"] as const).map((key) => {
+                const label = {
+                  vaultAccess: "根目录",
+                  journalReadable: "日志读取",
+                  writeCapability: "文件写入",
+                }[key];
+                const error = result.capabilityErrors?.[key];
+                return (
+                  <p key={key}>
+                    {label} ·{" "}
+                    {result[key] == null
+                      ? "未检查"
+                      : result[key]
+                        ? "正常"
+                        : cloudError(error, "检查失败").message}
+                  </p>
+                );
+              })}
             </>
           )
         )}
@@ -940,7 +1001,7 @@ function TranslationKeySync({
     <div className="space-y-2 py-2">
       <p className="profile-hint m-0" role="status">
         {!active
-          ? "未开启。翻译接口密钥默认仅存本机密钥链。"
+          ? "未开启。翻译接口密钥默认仅存本机密钥链。更换云盘根目录后需重新授权。"
           : locked
             ? "已开启，待解锁。同步收到密钥后，请输入原口令解锁。"
             : "已开启，已解锁。翻译接口可使用本机密钥链中的密钥。"}
@@ -1072,7 +1133,7 @@ function SyncPolicySettings({
   onUpdate: (patch: PolicyPatch) => void;
 }) {
   const mode = policy.autoSyncMode ?? (autoOnLaunch ? "launch" : "off");
-  const concurrency = lanes.find(([key]) => Number(key) === policy.syncConcurrency)?.[0] ?? "2";
+  const concurrency = lanes.find(([key]) => Number(key) === policy.syncConcurrency)?.[0] ?? "3";
   return (
     <div className="flex min-w-0 flex-col gap-5 [&_.profile-choices]:flex [&_.profile-choices]:w-full [&_.profile-choices]:flex-wrap [&_.profile-choices_button]:flex-1 [&_.profile-choices_button]:whitespace-normal">
       <div className="divide-y divide-[var(--border-hair)]">
@@ -1748,14 +1809,20 @@ function CloudForm({
     try {
       if (mode === "test") {
         setTesting(true);
-        const { ok, latencyMs } = await (onTestByosConnection
+        const { ok, latencyMs, errorCode, message } = await (onTestByosConnection
           ? onTestByosConnection(input)
           : getClientPort().testByosConnection(input));
         const elapsed =
           typeof latencyMs === "number" && Number.isFinite(latencyMs) && latencyMs >= 0
             ? latencyMs
             : performance.now() - started;
-        setResult({ ok, message: `${ok ? "连接成功" : fallback}（${Math.round(elapsed)} 毫秒）` });
+        const advice =
+          nut && errorCode === "auth_failed"
+            ? "请使用坚果云应用密码，不能使用登录密码。"
+            : nut && errorCode === "not_found"
+              ? "请确认坚果云文件夹已创建，路径和大小写正确。"
+              : cloudError({ errorCode, message }, fallback).message;
+        setResult({ ok, message: `${ok ? "连接成功" : advice}（${Math.round(elapsed)} 毫秒）` });
       } else {
         const saved = await runCloudAction(
           action,
@@ -2538,7 +2605,13 @@ function recoveryFor(failure: ByosFailure) {
   if (/^root_/.test(code)) return "folder";
   if (/^journal_/.test(code)) return "repair";
   if (code === "quota_exceeded" || action === "free_space") return "storage";
-  if (code === "original_integrity_failure" || action === "check_original") return "books";
+  if (
+    ["original_integrity_failure", "original_integrity", "original_manifest_invalid"].includes(
+      code,
+    ) ||
+    action === "check_original"
+  )
+    return "books";
   if (code === "typography_invalid") return "settings";
   if (failure.httpStatus === 401 || failure.httpStatus === 403) return "reconnect";
   return failure.retryable === false || action === "view_details" ? "details" : "retry";
@@ -2573,7 +2646,9 @@ function SyncRecovery({
             修复同步索引
           </button>
         ) : (
-          <p className="profile-hint">请更新客户端后修复同步索引。</p>
+          <p className="profile-hint">
+            当前客户端无法手动修复索引。请先导出本机备份，检查云盘目录和权限后重试。请勿删除本机数据。
+          </p>
         ))}
       {(recovery === "storage" || recovery === "books" || recovery === "settings") && (
         <button type="button" className="profile-button" onClick={() => navigate(recovery)}>
@@ -3224,7 +3299,9 @@ export function ByosSyncSheet(props: Props) {
                         {connectionStatus(byos)}
                       </span>
                     </span>
-                    <span className="profile-hint ps-tabular">待同步 {pending} 条</span>
+                    <span className="profile-hint ps-tabular">
+                      {byos.pendingKnown === false ? "待同步数量待核查" : `待同步 ${pending} 条`}
+                    </span>
                   </div>
                   <div className="profile-hint ps-tabular space-y-1">
                     <p>上次成功同步 · {lastSyncAt ? formatTime(lastSyncAt) : "尚未成功同步"}</p>

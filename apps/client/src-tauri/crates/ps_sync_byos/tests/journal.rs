@@ -432,6 +432,13 @@ fn keep_both_non_mark_summary_has_no_raw_json_or_sql_names() -> Result<()> {
     assert!(item.local_text.contains("第2章，第3段"));
     assert!(item.remote_text.contains("第3章，第5段"));
     assert!(!item.remote_text.contains("internal-key"));
+    for keep_remote in [false, true] {
+        let error = journal.resolve_mark(&progress_id, keep_remote).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ps_sync_byos::JournalIssue>(),
+            Some(&ps_sync_byos::JournalIssue::UnsupportedConflict)
+        );
+    }
     journal.keep_both(&progress_id)?;
 
     let summary: String = local.db.query_row(

@@ -236,6 +236,82 @@ fn finish(
     }
 }
 
+/// Persist all local intents before issuing requests. Only the remote
+/// sweeps run on workers. SQLite and confirmation stay on the owning thread.
+pub(super) fn batch(
+    p: &ps_db::Partition,
+    remote: &(impl Cloud + Sync),
+    destination: &str,
+    identities: &[&str],
+    concurrency: usize,
+) -> Result<BTreeMap<String, anyhow::Error>> {
+    use ps_sync_byos::originals::{ReservedDelete, finish_deletes_controlled};
+    let control = management::active_control().unwrap_or_default();
+    let remote = BookCloud(remote);
+    let mut records = load(p, destination)?;
+    let mut intents = BTreeMap::new();
+    let tx = p.db.unchecked_transaction()?;
+    set(p, ORIGINALS_DESTINATION, &json!(destination))?;
+    for &identity in identities {
+        control.check_cancelled()?;
+        let Some((hash, size)) = book_identity(identity) else {
+            continue;
+        };
+        if intents.contains_key(hash) {
+            continue;
+        }
+        let (token, published) = match records.remove(hash) {
+            Some(Deletion::Pending {
+                token, published, ..
+            }) => (token, published),
+            _ => (Uuid::new_v4().simple().to_string(), false),
+        };
+        clear_warning(p, destination, hash)?;
+        let intent = Deletion::Pending {
+            identity: identity.into(),
+            token: token.clone(),
+            published,
+        };
+        set(p, &key(destination, hash), &json!(intent))?;
+        intents.insert(hash, (identity, size, token, published));
+    }
+    tx.commit()?;
+    let mut requests = Vec::new();
+    let mut errors = BTreeMap::new();
+    for (&hash, &(identity, size, ref token, published)) in &intents {
+        if control.is_cancelled() {
+            break;
+        }
+        if !published {
+            if let Err(err) = reserve_delete(&remote, hash, token) {
+                record_warning(p, destination, hash, &err)?;
+                errors.insert(hash.into(), err);
+                continue;
+            }
+            let intent = Deletion::Pending {
+                identity: identity.into(),
+                token: token.clone(),
+                published: true,
+            };
+            set(p, &key(destination, hash), &json!(intent))?;
+        }
+        requests.push(ReservedDelete { hash, size, token });
+    }
+    let results = finish_deletes_controlled(&remote, &requests, concurrency, &control)?;
+    for (request, result) in requests.iter().zip(results) {
+        match result {
+            Ok(markers) => confirm(p, destination, request.hash, &Deletion::Deleted(markers))?,
+            Err(err) if err.is::<SyncCancelled>() => {}
+            Err(err) => {
+                record_warning(p, destination, request.hash, &err)?;
+                errors.insert(request.hash.into(), err);
+            }
+        }
+    }
+    Ok(errors)
+}
+
+#[cfg(test)]
 pub(super) fn begin(
     p: &ps_db::Partition,
     remote: &(impl Cloud + Sync),
@@ -261,6 +337,83 @@ pub(super) fn begin(
     )?;
     tx.commit()?;
     finish(p, remote, destination, identity, &token, false)
+}
+
+// A new writer can be created even if only one segment was lost. Do not
+// reverse a peer's explicit restore, or issue deletes on a peer's behalf.
+pub(super) fn restore_after_wipe(
+    p: &ps_db::Partition,
+    remote: &impl Cloud,
+    destination: &str,
+    control: &SyncControl,
+) -> Result<()> {
+    let flag = state_key(destination, "restoreDeletions");
+    if get(p, &flag, V::Null)? != true {
+        return Ok(());
+    }
+    let remote = &BookCloud(remote);
+    let records = load(p, destination)?;
+    if records.values().any(|record| {
+        matches!(
+            record,
+            Deletion::Deleted(_)
+                | Deletion::Pending {
+                    published: true,
+                    ..
+                }
+        )
+    }) {
+        let cloud = book_deletions(remote)?;
+        for (hash, record) in records {
+            let tokens = match record {
+                Deletion::Deleted(tokens) => tokens,
+                // The reservation survived locally, but a wipe also removes
+                // its .pending object. Preserve the exclusion for peers.
+                Deletion::Pending {
+                    published: true,
+                    identity,
+                    token,
+                } => {
+                    ensure!(
+                        book_identity(&identity).is_some_and(|(actual, _)| actual == hash),
+                        "invalid original identity"
+                    );
+                    vec![token]
+                }
+                _ => continue,
+            };
+            control.check_cancelled()?;
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid original digest"
+            );
+            if cloud.contains_key(&hash) {
+                continue;
+            }
+            if let Some(bytes) =
+                object_if_present(remote.get(&format!("vault/books/{hash}/complete")))?
+            {
+                ensure!(
+                    book_identity(std::str::from_utf8(&bytes)?)
+                        .is_some_and(|(actual, _)| actual == hash),
+                    "original identity mismatch"
+                );
+                continue;
+            }
+            for token in tokens {
+                control.check_cancelled()?;
+                ensure!(
+                    token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid deletion token"
+                );
+                let marker = format!("vault/book-deletions/{hash}.{token}");
+                if object_if_present(remote.get(&marker))?.is_none() {
+                    remote.put_new(&marker, b"deleted")?;
+                }
+            }
+        }
+    }
+    set(p, &flag, &json!(false))
 }
 
 pub(super) fn reconcile(

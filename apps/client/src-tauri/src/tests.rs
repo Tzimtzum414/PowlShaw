@@ -125,7 +125,7 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
             &["code", "nonce", "syncBookFiles", "autoSyncOnLaunch"],
         ),
         ("byos_onedrive_auth_cancel", &["nonce"]),
-        ("byos_diagnose_network", &["provider"]),
+        ("byos_diagnose_network", &["provider", "checkWrite"]),
         (
             "byos_network_changed",
             &[

@@ -255,6 +255,7 @@ pub enum JournalIssue {
     SegmentInvalid,
     OperationTooLarge,
     UnsupportedEntityVersion,
+    UnsupportedConflict,
 }
 
 impl std::fmt::Display for JournalIssue {
@@ -265,6 +266,7 @@ impl std::fmt::Display for JournalIssue {
             Self::SegmentInvalid => "segment_invalid",
             Self::OperationTooLarge => "operation_too_large",
             Self::UnsupportedEntityVersion => "unsupported_entity_version",
+            Self::UnsupportedConflict => "unsupported conflict",
         })
     }
 }
@@ -775,11 +777,37 @@ INSERT OR IGNORE INTO journal_writer VALUES(1,lower(hex(randomblob(16))));")?;
 
     /// All eligible operations still needed by this destination, across pages.
     pub fn queued_for(&self, destination: &str) -> Result<usize> {
+        self.queued_for_tables(destination, TABLES)
+    }
+
+    /// Pending operations for this destination filtered to the active sync tables.
+    pub fn queued_for_tables(&self, destination: &str, tables: &[&str]) -> Result<usize> {
         let mut count = 0;
-        self.visit_pending(destination, 0, TABLES, |_| {
+        self.visit_pending(destination, 0, tables, |_| {
             count += 1;
             Ok(true)
         })?;
+        Ok(count)
+    }
+
+    /// Read-only pending count for management views. Never initializes schema.
+    pub fn count_pending(db: &Connection, destination: &str, tables: &[&str]) -> Result<usize> {
+        if !db.table_exists(None, "journal_ops")?
+            || !db.table_exists(None, "journal_delivered")?
+            || !db.table_exists(None, "journal_publications")?
+        {
+            return Ok(0);
+        }
+        let mut stmt = db.prepare_cached(PENDING)?;
+        let mut rows = stmt.query(params![destination, 0i64, serde_json::to_string(tables)?])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let data = row.get_ref(0)?.as_str()?;
+            if row.get::<_, bool>(1)? && !library::cloud_preference(&serde_json::from_str(data)?) {
+                continue;
+            }
+            count += 1;
+        }
         Ok(count)
     }
 

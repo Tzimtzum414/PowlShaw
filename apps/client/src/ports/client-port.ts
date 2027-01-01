@@ -7,6 +7,7 @@ import {
 } from "@powlshaw/contracts";
 import type { BoxAction, BoxPage, BoxQuery, BoxWorkDirectoryItem } from "@powlshaw/contracts";
 import { verifiedSpans } from "@/reader/mark-ranges";
+import { refreshReadingHabits } from "../reader/readingTracker";
 import { useEffect, useRef } from "react";
 import { BYOS_SYNC_PHASES } from "./types";
 import type {
@@ -121,6 +122,8 @@ import type {
   ReaderWindowRequest,
   ReaderHighlightMark,
   ReaderTypographyPrefs,
+  ReadingHabits,
+  ReadingHabitsPort,
   ReadingStatsSummary,
   ReloadedTxt,
   SalonPostItem,
@@ -310,6 +313,10 @@ function attemptTag(value: unknown): string | undefined {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value) ? value : undefined;
 }
 
+function attemptCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 // Device-local unlock status must never be forwarded as a sync policy field.
 function stripUnlockStatus<T extends ByosExtensionPolicy>(
   policy: T,
@@ -334,15 +341,22 @@ function normalizeByosAttempts(value: unknown): ByosAttemptsResult {
 
     const prior = errorRecord(row.failure);
     const code = attemptTag(row.errorCode ?? prior.code);
-    const status = errorNumber(row.httpStatus ?? prior.status);
+    const phase = attemptTag(row.phase ?? prior.phase ?? prior.stage);
+    const status = errorNumber(row.httpStatus ?? prior.httpStatus ?? prior.status);
     const retryable = row.retryable ?? prior.retryable;
+    const retryAfter = attemptCount(row.retryAfterSeconds ?? prior.retryAfterSeconds);
+    const uploadCount = attemptCount(row.uploadCount);
+    const downloadCount = attemptCount(row.downloadCount);
+    const omittedCount = attemptCount(row.omittedCount);
     const failure =
       code || outcome === "failed" || outcome === "error" || outcome === "interrupted"
         ? {
             code: code ?? "byos_failed",
-            stage: attemptTag(row.phase ?? prior.stage) ?? "unknown",
+            stage: phase ?? "unknown",
             ...(status !== undefined && status >= 100 && status <= 599 && { status }),
             ...(typeof retryable === "boolean" && { retryable }),
+            ...(retryAfter !== undefined &&
+              retryAfter <= 86400 && { retryAfterSeconds: retryAfter }),
           }
         : null;
 
@@ -352,6 +366,13 @@ function normalizeByosAttempts(value: unknown): ByosAttemptsResult {
       outcome,
       startedAt,
       finishedAt: attemptTime(row.finishedAt),
+      ...(phase && { phase }),
+      ...(code && { errorCode: code }),
+      ...(typeof retryable === "boolean" && { retryable }),
+      ...(retryAfter !== undefined && retryAfter <= 86400 && { retryAfterSeconds: retryAfter }),
+      ...(uploadCount !== undefined && { uploadCount }),
+      ...(downloadCount !== undefined && { downloadCount }),
+      ...(omittedCount !== undefined && { omittedCount }),
       failure,
     });
   }
@@ -482,6 +503,7 @@ export interface ClientPort {
   getAppearancePrefs(): Promise<AppearancePrefs>;
   saveAppearancePrefs(prefs: AppearancePrefs): Promise<void>;
   getTypographyPrefs(): Promise<ReaderTypographyPrefs>;
+  readonly readingHabits?: ReadingHabitsPort;
   saveTypographyPrefs(prefs: ReaderTypographyPrefs): Promise<void>;
   getBookTypography(bookId: string): Promise<BookTypographyOverride | null>;
   /** { enabled: false } suspends without erasing. Only null resets all fields. */
@@ -720,7 +742,7 @@ export interface ClientPort {
   }): Promise<ByosHistoryResult>;
   getByosCloudQuota(): Promise<ByosQuota>;
   byosNetworkChanged(): Promise<{ rebuilt: true }>;
-  diagnoseByosNetwork(provider: DriveProvider): Promise<ByosDiagnosis>;
+  diagnoseByosNetwork(provider: DriveProvider, checkWrite?: boolean): Promise<ByosDiagnosis>;
   takePendingOAuthUrl(): Promise<string | null>;
   configureByos(input: ByosSyncConfigInput): Promise<ByosStatus>;
   testByosConnection(input: ByosSyncConfigInput): Promise<ByosConnectionTestResult>;
@@ -1810,7 +1832,7 @@ function networkType() {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return "offline";
   const explicit = networkConnection()?.type?.toLowerCase();
   if (explicit) return explicit;
-  return nativePlatform() === "desktop" ? "ethernet" : "unknown";
+  return "unknown";
 }
 
 export function validProxyUrl(raw: string) {
@@ -3892,8 +3914,32 @@ function createTauriClientAdapter(): ClientPort {
     return result;
   }
 
+  type NativeTypography = ReaderTypographyPrefs & { readingHabits?: ReadingHabits | null };
+  const readTypography = () =>
+    shareRead(["getTypographyPrefs"], () => tauriInvoke<NativeTypography>("prefs_get_typography"));
+  const saveTypography = <T>(
+    prefs:
+      ReaderTypographyPrefs | { readingHabits: { idlePauseMinutes: number; migrate: boolean } },
+  ) => tauriInvoke<T>("prefs_save_typography", { prefs });
+  let timerPatchSupported = false;
+  const readingHabits: ReadingHabitsPort = {
+    async read() {
+      const { readingHabits: habits } = await readTypography();
+      timerPatchSupported = habits != null;
+      if (habits === null) throw new Error("reading_habits_unavailable");
+      return habits ?? null;
+    },
+    async save(idlePauseMinutes, migrate) {
+      // An older shell would treat the patch as a full typography replacement.
+      if (!timerPatchSupported) throw new Error("reading_habits_unavailable");
+      return saveTypography<ReadingHabits>({ readingHabits: { idlePauseMinutes, migrate } });
+    },
+  };
+  const refreshTimer = () => refreshReadingHabits(readingHabits).catch(() => undefined);
+
   return {
     ...fallback,
+    readingHabits,
     async setSelectionMenuSuppressed(enabled, report) {
       const status = await tauriInvoke<SelectionMenuStatus | null>("selection_menu_set", {
         enabled,
@@ -3992,12 +4038,18 @@ function createTauriClientAdapter(): ClientPort {
     setBackIntercept: (enabled) => tauriInvoke("back_intercept_set", { enabled }),
     getAppearancePrefs: () => tauriInvoke("prefs_get_appearance"),
     saveAppearancePrefs: (prefs) => tauriInvoke("prefs_save_appearance", { prefs }),
-    getTypographyPrefs: () => tauriInvoke("prefs_get_typography"),
-    saveTypographyPrefs: (prefs) => {
+    async getTypographyPrefs() {
+      const request = readTypography();
+      void refreshTimer();
+      const prefs = { ...(await request) };
+      delete prefs.readingHabits;
+      return prefs;
+    },
+    saveTypographyPrefs: mutation((prefs: ReaderTypographyPrefs) => {
       if (prefs.typographyV2)
         prefs = { ...prefs, typographyV2: typographyOverrideSchema.parse(prefs.typographyV2) };
-      return tauriInvoke("prefs_save_typography", { prefs });
-    },
+      return saveTypography<void>(prefs);
+    }),
     getBookTypography: (bookId) =>
       shareRead(["getBookTypography", bookId], async () => {
         const pending = typographyWrites.get(bookId);
@@ -4285,7 +4337,8 @@ function createTauriClientAdapter(): ClientPort {
     cancelOneDriveAuth: (nonce) => tauriInvoke("byos_onedrive_auth_cancel", { nonce }),
     detectByosLocalProxies: () => tauriInvoke("byos_detect_local_proxies"),
     byosNetworkChanged: () => tauriInvoke("byos_network_changed", { networkType: networkType() }),
-    diagnoseByosNetwork: (provider) => tauriInvoke("byos_diagnose_network", { provider }),
+    diagnoseByosNetwork: (provider, checkWrite = false) =>
+      tauriInvoke("byos_diagnose_network", { provider, checkWrite }),
     getByosCloudQuota: () => tauriInvoke("byos_cloud_quota", {}),
     clearByosHistory: ({ clearHistory, clearAudit }) =>
       tauriInvoke("byos_clear_history", { clearHistory, clearAudit }),
@@ -4303,13 +4356,16 @@ function createTauriClientAdapter(): ClientPort {
     takePendingOAuthUrl: async () => (await byosGdriveTakePendingCallback()).url,
     configureByos: (input) => tauriInvoke("byos_configure", { input }),
     testByosConnection: (input) => tauriInvoke("byos_test_connection", { input }),
-    triggerByosSync: mutation((trigger = "manual") =>
-      tauriInvoke("byos_trigger_sync", {
+    triggerByosSync: mutation(async (trigger = "manual") => {
+      const status = await tauriInvoke<ByosStatus>("byos_trigger_sync", {
         trigger,
         automatic: trigger !== "manual",
         networkType: networkType(),
-      }),
-    ),
+      });
+      // The terminal event can be lost while a webview is being rebound.
+      if (status?.connected) await refreshTimer();
+      return status;
+    }),
     cancelByosSync: (jobId) => tauriInvoke("byos_cancel_sync", jobId ? { jobId } : undefined),
     syncByosBook: (bookId) => tauriInvoke("byos_sync_book", { bookId }),
     batchUpdateByosBooks: (bookIds, action) =>
@@ -4343,9 +4399,10 @@ function createTauriClientAdapter(): ClientPort {
         }),
         null,
       ),
-    applyByosExtensions: mutation((bundle) =>
-      tauriInvoke<void>("byos_apply_extensions", { bundle }),
-    ),
+    applyByosExtensions: mutation(async (bundle) => {
+      await tauriInvoke<void>("byos_apply_extensions", { bundle });
+      await refreshTimer();
+    }),
     sealTranslationKey: ({ passphrase, profileId, apiKey, vaultId, endpointOrigin }) =>
       tauriInvoke<TranslationKeyEnvelope>("byos_seal_translation_key", {
         passphrase,
@@ -4400,8 +4457,14 @@ function createTauriClientAdapter(): ClientPort {
     resolveAllByosConflicts: (resolution) =>
       tauriInvoke("byos_resolve_all_conflicts", { resolution }),
     onByosSyncProgress: (listener) =>
-      subscribeProgress(listener, (listen, receive) =>
-        listen<ByosSyncProgress>("ps-byos-sync-progress", receive),
+      subscribeProgress<ByosSyncProgress>(
+        (progress) => {
+          if (["completed", "partial", "failed", "cancelled"].includes(progress.phase)) {
+            void refreshTimer();
+          }
+          listener(progress);
+        },
+        (listen, receive) => listen<ByosSyncProgress>("ps-byos-sync-progress", receive),
       ),
     resolveByosConflict: mutation((conflictId, resolution) =>
       tauriInvoke("byos_resolve_conflict", { conflictId, resolution }),
@@ -4436,13 +4499,16 @@ function createTauriClientAdapter(): ClientPort {
     saveReaderImage: (bookId, imageId) => tauriInvoke("reader_save_image", { bookId, imageId }),
     upgradeEpub: mutation((bookId) => tauriInvoke("reader_upgrade_epub", { bookId })),
     getTranslationSettings: () => tauriInvoke("translation_get_settings"),
-    saveTranslationSettings: (settings, apiKey, clearKey, keyProviderId) =>
-      tauriInvoke("translation_save_settings", {
+    saveTranslationSettings: (input, apiKey, clearKey, keyProviderId) => {
+      // A provider switch may spread an old translation_get_settings response.
+      const settings = { ...input, readingHabits: undefined };
+      return tauriInvoke("translation_save_settings", {
         settings,
         ...(apiKey?.trim() ? { apiKey: apiKey.trim() } : {}),
         ...(clearKey !== undefined ? { clearKey } : {}),
         ...(keyProviderId !== undefined ? { keyProviderId } : {}),
-      }),
+      });
+    },
     listTranslationModels: (providerId, draft, apiKey) =>
       tauriInvoke("translation_list_models", {
         providerId,

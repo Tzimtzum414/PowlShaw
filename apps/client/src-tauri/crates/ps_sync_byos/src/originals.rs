@@ -159,7 +159,7 @@ pub fn finish_delete_controlled(
 ) -> Result<Vec<String>> {
     crate::with_active_control(control, || {
         finish_reserved_delete(remote, hash, token, control, || {
-            sweep_controlled(remote, hash, size, control)
+            sweep_controlled(remote, hash, size, control, DEFAULT_CHUNK_CONCURRENCY)
         })
     })
 }
@@ -169,6 +169,7 @@ fn sweep_controlled(
     hash: &str,
     size: usize,
     control: &SyncControl,
+    concurrency: usize,
 ) -> Result<()> {
     let prefix = format!("{BOOKS}{hash}/");
     let complete = format!("{prefix}complete");
@@ -178,8 +179,14 @@ fn sweep_controlled(
     // Keep the expected range implicit. Only unexpected children need
     // storage after listing, even when the whole book is still present.
     let listing = remote.list(&prefix)?;
-    let chunk = if listing.contains(&format!("{prefix}manifest.json")) {
-        read_manifest(remote, hash, Some(size))?
+    let manifest_key = format!("{prefix}manifest.json");
+    let chunk = if listing.contains(&manifest_key) {
+        control.check_cancelled()?;
+        // An explicit, reserved delete must remain possible even when a
+        // corrupt manifest prevents upload and restore. Keep transport errors
+        // fatal. The smallest supported chunk covers every possible layout.
+        let bytes = remote.get(&manifest_key)?;
+        parse_manifest(&bytes, hash, Some(size)).map_or(MAX_SEGMENT, |m| m.chunk_size)
     } else {
         MAX_SEGMENT
     };
@@ -204,12 +211,11 @@ fn sweep_controlled(
     let update = progress(SyncPhase::Pruning, total, "Deleting original");
     control.emit(update.clone());
     let progress = Mutex::new((update, Instant::now()));
-    let width = if crate::default_network_config().weak_network_mode {
-        2
-    } else {
-        3
-    };
-    run_workers(control, 0..width.min(total), |_, stopped| {
+    let width = worker_width(
+        concurrency,
+        crate::default_network_config().weak_network_mode,
+    );
+    let consume = |stopped: &dyn Fn() -> bool| {
         loop {
             if stopped() {
                 return Ok(());
@@ -236,7 +242,89 @@ fn sweep_controlled(
                 *last = Instant::now();
             }
         }
-    })
+    };
+    if width == 1 {
+        consume(&|| false)
+    } else {
+        run_workers(control, 0..width.min(total), |_, stopped| consume(stopped))
+    }
+}
+
+/// A durable pending intent, already published with reserve_delete. Keep DB
+/// access on the caller's thread and confirm only successful result slots.
+pub struct ReservedDelete<'a> {
+    pub hash: &'a str,
+    pub size: usize,
+    pub token: &'a str,
+}
+
+/// Group by hash so two intents for the same book cannot race. Keep the
+/// caller's order even when requests finish out of order or are cancelled.
+pub fn finish_deletes_controlled(
+    remote: &(impl Cloud + Sync),
+    requests: &[ReservedDelete<'_>],
+    concurrency: usize,
+    control: &SyncControl,
+) -> Result<Vec<Result<Vec<String>>>> {
+    let mut groups = Vec::<Vec<usize>>::new();
+    let mut by_hash = BTreeMap::new();
+    for (index, request) in requests.iter().enumerate() {
+        let group = by_hash.entry(request.hash).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*group].push(index);
+    }
+    let width = worker_width(
+        concurrency,
+        crate::default_network_config().weak_network_mode,
+    );
+    let per_book = if groups.len() == 1 { width } else { 1 };
+    let results: Vec<_> = requests.iter().map(|_| OnceLock::new()).collect();
+    run_books(control, groups.len(), width, |group| {
+        for &index in &groups[group] {
+            control.check_cancelled()?;
+            let ReservedDelete { hash, size, token } = requests[index];
+            let result = finish_reserved_delete(remote, hash, token, control, || {
+                sweep_controlled(remote, hash, size, control, per_book)
+            });
+            let _ = results[index].set(result);
+        }
+        Ok(())
+    })?;
+    Ok(results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|| Err(SyncCancelled.into()))
+        })
+        .collect())
+}
+
+// Ordinary per-book failures belong in ordered result slots. A cancelled
+// queue still returns already completed slots for durable local confirmation.
+fn run_books(
+    control: &SyncControl,
+    count: usize,
+    width: usize,
+    task: impl Fn(usize) -> Result<()> + Sync,
+) -> Result<()> {
+    let cursor = AtomicUsize::new(0);
+    let result = run_workers(control, 0..width.min(count), |_, stopped| {
+        while !stopped() {
+            control.check_cancelled()?;
+            let index = cursor.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            task(index)?;
+        }
+        Ok(())
+    });
+    match result {
+        Err(e) if e.is::<SyncCancelled>() && control.is_cancelled() => Ok(()),
+        other => other,
+    }
 }
 
 fn finish_reserved_delete(
@@ -382,8 +470,7 @@ const BOOKS: &str = "vault/books/";
 const JOURNALS: &str = "vault/journals/";
 pub const DEFAULT_CHUNK_CONCURRENCY: usize = 3;
 
-/// Shared by both directions. A worker failure signals this control's cancel
-/// flag to stop its peers. Start a new sync attempt with a fresh control.
+/// Shared by both directions. A worker failure stops only its own batch.
 #[derive(Clone, Copy)]
 pub struct ChunkTransferParams<'a> {
     pub hash: &'a str,
@@ -417,9 +504,12 @@ impl<'a> ChunkTransferParams<'a> {
     }
 
     fn width_for_network(&self, weak_network_mode: bool) -> usize {
-        self.concurrency
-            .clamp(1, if weak_network_mode { 2 } else { 4 })
+        worker_width(self.concurrency, weak_network_mode)
     }
+}
+
+fn worker_width(requested: usize, weak: bool) -> usize {
+    requested.clamp(1, if weak { 2 } else { 4 })
 }
 
 #[test]
@@ -550,12 +640,15 @@ impl ChunkProgress {
     }
 }
 
-// Only retry a failure known to precede a create. HTTP throttling is already
-// handled by the transport. A timeout or lost response may mean a committed PUT.
+// Retry only before a create. Resolve a lost ACK by exact readback, never a
+// blind second PUT. Keep the original transport error on ambiguous absence.
 fn put_chunk(remote: &impl Cloud, key: &str, buf: &[u8], control: &SyncControl) -> Result<()> {
     control.check_cancelled()?;
     if let Err(error) = remote.put_new(key, buf) {
-        if error.is::<SyncCancelled>() {
+        // A provider cooldown covers the confirmation GET as well as the PUT.
+        if error.is::<SyncCancelled>()
+            || crate::ByosFailure::retry_after_seconds(&error).is_some_and(|s| s > 0)
+        {
             return Err(error);
         }
         let before_send = error
@@ -573,6 +666,17 @@ fn put_chunk(remote: &impl Cloud, key: &str, buf: &[u8], control: &SyncControl) 
                 )
             });
         if !before_send {
+            control.check_cancelled()?;
+            match remote.get(key) {
+                Ok(saved) if saved == buf => return control.check_cancelled(),
+                Err(e)
+                    if e.is::<SyncCancelled>()
+                        || crate::ByosFailure::retry_after_seconds(&e).is_some() =>
+                {
+                    return Err(e);
+                }
+                _ => {}
+            }
             return Err(error);
         }
         control.check_cancelled()?;
@@ -589,7 +693,8 @@ pub fn upload_chunks_resumable(
     existing_keys: &HashSet<String>,
     params: &ChunkTransferParams<'_>,
 ) -> Result<()> {
-    upload_chunks(remote, source, existing_keys, params, MAX_SEGMENT)
+    let manifest = source_manifest(source, params, MAX_SEGMENT)?;
+    upload_chunks(remote, source, existing_keys, params, &manifest)
 }
 
 #[derive(serde::Deserialize, Serialize)]
@@ -599,18 +704,96 @@ struct Manifest {
     hash: String,
     size: usize,
     chunk_size: usize,
+    // Additive v2 field. Older writers only pinned the layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chunk_sha256: Option<Vec<String>>,
 }
-fn read_manifest(remote: &impl Cloud, hash: &str, size: Option<usize>) -> Result<usize> {
+
+impl Manifest {
+    fn check_chunk(&self, index: usize, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            bytes.len() == chunk_len(self.size, index, self.chunk_size),
+            "invalid original chunk size"
+        );
+        if let Some(hashes) = &self.chunk_sha256 {
+            ensure!(
+                crate::digest(bytes) == hashes[index],
+                "original chunk digest mismatch"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn read_manifest(remote: &impl Cloud, hash: &str, size: Option<usize>) -> Result<Manifest> {
     let body = remote.get(&format!("{BOOKS}{hash}/manifest.json"))?;
-    let m: Manifest = serde_json::from_slice(&body)?;
+    parse_manifest(&body, hash, size)
+}
+
+fn parse_manifest(body: &[u8], hash: &str, size: Option<usize>) -> Result<Manifest> {
+    let m: Manifest = serde_json::from_slice(body)?;
     ensure!(
         m.version == 2
             && m.hash == hash
             && size.is_none_or(|n| n == m.size)
-            && matches!(m.chunk_size, 524288 | 2097152),
+            && matches!(m.chunk_size, 524288 | 2097152)
+            && m.chunk_sha256.as_ref().is_none_or(|hashes| {
+                hashes.len() == m.size.div_ceil(m.chunk_size)
+                    && hashes.iter().all(|h| valid_digest(h))
+            }),
         "invalid original manifest"
     );
-    Ok(m.chunk_size)
+    Ok(m)
+}
+
+fn download_manifest(remote: &impl Cloud, params: &ChunkTransferParams<'_>) -> Result<Manifest> {
+    match read_manifest(remote, params.hash, Some(params.size)) {
+        Err(e) if e.is::<CloudObjectMissing>() => Ok(Manifest {
+            version: 1,
+            hash: params.hash.into(),
+            size: params.size,
+            chunk_size: MAX_SEGMENT,
+            chunk_sha256: None,
+        }),
+        other => other,
+    }
+}
+
+// Verify the entire local source before creating any object or repairing a
+// conflicting chunk. Re-check each buffer on its way to PUT to catch changes.
+fn source_manifest(
+    source: &Path,
+    params: &ChunkTransferParams<'_>,
+    chunk_size: usize,
+) -> Result<Manifest> {
+    params.control.check_cancelled()?;
+    ensure!(valid_digest(params.hash), "invalid original digest");
+    let mut file = File::open(source)?;
+    ensure!(
+        file.metadata()?.len() == params.size as u64,
+        "original size changed"
+    );
+    let mut buf = vec![0; chunk_size.min(params.size)];
+    let mut digest = Sha256::new();
+    let mut hashes = Vec::new();
+    for index in 0..params.size.div_ceil(chunk_size) {
+        params.control.check_cancelled()?;
+        let bytes = &mut buf[..chunk_len(params.size, index, chunk_size)];
+        file.read_exact(bytes)?;
+        digest.update(&*bytes);
+        hashes.push(crate::digest(bytes));
+    }
+    ensure!(
+        format!("{:x}", digest.finalize()) == params.hash,
+        "original digest mismatch"
+    );
+    Ok(Manifest {
+        version: if chunk_size == MAX_SEGMENT { 1 } else { 2 },
+        hash: params.hash.into(),
+        size: params.size,
+        chunk_size,
+        chunk_sha256: Some(hashes),
+    })
 }
 
 /// Existing objects pin their chunk size across network changes. Never reinterpret
@@ -625,36 +808,43 @@ pub fn upload_versioned(
     ensure!(valid_digest(params.hash));
     let prefix = format!("{BOOKS}{}/", params.hash);
     let key = format!("{prefix}manifest.json");
-    let chunk = if keys.contains(&key) {
-        read_manifest(remote, params.hash, Some(params.size))?
+    let manifest = if keys.contains(&key) {
+        let previous = read_manifest(remote, params.hash, Some(params.size))?;
+        let local = source_manifest(source, params, previous.chunk_size)?;
+        ensure!(
+            previous.chunk_sha256.is_none() || previous.chunk_sha256 == local.chunk_sha256,
+            "invalid original manifest"
+        );
+        local
     } else if keys.iter().any(|k| {
         k.strip_prefix(&prefix)
             .is_some_and(|n| n == "complete" || chunk_index(n).is_some())
     }) {
-        MAX_SEGMENT
+        source_manifest(source, params, MAX_SEGMENT)?
     } else {
         let chunk_size = if crate::default_network_config().weak_network_mode {
             512 << 10
         } else {
             2 << 20
         };
-        let manifest = Manifest {
-            version: 2,
-            hash: params.hash.into(),
-            size: params.size,
-            chunk_size,
-        };
-        remote.put_new(&key, &serde_json::to_vec(&manifest)?)?;
-        chunk_size
+        let manifest = source_manifest(source, params, chunk_size)?;
+        put_chunk(
+            remote,
+            &key,
+            &serde_json::to_vec(&manifest)?,
+            params.control,
+        )?;
+        manifest
     };
-    upload_chunks(remote, source, keys, params, chunk)
+    upload_chunks(remote, source, keys, params, &manifest)
 }
+
 fn upload_chunks(
     remote: &(impl Cloud + Sync),
     source: &Path,
     existing_keys: &HashSet<String>,
     params: &ChunkTransferParams<'_>,
-    chunk: usize,
+    manifest: &Manifest,
 ) -> Result<()> {
     let ChunkTransferParams {
         hash,
@@ -663,25 +853,48 @@ fn upload_chunks(
         ..
     } = *params;
     control.check_cancelled()?;
-    ensure!(valid_digest(hash), "invalid original digest");
-    if size == 0 {
-        ensure!(
-            std::fs::metadata(source)?.len() == 0,
-            "original size changed"
-        );
-        ensure!(crate::digest([]) == hash, "original digest mismatch");
-    }
+    let chunk = manifest.chunk_size;
     let prefix = format!("{BOOKS}{hash}/");
     let mut progress = ChunkProgress::new(SyncPhase::OriginalsUpload, params, chunk);
     let count = progress.update.total_items;
-    for key in existing_keys {
-        control.check_cancelled()?;
-        if let Some(index) = key.strip_prefix(&prefix).and_then(chunk_index)
-            && index < count
-        {
+    // Listings and even a valid manifest say nothing about the current
+    // contents. Only a verified remote chunk counts towards resume progress.
+    let present: Vec<_> = (0..count)
+        .filter(|i| existing_keys.contains(&format!("{prefix}{i}")))
+        .collect();
+    // None = missing, Some(false) = confirmed damaged. Never delete on
+    // ambiguous GET errors or a listing alone.
+    let matches: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
+    let cursor = AtomicUsize::new(0);
+    run_workers(
+        control,
+        0..params.width().min(present.len()),
+        |_, stopped| {
+            while !stopped() {
+                control.check_cancelled()?;
+                let Some(&index) = present.get(cursor.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let bytes = match remote.get(&format!("{prefix}{index}")) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.is::<CloudObjectMissing>() => continue,
+                    Err(e) => return Err(e),
+                };
+                let _ = matches[index].set(manifest.check_chunk(index, &bytes).is_ok());
+            }
+            Ok(())
+        },
+    )?;
+    for index in present {
+        if matches[index].get() == Some(&true) {
             progress.update.completed_items += 1;
             progress.resumed += chunk_len(size, index, chunk) as u64;
         }
+    }
+    let complete = format!("{prefix}complete");
+    if progress.update.completed_items != count && existing_keys.contains(&complete) {
+        control.check_cancelled()?;
+        remote.delete(&complete)?;
     }
     progress.update.completed_bytes = progress.resumed;
     progress.advance(control, 0)?;
@@ -708,13 +921,23 @@ fn upload_chunks(
                 return Ok(());
             }
             let key = format!("{prefix}{index}");
-            if existing_keys.contains(&key) {
+            let state = matches[index].get();
+            if state == Some(&true) {
                 continue;
             }
             let len = chunk_len(size, index, chunk);
             file.seek(SeekFrom::Start((index * chunk) as u64))?;
             file.read_exact(&mut buf[..len])?;
+            manifest.check_chunk(index, &buf[..len])?;
+            if state == Some(&false) {
+                control.check_cancelled()?;
+                remote.delete(&key)?;
+            }
             put_chunk(remote, &key, &buf[..len], control)?;
+            if state == Some(&false) {
+                control.check_cancelled()?;
+                manifest.check_chunk(index, &remote.get(&key)?)?;
+            }
             // Increment and notify under the same lock to preserve callback order.
             progress
                 .lock()
@@ -769,6 +992,46 @@ fn resume_prefix(
     Ok(())
 }
 
+/// Explicit, read-only verification. Never trust a local checkpoint or the
+/// uploaded bit. Stream one chunk at a time, including for pre-manifest books.
+pub fn verify_cloud_original(remote: &impl Cloud, params: &ChunkTransferParams<'_>) -> Result<()> {
+    let control = params.control;
+    crate::with_active_control(control, || {
+        control.check_cancelled()?;
+        ensure!(valid_digest(params.hash), "invalid original digest");
+        let prefix = format!("{BOOKS}{}/", params.hash);
+        let identity = format!("sha256:{}:{}", params.hash, params.size);
+        let check_complete = || -> Result<()> {
+            control.check_cancelled()?;
+            ensure!(
+                remote.get(&format!("{prefix}complete"))? == identity.as_bytes(),
+                "original identity mismatch"
+            );
+            Ok(())
+        };
+        check_complete()?;
+        control.check_cancelled()?;
+        let layout = download_manifest(remote, params)?;
+        let mut progress = ChunkProgress::new(SyncPhase::Auditing, params, layout.chunk_size);
+        progress.update.message = "Verifying cloud original".into();
+        progress.advance(control, 0)?;
+        let mut digest = Sha256::new();
+        for index in 0..progress.update.total_items {
+            control.check_cancelled()?;
+            let bytes = remote.get(&format!("{prefix}{index}"))?;
+            layout.check_chunk(index, &bytes)?;
+            digest.update(&bytes);
+            progress.advance(control, bytes.len())?;
+        }
+        ensure!(
+            format!("{:x}", digest.finalize()) == params.hash,
+            "original digest mismatch"
+        );
+        check_complete()?;
+        control.check_cancelled()
+    })
+}
+
 /// Stage ordered batches beside the destination. An interrupted transfer can
 /// reuse its whole chunks. Only the verified original replaces the destination.
 pub fn download_versioned(
@@ -778,20 +1041,11 @@ pub fn download_versioned(
 ) -> Result<()> {
     params.control.check_cancelled()?;
     ensure!(valid_digest(params.hash));
-    let chunk = match read_manifest(remote, params.hash, Some(params.size)) {
-        Ok(n) => n,
-        Err(e) if e.is::<CloudObjectMissing>() => MAX_SEGMENT,
-        Err(e) => return Err(e),
-    };
+    let layout = download_manifest(remote, params)?;
     let dir = dest.parent().context("transfer directory")?;
     let manifest = dir.join("manifest.json");
     let partial = dir.join("original.part");
-    let bytes = serde_json::to_vec(&Manifest {
-        version: if chunk == MAX_SEGMENT { 1 } else { 2 },
-        hash: params.hash.into(),
-        size: params.size,
-        chunk_size: chunk,
-    })?;
+    let bytes = serde_json::to_vec(&layout)?;
     ensure!(!partial.is_symlink() && !manifest.is_symlink() && !dest.is_symlink());
     if std::fs::read(&manifest).ok().as_deref() != Some(&bytes) {
         if partial.is_file() {
@@ -801,20 +1055,20 @@ pub fn download_versioned(
         file.write_all(&bytes)?;
         file.persist(&manifest).map_err(|e| e.error)?;
     }
-    download_chunks(remote, dest, params, chunk, Some(&partial))
+    download_chunks(remote, dest, params, Some(&layout), Some(&partial))
 }
 pub fn download_chunks_resumable(
     remote: &(impl Cloud + Sync),
     dest: &Path,
     params: &ChunkTransferParams<'_>,
 ) -> Result<()> {
-    download_chunks(remote, dest, params, MAX_SEGMENT, None)
+    download_chunks(remote, dest, params, None, None)
 }
 fn download_chunks(
     remote: &(impl Cloud + Sync),
     dest_path: &Path,
     params: &ChunkTransferParams<'_>,
-    chunk: usize,
+    layout: Option<&Manifest>,
     checkpoint: Option<&Path>,
 ) -> Result<()> {
     let ChunkTransferParams {
@@ -825,6 +1079,7 @@ fn download_chunks(
     } = *params;
     control.check_cancelled()?;
     ensure!(valid_digest(hash), "invalid original digest");
+    let chunk = layout.map_or(MAX_SEGMENT, |m| m.chunk_size);
     let mut progress = ChunkProgress::new(SyncPhase::OriginalsDownload, params, chunk);
     let count = progress.update.total_items;
     let width = params.width();
@@ -849,10 +1104,14 @@ fn download_chunks(
             let batch: Vec<_> = (start..end).map(|_| OnceLock::new()).collect();
             let fetched = run_workers(control, start..end, |index, _| {
                 let buf = remote.get(&format!("{BOOKS}{hash}/{index}"))?;
-                ensure!(
-                    buf.len() == chunk_len(size, index, chunk),
-                    "invalid original chunk size"
-                );
+                if let Some(m) = layout {
+                    m.check_chunk(index, &buf)?;
+                } else {
+                    ensure!(
+                        buf.len() == chunk_len(size, index, chunk),
+                        "invalid original chunk size"
+                    );
+                }
                 // Exactly one writer per slot. Never checkpoint across a gap.
                 let _ = batch[index - start].set(buf);
                 Ok(())
@@ -954,6 +1213,7 @@ fn journal_count(remote: &impl Cloud, control: &SyncControl) -> Result<usize> {
     while let Some(prefix) = pending.pop() {
         control.check_cancelled()?;
         for key in remote.list(&prefix)? {
+            control.check_cancelled()?;
             if key.len() <= prefix.len()
                 || !key.starts_with(&prefix)
                 || !crate::safe_cloud_path(&key)
@@ -979,8 +1239,14 @@ struct BookObjects {
 }
 
 impl BookObjects {
-    fn list_children(&mut self, remote: &impl Cloud, prefix: &str) -> Result<()> {
+    fn list_children(
+        &mut self,
+        remote: &impl Cloud,
+        prefix: &str,
+        control: &SyncControl,
+    ) -> Result<()> {
         for key in remote.list(prefix)? {
+            control.check_cancelled()?;
             if let Some(name) = key.strip_prefix(prefix) {
                 self.record(name);
             }
@@ -1003,6 +1269,7 @@ fn list_books(remote: &impl Cloud, control: &SyncControl) -> Result<BTreeMap<Str
     let mut books = BTreeMap::<String, BookObjects>::new();
     control.check_cancelled()?;
     for key in remote.list(BOOKS)? {
+        control.check_cancelled()?;
         let Some(path) = key.strip_prefix(BOOKS) else {
             continue;
         };
@@ -1017,9 +1284,9 @@ fn list_books(remote: &impl Cloud, control: &SyncControl) -> Result<BTreeMap<Str
         control.check_cancelled()?;
         // Flat listings already include the objects. Depth: 1 only gives
         // us the directory, so decide whether to descend for each hash.
-        let has_children = objects.complete || !objects.chunks.is_empty();
+        let has_children = objects.complete || objects.versioned || !objects.chunks.is_empty();
         if !has_children {
-            objects.list_children(remote, &format!("{BOOKS}{hash}/"))?;
+            objects.list_children(remote, &format!("{BOOKS}{hash}/"), control)?;
         }
         update.completed_items += 1;
         control.emit(update.clone());
@@ -1027,8 +1294,8 @@ fn list_books(remote: &impl Cloud, control: &SyncControl) -> Result<BTreeMap<Str
     Ok(books)
 }
 
-/// A listing exposes names, not lengths. Estimates charge one full segment
-/// per distinct chunk, including a possibly shorter last chunk.
+/// Cloud::list exposes names only. Charge the largest supported segment for
+/// each layout, including a possibly shorter tail. Never GET every manifest.
 pub fn audit_cloud_storage(
     remote: &impl Cloud,
     known_local_hashes: &HashSet<String>,
@@ -1076,7 +1343,7 @@ fn inspect_storage(
             && !state.is_some_and(BookDeletion::protects_chunks)
             && !known_local_hashes.contains(hash);
         let chunk = if objects.versioned {
-            read_manifest(remote, hash, None)?
+            2 << 20
         } else {
             MAX_SEGMENT
         };
@@ -1103,6 +1370,46 @@ fn inspect_storage(
     Ok((audit, books))
 }
 
+/// Refine a selected book's logical size without fetching its whole payload.
+/// This counts only listed chunks and does not attest their integrity.
+pub fn cloud_original_bytes(remote: &impl Cloud, hash: &str, control: &SyncControl) -> Result<u64> {
+    ensure!(valid_digest(hash), "invalid original digest");
+    crate::with_active_control(control, || {
+        control.check_cancelled()?;
+        let prefix = format!("{BOOKS}{hash}/");
+        let mut objects = BookObjects::default();
+        objects.list_children(remote, &prefix, control)?;
+        control.check_cancelled()?;
+        let bytes = if objects.versioned {
+            let layout = read_manifest(remote, hash, None)?;
+            layout.listed_bytes(&objects.chunks)?
+        } else if let Some(last) = objects.chunks.last() {
+            let tail = remote.get(&format!("{prefix}{last}"))?;
+            ensure!(tail.len() <= MAX_SEGMENT, "invalid original chunk size");
+            (objects.chunks.len() - 1) as u64 * MAX_SEGMENT as u64 + tail.len() as u64
+        } else {
+            0
+        };
+        control.check_cancelled()?;
+        Ok(bytes)
+    })
+}
+
+impl Manifest {
+    fn listed_bytes(&self, indices: &BTreeSet<usize>) -> Result<u64> {
+        ensure!(
+            indices
+                .last()
+                .is_none_or(|&i| i < self.size.div_ceil(self.chunk_size)),
+            "invalid original chunk index"
+        );
+        Ok(indices
+            .iter()
+            .map(|&i| chunk_len(self.size, i, self.chunk_size) as u64)
+            .sum())
+    }
+}
+
 fn still_inactive(remote: &impl Cloud, hash: &str, control: &SyncControl) -> Result<bool> {
     control.check_cancelled()?;
     Ok(!deletion_states(remote)?
@@ -1110,48 +1417,96 @@ fn still_inactive(remote: &impl Cloud, hash: &str, control: &SyncControl) -> Res
         .is_some_and(BookDeletion::protects_chunks))
 }
 
+pub struct PruneOptions {
+    pub control: SyncControl,
+    pub concurrency: usize,
+}
+
+impl From<&SyncControl> for PruneOptions {
+    fn from(control: &SyncControl) -> Self {
+        Self {
+            control: control.clone(),
+            concurrency: DEFAULT_CHUNK_CONCURRENCY,
+        }
+    }
+}
+
 /// Re-audit and fail closed on any ambiguous lookup. Never sweep a whole
 /// prefix: even inside an orphan, only canonical numbered chunks are ours.
 pub fn prune_cloud_orphans(
-    remote: &impl Cloud,
+    remote: &(impl Cloud + Sync),
     known_local_hashes: &HashSet<String>,
-    control: &SyncControl,
+    options: impl Into<PruneOptions>,
 ) -> Result<OrphanPruneReport> {
+    let options = options.into();
+    let control = &options.control;
+    let width = worker_width(
+        options.concurrency,
+        crate::default_network_config().weak_network_mode,
+    );
     crate::with_active_control(control, || {
         let (audit, snapshot) = inspect_storage(remote, known_local_hashes, control)?;
-        let mut report = OrphanPruneReport::default();
-        let mut update = progress(
+        let update = progress(
             SyncPhase::Pruning,
             audit.orphan_chunk_count,
             "Pruning incomplete originals",
         );
         control.emit(update.clone());
-        for book in audit.books.into_iter().filter(|book| book.is_orphan) {
+        let progress = Mutex::new(update);
+        let advance = |amount| -> Result<()> {
+            let mut update = progress
+                .lock()
+                .map_err(|_| anyhow::anyhow!("progress unavailable"))?;
+            control.check_cancelled()?;
+            update.completed_items += amount;
+            control.emit(update.clone());
+            control.check_cancelled()
+        };
+        let books: Vec<_> = audit
+            .books
+            .into_iter()
+            .filter(|book| book.is_orphan)
+            .collect();
+        let prune = |book: &CloudBookEntry| -> Result<OrphanPruneReport> {
+            let mut report = OrphanPruneReport::default();
             control.check_cancelled()?;
             let prefix = format!("{BOOKS}{}/", book.hash);
             let mut live = BookObjects::default();
             for key in remote.list(&prefix)? {
+                control.check_cancelled()?;
                 if let Some(name) = key.strip_prefix(&prefix) {
                     live.record(name);
                 }
             }
+            control.check_cancelled()?;
+            // Only destructive candidates need a precise layout. Preserve
+            // fail-closed behavior for malformed or disappearing manifests.
+            let layout = if live.versioned && !live.complete {
+                let m = read_manifest(remote, &book.hash, None)?;
+                m.listed_bytes(&live.chunks)?;
+                Some(m)
+            } else {
+                None
+            };
             let guard = format!("{PREFIX}{}.pruning", book.hash);
             let guarded = remote.needs_prune_guard();
             // Announce before the final check. A new uploader must see this
             // intent or we must see its uploading marker (or complete).
+            control.check_cancelled()?;
             remote.collection(PREFIX)?;
+            control.check_cancelled()?;
             let (intent, expires) = reservation(&book.hash, "pruning", 15 * 60);
             remote.put_new(&intent, b"prune")?;
             if guarded {
+                control.check_cancelled()?;
                 remote.put_new(&guard, b"prune")?;
             }
-            let book_end = update.completed_items + book.chunk_count;
             if live.complete
                 || !still_inactive(remote, &book.hash, control)?
                 || known_local_hashes.contains(&book.hash)
-                || snapshot
-                    .get(&book.hash)
-                    .is_none_or(|prior| prior.chunks != live.chunks)
+                || snapshot.get(&book.hash).is_none_or(|prior| {
+                    prior.chunks != live.chunks || prior.versioned != live.versioned
+                })
             {
                 report.skipped_active += 1;
             } else {
@@ -1172,6 +1527,7 @@ pub fn prune_cloud_orphans(
                         report.skipped_active += 1;
                         break;
                     }
+                    control.check_cancelled()?;
                     match remote.get(&format!("{prefix}complete")) {
                         Ok(_) => {
                             report.skipped_active += 1;
@@ -1187,10 +1543,11 @@ pub fn prune_cloud_orphans(
                     }
                     remote.delete(&format!("{prefix}{index}"))?;
                     report.removed_chunks += 1;
-                    report.freed_estimated_bytes +=
-                        book.estimated_bytes / (book.chunk_count as u64);
-                    update.completed_items += 1;
-                    control.emit(update.clone());
+                    report.freed_estimated_bytes += layout
+                        .as_ref()
+                        .map_or(MAX_SEGMENT, |m| chunk_len(m.size, index, m.chunk_size))
+                        as u64;
+                    advance(1)?;
                 }
             }
             if guarded {
@@ -1198,12 +1555,38 @@ pub fn prune_cloud_orphans(
             }
             remote.delete(&intent)?;
             // Count skipped chunks toward progress, never toward reclaimed space.
-            if update.completed_items < book_end {
-                update.completed_items = book_end;
-                control.emit(update.clone());
+            if report.removed_chunks < book.chunk_count {
+                advance(book.chunk_count - report.removed_chunks)?;
+            }
+            Ok(report)
+        };
+        let results: Vec<_> = books.iter().map(|_| OnceLock::new()).collect();
+        run_books(control, books.len(), width, |i| {
+            let _ = results[i].set(prune(&books[i]));
+            Ok(())
+        })?;
+        control.check_cancelled()?;
+        let mut report = OrphanPruneReport::default();
+        let mut errors = Vec::new();
+        for (book, slot) in books.iter().zip(results) {
+            match slot.into_inner().context("missing prune result")? {
+                Ok(part) => {
+                    report.removed_chunks += part.removed_chunks;
+                    report.freed_estimated_bytes += part.freed_estimated_bytes;
+                    report.skipped_active += part.skipped_active;
+                }
+                Err(e) if e.is::<SyncCancelled>() => return Err(e),
+                Err(e) => errors.push((book.hash.as_str(), e)),
             }
         }
-        control.check_cancelled()?;
+        if !errors.is_empty() {
+            let summary = errors
+                .iter()
+                .map(|(hash, e)| format!("{hash}: {e}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(errors.remove(0).1.context(summary));
+        }
         Ok(report)
     })
 }

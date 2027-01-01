@@ -200,6 +200,56 @@ fn valid_nonce(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
 }
 
+// The existing IPC carries only a nonce. Give direct callbacks a disjoint
+// namespace (':' is illegal in relay nonces), including the exact redirect.
+// The persisted nonce stays the wire state, including across upgrades.
+fn direct_nonce(target: &str, state: &str) -> Result<String> {
+    ensure!(valid_nonce(state), invalid_state());
+    let destination = if target == "com.powlshaw.app://oauth/onedrive" {
+        "mobile".to_owned()
+    } else {
+        let port = reqwest::Url::parse(target)
+            .ok()
+            .and_then(|url| url.port())
+            .filter(|port| *port >= 1024)
+            .ok_or_else(invalid_state)?;
+        ensure!(
+            target == format!("http://127.0.0.1:{port}/oauth/onedrive"),
+            invalid_state()
+        );
+        port.to_string()
+    };
+    Ok(format!("direct_pkce:{destination}:{state}"))
+}
+
+pub(crate) fn wire_nonce(nonce: &str) -> &str {
+    nonce.rsplit(':').next().unwrap_or(nonce)
+}
+
+pub(crate) fn pending_nonce(record: &V) -> Result<String> {
+    let nonce = nonempty(record, "nonce").ok_or_else(invalid_state)?;
+    let provider = record.get("provider").map_or(Some("gdrive"), V::as_str);
+    let mode = record.get("authMode").map_or(Some("relay"), V::as_str);
+    match (provider, mode) {
+        (Some("onedrive"), Some("direct_pkce")) => {
+            ps_sync_byos::validate_uuid_client_id(
+                nonempty(record, "customClientId").ok_or_else(invalid_state)?,
+            )
+            .map_err(|_| invalid_state())?;
+            direct_nonce(
+                nonempty(record, "returnTo").ok_or_else(invalid_state)?,
+                nonce,
+            )
+        }
+        (Some("onedrive" | "gdrive"), Some("relay"))
+            if record["customClientId"].is_null() && !nonce.contains(':') =>
+        {
+            Ok(nonce.to_owned())
+        }
+        _ => Err(invalid_state().into()),
+    }
+}
+
 pub(crate) fn callback_result(url: &reqwest::Url) -> Result<(String, bool)> {
     ensure!(url.fragment().is_none());
     let query = url.query().context("callback query")?;
@@ -210,10 +260,22 @@ pub(crate) fn callback_result(url: &reqwest::Url) -> Result<(String, bool)> {
     }));
     let mut nonce = None;
     let mut success = None;
+    let mut session = false;
+    let mut description = false;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "nonce" if nonce.is_none() && valid_nonce(&value) => {
                 nonce = Some(value.into_owned());
+            }
+            "state" if nonce.is_none() => {
+                nonce = Some(direct_nonce(
+                    url.as_str().split_once('?').context("callback target")?.0,
+                    &value,
+                )?);
+            }
+            "session_state" if !session && valid_result(&value) => session = true,
+            "error_description" if !description && (1..=4096).contains(&value.len()) => {
+                description = true;
             }
             "code" | "error" if success.is_none() && valid_result(&value) => {
                 success = Some(key == "code");
@@ -221,10 +283,11 @@ pub(crate) fn callback_result(url: &reqwest::Url) -> Result<(String, bool)> {
             _ => anyhow::bail!("invalid OAuth callback"),
         }
     }
-    Ok((
-        nonce.context("missing nonce")?,
-        success.context("missing OAuth result")?,
-    ))
+    let nonce = nonce.context("missing nonce")?;
+    let success = success.context("missing OAuth result")?;
+    ensure!((!session && !description) || nonce.starts_with("direct_pkce:"));
+    ensure!(!description || !success);
+    Ok((nonce, success))
 }
 
 #[cfg(desktop)]
@@ -348,13 +411,19 @@ mod callback {
         Err(invalid_state().into())
     }
 
-    pub(super) fn failure_url(port: u16, nonce: &str, expired: bool) -> String {
+    pub(super) fn failure_url(port: u16, provider: &str, nonce: &str, expired: bool) -> String {
         let code = if expired {
-            "gdrive_invalid_state"
+            "invalid_state"
         } else {
-            "gdrive_unavailable"
+            "unavailable"
         };
-        format!("http://127.0.0.1:{port}/oauth/gdrive?nonce={nonce}&error={code}")
+        let key = if nonce.starts_with("direct_pkce:") {
+            "state"
+        } else {
+            "nonce"
+        };
+        let value = wire_nonce(nonce);
+        format!("http://127.0.0.1:{port}/oauth/{provider}?{key}={value}&error={provider}_{code}")
     }
 
     pub(super) fn listen(
@@ -365,7 +434,7 @@ mod callback {
         deadline: Instant,
         provider: String,
     ) -> Result<()> {
-        ensure!(valid_nonce(&nonce), invalid_state());
+        ensure!(valid_nonce(wire_nonce(&nonce)), invalid_state());
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         thread::Builder::new()
@@ -377,8 +446,7 @@ mod callback {
                 let (url, response) = match receive(listener, port, &nonce, &provider, active) {
                     Ok((stream, url, success)) => (url, Some((stream, success))),
                     Err(_) => (
-                        failure_url(port, &nonce, Instant::now() >= deadline)
-                            .replace("gdrive", &provider),
+                        failure_url(port, &provider, &nonce, Instant::now() >= deadline),
                         None,
                     ),
                 };
@@ -455,6 +523,12 @@ impl SyncPolicy {
         if stored.is_null() {
             // Existing connections may have opted out before category controls existed.
             return Ok(Self {
+                auto_sync_mode: if get(p, "byos", V::Null)?["autoSyncOnLaunch"] == false {
+                    "off"
+                } else {
+                    management::DEFAULT_AUTO_SYNC_MODE
+                }
+                .to_owned(),
                 sync_book_files: get(p, "byos", V::Null)?["syncBookFiles"]
                     .as_bool()
                     .unwrap_or(true),
@@ -482,14 +556,16 @@ impl SyncPolicy {
     fn project(&self, status: &mut V) {
         status["syncPolicy"] = json!(self);
         status["syncBookFiles"] = json!(self.sync_book_files);
+        status["autoSyncOnLaunch"] = json!(self.auto_sync_mode != "off");
     }
 }
 
 fn update_policy(p: &ps_db::Partition, mut status: V, input: &V) -> Result<V> {
     let mut policy = json!(SyncPolicy::load(p)?);
+    let mut legacy_auto_sync: Option<bool> = None;
     for (key, value) in input.as_object().context("policy")? {
         if key == "autoSyncOnLaunch" {
-            status[key] = json!(value.as_bool().context("autoSyncOnLaunch")?);
+            legacy_auto_sync = Some(value.as_bool().context("autoSyncOnLaunch")?);
         } else if key == "restoreBookId" {
             ensure!(value.as_str().is_some_and(|id| !id.trim().is_empty()));
         } else if key == "extensions" {
@@ -501,11 +577,22 @@ fn update_policy(p: &ps_db::Partition, mut status: V, input: &V) -> Result<V> {
         }
     }
     let mut policy: SyncPolicy = serde_json::from_value(policy)?;
-    policy.auto_sync_mode = management::validate_auto_sync_mode(&policy.auto_sync_mode)?.to_owned();
-    policy.sync_concurrency = management::clamp_concurrency(u64::from(policy.sync_concurrency));
-    if input.get("autoSyncMode").is_some() && input.get("autoSyncOnLaunch").is_none() {
-        status["autoSyncOnLaunch"] = json!(policy.auto_sync_mode != "off");
+    if input.get("autoSyncMode").is_some() {
+        policy.auto_sync_mode =
+            management::validate_auto_sync_mode(&policy.auto_sync_mode)?.to_owned();
+    } else if let Some(enabled) = legacy_auto_sync {
+        // Legacy boolean only turns auto-sync off or re-enables the previous
+        // launch/smart choice; it never overwrites an explicit three-way mode.
+        if !enabled {
+            policy.auto_sync_mode = "off".into();
+        } else if policy.auto_sync_mode == "off" {
+            policy.auto_sync_mode = management::DEFAULT_AUTO_SYNC_MODE.to_owned();
+        }
+    } else {
+        policy.auto_sync_mode =
+            management::validate_auto_sync_mode(&policy.auto_sync_mode)?.to_owned();
     }
+    policy.sync_concurrency = management::clamp_concurrency(u64::from(policy.sync_concurrency));
     ensure!(
         policy
             .excluded_book_ids
@@ -535,8 +622,22 @@ fn update_policy(p: &ps_db::Partition, mut status: V, input: &V) -> Result<V> {
 }
 
 fn sync_options(input: &V) -> V {
-    json!({"syncBookFiles":input["syncBookFiles"].as_bool().unwrap_or(true),
-        "autoSyncOnLaunch":input["autoSyncOnLaunch"].as_bool().unwrap_or(true)})
+    let mode = input["autoSyncMode"]
+        .as_str()
+        .or_else(|| input["syncPolicy"]["autoSyncMode"].as_str())
+        .map(str::to_owned);
+    let enabled = mode
+        .as_deref()
+        .map(|m| m != "off")
+        .unwrap_or_else(|| input["autoSyncOnLaunch"].as_bool().unwrap_or(true));
+    let mut options = json!({
+        "syncBookFiles": input["syncBookFiles"].as_bool().unwrap_or(true),
+        "autoSyncOnLaunch": enabled,
+    });
+    if let Some(mode) = mode {
+        options["autoSyncMode"] = json!(mode);
+    }
+    options
 }
 
 fn drive_start_error(error: anyhow::Error) -> anyhow::Error {
@@ -602,9 +703,10 @@ pub(crate) fn start_auth(
     if let Some(cid) = &custom_cid {
         pending_record["customClientId"] = json!(cid);
     }
+    let attempt_nonce = pending_nonce(&pending_record)?;
     set(&c.personal, PKCE_KEY, &pending_record)?;
     let started = (|| -> Result<V> {
-        auth.begin(generation, &nonce, expires_at_ms)?;
+        auth.begin(generation, &attempt_nonce, expires_at_ms)?;
         let auth_url = if let Some(cid) = &custom_cid {
             let mut url = reqwest::Url::parse(
                 "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
@@ -613,6 +715,7 @@ pub(crate) fn start_auth(
                 .append_pair("client_id", cid)
                 .append_pair("redirect_uri", &return_to)
                 .append_pair("response_type", "code")
+                .append_pair("response_mode", "query")
                 .append_pair(
                     "scope",
                     "Files.ReadWrite.AppFolder offline_access User.Read",
@@ -648,7 +751,7 @@ pub(crate) fn start_auth(
         callback::listen(
             app.clone(),
             listener,
-            nonce.clone(),
+            attempt_nonce.clone(),
             generation,
             deadline,
             provider.into(),
@@ -658,12 +761,12 @@ pub(crate) fn start_auth(
         auth.check(generation)?;
         Ok(serde_json::to_value(ByosGdriveAuthStart {
             started: true,
-            nonce: nonce.clone(),
+            nonce: attempt_nonce.clone(),
             expires_at_ms,
         })?)
     })();
     if started.is_err() {
-        auth.invalidate(Some(&nonce))?;
+        auth.invalidate(Some(&attempt_nonce))?;
         if !delete_pending(&c.personal, &nonce, created)? {
             return Err(invalid_state().into());
         }
@@ -682,7 +785,7 @@ fn retire_pending(p: &ps_db::Partition, auth: &DriveAuth, nonce: &str, created: 
     if delete_pending(p, nonce, created)?
         && ((attempt.is_none() && auth.generation.load(Ordering::Acquire) == 0)
             || attempt.as_ref().is_some_and(|a| {
-                a.nonce == nonce
+                wire_nonce(&a.nonce) == nonce
                     && created.checked_add(AUTH_TIMEOUT.as_millis() as i64) == Some(a.expires_at_ms)
             }))
     {
@@ -699,11 +802,11 @@ fn cancel_auth(p: &ps_db::Partition, auth: &DriveAuth, nonce: &str) -> Result<V>
     let mut attempt = auth.attempt()?;
     let state = get(p, PKCE_KEY, V::Null)?;
     if !state.is_null() {
-        if state["nonce"] != nonce {
+        if pending_nonce(&state)? != nonce {
             return Ok(V::Null);
         }
         let created = state["createdAtMs"].as_i64().ok_or_else(invalid_state)?;
-        if !delete_pending(p, nonce, created)? {
+        if !delete_pending(p, wire_nonce(nonce), created)? {
             return Ok(V::Null);
         }
     }
@@ -716,26 +819,35 @@ fn cancel_auth(p: &ps_db::Partition, auth: &DriveAuth, nonce: &str) -> Result<V>
     Ok(V::Null)
 }
 
-fn take_verifier(
+fn claim_verifier(
     p: &ps_db::Partition,
     auth: &DriveAuth,
+    state: &V,
+    provider: &str,
     nonce: &str,
     code: &str,
     at: i64,
 ) -> Result<(String, u64, V)> {
-    let state = get(p, PKCE_KEY, V::Null)?;
     ensure!(
-        !nonce.is_empty() && state["nonce"] == nonce && valid_result(code),
+        nonempty(state, "provider").unwrap_or("gdrive") == provider
+            && pending_nonce(state)? == nonce
+            && valid_result(code),
         invalid_state()
     );
     let created = state["createdAtMs"].as_i64().ok_or_else(invalid_state)?;
-    let Some(expires_at_ms) = pending_expiry(&state, at) else {
-        retire_pending(p, auth, nonce, created)?;
+    let Some(expires_at_ms) = pending_expiry(state, at) else {
+        retire_pending(p, auth, wire_nonce(nonce), created)?;
         return Err(invalid_state().into());
     };
-    let verifier = nonempty(&state, "verifier").ok_or_else(invalid_state)?;
-    let options = saved_options(p, &state)?;
-    let generation = auth.exchange(nonce, expires_at_ms, || delete_pending(p, nonce, created))?;
+    let verifier = nonempty(state, "verifier").ok_or_else(invalid_state)?;
+    let options = saved_options(p, state)?;
+    // Consume exactly the snapshot used for mode, provider and token routing.
+    let generation = auth.exchange(nonce, expires_at_ms, || {
+        Ok(p.db.execute(
+            "DELETE FROM client_settings WHERE key=?1 AND value=?2",
+            params![PKCE_KEY, state.to_string()],
+        )? == 1)
+    })?;
     Ok((verifier.to_owned(), generation, options))
 }
 
@@ -764,9 +876,13 @@ fn pending_metadata(
         retire_pending(p, auth, nonce, created)?;
         return Ok(V::Null);
     };
-    match auth.resume(nonce, expiry) {
+    let Ok(attempt_nonce) = pending_nonce(&state) else {
+        retire_pending(p, auth, nonce, created)?;
+        return Ok(V::Null);
+    };
+    match auth.resume(&attempt_nonce, expiry) {
         Ok(true) => {
-            let resumed = on_resume(&state, nonce, expiry);
+            let resumed = on_resume(&state, &attempt_nonce, expiry);
             // A cancellation or exchange during listener setup retires generation
             // zero. Discard both stale metadata and any stale setup error.
             if auth.check(0).is_err() {
@@ -781,7 +897,7 @@ fn pending_metadata(
         Err(_) => return Ok(V::Null),
     }
     let mut metadata = saved_options(p, &state)?;
-    metadata["nonce"] = json!(nonce);
+    metadata["nonce"] = json!(attempt_nonce);
     if let Some(provider) = state.get("provider") {
         metadata["provider"] = provider.clone();
     }
@@ -933,12 +1049,34 @@ fn update_token(config: &mut V, token: &V, at: i64) -> Result<()> {
     Ok(())
 }
 
+fn apply_auth_choices(options: &mut V, args: &V) {
+    if let Some(enabled) = args["autoSyncOnLaunch"].as_bool() {
+        if !enabled {
+            options["autoSyncMode"] = json!("off");
+        } else if options["autoSyncMode"] == "off" {
+            options["autoSyncMode"] = json!(management::DEFAULT_AUTO_SYNC_MODE);
+        }
+        options["autoSyncOnLaunch"] = json!(enabled);
+    }
+    if args["syncBookFiles"].is_boolean() {
+        options["syncBookFiles"] = args["syncBookFiles"].clone();
+    }
+}
+
+fn configure_options(status: &V, input: &V) -> Result<V> {
+    // Endpoint-only changes must preserve opt-outs on every backend.
+    let mut options = sync_options(status);
+    apply_auth_choices(&mut options, input);
+    if let Some(mode) = input.get("autoSyncMode") {
+        let mode = management::validate_auto_sync_mode(mode.as_str().context("autoSyncMode")?)?;
+        options["autoSyncMode"] = json!(mode);
+        options["autoSyncOnLaunch"] = json!(mode != "off");
+    }
+    Ok(options)
+}
+
 fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth, provider: &str) -> Result<V> {
     let pending = get(&c.personal, PKCE_KEY, V::Null)?;
-    ensure!(
-        nonempty(&pending, "provider").unwrap_or("gdrive") == provider,
-        invalid_state()
-    );
     let direct_pkce = provider == "onedrive" && pending["authMode"] == "direct_pkce";
     let custom_cid = nonempty(&pending, "customClientId").map(str::to_owned);
     let pending_return_to = nonempty(&pending, "returnTo").map(str::to_owned);
@@ -948,13 +1086,16 @@ fn finish_auth(c: &mut Client, args: &V, auth: &DriveAuth, provider: &str) -> Re
     }
     let code = text(args, "code")?;
     let at = now_ms();
-    let (verifier, generation, mut options) =
-        take_verifier(&c.personal, auth, text(args, "nonce")?, code, at)?;
-    for key in ["syncBookFiles", "autoSyncOnLaunch"] {
-        if args[key].is_boolean() {
-            options[key] = args[key].clone();
-        }
-    }
+    let (verifier, generation, mut options) = claim_verifier(
+        &c.personal,
+        auth,
+        &pending,
+        provider,
+        text(args, "nonce")?,
+        code,
+        at,
+    )?;
+    apply_auth_choices(&mut options, args);
     let grant = json!({
         "grantType": "authorization_code",
         "code": code,
@@ -1019,17 +1160,42 @@ fn connected(provider: &str, label: &str, input: &V) -> V {
     status["connected"] = json!(true);
     status["provider"] = json!(provider);
     status["endpointLabel"] = json!(label);
-    SyncPolicy {
+    let mut policy = SyncPolicy {
         sync_book_files: input["syncBookFiles"].as_bool().unwrap_or(true),
-        ..SyncPolicy::default()
+        ..Default::default()
+    };
+    if let Some(mode) = input["autoSyncMode"].as_str() {
+        policy.auto_sync_mode = management::validate_auto_sync_mode(mode)
+            .unwrap_or(management::DEFAULT_AUTO_SYNC_MODE)
+            .to_owned();
+    } else if let Some(enabled) = input["autoSyncOnLaunch"].as_bool() {
+        policy.auto_sync_mode = if enabled {
+            management::DEFAULT_AUTO_SYNC_MODE.to_owned()
+        } else {
+            "off".to_owned()
+        };
     }
-    .project(&mut status);
-    status["autoSyncOnLaunch"] = json!(input["autoSyncOnLaunch"].as_bool().unwrap_or(true));
+    policy.project(&mut status);
     status
 }
 
 fn empty() -> V {
-    json!({"connected":false,"provider":null,"endpointLabel":"","syncBookFiles":true,"syncPolicy":SyncPolicy::default(),"autoSyncOnLaunch":true,"lastSyncAt":null,"pendingOps":0,"conflicts":[]})
+    json!({
+        "connected": false,
+        "provider": null,
+        "endpointLabel": "",
+        "syncBookFiles": true,
+        "syncPolicy": SyncPolicy::default(),
+        "autoSyncOnLaunch": true,
+        "lastSyncAt": null,
+        "pendingKnown": false,
+        "pendingOps": 0,
+        "pendingOpsForDestination": 0,
+        "pendingMainOps": 0,
+        "pendingExtensionOps": 0,
+        "pendingDeletions": 0,
+        "conflicts": []
+    })
 }
 
 // Status reads run on a different lane. Never recover an intent between its
@@ -1074,6 +1240,17 @@ fn settle_config(p: &ps_db::Partition, intent: &V, applied: bool) -> Result<()> 
         let mut policy = SyncPolicy::load(p)?;
         if status["connected"] == true {
             policy.sync_book_files = status["syncBookFiles"] == true;
+            if let Some(mode) = intent["options"]["autoSyncMode"].as_str() {
+                policy.auto_sync_mode = management::validate_auto_sync_mode(mode)
+                    .unwrap_or(management::DEFAULT_AUTO_SYNC_MODE)
+                    .to_owned();
+            } else if let Some(enabled) = intent["options"]["autoSyncOnLaunch"].as_bool() {
+                if !enabled {
+                    policy.auto_sync_mode = "off".into();
+                } else if policy.auto_sync_mode == "off" {
+                    policy.auto_sync_mode = management::DEFAULT_AUTO_SYNC_MODE.to_owned();
+                }
+            }
         }
         policy.project(&mut status);
         set(p, POLICY_KEY, &status["syncPolicy"])?;
@@ -1146,11 +1323,18 @@ fn commit_config(
 fn journal_status(p: &ps_db::Partition, mut status: V) -> Result<V> {
     let journal = Journal::open(&p.db)?;
     status["conflicts"] = serde_json::to_value(journal.pending_conflicts()?)?;
-    status["pendingOps"] = json!(journal.queued()?);
-    if let Ok(overview) = management::get_sync_overview(p) {
+    {
+        let overview = management::get_sync_overview(p)?;
         if status["lastSyncAt"].is_null() && !overview["lastSyncAt"].is_null() {
             status["lastSyncAt"] = overview["lastSyncAt"].clone();
         }
+        let pending = overview["pendingCount"].as_u64().unwrap_or(0);
+        status["pendingKnown"] = overview["pendingKnown"].clone();
+        status["pendingOps"] = json!(pending);
+        status["pendingOpsForDestination"] = json!(pending);
+        status["pendingMainOps"] = overview["pendingOperations"].clone();
+        status["pendingExtensionOps"] = overview["pendingExtensionOperations"].clone();
+        status["pendingDeletions"] = overview["pendingDeletions"].clone();
         status["latestAttempt"] = overview["latestAttempt"].clone();
         status["latestFailure"] = overview["latestFailure"].clone();
         status["deletionWarnings"] = overview["deletionWarnings"].clone();
@@ -1364,6 +1548,11 @@ fn byos_connection_error_message(error_code: &str) -> &'static str {
     match error_code {
         "auth_failed" => "验证失败，请检查账号、应用密码和访问权限",
         "not_found" => "找不到目录或存储桶，请检查地址",
+        "rate_limited" => "云盘请求过于频繁，请稍后重试",
+        "service_unavailable" => "云盘服务暂时不可用，请稍后重试",
+        "dns_error" => "域名解析失败，请检查地址和网络设置",
+        "connection_reset" => "连接被重置，请检查代理或开启弱网稳健模式",
+        "http2_error" => "HTTP/2 协议错误，请检查代理或切换网络",
         "proxy_error" => "代理连接失败，请检查梯子是否已开启或点击「自动检测本机代理」",
         "timeout" => "连接超时，请检查代理或开启「弱网稳健模式」后重试",
         "tls_error" => "无法验证服务器证书，请检查代理设置和系统时间",
@@ -1771,10 +1960,26 @@ fn sync_originals(
         remote,
         device,
         destination,
-        None,
+        OriginalSelection::All(&V::Null),
         &SyncControl::default(),
     )?
     .omissions)
+}
+
+enum OriginalSelection<'a> {
+    One(&'a str),
+    All(&'a V),
+}
+
+impl OriginalSelection<'_> {
+    // Network changes arrive on a separate lane while a batch is running.
+    // Deferring a transfer must leave it pending, without a missing-file error.
+    fn permits_transfer(&self, p: &ps_db::Partition) -> Result<bool> {
+        match self {
+            Self::One(_) => Ok(true),
+            Self::All(args) => management::allow_originals(p, args),
+        }
+    }
 }
 
 fn sync_originals_controlled(
@@ -1783,9 +1988,13 @@ fn sync_originals_controlled(
     remote: &(impl Cloud + Sync),
     device: &str,
     destination: &str,
-    only_book_id: Option<&str>,
+    selection: OriginalSelection<'_>,
     control: &SyncControl,
 ) -> Result<SyncOriginalsReport> {
+    let only_book_id = match selection {
+        OriginalSelection::One(id) => Some(id),
+        OriginalSelection::All(_) => None,
+    };
     let policy = SyncPolicy::load(p)?;
     let concurrency = usize::from(management::clamp_concurrency(u64::from(
         policy.sync_concurrency,
@@ -1850,6 +2059,9 @@ fn sync_originals_controlled(
                 Some(Deletion::Restoring(tokens)) => tokens.as_slice(),
                 _ => &[],
             };
+            if !selection.permits_transfer(p)? {
+                break;
+            }
             if !publish_original_controlled(
                 remote,
                 &book,
@@ -1877,6 +2089,9 @@ fn sync_originals_controlled(
                 omissions.add(&book, "remote_missing");
                 Ok(())
             };
+            if !selection.permits_transfer(p)? {
+                break;
+            }
             if !original_available(remote.get(&format!("{prefix}complete")), identity)? {
                 missing(&mut omissions)?;
                 continue;
@@ -2029,19 +2244,58 @@ fn content_inventory(p: &ps_db::Partition, status: &V) -> Result<V> {
     )
 }
 
-fn open_target(c: &Client, app: &AppHandle) -> Result<(CloudBackend, String)> {
-    let config = stored_config(&c.vault)?;
-    let account_key = destination_id(&config)?;
-    let remote = cloud(c, app, &config)?;
-    let checkpoint_key = match &remote {
-        CloudBackend::GoogleDrive(drive) => {
-            let folder_id = drive.ensure_root_folder()?;
-            drive_checkpoint_key(&account_key, &folder_id)
-        }
-        CloudBackend::OneDrive(drive) => drive_checkpoint_key(&account_key, &drive.root()?),
-        CloudBackend::WebDavOrS3(_) => account_key,
+struct CommittedSync {
+    status: V,
+    inventory: V,
+    partial: bool,
+    conflicts_count: usize,
+}
+
+// Keep the persisted status and the attempt terminal state atomic. Never
+// return the pre-commit snapshot of the running attempt to the dashboard.
+fn commit_sync_report(
+    p: &ps_db::Partition,
+    attempt: &str,
+    account: &str,
+    status: V,
+    report: &SyncOriginalsReport,
+    single: bool,
+) -> Result<CommittedSync> {
+    let tx = p.db.unchecked_transaction()?;
+    let mut status = status;
+    // Opening the verified root can revoke a previous key-sync grant.
+    SyncPolicy::load(p)?.project(&mut status);
+    set(p, "byos", &status)?;
+    let mut status = journal_status(p, status)?;
+    let conflicts_count = status["conflicts"].as_array().map_or(0, Vec::len);
+    let omitted_count = report.omissions.books.len();
+    let partial = omitted_count > 0
+        || conflicts_count > 0
+        || status["deletionWarnings"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
+    let inventory = if single {
+        content_inventory(p, &status)?
+    } else {
+        V::Null
     };
-    Ok((remote, checkpoint_key))
+    let update = attempts::AttemptUpdate {
+        outcome: if partial { "partial" } else { "success" },
+        phase: if single { "originals" } else { "completed" },
+        upload_count: report.uploaded_books,
+        download_count: report.downloaded_books,
+        omitted_count,
+        ..attempts::AttemptUpdate::success()
+    };
+    commit_attempt_success(p, attempt, update, (), partial)?;
+    status["latestAttempt"] = json!(attempts::list_attempts(p, Some(account), 1)?.pop());
+    tx.commit()?;
+    Ok(CommittedSync {
+        status,
+        inventory,
+        partial,
+        conflicts_count,
+    })
 }
 
 fn valid_attempt_tag(value: &str) -> bool {
@@ -2049,24 +2303,6 @@ fn valid_attempt_tag(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn attempt_account(c: &Client) -> Result<String> {
-    if let Some(account) = get(&c.personal, "byos_history_destination", V::Null)?
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-        .map(str::to_owned)
-    {
-        return Ok(account);
-    }
-    if let Ok(config) = stored_config(&c.vault)
-        && let Ok(account) = destination_id(&config)
-        && !account.is_empty()
-        && account.len() <= 256
-    {
-        return Ok(account);
-    }
-    Ok("unconfigured".to_owned())
 }
 
 fn commit_attempt_success<T>(
@@ -2121,10 +2357,91 @@ fn finish_failed_attempt(
             bytes_transferred: 0,
             conflicts_count: 0,
             omitted_count: 0,
-            error_summary: Some(management::sanitize_error_summary(&error)),
+            error_summary: failure["code"].as_str().map(str::to_owned),
         },
     );
     error
+}
+
+fn attempt_account_early(c: &Client) -> String {
+    get(&c.personal, "byos_history_destination", V::Null)
+        .ok()
+        .and_then(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unconfigured".to_owned())
+}
+
+fn provider_tag(status: &V) -> String {
+    match status["provider"].as_str().filter(|p| !p.is_empty()) {
+        Some(provider) if valid_attempt_tag(provider) => provider.to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn open_target_existing(
+    c: &Client,
+    app: &AppHandle,
+    attempt: &str,
+    provider: &str,
+    account_out: &mut String,
+) -> Result<(CloudBackend, String, String)> {
+    let config = management::finish_open(
+        &c.personal,
+        attempt,
+        provider,
+        "credentials",
+        stored_config(&c.vault),
+    )?;
+    let account_key = management::finish_open(
+        &c.personal,
+        attempt,
+        provider,
+        "credentials",
+        destination_id(&config),
+    )?;
+    attempts::bind_account(&c.personal, attempt, &account_key)?;
+    management::select_history_account(&c.personal, &account_key)?;
+    *account_out = account_key.clone();
+    let mut remote = management::finish_open(
+        &c.personal,
+        attempt,
+        provider,
+        "auth",
+        cloud(c, app, &config),
+    )?;
+    let checkpoint_key = match &mut remote {
+        CloudBackend::GoogleDrive(drive) => {
+            let folder_id = management::finish_open(
+                &c.personal,
+                attempt,
+                provider,
+                "root",
+                drive.pin_root_folder(),
+            )?;
+            drive_checkpoint_key(&account_key, &folder_id)
+        }
+        CloudBackend::OneDrive(drive) => {
+            let root =
+                management::finish_open(&c.personal, attempt, provider, "root", drive.root())?;
+            drive_checkpoint_key(&account_key, &root)
+        }
+        CloudBackend::WebDavOrS3(_) => account_key.clone(),
+    };
+    if let Err(error) =
+        management::bind_attempt_root(&c.personal, attempt, &account_key, &checkpoint_key)
+    {
+        return management::finish_open::<(CloudBackend, String, String)>(
+            &c.personal,
+            attempt,
+            provider,
+            "root",
+            Err(error),
+        );
+    }
+    Ok((remote, checkpoint_key, account_key))
 }
 
 fn open_target_for_attempt(
@@ -2132,101 +2449,177 @@ fn open_target_for_attempt(
     app: &AppHandle,
     status: &V,
     trigger: &str,
+    early: Option<String>,
 ) -> Result<(CloudBackend, String, String, String, String)> {
-    let account = attempt_account(c)?;
-    let provider = match status["provider"].as_str().filter(|p| !p.is_empty()) {
-        Some(provider) if valid_attempt_tag(provider) => provider.to_owned(),
-        _ => "unknown".to_owned(),
+    let started_at = now();
+    let started = std::time::Instant::now();
+    let mut account = attempt_account_early(c);
+    let provider = provider_tag(status);
+    let attempt = match early {
+        Some(attempt) => {
+            attempts::bind_provider(&c.personal, &attempt, &provider)?;
+            attempt
+        }
+        None => management::begin_attempt_early(&c.personal, &account, &provider, trigger)?,
     };
-    let attempt = management::begin_attempt(&c.personal, &account, &provider, trigger)?;
-    let open = (|| -> Result<(CloudBackend, String)> {
-        let config = management::finish_open(
-            &c.personal,
-            &attempt,
-            &provider,
-            "credentials",
-            stored_config(&c.vault),
-        )?;
-        let account_key = management::finish_open(
-            &c.personal,
-            &attempt,
-            &provider,
-            "credentials",
-            destination_id(&config),
-        )?;
-        let remote = management::finish_open(
-            &c.personal,
-            &attempt,
-            &provider,
-            "auth",
-            cloud(c, app, &config),
-        )?;
-        let checkpoint_key = match &remote {
-            CloudBackend::GoogleDrive(drive) => {
-                let folder_id = management::finish_open(
-                    &c.personal,
-                    &attempt,
-                    &provider,
-                    "root",
-                    drive.ensure_root_folder(),
-                )?;
-                drive_checkpoint_key(&account_key, &folder_id)
-            }
-            CloudBackend::OneDrive(drive) => {
-                let root = management::finish_open(
-                    &c.personal,
-                    &attempt,
-                    &provider,
-                    "root",
-                    drive.root(),
-                )?;
-                drive_checkpoint_key(&account_key, &root)
-            }
-            CloudBackend::WebDavOrS3(_) => account_key.clone(),
-        };
-        Ok((remote, checkpoint_key))
-    })();
-    let (remote, checkpoint_key) = open?;
-    if let Err(error) =
-        management::bind_attempt_root(&c.personal, &attempt, &account, &checkpoint_key)
-    {
-        return management::finish_open::<(CloudBackend, String, String, String, String)>(
-            &c.personal,
-            &attempt,
-            &provider,
-            "root",
-            Err(error),
-        );
+    match open_target_existing(c, app, &attempt, &provider, &mut account) {
+        Ok((remote, checkpoint_key, resolved_account)) => {
+            Ok((remote, checkpoint_key, resolved_account, provider, attempt))
+        }
+        Err(error) => {
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let error = finish_failed_attempt(
+                &c.personal,
+                &attempt,
+                &account,
+                &account,
+                &provider,
+                "credentials",
+                trigger,
+                &started_at,
+                duration_ms,
+                error,
+            );
+            Err(error)
+        }
     }
-    Ok((remote, checkpoint_key, account, provider, attempt))
 }
-fn delete_target(c: &Client, app: &AppHandle, status: &V, ids: &[String]) -> Result<V> {
-    let (remote, key) = match open_target(c, app) {
+
+fn delete_target(
+    c: &Client,
+    app: &AppHandle,
+    status: &V,
+    ids: &[String],
+    early: Option<String>,
+) -> Result<V> {
+    let _control = management::active_control().context("missing job")?;
+    let started_at = now();
+    let started = std::time::Instant::now();
+    let mut account = attempt_account_early(c);
+    let provider = provider_tag(status);
+    let attempt = match early {
+        Some(attempt) => {
+            attempts::bind_provider(&c.personal, &attempt, &provider)?;
+            attempt
+        }
+        None => management::begin_attempt_early(&c.personal, &account, &provider, "delete")?,
+    };
+    let (remote, key, _) = match open_target_existing(c, app, &attempt, &provider, &mut account) {
         Ok(target) => target,
         Err(error) => {
-            let mut inventory = content_inventory(&c.personal, status)?;
-            let summary = management::sanitize_error_summary(&error);
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let error = finish_failed_attempt(
+                &c.personal,
+                &attempt,
+                &account,
+                &account,
+                &provider,
+                "deletion",
+                "delete",
+                &started_at,
+                duration_ms,
+                error,
+            );
             let state = if error.is::<SyncCancelled>() {
                 "skipped"
             } else {
                 "failed"
             };
+            let mut inventory = content_inventory(&c.personal, status)?;
             inventory["results"] = json!(
                 ids.iter()
                     .map(|id| json!({
-                        "bookId":id,"state":state,"status":state,"errorSummary":summary
+                        "bookId": id,
+                        "state": state,
+                        "status": state,
+                        "errorSummary": management::sanitize_error_summary(&error)
                     }))
                     .collect::<Vec<_>>()
             );
             return Ok(inventory);
         }
     };
-    if let [id] = ids {
-        return delete_cloud_book(&c.personal, &remote, &key, status.clone(), id);
+    let inventory = delete_books(&c.personal, &remote, &key, status, ids).map_err(|error| {
+        finish_failed_attempt(
+            &c.personal,
+            &attempt,
+            &account,
+            &key,
+            &provider,
+            "deletion",
+            "delete",
+            &started_at,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            error,
+        )
+    })?;
+    let results = inventory["results"].as_array().cloned().unwrap_or_default();
+    let states: Vec<&str> = results
+        .iter()
+        .filter_map(|row| row["state"].as_str())
+        .collect();
+    let confirmed = states.iter().filter(|state| **state == "confirmed").count();
+    let failed = states.iter().filter(|state| **state == "failed").count();
+    let pending = states.iter().filter(|state| **state == "pending").count();
+    let skipped = states.iter().filter(|state| **state == "skipped").count();
+    let missing = states.iter().filter(|state| **state == "missing").count();
+    let unresolved = failed + pending + skipped + missing;
+    let outcome = if unresolved == 0 {
+        "success"
+    } else if confirmed > 0 {
+        "partial"
+    } else if skipped > 0 && failed == 0 && pending == 0 && missing == 0 {
+        "cancelled"
+    } else {
+        "error"
+    };
+    let partial = outcome != "success";
+    let failure = results
+        .iter()
+        .find_map(|row| row.get("failure").filter(|v| v.is_object()));
+    let code = failure
+        .and_then(|f| f["code"].as_str())
+        .or((partial && outcome != "cancelled").then_some("unknown"));
+    let update = attempts::AttemptUpdate {
+        outcome,
+        phase: "deletion",
+        error_code: code,
+        omitted_count: unresolved,
+        ..failure
+            .map(attempts::AttemptUpdate::failure)
+            .unwrap_or_else(attempts::AttemptUpdate::success)
+    };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if !_control.is_cancelled() {
+        management::committing(partial)?;
     }
-    delete_books(&c.personal, &remote, &key, status, ids)
+    attempts::finalize_result(&c.personal, &attempt, update, Ok(()))?;
+    let _ = management::append_history_for_account(
+        &c.personal,
+        &account,
+        management::SyncHistoryEntry {
+            id: attempt.clone(),
+            started_at,
+            finished_at: now(),
+            duration_ms,
+            trigger: "delete".into(),
+            outcome: outcome.into(),
+            uploaded_books: 0,
+            downloaded_books: 0,
+            bytes_transferred: 0,
+            conflicts_count: 0,
+            omitted_count: unresolved,
+            error_summary: if outcome == "cancelled" {
+                Some("cancelled".into())
+            } else {
+                code.map(str::to_owned)
+            },
+        },
+    );
+    Ok(inventory)
 }
 
+#[cfg(test)]
 fn delete_cloud_book(
     p: &ps_db::Partition,
     remote: &(impl Cloud + Sync),
@@ -2246,27 +2639,45 @@ fn delete_books(
 ) -> Result<V> {
     ensure!(status["connected"] == true && p.scope == "device");
     let known = originals(p)?;
+    let identities: Vec<_> = ids
+        .iter()
+        .filter_map(|id| {
+            known
+                .iter()
+                .find(|book| book.id == *id)
+                .map(|book| book.identity.as_str())
+        })
+        .collect();
+    let errors = deletions::batch(
+        p,
+        remote,
+        destination,
+        &identities,
+        SyncPolicy::load(p)?.sync_concurrency.into(),
+    )?;
+    let records = deletions::load(p, destination)?;
     let mut results = Vec::new();
+    let invalid = anyhow::anyhow!("invalid original identity");
     for id in ids {
-        let result = (|| -> Result<&str> {
-            if management::active_control().is_some_and(|c| c.is_cancelled()) {
-                return Ok("skipped");
-            }
+        let result = (|| -> std::result::Result<&str, &anyhow::Error> {
             let Some(book) = known.iter().find(|b| b.id == *id) else {
                 return Ok("missing");
             };
-            let (hash, _) = book_identity(&book.identity).context("identity")?;
-            deletions::begin(p, remote, destination, &book.identity)?;
-            Ok(match deletions::load(p, destination)?.get(hash) {
+            let (hash, _) = book_identity(&book.identity).ok_or(&invalid)?;
+            if let Some(error) = errors.get(hash) {
+                return Err(error);
+            }
+            Ok(match records.get(hash) {
                 Some(deletions::Deletion::Deleted(_)) => "confirmed",
+                _ if management::active_control().is_some_and(|c| c.is_cancelled()) => "skipped",
                 Some(record) if record.pending() => "pending",
                 _ => "failed",
             })
         })();
-        let message = result
-            .as_ref()
-            .err()
-            .map(management::sanitize_error_summary);
+        let message = result.err().map(management::sanitize_error_summary);
+        let failure = result.err().map(|e| {
+            management::classify_failure(e, destination, &provider_tag(status), "deletion")
+        });
         let state = result.unwrap_or("failed");
         let message = message.or_else(|| {
             Some(
@@ -2280,12 +2691,9 @@ fn delete_books(
                 .to_owned(),
             )
         });
-        results.push(json!({"bookId":id,"state":state,"status":state,"errorSummary":message}));
+        results.push(json!({"bookId":id,"state":state,"status":state,"errorSummary":message,"failure":failure}));
     }
     let mut inventory = content_inventory(p, status)?;
-    if !management::active_control().is_some_and(|ctrl| ctrl.is_cancelled()) {
-        management::committing(false)?;
-    }
     inventory["results"] = json!(results);
     Ok(inventory)
 }
@@ -2494,6 +2902,43 @@ fn repair_parent(stream: &str) -> Option<&str> {
     .then_some(parent)
 }
 
+// Single-book transfers may be the only writes to this destination. Give
+// them the same immutable loss detector without listing or sending metadata.
+// A previously installed marker must never be silently recreated here.
+fn install_generation_marker(
+    p: &ps_db::Partition,
+    remote: &impl Cloud,
+    destination: &str,
+    stream: &str,
+    device: &str,
+) -> Result<()> {
+    let marker_key = state_key(destination, "generationMarker");
+    let previous = get(p, &marker_key, V::Null)?;
+    if previous == stream {
+        return Ok(());
+    }
+    remote.collection("vault/")?;
+    remote.collection("vault/journals/")?;
+    remote.collection(&format!("vault/journals/{stream}/"))?;
+    let marker = format!("vault/journals/{stream}/generation");
+    match object_if_present(remote.get(&marker))? {
+        Some(bytes) => ensure!(bytes == stream.as_bytes(), "invalid generation marker"),
+        None => remote.put_new(&marker, stream.as_bytes())?,
+    }
+    let tx = p.db.unchecked_transaction()?;
+    if previous.is_null() && get(p, &state_key(destination, "seq"), json!(0))? == 0 {
+        // Older clients could remember original-only uploads with no journal
+        // head. Revalidate those receipts once on the next eligible transfer.
+        tx.execute(
+            "DELETE FROM client_settings WHERE substr(key,1,length(?1))=?1",
+            [format!("uploaded:{destination}:{device}:")],
+        )?;
+    }
+    set(p, &marker_key, &json!(stream))?;
+    tx.commit()?;
+    Ok(())
+}
+
 // A Drive folder can be emptied without changing its id. Verify every locally
 // acknowledged name before sending anything, including a pending reservation.
 // A second exact-name probe protects against an out-of-date listing.
@@ -2506,7 +2951,15 @@ fn drive_generation(
     let keys = journal_keys(remote)?;
     let heads = local_journal_heads(&p.db, destination, stream)?;
     let mut last = 0;
+    // A marker also covers devices that only uploaded original files.
     let mut missing = false;
+    if get(p, &state_key(destination, "generationMarker"), V::Null)? == stream {
+        let marker = format!("vault/journals/{stream}/generation");
+        match object_if_present(remote.get(&marker))? {
+            Some(bytes) => ensure!(bytes == stream.as_bytes(), "invalid generation marker"),
+            None => missing = true,
+        }
+    }
     for (seq, digest) in heads {
         ensure!(seq == last + 1, "incomplete local journal");
         last = seq;
@@ -2547,8 +3000,9 @@ fn drive_generation(
     set(p, &state_key(destination, "streamDevice"), &json!(next))?;
     set(p, &state_key(destination, "seq"), &json!(0))?;
     set(p, &state_key(destination, "lastDigest"), &V::Null)?;
-    tx.commit()?;
+    set(p, &state_key(destination, "restoreDeletions"), &json!(true))?;
     extensions::journal::reset_delivery(&p.db, destination)?;
+    tx.commit()?;
     Ok((next, keys))
 }
 
@@ -2578,7 +3032,7 @@ fn transfer_listed(
     while stage_next(p, stream_device, destination, &mut cursor)? {
         flush_pending(p, remote, stream_device, destination, false)?;
     }
-    let drive = listing.is_some();
+    let recovery_enabled = listing.is_some();
     let mut keys = match listing {
         Some(keys) => keys,
         None => journal_keys(remote)?,
@@ -2612,7 +3066,7 @@ fn transfer_listed(
                 let known = p.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM journal_heads WHERE (device=? OR device=?) AND epoch=? AND seq=? AND digest=?)",
                     params![device, scoped_device, epoch, seq, hash], |r|r.get::<_,bool>(0))?;
-                if drive && epoch == "1" {
+                if recovery_enabled && epoch == "1" {
                     if seq == 1
                         && let Some(parent) = repair_parent(device)
                     {
@@ -2669,33 +3123,46 @@ fn local_book_summaries(p: &ps_db::Partition) -> Result<Vec<management::LocalBoo
         .collect())
 }
 
-fn extension_listing(remote: &impl Cloud) -> Result<Vec<String>> {
+fn extension_listing(remote: &impl Cloud, control: &SyncControl) -> Result<Vec<String>> {
+    const STREAMS: [&str; 4] = ["translation", "dictionaries", "fonts", "habits"];
+    const MAX_DIRS: usize = 4096;
     let mut dirs = vec!["vault/extensions/v1/".to_owned()];
     let mut seen = std::collections::BTreeSet::new();
     let mut files = Vec::new();
     while let Some(dir) = dirs.pop() {
-        if !seen.insert(dir.clone()) || seen.len() > 128 {
+        control.check_cancelled()?;
+        if !seen.insert(dir.clone()) {
             continue;
+        }
+        if seen.len() > MAX_DIRS {
+            anyhow::bail!("extension_listing_incomplete");
         }
         let depth = dir.matches('/').count();
         let keys = match remote.list(&dir) {
             Ok(keys) => keys,
-            Err(error) if error.is::<CloudObjectMissing>() => continue,
+            Err(error) if error.is::<CloudObjectMissing>() => {
+                anyhow::bail!("extension_listing_incomplete")
+            }
             Err(error) => return Err(error),
         };
         for key in keys {
             if key.ends_with('/') {
-                if depth < 6
+                if depth < 5
                     && key.starts_with(&dir)
                     && key != dir
                     && ps_sync_byos::safe_cloud_path(&key)
+                    && let Some(rest) = key.strip_prefix("vault/extensions/v1/")
+                    && STREAMS.contains(&rest.split('/').next().unwrap_or(""))
                 {
+                    ensure!(dirs.len() < MAX_DIRS, "extension_listing_incomplete");
                     dirs.push(key);
                 }
             } else if key.ends_with(".json")
                 && key.starts_with(&dir)
                 && ps_sync_byos::safe_cloud_path(&key)
+                && extension_key(&key).is_some_and(|(stream, _, _)| STREAMS.contains(&stream))
             {
+                ensure!(files.len() < 100_000, "extension_listing_incomplete");
                 files.push(key);
             }
         }
@@ -2711,9 +3178,83 @@ fn extension_key(key: &str) -> Option<(&str, &str, u64)> {
     let stream = parts.next()?;
     let writer = parts.next()?;
     let file = parts.next()?;
+    if writer.is_empty() || file.contains('/') {
+        return None;
+    }
     let (sequence, _) = file.strip_suffix(".json")?.split_once('-')?;
+    if sequence.len() != 20 || !sequence.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let sequence = sequence.parse::<u64>().ok()?;
     Some((stream, writer, sequence))
+}
+
+// Check continuity before publishing anything. A cached receive cursor can
+// otherwise hide a missing middle segment forever. A sparse provider listing
+// is recoverable only if the exact acknowledged object still exists.
+fn verify_extension_listing(
+    p: &ps_db::Partition,
+    remote: &impl Cloud,
+    destination: &str,
+    control: &SyncControl,
+    keys: &mut Vec<String>,
+) -> Result<()> {
+    let mut previous = None;
+    let mut recovered = Vec::new();
+    for key in keys.iter() {
+        control.check_cancelled()?;
+        let (stream, writer, sequence) = extension_key(key).context("segment_invalid")?;
+        let digest = key
+            .strip_suffix(".json")
+            .and_then(|name| name.rsplit_once('/'))
+            .and_then(|(_, file)| file.split_once('-'))
+            .context("segment_invalid")?
+            .1;
+        ensure!(
+            (1..=i64::MAX as u64).contains(&sequence)
+                && digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "segment_invalid"
+        );
+        let prior = match previous {
+            Some((s, w, n)) if (s, w) == (stream, writer) => n,
+            _ => 0,
+        };
+        ensure!(sequence > prior, "journal_collision");
+        if sequence > prior + 1 {
+            ensure!(
+                sequence - prior - 1 <= 100_000 - (keys.len() + recovered.len()) as u64,
+                "extension_listing_incomplete"
+            );
+            extensions::ensure_schema(&p.db)?;
+            for missing in prior + 1..sequence {
+                control.check_cancelled()?;
+                let namespace = format!("vault/extensions/v1/{stream}");
+                let saved: Option<String> = p.db.query_row(
+                    "SELECT digest FROM ext_segment_receipts WHERE destination=?1 AND stream=?2 AND writer=?3 AND sequence=?4
+                     UNION ALL SELECT digest FROM ext_upload_receipts WHERE destination=?1 AND stream=?2 AND writer=?3 AND sequence=?4 LIMIT 1",
+                    params![destination,namespace,writer,missing],|r|r.get(0)).optional()?;
+                let saved = saved.context("journal_gap")?;
+                ensure!(
+                    saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "journal_collision"
+                );
+                let path = format!("{namespace}/{writer}/{missing:020}-{saved}.json");
+                let bytes = object_if_present(remote.get(&path))?.context("journal_gap")?;
+                ensure!(
+                    format!("{:x}", Sha256::digest(bytes)) == saved,
+                    "journal_collision"
+                );
+                recovered.push(path);
+            }
+        }
+        previous = Some((stream, writer, sequence));
+    }
+    if !recovered.is_empty() {
+        keys.extend(recovered);
+        keys.sort_unstable();
+    }
+    Ok(())
 }
 
 fn sync_extensions(
@@ -2740,10 +3281,59 @@ fn sync_extensions(
     remote.collection("vault/extensions/v1/")?;
     for (name, _) in &streams {
         remote.collection(&format!("vault/extensions/v1/{name}/"))?;
-        remote.collection(&format!("vault/extensions/v1/{name}/{writer}/"))?;
     }
-    extensions::journal::capture_snapshot(&p.db, destination, writer, policy)?;
+    let mut remote_keys = extension_listing(remote, control)?;
+    verify_extension_listing(p, remote, destination, control, &mut remote_keys)?;
+    let mut writers = std::collections::HashMap::new();
+    for (name, stream) in streams {
+        control.check_cancelled()?;
+        let slot = state_key(destination, &format!("extensions:{writer}:{name}"));
+        let mut current = get(p, &slot, json!(writer))?
+            .as_str()
+            .context("extension writer")?
+            .to_owned();
+        if let Some((sequence, digest)) =
+            extensions::journal::outgoing_checkpoint_head(&p.db, destination, stream, &current)?
+        {
+            let expected = format!(
+                "{}/{current}/{sequence:020}-{digest}.json",
+                stream.namespace()
+            );
+            if remote_keys.binary_search(&expected).is_err() {
+                let prefix = format!("{}/{current}/{sequence:020}-", stream.namespace());
+                let index = remote_keys.partition_point(|k| k < &prefix);
+                ensure!(
+                    !remote_keys
+                        .get(index)
+                        .is_some_and(|k| k.starts_with(&prefix)),
+                    "journal_collision"
+                );
+                match object_if_present(remote.get(&expected))? {
+                    Some(bytes) => ensure!(
+                        format!("{:x}", Sha256::digest(bytes)) == digest,
+                        "journal_collision"
+                    ),
+                    None => {
+                        let tx = p.db.unchecked_transaction()?;
+                        extensions::journal::reset_stream_delivery(&p.db, destination, stream)?;
+                        current = format!("e{}", Uuid::new_v4().simple());
+                        set(p, &slot, &json!(current))?;
+                        tx.commit()?;
+                    }
+                }
+            }
+        }
+        remote.collection(&format!("vault/extensions/v1/{name}/{current}/"))?;
+        writers.insert(stream.namespace(), current);
+    }
+    extensions::journal::capture_with_writers(
+        &p.db,
+        destination,
+        |stream| &writers[stream.namespace()],
+        policy,
+    )?;
     for (_, stream) in streams {
+        let writer = writers[stream.namespace()].as_str();
         let mut verified_absent = None;
         if let Some(frozen) =
             extensions::journal::frozen_upload(&p.db, destination, stream, writer)?
@@ -2784,38 +3374,49 @@ fn sync_extensions(
     }
     extensions::journal::replay_pending(&p.db, destination, policy)?;
     let mut received = std::collections::HashMap::<(String, String), u64>::new();
-    for key in extension_listing(remote)? {
+    for key in remote_keys {
         control.check_cancelled()?;
-        if let Some((stream_name, key_writer, sequence)) = extension_key(&key) {
-            let stream = match stream_name {
-                "translation" => Some(extensions::journal::ExtensionStream::Translation),
-                "dictionaries" => Some(extensions::journal::ExtensionStream::Dictionaries),
-                "fonts" => Some(extensions::journal::ExtensionStream::Fonts),
-                "habits" => Some(extensions::journal::ExtensionStream::Habits),
-                _ => None,
-            };
-            if let Some(stream) = stream {
-                let scope = (stream_name.to_owned(), key_writer.to_owned());
-                let checkpoint = match received.get(&scope) {
-                    Some(sequence) => *sequence,
-                    None => {
-                        let current = extensions::journal::received_checkpoint(
-                            &p.db,
-                            destination,
-                            stream,
-                            key_writer,
-                        )?;
-                        received.insert(scope.clone(), current);
-                        current
-                    }
-                };
-                if sequence <= checkpoint {
-                    continue;
-                }
+        let Some((stream_name, key_writer, sequence)) = extension_key(&key) else {
+            continue;
+        };
+        let stream = match stream_name {
+            "translation" => Some(extensions::journal::ExtensionStream::Translation),
+            "dictionaries" => Some(extensions::journal::ExtensionStream::Dictionaries),
+            "fonts" => Some(extensions::journal::ExtensionStream::Fonts),
+            "habits" => Some(extensions::journal::ExtensionStream::Habits),
+            _ => None,
+        };
+        let Some(stream) = stream else {
+            continue;
+        };
+        let scope = (stream_name.to_owned(), key_writer.to_owned());
+        let checkpoint = match received.get(&scope) {
+            Some(sequence) => *sequence,
+            None => {
+                let current = extensions::journal::received_checkpoint(
+                    &p.db,
+                    destination,
+                    stream,
+                    key_writer,
+                )?;
+                received.insert(scope.clone(), current);
+                current
             }
+        };
+        if sequence <= checkpoint {
+            // Never hide an alternate digest behind a cached sequence.
+            let digest: Option<String> = p.db.query_row(
+                "SELECT digest FROM ext_segment_receipts WHERE destination=?1 AND stream=?2 AND writer=?3 AND sequence=?4",
+                params![destination,stream.namespace(),key_writer,sequence],|r|r.get(0)).optional()?;
+            ensure!(
+                digest.is_some_and(|d| key.ends_with(&format!("/{sequence:020}-{d}.json"))),
+                "journal_collision"
+            );
+            continue;
         }
         let bytes = remote.get(&key)?;
         extensions::journal::replay_segment(&p.db, destination, &key, &bytes, policy)?;
+        received.insert(scope, sequence);
     }
     let key_destination = if policy.encrypted_translation_keys {
         crate::commands::translation_keys::destination(p)?
@@ -2829,7 +3430,7 @@ fn upload(
     p: &mut ps_db::Partition,
     app: &AppHandle,
     remote: &CloudBackend,
-    allow_originals: bool,
+    args: &V,
     status: &mut V,
     destination: &str,
     control: &SyncControl,
@@ -2855,20 +3456,14 @@ fn upload(
     set(p, &stream_device_key, &stream_device)?;
     let stream_device = stream_device.as_str().context("stream device")?;
     control.check_cancelled()?;
-    let (stream_device, listing) = match remote {
-        CloudBackend::GoogleDrive(_) | CloudBackend::OneDrive(_) => {
-            let (stream, keys) = drive_generation(p, remote, destination, stream_device)?;
-            (stream, Some(keys))
-        }
-        CloudBackend::WebDavOrS3(_) => (stream_device.to_owned(), None),
+    remote.collection("vault/")?;
+    remote.collection("vault/journals/")?;
+    let (stream_device, listing) = {
+        let (stream, keys) = drive_generation(p, remote, destination, stream_device)?;
+        (stream, Some(keys))
     };
-    for dir in [
-        "vault/",
-        "vault/journals/",
-        &format!("vault/journals/{stream_device}/"),
-    ] {
-        remote.collection(dir)?;
-    }
+    deletions::restore_after_wipe(p, remote, destination, control)?;
+    install_generation_marker(p, remote, destination, &stream_device, device)?;
     control.emit(SyncProgressUpdate {
         phase: SyncPhase::MetadataUpload,
         book_id: None,
@@ -2892,7 +3487,12 @@ fn upload(
         control,
     )?;
     set(p, ORIGINALS_DESTINATION, &json!(destination))?;
-    let report = if allow_originals {
+    // A mobile network transition can be missed while the webview is
+    // suspended. Refresh after metadata, before opening any original.
+    let fresh_network = native::refresh_mobile_network_snapshot(app);
+    let report = if (!management::automatic_sync(args) || fresh_network)
+        && management::allow_originals(p, args)?
+    {
         let generation = if repair_parent(&stream_device).is_some() {
             stream_device.as_str()
         } else {
@@ -2904,10 +3504,13 @@ fn upload(
             remote,
             generation,
             destination,
-            None,
+            OriginalSelection::All(args),
             control,
         )?
     } else {
+        // Authorized deletion intents must still reconcile when originals
+        // upload/download is skipped (metered network or book-file policy off).
+        deletions::reconcile(p, remote, destination)?;
         SyncOriginalsReport::default()
     };
     report.omissions.report(status);
@@ -3206,6 +3809,33 @@ fn backup_export_error(error: anyhow::Error) -> Result<V> {
     Err(error)
 }
 
+fn job_trigger(name: &str, a: &V) -> Result<Option<&'static str>> {
+    Ok(match name {
+        "byos_audit_cloud" => Some("audit"),
+        "byos_prune_orphans" => Some("prune"),
+        "byos_sync_book" => {
+            let _ = text(a, "bookId")?;
+            Some("book")
+        }
+        "byos_delete_cloud_book" => {
+            let _ = text(a, "bookId")?;
+            Some("delete")
+        }
+        "byos_trigger_sync" => Some(match a["trigger"].as_str() {
+            Some("auto_launch") => "auto_launch",
+            Some("auto_debounced") => "auto_debounced",
+            None | Some("manual") if a["automatic"] == true => "auto_debounced",
+            None | Some("manual") => "manual",
+            _ => anyhow::bail!("trigger"),
+        }),
+        "byos_batch_update_books" if a["action"] == "delete_cloud" => {
+            let _ = management::parse_batch_book_ids(a)?;
+            Some("delete")
+        }
+        _ => None,
+    })
+}
+
 pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> {
     management::started()?;
     match name {
@@ -3233,14 +3863,71 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
     if name == "backup_export_local" {
         return write_backup(p, app, a["includeOriginals"] == true).or_else(backup_export_error);
     }
-    let mut status = load_status(p, &c.vault)?;
+    let early_trigger = job_trigger(name, a)?;
+    let early_started_at = now();
+    let early_started = std::time::Instant::now();
+    let early_attempt = if let Some(id) = management::queued_attempt() {
+        Some(id)
+    } else if let Some(trigger) = early_trigger {
+        Some(management::begin_attempt_early(
+            p,
+            &attempt_account_early(c),
+            "unknown",
+            trigger,
+        )?)
+    } else {
+        None
+    };
+    let mut status = match load_status(p, &c.vault) {
+        Ok(status) => status,
+        Err(error) => {
+            if let Some(attempt) = early_attempt {
+                let duration_ms =
+                    u64::try_from(early_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let account = attempt_account_early(c);
+                let error = finish_failed_attempt(
+                    p,
+                    &attempt,
+                    &account,
+                    &account,
+                    "unknown",
+                    "preparing",
+                    early_trigger.unwrap_or("manual"),
+                    &early_started_at,
+                    duration_ms,
+                    error,
+                );
+                return Err(error);
+            }
+            return Err(error);
+        }
+    };
+    if let Some(attempt) = &early_attempt
+        && let Err(error) = attempts::bind_provider(p, attempt, &provider_tag(&status))
+    {
+        let duration_ms = u64::try_from(early_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let account = attempt_account_early(c);
+        let error = finish_failed_attempt(
+            p,
+            attempt,
+            &account,
+            &account,
+            "unknown",
+            "preparing",
+            early_trigger.unwrap_or("manual"),
+            &early_started_at,
+            duration_ms,
+            error,
+        );
+        return Err(error);
+    }
     match name {
         "byos_get_status" => {
             let pending = recover_auth(p, app, &app.state::<crate::State>().drive_auth)?;
             if !pending.is_null() {
                 status["pendingAuth"] = pending;
             }
-            return journal_status(p, status);
+            journal_status(p, status)
         }
         "byos_gdrive_finish_auth" | "byos_onedrive_auth_finish" => {
             let connected = finish_auth(
@@ -3253,22 +3940,23 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                     "gdrive"
                 },
             )?;
-            return journal_status(&c.personal, connected);
+            journal_status(&c.personal, connected)
         }
         "byos_configure" => {
             let input = &a["input"];
+            let options = configure_options(&status, input)?;
             let provider = text(input, "provider")?;
             if matches!(provider, "gdrive" | "onedrive") {
                 // Changing sync options must never replace Drive credentials with IPC input.
                 let config = stored_config(&c.vault)?;
                 ensure!(config["provider"] == provider && status["provider"] == provider);
-                return journal_status(p, update_policy(p, status, &sync_options(input))?);
+                journal_status(p, update_policy(p, status, &options)?)
             } else {
                 let _ = cloud(c, app, input)?;
                 let endpoint = reqwest::Url::parse(text(input, "endpointUrl")?)?;
-                status = connected(provider, endpoint.host_str().context("host")?, input);
+                status = connected(provider, endpoint.host_str().context("host")?, &options);
                 commit_config(p, &mut c.vault, Some(input.clone()), &status)?;
-                return journal_status(p, load_status(p, &c.vault)?);
+                journal_status(p, load_status(p, &c.vault)?)
             }
         }
         "byos_test_connection" => {
@@ -3280,7 +3968,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             } else {
                 cloud(c, app, input)?
             };
-            return match backend {
+            match backend {
                 CloudBackend::WebDavOrS3(remote) => Ok(match remote.test_connection() {
                     Ok(result) => json!({
                         "ok": true,
@@ -3306,17 +3994,17 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                     let latency = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                     drive_probe_result(result, latency)
                 }
-            };
+            }
         }
         "byos_disconnect" => {
             status = empty();
             commit_config(p, &mut c.vault, None, &status)?;
-            return journal_status(p, load_status(p, &c.vault)?);
+            journal_status(p, load_status(p, &c.vault)?)
         }
-        "byos_update_policy" => return journal_status(p, update_policy(p, status, &a["policy"])?),
-        "byos_list_content" => return content_inventory(p, &status),
-        "byos_list_history" => return management::list_history(p),
-        "byos_clear_history" => return management::clear_history(p, a),
+        "byos_update_policy" => journal_status(p, update_policy(p, status, &a["policy"])?),
+        "byos_list_content" => content_inventory(p, &status),
+        "byos_list_history" => management::list_history(p),
+        "byos_clear_history" => management::clear_history(p, a),
         "byos_cloud_quota" => {
             let config = stored_config(&c.vault)?;
             let mut value = match cloud(c, app, &config)? {
@@ -3330,13 +4018,20 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             };
             value["provider"] = config["provider"].clone();
             value["checkedAt"] = json!(now());
-            return Ok(value);
+            Ok(value)
         }
-        "byos_diagnose_network" => return management::diagnose(c, text(a, "provider")?),
-        "byos_detect_local_proxies" => return management::detect_local_proxies(),
+        "byos_diagnose_network" => {
+            let provider = text(a, "provider")?;
+            if a["checkWrite"] == true {
+                management::diagnose_with_options(c, provider, true)
+            } else {
+                management::diagnose(c, provider)
+            }
+        }
+        "byos_detect_local_proxies" => management::detect_local_proxies(),
         "byos_resolve_all_conflicts" => {
             management::resolve_all_conflicts(p, text(a, "resolution")?)?;
-            return journal_status(p, status);
+            journal_status(p, status)
         }
         "byos_batch_update_books" => {
             let (book_ids, action) = management::parse_batch_book_ids(a)?;
@@ -3356,7 +4051,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 )?;
                 return content_inventory(p, &updated);
             }
-            return delete_target(c, app, &status, &book_ids);
+            delete_target(c, app, &status, &book_ids, early_attempt)
         }
         "byos_trigger_sync"
         | "byos_delete_cloud_book"
@@ -3364,12 +4059,18 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
         | "byos_audit_cloud"
         | "byos_prune_orphans" => {
             if name == "byos_delete_cloud_book" {
-                return delete_target(c, app, &status, &[text(a, "bookId")?.to_owned()]);
+                return delete_target(
+                    c,
+                    app,
+                    &status,
+                    &[text(a, "bookId")?.to_owned()],
+                    early_attempt,
+                );
             }
-            let (trigger, target_book_id, allow) = match name {
-                "byos_audit_cloud" => ("audit", None, false),
-                "byos_prune_orphans" => ("prune", None, false),
-                "byos_sync_book" => ("book", Some(text(a, "bookId")?.to_owned()), false),
+            let (trigger, target_book_id) = match name {
+                "byos_audit_cloud" => ("audit", None),
+                "byos_prune_orphans" => ("prune", None),
+                "byos_sync_book" => ("book", Some(text(a, "bookId")?.to_owned())),
                 _ => {
                     let trigger = match a["trigger"].as_str() {
                         Some("auto_launch") => "auto_launch",
@@ -3378,41 +4079,30 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                         None | Some("manual") => "manual",
                         _ => anyhow::bail!("trigger"),
                     };
-                    (trigger, None, management::allow_originals(&c.personal, a)?)
+                    (trigger, None)
                 }
             };
             let control = management::active_control().context("missing job")?;
             let started_at = now();
             let started = std::time::Instant::now();
-            let audit_books = if name == "byos_audit_cloud" || name == "byos_prune_orphans" {
-                Some(local_book_summaries(&c.personal)?)
-            } else {
-                None
-            };
             let (remote, checkpoint_key, account, provider, attempt) =
-                open_target_for_attempt(c, app, &status, trigger)?;
-            if let Some(books) = audit_books {
+                open_target_for_attempt(c, app, &status, trigger, early_attempt)?;
+            if name == "byos_audit_cloud" || name == "byos_prune_orphans" {
                 let phase = if name == "byos_audit_cloud" {
                     "auditing"
                 } else {
                     "pruning"
                 };
-                let outcome = if name == "byos_audit_cloud" {
-                    management::audit_cloud(&c.personal, &remote, &books, &control)
-                } else {
-                    management::prune_orphans(&c.personal, &remote, &books, &control)
-                };
-                let committed = outcome.and_then(|value| {
-                    commit_attempt_success(
-                        &c.personal,
-                        &attempt,
-                        attempts::AttemptUpdate::success(),
-                        value,
-                        false,
-                    )
-                });
-                return match committed {
-                    Ok(value) => Ok(value),
+                let outcome = (|| -> Result<V> {
+                    let books = local_book_summaries(&c.personal)?;
+                    if name == "byos_audit_cloud" {
+                        management::audit_cloud(&c.personal, &remote, &books, &control)
+                    } else {
+                        management::prune_orphans(&c.personal, &remote, &books, &control)
+                    }
+                })();
+                let value = match outcome {
+                    Ok(value) => value,
                     Err(error) => {
                         let duration_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3428,9 +4118,58 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                             duration_ms,
                             error,
                         );
-                        Err(error)
+                        return Err(error);
                     }
                 };
+                let bytes_transferred = value["bytesTransferred"].as_u64().unwrap_or(0);
+                let update = attempts::AttemptUpdate {
+                    phase,
+                    ..attempts::AttemptUpdate::success()
+                };
+                let value =
+                    match commit_attempt_success(&c.personal, &attempt, update, value, false) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            let duration_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let error = finish_failed_attempt(
+                                &c.personal,
+                                &attempt,
+                                &account,
+                                &checkpoint_key,
+                                &provider,
+                                phase,
+                                trigger,
+                                &started_at,
+                                duration_ms,
+                                error,
+                            );
+                            return Err(error);
+                        }
+                    };
+                if name == "byos_prune_orphans" {
+                    let duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let _ = management::append_history_for_account(
+                        &c.personal,
+                        &account,
+                        management::SyncHistoryEntry {
+                            id: attempt.clone(),
+                            started_at,
+                            finished_at: now(),
+                            duration_ms,
+                            trigger: "prune".into(),
+                            outcome: "success".into(),
+                            uploaded_books: 0,
+                            downloaded_books: 0,
+                            bytes_transferred,
+                            conflicts_count: 0,
+                            omitted_count: 0,
+                            error_summary: None,
+                        },
+                    );
+                }
+                return Ok(value);
             }
             if let Some(target_book_id) = target_book_id {
                 let outcome = (|| -> Result<SyncOriginalsReport> {
@@ -3441,6 +4180,14 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                         &c.personal,
                         &state_key(&checkpoint_key, "streamDevice"),
                         json!(stream_id(device, &checkpoint_key)),
+                    )?;
+                    control.check_cancelled()?;
+                    install_generation_marker(
+                        &c.personal,
+                        &remote,
+                        &checkpoint_key,
+                        stream_device.as_str().context("stream device")?,
+                        device,
                     )?;
                     let generation = stream_device
                         .as_str()
@@ -3454,7 +4201,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                         &remote,
                         &generation,
                         &checkpoint_key,
-                        Some(&target_book_id),
+                        OriginalSelection::One(&target_book_id),
                         &control,
                     )
                 })();
@@ -3478,34 +4225,43 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                     }
                 };
                 let omitted = report.omissions.books.len();
-                let partial = omitted > 0;
-                let update = attempts::AttemptUpdate {
-                    outcome: if partial { "partial" } else { "success" },
-                    phase: "originals",
-                    upload_count: report.uploaded_books,
-                    download_count: report.downloaded_books,
-                    omitted_count: omitted,
-                    ..attempts::AttemptUpdate::success()
-                };
-                let report =
-                    match commit_attempt_success(&c.personal, &attempt, update, report, partial) {
-                        Ok(report) => report,
-                        Err(error) => {
-                            let error = finish_failed_attempt(
-                                &c.personal,
-                                &attempt,
-                                &account,
-                                &checkpoint_key,
-                                &provider,
-                                "originals",
-                                "book",
-                                &started_at,
-                                duration_ms,
-                                error,
-                            );
-                            return Err(error);
+                // Replace this book's omissions even if no prior array existed.
+                let mut kept = Omissions::default();
+                if let Some(items) = status["omittedBooks"].as_array() {
+                    for item in items {
+                        if item["bookId"].as_str() != Some(&target_book_id) {
+                            kept.books.push(item.clone());
                         }
-                    };
+                    }
+                }
+                for item in &report.omissions.books {
+                    kept.books.push(item.clone());
+                }
+                kept.report(&mut status);
+                status["lastSyncAt"] = json!(now());
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                let CommittedSync {
+                    status: next_status,
+                    inventory: next_inventory,
+                    partial,
+                    conflicts_count,
+                } = commit_sync_report(&c.personal, &attempt, &account, status, &report, true)
+                    .map_err(|error| {
+                        finish_failed_attempt(
+                            &c.personal,
+                            &attempt,
+                            &account,
+                            &checkpoint_key,
+                            &provider,
+                            "database",
+                            "book",
+                            &started_at,
+                            duration_ms,
+                            error,
+                        )
+                    })?;
+
                 let _ = management::append_history_for_account(
                     &c.personal,
                     &account,
@@ -3519,34 +4275,18 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                         uploaded_books: report.uploaded_books,
                         downloaded_books: report.downloaded_books,
                         bytes_transferred: report.bytes_transferred,
-                        conflicts_count: 0,
+                        conflicts_count,
                         omitted_count: omitted,
                         error_summary: None,
                     },
                 );
-                if let Some(items) = status["omittedBooks"].as_array() {
-                    let mut kept = Omissions::default();
-                    for item in items {
-                        if item["bookId"].as_str() != Some(&target_book_id) {
-                            kept.books.push(item.clone());
-                        }
-                    }
-                    for item in report.omissions.books {
-                        kept.books.push(item);
-                    }
-                    kept.report(&mut status);
-                }
-                status["lastSyncAt"] = json!(now());
-                set(&c.personal, "byos", &status)?;
-                let next_status = journal_status(&c.personal, status)?;
-                let next_inventory = content_inventory(&c.personal, &next_status)?;
                 return Ok(json!({ "status": next_status, "inventory": next_inventory }));
             }
             let result = upload(
                 &mut c.personal,
                 app,
                 &remote,
-                allow,
+                a,
                 &mut status,
                 &checkpoint_key,
                 &control,
@@ -3554,64 +4294,27 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match result {
                 Ok(report) => {
-                    let prepared = (|| -> Result<(usize, usize, attempts::AttemptUpdate)> {
-                        let next_status = journal_status(&c.personal, status.clone())?;
-                        let conflicts_count =
-                            next_status["conflicts"].as_array().map_or(0, Vec::len);
-                        let omitted_count = report.omissions.books.len();
-                        let partial = omitted_count > 0 || conflicts_count > 0;
-                        let update = attempts::AttemptUpdate {
-                            outcome: if partial { "partial" } else { "success" },
-                            phase: "completed",
-                            upload_count: report.uploaded_books,
-                            download_count: report.downloaded_books,
-                            omitted_count,
-                            ..attempts::AttemptUpdate::success()
-                        };
-                        management::committing(partial)?;
-                        Ok((conflicts_count, omitted_count, update))
-                    })();
-                    let (conflicts_count, omitted_count, update) = match prepared {
-                        Ok(values) => values,
-                        Err(error) => {
-                            let error = finish_failed_attempt(
+                    let CommittedSync {
+                        status: next_status,
+                        inventory: _,
+                        partial,
+                        conflicts_count,
+                    } = commit_sync_report(&c.personal, &attempt, &account, status, &report, false)
+                        .map_err(|error| {
+                            finish_failed_attempt(
                                 &c.personal,
                                 &attempt,
                                 &account,
                                 &checkpoint_key,
                                 &provider,
-                                "sync",
+                                "database",
                                 trigger,
                                 &started_at,
                                 duration_ms,
                                 error,
-                            );
-                            return Err(error);
-                        }
-                    };
-                    let report = match attempts::finalize_result(
-                        &c.personal,
-                        &attempt,
-                        update,
-                        Ok(report),
-                    ) {
-                        Ok(report) => report,
-                        Err(error) => {
-                            let error = finish_failed_attempt(
-                                &c.personal,
-                                &attempt,
-                                &account,
-                                &checkpoint_key,
-                                &provider,
-                                "sync",
-                                trigger,
-                                &started_at,
-                                duration_ms,
-                                error,
-                            );
-                            return Err(error);
-                        }
-                    };
+                            )
+                        })?;
+                    let omitted_count = report.omissions.books.len();
                     let _ = management::append_history_for_account(
                         &c.personal,
                         &account,
@@ -3621,12 +4324,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                             finished_at: now(),
                             duration_ms,
                             trigger: trigger.into(),
-                            outcome: if omitted_count > 0 || conflicts_count > 0 {
-                                "partial"
-                            } else {
-                                "success"
-                            }
-                            .into(),
+                            outcome: if partial { "partial" } else { "success" }.into(),
                             uploaded_books: report.uploaded_books,
                             downloaded_books: report.downloaded_books,
                             bytes_transferred: report.bytes_transferred,
@@ -3635,6 +4333,7 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                             error_summary: None,
                         },
                     );
+                    Ok(next_status)
                 }
                 Err(error) => {
                     let error = finish_failed_attempt(
@@ -3643,13 +4342,13 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                         &account,
                         &checkpoint_key,
                         &provider,
-                        "sync",
+                        &management::current_phase(),
                         trigger,
                         &started_at,
                         duration_ms,
                         error,
                     );
-                    return Err(error);
+                    Err(error)
                 }
             }
         }
@@ -3662,17 +4361,198 @@ pub fn execute(c: &mut Client, name: &str, a: &V, app: &AppHandle) -> Result<V> 
                 "keep_remote" => journal.resolve_mark(key, true)?,
                 _ => anyhow::bail!("resolution"),
             }
-            return journal_status(p, status);
+            journal_status(p, status)
         }
         _ => anyhow::bail!("operation"),
     }
-    set(&c.personal, "byos", &status)?;
-    journal_status(&c.personal, status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn take_verifier(
+        p: &ps_db::Partition,
+        auth: &DriveAuth,
+        nonce: &str,
+        code: &str,
+        at: i64,
+    ) -> Result<(String, u64, V)> {
+        let state = get(p, PKCE_KEY, V::Null)?;
+        claim_verifier(p, auth, &state, "gdrive", nonce, code, at)
+    }
+
+    fn onedrive_pending(direct: bool, target: &str, created: i64) -> V {
+        let mut record = json!({
+            "provider":"onedrive", "nonce":"expected01234567", "verifier":"fixture",
+            "returnTo":target, "createdAtMs":created, "authMode":"relay"
+        });
+        if direct {
+            record["authMode"] = json!("direct_pkce");
+            record["customClientId"] = json!("11111111-2222-3333-4444-555555555555");
+        }
+        record
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn onedrive_loopback_and_mobile_callbacks_are_bound_to_their_mode() -> Result<()> {
+        let target = "http://127.0.0.1:49152/oauth/onedrive";
+        for direct in [false, true] {
+            let nonce = pending_nonce(&onedrive_pending(direct, target, now_ms()))?;
+            let (key, other) = if direct {
+                ("state", "nonce")
+            } else {
+                ("nonce", "state")
+            };
+            let parse = |query: &str| {
+                callback::parse(
+                    &format!("GET /oauth/onedrive?{query} HTTP/1.1"),
+                    49152,
+                    &nonce,
+                )
+            };
+            let query = format!("{key}=expected01234567");
+            assert!(parse(&format!("{query}&code=a%2Fb%2Bc"))?.1);
+            assert!(!parse(&format!("{query}&error=access_denied"))?.1);
+            assert_eq!(
+                parse(&format!("{query}&code=c&session_state=s")).is_ok(),
+                direct
+            );
+            assert_eq!(
+                parse(&format!(
+                    "{query}&error=denied&error_description=no+consent"
+                ))
+                .is_ok(),
+                direct
+            );
+            for invalid in [
+                format!("{key}=previous01234567&code=c"),
+                format!("{other}=expected01234567&code=c"),
+                format!("{query}&{other}=expected01234567&code=c"),
+                format!("{query}&{query}&code=c"),
+                format!("{query}&code=c&error=denied"),
+                format!("{query}&error=a&error=b"),
+                format!("{query}&code=c&extra=x"),
+                format!("{query}&code=c&error_description=bad"),
+            ] {
+                assert!(parse(&invalid).is_err());
+            }
+            let timeout = callback::failure_url(49152, "onedrive", &nonce, true);
+            assert_eq!(
+                callback_result(&reqwest::Url::parse(&timeout)?)?,
+                (nonce.clone(), false)
+            );
+            assert!(timeout.ends_with("error=onedrive_invalid_state"));
+            let mobile = "com.powlshaw.app://oauth/onedrive";
+            let expected = pending_nonce(&onedrive_pending(direct, mobile, now_ms()))?;
+            for result in ["code=c", "error=access_denied"] {
+                let url = reqwest::Url::parse(&format!("{mobile}?{query}&{result}"))?;
+                assert_eq!(native::mobile_oauth_nonce(&url).as_ref(), Some(&expected));
+            }
+            if direct {
+                assert_eq!(expected, "direct_pkce:mobile:expected01234567");
+                assert_eq!(nonce, "direct_pkce:49152:expected01234567");
+                let wrong = reqwest::Url::parse(
+                    "com.powlshaw.app://oauth/gdrive?state=expected01234567&code=c",
+                )?;
+                assert!(native::mobile_oauth_nonce(&wrong).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn onedrive_restart_claims_only_the_matching_pkce_record_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        let target = "com.powlshaw.app://oauth/onedrive";
+        for direct in [false, true] {
+            let at = now_ms();
+            let record = onedrive_pending(direct, target, at);
+            set(&p, PKCE_KEY, &record)?;
+            let auth = DriveAuth::default();
+            let nonce = pending_nonce(&record)?;
+            let metadata = pending_metadata(&p, &auth, at + 1, |_, restored, _| {
+                assert_eq!(restored, nonce);
+                Ok(())
+            })?;
+            assert_eq!(metadata["provider"], "onedrive");
+            assert_eq!(metadata["nonce"], nonce);
+            assert_eq!(native::pending_oauth_metadata(&p)?.unwrap()["nonce"], nonce);
+            assert!(metadata.get("verifier").is_none());
+            let claim = |provider, received: &str| {
+                claim_verifier(&p, &auth, &record, provider, received, "code", at + 2)
+            };
+            let wrong_mode = pending_nonce(&onedrive_pending(!direct, target, at))?;
+            assert!(claim("gdrive", &nonce).is_err());
+            assert!(claim("onedrive", &wrong_mode).is_err());
+            assert!(claim("onedrive", &nonce.replace("expected", "previous")).is_err());
+            assert_eq!(get(&p, PKCE_KEY, V::Null)?, record);
+            let mut replacement = record.clone();
+            replacement["verifier"] = json!("replacement");
+            set(&p, PKCE_KEY, &replacement)?;
+            assert!(claim("onedrive", &nonce).is_err());
+            assert_eq!(get(&p, PKCE_KEY, V::Null)?, replacement);
+            set(&p, PKCE_KEY, &record)?;
+            let (verifier, generation, _) = claim("onedrive", &nonce)?;
+            assert_eq!(verifier, "fixture");
+            assert!(claim("onedrive", &nonce).is_err());
+            auth.commit(generation, || Ok(()))?;
+            assert!(!auth.accepts_callback(&nonce));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn onedrive_cancel_denial_and_expiry_retire_late_callbacks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        for direct in [false, true] {
+            for expired in [false, true] {
+                let at = now_ms();
+                let target = "com.powlshaw.app://oauth/onedrive";
+                let record = onedrive_pending(direct, target, at);
+                let nonce = pending_nonce(&record)?;
+                let auth = DriveAuth::default();
+                let generation = auth.invalidate(None)?.unwrap();
+                auth.begin(generation, &nonce, at + 300_000)?;
+                set(&p, PKCE_KEY, &record)?;
+                if expired {
+                    assert!(
+                        claim_verifier(
+                            &p,
+                            &auth,
+                            &record,
+                            "onedrive",
+                            &nonce,
+                            "code",
+                            at + 300_000
+                        )
+                        .is_err()
+                    );
+                } else {
+                    let key = if direct { "state" } else { "nonce" };
+                    let url = reqwest::Url::parse(&format!(
+                        "{target}?{key}=expected01234567&error=access_denied"
+                    ))?;
+                    let (received, success) = callback_result(&url)?;
+                    assert!(!success);
+                    auth.before_lock("byos_onedrive_auth_cancel", &json!({"nonce": received}))?;
+                    cancel_auth(&p, &auth, &received)?;
+                }
+                assert!(get(&p, PKCE_KEY, V::Null)?.is_null());
+                assert!(auth.check(generation).is_err());
+                assert!(!auth.accepts_callback(&nonce));
+                assert!(
+                    claim_verifier(&p, &auth, &record, "onedrive", &nonce, "late", at + 1).is_err()
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn drive_authorization_requires_the_same_relay_even_after_refresh() -> Result<()> {
@@ -3784,11 +4664,14 @@ mod tests {
         let nonce = "expected01234567";
         let generation = auth.invalidate(None)?.unwrap();
         auth.begin(generation, nonce, i64::MAX)?;
-        let failure = callback::failure_url(49152, nonce, false);
+        let failure = callback::failure_url(49152, "gdrive", nonce, false);
         let url = reqwest::Url::parse(&failure)?;
         assert_eq!(callback_result(&url)?, (nonce.to_owned(), false));
         assert!(failure.ends_with("error=gdrive_unavailable"));
-        assert!(callback::failure_url(49152, nonce, true).ends_with("error=gdrive_invalid_state"));
+        assert!(
+            callback::failure_url(49152, "gdrive", nonce, true)
+                .ends_with("error=gdrive_invalid_state")
+        );
         auth.cache_callback(generation, &failure)?;
         assert_eq!(auth.take_callback(nonce)?, Some(failure.clone()));
         assert!(auth.take_callback(nonce)?.is_none());
@@ -4596,6 +5479,35 @@ mod tests {
         prepare(&p)?;
         let vault = ps_keystore::MemoryStore::default();
         let status = connected("webdav", "host", &json!({}));
+        let mut options = sync_options(&json!({"autoSyncMode":"smart"}));
+        apply_auth_choices(&mut options, &json!({"autoSyncOnLaunch":false}));
+        assert_eq!(
+            connected("onedrive", "test", &options)["syncPolicy"]["autoSyncMode"],
+            "off"
+        );
+        apply_auth_choices(&mut options, &json!({"autoSyncOnLaunch":true}));
+        assert_eq!(options["autoSyncMode"], "smart");
+        let disabled = connected(
+            "webdav",
+            "host",
+            &json!({"autoSyncMode":"off","syncBookFiles":false}),
+        );
+        let unchanged = configure_options(&disabled, &json!({}))?;
+        assert_eq!(unchanged["autoSyncMode"], "off");
+        assert_eq!(unchanged["syncBookFiles"], false);
+        let launch = connected("s3", "host", &json!({"autoSyncMode":"launch"}));
+        assert_eq!(
+            configure_options(&launch, &json!({"autoSyncOnLaunch":true}))?["autoSyncMode"],
+            "launch"
+        );
+        assert_eq!(
+            configure_options(
+                &disabled,
+                &json!({"autoSyncOnLaunch":false,"autoSyncMode":"smart"})
+            )?["autoSyncOnLaunch"],
+            true
+        );
+        assert!(configure_options(&disabled, &json!({"autoSyncMode":"unknown"})).is_err());
         assert_eq!(empty()["syncBookFiles"], true);
         assert_eq!(sync_options(&json!({}))["syncBookFiles"], true);
         assert_eq!(
@@ -4776,6 +5688,37 @@ mod tests {
         set(&p, "device", &json!(device))?;
         set(&p, ORIGINALS_DESTINATION, &json!("dest"))?;
         Ok((p, id, status))
+    }
+
+    #[test]
+    fn automatic_download_defers_on_metered_network_without_marking_remote_missing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("book.txt");
+        std::fs::write(&source, b"original")?;
+        let (mut p, id, status) = original_fixture(&root.path().join("peer"), &source, "b")?;
+        p.db.execute(
+            "UPDATE local_books SET availability='missing' WHERE id=?",
+            [&id],
+        )?;
+        let cloud = TestCloud::default();
+        let args = json!({"trigger":"auto_debounced","networkType":"cellular"});
+        let report = sync_originals_controlled(
+            &mut p,
+            |_| unreachable!(),
+            &cloud,
+            "b",
+            "dest",
+            OriginalSelection::All(&args),
+            &SyncControl::default(),
+        )?;
+        assert!(report.omissions.books.is_empty());
+        assert_eq!(
+            content_inventory(&p, &status)?["books"][0]["state"],
+            "pending_download"
+        );
+        let manual = sync_originals(&mut p, |_| unreachable!(), &cloud, "b", "dest")?;
+        assert_eq!(manual.books[0]["reason"], "remote_missing");
+        Ok(())
     }
 
     #[test]
@@ -5385,6 +6328,311 @@ mod tests {
         assert_eq!(
             attempts::list_attempts(&p, Some("acct"), 1)?[0]["outcome"],
             "success"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extension_tree_walk_is_complete_and_ignores_unrelated_files() -> Result<()> {
+        struct Tree;
+        impl Cloud for Tree {
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                let base = "vault/extensions/v1/";
+                if prefix == base {
+                    return Ok(vec![
+                        format!("{base}habits/"),
+                        format!("{base}future/"),
+                        format!("{base}notes.json"),
+                    ]);
+                }
+                ensure!(!prefix.contains("future"));
+                if prefix.ends_with("habits/") {
+                    return Ok((0..200).map(|n| format!("{prefix}w{n}/")).collect());
+                }
+                Ok(vec![
+                    format!("{prefix}{:020}-{}.json", 1, "a".repeat(64)),
+                    format!("{prefix}notes.json"),
+                ])
+            }
+            fn get(&self, _: &str) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn put_new(&self, _: &str, _: &[u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn delete(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+        }
+        assert_eq!(
+            extension_listing(&Tree, &SyncControl::default())?.len(),
+            200
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extension_loss_rotates_only_affected_writer_and_checks_cached_digests() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        extensions::ensure_schema(&p.db)?;
+        let cloud = TestCloud::default();
+        let run = || {
+            sync_extensions(
+                &p,
+                &cloud,
+                "dest",
+                "writer",
+                ExtensionPolicy::default(),
+                &SyncControl::default(),
+            )
+        };
+        extensions::habits::save_idle_minutes(&p.db, 5, false)?;
+        run()?;
+        run()?;
+        let base = "vault/extensions/v1/habits/";
+        let old = cloud
+            .0
+            .borrow()
+            .keys()
+            .find(|k| k.starts_with(base))
+            .unwrap()
+            .clone();
+        let bytes = cloud.0.borrow_mut().remove(&old).unwrap();
+        cloud.0.borrow_mut().insert(
+            "vault/extensions/v1/future/w/00000000000000000001-a.json".into(),
+            vec![],
+        );
+        run()?;
+        let new = cloud
+            .0
+            .borrow()
+            .keys()
+            .find(|k| k.starts_with(base))
+            .unwrap()
+            .clone();
+        assert_ne!(old, new);
+        run()?;
+        let peer_root = tempfile::tempdir()?;
+        let peer = ps_db::Partition::open(peer_root.path(), "device")?;
+        prepare(&peer)?;
+        sync_extensions(
+            &peer,
+            &cloud,
+            "dest",
+            "peer",
+            ExtensionPolicy::default(),
+            &SyncControl::default(),
+        )?;
+        assert_eq!(
+            extensions::habits::export_habits(&peer.db)?
+                .unwrap()
+                .idle_pause_minutes,
+            Some(5)
+        );
+        let collision = format!("{}-{}.json", new.split_once('-').unwrap().0, "0".repeat(64));
+        cloud.0.borrow_mut().insert(collision.clone(), bytes);
+        assert!(run().is_err());
+        cloud.0.borrow_mut().remove(&collision);
+        cloud.0.borrow_mut().insert(
+            format!("{base}bad/{:020}-{}.json", 1, "b".repeat(64)),
+            vec![],
+        );
+        assert!(run().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_gap_cannot_hide_behind_cached_receipts_or_advance_the_writer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        let cloud = TestCloud::default();
+        let run = || {
+            sync_extensions(
+                &p,
+                &cloud,
+                "dest",
+                "writer",
+                ExtensionPolicy::default(),
+                &SyncControl::default(),
+            )
+        };
+        for n in [3, 5, 10] {
+            extensions::habits::save_idle_minutes(&p.db, n, false)?;
+            run()?;
+        }
+        run()?;
+        let mut keys = extension_listing(&cloud, &SyncControl::default())?;
+        let middle = keys.remove(
+            keys.iter()
+                .position(|k| extension_key(k) == Some(("habits", "writer", 2)))
+                .unwrap(),
+        );
+        verify_extension_listing(&p, &cloud, "dest", &SyncControl::default(), &mut keys)?;
+        assert!(keys.contains(&middle));
+        let bytes = cloud.0.borrow_mut().remove(&middle).unwrap();
+        let before = cloud.0.borrow().clone();
+        extensions::habits::save_idle_minutes(&p.db, 0, false)?;
+        assert_eq!(run().unwrap_err().to_string(), "journal_gap");
+        assert_eq!(*cloud.0.borrow(), before);
+        cloud.0.borrow_mut().insert(middle, bytes);
+        run()?;
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_generation_loss_without_journal_and_legacy_opt_out() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        Journal::open(&p.db)?;
+        pending_schema(&p)?;
+        set(
+            &p,
+            "byos",
+            &json!({"connected":true,"autoSyncOnLaunch":false}),
+        )?;
+        assert_eq!(SyncPolicy::load(&p)?.auto_sync_mode, "off");
+        let status = update_policy(
+            &p,
+            empty(),
+            &json!({"autoSyncMode":"launch","autoSyncOnLaunch":false}),
+        )?;
+        assert_eq!(status["autoSyncOnLaunch"], true);
+        assert_eq!(
+            update_policy(&p, status, &json!({"autoSyncOnLaunch":false}))?["syncPolicy"]["autoSyncMode"],
+            "off"
+        );
+        let stream = stream_id("device", "dest");
+        let cloud = TestCloud::default();
+        set(&p, "uploaded:dest:device:legacy", &json!(true))?;
+        set(&p, "uploaded:other:device:legacy", &json!(true))?;
+        install_generation_marker(&p, &cloud, "dest", &stream, "device")?;
+        assert!(get(&p, "uploaded:dest:device:legacy", V::Null)?.is_null());
+        assert_eq!(get(&p, "uploaded:other:device:legacy", V::Null)?, true);
+        assert_eq!(drive_generation(&p, &cloud, "dest", &stream)?.0, stream);
+        cloud.0.borrow_mut().clear();
+        install_generation_marker(&p, &cloud, "dest", &stream, "device")?;
+        assert!(cloud.0.borrow().is_empty());
+        let next = drive_generation(&p, &cloud, "dest", &stream)?.0;
+        assert_ne!(next, stream);
+        assert_eq!(drive_generation(&p, &cloud, "dest", &next)?.0, next);
+        Ok(())
+    }
+
+    #[test]
+    fn overview_combines_scoped_operations_and_commits_the_final_attempt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        Journal::open(&p.db)?;
+        let status = json!({"connected":true});
+        set(&p, "byos", &status)?;
+        let attempt = management::begin_attempt(&p, "account", "webdav", "book")?;
+        assert_eq!(journal_status(&p, status.clone())?["pendingKnown"], false);
+        management::bind_attempt_root(&p, &attempt, "account", "root")?;
+        extensions::ensure_schema(&p.db)?;
+        extensions::habits::save_idle_minutes(&p.db, 5, false)?;
+        extensions::journal::capture_snapshot(&p.db, "root", "writer", ExtensionPolicy::default())?;
+        let pending = json!(deletions::Deletion::PeerPending);
+        for dest in ["root", "elsewhere"] {
+            set(
+                &p,
+                &format!("byos_delete:{dest}:{}", "a".repeat(64)),
+                &pending,
+            )?;
+        }
+        let before = journal_status(&p, status.clone())?;
+        assert_eq!(before["pendingDeletions"], 1);
+        let count = before["pendingExtensionOps"].as_u64().unwrap();
+        assert!(count > 0);
+        assert_eq!(
+            before["pendingOps"],
+            before["pendingMainOps"].as_u64().unwrap() + count + 1
+        );
+        let disabled = ExtensionPolicy {
+            reading_habits: false,
+            ..Default::default()
+        };
+        set(&p, "byos_extension_policy_v1", &json!(disabled))?;
+        let mut report = SyncOriginalsReport::default();
+        report
+            .omissions
+            .books
+            .push(json!({"bookId":"one","reason":"remote_missing"}));
+        let committed = commit_sync_report(&p, &attempt, "account", status, &report, true)?;
+        assert!(committed.partial);
+        assert_eq!(committed.status["pendingExtensionOps"], count - 1);
+        assert_eq!(committed.status["latestAttempt"]["outcome"], "partial");
+        assert_eq!(committed.status["latestAttempt"]["omittedCount"], 1);
+        let second = management::begin_attempt(&p, "account", "webdav", "manual")?;
+        p.db.execute_batch("CREATE TEMP TRIGGER fail_finish BEFORE UPDATE ON byos_sync_attempts BEGIN SELECT RAISE(ABORT,'failed write'); END;")?;
+        assert!(
+            commit_sync_report(
+                &p,
+                &second,
+                "account",
+                json!({"connected":true,"lastSyncAt":"rolled-back"}),
+                &report,
+                false
+            )
+            .is_err()
+        );
+        assert!(get(&p, "byos", V::Null)?["lastSyncAt"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn repair_republishes_deletions_without_reversing_explicit_restores() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = ps_db::Partition::open(root.path(), "device")?;
+        prepare(&p)?;
+        Journal::open(&p.db)?;
+        pending_schema(&p)?;
+        let cloud = TestCloud::default();
+        let stream = stream_id("device", "dest");
+        set(&p, &state_key("dest", "generationMarker"), &json!(stream))?;
+        let hash = "a".repeat(64);
+        let restored = "b".repeat(64);
+        let reserved = "c".repeat(64);
+        set(
+            &p,
+            &format!("byos_delete:dest:{reserved}"),
+            &json!(deletions::Deletion::Pending {
+                identity: format!("sha256:{reserved}:1"),
+                token: "2".repeat(32),
+                published: true
+            }),
+        )?;
+        let token = "1".repeat(32);
+        for h in [&hash, &restored] {
+            set(
+                &p,
+                &format!("byos_delete:dest:{h}"),
+                &json!(deletions::Deletion::Deleted(vec![token.clone()])),
+            )?;
+        }
+        cloud.put_new(
+            &format!("vault/books/{restored}/complete"),
+            format!("sha256:{restored}:1").as_bytes(),
+        )?;
+        drive_generation(&p, &cloud, "dest", &stream)?;
+        let control = SyncControl::default();
+        control
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(deletions::restore_after_wipe(&p, &cloud, "dest", &control).is_err());
+        deletions::restore_after_wipe(&p, &cloud, "dest", &SyncControl::default())?;
+        let seen = ps_sync_byos::originals::book_deletions(&cloud)?;
+        assert_eq!(seen[&hash].markers, [token]);
+        assert_eq!(seen[&reserved].markers, ["2".repeat(32)]);
+        assert!(seen[&reserved].pending.is_empty());
+        assert!(!seen.contains_key(&restored));
+        assert_eq!(
+            get(&p, &state_key("dest", "restoreDeletions"), V::Null)?,
+            false
         );
         Ok(())
     }

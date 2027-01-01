@@ -552,14 +552,9 @@ pub fn outgoing(
 }
 
 fn allowed(op: &ExtensionOperation, policy: ExtensionPolicy) -> bool {
-    use ExtensionEntityKind::*;
-    op.entity_kind.enabled(policy)
-        && (op.payload["asset"].is_null()
-            || match op.entity_kind {
-                DictionaryCatalog => policy.dictionary_files,
-                FontFace => policy.font_files,
-                _ => true,
-            })
+    // Binary dictionary/font files are not synced yet. Never publish an asset
+    // reference whose bytes cannot be fetched by another device.
+    op.entity_kind.enabled(policy) && op.payload["asset"].is_null()
 }
 
 fn excluded_op(op: &ExtensionOperation, excluded: &HashSet<String>) -> bool {
@@ -711,7 +706,6 @@ pub fn reset_delivery(db: &Connection, destination: &str) -> Result<()> {
             "ext_uploads",
             "ext_upload_receipts",
             "ext_outbox",
-            "ext_legacy_receipts",
         ] {
             db.execute(
                 &format!("DELETE FROM {table} WHERE destination=?1"),
@@ -724,6 +718,110 @@ pub fn reset_delivery(db: &Connection, destination: &str) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// Reset delivery only for one known stream while keeping incoming receipts and
+/// other streams untouched. Local snapshots are re-enqueued on the next capture.
+pub fn reset_stream_delivery(
+    db: &Connection,
+    destination: &str,
+    stream: ExtensionStream,
+) -> Result<()> {
+    ensure!(
+        !destination.is_empty() && destination.len() <= 256,
+        "invalid extension stream scope"
+    );
+    ensure_schema(db)?;
+    let namespace = stream.namespace();
+    let kinds: Vec<String> = match stream {
+        ExtensionStream::Translation => vec![
+            ExtensionEntityKind::TranslationProfile,
+            ExtensionEntityKind::TranslationSelection,
+            ExtensionEntityKind::TranslationBook,
+        ],
+        ExtensionStream::Dictionaries => vec![ExtensionEntityKind::DictionaryCatalog],
+        ExtensionStream::Fonts => vec![
+            ExtensionEntityKind::FontFace,
+            ExtensionEntityKind::FontPreference,
+            ExtensionEntityKind::FontFavorites,
+            ExtensionEntityKind::FontRecents,
+            ExtensionEntityKind::FontFamilyRules,
+        ],
+        ExtensionStream::Habits => vec![ExtensionEntityKind::ReadingHabits],
+    }
+    .into_iter()
+    .map(|kind| serde_json::to_string(&kind))
+    .collect::<std::result::Result<Vec<_>, _>>()?;
+    atomic(db, || {
+        for table in [
+            "ext_sent",
+            "ext_uploads",
+            "ext_upload_receipts",
+            "ext_outbox",
+        ] {
+            db.execute(
+                &format!("DELETE FROM {table} WHERE destination=?1 AND stream=?2"),
+                params![destination, namespace],
+            )?;
+        }
+        for kind in &kinds {
+            db.execute(
+                "DELETE FROM ext_confirmed_heads WHERE destination=?1 AND entity_kind=?2",
+                params![destination, kind],
+            )?;
+        }
+        db.execute(
+            "DELETE FROM ext_stream_checkpoint
+             WHERE destination=?1 AND stream=?2 AND direction='outgoing'",
+            params![destination, namespace],
+        )?;
+        Ok(())
+    })
+}
+
+/// Count unsent extension operations eligible under the active policy without
+/// initializing schema on read-only management paths.
+pub fn pending_count(db: &Connection, destination: &str, policy: ExtensionPolicy) -> Result<usize> {
+    if !db.table_exists(None, "ext_outbox")? || !db.table_exists(None, "ext_ops")? {
+        return Ok(0);
+    }
+    let excluded = super::excluded_books(db)?;
+    let mut stmt = db.prepare(
+        "SELECT o.operation_json FROM ext_outbox b JOIN ext_ops o
+         ON b.stream=o.stream AND b.operation_id=o.operation_id
+         WHERE b.destination=?1",
+    )?;
+    let rows = stmt.query_map([destination], |r| r.get::<_, String>(0))?;
+    let mut count = 0;
+    for row in rows {
+        let json = row?;
+        let op: ExtensionOperation = super::decode(&json)?;
+        if allowed(&op, policy) && !excluded_op(&op, &excluded) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Last acknowledged outgoing segment for one writer/stream, if any.
+pub fn outgoing_checkpoint_head(
+    db: &Connection,
+    destination: &str,
+    stream: ExtensionStream,
+    writer: &str,
+) -> Result<Option<(u64, String)>> {
+    if !db.table_exists(None, "ext_stream_checkpoint")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT sequence,digest FROM ext_stream_checkpoint
+             WHERE destination=?1 AND stream=?2 AND writer=?3
+               AND direction='outgoing' AND sequence>0",
+            params![destination, stream.namespace(), writer],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?)
 }
 
 /// Call only after the destination confirms this exact immutable object.
@@ -899,15 +997,24 @@ pub fn capture_snapshot(
     writer: &str,
     policy: ExtensionPolicy,
 ) -> Result<usize> {
-    scope(destination, writer)?;
+    capture_with_writers(db, destination, |_| writer, policy)
+}
+
+/// Each stream can rotate independently after a confirmed remote loss.
+pub fn capture_with_writers<'a>(
+    db: &Connection,
+    destination: &str,
+    writer: impl Fn(ExtensionStream) -> &'a str,
+    policy: ExtensionPolicy,
+) -> Result<usize> {
     ensure_schema(db)?;
     atomic(db, || capture(db, destination, writer, policy))
 }
 
-fn capture(
+fn capture<'a>(
     db: &Connection,
     destination: &str,
-    writer: &str,
+    writer: impl Fn(ExtensionStream) -> &'a str,
     policy: ExtensionPolicy,
 ) -> Result<usize> {
     use ExtensionEntityKind::*;
@@ -1011,6 +1118,8 @@ fn capture(
 
     let mut enqueued = 0;
     for (kind, entity_id, payload) in items {
+        let writer = writer(kind.stream());
+        scope(destination, writer)?;
         let kind_key = serde_json::to_string(&kind)?;
         let prior = previous.get(&(kind_key.clone(), entity_id.clone()));
         let mut op = ExtensionOperation {

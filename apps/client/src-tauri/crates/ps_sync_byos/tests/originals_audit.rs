@@ -3,10 +3,11 @@ use ps_sync_byos::{
     Cloud, CloudBackend, CloudObjectMissing, GoogleDriveRemote, MAX_SEGMENT, Remote, SyncCancelled,
     SyncControl, SyncPhase, SyncProgressUpdate,
     originals::{
-        ChunkTransferParams, DEFAULT_CHUNK_CONCURRENCY, audit_cloud_storage, begin_restore,
-        book_deletions, download_chunks_resumable, finish_delete, finish_delete_controlled,
-        prune_cloud_orphans, reserve_delete, restore_original, upload_allowed,
-        upload_chunks_resumable,
+        ChunkTransferParams, DEFAULT_CHUNK_CONCURRENCY, PruneOptions, ReservedDelete,
+        audit_cloud_storage, begin_restore, book_deletions, cloud_original_bytes,
+        download_chunks_resumable, download_versioned, finish_delete, finish_delete_controlled,
+        finish_deletes_controlled, prune_cloud_orphans, reserve_delete, restore_original,
+        upload_allowed, upload_chunks_resumable, upload_versioned, verify_cloud_original,
     },
 };
 use sha2::{Digest, Sha256};
@@ -26,6 +27,8 @@ struct Memory {
     gets: AtomicUsize,
     depth_one: bool,
     fail_first: Option<io::ErrorKind>,
+    throttle_on: Option<&'static str>,
+    lost_ack: Option<String>,
     cancel_put: bool,
     protect_after_listing: Option<String>,
     protect_after_delete: Option<String>,
@@ -40,6 +43,18 @@ struct Memory {
 }
 
 impl Memory {
+    fn check_throttle(&self, method: &str) -> Result<()> {
+        if self.throttle_on == Some(method) {
+            return Err(ps_sync_byos::drive::DriveHttpError {
+                code: "rate_limited",
+                status: 429,
+                retry_after: Some(30),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     fn list_count(&self, prefix: &str) -> usize {
         self.lists
             .lock()
@@ -122,6 +137,7 @@ impl Cloud for Memory {
 
     fn put_new(&self, key: &str, body: &[u8]) -> Result<()> {
         let attempt = self.puts.fetch_add(1, Ordering::Relaxed);
+        self.check_throttle("PUT")?;
         if self.cancel_put {
             return Err(SyncCancelled.into());
         }
@@ -135,11 +151,15 @@ impl Cloud for Memory {
             .entry(key.to_owned())
             .or_insert_with(|| body.to_vec());
         ensure!(prior == body, "immutable conflict");
+        if self.lost_ack.as_deref() == Some(key) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
         Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         self.gets.fetch_add(1, Ordering::Relaxed);
+        self.check_throttle("GET")?;
         ensure!(!self.fail_lookup, "lookup unavailable");
         let bytes = self.objects.lock().expect("objects").get(key).cloned();
         // Resolve all reads in the batch before a missing key can cancel peers.
@@ -340,6 +360,32 @@ fn callbacks_can_cancel_both_directions_between_chunks() -> Result<()> {
     assert_progress(&log, SyncPhase::OriginalsDownload, data.len());
     assert!(fs::read(&path)? == data);
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn chunk_upload_preserves_cooldowns_from_writes_and_confirmation_reads() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("original");
+    fs::write(&path, b"x")?;
+    let digest = hash(b"x");
+    let control = SyncControl::default();
+    let params = ChunkTransferParams::new(&digest, 1, &control, "b", "Book");
+    for (method, expected_reads) in [("PUT", 0), ("GET", 1)] {
+        let remote = Memory {
+            throttle_on: Some(method),
+            fail_first: Some(io::ErrorKind::TimedOut),
+            ..Memory::default()
+        };
+        let error = upload_chunks_resumable(&remote, &path, &HashSet::new(), &params)
+            .expect_err("server cooldown");
+        assert_eq!(remote.puts.load(Ordering::Relaxed), 1);
+        assert_eq!(remote.gets.load(Ordering::Relaxed), expected_reads);
+        assert_eq!(
+            ps_sync_byos::ByosFailure::retry_after_seconds(&error),
+            Some(30)
+        );
+    }
     Ok(())
 }
 
@@ -1159,7 +1205,6 @@ fn original_deletion_and_restore_protocol_is_unchanged() -> Result<()> {
 
 #[test]
 fn versioned_resume_reuses_previous_job_and_reads_legacy() -> Result<()> {
-    use ps_sync_byos::originals::{download_versioned, upload_versioned};
     let data = vec![37; (2 << 20) + 17];
     let digest = hash(&data);
     let dir = tempfile::tempdir()?;
@@ -1201,5 +1246,404 @@ fn versioned_resume_reuses_previous_job_and_reads_legacy() -> Result<()> {
     }
     download_versioned(&old, &dest, &params)?;
     assert_eq!(fs::read(&dest)?, data);
+    Ok(())
+}
+
+#[test]
+fn corrupted_resume_repairs_only_bad_chunks_and_restores_on_a_fresh_device() -> Result<()> {
+    let data = vec![23; (2 << 20) + 17];
+    let h = hash(&data);
+    let prefix = format!("vault/books/{h}/");
+    let marker = format!("{prefix}complete");
+    let identity = format!("sha256:{h}:{}", data.len());
+    let remote = Memory::default();
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    fs::write(&source, &data)?;
+    let control = SyncControl::default();
+    let params = ChunkTransferParams::new(&h, data.len(), &control, "id", "Book");
+    let upload = || {
+        let keys = remote.list(&prefix)?.into_iter().collect();
+        upload_versioned(&remote, &source, &keys, &params)
+    };
+    upload()?;
+    // Successful fresh PUTs don't incur a second download.
+    assert_eq!(remote.gets.load(Ordering::Relaxed), 0);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&remote.get(&format!("{prefix}manifest.json"))?)?;
+    let chunk = manifest["chunkSize"].as_u64().unwrap() as usize;
+    let hashes: Vec<_> = data.chunks(chunk).map(hash).collect();
+    assert_eq!(manifest["chunkSha256"], serde_json::json!(hashes));
+    remote.seed(&marker, identity.as_bytes());
+    for damaged in [vec![24; chunk], vec![23; chunk - 1]] {
+        remote.seed(&format!("{prefix}0"), &damaged);
+        assert!(verify_cloud_original(&remote, &params).is_err());
+        let fresh = tempfile::tempdir()?;
+        let dest = fresh.path().join("new-device");
+        assert!(download_versioned(&remote, &dest, &params).is_err());
+        assert!(!dest.exists() && !fresh.path().join("original.part").exists());
+        let before = remote.puts.load(Ordering::Relaxed);
+        upload()?;
+        assert_eq!(remote.puts.load(Ordering::Relaxed), before + 1);
+        assert!(!remote.has(&marker));
+        remote.put_new(&marker, identity.as_bytes())?;
+        verify_cloud_original(&remote, &params)?;
+        download_versioned(&remote, &dest, &params)?;
+        assert!(fs::read(dest)? == data);
+    }
+    let (cancel, _) = monitor(true);
+    assert!(
+        verify_cloud_original(
+            &remote,
+            &ChunkTransferParams {
+                control: &cancel,
+                ..params
+            }
+        )
+        .unwrap_err()
+        .is::<SyncCancelled>()
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_alone_and_legacy_manifests_require_real_chunk_verification() -> Result<()> {
+    let data = b"original";
+    let h = hash(data);
+    let prefix = format!("vault/books/{h}/");
+    let marker = format!("{prefix}complete");
+    let identity = format!("sha256:{h}:{}", data.len());
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("original");
+    fs::write(&source, data)?;
+    let control = SyncControl::default();
+    let params = ChunkTransferParams::new(&h, data.len(), &control, "id", "Book");
+    for versioned in [false, true] {
+        let remote = Memory::default();
+        remote.seed(&marker, identity.as_bytes());
+        if versioned {
+            let manifest =
+                serde_json::json!({"version":2,"hash":h,"size":data.len(),"chunkSize":524288});
+            remote.seed(
+                &format!("{prefix}manifest.json"),
+                &serde_json::to_vec(&manifest)?,
+            );
+            remote.seed(&format!("{prefix}0"), b"damaged!");
+        }
+        assert!(verify_cloud_original(&remote, &params).is_err());
+        let keys = remote.list(&prefix)?.into_iter().collect();
+        upload_versioned(&remote, &source, &keys, &params)?;
+        assert!(!remote.has(&marker));
+        remote.put_new(&marker, identity.as_bytes())?;
+        verify_cloud_original(&remote, &params)?;
+        let fresh = tempfile::tempdir()?;
+        let dest = fresh.path().join("restored");
+        download_versioned(&remote, &dest, &params)?;
+        assert_eq!(fs::read(dest)?, data);
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_manifests_and_changed_sources_fail_before_publication() -> Result<()> {
+    let h = hash(b"x");
+    let prefix = format!("vault/books/{h}/");
+    let remote = Memory::default();
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    fs::write(&source, b"x")?;
+    let control = SyncControl::default();
+    let params = ChunkTransferParams::new(&h, 1, &control, "id", "Book");
+    for bytes in [
+        b"{".to_vec(),
+        serde_json::to_vec(
+            &serde_json::json!({"version":2,"hash":h,"size":1,"chunkSize":524288,"chunkSha256":[]}),
+        )?,
+        serde_json::to_vec(
+            &serde_json::json!({"version":2,"hash":h,"size":1,"chunkSize":524288,"chunkSha256":[hash(b"y")]}),
+        )?,
+    ] {
+        remote.seed(&format!("{prefix}manifest.json"), &bytes);
+        remote.seed(&format!("{prefix}0"), b"x");
+        let keys = remote.list(&prefix)?.into_iter().collect();
+        assert!(upload_versioned(&remote, &source, &keys, &params).is_err());
+        assert!(download_versioned(&remote, &dir.path().join("dest"), &params).is_err());
+        assert!(!remote.has(&format!("{prefix}complete")));
+    }
+    fs::write(&source, b"y")?;
+    assert!(upload_versioned(&remote, &source, &HashSet::new(), &params).is_err());
+    assert_eq!(remote.puts.load(Ordering::Relaxed), 0);
+    assert!(remote.deletes.lock().unwrap().is_empty());
+    // A user can still explicitly remove the damaged copy and re-upload.
+    remote.seed(&format!("{prefix}manifest.json"), b"{");
+    let token = "c".repeat(32);
+    reserve_delete(&remote, &h, &token)?;
+    let markers = finish_delete_controlled(&remote, &h, 1, &token, &control)?;
+    assert!(remote.list(&prefix)?.is_empty());
+    begin_restore(&remote, &h, &markers)?;
+    fs::write(&source, b"x")?;
+    upload_versioned(&remote, &source, &HashSet::new(), &params)?;
+    remote.put_new(
+        &format!("{prefix}complete"),
+        format!("sha256:{h}:1").as_bytes(),
+    )?;
+    restore_original(&remote, &h, &markers)?;
+    verify_cloud_original(&remote, &params)?;
+    Ok(())
+}
+
+#[test]
+fn lost_ack_is_resolved_by_readback_without_repeating_put() -> Result<()> {
+    let h = hash(b"x");
+    let prefix = format!("vault/books/{h}/");
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    fs::write(&source, b"x")?;
+    let control = SyncControl::default();
+    let params = ChunkTransferParams::new(&h, 1, &control, "id", "Book");
+    for name in ["manifest.json", "0"] {
+        let remote = Memory {
+            lost_ack: Some(format!("{prefix}{name}")),
+            ..Memory::default()
+        };
+        upload_versioned(&remote, &source, &HashSet::new(), &params)?;
+        assert_eq!(remote.puts.load(Ordering::Relaxed), 2);
+        assert_eq!(remote.gets.load(Ordering::Relaxed), 1);
+        remote.put_new(
+            &format!("{prefix}complete"),
+            format!("sha256:{h}:1").as_bytes(),
+        )?;
+        verify_cloud_original(&remote, &params)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn flat_versioned_audits_use_three_lists_and_zero_gets_at_scale() -> Result<()> {
+    for count in [100_usize, 1000] {
+        let remote = Memory::default();
+        for index in 0..count {
+            let h = hash(&index.to_le_bytes());
+            let prefix = format!("vault/books/{h}/");
+            let manifest =
+                serde_json::json!({"version":2,"hash":h,"size":524291,"chunkSize":524288});
+            remote.seed(
+                &format!("{prefix}manifest.json"),
+                &serde_json::to_vec(&manifest)?,
+            );
+            for name in ["0", "1", "complete"] {
+                remote.seed(&format!("{prefix}{name}"), b"x");
+            }
+        }
+        let control = SyncControl::default();
+        let audit = audit_cloud_storage(&remote, &HashSet::new(), &control)?;
+        assert_eq!(
+            (audit.book_count, audit.total_book_chunks),
+            (count, 2 * count)
+        );
+        assert_eq!(audit.estimated_book_bytes, count as u64 * 2 * (2 << 20));
+        assert_eq!(remote.lists.lock().unwrap().values().sum::<usize>(), 3);
+        assert_eq!(remote.gets.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            cloud_original_bytes(&remote, &audit.books[0].hash, &control)?,
+            524291
+        );
+        assert_eq!(remote.gets.load(Ordering::Relaxed), 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let control = SyncControl {
+            cancel: cancel.clone(),
+            progress: Some(Arc::new(move |update| {
+                if update.completed_items == 7 {
+                    cancel.store(true, Ordering::Release);
+                }
+            })),
+        };
+        assert!(
+            audit_cloud_storage(&remote, &HashSet::new(), &control)
+                .unwrap_err()
+                .is::<SyncCancelled>()
+        );
+        assert_eq!(remote.list_count("vault/book-deletions/"), 1);
+        assert_eq!(remote.gets.load(Ordering::Relaxed), 1);
+        assert!(
+            cloud_original_bytes(&remote, &audit.books[0].hash, &control)
+                .unwrap_err()
+                .is::<SyncCancelled>()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn book_pools_overlap_without_multiplying_chunk_workers() -> Result<()> {
+    let hashes: Vec<_> = (0..9).map(|i| hash(&[i])).collect();
+    let token = "b".repeat(32);
+    let control = SyncControl::default();
+    for requested in [1, 2, 3, 12] {
+        let expected = requested.min(
+            if ps_sync_byos::default_network_config().weak_network_mode {
+                2
+            } else {
+                4
+            },
+        );
+        for prune in [false, true] {
+            let remote = Memory {
+                wait_for_chunks: expected,
+                ..Memory::default()
+            };
+            for h in &hashes {
+                remote.seed(&format!("vault/books/{h}/0"), b"x");
+                if !prune {
+                    reserve_delete(&remote, h, &token)?;
+                }
+            }
+            if prune {
+                let report = prune_cloud_orphans(
+                    &remote,
+                    &HashSet::new(),
+                    PruneOptions {
+                        control: control.clone(),
+                        concurrency: requested,
+                    },
+                )?;
+                assert_eq!(report.removed_chunks, hashes.len());
+            } else {
+                let mut requests: Vec<_> = hashes
+                    .iter()
+                    .map(|hash| ReservedDelete {
+                        hash,
+                        size: 1,
+                        token: &token,
+                    })
+                    .collect();
+                requests.push(ReservedDelete {
+                    hash: &hashes[0],
+                    size: 1,
+                    token: &token,
+                });
+                let results = finish_deletes_controlled(&remote, &requests, requested, &control)?;
+                assert_eq!(results.len(), requests.len());
+                for result in results {
+                    assert_eq!(result?, std::slice::from_ref(&token));
+                }
+                let first = format!("vault/books/{}/0", hashes[0]);
+                assert_eq!(
+                    remote
+                        .deletes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|key| **key == first)
+                        .count(),
+                    1
+                );
+            }
+            assert_eq!(remote.workers.lock().unwrap().len(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_deletes_keep_order_and_preserve_pending_on_failure_and_cancel() -> Result<()> {
+    let hashes: Vec<_> = (0..12).map(|i| hash(&[i])).collect();
+    let tokens: Vec<_> = (0..12).map(|i| format!("{i:032x}")).collect();
+    let requests: Vec<_> = hashes
+        .iter()
+        .zip(&tokens)
+        .map(|(hash, token)| ReservedDelete {
+            hash,
+            size: 1,
+            token,
+        })
+        .collect();
+    let remote = Memory {
+        fail_delete: Some(format!("vault/books/{}/0", hashes[2])),
+        ..Memory::default()
+    };
+    for req in &requests {
+        reserve_delete(&remote, req.hash, req.token)?;
+        remote.seed(&format!("vault/books/{}/0", req.hash), b"x");
+    }
+    let results = finish_deletes_controlled(&remote, &requests, 3, &SyncControl::default())?;
+    assert_eq!(results.len(), requests.len());
+    for (i, result) in results.into_iter().enumerate() {
+        if i == 2 {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result?, std::slice::from_ref(&tokens[i]));
+        }
+    }
+    assert_eq!(
+        book_deletions(&remote)?[&hashes[2]].pending,
+        [tokens[2].clone()]
+    );
+    for prune in [false, true] {
+        let remote = Memory::default();
+        for req in &requests {
+            remote.seed(&format!("vault/books/{}/0", req.hash), b"x");
+            if !prune {
+                reserve_delete(&remote, req.hash, req.token)?;
+            }
+        }
+        let control = cancel_on_first_delete();
+        if prune {
+            let err = prune_cloud_orphans(
+                &remote,
+                &HashSet::new(),
+                PruneOptions {
+                    control,
+                    concurrency: 2,
+                },
+            )
+            .unwrap_err();
+            assert!(err.is::<SyncCancelled>());
+        } else {
+            let results = finish_deletes_controlled(&remote, &requests, 2, &control)?;
+            assert_eq!(results.len(), requests.len());
+            assert!(
+                results
+                    .into_iter()
+                    .all(|r| r.unwrap_err().is::<SyncCancelled>())
+            );
+            assert!(
+                book_deletions(&remote)?
+                    .values()
+                    .all(|state| state.pending.len() == 1)
+            );
+        }
+        let deleted = remote
+            .deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|key| key.ends_with("/0"))
+            .count();
+        assert!((1..=2).contains(&deleted));
+    }
+    Ok(())
+}
+
+#[test]
+fn prune_aggregates_bad_manifests_but_finishes_independent_books() -> Result<()> {
+    let remote = Memory::default();
+    let mut bad = [hash(b"b"), hash(b"a")];
+    bad.sort();
+    for h in &bad {
+        remote.seed(&format!("vault/books/{h}/manifest.json"), b"{");
+        remote.seed(&format!("vault/books/{h}/0"), b"x");
+    }
+    let good = format!("vault/books/{}/0", hash(b"good"));
+    remote.seed(&good, b"x");
+    let err = prune_cloud_orphans(&remote, &HashSet::new(), &SyncControl::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.find(&bad[0]).unwrap() < err.find(&bad[1]).unwrap());
+    assert!(!remote.has(&good));
+    assert!(
+        bad.iter()
+            .all(|h| remote.has(&format!("vault/books/{h}/0")))
+    );
     Ok(())
 }

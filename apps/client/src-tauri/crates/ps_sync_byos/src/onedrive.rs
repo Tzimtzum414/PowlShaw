@@ -13,7 +13,7 @@ use reqwest::{
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    sync::{Mutex, RwLock},
+    sync::{Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
@@ -21,8 +21,25 @@ const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const ROOT: &str = "https://graph.microsoft.com/v1.0/me/drive/special/approot";
 const LISTING_CACHE_TTL: Duration = Duration::from_secs(12);
 type Refresh = Box<dyn Fn() -> Result<String> + Send + Sync>;
+
+struct AppFolder {
+    id: String,
+    url: String,
+}
+
+impl AppFolder {
+    fn object(&self, name: &str) -> String {
+        format!("{}:/{name}", self.url)
+    }
+
+    fn is_listing(&self, url: &str) -> bool {
+        url.split('?').next() == Some(&format!("{}/children", self.url))
+    }
+}
+
 pub struct OneDriveRemote {
     client: CloudClient,
+    folder: OnceLock<AppFolder>,
     token: RwLock<String>,
     refresh: Option<Refresh>,
     writes: [Mutex<()>; 16],
@@ -227,7 +244,11 @@ fn reconcile_upload(
     lookup: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<()> {
     let Err(error) = result else { return Ok(()) };
-    if error.is::<SyncCancelled>() {
+    // A server cooldown also forbids the reconciliation GET. Leave it to
+    // the scheduler instead of issuing another request against the same quota.
+    if error.is::<SyncCancelled>()
+        || crate::ByosFailure::retry_after_seconds(&error).is_some_and(|s| s > 0)
+    {
         return Err(error);
     }
     if let Some(control) = current_active_control() {
@@ -236,7 +257,11 @@ fn reconcile_upload(
     match lookup() {
         Ok(existing) if existing == body => Ok(()),
         Ok(_) => anyhow::bail!("cloud conflict"),
-        Err(e) if e.is::<SyncCancelled>() => Err(e),
+        Err(e)
+            if e.is::<SyncCancelled>() || crate::ByosFailure::retry_after_seconds(&e).is_some() =>
+        {
+            Err(e)
+        }
         Err(_) => Err(error),
     }
 }
@@ -260,6 +285,7 @@ impl OneDriveRemote {
         let client = CloudClient::new(config.borrow())?;
         Ok(Self {
             client,
+            folder: OnceLock::new(),
             token: RwLock::new(token),
             refresh,
             writes: std::array::from_fn(|_| Mutex::new(())),
@@ -275,7 +301,11 @@ impl OneDriveRemote {
     }
 
     fn fetch_all_keys(&self) -> Result<Vec<String>> {
-        let mut next = Some(format!("{ROOT}/children?$select=name,file&$top=1000"));
+        let folder = self.folder()?;
+        let mut next = Some(format!(
+            "{}/children?$select=name,file&$top=1000",
+            folder.url
+        ));
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
         while let Some(url) = next.take() {
@@ -283,9 +313,7 @@ impl OneDriveRemote {
                 control.check_cancelled()?;
             }
             ensure!(
-                url.starts_with("https://graph.microsoft.com/v1.0/")
-                    && seen.len() < 256
-                    && seen.insert(url.clone()),
+                folder.is_listing(&url) && seen.len() < 256 && seen.insert(url.clone()),
                 "invalid Graph pagination"
             );
             let page = parse(self.send(self.client.get(url), true)?)?;
@@ -336,13 +364,35 @@ impl OneDriveRemote {
         self.client.send(req.bearer_auth(fresh), repeatable)
     }
     pub fn root(&self) -> Result<String> {
-        let item = parse(self.send(self.client.get(ROOT), true)?)?;
-        Ok(item["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("missing app folder")?
-            .to_owned())
+        Ok(self.folder()?.id.clone())
     }
+
+    // special/approot can be reassigned. Resolve it only for discovery, then
+    // address all objects and listing pages by the checkpoint's driveItem ID.
+    fn folder(&self) -> Result<&AppFolder> {
+        if let Some(folder) = self.folder.get() {
+            return Ok(folder);
+        }
+        let item = parse(self.send(self.client.get(ROOT), true)?)?;
+        self.bind_folder(item["id"].as_str().context("missing app folder")?)
+    }
+
+    fn bind_folder(&self, id: &str) -> Result<&AppFolder> {
+        ensure!(
+            !matches!(id, "" | "." | "..")
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!-_.".contains(&b)),
+            "missing app folder"
+        );
+        let folder = self.folder.get_or_init(|| AppFolder {
+            id: id.to_owned(),
+            url: format!("{GRAPH}/me/drive/items/{id}"),
+        });
+        ensure!(folder.id == id, "root_missing");
+        Ok(folder)
+    }
+
     pub fn profile(&self) -> Result<Value> {
         parse(self.send(
             self.client.get(format!(
@@ -432,7 +482,7 @@ impl OneDriveRemote {
 }
 impl OneDrive for OneDriveRemote {
     fn app_folder(&self) -> &str {
-        ROOT
+        self.folder.get().map_or(ROOT, |folder| &folder.url)
     }
 }
 impl Cloud for OneDriveRemote {
@@ -482,9 +532,10 @@ impl Cloud for OneDriveRemote {
     }
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         let name = object_name(key)?;
+        let path = self.folder()?.object(&name);
         let mut res = self.send(
             self.client
-                .get(format!("{ROOT}:/{name}:/content"))
+                .get(format!("{path}:/content"))
                 .timeout(self.client.config().chunk_timeout()),
             true,
         )?;
@@ -516,7 +567,7 @@ impl Cloud for OneDriveRemote {
         let index =
             name.bytes().fold(0usize, |a, b| a.wrapping_add(b as usize)) % self.writes.len();
         let _guard = self.writes[index].lock().unwrap_or_else(|p| p.into_inner());
-        let path = format!("{ROOT}:/{name}");
+        let path = self.folder()?.object(&name);
         let result = if body.len() > 1024 * 1024 {
             self.session(&path, body)
         } else {
@@ -527,7 +578,8 @@ impl Cloud for OneDriveRemote {
     }
     fn delete(&self, key: &str) -> Result<()> {
         let name = object_name(key)?;
-        let res = self.send(self.client.delete(format!("{ROOT}:/{name}")), true)?;
+        let path = self.folder()?.object(&name);
+        let res = self.send(self.client.delete(path), true)?;
         self.invalidate_listing_cache();
         if !res.status().is_success() && res.status() != 404 {
             return Err(status_error(&res));
@@ -539,6 +591,26 @@ impl Cloud for OneDriveRemote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attempt_pins_onedrive_objects_and_pages_to_the_checkpoint_folder() -> Result<()> {
+        let drive = OneDriveRemote::new("test".into(), None)?;
+        for invalid in ["", "..", "a/b", "a?b", "a%2fb"] {
+            assert!(drive.bind_folder(invalid).is_err());
+        }
+        let id = "drive!123";
+        drive.bind_folder(id)?;
+        assert!(drive.bind_folder("replacement").is_err());
+        assert_eq!(drive.root()?, id);
+        let folder = drive.folder()?;
+        let base = format!("{GRAPH}/me/drive/items/{id}");
+        assert_eq!(drive.app_folder(), base);
+        assert_eq!(folder.object("ps-x"), format!("{base}:/ps-x"));
+        assert!(folder.is_listing(&format!("{base}/children?$skiptoken=next")));
+        assert!(!folder.is_listing(&format!("{ROOT}/children?$skiptoken=next")));
+        assert!(!folder.is_listing(&format!("{GRAPH}/me/drive/items/other/children")));
+        Ok(())
+    }
 
     #[test]
     fn maximum_journal_names_are_lowercase_and_reversible() -> Result<()> {
@@ -569,6 +641,23 @@ mod tests {
             assert!(decode_name(bad).is_none());
         }
         Ok(())
+    }
+
+    #[test]
+    fn upload_cooldown_prevents_lookup_and_lookup_cooldown_is_preserved() {
+        let cooldown = || {
+            anyhow::Error::new(crate::drive::DriveHttpError {
+                code: "rate_limited",
+                status: 429,
+                retry_after: Some(20),
+            })
+        };
+        let error =
+            reconcile_upload(Err(cooldown()), b"", || panic!("unexpected GET")).unwrap_err();
+        assert_eq!(crate::ByosFailure::retry_after_seconds(&error), Some(20));
+        let error = reconcile_upload(Err(anyhow::anyhow!("lost reply")), b"", || Err(cooldown()))
+            .unwrap_err();
+        assert_eq!(crate::ByosFailure::retry_after_seconds(&error), Some(20));
     }
 
     #[test]

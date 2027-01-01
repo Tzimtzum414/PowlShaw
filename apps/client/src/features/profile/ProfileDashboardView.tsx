@@ -437,7 +437,11 @@ function SyncCard({
                     : syncModeLabels[mode]}
               </span>
             )}
-            {byos.pendingOps > 0 && <span>待同步 {byos.pendingOps} 条</span>}
+            {available && byos.connected && byos.pendingKnown === false ? (
+              <span>待核查同步项</span>
+            ) : (
+              (byos.pendingOps ?? 0) > 0 && <span>待同步 {byos.pendingOps} 条</span>
+            )}
             {byos.conflicts.length > 0 && (
               <span className="profile-sync-conflict">待处理冲突 {byos.conflicts.length} 处</span>
             )}

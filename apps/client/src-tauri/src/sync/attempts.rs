@@ -37,6 +37,13 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
     )? {
         db.execute_batch("ALTER TABLE byos_sync_attempts ADD COLUMN account_id TEXT")?;
     }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('byos_sync_attempts') WHERE name='retry_after_seconds')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE byos_sync_attempts ADD COLUMN retry_after_seconds INTEGER")?;
+    }
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS byos_sync_attempts_account_started
          ON byos_sync_attempts(coalesce(account_id,destination_id),started_at DESC)",
@@ -70,6 +77,30 @@ pub fn record_start(
     Ok(id)
 }
 
+pub(super) fn bind_account(p: &Partition, id: &str, account: &str) -> Result<()> {
+    ensure!(
+        !account.is_empty() && account.len() <= 256,
+        "invalid account scope"
+    );
+    p.db.execute(
+        "UPDATE byos_sync_attempts SET account_id=?2,destination_id=?2
+         WHERE attempt_id=?1 AND outcome='running' AND finished_at IS NULL
+           AND (account_id IS NULL OR account_id='unconfigured')",
+        params![id, account],
+    )?;
+    Ok(())
+}
+
+pub(super) fn bind_provider(p: &Partition, id: &str, provider: &str) -> Result<()> {
+    ensure!(valid_tag(provider), "invalid attempt metadata");
+    p.db.execute(
+        "UPDATE byos_sync_attempts SET provider=?2
+         WHERE attempt_id=?1 AND outcome='running' AND finished_at IS NULL",
+        params![id, provider],
+    )?;
+    Ok(())
+}
+
 /// The destination is a stable opaque key derived from BOTH account and root.
 /// Keep the early row under the account even if root discovery never succeeds.
 pub(super) fn bind_root(p: &Partition, id: &str, account: &str, destination: &str) -> Result<()> {
@@ -77,7 +108,8 @@ pub(super) fn bind_root(p: &Partition, id: &str, account: &str, destination: &st
         "UPDATE byos_sync_attempts SET account_id=?2,destination_id=?3
          WHERE attempt_id=?1 AND outcome='running' AND finished_at IS NULL
          AND ((account_id IS NULL AND destination_id=?2)
-           OR (account_id=?2 AND destination_id=?3))",
+           OR (account_id=?2 AND destination_id IN (?2,?3))
+           OR (account_id='unconfigured' AND destination_id='unconfigured'))",
         params![id, account, destination],
     )?;
     ensure!(changed == 1, "invalid attempt binding");
@@ -104,6 +136,7 @@ pub struct AttemptUpdate<'a> {
     pub error_code: Option<&'a str>,
     pub http_status: Option<u16>,
     pub retryable: bool,
+    pub retry_after_seconds: Option<u32>,
     pub upload_count: usize,
     pub download_count: usize,
     pub omitted_count: usize,
@@ -117,6 +150,7 @@ impl<'a> AttemptUpdate<'a> {
             error_code: None,
             http_status: None,
             retryable: false,
+            retry_after_seconds: None,
             upload_count: 0,
             download_count: 0,
             omitted_count: 0,
@@ -136,6 +170,10 @@ impl<'a> AttemptUpdate<'a> {
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok()),
             retryable: failure["retryable"] == true,
+            retry_after_seconds: failure["retryAfterSeconds"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n <= 86400),
             ..Self::success()
         }
     }
@@ -146,7 +184,8 @@ pub fn finalize_attempt(p: &Partition, attempt_id: &str, update: AttemptUpdate<'
         matches!(
             update.outcome,
             "success" | "partial" | "cancelled" | "error" | "failed" | "interrupted"
-        ) && update.http_status.is_none_or(|n| (100..=599).contains(&n)),
+        ) && update.http_status.is_none_or(|n| (100..=599).contains(&n))
+            && update.retry_after_seconds.is_none_or(|n| n <= 86400),
         "invalid attempt result"
     );
     // One conditional write also resolves a race against crash recovery.
@@ -154,7 +193,7 @@ pub fn finalize_attempt(p: &Partition, attempt_id: &str, update: AttemptUpdate<'
         "UPDATE byos_sync_attempts SET
             finished_at=max(started_at,CAST(unixepoch('subsec')*1000 AS INTEGER)),
             outcome=?2,phase=?3,error_code=?4,http_status=?5,retryable=?6,
-            upload_count=?7,download_count=?8,omitted_count=?9
+            upload_count=?7,download_count=?8,omitted_count=?9,retry_after_seconds=?10
          WHERE attempt_id=?1 AND outcome='running' AND finished_at IS NULL",
         params![
             attempt_id,
@@ -165,7 +204,8 @@ pub fn finalize_attempt(p: &Partition, attempt_id: &str, update: AttemptUpdate<'
             update.retryable,
             update.upload_count,
             update.download_count,
-            update.omitted_count
+            update.omitted_count,
+            update.retry_after_seconds
         ],
     )?;
     Ok(())
@@ -224,7 +264,8 @@ fn query_attempts(
     };
     let mut stmt = p.db.prepare(&format!(
         "SELECT attempt_id,destination_id,provider,trigger_kind,started_at,finished_at,
-                outcome,phase,error_code,http_status,retryable,upload_count,download_count,omitted_count
+                outcome,phase,error_code,http_status,retryable,upload_count,download_count,omitted_count,
+                retry_after_seconds
          FROM byos_sync_attempts WHERE {scope}
            AND (NOT ?2 OR outcome IN ('error','failed','interrupted')
                 OR (outcome='partial' AND error_code IS NOT NULL))
@@ -248,6 +289,7 @@ fn query_attempts(
                 "uploadCount": row.get::<_, usize>(11)?,
                 "downloadCount": row.get::<_, usize>(12)?,
                 "omittedCount": row.get::<_, usize>(13)?,
+                "retryAfterSeconds": row.get::<_, Option<u32>>(14)?,
             }))
         },
     )?;

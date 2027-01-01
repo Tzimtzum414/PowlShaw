@@ -39,6 +39,7 @@ import type { BookRemoveConfirmPlan } from "@/features/bookshelf/BookRemoveDialo
 import type { CoReadingViewProps } from "@/features/coreading/CoReadingView";
 import type { PowlshawSpaceViewProps } from "@/features/powlshaw/PowlshawSpaceView";
 import type { AskboxFocusTarget } from "@/features/powlshaw/AskboxView";
+import { ReadingSync, retryDeadline } from "@/features/profile/readingSync";
 import type { ProfileDashboardViewProps } from "@/features/profile/ProfileDashboardView";
 import {
   mergeTypographyOverrides,
@@ -601,7 +602,7 @@ function withSyncPreference(status: ByosStatus) {
     ...status,
     autoSyncOnLaunch: status.syncPolicy?.autoSyncMode
       ? status.syncPolicy.autoSyncMode !== "off"
-      : readAutoSyncOnLaunch(status.autoSyncOnLaunch ?? true),
+      : (status.autoSyncOnLaunch ?? readAutoSyncOnLaunch(true)),
   };
 }
 
@@ -957,8 +958,7 @@ export function App() {
   const [stats, setStats] = useState<ReadingStatsSummary>(emptyStats);
   const statsRead = useRef({ dirty: true, version: 0 });
   const byosConnectionGeneration = useRef(0);
-  const lastAutoSyncAtRef = useRef(0);
-  const byosDebounceRef = useRef<number | null>(null);
+  const readingSync = useRef(new ReadingSync());
   const smartByosEnabled = useRef(false);
   const syncInFlight = useRef<{
     account: number;
@@ -1238,6 +1238,7 @@ export function App() {
   }, []);
   const acceptCloudStatus = useCallback((next: ByosStatus) => {
     checkConflictsOnReturn.current = false;
+    readingSync.current.retryAt = retryDeadline(next.latestAttempt);
     setByos(withSyncPreference(next));
     setSyncConflict((previous) =>
       next.connected && next.conflicts.length
@@ -1855,7 +1856,10 @@ export function App() {
           jobs.newestHeadSeq = Math.max(jobs.newestHeadSeq, seq);
           showCloud(null);
         }
-        if (phase === "failed") reportSyncFailure();
+        if (phase === "failed") {
+          reportSyncFailure();
+          if (!privacy.current) void refreshCloudStatus();
+        }
         if (phase === "partial") {
           if (privacy.current) checkConflictsOnReturn.current = true;
           else void refreshCloudStatus();
@@ -2029,8 +2033,7 @@ export function App() {
   }, []);
 
   const cancelSmartByosSync = useCallback(() => {
-    if (byosDebounceRef.current !== null) window.clearTimeout(byosDebounceRef.current);
-    byosDebounceRef.current = null;
+    readingSync.current.clear();
   }, []);
 
   useEffect(() => {
@@ -2045,9 +2048,16 @@ export function App() {
     },
     [cancelSmartByosSync],
   );
+  useEffect(() => {
+    const onOnline = () => readingSync.current.resume();
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
 
   const invalidateByosConnection = useCallback(() => {
     cancelSmartByosSync();
+    readingSync.current.lastAuto = 0;
+    readingSync.current.retryAt = 0;
     setConnectionVersion(++byosConnectionGeneration.current);
     requests.current.delete("cloudStatus");
     const pending = driveAttempt.current;
@@ -2639,10 +2649,15 @@ export function App() {
           )
             return next;
           const omitted = next.omittedBookFiles ?? 0;
+          const partial = next.latestAttempt?.outcome === "partial";
           pushToast({
             id: "sync-done",
-            message: omitted ? `同步完成，有 ${omitted} 份原书未同步` : "云盘同步完成",
-            tone: omitted ? "neutral" : "success",
+            message: omitted
+              ? `同步完成，有 ${omitted} 份原书未同步`
+              : partial
+                ? "部分项目未同步，请检查同步记录。"
+                : "云盘同步完成",
+            tone: omitted || partial ? "neutral" : "success",
           });
           return next;
         })
@@ -2658,6 +2673,7 @@ export function App() {
         })
         .finally(() => {
           if (syncInFlight.current?.result === result) syncInFlight.current = null;
+          if (current()) readingSync.current.resume();
         });
       syncInFlight.current = { account, connection, result };
       return result;
@@ -2675,18 +2691,12 @@ export function App() {
 
   const scheduleSmartByosSync = useCallback(() => {
     const current = captureByosOwner();
-    const eligible = () => current() && smartByosEnabled.current && navigator.onLine;
-    if (!eligible()) return;
-    cancelSmartByosSync();
-    byosDebounceRef.current = window.setTimeout(() => {
-      byosDebounceRef.current = null;
-      if (!eligible() || syncInFlight.current) return;
-      const now = Date.now();
-      if (now - lastAutoSyncAtRef.current < 3 * 60 * 1000) return;
-      lastAutoSyncAtRef.current = now;
-      void syncCloud("auto_debounced").catch(() => {});
-    }, 20_000);
-  }, [cancelSmartByosSync, captureByosOwner, syncCloud]);
+    readingSync.current.schedule(
+      () => current() && smartByosEnabled.current,
+      () => !!syncInFlight.current,
+      () => void syncCloud("auto_debounced").catch(() => {}),
+    );
+  }, [captureByosOwner, syncCloud]);
 
   const closeReader = useCallback(
     (keepPendingOpen = false) => {
@@ -2769,7 +2779,8 @@ export function App() {
         if (reader.current || pendingBook.current) closeReader();
       }
       cancelSmartByosSync();
-      lastAutoSyncAtRef.current = 0;
+      readingSync.current.lastAuto = 0;
+      readingSync.current.retryAt = 0;
       setBooks((prev) => prev.filter((book) => book.origin === "local"));
       setMarks([]);
       setStats(emptyStats);
@@ -2972,14 +2983,20 @@ export function App() {
         const cloud = withSyncPreference(await port.getByosStatus());
         if (!current()) return;
         acceptCloudStatus(cloud);
-        if (cloud.pendingAuth || !cloud.connected || !cloud.autoSyncOnLaunch) return;
+        if (
+          cloud.pendingAuth ||
+          !cloud.connected ||
+          !cloud.autoSyncOnLaunch ||
+          readingSync.current.retryAt > Date.now()
+        )
+          return;
         if (!navigator.onLine) {
           offerRetry("sync", "当前离线，云盘尚未同步", retry);
           return;
         }
         try {
           await syncCloud("auto_launch");
-          if (current()) lastAutoSyncAtRef.current = Date.now();
+          if (current()) readingSync.current.lastAuto = Date.now();
         } catch {
           // syncCloud owns the failure notice, including joined attempts.
         }
@@ -5414,14 +5431,22 @@ export function App() {
                     if (current()) commitByosConnection(next, autoSyncOnLaunch);
                   }}
                   autoSyncOnLaunch={autoSyncDraft ?? byos.autoSyncOnLaunch ?? true}
-                  onToggleAutoSync={(enabled) => {
+                  onToggleAutoSync={async (enabled) => {
                     if (!sameView() || changingSession.current) return;
                     if (!byos.connected || driveAttempt.current) {
                       setAutoSyncDraft(enabled);
                       return;
                     }
-                    localStorage.setItem(AUTO_SYNC_KEY, String(enabled));
-                    setByos((prev) => ({ ...prev, autoSyncOnLaunch: enabled }));
+                    const current = captureByosOwner();
+                    try {
+                      const next = await port.updateByosPolicy({ autoSyncOnLaunch: enabled });
+                      if (!current()) return;
+                      requests.current.delete("cloudStatus");
+                      acceptCloudStatus(next);
+                      setAutoSyncDraft(null);
+                    } catch {
+                      if (current()) notify("自动同步设置保存失败", "error");
+                    }
                   }}
                   onTestByosConnection={(input) => port.testByosConnection(input)}
                   onTriggerByosSync={() => syncCloud()}
