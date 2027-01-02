@@ -1,8 +1,57 @@
 # PowlShaw v3.10.0 发布交接
 
-**候选版，尚未签收。** 当前复核基线为 `main@68e95a95`，父提交为 `9f1126c8`。下方按轮次记录离线验证，最终发版提交仍须按发布矩阵第 1 节锁定。线上实点与真机验收待办。
+**阶段二发布已执行（2027-01-02），自动终验通过；真实设备与浏览器实点验收待执行，整版尚未人工签收。** 最终发版提交为 `main@0a35c830df8848076f2191c196565ff0241bc355`（`origin/main` 一致；历史复核基线依次为 `9f1126c8`、`68e95a95`）。Web 线上部署、五端 CI 签名构建与发布、连续性 Worker 更新及线上公告同步均已完成并通过自动回读终验；六端真机新装/覆盖、渠道签名核验与 R1–R7 人工实点回归仍待执行。
 
 [发行说明](docs/handoff/v3.10.0-release-notes.md) · [公告草稿](docs/handoff/v3.10.0-bulletins.md) · [五端与 Web 发布矩阵](docs/handoff/v3.10.0-platforms.md) · [更新日志](CHANGELOG.md)
+
+## 2027-01-02 阶段二发布记录与自动终验
+
+### 仓库与 CI
+
+- 发版提交：`0a35c830df8848076f2191c196565ff0241bc355`（`fix(reader): complete v3.10.0 phase 1 pirten audit fixes`），`main` 与 `origin/main` 一致。
+- GitHub CI run `53263044690`（`verify` + `windows-utf8`）全部成功。
+
+### Web 共读部署与双源状态
+
+- **部署路径**：Vercel Hobby 账户额度受限（最新生产部署返回 402 `DEPLOYMENT_DISABLED`，恢复时间约 2027-01-30）；线上由 Cloudflare Worker `powlshaw-continuity` 回源至 Netlify 站点 `powlshaw-origin-8bfa39d`（site ID `970d92c5-b6ca-4106-adf3-17079ef1e1dd`）。
+- **生产部署**：首次 CLI 构建缺少 `NETLIFY=true`，导致 middleware 未转译 `@libsql/client`、`/reading/<slug>` 返回 503（部署 `6b38a5b9070abe2dd68d4e55`）；修复后通过临时 GitHub Actions 工作流 run `53267307700` 注入 `NETLIFY=true` 重新部署，生产发布 **`6b38a9c7801676e596319870`**（ready / production，title `PowlShaw 0a35c830 web`，published `2027-01-02T07:41:10.325Z`，构建日志 `middleware libsql files: 0`）。上一稳定回退部署为 `6b3643a5803b553709be7c23`（`PowlShaw b32d5e1 web`）。临时部署分支 `ops/netlify-deploy-temp` 与临时 secret `NETLIFY_AUTH_TOKEN` 已清理删除。
+- **只读回读**：实测源站与 `powlshaw.com` 的 `/reading/9787532746606`、`/reading/flender`、`/reading`、`/bulletins`、`/home`、静态 `/_next/static` 及 `/api/mobile/powlshaw/bulletins` 均返回 200。
+- **额度提示**：本月 Netlify 生产部署额度（2/2）已用尽，后续禁止重复触发 Netlify 部署。
+
+### 五端构建与 Release 分发（`app-v3.10.0`）
+
+- 工作流：`client-v3-release.yml`，run **`53264663492`**（attempt 1，`version=3.10.0`、`platform=all`、`publish_release=true`、`source_ref=0a35c830`），全部任务成功。
+- Release **`app-v3.10.0`** 已创建并提升为 Latest（非 draft、非 prerelease，`targetCommitish=0a35c830df8848076f2191c196565ff0241bc355`），共 9 份公开资产，8 份安装包摘要与 `SHA256SUMS.txt` 逐项匹配：
+
+| 文件名 | 字节数 | SHA-256 |
+| ------ | ------ | ------- |
+| `PowlShaw-v3.10.0-android-arm64-release.apk` | 40,496,322 | `77089c2e11d78ffc92384fb713e5817d0027a77a315431ca3a1eebf76377b613` |
+| `PowlShaw-v3.10.0-android-release.apk` | 152,893,602 | `6b1cf9d3f7795212244dd63e0cdfe583ce916b96ce687e1edef304ba61b2ff01` |
+| `PowlShaw-v3.10.0-android-release.aab` | 100,482,638 | `0bebb6e022198b7ff408fbc9e0a0c4b6b18ce1c3ee820fb7ca76b00c8effd9a9` |
+| `PowlShaw-v3.10.0-ios-unsigned.ipa` | 25,190,781 | `d751c9426b992480ca29c576c7dbcf328feb850c7d32de048fae2a76a3c020eb` |
+| `PowlShaw-v3.10.0-windows-x64-setup.exe` | 22,367,106 | `d83d09fe07d500dfb4318959df554f2a9c3e43d7a7474d3f7190d6fa0ffb5bd3` |
+| `PowlShaw-v3.10.0-macos-arm64.zip` | 24,938,047 | `1f97bc13e61eea5e7f6c8860317ce043bdd9fcfd119dbc2e540c015e98551233` |
+| `PowlShaw-v3.10.0-macos-x64.zip` | 25,131,638 | `f4a7514a4aa25a334f8b437a7215ac4db4f4ac850cd8dab38a67da8a1056f209` |
+| `PowlShaw-v3.10.0-linux-amd64.deb` | 24,971,402 | `4fa0f90ca870f6d8bbf4e512843400d476491c2b34cedf858037cba199470931` |
+| `SHA256SUMS.txt` | 815 | 含上述 8 条安装包校验摘要 |
+
+- 说明：以上仅证明 CI 已完成五端打包与发布，**不代表**原生渠道签名信任（Authenticode / Android keystore 谱系 / iOS 侧载重签 / codesign / Gatekeeper / Linux 渠道）与真机安装已通过人工核验。
+
+### Cloudflare 连续性 Worker
+
+- Worker `powlshaw-continuity` 使用 `apps/continuity/build.mjs` 生成最新构建（manifest `tagName=app-v3.10.0`、`latestVersion=3.10.0`，`CACHE_VERSION=0a35c830`，`SECONDARY_HOST=powlshaw-origin-8bfa39d.netlify.app`，R2 `RELEASES -> powlshaw-release-mirror`）。
+- `wrangler versions upload --no-bundle` 上传版本 `35b8e02a-7671-4f82-a351-8ff08b5a4e9c`（59.66 KiB / gzip 17.99 KiB），`wrangler versions deploy ...@100%` 已切至 100% 流量；上一回滚版本为 `bc61e8da-bb1a-47ce-aeb9-4d948edaa4b6`。
+
+### 线上公告同步与缓存刷新
+
+- 置顶站点更新日志 `bulletin-site-changelog`：更新为 `破晓站点与客户端近期更新日志（截至 v3.10.0）`，保留全部 30 个版本、127 条更新，HTML 共 18,981 字符（历史 28 版 114 条归一化比对 0 差异），`published_at=2027-01-02T08:24:42.490Z`，`is_pinned=1`。
+- 正式站务公告 `bulletin-v3-10-0-release`：标题 `破晓 v3.10.0 阅读器功能升级版`（`detailMarkdown` 792 字符 / `detailHtml` 924 字符，`is_pinned=0`，`isChangelog=false`，发布于 `2027-01-02T08:24:45.683Z`）。
+- 源站与 `powlshaw.com` 调用 `POST /api/internal/revalidate`（`{"tags":["home"]}`）均返回 200，`failed: []`。
+
+### 自动终验结果
+
+- 终验脚本确认：`app-v3.10.0` 非草稿/非预发布且 `targetCommitish=0a35c830`；9 份资产大小与 sha256 digest 匹配；`SHA256SUMS.txt` 8 条逐项一致；源站与主域 6 平台 `/api/app/version?platform=...&fresh=1` 均返回 `latestVersion=3.10.0`、`tagName=app-v3.10.0` 及对应资产文件名与 sha256；公告 API、`/bulletins` 与 `/home` 返回 200 且包含新日志标题与正式公告，无旧 `截至 v3.9.0` 残留。
+- **仍待人工执行（不可计作已签收）**：桌面与触屏浏览器实点 R1–R7（含 Web 新导入与重建索引、重复页码与缺源提示、旧客户端兼容）；六端真机新装与覆盖升级、原生签名/渠道核验及真实下载入口验证；线上下架/撤书同步到物理设备的端到端验收。
 
 ## 68e95a95 主仓复核与未提交修复
 
@@ -97,15 +146,15 @@ Node 24.21.0，pnpm 11.19.0。两个共享包均无独立 typecheck 脚本或 ts
 
 每行独立登记。产物栏附源码提交、run ID、attempt、artifact ID、最终文件名、字节数及 SHA-256。回归栏附系统、架构、升级起点、R1–R7 结果及报告编号。Web 改记部署编号和浏览器。签名列写实际渠道与核验结论，缺证据保留待核。分发记录须来自用户实际入口。
 
-| 对象                    | 生产部署或产物 | 签名           | 真实入口 | 新装与覆盖       | 回归与签收 |
-| ----------------------- | -------------- | -------------- | -------- | ---------------- | ---------- |
-| Web 共读                | 待部署核验     | 不适用         | 待验     | 旧客户端兼容待验 | 待验       |
-| Android `android` APK   | 待核           | 待核           | 待验     | 待验             | 待验       |
-| iOS `ios` IPA           | 待核           | 分发与侧载待核 | 待验     | 待验             | 待验       |
-| Windows `windows` EXE   | 待核           | 待核           | 待验     | 待验             | 待验       |
-| macOS `macos-arm64` ZIP | 待核           | 待核           | 待验     | 待验             | 待验       |
-| macOS `macos-x64` ZIP   | 待核           | 待核           | 待验     | 待验             | 待验       |
-| Linux `linux` DEB       | 待核           | 渠道待核       | 待验     | 待验             | 待验       |
+| 对象                    | 生产部署或产物 | 签名           | 真实入口 | 新装与覆盖 | 回归与签收 |
+| ----------------------- | -------------- | -------------- | -------- | ---------- | ---------- |
+| Web 共读                | 生产部署 `6b38a9c7801676e596319870`（Netlify 主源 + `powlshaw-continuity@35b8e02a`；源码 `0a35c830`；CI `53263044690`；源站与 `powlshaw.com` 返回 200） | 不适用         | 源站与主域 HTTP 200 已验；桌面/触屏实点待验 | 旧客户端兼容待验 | 待验（R1–R5、R7 人工待验） |
+| Android `android` APK   | `PowlShaw-v3.10.0-android-release.apk`（152,893,602，`6b1cf9d3...`）+ `android-arm64-release.apk`（40,496,322，`77089c2e...`）+ `android-release.aab`（100,482,638，`0bebb6e0...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 渠道/真机核签待验 | 待验     | 待验       | 待验       |
+| iOS `ios` IPA           | `PowlShaw-v3.10.0-ios-unsigned.ipa`（25,190,781，`d751c942...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 分发与侧载待核 | 待验     | 待验       | 待验       |
+| Windows `windows` EXE   | `PowlShaw-v3.10.0-windows-x64-setup.exe`（22,367,106，`d83d09fe...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | Authenticode/时间戳待核 | 待验     | 待验       | 待验       |
+| macOS `macos-arm64` ZIP | `PowlShaw-v3.10.0-macos-arm64.zip`（24,938,047，`1f97bc13...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 签名/Gatekeeper/公证待核 | 待验     | 待验       | 待验       |
+| macOS `macos-x64` ZIP   | `PowlShaw-v3.10.0-macos-x64.zip`（25,131,638，`f4a7514a...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 签名/Gatekeeper/公证待核 | 待验     | 待验       | 待验       |
+| Linux `linux` DEB       | `PowlShaw-v3.10.0-linux-amd64.deb`（24,971,402，`4fa0f90c...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 渠道待核       | 待验     | 待验       | 待验       |
 
 ## 异常处理
 

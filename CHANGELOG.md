@@ -6,7 +6,7 @@
 
 ## v3.10.0（2027-01-01）
 
-**阅读器功能升级候选版**。2027-01-01 为离线核验日，尚未发布。
+**阅读器功能升级版**。2027-01-01 为离线核验日，2027-01-02 已完成阶段二发布（`main@0a35c830`、Release `app-v3.10.0` 与线上公告同步）；真机与浏览器人工实点验收待执行。
 
 - **索引和原注**在居中模态卡片中显示，卡片沿用当前阅读纸色。点击已解析的索引标记或注号即可读完原注，长文可滚动，多个候选分别标明出处。缺少可靠定位时保留已有原注并提示，跨章重号不按编号猜配。
 - **Web EPUB 印刷索引**支持词条、嵌套子条目、页码和分页标记。同章与跨章引用可在当前页查看。章节快照保留完整释义、页码标签和 UTF-16 来源范围。长词条不截断，重复页码保留候选，找不到目标时保留原文，不自动跳章。
@@ -20,7 +20,7 @@
 - **Pool 1** 的 Contracts、Foliate、Web TypeScript 检查均为 0 错误，对比度 9,008 项、0 违规。六套主 Vitest 通过 112/112，印刷索引专项通过 42/42，含 EPUB 与契约的扩展回归通过 98/98。相关改动通过 ESLint 和 Prettier 检查。
 - **Pool 2** 的 Rust `ps_importer` 通过 239/239、`ps_reader_host` 通过 10/10、`ps_db` 通过 62/62，Tauri 定向测试通过 127/127。Client Vitest 通过 85/85，Client TypeScript 检查为 0 错误。
 
-**【待联网、真机与浏览器实点验收】** 待推送 GitHub，部署 Web 共读并在桌面和触屏浏览器实点验收，完成 Android、iOS、Windows、macOS、Linux 五端真机验收与分发，再按实际发布范围同步并回读公告。各轮测试和 Windows 复跑记录见[交接记录](HANDOFF.md)，逐端清单见[发布矩阵](docs/handoff/v3.10.0-platforms.md)。
+**【阶段二发布与自动终验（2027-01-02）】** 代码已推送至 `main@0a35c830`，GitHub CI run `53263044690` 通过；Web 共读与双源连续性 Worker（`powlshaw-continuity@35b8e02a`）已更新并回读 200；五端签名构建流水线 run `53264663492` 全部成功，GitHub Release `app-v3.10.0` 已公开 9 份资产（8 个平台包 + `SHA256SUMS.txt`）；线上置顶日志 `bulletin-site-changelog` 与正式站务公告 `bulletin-v3-10-0-release` 已同步并刷新缓存主页。自动终验已确认 Release 资产摘要、六端版本接口与公告页回读一致。**【仍待人工与真机验收】** 桌面与触屏浏览器实点 R1–R7、Android/iOS/Windows/macOS/Linux 真机新装与覆盖升级及原生渠道签名核验尚未完成。各轮测试和 Windows 复跑记录见[交接记录](HANDOFF.md)，逐端清单见[发布矩阵](docs/handoff/v3.10.0-platforms.md)。
 
 ---
 
