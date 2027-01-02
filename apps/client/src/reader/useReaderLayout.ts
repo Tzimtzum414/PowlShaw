@@ -55,6 +55,22 @@ export function pagedHeight(available: number, lineHeight: number, fontSize?: nu
   return pagedBoxMetrics(available, lineHeight, fontSize).flowHeight;
 }
 
+// The frame already starts below the safe area and running header. Size the
+// remaining ink margin for the heading as well as the ordinary body font.
+function textBoxMetrics(frame: HTMLElement, track: HTMLElement) {
+  const style = getComputedStyle(track);
+  const heading = track.querySelector(
+    ".reader-chapter-title, [data-heading-level] > p, h1, h2, h3, h4, h5, h6",
+  );
+  const font = parseFloat(style.fontSize);
+  const headingFont = heading ? parseFloat(getComputedStyle(heading).fontSize) : 0;
+  return pagedBoxMetrics(
+    frame.getBoundingClientRect().height,
+    parseFloat(style.lineHeight),
+    Math.max(font, headingFont || 0),
+  );
+}
+
 export function readerScrollDelta(frame: HTMLElement, vertical: boolean, previous: number) {
   normalizeCrossAxis(frame, vertical ? "vertical" : "scroll");
   return vertical ? previous - frame.scrollLeft : frame.scrollTop - previous;
@@ -180,6 +196,7 @@ export function useReaderLayout({
   });
   const frame = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLElement>(null);
+  const inkPad = useRef(2);
   const columns = readerColumns(prefs);
   const columnGap = prefs.typographyV2?.layout?.columnGap ?? 56;
   const vertical = prefs.writingDirection === "vertical-rl";
@@ -253,7 +270,8 @@ export function useReaderLayout({
   ]);
   const mode = prefs.pageTurnMode;
   const speed = prefs.typographyV2?.navigation?.motionSpeed;
-  const { key, windowGeneration, windowInvalidated, paragraphs, html, publisher } = chapter;
+  const { key, deferred, windowGeneration, windowInvalidated, paragraphs, html, publisher } =
+    chapter;
 
   // Keep one observer and motion owner for this body. Replacement directory
   // snapshots, HUD updates and jumps must not tear down an in-flight turn.
@@ -262,12 +280,18 @@ export function useReaderLayout({
     const node = track.current;
     if (!el || !node) return;
     const article = node;
+    const windowBox = article.parentElement!;
     const axis = paged ? "paged" : vertical ? "vertical" : "scroll";
-    normalizeCrossAxis(el, axis);
+    const normalize = () => {
+      normalizeCrossAxis(el, axis);
+      if (paged) normalizeCrossAxis(windowBox, "paged");
+    };
+    normalize();
     const turns = paged ? createPageMotion(article, mode, () => latestLayout.current) : undefined;
     motion.current = turns;
     let disposed = false;
     let captureFrame = 0;
+    let openingAnchor: ReaderPosition | null = null;
     let endFrame = 0;
     let scrollTimer: number | undefined;
     let scrolling = false;
@@ -285,7 +309,8 @@ export function useReaderLayout({
       null;
     const pendingPrefetch = new Set<-1 | 1>();
     const residentPrefetch = new Set<-1 | 1>();
-    const alive = () => !disposed && !windowInvalidated?.aborted && article.isConnected;
+    const alive = () =>
+      !disposed && !deferred && !windowInvalidated?.aborted && article.isConnected;
     const busy = () => scrolling || turns?.isActive() || !!dirty || !!measureFrame;
     const offset = () =>
       paged
@@ -384,6 +409,7 @@ export function useReaderLayout({
       if (captured) {
         anchor.current = captured;
         lastCaptured.current = captured;
+        openingAnchor = axis === "scroll" && el.scrollTop === 0 ? captured : null;
         if (
           typeof captured.paragraphIndex === "number" &&
           captured.paragraphIndex >= 0 &&
@@ -447,7 +473,11 @@ export function useReaderLayout({
           targetVisible: !!line,
         };
         settled.current = snapshot;
-        if (anchor.current?.landing || anchor.current?.atEnd) {
+        if (
+          anchor.current?.landing ||
+          anchor.current?.atEnd ||
+          (anchor.current?.chapterFraction !== undefined && anchor.current.startUtf16 === undefined)
+        ) {
           anchor.current = null;
           remember();
         }
@@ -477,7 +507,7 @@ export function useReaderLayout({
       queueCapture();
     }
     const rest = () => {
-      normalizeCrossAxis(el, axis);
+      normalize();
       if (!scrolling) return;
       scrolling = false;
       window.clearTimeout(scrollTimer);
@@ -488,7 +518,7 @@ export function useReaderLayout({
       }
     };
     const scrolled = () => {
-      if (paged) return;
+      if (paged) return normalize();
       const delta = readerScrollDelta(el, vertical, vertical ? scrollLeft : scrollTop);
       if (!ready.current || !delta) return;
       direction.current = delta > 0 ? 1 : -1;
@@ -514,7 +544,7 @@ export function useReaderLayout({
     };
     const measure = (reason: Measurement) => {
       if (!alive()) return;
-      normalizeCrossAxis(el, axis);
+      normalize();
       const { columns, columnGap, command } = inputs();
       const force = reason !== "resize";
       if (!el.clientWidth || !el.clientHeight) {
@@ -533,7 +563,7 @@ export function useReaderLayout({
       }
       // A turn or scroll releases its old anchor. A font event can beat the
       // next capture frame, so recover the committed destination before sizing.
-      if (reason === "metrics" && !anchor.current) remember();
+      if (reason !== "command" && !anchor.current) remember();
       if (!pendingMetrics()) useFallback = false;
       else if (!useFallback) {
         cancelQuiet();
@@ -560,15 +590,13 @@ export function useReaderLayout({
       }
       if (settled.current && reason !== "content") dismiss();
       settled.current = null;
-      const windowBox = article.parentElement!;
-      const padded = paged && !el.hasAttribute("data-full-image");
-      if (padded) {
-        const style = getComputedStyle(article);
-        const { flowHeight, padTop, padBottom } = pagedBoxMetrics(
-          el.getBoundingClientRect().height,
-          parseFloat(style.lineHeight),
-          parseFloat(style.fontSize),
-        );
+      const box =
+        vertical || el.hasAttribute("data-full-image") ? null : textBoxMetrics(el, article);
+      inkPad.current = box?.padTop ?? 2;
+      if (!paged && box) article.style.paddingBlockStart = Math.max(4, box.padTop) + "px";
+      else article.style.removeProperty("padding-block-start");
+      if (paged && box) {
+        const { flowHeight, padTop, padBottom } = box;
         el.style.setProperty("--reader-paged-height", flowHeight + "px");
         el.style.setProperty("--reader-ink-pad-top", padTop + "px");
         el.style.setProperty("--reader-ink-pad-bottom", padBottom + "px");
@@ -597,34 +625,29 @@ export function useReaderLayout({
       const total = measured?.total ?? 1;
       if (spread && paged && total === 1) el.dataset.balanced = "true";
       const leaves = measured?.leaves ?? scrollLeaves(el, vertical);
-      const target = anchor.current;
-      const hasCharacter =
-        target?.paragraphIndex !== undefined &&
-        target.paragraphIndex >= 0 &&
-        target.startUtf16 !== undefined;
-      let requested: number | undefined;
-      if (
-        target?.landing === "chapter-end" ||
-        target?.atEnd ||
-        (target?.chapterFraction !== undefined && !hasCharacter)
-      ) {
-        const fraction =
-          target.landing || target.atEnd ? 1 : Math.max(0, Math.min(1, target.chapterFraction!));
-        if (paged) requested = Math.min(total - 1, Math.floor(fraction * total));
-        else if (vertical) el.scrollLeft = -fraction * Math.max(0, el.scrollWidth - el.clientWidth);
-        else el.scrollTop = fraction * Math.max(0, el.scrollHeight - el.clientHeight);
-      } else if (target) {
-        requested = placeReaderPosition(
-          el,
-          target,
-          paged ? { track: article, stride, origins } : undefined,
-        );
-      }
-      normalizeCrossAxis(el, axis);
+      // At the chapter opening the first source paragraph may follow a
+      // synthetic heading. Keeping that paragraph's old ratio would trim the
+      // heading when it wraps after a font or orientation change.
+      const target =
+        reason !== "command" && anchor.current === openingAnchor ? null : anchor.current;
+      const old = latestLayout.current;
+      const reflow =
+        reason !== "command" && ready.current
+          ? { page: old.page, scrollOffset: vertical ? el.scrollLeft : el.scrollTop }
+          : undefined;
+      const requested = target
+        ? placeReaderPosition(
+            el,
+            target,
+            paged ? { track: article, stride, origins } : undefined,
+            inkPad.current,
+            reflow,
+          )
+        : undefined;
+      normalize();
       if (!alive() || generation !== measurementGeneration) return;
       scrollLeft = el.scrollLeft;
       scrollTop = el.scrollTop;
-      const old = latestLayout.current;
       const targetPage = requested ?? old.page;
       const page = Number.isFinite(targetPage) ? Math.max(0, Math.min(total - 1, targetPage)) : 0;
       turns?.place(page, stride, origins);
@@ -664,7 +687,7 @@ export function useReaderLayout({
     }
     const resize = () => {
       if (!alive()) return;
-      normalizeCrossAxis(el, axis);
+      normalize();
       if (geometry && !turns?.isActive() && !scrolling && geometry === fingerprint()) return;
       queueMeasure("resize");
     };
@@ -685,6 +708,7 @@ export function useReaderLayout({
       else queueMeasure("resize");
     };
     const onTurnSettled = () => {
+      normalize();
       const reason = dirty;
       dirty = undefined;
       if (reason) measure(reason);
@@ -725,6 +749,43 @@ export function useReaderLayout({
     const observer = new ResizeObserver(resize);
     observer.observe(el);
     if (!paged && el.firstElementChild) observer.observe(el.firstElementChild);
+    // Column fragmentation can change without resizing the frame or the
+    // article. Watch disclosure state and conditional endnote mounts, even
+    // inside data-ps-skip, without reacting to marks, focus or track transforms.
+    const notes = "section[data-ps-skip][data-reader-interactive], .reader-endnote-list, details";
+    const beforeDisclosure = (event: Event) => {
+      if (!ready.current || !alive() || busy() || !(event.target instanceof Element)) return;
+      if (!event.target.closest("summary, [aria-expanded]")?.closest(notes)) return;
+      // Expanding is user input, even during the quiet period of a jump to
+      // the chapter end. Do not follow the old landing to a newly added page.
+      const point = anchor.current;
+      if (point?.landing || point?.atEnd || (point?.paragraphIndex ?? -1) < 0)
+        anchor.current = null;
+      remember();
+    };
+    article.addEventListener("click", beforeDisclosure, true);
+    const noteChanges = new MutationObserver((records) => {
+      for (const record of records) {
+        const source =
+          record.target instanceof Element ? record.target : record.target.parentElement;
+        if (
+          source?.closest(notes) ||
+          [...record.addedNodes, ...record.removedNodes].some(
+            (node) => node instanceof Element && (node.matches(notes) || node.querySelector(notes)),
+          )
+        ) {
+          queueMeasure("content");
+          break;
+        }
+      }
+    });
+    noteChanges.observe(article, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["open", "aria-expanded", "hidden"],
+    });
     // A figure can shift a paragraph to the next column without changing the
     // frame or total scroll width. Reflow through the same anchored queue as
     // late fonts, including when a failed image is replaced by its fallback.
@@ -742,6 +803,7 @@ export function useReaderLayout({
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("resize", resize);
     el.addEventListener("scroll", scrolled, { passive: true });
+    if (paged) windowBox.addEventListener("scroll", normalize, { passive: true });
     el.addEventListener("scrollend", rest);
     return () => {
       disposed = true;
@@ -757,6 +819,8 @@ export function useReaderLayout({
       cancelAnimationFrame(endFrame);
       cancelAnimationFrame(measureFrame);
       observer.disconnect();
+      noteChanges.disconnect();
+      article.removeEventListener("click", beforeDisclosure, true);
       images.disconnect();
       article.removeEventListener("ps-publisher-ready", publisherReady);
       article.removeEventListener("load", changed, true);
@@ -769,11 +833,13 @@ export function useReaderLayout({
       document.removeEventListener("visibilitychange", visible);
       window.removeEventListener("resize", resize);
       el.removeEventListener("scroll", scrolled);
+      if (paged) windowBox.removeEventListener("scroll", normalize);
       el.removeEventListener("scrollend", rest);
     };
   }, [
     applyLayout,
     key,
+    deferred,
     windowGeneration,
     windowInvalidated,
     paragraphs,
@@ -834,6 +900,7 @@ export function useReaderLayout({
     metrics,
     preparing,
     key,
+    deferred,
     windowGeneration,
     windowInvalidated,
     paragraphs,
@@ -937,7 +1004,7 @@ export function useReaderLayout({
         direction.current = delta;
         owner.current?.release();
         normalizeCrossAxis(el, vertical ? "vertical" : "scroll");
-        const target = findFullLineScrollTarget(el, delta);
+        const target = findFullLineScrollTarget(el, delta, inkPad.current);
         if (vertical) el.scrollLeft = -target;
         else el.scrollTop = target;
         return true;

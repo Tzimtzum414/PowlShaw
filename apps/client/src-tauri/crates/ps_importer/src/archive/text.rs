@@ -66,23 +66,6 @@ pub(super) fn prose_word(s: &str) -> bool {
     s.chars().any(|c| c.is_alphabetic() && !c.is_numeric())
 }
 
-/// 没有可用标题时，用开头一句辨认章节。
-pub(crate) fn opening(lines: &[String]) -> Option<String> {
-    let line = lines
-        .iter()
-        .map(|s| s.trim())
-        .find(|s| s.contains(char::is_alphanumeric))?;
-    if line.contains("[黑幕]") {
-        return None;
-    }
-    let line = line.split('\n').next().unwrap_or(line);
-    let mut short: String = line.chars().take(24).collect();
-    if line.chars().count() > 24 {
-        short.push('…');
-    }
-    Some(short)
-}
-
 /// 去掉不带内部子集的 DOCTYPE，并把 HTML 具名实体换成字符，使严格的 XML 解析器可以读取。
 /// 自定义实体（内部子集）一律拒绝，不展开、不访问外部 DTD。
 pub(crate) fn xml(bytes: Vec<u8>) -> Result<String> {
@@ -157,7 +140,29 @@ fn reference(s: &str) -> (Cow<'static, str>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::chapter;
     use roxmltree::Document;
+
+    #[test]
+    fn opening_never_promotes_prose_to_a_title() {
+        for len in [24, 50] {
+            let prose = "文".repeat(len);
+            let xml = format!("<body><p>{prose}</p></body>");
+            let doc = Document::parse(&xml).unwrap();
+            let meta = chapter::metadata(
+                doc.root_element(),
+                &[prose],
+                None,
+                None,
+                "page.xhtml",
+                0,
+                false,
+            );
+            assert_eq!(meta["navigationTitle"], "未命名章节 1");
+            assert_eq!(meta["source"], "generated");
+            assert_eq!(meta["display"], "none");
+        }
+    }
 
     fn adjacent_slots() -> (ImageSlot, ImageSlot) {
         let mut slots = ps_reader_host::classified_lines(

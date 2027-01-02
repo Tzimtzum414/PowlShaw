@@ -1,7 +1,13 @@
 import type {
-  ReaderInlineNote,
   BookTypographySwitch,
+  ChapterTitleMetadata,
   CustomMarkColor,
+  ReaderAnnotationBody,
+  ReaderCatalog,
+  ReaderDefinitionLocation,
+  ReaderDefinitionMetadata,
+  ReaderInlineNote,
+  ReaderTocTarget,
   TypographyField,
   TypographyOverride,
 } from "@powlshaw/contracts";
@@ -209,6 +215,15 @@ export interface ShelfGroup {
   readonly bookCount: number;
 }
 
+export type {
+  ReaderAnnotationBody,
+  ReaderCatalog,
+  ReaderDefinitionMetadata,
+  ReaderDefinitionRange,
+  ReaderTocNode,
+  ReaderTocTarget,
+} from "@powlshaw/contracts";
+
 export type ReaderWindowRequest =
   | { mode: "contents" }
   | { mode: "open"; chapterIndex: number; chapterKey?: string }
@@ -223,26 +238,72 @@ export type ReaderAnnotationBodyRequest = {
   readonly candidateId?: string;
 };
 
-export type ReaderAnnotationBodyLoad = Omit<ReaderAnnotationBodyRequest, "mode">;
+/** Local validation context stays out of the native request. */
+export type ReaderAnnotationBodyLoad = Omit<ReaderAnnotationBodyRequest, "mode"> &
+  ReaderDefinitionMetadata & {
+    readonly definitionLocation?: ReaderDefinitionLocation;
+    readonly isCurrent?: () => boolean;
+  };
+
+/** Read confirmed endnotes without opening the physical chapters containing their definitions. */
+export type ReaderEndnoteQuery = {
+  readonly semanticGeneration?: number;
+} & (
+  | { readonly logicalNodeId: string; readonly chapterKey?: string }
+  | { readonly chapterKey: string; readonly logicalNodeId?: never }
+);
+
+export type ReaderAnnotationBodiesRequest = ReaderEndnoteQuery & {
+  readonly mode: "annotationBodies";
+};
+
+export type ReaderEndnote = ReaderAnnotationBody & {
+  readonly kind: "endnote";
+  readonly resolution: "confirmed";
+};
+
+export type ReaderTitleMetadata = ChapterTitleMetadata & {
+  readonly depth?: number | null;
+};
+
+/** Physical spine entry. Several logical destinations can share a single entry. */
+export interface ReaderTocEntry extends ReaderDefinitionMetadata {
+  readonly index: number;
+  readonly key: string;
+  readonly title: string;
+  readonly wordCount?: number;
+  readonly titleMetadata?: ReaderTitleMetadata;
+  readonly semanticGeneration?: number;
+  readonly contentVersion?: number;
+  /** Older adapters also provide heading information directly on the spine entry. */
+  readonly headingLevel?: number | null;
+  readonly depth?: number | null;
+  readonly level?: number | null;
+  readonly stableChapterKey?: string;
+  readonly endTarget?: ReaderTocTarget;
+  readonly endnoteIds?: readonly string[];
+}
 
 export type PublisherStatus =
   "restored" | "no_styles" | "partial_unavailable" | "reselect_required" | "parse_failed";
 
 export interface ReaderChapterWindow {
+  /** Parser capability. A definition must carry its own semantic version. */
+  readonly semanticVersion?: number;
   /** Opaque bind identity. Evict all matching bodies on release or close. */
   readonly windowGeneration?: string;
   /** Book-wide on open, chapter-specific on subsequent loads. */
   readonly publisherStatus?: PublisherStatus;
-  readonly toc?: readonly (Pick<ReaderChapter, "index" | "title" | "key"> & {
-    readonly wordCount?: number;
-  })[];
+  readonly toc?: readonly ReaderTocEntry[];
+  readonly logicalToc?: ReaderCatalog;
   readonly chapters?: readonly ReaderChapter[];
   readonly windowId?: string;
 }
 
 export type ReaderWindow = ReaderChapterWindow;
 
-export interface ReaderChapter {
+export interface ReaderChapter extends ReaderTocEntry {
+  readonly semanticVersion?: number;
   /** Resource-bearing chapters share this signal. Never reuse an aborted body. */
   readonly windowInvalidated?: AbortSignal;
   readonly windowGeneration?: string;
@@ -252,15 +313,7 @@ export interface ReaderChapter {
   readonly publisherUnavailable?: boolean;
   /** Directory entry. Resolve its body before navigating to it. */
   readonly deferred?: true;
-  readonly index: number;
-  readonly key: string;
-  readonly title: string;
-  readonly titleMetadata?: import("@powlshaw/contracts").ChapterTitleMetadata;
-  readonly semanticGeneration?: number;
-  readonly contentVersion?: number;
-  readonly annotationBodies?: Readonly<
-    Record<string, import("@powlshaw/contracts").ReaderAnnotationBody>
-  >;
+  readonly annotationBodies?: Readonly<Record<string, ReaderAnnotationBody>>;
   readonly html: string;
   readonly paragraphs: readonly ReaderParagraph[];
   readonly wordCount: number;

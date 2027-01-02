@@ -251,7 +251,7 @@ fn hidden_prefix_late_marker_and_picture_candidates_stay_covered() -> Result<()>
                 let row = rows.next()?.unwrap();
                 assert_eq!(row.get::<_, String>(0)?, label);
                 assert!(row.get::<_, Option<String>>(1)?.is_none());
-                assert!(row.get::<_, bool>(2)?);
+                assert!(row.get::<_, bool>(2)?, "label {label}");
                 assert!(!row.get::<_, String>(3)?.contains("隐藏"));
                 let raw = row.get::<_, String>(4)?;
                 assert!(!raw.contains("隐藏"));

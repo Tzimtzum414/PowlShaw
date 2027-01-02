@@ -4,11 +4,35 @@ use super::*;
 use serde_json::{Value as V, json};
 use std::{thread, time::Duration};
 
+// A version-zero state must be repairable. The full catalog reader quite
+// correctly rejects it, so check the stamps and counts before decoding nodes.
+fn catalog_status(db: &Connection, book: &str) -> Result<(i64, bool)> {
+    use rusqlite::OptionalExtension;
+
+    let (version, generation, damaged): (i64, i64, bool) = db
+        .prepare_cached(
+            "SELECT c.catalog_version,c.catalog_generation,
+                count(n.node_id)<>c.node_count OR coalesce(sum(n.count_as_chapter),0)<>c.chapter_count
+                OR coalesce(max(n.generation<>c.catalog_generation),0)
+             FROM reader_catalog_state c LEFT JOIN reader_toc_nodes n ON n.book_id=c.book_id
+             WHERE c.book_id=? GROUP BY c.book_id",
+        )?
+        .query_row([book], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?
+        .unwrap_or((0, 0, true));
+    ensure!(version <= 1, "newer EPUB catalog");
+    Ok((generation, version < 1 || generation <= 0 || damaged))
+}
+
 /// A semantic-only upgrade must not rewrite chapter blobs or user coordinates.
 struct Plan {
     generation: i64,
-    refresh: bool,
-    presentation: bool,
+    catalog_generation: i64,
+    refresh_semantics: bool,
+    refresh_catalog_and_titles: bool,
+    refresh_content: bool,
+    refresh_images: bool,
+    // Local damage does not invalidate the bindings of the other chapters.
     chapters: HashSet<usize>,
 }
 
@@ -30,20 +54,29 @@ impl Plan {
             semantic <= EPUB_SEMANTIC_VERSION && classifier <= EPUB_CLASSIFIER_VERSION,
             "newer EPUB generation"
         );
+        let (catalog_generation, mut refresh_catalog_and_titles) = catalog_status(db, book)?;
         let mut chapters = HashSet::new();
         let mut stmt = db.prepare_cached(
-            "SELECT s.ordinal,s.content_version,coalesce(max(x.classifier_version),0)
+            "SELECT s.ordinal,s.content_version,coalesce(max(x.classifier_version),0),
+                s.content_version<>?2 OR (s.kind='chapter' AND NOT EXISTS(
+                    SELECT 1 FROM publisher_chapters c WHERE c.spine_id=s.id
+                    AND c.digest='inline'||?2||':'||s.content_digest)) AS bad_content,
+                coalesce(min(x.classifier_version)<?3 OR max(x.classifier_version)>?3
+                    OR max((x.kind IN ('glyph','inline','note-icon') OR
+                        (x.kind='formula' AND coalesce(x.placement,'inline')<>'block'))
+                        AND (x.offset_utf16 IS NULL OR x.offset_utf16<0)),0)
+                    OR EXISTS(SELECT 1 FROM spine_images i WHERE i.spine_id=s.id AND NOT EXISTS(
+                        SELECT 1 FROM spine_image_slots a WHERE a.spine_id=s.id AND a.image_ordinal=i.ordinal))
+                    AS bad_images,
+                CASE WHEN json_valid(s.title_meta_json) THEN
+                    json_extract(s.title_meta_json,'$.navigationTitle') IS NOT s.title
+                    OR length(trim(s.title))=0
+                    OR coalesce(json_extract(s.title_meta_json,'$.source'),'') IN ('','opening','legacy')
+                    OR (s.kind='chapter' AND json_extract(s.title_meta_json,'$.source')='filename')
+                ELSE 1 END AS bad_title
              FROM spine_items s LEFT JOIN spine_image_slots x ON x.spine_id=s.id
              WHERE s.book_id=?1 GROUP BY s.id
-             HAVING s.content_version<>?2 OR s.title_meta_json IS NULL
-               OR (s.kind='chapter' AND NOT EXISTS(SELECT 1 FROM publisher_chapters c
-                    WHERE c.spine_id=s.id AND c.digest='inline'||?2||':'||s.content_digest))
-               OR min(x.classifier_version)<?3 OR max(x.classifier_version)>?3
-               OR max((x.kind IN ('glyph','inline','note-icon') OR
-                   (x.kind='formula' AND coalesce(x.placement,'inline')<>'block'))
-                   AND (x.offset_utf16 IS NULL OR x.offset_utf16<0))
-               OR EXISTS(SELECT 1 FROM spine_images i WHERE i.spine_id=s.id AND NOT EXISTS(
-                    SELECT 1 FROM spine_image_slots a WHERE a.spine_id=s.id AND a.image_ordinal=i.ordinal))",
+             HAVING bad_content OR bad_images OR bad_title",
         )?;
         let mut rows = stmt.query(params![book, EPUB_CONTENT_VERSION, EPUB_CLASSIFIER_VERSION])?;
         while let Some(row) = rows.next()? {
@@ -52,21 +85,33 @@ impl Plan {
                     && row.get::<_, i64>(2)? <= EPUB_CLASSIFIER_VERSION,
                 "newer EPUB chapter"
             );
-            chapters.insert(row.get(0)?);
+            if row.get::<_, bool>(3)? || row.get::<_, bool>(4)? {
+                chapters.insert(row.get(0)?);
+            }
+            refresh_catalog_and_titles |= row.get::<_, bool>(5)?;
         }
         let count: i64 = db
             .prepare_cached("SELECT count(*) FROM epub_links WHERE book_id=? AND generation=?")?
             .query_row(params![book, generation], |r| r.get(0))?;
         Ok(Self {
             generation,
-            refresh: semantic < EPUB_SEMANTIC_VERSION || generation <= 0 || links != Some(count),
-            presentation: !layout || classifier < EPUB_CLASSIFIER_VERSION,
+            catalog_generation,
+            refresh_semantics: semantic < EPUB_SEMANTIC_VERSION
+                || generation <= 0
+                || links != Some(count),
+            refresh_catalog_and_titles,
+            refresh_content: !layout,
+            refresh_images: classifier < EPUB_CLASSIFIER_VERSION,
             chapters,
         })
     }
 
     fn needed(&self) -> bool {
-        self.refresh || self.presentation || !self.chapters.is_empty()
+        self.refresh_semantics
+            || self.refresh_catalog_and_titles
+            || self.refresh_content
+            || self.refresh_images
+            || !self.chapters.is_empty()
     }
 }
 
@@ -96,8 +141,8 @@ impl EpubUpgrade {
         tx.execute(
             "INSERT INTO jobs(id,kind,root_ref,generation,phase)
              VALUES('epub-upgrade:'||?1,'migrate',?1,?2,'source_required')
-             ON CONFLICT(id) DO UPDATE SET generation=excluded.generation
-             WHERE jobs.generation<>excluded.generation",
+             ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,phase=excluded.phase
+             WHERE jobs.generation<>excluded.generation OR jobs.phase<>excluded.phase",
             params![book, plan.generation],
         )?;
         tx.commit()?;
@@ -236,11 +281,12 @@ impl Prepared {
         }
         ensure!(self.semantic_complete, "could not align EPUB semantics");
         let sink = Sink::new(db, book)?;
-        let all = force || plan.presentation;
+        let all = force || plan.refresh_content || plan.refresh_images;
         if all || !plan.chapters.is_empty() {
             self.presentation.save(&sink)?;
         }
         let mut reindex = false;
+        let mut refresh_semantics = plan.refresh_semantics;
         for index in self.order(first) {
             let ch = &self.chapters[index];
             let digest = format!("{:x}", Sha256::digest(&ch.html));
@@ -260,9 +306,12 @@ impl Prepared {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .context("EPUB spine changed")?;
+            // Only the content bindings are digest-dependent. The catalog pass
+            // below checks every physical title, including skipped chapters.
             if same && !all && !plan.chapters.contains(&index) {
                 continue;
             }
+            refresh_semantics = true;
             let old = ps_db::content::read_chapter_content(db, &spine)?;
             let changed = old.paragraphs != ch.lines;
             let edits = if changed {
@@ -286,7 +335,6 @@ impl Prepared {
                 "UPDATE spine_items SET content_version=?,content_digest=? WHERE id=?",
                 params![EPUB_CONTENT_VERSION, digest, spine],
             )?;
-            ch.save_title(db, &spine, index)?;
             ch.style(db, &spine)?;
             ch.bind(&sink, &spine)?;
         }
@@ -297,28 +345,72 @@ impl Prepared {
                 [book],
             )?;
         }
-        self.refresh_notes(&sink)?;
-        finish_generation(&sink, self.link_count())?;
-        self.validate_generation(
-            &sink,
+        // Stage a complete tree before refresh_notes reads the catalog. This
+        // also repairs a V1 state with missing nodes, which the strict reader
+        // would reject. Its refresh_catalog pass reuses this tree, prunes old
+        // generations and conditionally saves titles for the whole spine.
+        let catalog_generation = ps_db::write_reader_catalog(db, book, &self.catalog)?;
+        ensure!(
+            catalog_generation > plan.catalog_generation,
+            "EPUB catalog generation did not advance"
+        );
+        let generation = if refresh_semantics || !self.sources_match(&sink, plan.generation)? {
+            self.refresh_notes(&sink)?;
+            finish_generation(&sink, self.link_count())?;
             plan.generation
                 .checked_add(1)
-                .context("EPUB generation overflow")?,
-        )?;
+                .context("EPUB generation overflow")?
+        } else {
+            // A catalog or title repair must leave live annotation IDs and ranges intact.
+            self.refresh_catalog(&sink)?;
+            clear_upgrade_job(&sink)?;
+            plan.generation
+        };
+        self.validate_generation(&sink, generation, catalog_generation)?;
         Ok(EpubUpgrade::Upgraded)
     }
 
     // Check the rows that will actually be visible, including late trigger
     // changes. An auxiliary definition or an unavailable preview may have no
     // target. Neither is authority to infer a position in a different chapter.
-    fn validate_generation(&self, sink: &Sink, generation: i64) -> Result<()> {
+    fn validate_generation(
+        &self,
+        sink: &Sink,
+        generation: i64,
+        catalog_generation: i64,
+    ) -> Result<()> {
         let db = sink.db;
         let book = sink.id;
         let published = Plan::read(db, book)?;
         ensure!(
-            published.generation == generation && !published.needed(),
+            published.generation == generation
+                && published.catalog_generation == catalog_generation
+                && !published.needed(),
             "incomplete EPUB publication"
         );
+        let mut catalog = ps_db::read_reader_catalog(db, book)?.context("missing EPUB catalog")?;
+        for node in &mut catalog.nodes {
+            // End targets are derived on read and are not part of the V1 rows.
+            node.end_target = None;
+        }
+        ensure!(catalog.nodes == self.catalog, "invalid EPUB catalog");
+        for target in catalog.nodes.iter().filter_map(|n| n.target.as_ref()) {
+            let dest = self
+                .chapters
+                .get(usize::try_from(target.chapter_index)?)
+                .context("invalid EPUB catalog chapter")?;
+            ensure!(target.chapter_key == dest.key, "invalid EPUB catalog key");
+            if let Some(paragraph) = target.paragraph_index {
+                let offset = usize::try_from(target.start_utf16.unwrap_or(0))?;
+                ensure!(
+                    dest.lines
+                        .get(usize::try_from(paragraph)?)
+                        .and_then(|line| byte(line, offset))
+                        .is_some(),
+                    "invalid EPUB catalog offset"
+                );
+            }
+        }
         let mut stmt = db.prepare(
             "SELECT l.chapter_index,l.ordinal,l.paragraph_index,l.start_utf16,l.end_utf16,
                     l.image_occurrence,l.target_chapter,l.target_chapter_key,l.target_paragraph,
@@ -409,7 +501,8 @@ impl Prepared {
         }
         ensure!(seen.len() == self.link_count(), "missing EPUB reference");
         ensure!(!db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM epub_index_entries e
+            "SELECT EXISTS(SELECT 1 FROM epub_links WHERE book_id=?1 AND generation<>?2)
+             OR EXISTS(SELECT 1 FROM epub_index_entries e
              LEFT JOIN epub_links l ON l.book_id=e.book_id AND l.generation=e.generation AND l.link_id=e.entry_id
              WHERE e.book_id=?1 AND (e.generation<>?2 OR l.definition_id IS NULL
                OR e.chapter_index<>l.chapter_index OR e.source_start_utf16 IS NOT l.source_range_start
@@ -421,6 +514,40 @@ impl Prepared {
                  AND l.definition_id=d.definition_id)))",
             params![book, generation], |r| r.get::<_,bool>(0),
         )?, "invalid EPUB definition or index");
+        self.validate_definition_ranges(sink, generation)
+    }
+
+    // Ranges describe the definition body. Its start need not coincide with
+    // the point anchor, and ambiguous candidates can span different chapters.
+    fn validate_definition_ranges(&self, sink: &Sink, generation: i64) -> Result<()> {
+        let mut stmt = sink.db.prepare(
+            "SELECT r.chapter_index,r.chapter_key,r.start_paragraph,r.start_utf16,
+                    r.end_paragraph,r.end_utf16,r.generation=?2 AND d.definition_id IS NOT NULL
+             FROM epub_definition_ranges r LEFT JOIN epub_definitions d
+               ON d.book_id=r.book_id AND d.generation=r.generation AND d.definition_id=r.definition_id
+             WHERE r.book_id=?1",
+        )?;
+        let mut rows = stmt.query(params![sink.id, generation])?;
+        while let Some(row) = rows.next()? {
+            let dest = self
+                .chapters
+                .get(row.get::<_, usize>(0)?)
+                .context("invalid EPUB definition chapter")?;
+            let start: (usize, usize) = (row.get(2)?, row.get(3)?);
+            let end: (usize, usize) = (row.get(4)?, row.get(5)?);
+            ensure!(
+                row.get::<_, bool>(6)?
+                    && row.get::<_, String>(1)? == dest.key
+                    && start < end
+                    && [start, end].into_iter().all(|(p, offset)| {
+                        dest.lines
+                            .get(p)
+                            .and_then(|line| byte(line, offset))
+                            .is_some()
+                    }),
+                "invalid EPUB definition range"
+            );
+        }
         Ok(())
     }
 }
@@ -459,9 +586,13 @@ fn finish_generation(sink: &Sink, links: usize) -> Result<()> {
         )? == 1,
         "incomplete EPUB generation"
     );
-    db.execute(
+    clear_upgrade_job(sink)
+}
+
+fn clear_upgrade_job(sink: &Sink) -> Result<()> {
+    sink.db.execute(
         "DELETE FROM jobs WHERE id='epub-upgrade:'||? AND kind='migrate'",
-        [book],
+        [sink.id],
     )?;
     Ok(())
 }
@@ -972,7 +1103,11 @@ mod tests {
             for (name, content) in [
                 (
                     "book.opf",
-                    "<package><manifest><item id='a' href='chapter.xhtml'/><item id='b' href='notes.xhtml'/></manifest><spine><itemref idref='a'/><itemref idref='b'/></spine></package>",
+                    "<package><manifest><item id='a' href='chapter.xhtml'/><item id='b' href='notes.xhtml'/><item id='nav' href='nav.xhtml' properties='nav' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='a'/><itemref idref='b'/></spine></package>",
+                ),
+                (
+                    "nav.xhtml",
+                    "<html xmlns:epub='http://www.idpf.org/2007/ops'><body><nav epub:type='toc'><ol><li><a href='chapter.xhtml'>第一章</a><ol><li><a href='notes.xhtml'>注释</a></li></ol></li></ol></nav></body></html>",
                 ),
                 (
                     "chapter.xhtml",
@@ -980,7 +1115,7 @@ mod tests {
                 ),
                 (
                     "notes.xhtml",
-                    "<html><body><p id='fn1'>Explanation</p></body></html>",
+                    "<html><body><aside role='doc-footnote' id='fn1'><p>Explanation</p></aside></body></html>",
                 ),
             ] {
                 zip.start_file(name, SimpleFileOptions::default())?;
@@ -1025,6 +1160,18 @@ mod tests {
             })
         }
 
+        fn current() -> Result<Self> {
+            let b = Self::open()?;
+            upgrade_epub(&b.p, &b.id, &mut File::open(&b.path)?)?;
+            b.p.db.execute_batch(
+                "DELETE FROM pending_fts_index;
+                 CREATE TEMP TRIGGER protect_content BEFORE UPDATE OF
+                     content_version,content_digest,paragraphs_json,paragraphs_blob,html ON spine_items
+                 BEGIN SELECT RAISE(ABORT,'unexpected content update'); END;",
+            )?;
+            Ok(b)
+        }
+
         fn assert_intact(&self) -> Result<()> {
             assert!(self.p.db.is_autocommit());
             assert!(self.p.db.query_row(
@@ -1032,6 +1179,9 @@ mod tests {
                  AND (SELECT content_version=4 FROM spine_items WHERE book_id=?1 AND ordinal=0)
                  AND (SELECT count(*)=1 FROM epub_links WHERE generation=1)
                  AND (SELECT count(*)=1 FROM epub_definitions WHERE generation=1)
+                 AND (SELECT catalog_generation=1 FROM reader_catalog_state WHERE book_id=?1)
+                 AND NOT EXISTS(SELECT 1 FROM reader_toc_nodes WHERE generation<>1)
+                 AND NOT EXISTS(SELECT 1 FROM epub_definition_ranges WHERE generation<>1)
                  AND (SELECT count(*)=1 FROM bookmarks) AND NOT EXISTS(SELECT 1 FROM preferences
                    WHERE key='bookmark.locator:rb:1:1:test')
                  AND (SELECT note='keep' AND quote='cd' AND updated_at=17 AND json_extract(locator_json,'$.paragraphIndex')=1
@@ -1053,6 +1203,12 @@ mod tests {
             "UPDATE epub_links SET start_utf16=1,source_range_start=1 WHERE generation=NEW.semantic_generation",
             "DELETE FROM epub_definitions WHERE generation=NEW.semantic_generation",
             "UPDATE epub_links SET target_chapter=17 WHERE generation=NEW.semantic_generation",
+            "UPDATE epub_links SET target_end_utf16=target_offset_utf16+1 WHERE generation=NEW.semantic_generation",
+            "INSERT OR REPLACE INTO epub_definition_ranges(
+                 book_id,generation,definition_id,ordinal,chapter_index,chapter_key,
+                 start_paragraph,start_utf16,end_paragraph,end_utf16,evidence)
+             SELECT book_id,generation,definition_id,0,0,'chapter.xhtml',0,1,0,2,'explicit_container'
+             FROM epub_definitions WHERE generation=NEW.semantic_generation",
         ] {
             b.p.db.execute_batch(&format!(
                 "CREATE TEMP TRIGGER damage AFTER UPDATE OF semantic_generation ON local_books BEGIN {damage}; END;"
@@ -1103,7 +1259,7 @@ mod tests {
         assert_eq!(file.stream_position()?, 0);
         assert_eq!(b.p.db.total_changes(), changes);
         assert!(b.p.db.query_row(
-            "SELECT semantic_generation=2 AND semantic_version=3
+            "SELECT semantic_generation=2 AND semantic_version=4
              AND NOT EXISTS(SELECT 1 FROM jobs WHERE phase='source_required')
              AND (SELECT count(*)=2 FROM spine_items WHERE content_version=5)
              AND (SELECT count(*)=1 FROM epub_links WHERE generation=2)
@@ -1114,6 +1270,96 @@ mod tests {
              FROM local_books WHERE id=?",
             [&b.id],|r|r.get::<_,bool>(0),
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn v3_same_digest_replaces_stale_titles_and_logical_catalog() -> Result<()> {
+        let b = Legacy::current()?;
+        let db = &b.p.db;
+        let before = ps_db::read_reader_catalog(db, &b.id)?.unwrap();
+        assert!(!before.nodes.is_empty());
+        db.execute_batch(
+            "UPDATE local_books SET semantic_version=3;
+             UPDATE spine_items SET title='𠮷abcdef',title_meta_json=json_object(
+                 'source','opening','navigationTitle','𠮷abcdef') WHERE ordinal=0;
+             UPDATE reader_toc_nodes SET title='stale';",
+        )?;
+        let plan = Plan::read(db, &b.id)?;
+        assert!(plan.refresh_semantics && plan.refresh_catalog_and_titles);
+        assert!(!plan.refresh_content && !plan.refresh_images && plan.chapters.is_empty());
+        upgrade_epub(&b.p, &b.id, &mut File::open(&b.path)?)?;
+        let after = ps_db::read_reader_catalog(db, &b.id)?.unwrap();
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.nodes, before.nodes);
+        assert!(db.query_row(
+            "SELECT title='第一章' AND json_extract(title_meta_json,'$.navigationTitle')=title
+                 AND json_extract(title_meta_json,'$.source') IN ('toc','nav','ncx')
+                 AND NOT EXISTS(SELECT 1 FROM pending_fts_index)
+                 AND NOT EXISTS(SELECT 1 FROM reader_toc_nodes WHERE generation<>?2)
+             FROM spine_items WHERE book_id=?1 AND ordinal=0",
+            params![b.id, after.generation],
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert!(!EpubUpgrade::needed(db, &b.id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn v3_point_targets_survive_v4_definition_ranges() -> Result<()> {
+        let b = Legacy::current()?;
+        let db = &b.p.db;
+        db.execute_batch(
+            "UPDATE local_books SET semantic_version=3;
+             DELETE FROM epub_definition_ranges;
+             CREATE TEMP TRIGGER no_rewrite BEFORE UPDATE ON spine_items
+             BEGIN SELECT RAISE(ABORT,'chapter rewritten'); END;",
+        )?;
+        let plan = Plan::read(db, &b.id)?;
+        assert!(plan.refresh_semantics && !plan.refresh_catalog_and_titles);
+        upgrade_epub(&b.p, &b.id, &mut File::open(&b.path)?)?;
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM epub_links l
+             JOIN epub_definition_ranges r USING(book_id,generation,definition_id)
+             JOIN local_books b ON b.id=l.book_id AND b.semantic_generation=l.generation
+             WHERE b.id=? AND b.semantic_version=4 AND l.target_offset_utf16 IS NOT NULL
+               AND l.target_start_utf16 IS l.target_offset_utf16
+               AND l.target_end_utf16 IS l.target_offset_utf16
+               AND (r.start_paragraph,r.start_utf16)<(r.end_paragraph,r.end_utf16))",
+            [&b.id],
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert!(!EpubUpgrade::needed(db, &b.id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_version_zero_and_missing_nodes_independently_require_upgrade() -> Result<()> {
+        let b = Legacy::current()?;
+        let db = &b.p.db;
+        for damage in [
+            "UPDATE reader_catalog_state SET catalog_version=0",
+            "DELETE FROM reader_toc_nodes",
+            "DELETE FROM reader_catalog_state",
+            "UPDATE spine_items SET title_meta_json=json_set(title_meta_json,'$.source','opening')",
+        ] {
+            db.execute_batch(damage)?;
+            let plan = Plan::read(db, &b.id)?;
+            assert!(plan.needed() && plan.refresh_catalog_and_titles, "{damage}");
+            assert!(!plan.refresh_semantics && plan.chapters.is_empty());
+            assert_eq!(
+                EpubUpgrade::run(&b.p, &b.id, None, None, |_| panic!())?,
+                EpubUpgrade::SourceRequired
+            );
+            upgrade_epub(&b.p, &b.id, &mut File::open(&b.path)?)?;
+            assert!(!EpubUpgrade::needed(db, &b.id)?);
+            assert!(db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM pending_fts_index)
+                    AND NOT EXISTS(SELECT 1 FROM jobs WHERE phase='source_required')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?);
+        }
         Ok(())
     }
 

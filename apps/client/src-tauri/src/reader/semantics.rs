@@ -1,5 +1,45 @@
 use super::*;
 use rusqlite::{Connection, Row};
+use serde::{Deserialize, Serialize};
+
+mod owners;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderDefinitionEvidence {
+    ExplicitContainer,
+    ReciprocalAnchor,
+    BoundedMarker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderDefinitionRange {
+    pub chapter_key: String,
+    pub chapter_index: u64,
+    pub start_paragraph_index: u64,
+    pub start_utf16: u64,
+    pub end_paragraph_index: u64,
+    pub end_utf16: u64,
+    pub evidence: ReaderDefinitionEvidence,
+    pub hide_eligible: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderDefinitionFields {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub definition_ranges: Vec<ReaderDefinitionRange>,
+    pub definition_range_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_chapter_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_marker: Option<String>,
+}
 
 // The v4 tables are still readable during repair. Look up extension columns
 // by name so adding or omitting a preview field does not change row offsets.
@@ -95,6 +135,7 @@ fn redact(dto: &mut V) {
     if let Some(fields) = dto.as_object_mut() {
         fields.remove("paragraphs");
         fields.remove("runs");
+        fields.remove("trustedMarker");
     }
     if dto.get("body").is_some() {
         dto["body"] = json!("[黑幕]");
@@ -179,23 +220,28 @@ fn hidden_preview(value: &V) -> bool {
             .any(|k| hidden_text(&value["target"][*k]))
 }
 
+fn navigation_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "toc"
+            | "nav"
+            | "chapter_nav"
+            | "internal_link"
+            | "backlink"
+            | "page_reference"
+            | "index_reference"
+    )
+}
+
 fn preview(row: &Row<'_>, dto: &mut V) {
     let kind = string(row, "preview_kind");
     let printed = string(row, "printed_page_label");
     if let Some(label) = &printed {
         dto["printedPageLabel"] = json!(label);
     }
-    if let Some(original) = string(row, "original_kind")
-        && matches!(
-            original.as_str(),
-            "toc"
-                | "nav"
-                | "chapter_nav"
-                | "internal_link"
-                | "backlink"
-                | "page_reference"
-                | "index_reference"
-        )
+    if dto["channel"] == "annotation"
+        && let Some(original) = string(row, "original_kind")
+        && navigation_kind(&original)
     {
         dto["originalKind"] = json!(original);
     }
@@ -228,12 +274,18 @@ fn preview(row: &Row<'_>, dto: &mut V) {
         hidden |= items
             .iter()
             .any(|v| v["hasHeimu"] == true || v["target"]["hasHeimu"] == true);
-        let id = dto["id"].as_str().unwrap_or_default();
+        // Links and definitions can both carry the same candidates. Full-body
+        // requests address the definition, never the link that opened it.
+        let definition = definition_id(row);
+        let id = definition
+            .as_deref()
+            .or_else(|| dto["id"].as_str())
+            .unwrap_or_default();
         let candidates: Vec<_> = items
             .into_iter()
+            .take(128)
             .enumerate()
             .filter_map(|(n, item)| candidate(item, id, n, printed.as_deref()))
-            .take(128)
             .collect();
         // Older importers also serialize a single unresolved locator as its
         // own candidate. That is a missing preview, not a choice of targets.
@@ -369,19 +421,22 @@ fn normalize_icons(para: &mut V) {
 }
 
 fn channel(row: &Row<'_>, kind: &str, target: &V) -> &'static str {
-    let navigation = matches!(
-        kind,
-        "toc" | "chapter" | "chapter_link" | "title" | "title_link" | "chapter_nav" | "nav"
-    );
+    // Some older imports stored a TOC link as an annotation, even for a cover.
+    let navigation = matches!(kind, "toc" | "chapter_nav" | "nav")
+        || (matches!(kind, "chapter" | "chapter_link" | "title" | "title_link")
+            && string(row, "channel").as_deref() == Some("navigation"));
     if navigation
-        && !present(row, "definition_id")
-        && matches!(target["type"].as_str(), Some("text" | "chapter"))
-        && string(row, "channel").as_deref() == Some("navigation")
+        && definition_id(row).is_none()
+        && matches!(target["type"].as_str(), Some("text" | "chapter" | "image"))
     {
         "navigation"
     } else {
         "annotation"
     }
+}
+
+fn definition_id(row: &Row<'_>) -> Option<String> {
+    string(row, "definition_id").filter(|id| !id.trim().is_empty())
 }
 
 fn index_query(db: &Connection) -> Result<Option<rusqlite::CachedStatement<'_>>> {
@@ -514,6 +569,24 @@ fn candidate(item: V, id: &str, n: usize, printed: Option<&str>) -> Option<V> {
     }
     if let Some(truncated) = item["truncated"].as_bool() {
         value["truncated"] = json!(truncated);
+    }
+    if let Some(resolution @ ("confirmed" | "ambiguous" | "unavailable")) =
+        item["resolution"].as_str()
+    {
+        value["resolution"] = json!(resolution);
+        value["definitionRangeVerified"] = json!(false);
+        // Candidate JSON is preview data. Only published rows can authorize hiding.
+        if let Some(raw) = item.get("ranges").or_else(|| item.get("definitionRanges"))
+            && let Ok(mut ranges) = Vec::<ReaderDefinitionRange>::deserialize(raw)
+        {
+            ranges.retain(ReaderDefinitionRange::is_positive);
+            for range in &mut ranges {
+                range.hide_eligible = false;
+            }
+            if !ranges.is_empty() {
+                value["definitionRanges"] = json!(ranges);
+            }
+        }
     }
     if let Some(reason) = reason {
         mark_missing(&mut value, reason);
@@ -670,10 +743,37 @@ fn nest_index_entries(entries: Vec<V>) -> V {
     V::Array(roots)
 }
 
+// One row per definition for both the window and full body readers. The v6
+// table can also exist for a book still carrying v3 semantics after migration.
 pub(super) const DEFINITION_SQL: &str =
-    "SELECT d.*, EXISTS(SELECT 1 FROM spine_items t WHERE t.book_id=d.book_id
+    "SELECT d.*, b.semantic_version AS reader_semantic_version,
+       EXISTS(SELECT 1 FROM spine_items t WHERE t.book_id=d.book_id
+         AND t.ordinal=d.target_chapter AND coalesce(t.stable_chapter_key,t.href)=d.target_chapter_key)
+         AS valid_owner,
+       CASE WHEN b.semantic_version>=4 AND d.generation>0 THEN (
+         SELECT json_group_array(json_object(
+           'chapterKey',chapter_key,'chapterIndex',chapter_index,
+           'startParagraphIndex',start_paragraph,'startUtf16',start_utf16,
+           'endParagraphIndex',end_paragraph,'endUtf16',end_utf16,
+           'evidence',evidence,'hideEligible',json(CASE hide_eligible WHEN 1 THEN 'true' ELSE 'false' END)))
+         FROM (
+           SELECT r.* FROM epub_definition_ranges r
+           JOIN spine_items s ON s.book_id=r.book_id AND s.ordinal=r.chapter_index
+             AND coalesce(s.stable_chapter_key,s.href)=r.chapter_key
+           WHERE r.book_id=d.book_id AND r.generation=d.generation AND r.definition_id=d.definition_id
+           ORDER BY r.ordinal
+         )
+       ) END AS reader_ranges
+     FROM epub_definitions d JOIN local_books b ON b.id=d.book_id AND b.semantic_generation=d.generation
+     WHERE d.book_id=? AND d.generation=? AND d.definition_id=?";
+
+// The repair path can open a database before the v6 table has been installed.
+const LEGACY_DEFINITION_SQL: &str =
+    "SELECT d.*, b.semantic_version AS reader_semantic_version,
+       EXISTS(SELECT 1 FROM spine_items t WHERE t.book_id=d.book_id
        AND t.ordinal=d.target_chapter AND coalesce(t.stable_chapter_key,t.href)=d.target_chapter_key)
        AS valid_owner FROM epub_definitions d
+     JOIN local_books b ON b.id=d.book_id AND b.semantic_generation=d.generation
      WHERE d.book_id=? AND d.generation=? AND d.definition_id=?";
 
 // Only literal runs can cross the reader port. Ignore malformed optional
@@ -745,14 +845,8 @@ fn stored_content(row: &Row<'_>, dto: &mut V) {
     }
 }
 
-pub(super) fn definition(row: &Row<'_>, id: &str) -> Result<V> {
-    let mut dto = json!({
-        "id":id, "body":row.get::<_,String>("body_text")?,
-        "semanticGeneration":row.get::<_,u64>("generation")?,
-        "truncated":row.get::<_,bool>("truncated")?
-    });
-    let kind = row.get_ref("kind")?.as_str()?;
-    if matches!(
+fn annotation_kind(kind: &str) -> bool {
+    matches!(
         kind,
         "footnote"
             | "endnote"
@@ -762,7 +856,17 @@ pub(super) fn definition(row: &Row<'_>, id: &str) -> Result<V> {
             | "index"
             | "cross_reference"
             | "reference"
-    ) {
+    )
+}
+
+pub(super) fn definition(row: &Row<'_>, id: &str) -> Result<V> {
+    let mut dto = json!({
+        "id":id, "body":row.get::<_,String>("body_text")?,
+        "semanticGeneration":row.get::<_,u64>("generation")?,
+        "truncated":row.get::<_,bool>("truncated")?
+    });
+    let kind = row.get_ref("kind")?.as_str()?;
+    if annotation_kind(kind) {
         dto["kind"] = json!(kind);
     }
     if let Some(destination) = target(row).or_else(|| auxiliary(row)) {
@@ -770,18 +874,14 @@ pub(super) fn definition(row: &Row<'_>, id: &str) -> Result<V> {
     }
     stored_content(row, &mut dto);
     preview(row, &mut dto);
-    if matches!(kind, "footnote" | "endnote" | "annotation") || present(row, "backlinks_json") {
+    let is_note =
+        matches!(kind, "footnote" | "endnote" | "annotation") || present(row, "backlinks_json");
+    if is_note {
         dto["backlinks"] = V::Array(
             string(row, "backlinks_json")
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default(),
         );
-        if let Some(location) = string(row, "definition_location_json")
-            .and_then(|raw| serde_json::from_str::<V>(&raw).ok())
-            .or_else(|| definition_location(row, &dto))
-        {
-            dto["definitionLocation"] = location;
-        }
     }
     // This exact legacy index diagnostic was persisted as body_text. It
     // belongs to the recovery UI, never to selection or copy.
@@ -806,19 +906,125 @@ pub(super) fn definition(row: &Row<'_>, id: &str) -> Result<V> {
         }
         _ => json!(completeness(&dto)),
     };
+    if is_note {
+        project_definition_fields(row, &mut dto)?;
+    }
     Ok(dto)
 }
 
-// A v4/v5 destination is a point unless the publisher recorded a range.
+impl ReaderDefinitionRange {
+    fn is_positive(&self) -> bool {
+        !self.chapter_key.trim().is_empty()
+            && (self.start_paragraph_index, self.start_utf16)
+                < (self.end_paragraph_index, self.end_utf16)
+    }
+
+    fn location(&self) -> V {
+        json!({
+            "chapterKey":self.chapter_key, "chapterIndex":self.chapter_index,
+            "startParagraphIndex":self.start_paragraph_index, "startUtf16":self.start_utf16,
+            "endParagraphIndex":self.end_paragraph_index, "endUtf16":self.end_utf16,
+        })
+    }
+}
+
+fn project_definition_fields(row: &Row<'_>, dto: &mut V) -> Result<()> {
+    let version = row
+        .get::<_, i64>("reader_semantic_version")
+        .unwrap_or_default();
+    if (3..=ps_importer::EPUB_SEMANTIC_VERSION).contains(&version) {
+        dto["semanticVersion"] = json!(version);
+    }
+    let mut fields = ReaderDefinitionFields::default();
+    if (4..=ps_importer::EPUB_SEMANTIC_VERSION).contains(&version)
+        && let Some(raw) = string(row, "reader_ranges")
+    {
+        // A malformed optional range must not take down the ordinary preview.
+        fields.definition_ranges = serde_json::from_str(&raw).unwrap_or_default();
+        fields
+            .definition_ranges
+            .retain(ReaderDefinitionRange::is_positive);
+    }
+    let stored = string(row, "resolution");
+    let resolution = if dto.get("candidates").is_some() || stored.as_deref() == Some("ambiguous") {
+        "ambiguous"
+    } else if fields.definition_ranges.is_empty()
+        || dto.get("printedPageLabel").is_some()
+        || dto.get("missingReason").is_some()
+        || !matches!(stored.as_deref(), None | Some("confirmed"))
+    {
+        "unavailable"
+    } else {
+        "confirmed"
+    };
+    fields.resolution = Some(resolution.into());
+    for range in &mut fields.definition_ranges {
+        range.hide_eligible &= resolution == "confirmed" && dto["hasHeimu"] != true;
+        fields.definition_range_verified |= range.hide_eligible;
+    }
+    let metadata = |name| string(row, name).filter(|value| !value.trim().is_empty());
+    fields.owner_chapter_key = fields
+        .definition_ranges
+        .first()
+        .map(|range| range.chapter_key.clone())
+        .or_else(|| metadata("owner_chapter_key"));
+    fields.owner_node_id = metadata("owner_node_id");
+    if resolution == "confirmed" && dto["hasHeimu"] != true {
+        fields.trusted_marker = metadata("trusted_marker");
+    }
+    // A jump can land before the marker or even in a different chapter.
+    // Never merge disjoint spans into one location that covers intervening text.
+    if resolution == "confirmed" {
+        if let [range] = fields.definition_ranges.as_slice() {
+            dto["definitionLocation"] = range.location();
+        }
+    } else if resolution != "ambiguous"
+        && fields.definition_ranges.is_empty()
+        && let Some(location) = definition_location(row, dto)
+    {
+        dto["definitionLocation"] = location;
+    }
+    if let V::Object(metadata) = serde_json::to_value(fields)? {
+        dto.as_object_mut()
+            .context("definition object")?
+            .extend(metadata);
+    }
+    Ok(())
+}
+
+// A v4/v5 database destination is a point unless the publisher recorded a range.
 // A preview may omit a marker, contain formatting or be clipped. Its length
 // and the next note's position say nothing about the end of this definition.
 fn definition_location(row: &Row<'_>, dto: &V) -> Option<V> {
     let target = &dto["target"];
     if target["type"] != "text"
         || dto.get("candidates").is_some()
-        || dto.get("printedPageLabel").is_some()
         || !row.get::<_, bool>("valid_owner").ok()?
     {
+        return None;
+    }
+    if let Some(raw) = string(row, "definition_location_json") {
+        // Old JSON may contain extra fields. Only copy the six coordinates.
+        let location: V = serde_json::from_str(&raw).ok()?;
+        let paragraph = location["startParagraphIndex"].as_u64()?;
+        let start = location["startUtf16"].as_u64()?;
+        let end_paragraph = location["endParagraphIndex"].as_u64()?;
+        let end = location["endUtf16"].as_u64()?;
+        if location["chapterKey"] != target["chapterKey"]
+            || location["chapterIndex"] != target["chapterIndex"]
+            || (end_paragraph, end) <= (paragraph, start)
+        {
+            return None;
+        }
+        return Some(json!({
+            "chapterKey":target["chapterKey"], "chapterIndex":target["chapterIndex"],
+            "startParagraphIndex":paragraph, "startUtf16":start,
+            "endParagraphIndex":end_paragraph, "endUtf16":end,
+        }));
+    }
+    // A printed locator alone supplies no definition span. An explicit,
+    // owner-checked location above remains display-only, never verified.
+    if dto.get("printedPageLabel").is_some() {
         return None;
     }
     let paragraph = target["paragraphIndex"].as_u64()?;
@@ -828,12 +1034,23 @@ fn definition_location(row: &Row<'_>, dto: &V) -> Option<V> {
     } else {
         paragraph
     };
-    let end = if present(row, "target_end_utf16") || end_paragraph != paragraph {
+    let end = if present(row, "target_end_utf16") {
         row.get::<_, u64>("target_end_utf16").ok()?
+    } else if !present(row, "target_end_paragraph")
+        && dto["truncated"] != true
+        && dto.get("missingReason").is_none()
+    {
+        // Older readers display this point even in an upgraded database.
+        // Only the unavailable, unverified branch above can reach it.
+        return Some(json!({
+            "chapterKey":target["chapterKey"], "chapterIndex":target["chapterIndex"],
+            "startParagraphIndex":paragraph, "startUtf16":start,
+            "endParagraphIndex":paragraph, "endUtf16":start,
+        }));
     } else {
-        start
+        return None;
     };
-    if (end_paragraph, end) < (paragraph, start) {
+    if (end_paragraph, end) <= (paragraph, start) {
         return None;
     }
     Some(
@@ -1039,7 +1256,18 @@ fn attach_generation(
          WHERE l.book_id=? AND l.generation=? AND l.chapter_index=?
          ORDER BY l.paragraph_index,l.ordinal",
     )?;
-    let mut body = db.prepare_cached(DEFINITION_SQL)?;
+    let has_ranges = version >= 4
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='epub_definition_ranges')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let mut body = db.prepare_cached(if has_ranges {
+        DEFINITION_SQL
+    } else {
+        LEGACY_DEFINITION_SQL
+    })?;
+    let mut nodes = owners::NodeOwners::default();
     // The definition primary key is (book, generation, id). Collect only the
     // owners' ids once, even for the legacy caller requesting all chapters.
     let mut owners = HashMap::<u64, Vec<String>>::new();
@@ -1053,12 +1281,23 @@ fn attach_generation(
                 ))
             })
             .collect();
-        let mut owned = db.prepare_cached(
+        // A range can be in a chapter with neither a jump target nor a link.
+        // UNION interns the id when the target and one or more spans coincide.
+        let mut owned = db.prepare_cached(if has_ranges {
+            "SELECT target_chapter,target_chapter_key,definition_id FROM epub_definitions
+             WHERE book_id=?1 AND generation=?2 AND target_chapter BETWEEN ?3 AND ?4
+               AND kind IN ('endnote','footnote','annotation')
+             UNION
+             SELECT r.chapter_index,r.chapter_key,r.definition_id FROM epub_definition_ranges r
+             JOIN epub_definitions d ON d.book_id=r.book_id AND d.generation=r.generation
+               AND d.definition_id=r.definition_id AND d.kind IN ('endnote','footnote','annotation')
+             WHERE r.book_id=?1 AND r.generation=?2 AND r.chapter_index BETWEEN ?3 AND ?4"
+        } else {
             "SELECT target_chapter,target_chapter_key,definition_id FROM epub_definitions
              WHERE book_id=? AND generation=? AND target_chapter BETWEEN ? AND ?
                AND kind IN ('endnote','footnote','annotation')
-             ORDER BY target_chapter,target_paragraph,target_offset_utf16,definition_id",
-        )?;
+             ORDER BY target_chapter,target_paragraph,target_offset_utf16,definition_id"
+        })?;
         let mut rows = owned.query(params![
             book,
             generation,
@@ -1109,7 +1348,8 @@ fn attach_generation(
                 let Some(row) = definitions.next()? else {
                     continue;
                 };
-                let dto = definition(row, &id)?;
+                let mut dto = definition(row, &id)?;
+                nodes.attach(db, book, &mut dto)?;
                 if dto.get("candidates").is_none() && dto.get("printedPageLabel").is_none() {
                     bodies[&id] = dto;
                 }
@@ -1133,15 +1373,25 @@ fn attach_generation(
             let channel = channel(row, &kind, &destination);
             if (channel == "navigation" && !row.get::<_, bool>("valid_chapter")?)
                 || (destination.is_null()
-                    && !present(row, "definition_id")
+                    && definition_id(row).is_none()
                     && string(row, "channel").as_deref() == Some("navigation"))
             {
                 continue;
             }
             let link_id: String = row.get("link_id")?;
+            // Legacy rows used navigation names even on in-place previews.
+            let wire_kind = match (channel, kind.as_str()) {
+                ("navigation", "chapter" | "chapter_link" | "title" | "title_link") => {
+                    "chapter_nav"
+                }
+                ("annotation", "index_reference") => "index",
+                ("annotation", "page_reference") => "cross_reference",
+                ("annotation", k) if !annotation_kind(k) => "reference",
+                (_, k) => k,
+            };
             let mut reference = json!({
                 "id":link_id, "generation":generation,
-                "channel":channel, "kind":kind, "anchor":anchor
+                "channel":channel, "kind":wire_kind, "anchor":anchor
             });
             if !destination.is_null() {
                 reference["target"] = destination;
@@ -1157,16 +1407,20 @@ fn attach_generation(
             }
             if channel == "annotation" {
                 preview(row, &mut reference);
-                let id = string(row, "definition_id").filter(|id| !id.is_empty());
+                if navigation_kind(&kind) && reference.get("originalKind").is_none() {
+                    reference["originalKind"] = json!(kind);
+                }
+                let id = definition_id(row);
                 if let Some(id) = &id {
                     reference["definitionId"] = json!(id);
                     if bodies.get(id).is_none() {
                         let mut definitions = body.query(params![book, generation, id])?;
                         if let Some(def) = definitions.next()? {
                             let mut dto = definition(def, id)?;
+                            nodes.attach(db, book, &mut dto)?;
                             // Printed locators own their definitions. Do not
                             // mask a shared footnote for one covered source.
-                            if kind == "index" && para["hasHeimu"] == true {
+                            if wire_kind == "index" && para["hasHeimu"] == true {
                                 redact(&mut dto);
                             }
                             bodies[id] = dto;
@@ -1222,6 +1476,209 @@ mod tests {
         Ok(chapters[0].take())
     }
 
+    fn note_database() -> Result<Connection> {
+        let db = database()?;
+        db.execute_batch(include_str!("../../crates/ps_db/src/v6.sql"))?;
+        db.execute_batch(
+            "UPDATE local_books SET semantic_version=4;
+             INSERT INTO epub_definitions(book_id,generation,definition_id,document_key,kind,
+                body_text,target_chapter_key,target_chapter,target_paragraph,target_offset_utf16)
+             VALUES('b',7,'n','s','endnote','note','s',0,0,2);",
+        )?;
+        Ok(db)
+    }
+
+    fn note_window(db: &Connection, index: u64, key: &str) -> Result<V> {
+        let mut chapters = [json!({"index":index,"key":key,"paragraphs":[{"text":"🌸Anote"}]})];
+        attach_generation(db, "b", 7, &mut chapters)?;
+        Ok(chapters[0]["annotationBodies"]["n"].take())
+    }
+
+    #[test]
+    fn legacy_definition_point_never_authorizes_hiding() -> Result<()> {
+        let db = note_database()?;
+        db.execute_batch(
+            "UPDATE local_books SET semantic_version=3;
+             INSERT INTO epub_definition_ranges VALUES
+               ('b',7,'n',0,'s',0,0,3,0,7,'explicit_container',1);",
+        )?;
+        let note = note_window(&db, 0, "s")?;
+        assert_eq!(note["target"]["startUtf16"], 2);
+        assert_eq!(note["body"], "note");
+        assert_eq!(note["resolution"], "unavailable");
+        assert_eq!(note["definitionRangeVerified"], false);
+        assert!(note.get("definitionRanges").is_none());
+        db.execute("UPDATE epub_definitions SET truncated=1", [])?;
+        let clipped = note_window(&db, 0, "s")?;
+        assert!(clipped.get("definitionLocation").is_none());
+        assert_eq!(clipped["definitionRangeVerified"], false);
+
+        db.execute_batch(
+            "UPDATE local_books SET semantic_version=4;
+             DELETE FROM epub_definition_ranges;
+             ALTER TABLE epub_definitions ADD COLUMN target_end_paragraph INTEGER;
+             ALTER TABLE epub_definitions ADD COLUMN target_end_utf16 INTEGER;
+             UPDATE epub_definitions SET truncated=0,target_end_paragraph=0,target_end_utf16=2;",
+        )?;
+        let empty = note_window(&db, 0, "s")?;
+        assert!(empty.get("definitionLocation").is_none());
+        assert_eq!(empty["definitionRangeVerified"], false);
+        assert!(empty.get("definitionRanges").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn positive_preview_location_cannot_override_the_published_hide_flag() -> Result<()> {
+        let db = note_database()?;
+        db.execute_batch(
+            r#"ALTER TABLE epub_definitions ADD COLUMN definition_location_json TEXT;
+               UPDATE epub_definitions SET definition_location_json='{"chapterKey":"s",
+                 "chapterIndex":0,"startParagraphIndex":0,"startUtf16":3,
+                 "endParagraphIndex":0,"endUtf16":7,"hideEligible":true}';"#,
+        )?;
+        let preview = note_window(&db, 0, "s")?;
+        assert_eq!(preview["definitionLocation"]["startUtf16"], 3);
+        assert!(preview["definitionLocation"].get("hideEligible").is_none());
+        assert_eq!(preview["definitionRangeVerified"], false);
+        db.execute(
+            "INSERT INTO epub_definition_ranges VALUES
+               ('b',7,'n',0,'s',0,0,3,0,7,'bounded_marker',0)",
+            [],
+        )?;
+        let note = note_window(&db, 0, "s")?;
+        assert_eq!(note["definitionRanges"][0]["hideEligible"], false);
+        assert_eq!(note["definitionRangeVerified"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn published_range_owns_its_chapter_independently_of_the_jump() -> Result<()> {
+        let db = note_database()?;
+        db.execute_batch(
+            "ALTER TABLE epub_definitions ADD COLUMN owner_node_id TEXT;
+             ALTER TABLE epub_definitions ADD COLUMN trusted_marker TEXT;
+             UPDATE epub_definitions SET owner_node_id='node',trusted_marker='①';
+             INSERT INTO local_books VALUES('x',7,4);
+             INSERT INTO epub_definition_ranges VALUES
+               ('b',7,'n',0,'other',1,0,3,0,7,'reciprocal_anchor',1),
+               ('b',6,'n',0,'other',1,0,1,0,2,'explicit_container',1),
+               ('x',7,'n',0,'other',1,0,0,0,1,'bounded_marker',1),
+               ('b',7,'n',1,'wrong',1,0,0,0,1,'explicit_container',1);",
+        )?;
+        let note = note_window(&db, 1, "other")?;
+        assert_eq!(note["semanticVersion"], 4);
+        assert_eq!(note["semanticGeneration"], 7);
+        assert_eq!(note["resolution"], "confirmed");
+        assert_eq!(note["definitionRangeVerified"], true);
+        assert_eq!(note["ownerChapterKey"], "other");
+        assert_eq!(note["ownerNodeId"], "node");
+        assert_eq!(note["trustedMarker"], "①");
+        assert_eq!(note["target"]["chapterKey"], "s");
+        assert_eq!(note["target"]["startUtf16"], 2);
+        assert_eq!(note["definitionLocation"]["startUtf16"], 3);
+        assert_eq!(note["definitionLocation"]["chapterKey"], "other");
+        assert_eq!(
+            note["definitionRanges"],
+            json!([{"chapterKey":"other","chapterIndex":1,
+                "startParagraphIndex":0,"startUtf16":3,"endParagraphIndex":0,"endUtf16":7,
+                "evidence":"reciprocal_anchor","hideEligible":true}])
+        );
+        assert_eq!(note_window(&db, 0, "s")?, note);
+        db.execute("UPDATE local_books SET semantic_generation=8", [])?;
+        assert!(note_window(&db, 1, "other")?.is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_spans_keep_ordinal_order_and_respect_ambiguity() -> Result<()> {
+        let db = note_database()?;
+        db.execute_batch(
+            "ALTER TABLE epub_definitions ADD COLUMN resolution TEXT;
+             INSERT INTO epub_definition_ranges VALUES
+               ('b',7,'n',1,'s',0,0,2,0,3,'bounded_marker',0),
+               ('b',7,'n',0,'s',0,0,4,1,0,'explicit_container',1);",
+        )?;
+        let note = note_window(&db, 0, "s")?;
+        assert!(note.get("definitionLocation").is_none());
+        assert_eq!(
+            note["definitionRanges"][0]["evidence"],
+            "explicit_container"
+        );
+        assert_eq!(note["definitionRanges"][0]["hideEligible"], true);
+        assert_eq!(note["definitionRanges"][1]["evidence"], "bounded_marker");
+        assert_eq!(note["definitionRanges"][1]["hideEligible"], false);
+        db.execute("UPDATE epub_definitions SET resolution='ambiguous'", [])?;
+        let ambiguous = note_window(&db, 0, "s")?;
+        assert_eq!(ambiguous["resolution"], "ambiguous");
+        assert_eq!(ambiguous["definitionRangeVerified"], false);
+        assert_eq!(ambiguous["definitionRanges"][0]["hideEligible"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_preview_cannot_grant_hiding() -> Result<()> {
+        let item = json!({
+            "type":"text","chapterKey":"s","chapterIndex":0,"paragraphIndex":0,"startUtf16":2,
+            "resolution":"ambiguous","definitionRangeVerified":true,
+            "ranges":[
+                {"chapterKey":"s","chapterIndex":0,"startParagraphIndex":0,"startUtf16":3,
+                 "endParagraphIndex":0,"endUtf16":7,"evidence":"bounded_marker","hideEligible":true},
+                {"chapterKey":"s","chapterIndex":0,"startParagraphIndex":0,"startUtf16":2,
+                 "endParagraphIndex":0,"endUtf16":2,"evidence":"bounded_marker","hideEligible":true}
+            ]
+        });
+        let projected = candidate(item, "n", 0, None).context("candidate preview")?;
+        assert_eq!(projected["resolution"], "ambiguous");
+        assert_eq!(projected["definitionRangeVerified"], false);
+        assert_eq!(projected["definitionRanges"][0]["hideEligible"], false);
+        assert!(projected["definitionRanges"].get(1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_whitelist_includes_cover_images_but_not_notes() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            "ALTER TABLE epub_links ADD COLUMN target_occurrence INTEGER;
+             INSERT INTO epub_links(book_id,generation,link_id,spine_id,chapter_index,paragraph_index,
+                ordinal,channel,kind,source_kind,start_utf16,end_utf16,label,target_document_key,
+                target_chapter_key,target_chapter,target_paragraph,target_occurrence)
+             VALUES
+               ('b',7,'a','s',0,0,0,'annotation','toc','text',2,3,'A','other','other',1,0,NULL),
+               ('b',7,'b','s',0,0,1,'annotation','chapter_nav','text',2,3,'A','other','other',1,NULL,NULL),
+               ('b',7,'c','s',0,0,2,'annotation','nav','text',2,3,'A','other','other',1,NULL,0);",
+        )?;
+        let page = chapter(&db, 7)?;
+        let refs = &page["paragraphs"][0]["inlineRefs"];
+        for (i, kind) in ["text", "chapter", "image"].iter().enumerate() {
+            assert_eq!(refs[i]["channel"], "navigation");
+            assert_eq!(refs[i]["target"]["type"], *kind);
+            assert!(refs[i].get("definitionId").is_none());
+        }
+        assert_eq!(refs[2]["target"]["occurrence"], 0);
+        db.query_row(
+            "SELECT 'navigation' AS channel, '' AS definition_id",
+            [],
+            |row| {
+                let image = json!({"type":"image"});
+                assert_eq!(channel(row, "toc", &image), "navigation");
+                assert_eq!(
+                    channel(row, "nav", &json!({"type":"auxiliary"})),
+                    "annotation"
+                );
+                for kind in ["footnote", "endnote", "index", "index_reference"] {
+                    assert_eq!(channel(row, kind, &image), "annotation");
+                }
+                Ok(())
+            },
+        )?;
+        db.query_row("SELECT 'n' AS definition_id", [], |row| {
+            assert_eq!(channel(row, "toc", &json!({"type":"text"})), "annotation");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     #[test]
     fn image_definition_and_index_preserve_occurrence_and_preview() -> Result<()> {
         let db = database()?;
@@ -1258,6 +1715,7 @@ mod tests {
         let image = json!({"type":"image","chapterKey":"plate","chapterIndex":1,"occurrence":3});
         assert_eq!(r["target"], image);
         assert_eq!(r["channel"], "annotation");
+        assert_eq!(r["kind"], "index");
         assert_eq!(r["targetOccurrence"], 3);
         assert_eq!(r["previewKind"], "image");
         assert_eq!(r["originalKind"], "internal_link");
@@ -1477,7 +1935,10 @@ mod tests {
         for (name, n) in [
             ("semanticVersion", 4),
             ("contentVersion", 6),
-            ("classifierVersion", 3),
+            (
+                "classifierVersion",
+                ps_importer::EPUB_CLASSIFIER_VERSION + 1,
+            ),
             ("semanticGeneration", 6),
         ] {
             chapters[0] = current.clone();
@@ -1864,7 +2325,7 @@ fn published_window_keeps_groups_ruby_and_deduplicated_references() -> Result<()
     assert_eq!(ruby["semanticRole"], "ruby");
     assert_eq!(ruby["verticalAlign"], "middle");
     assert_eq!(chapter["titleMetadata"]["display"], "none");
-    assert_eq!(result["toc"][1]["title"], "第 2 章");
+    assert_eq!(result["toc"][1]["title"], "未命名章节 2");
     assert!(!result["toc"].to_string().contains("秘密"));
     illustrations::wait_for_upgrade(&client.personal, &book);
     let hidden = client.load_window(&book, &json!({"mode":"chapter","chapterIndex":1}))?;

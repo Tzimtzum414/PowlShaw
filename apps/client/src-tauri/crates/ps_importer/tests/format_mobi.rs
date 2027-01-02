@@ -64,7 +64,11 @@ fn page_breaks_and_paragraphs() -> Result<()> {
                     .map(String::from)
                     .to_vec()
             ),
-            ("part-1-1", "没有标题的一节", vec!["没有标题的一节".into()]),
+            (
+                "part-1-1",
+                "第一章 渡口（续）",
+                vec!["没有标题的一节".into()]
+            ),
         ]
     );
     Ok(())

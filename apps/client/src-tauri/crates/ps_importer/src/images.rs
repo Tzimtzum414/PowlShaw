@@ -4,7 +4,7 @@ use roxmltree::Node;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 
-pub const CLASSIFIER_VERSION: i64 = 2;
+pub const CLASSIFIER_VERSION: i64 = 3;
 
 #[derive(Default)]
 pub struct Raster {
@@ -121,6 +121,8 @@ pub struct DisplayHint {
 pub struct Classification {
     pub kind: &'static str,
     pub semantic: &'static str,
+    /// Printed number on this icon. Resource and occurrence ordinals are unrelated.
+    pub trusted_marker: Option<u32>,
     pub placement: &'static str,
     pub action: &'static str,
     pub confidence: &'static str,
@@ -266,6 +268,7 @@ impl Layout {
         Classification {
             kind,
             semantic,
+            trusted_marker: None,
             placement,
             action,
             confidence,
@@ -317,6 +320,152 @@ fn circled_number(label: &str) -> bool {
         chars.next(),
         Some('①'..='⑳' | '⓪'..='⓿' | '❶'..='➓' | '㉑'..='㉟' | '㊱'..='㊿')
     ) && chars.next().is_none()
+}
+
+fn marker_number(label: &str) -> Option<u32> {
+    let label = label.trim();
+    if circled_number(label) {
+        let c = label.chars().next()? as u32;
+        return Some(match c {
+            0x24ea | 0x24ff => 0,
+            0x2460..=0x2473 => c - 0x2460 + 1,
+            0x24eb..=0x24f4 => c - 0x24eb + 11,
+            0x24f5..=0x24fe => c - 0x24f5 + 1,
+            0x2776..=0x277f => c - 0x2776 + 1,
+            0x3251..=0x325f => c - 0x3251 + 21,
+            0x32b1..=0x32bf => c - 0x32b1 + 36,
+            _ => return None,
+        });
+    }
+    let digits = [('[', ']'), ('［', '］'), ('【', '】')]
+        .into_iter()
+        .find_map(|(l, r)| label.strip_prefix(l)?.strip_suffix(r))
+        .unwrap_or(label);
+    if digits.is_empty() || digits.chars().take(7).count() > 6 {
+        return None;
+    }
+    digits.chars().try_fold(0, |value, c| {
+        let digit = match c {
+            '０'..='９' => c as u32 - '０' as u32,
+            _ => c.to_digit(10)?,
+        };
+        Some(value * 10 + digit)
+    })
+}
+
+// Only local, human-readable labels can supply a number. In particular an
+// href fragment, a filename and data-ps-note-icon are never printed labels.
+fn trusted_marker(n: Node) -> Option<u32> {
+    let mut number = None;
+    for a in n.ancestors() {
+        let tag = a.tag_name().name();
+        if !matches!(tag, "img" | "image" | "svg" | "a") {
+            if inline_container(tag) {
+                continue;
+            }
+            break;
+        }
+        let title = if tag == "svg" {
+            a.children()
+                .find(|c| c.has_tag_name("title"))
+                .and_then(|c| c.text())
+        } else {
+            None
+        };
+        for value in [
+            a.attribute("alt"),
+            a.attribute("aria-label"),
+            a.attribute("title"),
+            title,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(marker_number)
+        {
+            if number.is_some_and(|prior| prior != value) {
+                return None;
+            }
+            number = Some(value);
+        }
+    }
+    number
+}
+
+fn cover_label(value: &str) -> bool {
+    if value.len() > 64 {
+        return false;
+    }
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "cover"
+            | "cover-image"
+            | "cover_image"
+            | "coverpage"
+            | "cover-page"
+            | "coverimage"
+            | "doc-cover"
+            | "front-cover"
+            | "frontcover"
+            | "book cover"
+            | "封面"
+    )
+}
+
+/// A cover hint only applies to the sole artwork on a page. SVG metadata
+/// and the HTML title do not count as body text.
+pub(crate) fn is_cover_image(n: Node) -> bool {
+    if !matches!(n.tag_name().name(), "img" | "image") {
+        return false;
+    }
+    let root = n.document().root_element();
+    let page = n
+        .ancestors()
+        .find(|a| a.has_tag_name("body"))
+        .unwrap_or(root);
+    let src = n.attribute("src").or_else(|| href(n)).unwrap_or("");
+    let file = src
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let named = cover_label(file.rsplit_once('.').map_or(file, |(stem, _)| stem))
+        || n.ancestors().filter(Node::is_element).any(|a| {
+            (a.has_tag_name("svg")
+                && a.children()
+                    .any(|c| c.has_tag_name("title") && c.text().is_some_and(cover_label)))
+                || ["alt", "title", "aria-label", "id"]
+                    .into_iter()
+                    .filter_map(|key| a.attribute(key))
+                    .any(cover_label)
+                || [
+                    a.attribute(("http://www.idpf.org/2007/ops", "type")),
+                    a.attribute("role"),
+                    a.attribute("class"),
+                ]
+                .into_iter()
+                .flatten()
+                .flat_map(str::split_ascii_whitespace)
+                .any(cover_label)
+        })
+        || root
+            .first_element_child()
+            .filter(|a| a.has_tag_name("head"))
+            .is_some_and(|head| {
+                head.children()
+                    .any(|a| a.has_tag_name("title") && a.text().is_some_and(cover_label))
+            });
+    named
+        && page.descendants().all(|a| {
+            if matches!(a.tag_name().name(), "img" | "image") {
+                return a == n;
+            }
+            !a.is_text()
+                || a.text().is_none_or(|text| text.trim().is_empty())
+                || a.ancestors()
+                    .any(|p| matches!(p.tag_name().name(), "title" | "desc" | "style" | "script"))
+        })
 }
 
 #[derive(Default)]
@@ -594,6 +743,9 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
     if fixed {
         return layout.result("fixed-page", "fixed-page", "fixed", "zoom", "explicit");
     }
+    if is_cover_image(n) {
+        return layout.result("illustration", "cover", "block", "zoom", "explicit");
+    }
 
     let alt = n.attribute("alt").unwrap_or("").trim();
     let single_han = alt.chars().next().is_some_and(han) && alt.chars().count() == 1;
@@ -634,13 +786,13 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
             || (circled && !e.figure)
             || (e.note_label && (superscript || relative.is_some() || number))
             || (superscript && (number || relative.is_some()) && !single_han && !icon));
-    let marker = !e.definition
+    let marker = !formula && !ornament && (linked_note || tiny_reference);
+    if (e.reference || marker)
+        && !e.definition
         && !e.non_note_link
-        && !formula
-        && !ornament
-        && (linked_note || tiny_reference);
-    if e.reference || marker {
-        return layout.result(
+        && !n.ancestors().any(crate::publisher_styles::is_toc_region)
+    {
+        let mut result = layout.result(
             "note-icon",
             "note-icon",
             "inline",
@@ -651,6 +803,8 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
                 "corroborated"
             },
         );
+        result.trusted_marker = trusted_marker(n);
+        return result;
     }
 
     let block = layout.block || e.figure;
@@ -778,6 +932,71 @@ mod tests {
             .find(|n| matches!(n.tag_name().name(), "img" | "image"))
             .unwrap();
         classify_detailed(n, r, false, hint)
+    }
+
+    #[test]
+    fn image_only_covers_outrank_badges_and_decorations() {
+        let r = raster(32, 32, true);
+        for xml in [
+            "<body id='cover'><a href='book.xhtml'><img class='ornament' alt='①'/></a></body>",
+            "<body xmlns:e='http://www.idpf.org/2007/ops' e:type='cover'><svg><title>封面</title><image href='stamp.jpg'/></svg></body>",
+            "<html><head><title>Cover</title></head><body><p class='note'><img class='note-icon' alt='1'/></p></body></html>",
+            "<body><img src='../Images/Cover.jpg?size=1' alt='logo'/></body>",
+        ] {
+            let c = classify_one(xml, &r, &DisplayHint::default());
+            assert_eq!(
+                (c.kind, c.semantic, c.placement, c.action, c.trusted_marker),
+                ("illustration", "cover", "block", "zoom", None),
+                "{xml}"
+            );
+        }
+        let doc = Document::parse("<body class='cover'><img/></body>").unwrap();
+        let img = doc.root_element().first_element_child().unwrap();
+        assert_eq!(classify(img, &r, true), "fixed-page");
+        for xml in [
+            "<body><p>正文<img src='cover.png'/></p></body>",
+            "<body class='cover'><img/><img/></body>",
+            "<body><img src='covers/ornament.png'/></body>",
+        ] {
+            assert_ne!(
+                classify_one(xml, &r, &DisplayHint::default()).semantic,
+                "cover"
+            );
+        }
+    }
+
+    #[test]
+    fn only_printed_image_numbers_are_trusted() {
+        let r = raster(24, 24, true);
+        for (markup, number) in [
+            ("<img/>", None),
+            ("<img src='note-9.png' data-ps-note-icon='1'/>", None),
+            ("<img alt='note 9'/>", None),
+            ("<img alt='1' title='2'/>", None),
+            ("<img alt='※'/>", None),
+            ("<img alt='⑮'/>", Some(15)),
+            ("<img alt='【２３】'/>", Some(23)),
+            ("<img aria-label='[7]'/>", Some(7)),
+            (
+                "<svg><title>❷</title><image href='icon.png'/></svg>",
+                Some(2),
+            ),
+        ] {
+            let xml =
+                format!("<ol start='9'><li><a id='fnref8' href='#fn6'>{markup}</a></li></ol>");
+            let c = classify_one(&xml, &r, &DisplayHint::default());
+            assert_eq!((c.kind, c.trusted_marker), ("note-icon", number), "{xml}");
+        }
+        for xml in [
+            "<nav><a class='noteref' href='#fn1'><img alt='1'/></a></nav>",
+            "<aside role='doc-footnote'><img class='note-marker' alt='①'/></aside>",
+            "<div class='toc-list'><a href='#fn1'><img alt='1'/></a></div>",
+            "<body><h1>Table of Contents</h1><blockquote><a href='#fn1'><img alt='1'/></a></blockquote></body>",
+        ] {
+            let c = classify_one(xml, &r, &DisplayHint::default());
+            assert_ne!(c.kind, "note-icon", "{xml}");
+            assert_eq!(c.trusted_marker, None);
+        }
     }
 
     #[test]

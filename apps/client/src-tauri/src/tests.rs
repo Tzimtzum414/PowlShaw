@@ -112,10 +112,11 @@ fn port_matches_registered_names_arguments_and_local_permissions() -> Result<()>
         } else {
             assert_eq!(fields(name), Some(keys.as_slice()), "{name}");
         }
-        // The small-file shortcut and the direct import both use this command.
+        // Font imports and window/annotation reads each share a command.
+        // Every invocation must still match the same argument allowlist above.
         let first = found.insert(format!("allow-{}", name.replace('_', "-")));
         assert!(
-            first || name == "fonts_import_custom",
+            first || matches!(name, "fonts_import_custom" | "reader_load_window"),
             "duplicate command: {name}"
         );
     }

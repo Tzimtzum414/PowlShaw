@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
+  READER_CATALOG_VERSION,
   READER_CLASSIFIER_VERSION,
   READER_CONTENT_VERSION,
   READER_SEMANTIC_VERSION,
+  readerSemanticVersionsSchema,
 } from "@powlshaw/contracts";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ReaderChapter } from "../apps/client/src/ports/types";
@@ -45,10 +47,20 @@ function modalMarkup(props: Pick<AnnotationModalProps, "candidates" | "originalN
   );
 }
 
-it("matches the EPUB importer versions for content, semantics and image classification", () => {
-  expect([READER_CONTENT_VERSION, READER_SEMANTIC_VERSION, READER_CLASSIFIER_VERSION]).toEqual([
-    5, 3, 2,
-  ]);
+it("keeps v3 annotations readable after adding the v1 catalog to v4 semantics", () => {
+  const versions = {
+    contentVersion: READER_CONTENT_VERSION,
+    semanticVersion: READER_SEMANTIC_VERSION,
+    classifierVersion: READER_CLASSIFIER_VERSION,
+  };
+  expect(versions).toEqual({ contentVersion: 5, semanticVersion: 4, classifierVersion: 3 });
+  expect(READER_CATALOG_VERSION).toBe(1);
+  expect(readerSemanticVersionsSchema.parse(versions)).toEqual(versions);
+  const legacy = { ...versions, semanticVersion: 3 };
+  expect(readerSemanticVersionsSchema.parse(legacy)).toEqual(legacy);
+  expect(readerSemanticVersionsSchema.safeParse({ ...versions, semanticVersion: 5 }).success).toBe(
+    false,
+  );
 });
 
 // Vitest runs in Node. Supply the host operations needed by React's delegated
@@ -57,6 +69,7 @@ function noteHost() {
   const document = Object.assign(new EventTarget(), {
     activeElement: null as HostElement | null,
     createElement: (tag: string): HostElement => new HostElement(tag),
+    createElementNS: (_ns: string, tag: string): HostElement => new HostElement(tag),
     createTextNode: (textContent: string) => ({ nodeType: 3, textContent }),
   });
   class HostElement extends EventTarget {
@@ -146,7 +159,8 @@ function noteHost() {
     render: (element: unknown) => act(() => root.render(element)),
     async click(label: RegExp) {
       const target = container.elements.find(
-        (el) => el.tagName === "button" && label.test(el.attributes.get("aria-label") ?? ""),
+        (el) =>
+          el.tagName === "button" && label.test(el.attributes.get("aria-label") ?? el.textContent),
       );
       if (!target) throw new Error(`No button matching ${label}`);
       await act(async () => {
@@ -205,7 +219,7 @@ describe("annotation cards", () => {
     expect(onJump).not.toHaveBeenCalled();
   });
 
-  it("shows same-label candidates separately with their own source, text and action", () => {
+  it("offers locations before revealing a same-label candidate or its action", () => {
     const html = modalMarkup({
       candidates: [
         { id: "a", label: "7", source: "甲卷", body: "甲段", target },
@@ -220,10 +234,10 @@ describe("annotation cards", () => {
     });
     const entries = html.match(/<li\b[^>]*>[\s\S]*?<\/li>/g) ?? [];
     expect(entries).toHaveLength(2);
-    expect(entries[0]).toMatch(/甲卷.*甲段.*查看原文/);
-    expect(entries[0]).not.toMatch(/乙卷|乙段/);
-    expect(entries[1]).toMatch(/乙卷.*乙段.*查看原文/);
-    expect(entries[1]).not.toMatch(/甲卷|甲段/);
+    expect(html).toContain("选择注释");
+    expect(entries[0]).not.toEqual(entries[1]);
+    expect(entries[1]).toContain("第 9 段");
+    expect(html).not.toMatch(/甲卷|甲段|乙卷|乙段|查看原文|1\.\s*封面/);
   });
 
   it("retains the original note and offers reparsing without copying a placeholder or guessing a jump", () => {
@@ -303,6 +317,36 @@ describe("endnote navigation", () => {
     return html.match(/<article\b[\s\S]*?<\/article>/)?.[0] ?? "";
   }
 
+  it.each(["nav", "toc", "chapter_nav"] as const)(
+    "keeps an unloaded %s destination on the navigation channel",
+    (kind) => {
+      const article = renderArticle({
+        ...chapter,
+        paragraphs: [
+          {
+            index: 0,
+            id: "contents",
+            text: "①",
+            inlineRefs: [
+              {
+                id: "link",
+                channel: "navigation",
+                kind,
+                anchor: { type: "text", label: "①", startUtf16: 0, endUtf16: 1 },
+                target: { type: "chapter", chapterIndex: 5, chapterKey: "unloaded" },
+              },
+            ],
+          },
+        ],
+      });
+      expect(article).toContain('class="reader-internal-link"');
+      expect(article).toContain('data-inline-ref-id="link"');
+      expect(article).not.toMatch(
+        /inline-note-trigger|inline-note-anchor|data-note-marker|章末注释/,
+      );
+    },
+  );
+
   it("renders both chapter-end entries in full before any marker is activated", () => {
     const entries = ["第一条译注", "第二条校注"].map((text, i) => ({
       id: "end-" + i,
@@ -330,6 +374,8 @@ describe("endnote navigation", () => {
     channel: "annotation",
     kind: "endnote",
     definitionId: "n1",
+    resolution: "confirmed",
+    semanticGeneration: 7,
     anchor,
   } as const;
   const annotated = {
@@ -342,6 +388,10 @@ describe("endnote navigation", () => {
         id: "n1",
         kind: "endnote",
         body: "第一条译注",
+        resolution: "confirmed",
+        ownerChapterKey: chapter.key,
+        semanticGeneration: 7,
+        trustedMarker: "[1]",
         backlinks: [
           {
             refId: reference.id,
@@ -376,7 +426,8 @@ describe("endnote navigation", () => {
       },
     });
     expect(article).toContain("新段落正文");
-    expect(article).toContain("第一条译注");
+    expect(article).toContain("章末注释（1）");
+    expect(article).not.toContain("第一条译注");
     expect(article).not.toMatch(/索引摘录|<details\b|<summary\b/);
   });
 
@@ -408,7 +459,7 @@ describe("endnote navigation", () => {
   });
 
   it.each(["footnote", "endnote"] as const)(
-    "deduplicates native point-only %s definitions without consuming adjacent prose",
+    "retains both printed paragraphs for point-only %s definitions without consuming adjacent prose",
     (kind) => {
       const article = renderArticle({
         ...annotated,
@@ -437,7 +488,9 @@ describe("endnote navigation", () => {
       expect(article.match(/独立注释/g)).toHaveLength(1);
       expect(article.match(/注释续段/g)).toHaveLength(1);
       expect(article).toContain("下一段正文");
-      expect(article).toContain("查看原文");
+      expect(article).not.toContain("查看原文");
+      expect(article).toContain('data-para-index="1"');
+      expect(article).toContain('data-para-index="2"');
     },
   );
 
@@ -469,18 +522,26 @@ describe("endnote navigation", () => {
             endUtf16: 9,
           },
         },
-        n2: { id: "n2", kind: "endnote", body: "仅有结构化的校注" },
+        n2: {
+          id: "n2",
+          kind: "endnote",
+          body: "仅有结构化的校注",
+          resolution: "confirmed",
+          ownerChapterKey: chapter.key,
+          semanticGeneration: 7,
+        },
       },
     });
     expect(article.match(/第一条译注/g)).toHaveLength(1);
-    expect(article.match(/仅有结构化的校注/g)).toHaveLength(1);
-    expect(article).not.toContain('data-para-index="2"');
+    expect(article).toContain("章末注释（2）");
+    expect(article).not.toContain("仅有结构化的校注");
+    expect(article).toContain('data-para-index="2"');
     expect(article).toContain("𠮷的");
   });
 
   it.each([
-    ["number", /^\[1\] 查看原文$/],
-    ["view original", /^查看原文 \[1\]/],
+    ["number", /^注释 1 查看原文$/],
+    ["view original", /^查看原文 注释 1/],
   ] as const)("jumps from the %s button and restores that control on return", async (_, label) => {
     const host = noteHost();
     const { history, apply } = navigation(annotated);
@@ -491,6 +552,9 @@ describe("endnote navigation", () => {
       onReparse: vi.fn(),
     };
     await host.render(createElement(EndnoteList, props));
+    expect(host.container.textContent).not.toContain("第一条译注");
+    await host.click(/^章末注释（1）/);
+    expect(host.container.textContent).toContain("第一条译注");
     const control = await host.click(label);
     expect(apply).toHaveBeenCalledWith(
       {
@@ -516,7 +580,7 @@ describe("endnote navigation", () => {
     expect(history.canGoBack).toBe(false);
   });
 
-  it("keeps the recovery hint out of copyable text when an endnote has no body or source", () => {
+  it("omits an unconfirmed endnote and keeps recovery in the note dialog", () => {
     const missing = {
       id: "n1",
       kind: "endnote",
@@ -524,7 +588,11 @@ describe("endnote navigation", () => {
       previewKind: "unavailable",
     } as const;
     const article = renderArticle({ ...chapter, annotationBodies: { n1: missing } });
-    expect(article).toMatch(/user-select:none[^>]*>原书注文缺失/);
+    expect(article).not.toContain("章末注释");
+    const dialog = modalMarkup({ candidates: [missing] });
+    expect(dialog).toMatch(/role="status"[^>]*select-none/);
+    expect(dialog).toContain("重新解析");
+    expect(dialog).not.toMatch(/暂无可用的注释内容|复制|查看原文/);
     expect(article).not.toMatch(/暂无可用的注释内容|复制|查看原文/);
     expect(getNoteContent(missing).text).toBe("");
   });

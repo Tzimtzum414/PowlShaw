@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
+import type { ReaderCatalog } from "@powlshaw/contracts";
 import { expect, it } from "vitest";
 import { detectPlatform } from "../apps/client/src/lib/platform";
 import { resolveTypography, typographyVars } from "../apps/client/src/lib/typography";
 import type { ReaderChapter, ReaderTypographyPrefs } from "../apps/client/src/ports/types";
 import { BookWindow } from "../apps/client/src/reader/book-window";
+import { computeLogicalCounts, findCurrentTocPath } from "../apps/client/src/reader/logicalToc";
 import {
   folioPreference,
   formatFolio,
@@ -56,6 +58,57 @@ it("keeps measured leaves when a window evicts a chapter and isolates changed la
   expect(measureBookPages("window", view.chapters, 3, "B", 2).before).toBe(4);
   expect(measureBookPages("another", view.chapters, 3, "A", 2).before).toBe(4);
   view.close();
+});
+
+it("keeps all 125 physical page weights when the catalog groups them into 26 chapters", async () => {
+  const physical = Array.from({ length: 125 }, (_, index) => ({
+    index,
+    key: `spine-${index}`,
+    title: index === 124 ? "第26章" : index % 5 === 0 ? `第${index / 5 + 1}章` : "续页",
+    wordCount: 450,
+  }));
+  const starts = physical.filter((item) => item.title !== "续页");
+  const logicalToc: ReaderCatalog = {
+    version: 1,
+    generation: 7,
+    chapterCount: 26,
+    nodes: starts.map(({ key, index, title }, order) => ({
+      id: `chapter-${order}`,
+      parentId: null,
+      order,
+      depth: 0,
+      kind: "chapter",
+      title,
+      titleSource: "nav",
+      target: { chapterKey: key, chapterIndex: index },
+      defaultCollapsed: false,
+      countAsChapter: true,
+    })),
+  };
+  const current = { ...body(1), ...physical[81]! };
+  const view = new BookWindow(
+    {
+      loadBookChapters: async () => [],
+      loadBookWindow: async () => ({ toc: physical, logicalToc, chapters: [current] }),
+    },
+    "logical-pages",
+  );
+  try {
+    await view.open({ mode: "open", chapterIndex: current.index });
+    expect(view.chapters).toHaveLength(125);
+    expect(computeLogicalCounts(view.logicalToc)).toEqual({
+      chapterCount: 26,
+      sectionCount: 0,
+      nodeCount: 26,
+    });
+    const position = { chapterKey: current.key, chapterIndex: current.index };
+    expect(findCurrentTocPath(view.logicalToc, position).currentNode?.title).toBe("第17章");
+    const pages = measureBookPages("logical-pages", view.chapters, current.index, "A", 1);
+    expect(pages.chapterPages).toEqual(Array(125).fill(1));
+    expect(pageNumbers(pages, 0, false)).toMatchObject({ bookPage: 82, bookTotal: 125 });
+  } finally {
+    view.close();
+  }
 });
 
 it("counts image blocks and paragraph breaks and falls back when no weights are known", () => {

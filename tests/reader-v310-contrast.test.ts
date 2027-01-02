@@ -12,6 +12,9 @@ import { resolveChapterTypography } from "../apps/client/src/reader/typographyRe
 
 // Use the same local PostCSS and WCAG implementation as the Web contrast audit.
 const webRequire = createRequire(new URL("../apps/web/package.json", import.meta.url));
+const { contrastFailures } = createRequire(import.meta.url)("./client-v3101-visual.mjs") as {
+  contrastFailures(vars: Declarations): string[];
+};
 type Declarations = Record<string, string>;
 interface Rule {
   selectors: string[];
@@ -77,12 +80,12 @@ function color(vars: Declarations, name: string) {
   return value;
 }
 
-// The note marker mixes the default vermilion text with body ink. Resolve
-// its actual weight, including on the darker reader's whisper panel.
+// The reading paper supplies the accent even if the shell theme differs.
 function auditClient(label: string, vars: Declarations) {
-  const ink = reader(".ps-reader-root")["--reader-note-ink"];
+  expect(contrastFailures(vars), label).toEqual([]);
+  const ink = client(".ps-reader-root")["--reader-note-ink"];
   const mix = ink?.match(
-    /^color-mix\(\s*in oklab, var\(--reading-accent, var\(--accent-vermilion-ink\)\) ([\d.]+)%, var\(--ink-primary\)\s*\)$/,
+    /^color-mix\(\s*in oklab, var\(--accent-vermilion-ink\) ([\d.]+)%, var\(--ink-primary\)\s*\)$/,
   );
   if (!mix) throw new Error("Unexpected V3 note ink " + ink);
   const stops = [color(vars, "--ink-primary"), color(vars, "--accent-vermilion-ink")];
@@ -173,7 +176,7 @@ describe("3.10 reader paper contrast", () => {
     });
   }
 
-  it("V3 uses the resolved CSS values of all 16 papers and all three dim levels", () => {
+  it("checks all 16 V3 papers, including undimmed night and all three dim levels", () => {
     expect(DAY_READING_PAPERS.map((p) => p.key).sort()).toEqual([...day].sort());
     expect(NIGHT_READING_PAPERS.map((p) => p.key).sort()).toEqual([...night].sort());
     for (const key of day) {
@@ -227,6 +230,34 @@ describe("3.10 coarse pointer targets", () => {
       }
     }
     expect(resolveInlineHit(host, 50, 50, false)?.kind).toBe("exact");
+    expect(resolveInlineHit(host, 27.99, 50, true)).toBeNull();
+    expect(resolveInlineHit(host, 50, 72.01, true)).toBeNull();
+  });
+
+  it("preserves both nearby choices but gives visible ink priority over padding", () => {
+    const marker = (inlineRefId: string, left: number, hidden = false) => ({
+      dataset: { inlineRefId },
+      closest: () => (hidden ? {} : null),
+      getClientRects: () => [{ left, right: left + 8, top: 30, bottom: 42, width: 8, height: 12 }],
+    });
+    const host = {
+      ownerDocument: { defaultView: { innerWidth: 320, innerHeight: 568 } },
+      querySelectorAll: () => [
+        marker("copy", 46, true),
+        marker("a", 34),
+        marker("b", 58),
+        marker("outside", 320),
+      ],
+    } as unknown as HTMLElement;
+    const hit = resolveInlineHit(host, 50, 36, true);
+    expect(hit?.kind).toBe("ambiguous");
+    if (hit?.kind === "ambiguous") {
+      expect(hit.candidates.map((item) => item.refId).sort()).toEqual(["a", "b"]);
+    }
+    expect(resolveInlineHit(host, 50, 36, false)).toBeNull();
+    expect(resolveInlineHit(host, 58, 36, true)).toMatchObject({ kind: "exact", refId: "b" });
+    expect(resolveInlineHit(host, 319, 36, true)).toBeNull();
+    expect(resolveInlineHit(host, 320, 36, true)).toBeNull();
   });
 
   it("keeps V3 modal actions and the chapter-end hit extension at least 44px", () => {
@@ -304,7 +335,7 @@ describe("3.10 single note frames", () => {
         color: "var(--ink-primary)",
       });
       checkFrame(card, tokens, true);
-      expect(read("client/src/reader/AnnotationModal.tsx")).toContain(
+      expect(read("client/src/reader/NoteCandidatePicker.tsx")).toContain(
         "ps-dialog-panel reader-float",
       );
       const panel = inline(".ps-reader-root .annotation-modal > .ps-dialog-panel");
@@ -355,7 +386,13 @@ describe("3.10 single note frames", () => {
     const endnotes = read("client/src/reader/EndnoteList.tsx");
     expect(endnotes).toContain('className="reader-endnote-list"');
     expect(endnotes).toContain('className="reader-endnote"');
-    expect(endnotes).not.toMatch(/<(?:details|summary)\b|\b(?:borderBlockEnd|boxShadow)\s*:/);
+    // A disclosure may wrap the list. The list and its entries still share a single rule.
+    expect(endnotes).not.toMatch(/\b(?:borderBlockEnd|boxShadow)\s*:/);
+    expect(endnotes).toMatch(/<section\b[^>]*\bclassName="reader-endnote-list"/);
+    expect(endnotes).toMatch(/<ol\b[^>]*\brole="list"/);
+    expect(reader("section.reader-endnote-list")["border-block-start"]).toBe(
+      "1px solid var(--reader-rule)",
+    );
     expect(reader(".reader-endnote-list")).not.toHaveProperty("border-block-start");
     expect(reader(".reader-endnote > :first-child").color).toBe("var(--reader-note-ink)");
     const first = footnote + ":not( .reader-endnote-list *, " + footnote + " + * )";

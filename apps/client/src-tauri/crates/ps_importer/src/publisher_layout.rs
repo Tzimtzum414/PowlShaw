@@ -33,9 +33,12 @@ fn group_kind(n: Node, style: &V) -> Option<&'static str> {
         "figure" => return Some("figure"),
         "ol" | "ul" | "dl" => return Some("list"),
         "table" => return Some("table"),
-        "blockquote" => return Some("quote"),
+        "p" => return (style["semanticRole"] == "toc").then_some("toc"),
+        "li" | "dd" if crate::publisher_styles::is_single_note_container(n) => {
+            return Some("notes");
+        }
         "div" | "section" | "article" | "body" | "aside" | "nav" | "main" | "header" | "footer"
-        | "address" => {}
+        | "address" | "blockquote" => {}
         _ => return None,
     }
     // Use only this element's role. Inherited text roles must not create a
@@ -93,6 +96,41 @@ struct Groups {
 impl Groups {
     fn classify(&self, n: Node, style: &mut V) -> Option<&'static str> {
         let mut kind = group_kind(n, style);
+        let in_toc = self
+            .active
+            .iter()
+            .any(|(_, i)| self.data[*i]["kind"] == "toc");
+        if in_toc || kind == Some("toc") {
+            // Converters use quoted paragraphs for indentation and dashed
+            // link borders for leaders. Keep the navigation and its text,
+            // without painting a quotation bar or a second annotation rule.
+            let fields = style.as_object_mut()?;
+            fields.remove("borderLeft");
+            if fields
+                .get("borderBottom")
+                .is_some_and(|b| matches!(b["style"].as_str(), Some("dashed" | "dotted")))
+            {
+                fields.remove("borderBottom");
+            }
+            if fields.get("whiteSpace").and_then(V::as_str) == Some("nowrap") {
+                fields.remove("whiteSpace");
+            }
+            if matches!(
+                style["semanticRole"].as_str(),
+                Some("quote" | "footnote" | "box" | "aside" | "callout")
+            ) {
+                style["semanticRole"] = json!("toc");
+            }
+            if in_toc
+                && matches!(
+                    kind,
+                    Some("toc" | "quote" | "notes" | "box" | "aside" | "callout")
+                )
+            {
+                return None;
+            }
+            return kind;
+        }
         if kind.is_none() && !text_block(n.tag_name().name()) {
             return None;
         }
@@ -682,11 +720,12 @@ impl<'a> Publisher<'a> {
                     document_role = match crate::publisher_styles::role(n) {
                         Some(r @ ("toc" | "title_page" | "copyright" | "epigraph")) => r,
                         Some("footnote") => "notes",
-                        _ => match n.attribute(("http://www.idpf.org/2007/ops", "type")) {
-                            Some(v) if v.contains("frontmatter") => "frontmatter",
-                            Some(v) if v.contains("backmatter") => "backmatter",
-                            _ => "body",
-                        },
+                        _ => n
+                            .attribute(("http://www.idpf.org/2007/ops", "type"))
+                            .unwrap_or("")
+                            .split_ascii_whitespace()
+                            .find(|v| matches!(*v, "frontmatter" | "backmatter"))
+                            .unwrap_or("body"),
                     };
                 }
                 if let Some(kind) = kind {
@@ -1031,6 +1070,79 @@ mod tests {
             assert_eq!(pair[1]["parentId"], pair[0]["id"]);
             assert_eq!(pair[1]["start"], i);
             assert_eq!(pair[0]["endExclusive"], i + 1);
+        }
+    }
+
+    #[test]
+    fn printed_contents_uses_navigation_without_quote_or_annotation_rules() {
+        let (layout, styles) = render(
+            r##"<body><p>Table of <b>Contents</b></p>
+            <blockquote style="border-left:2px solid;white-space:nowrap">
+                <p class="quote"><a href="one.xhtml" style="border-bottom:1px dashed">One</a></p>
+                <div class="box"><p class="note"><a href="#fn2">Two</a></p></div>
+            </blockquote></body>"##,
+            &["Table of Contents", "One", "Two"],
+        );
+        assert_eq!(layout["documentRole"], "toc");
+        let groups = layout["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["kind"], "toc");
+        assert_eq!(groups[0]["endExclusive"], 3);
+        for row in ["1", "2"] {
+            assert_eq!(layout["paragraphs"][row]["role"], "toc");
+        }
+        for s in styles.as_object().unwrap().values() {
+            assert!(s["borderLeft"].is_null() && s["borderBottom"].is_null());
+            assert_ne!(s["whiteSpace"], "nowrap");
+            assert!(!matches!(
+                s["semanticRole"].as_str(),
+                Some("quote" | "footnote")
+            ));
+        }
+    }
+
+    #[test]
+    fn local_contents_does_not_own_later_quotes_or_prose() {
+        let (layout, _) = render(
+            r#"<body><h1>目錄</h1><blockquote><p><a href="a.xhtml">甲</a></p></blockquote>
+               <p>正文</p><blockquote><p>引文</p></blockquote></body>"#,
+            &["目錄", "甲", "正文", "引文"],
+        );
+        assert_eq!(layout["documentRole"], "body");
+        let groups = layout["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["kind"], "toc");
+        assert_eq!(groups[0]["endExclusive"], 2);
+        assert!(layout["paragraphs"]["2"]["groupId"].is_null());
+        assert_eq!(groups[1]["kind"], "quote");
+        assert_eq!(layout["paragraphs"]["3"]["role"], "quote");
+    }
+
+    #[test]
+    fn only_an_individual_note_owns_its_continuation() {
+        for attr in [
+            "id='fn1'",
+            "role='doc-footnote'",
+            "e:type='endnote'",
+            "e:type='rearnote'",
+        ] {
+            let xml = format!(
+                "<body xmlns:e='http://www.idpf.org/2007/ops'><div class='notes'>
+                 <aside {attr}><p>A</p><p>B</p></aside><p>C</p><p>D</p></div></body>"
+            );
+            let (layout, _) = render(&xml, &["A", "B", "C", "D"]);
+            let rows = &layout["paragraphs"];
+            let groups = layout["groups"].as_array().unwrap();
+            assert_eq!(groups.len(), 1, "{attr}");
+            assert_eq!(groups[0]["kind"], "notes");
+            assert_eq!(groups[0]["endExclusive"], 2);
+            for row in ["0", "1"] {
+                assert_eq!(rows[row]["role"], "footnote");
+                assert_eq!(rows[row]["groupId"], groups[0]["id"]);
+            }
+            for row in ["2", "3"] {
+                assert!(rows[row]["role"].is_null() && rows[row]["groupId"].is_null());
+            }
         }
     }
 

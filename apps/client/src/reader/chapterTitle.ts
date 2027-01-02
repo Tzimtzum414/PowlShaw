@@ -1,4 +1,5 @@
 import type { ReaderChapter } from "@/ports/types";
+import { resolveReaderTitle, type ReaderTitleContext } from "./readerTitles";
 import { richChapter, type RichChapter } from "./rich-text";
 
 export type ChapterTitleDecision =
@@ -17,6 +18,7 @@ export function resolveChapterTitleDisplay(
   chapter: ReaderChapter,
   bookTitle: string,
   rich?: RichChapter | null,
+  context?: ReaderTitleContext,
 ): ChapterTitleDecision {
   const none = { display: "none" } as const;
   const meta = chapter.titleMetadata;
@@ -26,22 +28,24 @@ export function resolveChapterTitleDisplay(
   if (!first) return none;
   const index = meta?.display === "existing_heading" ? meta.headingParagraphIndex : first.index;
   if (index == null) return none;
-  const row = layout?.paragraphs[index];
-  const style = row?.styleId ? chapter.publisher?.manifest.styles[row.styleId] : undefined;
-  const publisherLevel = row?.headingLevel ?? style?.headingLevel;
+  function headingLevel(at: number, markup?: RichChapter | null) {
+    const row = layout?.paragraphs[at];
+    const style = row?.styleId ? chapter.publisher?.manifest.styles[row.styleId] : undefined;
+    const level = row?.headingLevel ?? style?.headingLevel ?? markup?.get(at)?.level;
+    if (level) return level;
+    // A generic heading role only identifies the chapter title at the opening.
+    return at === index && (row?.role === "heading" || style?.semanticRole === "heading") ? 1 : 0;
+  }
   if (meta?.display === "existing_heading") {
     if (!chapter.paragraphs.some((p) => p.index === index && p.text.trim())) return none;
     return {
       display: "existing_heading",
       headingParagraphIndex: index,
-      headingLevel: meta.headingLevel ?? publisherLevel ?? 1,
+      headingLevel: meta.headingLevel ?? (headingLevel(index) || 1),
     };
   }
   const markup = rich === undefined ? richChapter(chapter) : rich;
-  const level =
-    publisherLevel ??
-    (markup?.get(index)?.level ||
-      (row?.role === "heading" || style?.semanticRole === "heading" ? 1 : 0));
+  const level = headingLevel(index, markup);
   if (level)
     return { display: "existing_heading", headingParagraphIndex: index, headingLevel: level };
   if (
@@ -53,8 +57,8 @@ export function resolveChapterTitleDisplay(
     first.text.includes("[黑幕]")
   )
     return none;
-  const title = (meta?.independentTitle ?? meta?.navigationTitle ?? chapter.title).trim();
-  if (title.includes("[黑幕]") || /\.(?:x?html?|xml)(?:[?#].*)?$/iu.test(title)) return none;
+  const title = resolveReaderTitle({ ...context, chapter, surface: "body" });
+  if (!title) return none;
   const key = normalized(title);
   const opening = normalized(first.text);
   if (
@@ -63,5 +67,15 @@ export function resolveChapterTitleDisplay(
     (opening && (opening.includes(key) || key.includes(opening)))
   )
     return none;
+  // An epigraph or a credit can precede the real h1.
+  if (layout || markup) {
+    const heading = chapter.paragraphs.find(
+      (p) => headingLevel(p.index, markup) === 1 && p.text.trim(),
+    );
+    if (heading)
+      return { display: "existing_heading", headingParagraphIndex: heading.index, headingLevel: 1 };
+  }
+  // When HTML could not be aligned, avoid guessing which paragraph owns its h1.
+  if (/<h1(?:\s|>)/iu.test(chapter.html)) return none;
   return { display: "synthetic_toc", title };
 }

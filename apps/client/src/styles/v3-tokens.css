@@ -413,6 +413,12 @@ dialog.ps-dialog::backdrop {
   --ps-surface-type: var(--bg-sheet);
 }
 
+/* Bind to the active reading paper's text accent, including when the shell
+   and the book use opposite schemes. The ring uses the same ink as its label. */
+.ps-reader-root {
+  --reader-note-ink: color-mix(in oklab, var(--accent-vermilion-ink) 65%, var(--ink-primary));
+}
+
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) and
   (background: color-mix(in oklab, white, transparent)) {
   @media not all and (prefers-reduced-transparency: reduce) {

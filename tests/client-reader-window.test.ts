@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BookWindow } from "../apps/client/src/reader/book-window";
+import { BookWindow, validChapter } from "../apps/client/src/reader/book-window";
 import { resolveLocation } from "../apps/client/src/reader/readerAnchor";
 import type {
   ReaderChapter,
@@ -7,21 +7,38 @@ import type {
   ReaderWindowRequest,
 } from "../apps/client/src/ports/types";
 
-function chapter(index: number): ReaderChapter {
+function heading(index: number) {
   return {
     index,
     key: "k" + index,
+    stableChapterKey: "k" + index,
+    headingLevel: 2,
+    depth: 1,
     title: "第" + index + "章",
+    titleMetadata: {
+      navigationTitle: "目录标题 " + index,
+      source: "heading",
+      display: "existing_heading",
+      headingParagraphIndex: 0,
+      headingLevel: 2,
+      depth: 1,
+    },
+    contentVersion: 5,
+    semanticGeneration: 7,
+  } as const;
+}
+
+function chapter(index: number): ReaderChapter {
+  return {
+    ...heading(index),
     html: "",
     wordCount: 4,
     paragraphs: [{ id: "p", index: 0, text: "海上.灯光" }],
   };
 }
 const toc = Array.from({ length: 6 }, (_, i) => ({
-  index: i,
-  key: "k" + i,
+  ...heading(i),
   wordCount: 100 + i,
-  title: "第" + i + "章",
 }));
 function load(index: number) {
   return { chapters: [chapter(index)], windowId: "img" + index };
@@ -50,12 +67,18 @@ describe("Reader windows", () => {
     const { view, release } = session();
     await view.open({ mode: "open", chapterIndex: 1 });
     expect(view.chapters.filter((ch) => !ch.deferred)).toEqual([chapter(1)]);
-    expect(view.chapters[2]?.wordCount).toBe(102);
+    expect(view.chapters[2]).toMatchObject({ ...heading(2), deferred: true, wordCount: 102 });
     await view.load(2);
     await view.load(3);
     view.activate(1);
     await view.load(4);
-    expect(view.chapters[2]).toMatchObject({ deferred: true, wordCount: 4 });
+    expect(view.chapters[2]).toMatchObject({
+      ...heading(2),
+      deferred: true,
+      wordCount: 4,
+      html: "",
+      paragraphs: [],
+    });
     expect(view.chapters.map((ch) => ch.index)).toEqual([0, 1, 2, 3, 4, 5]);
     expect(view.chapters.filter((ch) => !ch.deferred).map((ch) => ch.index)).toEqual([1, 3, 4]);
     expect(release).toHaveBeenCalledExactlyOnceWith("local", "img2");
@@ -64,6 +87,34 @@ describe("Reader windows", () => {
     expect(release).toHaveBeenCalledTimes(4);
     expect(view.chapters).toEqual([]);
   });
+  it("retains only lightweight chapter data after invalidation", () => {
+    const owner = new AbortController();
+    const loaded: ReaderChapter = {
+      ...chapter(2),
+      windowId: "page-2",
+      windowGeneration: "bind-2",
+      windowInvalidated: owner.signal,
+      imageUrl: "psreader://page-2/cover",
+      html: "<p>海上.灯光</p>",
+      annotationBodies: { note: { id: "note", body: "原注" } },
+    };
+    expect(validChapter(loaded)).toBe(loaded);
+    owner.abort();
+    const entry = validChapter(loaded);
+    expect(entry).toMatchObject({
+      ...heading(2),
+      deferred: true,
+      wordCount: 4,
+      html: "",
+      paragraphs: [],
+    });
+    expect(entry.imageUrl).toBeUndefined();
+    expect(entry.windowId).toBeUndefined();
+    expect(entry.windowGeneration).toBeUndefined();
+    expect(entry.windowInvalidated).toBeUndefined();
+    expect(entry.annotationBodies).toBeUndefined();
+  });
+
   it("drops and releases stale results after both a cached jump and closing the book", async () => {
     const { view, release } = session();
     await view.open({ mode: "open", chapterIndex: 1 });
@@ -160,7 +211,8 @@ it("reloads the second chapter with a new image token after ten successive turns
     expect(live.size).toBeLessThanOrEqual(3);
   }
   expect(second.windowInvalidated?.aborted).toBe(true);
-  expect(view.chapters[1]?.deferred).toBe(true);
+  expect(view.chapters[1]).toMatchObject({ ...heading(1), deferred: true });
+  expect(view.chapters[1]?.imageUrl).toBeUndefined();
   const rebound = (await view.load(1))!;
   expect(rebound.imageUrl).not.toBe(second.imageUrl);
   expect(rebound.windowGeneration).not.toBe(second.windowGeneration);

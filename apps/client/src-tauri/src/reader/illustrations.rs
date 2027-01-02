@@ -242,8 +242,15 @@ pub(super) use rebuild::schedule;
 pub(super) use rebuild::wait_for_upgrade;
 
 pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
+    rebuild::manual(c.part(book_id)?, book_id)?;
+    // Invalidate only after commit, even if the following statistics read fails.
+    for kind in ["chapters", "pages", "gallery"] {
+        if let Some(old) = c.sessions.remove(&format!("{kind}:{book_id}")) {
+            c.host.close(&old);
+        }
+    }
+    c.release_book_windows(book_id);
     let p = c.part(book_id)?;
-    rebuild::manual(p, book_id)?;
     let notes_count: u64 = p.db.query_row(
         "SELECT count(*) FROM epub_links WHERE book_id=? AND channel='annotation'",
         [book_id],
@@ -257,13 +264,6 @@ pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    if let Some(old) = c.sessions.remove(&format!("chapters:{book_id}")) {
-        c.host.close(&old);
-    }
-    if let Some(old) = c.sessions.remove(&format!("gallery:{book_id}")) {
-        c.host.close(&old);
-    }
-    c.release_book_windows(book_id);
     Ok(json!({
         "bookId": book_id,
         "upgraded": true,
@@ -272,14 +272,16 @@ pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
     }))
 }
 
-const GALLERY_SQL: &str = "SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),i.ordinal,i.href,i.width,i.height,x.kind,x.alt,x.paragraph_index,0,s.id
+const GALLERY_SQL: &str = "SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),
+            CASE WHEN typeof(x.offset_utf16)='integer' AND x.offset_utf16>=0 THEN x.offset_utf16 ELSE 0 END,
+            i.ordinal,i.href,i.width,i.height,x.kind,x.alt,x.paragraph_index,0,s.id
          FROM spine_items s JOIN spine_images i ON i.spine_id=s.id JOIN spine_image_slots x ON x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal
          WHERE s.book_id=?1 AND ?2 AND x.kind IN ('illustration','fixed-page')
          UNION ALL
-         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),0,s.href,s.width,s.height,'fixed-page','',0,0,s.id
+         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),0,0,s.href,s.width,s.height,'fixed-page','',0,0,s.id
          FROM spine_items s WHERE s.book_id=?1 AND s.kind='comic_page' AND s.asset_id IS NULL AND ?2
          UNION ALL
-         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),coalesce(s.title,''),coalesce(CAST(a.origin AS INTEGER),0),a.relative_path,a.width,a.height,'illustration','',NULL,1,s.id
+         SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href),0,coalesce(CAST(a.origin AS INTEGER),0),a.relative_path,a.width,a.height,'illustration','',NULL,1,s.id
          FROM assets a JOIN spine_items s ON s.book_id=a.book_id AND (s.id=a.canonical_chapter_slug OR s.asset_id=a.id)
          WHERE a.book_id=?1 AND a.kind='illustration' AND a.state='ready'
           AND NOT EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=s.id
@@ -287,8 +289,15 @@ const GALLERY_SQL: &str = "SELECT s.ordinal,coalesce(s.stable_chapter_key,s.href
             AND x.kind NOT IN ('illustration','fixed-page'))
          ORDER BY 1,10,4";
 
+// Resolve the display title at the image, without changing the physical
+// coordinates used for navigation, cache keys and legacy asset lookups.
+fn gallery_position(row: &rusqlite::Row<'_>, paragraph: usize) -> rusqlite::Result<TitlePosition> {
+    Ok((row.get(0)?, paragraph as u64, row.get(2)?))
+}
+
 pub(crate) fn list_book_images(c: &mut Client, book_id: &str) -> Result<V> {
     let p = c.part(book_id)?;
+    let snapshot = p.db.unchecked_transaction()?;
     let mut items = Vec::new();
     let mut pages = HashMap::<String, Loader>::new();
     let reference: String = p.db.query_row(
@@ -296,7 +305,9 @@ pub(crate) fn list_book_images(c: &mut Client, book_id: &str) -> Result<V> {
         [book_id],
         |r| r.get(0),
     )?;
-    let mut stmt = p.db.prepare(GALLERY_SQL)?;
+    // A damaged catalog can still fall back to sanitized physical titles.
+    let mut titles = BookTitles::load(p, book_id).unwrap_or_default();
+    let mut stmt = snapshot.prepare(GALLERY_SQL)?;
     let mut rows = stmt.query(params![book_id, p.scope == "device"])?;
     let mut source = None;
     let mut legacy = HashMap::new();
@@ -309,7 +320,6 @@ pub(crate) fn list_book_images(c: &mut Client, book_id: &str) -> Result<V> {
     while let Some(row) = rows.next()? {
         let chapter_index: usize = row.get(0)?;
         let chapter_key: String = row.get(1)?;
-        let chapter_title: String = row.get(2)?;
         let image_ordinal: usize = row.get(3)?;
         let name: String = row.get(4)?;
         // Save runs in a different maintenance client. A numeric list position
@@ -376,6 +386,7 @@ pub(crate) fn list_book_images(c: &mut Client, book_id: &str) -> Result<V> {
                 .copied()
                 .unwrap_or(0)
         };
+        let chapter_title = titles.title(p, book_id, gallery_position(row, paragraph)?)?;
         pages.insert(key.clone(), loader);
         items.push(json!({
             "id": key,
@@ -393,6 +404,7 @@ pub(crate) fn list_book_images(c: &mut Client, book_id: &str) -> Result<V> {
     }
     drop(rows);
     drop(stmt);
+    snapshot.commit()?;
     ensure!(
         !items.is_empty() || !unavailable,
         "image source unavailable"
@@ -592,6 +604,11 @@ mod tests {
             "CREATE TABLE local_books(id,semantic_version,semantic_generation,source_kind,status,
                 availability,local_file_released,format);
              CREATE TABLE epub_links(book_id,generation);
+             CREATE TABLE reader_catalog_state(book_id,catalog_version,catalog_generation,
+                node_count,chapter_count);
+             CREATE TABLE reader_toc_nodes(book_id,generation,node_id,parent_id,ordinal,depth,
+                role,title,title_source,chapter_key,chapter_index,paragraph_index,offset_utf16,
+                fragment,count_as_chapter,default_collapsed);
              CREATE TABLE publisher_books(book_id,version,manifest);
              CREATE TABLE publisher_chapters(spine_id,digest);
              CREATE TABLE spine_items(id,book_id,ordinal,stable_chapter_key,href,title,kind,
@@ -601,15 +618,56 @@ mod tests {
                 offset_utf16,kind,alt);
              CREATE TABLE assets(book_id,origin,relative_path,width,height,canonical_chapter_slug,
                 id,kind,state);
-             INSERT INTO local_books VALUES('b',3,1,'local','ready','ready',0,'EPUB');
-             INSERT INTO publisher_books VALUES('b',1,'{\"_inline\":5,\"_classifier\":2,\"_links\":0,\"_flow\":\"restored\"}');
+             INSERT INTO local_books VALUES('b',4,1,'local','ready','ready',0,'EPUB');
+             INSERT INTO reader_catalog_state VALUES('b',1,1,0,0);
+             INSERT INTO publisher_books VALUES('b',1,'{\"_inline\":5,\"_classifier\":3,\"_links\":0,\"_flow\":\"restored\"}');
              INSERT INTO publisher_chapters VALUES('s','inline5:d');
              INSERT INTO spine_items VALUES('s','b',0,NULL,'a','Chapter','chapter',
-                NULL,NULL,NULL,5,'{}','d');
+                NULL,NULL,NULL,5,'{\"navigationTitle\":\"Chapter\",\"source\":\"heading\"}','d');
              INSERT INTO spine_images VALUES('s',1,'a.png',12,20);
              INSERT INTO spine_image_slots VALUES('s',0,1,0,NULL,'note-icon','note');",
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn gallery_tracks_subsections_without_moving_images_or_exposing_openings() -> Result<()> {
+        let p = Partition {
+            db: database()?,
+            dir: PathBuf::new(),
+            scope: "device".into(),
+        };
+        let db = &p.db;
+        db.execute_batch(
+            "UPDATE spine_items SET title='正文摘录',
+                title_meta_json='{\"navigationTitle\":\"正文摘录\",\"source\":\"opening\"}';
+             UPDATE spine_image_slots SET kind='illustration',paragraph_index=2,offset_utf16=0;
+             UPDATE reader_catalog_state SET catalog_version=0,node_count=3,chapter_count=1;
+             INSERT INTO reader_toc_nodes VALUES
+               ('b',1,'ch',NULL,0,0,'chapter','第一章','nav','a',0,0,0,NULL,1,0),
+               ('b',1,'sub','ch',1,1,'section','第二节','heading','a',0,2,1,'sub',0,0),
+               ('b',1,'bad','ch',2,1,'section','正文摘录','opening','a',0,2,2,'bad',0,0),
+               ('b',2,'future',NULL,0,0,'chapter','其他版本','nav','a',0,2,0,NULL,1,0);",
+        )?;
+        let displayed = || -> Result<String> {
+            let mut titles = BookTitles::load(&p, "b")?;
+            let mut stmt = db.prepare(GALLERY_SQL)?;
+            let mut rows = stmt.query(params!["b", true])?;
+            let row = rows.next()?.context("expected illustration")?;
+            assert_eq!(row.get::<_, usize>(0)?, 0);
+            assert_eq!(row.get::<_, String>(1)?, "a");
+            assert_eq!(row.get::<_, usize>(3)?, 1);
+            assert_eq!(row.get::<_, usize>(9)?, 2);
+            Ok(titles.title(&p, "b", gallery_position(row, 2)?)?.to_owned())
+        };
+        assert_eq!(displayed()?, ps_db::safe_chapter_title("", 0));
+        db.execute("UPDATE reader_catalog_state SET catalog_version=1", [])?;
+        assert_eq!(displayed()?, "第一章");
+        db.execute("UPDATE spine_image_slots SET offset_utf16=1", [])?;
+        assert_eq!(displayed()?, "第一章 · 第二节");
+        db.execute("UPDATE spine_image_slots SET offset_utf16=2", [])?;
+        assert!(!displayed()?.contains("正文摘录"));
+        Ok(())
     }
 
     #[test]
@@ -675,7 +733,7 @@ mod tests {
     fn block_formula_and_missing_intrinsic_size_do_not_loop() -> Result<()> {
         let db = database()?;
         db.execute_batch(
-            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 2;
+            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 3;
              ALTER TABLE spine_image_slots ADD COLUMN placement TEXT DEFAULT 'block';
              ALTER TABLE spine_image_slots ADD COLUMN size_source TEXT DEFAULT 'fallback';
              UPDATE publisher_books SET version=2;
@@ -696,10 +754,10 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_gate_checks_each_v5_v3_v2_stamp_and_inline_coordinate() -> Result<()> {
+    fn upgrade_gate_checks_content_semantics_catalog_and_inline_coordinates() -> Result<()> {
         let db = database()?;
         db.execute_batch(
-            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 2;
+            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 3;
              ALTER TABLE spine_image_slots ADD COLUMN placement TEXT DEFAULT 'inline';
              UPDATE spine_image_slots SET offset_utf16=0;",
         )?;
@@ -712,7 +770,10 @@ mod tests {
             "UPDATE publisher_books SET manifest=json_set(manifest,'$._links',1)",
             "UPDATE publisher_books SET manifest='broken'",
             "UPDATE publisher_chapters SET digest='inline4:d'",
-            "UPDATE local_books SET semantic_version=2",
+            "UPDATE local_books SET semantic_version=3",
+            "UPDATE reader_catalog_state SET catalog_version=0",
+            "DELETE FROM reader_catalog_state",
+            "UPDATE spine_items SET title_meta_json=json_set(title_meta_json,'$.source','opening')",
             "UPDATE local_books SET semantic_generation=0",
             "UPDATE spine_image_slots SET classifier_version=1",
             "UPDATE spine_image_slots SET classifier_version=NULL",
@@ -766,7 +827,7 @@ fn missing_source_is_durable_and_relink_rebuilds_once() -> Result<()> {
     let p = &mut c.personal;
     let book = ps_importer::import(p, &path, ps_importer::Mode::Copy)?;
     p.db.execute(
-        "UPDATE local_books SET semantic_version=2 WHERE id=?",
+        "UPDATE local_books SET semantic_version=3 WHERE id=?",
         [&book],
     )?;
     p.db.execute(
@@ -826,6 +887,83 @@ fn missing_source_is_durable_and_relink_rebuilds_once() -> Result<()> {
     assert_eq!(jobs()?, 0);
     assert_eq!(snapshot()?, (before.0 + 1, before.1, before.2, before.3));
     assert!(!needs_upgrade(&p.db, &book)?);
+
+    // Forcing a current book without its original must be recoverable as well.
+    let current = snapshot()?;
+    p.db.execute(
+        "UPDATE file_bindings SET status='missing' WHERE book_id=?",
+        [&book],
+    )?;
+    assert!(rebuild::manual(p, &book).is_err());
+    assert_eq!(jobs()?, 1);
+    assert_eq!(snapshot()?, current);
+    p.db.execute(
+        "UPDATE file_bindings SET status='ready' WHERE book_id=?",
+        [&book],
+    )?;
+    for _ in 0..2 {
+        schedule(p, &book, Some(0))?;
+        wait_for_upgrade(p, &book);
+        assert_eq!(jobs()?, 0);
+        assert_eq!(snapshot()?.0, current.0 + 1);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn opening_repairs_old_semantics_or_catalog_once_then_manual_forces_refresh() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut c = test_client(root.path())?;
+    let path = root.path().join("legacy.epub");
+    write_gallery_fixture(&path)?;
+    let book = ps_importer::import(&mut c.personal, &path, ps_importer::Mode::Copy)?;
+    let generation = |p: &Partition| {
+        p.db.query_row(
+            "SELECT semantic_generation FROM local_books WHERE id=?",
+            [&book],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let request = json!({"mode":"open","chapterIndex":0});
+    let mut expected = generation(&c.personal)?;
+    for (change, semantic_delta) in [
+        ("UPDATE local_books SET semantic_version=3 WHERE id=?", 1),
+        (
+            "UPDATE reader_catalog_state SET catalog_version=0 WHERE book_id=?",
+            0,
+        ),
+    ] {
+        assert_eq!(c.personal.db.execute(change, [&book])?, 1);
+        assert!(needs_upgrade(&c.personal.db, &book)?);
+        expected += semantic_delta;
+        for _ in 0..2 {
+            let page = c.load_window(&book, &request)?;
+            wait_for_upgrade(&c.personal, &book);
+            assert_eq!(generation(&c.personal)?, expected);
+            assert!(!needs_upgrade(&c.personal.db, &book)?);
+            c.release_window(&book, page["windowId"].as_str().context("window")?);
+        }
+    }
+
+    let page = c.load_window(&book, &request)?;
+    let window = page["windowId"].as_str().context("window")?;
+    c.chapters(&book, Some(0))?;
+    wait_for_upgrade(&c.personal, &book);
+    let images = list_book_images(&mut c, &book)?;
+    let url = images[0]["url"].as_str().context("gallery")?;
+    let pages = c.sessions[&format!("pages:{book}")].clone();
+    assert!(c.host.has_session(window) && c.host.has_session(&pages));
+    assert!(c.host.handle(url).is_ok());
+    c.personal
+        .db
+        .execute("DELETE FROM pending_fts_index WHERE book_id=?", [&book])?;
+    let result = upgrade_epub(&mut c, &book)?;
+    assert_eq!(result["upgraded"], true);
+    assert_eq!(generation(&c.personal)?, expected + 1);
+    assert!(!c.personal.is_book_fts_pending(&book)?);
+    assert!(!c.host.has_session(window) && !c.host.has_session(&pages));
+    assert!(c.host.handle(url).is_err());
     Ok(())
 }
 

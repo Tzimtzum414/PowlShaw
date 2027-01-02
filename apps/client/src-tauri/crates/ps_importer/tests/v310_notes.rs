@@ -80,9 +80,11 @@ fn repeated_numbers_under_a_notes_heading_keep_distinct_targets() -> Result<()> 
         "",
         |p, book| {
             let mut stmt = p.db.prepare(
-                "SELECT l.start_utf16,l.target_paragraph,d.body_text
+                "SELECT l.start_utf16,coalesce(json_extract(c.value,'$.paragraphIndex'),l.target_paragraph),
+                        coalesce(json_extract(c.value,'$.body'),d.body_text)
                  FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)
-                 WHERE l.book_id=? AND l.channel='annotation' ORDER BY l.ordinal",
+                 LEFT JOIN json_each(l.candidates_json) c
+                 WHERE l.book_id=? AND l.channel='annotation' ORDER BY l.ordinal,c.key",
             )?;
             let rows = stmt
                 .query_map([book], |row| {

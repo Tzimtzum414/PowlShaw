@@ -3,15 +3,11 @@ import { applyBookTypographyPatch } from "../lib/bookTypography";
 import {
   isTypographyField,
   normalizeCustomMarkColor,
+  readerAnnotationBodySchema,
+  readerCatalogSchema,
   typographyOverrideSchema,
 } from "@powlshaw/contracts";
-import type {
-  BoxAction,
-  BoxPage,
-  BoxQuery,
-  BoxWorkDirectoryItem,
-  ReaderAnnotationBody,
-} from "@powlshaw/contracts";
+import type { BoxAction, BoxPage, BoxQuery, BoxWorkDirectoryItem } from "@powlshaw/contracts";
 import { verifiedSpans } from "@/reader/mark-ranges";
 import { refreshReadingHabits } from "../reader/readingTracker";
 import { useEffect, useRef } from "react";
@@ -122,11 +118,16 @@ import type {
   LibraryWorkSummary,
   ListReadOptions,
   PowlshawBulletinItem,
+  ReaderAnnotationBodiesRequest,
+  ReaderAnnotationBody,
   ReaderAnnotationBodyLoad,
+  ReaderAnnotationBodyRequest,
   ReaderBookmark,
   ReaderChapterWindow,
   ReadingProgress,
   ReaderChapter,
+  ReaderEndnote,
+  ReaderEndnoteQuery,
   ReaderWindowRequest,
   ReaderHighlightMark,
   ReaderTypographyPrefs,
@@ -418,6 +419,60 @@ export interface ImportedBookInput {
 
 type ListCacheEvent = { kind: string } & ListCacheNotice;
 
+type EndnoteSource = Pick<ReaderChapter, "semanticGeneration" | "windowInvalidated"> & {
+  readonly annotationBodies?: ReaderChapter["annotationBodies"] | readonly ReaderAnnotationBody[];
+};
+
+function validEndnoteQuery({ logicalNodeId, chapterKey, semanticGeneration }: ReaderEndnoteQuery) {
+  return (
+    !!(logicalNodeId ?? chapterKey)?.trim() &&
+    (semanticGeneration === undefined ||
+      (Number.isSafeInteger(semanticGeneration) && semanticGeneration >= 0))
+  );
+}
+
+function isConfirmedEndnote(body: ReaderAnnotationBody): body is ReaderEndnote {
+  return body.kind === "endnote" && body.resolution === "confirmed";
+}
+
+/** Use the declared owner, never the physical chapter that happens to contain a citation. */
+export function collectChapterEndnotes(
+  sources: readonly EndnoteSource[],
+  query: ReaderEndnoteQuery,
+): readonly ReaderEndnote[] {
+  if (!validEndnoteQuery(query)) return [];
+  const notes = new Map<string, ReaderEndnote>();
+  for (const { annotationBodies, semanticGeneration, windowInvalidated } of sources) {
+    if (!annotationBodies || windowInvalidated?.aborted) continue;
+    if (
+      query.semanticGeneration !== undefined &&
+      semanticGeneration !== undefined &&
+      semanticGeneration !== query.semanticGeneration
+    )
+      continue;
+    const generation = query.semanticGeneration ?? semanticGeneration;
+    for (const [key, raw] of Object.entries(annotationBodies)) {
+      if (raw?.kind !== "endnote") continue;
+      const parsed = readerAnnotationBodySchema.safeParse(raw);
+      if (!parsed.success || !isConfirmedEndnote(parsed.data)) continue;
+      const body = parsed.data;
+      if (!Array.isArray(annotationBodies) && key !== body.id) continue;
+      if (
+        generation !== undefined &&
+        body.semanticGeneration !== undefined &&
+        body.semanticGeneration !== generation
+      )
+        continue;
+      const owned =
+        query.logicalNodeId !== undefined
+          ? body.ownerNodeId === query.logicalNodeId
+          : body.ownerChapterKey === query.chapterKey;
+      if (owned && !notes.has(body.id)) notes.set(body.id, body);
+    }
+  }
+  return [...notes.values()];
+}
+
 /** Invalidate cached chapter objects synchronously, before IPC can race a new bind. */
 export function readerWindowBindings() {
   const live = new Map<string, AbortController>();
@@ -428,6 +483,12 @@ export function readerWindowBindings() {
     current?.abort();
   }
   function bind(book: string, view: ReaderChapterWindow): ReaderChapterWindow {
+    // Keep the physical spine usable even when the cached catalog format is unsupported.
+    if (view.logicalToc !== undefined && !readerCatalogSchema.safeParse(view.logicalToc).success) {
+      const physical = { ...view };
+      delete physical.logicalToc;
+      view = physical;
+    }
     const windowId = view.windowId;
     if (!windowId || !view.chapters?.length) return view;
     const key = JSON.stringify([book, windowId]);
@@ -579,6 +640,12 @@ export interface ClientPort {
     request: ReaderAnnotationBodyLoad,
     signal: AbortSignal,
   ): Promise<ReaderAnnotationBody | undefined>;
+  /** Undefined leaves the current chapter's legacy notes in use. */
+  loadChapterEndnotes?(
+    bookId: string,
+    query: ReaderEndnoteQuery,
+    signal?: AbortSignal,
+  ): Promise<readonly ReaderEndnote[] | undefined>;
   releaseBookWindow?(bookId: string, windowId: string): Promise<void>;
   readerLoadWindow?(bookId: string, request: ReaderWindowRequest): Promise<ReaderChapterWindow>;
   readerReleaseWindow?(bookId: string, windowId: string): Promise<void>;
@@ -917,7 +984,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.10.0";
+const CURRENT_APP_VERSION = "3.10.1";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -1533,13 +1600,13 @@ function previewTypography(
   return next;
 }
 
-type ChapterHeading = Pick<ReaderChapter, "index" | "key" | "title">;
+type ChapterHeading = Pick<ReaderChapter, "index" | "key" | "title" | "titleMetadata">;
 type JourneyTime = Pick<BookJourneySummary, "totalCreditedSeconds" | "recentSessions">;
 
 function rememberHeadings(book: ShelfBook, chapters: readonly ReaderChapter[]) {
   lsSet(
     `headings:${previewBookKey(book)}`,
-    chapters.map(({ index, key, title }) => ({ index, key, title })),
+    chapters.map(({ index, key, title, titleMetadata }) => ({ index, key, title, titleMetadata })),
   );
 }
 
@@ -2490,6 +2557,11 @@ function createZeroDemoWebAdapter(drops = createDropImports()): ClientPort {
     loadBookChapters(bookId) {
       activeBookId = bookId;
       return loadChaptersMap(bookId);
+    },
+    async loadChapterEndnotes(bookId, query, signal) {
+      const cached = chaptersStore.get(bookId);
+      if (signal?.aborted || !cached) return;
+      return collectChapterEndnotes(cached.chapters, query);
     },
     async reloadTxtEncoding(bookId, encoding) {
       invalidateChapters(bookId);
@@ -4190,10 +4262,60 @@ function createTauriClientAdapter(): ClientPort {
     addWatchRoot: () => tauriInvoke("library_add_watch_root"),
     removeWatchRoot: (id) => tauriInvoke("library_remove_watch_root", { id }),
     loadBookWindow,
-    async loadAnnotationBody(bookId, request, signal) {
-      // Reuse the modal's validated annotationBody IPC without binding a chapter window.
-      const { loadNoteContent } = await import("@/reader/noteContent");
-      return loadNoteContent({ ...request, bookId }, signal);
+    async loadAnnotationBody(bookId, input, signal) {
+      const context = { ...input, bookId };
+      const { definitionId, semanticGeneration, candidateId, resolution } = context;
+      const current = () => !signal.aborted && (context.isCurrent?.() ?? true);
+      if (
+        !current() ||
+        !bookId.trim() ||
+        !definitionId.trim() ||
+        !Number.isSafeInteger(semanticGeneration) ||
+        semanticGeneration < 0 ||
+        (resolution !== undefined && resolution !== "confirmed") ||
+        (candidateId !== undefined && !candidateId.trim())
+      )
+        return;
+      const { validateNoteBodyResponse } = await import("@/reader/noteContent");
+      if (!current()) return;
+      const request: ReaderAnnotationBodyRequest = {
+        mode: "annotationBody",
+        definitionId,
+        semanticGeneration,
+        ...(candidateId !== undefined && { candidateId }),
+      };
+      const raw = await tauriInvoke<unknown>("reader_load_window", { bookId, request });
+      if (!current()) return;
+      // The modal validator checks and strips envelope fields, including resolution.
+      const body = validateNoteBodyResponse(context, raw);
+      if (
+        body &&
+        raw &&
+        typeof raw === "object" &&
+        "resolution" in raw &&
+        raw.resolution === "confirmed"
+      )
+        return { ...body, resolution: raw.resolution };
+      return body;
+    },
+    async loadChapterEndnotes(bookId, query, signal) {
+      if (signal?.aborted || !bookId.trim() || !validEndnoteQuery(query)) return;
+      const request: ReaderAnnotationBodiesRequest = { ...query, mode: "annotationBodies" };
+      try {
+        // Like annotationBody this is a snapshot. Opening a window here would evict live images.
+        const result = await tauriInvoke<EndnoteSource | ReaderAnnotationBody[]>(
+          "reader_load_window",
+          { bookId, request },
+        );
+        if (signal?.aborted || !result) return;
+        const source = Array.isArray(result) ? { annotationBodies: result } : result;
+        if (!source.annotationBodies) return;
+        return collectChapterEndnotes([source], query);
+      } catch (error) {
+        // Older native adapters reject the new mode before opening a resource session.
+        if (signal?.aborted || String(error).includes("invalid reader window")) return;
+        throw error;
+      }
     },
     releaseBookWindow,
     readerLoadWindow: loadBookWindow,

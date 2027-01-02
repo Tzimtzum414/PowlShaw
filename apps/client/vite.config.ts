@@ -4,11 +4,12 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, normalizePath, type Plugin } from "vite";
 import { powlshawFontCssPlugin } from "./vite-plugins/fontCss.ts";
 
 const clientRoot = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(clientRoot, "..", "..");
+const contractsEntry = normalizePath(resolve(repoRoot, "packages", "contracts", "src", "index.ts"));
 const webFontsDir = resolve(repoRoot, "apps", "web", "public", "fonts");
 
 const FONT_MIME: Record<string, string> = {
@@ -73,7 +74,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": resolve(clientRoot, "src"),
-      "@powlshaw/contracts": resolve(repoRoot, "packages", "contracts", "src", "index.ts"),
+      "@powlshaw/contracts": contractsEntry,
       "@powlshaw/reader-core/share-card": resolve(
         repoRoot,
         "packages",
@@ -115,6 +116,13 @@ export default defineConfig({
     target: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome105" : "safari15",
     sourcemap: false,
     rollupOptions: {
+      treeshake: {
+        // This entry only re-exports contracts. Skip unrelated schema initializers
+        // while preserving the default side-effect checks for every other module.
+        moduleSideEffects(id) {
+          return normalizePath(id) === contractsEntry ? false : undefined;
+        },
+      },
       output: {
         manualChunks(id) {
           const normalizedId = id.replace(/\\/g, "/");

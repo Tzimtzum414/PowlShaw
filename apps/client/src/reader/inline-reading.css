@@ -266,19 +266,40 @@
   cursor: pointer;
   touch-action: manipulation;
   color: var(--reader-note-ink, var(--accent-vermilion-ink));
-  text-decoration: underline dotted currentColor;
-  text-underline-offset: 0.16em;
-}
-.inline-note-anchor[data-note-marker] {
   text-decoration: none;
 }
-.inline-note-anchor[data-keyboard-focus="true"] {
+/* NoteMarker draws its own SVG ring. Only legacy text markers need a
+   CSS ring. A longer number can widen without clipping. */
+.reader-canvas
+  .inline-note-anchor[data-note-marker]:not(
+    .reader-index-term,
+    :has([data-note-marker], svg, .reader-inline-note-icon)
+  ) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-inline-size: 1.35em;
+  min-block-size: 1.35em;
+  margin-inline: 0.08em;
+  padding-inline: 0.1em;
+  border: 1px solid currentColor;
+  border-radius: 9999px;
+  color: var(--reader-note-ink);
+  font: 500 max(12px, 0.7em) / 1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+  text-indent: 0;
+  white-space: nowrap;
+  vertical-align: 0.32em;
+}
+.reader-canvas [data-note-marker] > button:focus-visible,
+.inline-note-anchor:is([data-keyboard-focus="true"], :focus-visible) {
   outline: 2px solid var(--ink-primary);
   outline-offset: 2px;
-  border-radius: 2px;
 }
 
-/* 书内目录与交叉跳转链接：素净克制，绝不与注释红虚线混淆 */
+/* Ordinary navigation follows the surrounding text, including generated labels. */
 .reader-internal-link {
   display: inline;
   padding: 0;
@@ -294,34 +315,28 @@
   touch-action: manipulation;
   text-decoration: none;
 }
-.reader-internal-link:is([data-kind="internal_link"], [data-kind="backlink"]) {
-  text-decoration: underline solid var(--ink-secondary);
-  text-underline-offset: 0.2em;
+.reader-canvas button.reader-internal-link[data-kind][data-ps-skip] {
+  color: inherit;
 }
-.reader-internal-link:is(
-  [data-kind="index_reference"],
-  [data-kind="page_reference"],
-  [data-kind="cross_reference"],
-  [data-kind="glossary"]
-),
-.reader-index-term,
-.reader-page-ref,
-.reader-index-entry [data-inline-ref-id],
-.reader-paragraph[data-role="index_entry"] [data-inline-ref-id] {
-  color: var(--reader-note-ink, var(--accent-vermilion-ink));
-  text-decoration: underline dotted currentColor;
+.reader-internal-link:is([data-kind="index_reference"], [data-kind="glossary"]),
+.reader-index-term {
+  color: var(--ink-primary);
+  text-decoration: underline solid var(--ink-secondary) 1px;
   text-underline-offset: 0.18em;
   cursor: pointer;
   touch-action: manipulation;
 }
 .reader-page-ref,
-[data-kind="page_reference"] {
+.reader-internal-link[data-kind="page_reference"] {
+  color: var(--ink-secondary);
   font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
 }
 @media (hover: hover) and (pointer: fine) {
   :is(.reader-internal-link, .reader-index-term, .reader-page-ref, .inline-note-anchor):hover {
-    text-decoration: underline solid currentColor;
-    text-underline-offset: 0.2em;
+    background-color: var(--reader-wash);
   }
 }
 :is(.reader-internal-link, .reader-index-term, .reader-page-ref, .reader-chip):focus-visible {
@@ -511,16 +526,17 @@
 }
 .reader-translation-block {
   margin-block: 0.42em 0.18em;
-  padding-inline-start: 0.85em;
-  border-inline-start: 1.5px solid var(--reader-rule, var(--ink-secondary));
   color: var(--ink-secondary);
   font-size: 0.94em;
   line-height: inherit;
 }
+.reader-paragraph:not([data-role="toc"], [data-kind="toc"] *)
+  > .reader-translation-block[data-mode="bilingual"] {
+  padding-inline-start: 0.85em;
+  border-inline-start: 1px solid var(--reader-rule);
+}
 .reader-translation-block[data-mode="translation_only"] {
   margin-block: 0;
-  padding-inline-start: 0;
-  border-inline-start: 0;
   color: var(--ink-primary);
   font-size: 1em;
 }

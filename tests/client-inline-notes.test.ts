@@ -18,7 +18,9 @@ const note = (id: string, startUtf16?: number, endUtf16?: number): InlineFootnot
 describe("inline reader notes", () => {
   it("preserves UTF-16 text length with CJK and surrogate pairs", () => {
     const text = "春天🌱的风吹过湖面";
-    const result = segmentInlineFootnotes(text, [note("a", 2, 6), note("b", 5, 8)]);
+    const first = { ...note("a", 2, 6), label: "🌱的风" };
+    const second = { ...note("b", 5, 8), label: "风吹过" };
+    const result = segmentInlineFootnotes(text, verifiedFootnotes(text, [first, second]));
     expect(result.segments.map((segment) => segment.text).join("")).toBe(text);
     expect(result.segments.reduce((sum, segment) => sum + segment.text.length, 0)).toBe(
       text.length,
@@ -42,10 +44,32 @@ describe("inline reader notes", () => {
       expect(verifiedFootnotes("𠮷旧", [run])).toEqual([]);
     }
   });
-  it("keeps missing or invalid offsets as end-of-paragraph fallbacks", () => {
-    const result = segmentInlineFootnotes("一段正文", [note("missing"), note("invalid", 4, 40)]);
-    expect(result.fallback.map((item) => item.id)).toEqual(["missing", "invalid"]);
-    expect(result.segments.map((segment) => segment.text).join("")).toBe("一段正文");
+  it("does not attach stale or incomplete references to the end of the prose", () => {
+    const text = "一段正文";
+    const missing = note("missing");
+    const verified = verifiedFootnotes(text, [
+      missing,
+      note("invalid", 4, 40),
+      note("point-without-end", 2),
+      note("stale", 0, 2),
+    ]);
+    expect(verified).toEqual([missing]);
+    const result = segmentInlineFootnotes(text, verified);
+    expect(result.fallback).toEqual([missing]);
+    expect(result.segments.flatMap((segment) => segment.notes)).toEqual([]);
+    expect(result.segments.map((segment) => segment.text).join("")).toBe(text);
+  });
+
+  it("keeps a valid point between whole characters and drops one inside a surrogate pair", () => {
+    const text = "甲𠮷乙";
+    const point = note("①", 3, 3);
+    const verified = verifiedFootnotes(text, [note("②", 2, 2), point]);
+    expect(verified).toEqual([point]);
+    expect(segmentInlineFootnotes(text, verified).segments.map((s) => s.text)).toEqual([
+      "甲𠮷",
+      "",
+      "乙",
+    ]);
   });
 
   it("detects poetry and explicit br breaks for no-indent styling", () => {

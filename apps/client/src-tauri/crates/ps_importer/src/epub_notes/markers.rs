@@ -1,24 +1,15 @@
+use super::lexicon;
 use super::resolve::Definition;
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
 
-// The family and namespace remain separate even when their numeric values coincide.
-const PREFIX: &str = r"(?:作者[注註]|[译譯编編校原脚腳尾]?[注註]|按)";
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    let value =
-        r"(?:[0-9０-９]+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[①-⑳㉑-㉟㊱-㊿❶-❿⑴-⒇]|\*{1,3}|[†‡§¶※]|[Ⅰ-ⅿ]|[ⁱⁿᵃ-ᵥᴬ-ᵂ])";
-    Regex::new(&format!(
-        r"{PREFIX}?(?:[\[［【〔(（{{「〈〖](?:{PREFIX}?{value}|{PREFIX})[\]］】〕)）}}」〉〗]|{value})"
-    ))
-    .unwrap()
-});
 static SUP_LABEL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"(?i)^(?:[a-z]|[ivxlcdm]{{1,8}}|{PREFIX})$")).unwrap());
-// A namespace after a badge must be delimited. “① 注意事项” is ordinary note text.
-static ATTRIBUTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^[（(【\[［]?({PREFIX})(?:[）)】\]］：:]|\s|$)")).unwrap()
-});
+    LazyLock::new(|| Regex::new(r"(?i)^(?:[a-z]|[ivxlcdm]{1,8})$").unwrap());
+// Only extract a short, delimited label here. The lexer determines whether
+// it is a namespace. “① 注意事项” is ordinary note text.
+static ATTRIBUTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[（(【\[［]?(\p{Han}{1,3})(?:[）)】\]］：:]|\s|$)").unwrap());
 #[derive(Default)]
 pub(super) struct Ranges {
     blocked: HashSet<usize>,
@@ -27,6 +18,12 @@ pub(super) struct Ranges {
     backmatter: HashSet<usize>,
     linked: HashSet<usize>,
     definitions: HashSet<usize>,
+    // Paragraph adjacency alone never proves a continuation. Use the XML
+    // element's identity, including when two adjacent asides have the same role.
+    containers: HashMap<usize, usize>,
+    fragments: HashMap<usize, Vec<(usize, String)>>,
+    returns: HashMap<usize, Vec<(usize, String)>>,
+    list_items: HashSet<usize>,
     ordered: HashMap<usize, usize>,
     sup: HashMap<usize, Vec<(usize, usize)>>,
 }
@@ -39,23 +36,23 @@ impl Ranges {
                 "code" | "pre" | "math" | "script" | "style"
             ) || matches!(role(a), Some("toc" | "copyright" | "code"))
                 || navigation(a).is_some()
-                || matches!(
-                    meaning,
-                    Some(Semantic::Group(_) | Semantic::Reference("backlink"))
-                )
+                || matches!(meaning, Some(Semantic::Group(_)))
             {
                 self.blocked.insert(p);
             }
             if a.has_tag_name("a")
                 && let Some(href) = a.attribute("href")
             {
-                self.linked.insert(p);
-                if href
-                    .rsplit_once('#')
-                    .is_some_and(|(_, id)| reference_id(id))
+                if matches!(meaning, Some(Semantic::Reference("backlink")))
+                    || href
+                        .rsplit_once('#')
+                        .is_some_and(|(_, id)| reference_id(id))
                     || a.text().is_some_and(backlink)
                 {
                     self.definitions.insert(p);
+                    self.returns.entry(p).or_default().push((byte, href.into()));
+                } else {
+                    self.linked.insert(p);
                 }
             }
             if let Some(level) = heading_level(a) {
@@ -71,6 +68,27 @@ impl Ranges {
                     && matches!(meaning, Some(Semantic::Definition(_)))
             {
                 self.definitions.insert(p);
+            }
+            if (matches!(a.tag_name().name(), "aside" | "li" | "dd")
+                || a.has_tag_name("div") && (note_id || note_role(a)))
+                && !tokens(a).any(|t| {
+                    matches!(
+                        unprefixed(&t.to_ascii_lowercase()),
+                        "footnotes" | "endnotes" | "rearnotes" | "notes"
+                    )
+                })
+            {
+                self.containers.entry(p).or_insert_with(|| a.range().start);
+            }
+            if !matches!(
+                a.tag_name().name(),
+                "html" | "body" | "main" | "section" | "article"
+            ) && let Some(id) = identifier(a).filter(|s| !s.is_empty())
+            {
+                let ids = self.fragments.entry(p).or_default();
+                if ids.last().is_none_or(|(at, _)| *at != byte) {
+                    ids.push((byte, id.into()));
+                }
             }
             if matches!(
                 a.tag_name().name(),
@@ -106,10 +124,13 @@ impl Ranges {
                     spans.push((byte, byte + len));
                 }
             }
-            if a.has_tag_name("li")
-                && let Some(k) = crate::publisher_styles::list_ordinal(a)
-            {
-                self.ordered.insert(p, k);
+            if a.has_tag_name("li") && self.list_items.insert(p) {
+                let continuation = p
+                    .checked_sub(1)
+                    .is_some_and(|prev| self.containers.get(&prev) == Some(&a.range().start));
+                if !continuation && let Some(k) = crate::publisher_styles::list_ordinal(a) {
+                    self.ordered.insert(p, k);
+                }
             }
         }
     }
@@ -144,81 +165,108 @@ impl Marker {
     }
 }
 
-fn parse(s: &str, sup: bool) -> Option<Marker> {
-    let mut ns = String::new();
-    let mut family = if sup { "sup" } else { "decimal" };
-    let mut value = String::new();
-    for c in s.chars() {
-        match c {
-            '0'..='9' => value.push(c),
-            '０'..='９' => value.push(char::from_digit(c as u32 - '０' as u32, 10)?),
-            '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹' => {
-                family = "sup";
-                value.push(char::from_digit(
-                    "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().position(|v| v == c)? as u32,
-                    10,
-                )?);
-            }
-            '①'..='⑳' | '㉑'..='㉟' | '㊱'..='㊿' | '❶'..='❿' | '⑴'..='⒇' => {
-                let (base, start, kind) = match c {
-                    '①'..='⑳' => ('①', 1, "circle"),
-                    '㉑'..='㉟' => ('㉑', 21, "circle"),
-                    '㊱'..='㊿' => ('㊱', 36, "circle"),
-                    '❶'..='❿' => ('❶', 1, "black"),
-                    _ => ('⑴', 1, "enclosed_parenthesis"),
-                };
-                family = kind;
-                value = (c as u32 - base as u32 + start).to_string();
-            }
-            '[' => family = "square",
-            '［' => family = "wide_square",
-            '【' => family = "lenticular",
-            '〔' => family = "tortoise",
-            '(' => family = "parenthesis",
-            '（' => family = "wide_parenthesis",
-            '{' => family = "brace",
-            '「' => family = "corner",
-            '〈' => family = "angle",
-            '〖' => family = "white",
-            ']' | '］' | '】' | '〕' | ')' | '）' | '}' | '」' | '〉' | '〗' => {}
-            '*' | '†' | '‡' | '§' | '¶' | '※' => {
-                family = "symbol";
-                value.push(c);
-            }
-            'a'..='z' | 'A'..='Z' | 'Ⅰ'..='ⅿ' | 'ⁱ' | 'ⁿ' | 'ᵃ'..='ᵥ' | 'ᴬ'..='ᵂ' =>
-            {
-                family = "letter";
-                value.extend(c.to_lowercase());
-            }
-            _ => ns.push(fold_namespace(c)),
+// The shared lexer owns recognition, digit folding and context checks. Retain
+// the printed shape as a tie-breaker within its broader families.
+fn printed(m: lexicon::ParsedMarker<'_>) -> Marker {
+    use lexicon::{MarkerFamily as F, MarkerNamespace as N};
+    let ns = match m.namespace {
+        N::Plain if m.raw.contains(['注', '註']) => "注",
+        N::Plain => "",
+        N::Translator => "译注",
+        N::Original => "原注",
+        N::Editor => "编注",
+        N::Supplement => "补注",
+        N::Author => "作者注",
+        N::Collator => "校注",
+        N::Footnote => "脚注",
+        N::Endnote => "尾注",
+        N::Commentary => "按",
+    };
+    let family = match m.family {
+        F::Circled
+            if m.raw
+                .contains(|c| matches!(c, '⓿' | '❶'..='❿' | '⓫'..='⓴' | '➊'..='➓')) =>
+        {
+            "black"
         }
-    }
-    if value.is_empty() && !ns.is_empty() {
-        family = "named";
-        value.clone_from(&ns);
-    }
-    if value.is_empty() || value.len() > 12 || value.parse::<usize>().is_ok_and(|n| n >= 1000) {
-        return None;
-    }
-    Some(Marker { ns, family, value })
-}
-fn fold_namespace(c: char) -> char {
-    match c {
-        '譯' => '译',
-        '編' => '编',
-        '註' => '注',
-        '腳' => '脚',
-        v => v,
+        F::Circled => "circle",
+        F::Bracketed => match m.raw.chars().find(|c| "[［【〔{「〈〖".contains(*c)) {
+            Some('［') => "wide_square",
+            Some('【') => "lenticular",
+            Some('〔') => "tortoise",
+            Some('{') => "brace",
+            Some('「') => "corner",
+            Some('〈') => "angle",
+            Some('〖') => "white",
+            _ => "square",
+        },
+        F::Parenthesized if m.raw.contains('（') => "wide_parenthesis",
+        F::Parenthesized if m.raw.contains('(') => "parenthesis",
+        F::Parenthesized => "enclosed_parenthesis",
+        F::Superscript => "sup",
+        F::Prefixed => "decimal",
+        F::Symbol => "symbol",
+        F::Letter => "letter",
+        F::Named => "named",
+    };
+    let value = match m.number {
+        Some(n) => n.to_string(),
+        None if m.family == F::Named => ns.to_owned(),
+        None => m.raw.to_lowercase(),
+    };
+    Marker {
+        ns: ns.into(),
+        family,
+        value,
     }
 }
 
-fn heading_namespace(title: &str) -> String {
-    let folded: String = normalize(title).chars().map(fold_namespace).collect();
-    match folded.as_str() {
-        "译注" | "作者注" | "编注" | "原注" | "校注" | "按" => folded,
-        _ => String::new(),
-    }
+fn decimal_marker(raw: &str, sup: bool) -> Option<Marker> {
+    let n @ 0..=999 = lexicon::normalize_number(raw)? else {
+        return None;
+    };
+    Some(Marker {
+        ns: String::new(),
+        value: n.to_string(),
+        family: if sup { "sup" } else { "decimal" },
+    })
 }
+
+// Only DOM evidence may turn an ordinary number, Latin letter or bare
+// attribution into a superscript. Adjacent <sup> nodes stay independent.
+fn superscript(raw: &str) -> Option<Marker> {
+    if raw.trim() != raw {
+        return None;
+    }
+    if raw.starts_with(|c: char| matches!(c, '0'..='9' | '０'..='９')) {
+        return decimal_marker(raw, true);
+    }
+    if SUP_LABEL.is_match(raw) {
+        return Some(Marker {
+            ns: String::new(),
+            family: "letter",
+            value: raw.to_ascii_lowercase(),
+        });
+    }
+    named_label(raw)
+}
+
+fn named_label(label: &str) -> Option<Marker> {
+    if label.len() > 12 {
+        return None;
+    }
+    lexicon::parse_marker(&format!("【{label}】"))
+        .filter(|m| m.family == lexicon::MarkerFamily::Named)
+        .map(printed)
+}
+
+fn heading_namespace(title: &str) -> String {
+    named_label(&normalize(title))
+        .map(|m| m.ns)
+        .filter(|ns| !matches!(ns.as_str(), "注" | "脚注" | "尾注"))
+        .unwrap_or_default()
+}
+
 fn normalize(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
@@ -226,41 +274,7 @@ fn normalize(s: &str) -> String {
         .collect()
 }
 pub(super) fn notes_title(s: &str) -> bool {
-    matches!(
-        normalize(s).as_str(),
-        "尾注"
-            | "尾註"
-            | "注"
-            | "注释"
-            | "註釋"
-            | "章末注"
-            | "全书注释"
-            | "注解"
-            | "注釋"
-            | "注記"
-            | "註"
-            | "脚注"
-            | "腳註"
-            | "腳注"
-            | "編註"
-            | "譯注"
-            | "原注"
-            | "原註"
-            | "校注"
-            | "校註"
-            | "按"
-            | "notes"
-            | "endnotes"
-            | "footnotes"
-            | "译注"
-            | "譯註"
-            | "作者注"
-            | "作者註"
-            | "编注"
-            | "編注"
-            | "编註"
-            | "译註"
-    )
+    lexicon::is_notes_heading(s)
 }
 fn index_title(s: &str) -> bool {
     is_index_document_heading(s)
@@ -375,32 +389,90 @@ struct Candidate {
     span: Range<usize>,
     label: String,
     marker: Marker,
+    fragment: Option<String>,
 }
+
+/// Both paragraphs are zero-based. The end offset is exclusive in the last
+/// paragraph, even for a preview shortened by MAX_BODY or hidden by HEIMU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DefinitionRange {
+    pub(super) chapter: usize,
+    pub(super) start_paragraph: usize,
+    pub(super) start_utf16: usize,
+    pub(super) end_paragraph: usize,
+    pub(super) end_utf16: usize,
+}
+
 struct Def {
-    chapter: usize,
-    p: usize,
+    range: DefinitionRange,
     scope: Option<String>,
     marker: Marker,
+    fragment: String,
+    returns: Vec<String>,
     text: String,
 }
 
-/// Keep aligned paragraph numbers until the whole definition has been seen.
-/// In particular, a later censored paragraph protects the entire preview,
-/// even if that paragraph is beyond the preview budget.
+impl Def {
+    fn returns_to(&self, doc: &str, source_doc: &str, source: &Candidate) -> bool {
+        let Some(id) = source.fragment.as_deref() else {
+            return false;
+        };
+        self.returns.iter().any(|href| {
+            let Some((path, fragment)) = href.rsplit_once('#') else {
+                return false;
+            };
+            if !percent_decode_str(fragment)
+                .decode_utf8()
+                .is_ok_and(|v| v == id)
+            {
+                return false;
+            }
+            if path.is_empty() {
+                return source_doc == doc;
+            }
+            let Ok(path) = percent_decode_str(path).decode_utf8() else {
+                return false;
+            };
+            let mut parts: Vec<_> = doc.split('/').collect();
+            parts.pop();
+            for part in path.split('/') {
+                match part {
+                    "." => {}
+                    ".." => {
+                        if parts.pop().is_none() {
+                            return false;
+                        }
+                    }
+                    "" => return false,
+                    _ => parts.push(part),
+                }
+            }
+            parts.into_iter().eq(source_doc.split('/'))
+        })
+    }
+}
+
 struct Block<'a> {
     rows: Range<usize>,
+    start_utf16: usize,
+    end_utf16: usize,
     first: &'a str,
     marker: Marker,
     scope: Option<String>,
+    fragment: Option<String>,
+    returns: Vec<String>,
 }
+
 impl Block<'_> {
     fn body(&self, lines: &[String]) -> String {
-        let rows = &lines[self.rows.clone()];
-        if rows.iter().any(|line| line.contains(HEIMU)) {
+        // Inspect the whole definition, but never a different definition on
+        // the same line. A later censored row also protects a truncated body.
+        let rest = &lines[self.rows.start + 1..self.rows.end];
+        if self.first.contains(HEIMU) || rest.iter().any(|s| s.contains(HEIMU)) {
             return HEIMU.into();
         }
         std::iter::once(self.first)
-            .chain(rows[1..].iter().map(|s| s.trim()))
+            .chain(rest.iter().map(|s| s.trim()))
             .filter(|s| !s.is_empty())
             .enumerate()
             .flat_map(|(i, s)| {
@@ -412,30 +484,147 @@ impl Block<'_> {
     }
 }
 
+impl Ranges {
+    fn fragment(&self, p: usize, byte: usize) -> Option<String> {
+        let ids = self.fragments.get(&p)?;
+        let pos = ids.partition_point(|(at, _)| *at <= byte);
+        Some(ids.get(pos.checked_sub(1)?)?.1.clone())
+    }
+
+    fn backlinks(&self, p: usize, bytes: Range<usize>) -> impl Iterator<Item = String> + '_ {
+        self.returns
+            .get(&p)
+            .into_iter()
+            .flatten()
+            .filter(move |(at, _)| bytes.contains(at))
+            .map(|(_, href)| href.clone())
+    }
+}
+
 fn leading_marker<'a>(
     s: &'a str,
     spans: &[(usize, usize)],
     ordered: Option<&usize>,
 ) -> Option<(Marker, &'a str)> {
-    if let Some(m) = TOKEN.find(s).filter(|m| s[..m.start()].trim().is_empty()) {
-        let sup = spans.iter().any(|&(a, b)| a <= m.start() && m.end() <= b);
-        return Some((parse(m.as_str(), sup)?, &s[m.end()..]));
+    if let Some(m) = lexicon::leading_marker(s) {
+        return Some((printed(m), &s[m.end_byte..]));
     }
-    if let Some(&(0, b)) = spans.first()
-        && let Some(label) = s.get(..b).filter(|label| SUP_LABEL.is_match(label))
+    let trimmed = s.trim_start();
+    if let Some(&(start, end)) = spans.first()
+        && start == s.len() - trimmed.len()
+        && let Some(marker) = s.get(start..end).and_then(superscript)
     {
-        return Some((parse(label, true)?, &s[b..]));
+        return Some((marker, &s[end..]));
     }
     if let Some(ordinal) = ordered {
-        return Some((parse(&ordinal.to_string(), false)?, s));
+        return Some((decimal_marker(&ordinal.to_string(), false)?, s));
     }
-    // A bare word in prose is never a reference. A colon can introduce the
-    // body for a wrapped or superscript label such as 【译注】.
-    let (label, body) = s.trim_start().split_once([':', '：'])?;
-    if !body.is_empty() && notes_title(label) && ATTRIBUTION.is_match(label) {
-        return Some((parse(label, false)?, body));
+    let tail = trimmed.trim_start_matches(|c: char| matches!(c, '0'..='9' | '０'..='９'));
+    if tail.len() < trimmed.len()
+        && (tail.starts_with(char::is_whitespace) || tail.starts_with([':', '：']))
+    {
+        return Some((
+            decimal_marker(&trimmed[..trimmed.len() - tail.len()], false)?,
+            tail,
+        ));
     }
-    None
+    let (label, body) = trimmed.split_once([':', '：'])?;
+    if body.is_empty() {
+        return None;
+    }
+    Some((named_label(label.trim())?, body))
+}
+
+fn only_markers(mut s: &str) -> bool {
+    while let Some(m) = lexicon::leading_marker(s) {
+        s = &s[m.end_byte..];
+    }
+    s.trim().is_empty()
+}
+
+fn in_formula(s: &str, start: usize, end: usize) -> bool {
+    let operator = |c: char| matches!(c, '=' | '+' | '-' | '−' | '×' | '÷' | '^' | '±' | '≤' | '≥');
+    s[..start].trim_end().ends_with(operator) || s[end..].trim_start().starts_with(operator)
+}
+
+fn attribute(marker: &mut Marker, text: &str, namespace: &str) {
+    if marker.ns.is_empty() {
+        marker.ns = ATTRIBUTION
+            .captures(text)
+            .and_then(|c| named_label(&c[1]))
+            .map(|m| m.ns)
+            .unwrap_or_else(|| namespace.to_owned());
+    }
+}
+
+impl Ranges {
+    // Split a printed run such as “③ 甲 ④ 乙 ⑤ 丙”. A run of badges
+    // without intervening bodies is a source, not a set of definitions.
+    fn split_line<'a>(
+        &self,
+        p: usize,
+        line: &'a str,
+        lead: (Marker, &'a str),
+        scope: Option<&str>,
+        namespace: &str,
+        evidence: impl Fn(&Marker) -> bool,
+    ) -> Vec<Block<'a>> {
+        let (mut marker, rest) = lead;
+        let mut body = line.len() - rest.len();
+        let mut start = line.len() - line.trim_start().len();
+        let mut offset = line[..start].encode_utf16().count();
+        let mut blocks = Vec::new();
+        let mut finish = |start: usize, body: usize, end: usize, marker: Marker| {
+            let part = &line[start..end];
+            let trimmed = part.trim_end();
+            let end_utf16 = offset + trimmed.encode_utf16().count();
+            blocks.push(Block {
+                rows: p..p + 1,
+                start_utf16: offset,
+                end_utf16,
+                first: line[body..end].trim(),
+                marker,
+                scope: scope.map(str::to_owned),
+                fragment: self.fragments.get(&p).and_then(|ids| {
+                    ids.binary_search_by_key(&start, |(at, _)| *at)
+                        .ok()
+                        .map(|i| ids[i].1.clone())
+                }),
+                returns: self.backlinks(p, start..end).collect(),
+            });
+            offset = end_utf16 + part[trimmed.len()..].encode_utf16().count();
+        };
+        for m in lexicon::scan_markers(line).take(MAX_REFERENCES) {
+            if m.start_byte <= body || line[body..m.start_byte].trim().is_empty() {
+                continue;
+            }
+            let mut next = printed(m);
+            let tail = &line[m.end_byte..];
+            let text = tail.trim_start();
+            if text.is_empty() || text.starts_with(['。', '，', '、', '；', '！', '？', '.', ','])
+            {
+                continue;
+            }
+            attribute(&mut next, text, namespace);
+            let separated = line[..m.start_byte].ends_with(char::is_whitespace)
+                || tail.starts_with(char::is_whitespace)
+                || text.starts_with([':', '：']);
+            let consecutive = marker.family_key() == next.family_key()
+                && marker
+                    .value
+                    .parse::<usize>()
+                    .is_ok_and(|n| next.value.parse::<usize>() == Ok(n + 1));
+            if !(consecutive || separated && evidence(&next)) {
+                continue;
+            }
+            finish(start, body, m.start_byte, marker);
+            start = m.start_byte;
+            body = m.end_byte;
+            marker = next;
+        }
+        finish(start, body, line.len(), marker);
+        blocks
+    }
 }
 
 #[derive(Default)]
@@ -445,6 +634,12 @@ pub(super) struct Index {
     refs: Vec<Candidate>,
 }
 impl Index {
+    /// Exact bounds in collection order, keyed by the same chapter, paragraph
+    /// and UTF-16 start as Resolved::target. These survive body truncation.
+    pub(super) fn definition_ranges(&self) -> impl Iterator<Item = DefinitionRange> + '_ {
+        self.defs.iter().map(|d| d.range)
+    }
+
     /// Return the original half-open paragraph ranges of nonempty unlinked
     /// definitions. Readers can separate these rows without renumbering anchors.
     pub(super) fn collect(
@@ -483,7 +678,7 @@ impl Index {
         let heading = |p: usize, s: &str| {
             notes_title(s)
                 && (ranges.titles.contains_key(&p)
-                    || !TOKEN.is_match(s) && !ranges.sup.contains_key(&p))
+                    || !lexicon::is_note_start_line(s) && !ranges.sup.contains_key(&p))
         };
         let central = notes_title(title) || initial.is_some_and(|p| heading(p, first));
         let mut scope = central.then(String::new);
@@ -491,45 +686,12 @@ impl Index {
         let mut ns = heading_namespace(title);
         let mut seen: HashMap<String, Vec<usize>> = HashMap::new();
         let mut blocks: Vec<Block<'_>> = vec![];
-        let mut active = false;
-        // An isolated earlier occurrence is still a source if the same badge
-        // introduces a definition later, even across a full-width spelling.
-        let mut last_lead = HashMap::new();
-        let mut tail_start = 0;
-        let mut followed_by_text = false;
-        for (p, s) in lines.iter().enumerate().rev() {
-            if ranges.blocked.contains(&p) || ranges.index.contains(&p) {
-                followed_by_text = false;
-                continue;
-            }
-            if s.trim().is_empty() {
-                continue;
-            }
-            if ranges.titles.contains_key(&p) || heading(p, s) {
-                tail_start = p + 1;
-                break;
-            }
-            let spans = ranges.sup.get(&p).map(Vec::as_slice).unwrap_or_default();
-            if let Some((m, rest)) = leading_marker(s, spans, None) {
-                if !rest.trim().is_empty() || followed_by_text {
-                    last_lead.entry((m.family_key(), m.value)).or_insert(p);
-                }
-                followed_by_text = false;
-            } else {
-                followed_by_text = true;
-            }
-        }
         let mut count = 0;
         for (p, s) in lines.iter().enumerate() {
-            if ranges.blocked.contains(&p) || ranges.index.contains(&p) {
-                active = false;
-                continue;
-            }
-            if s.trim().is_empty() {
+            if ranges.blocked.contains(&p) || ranges.index.contains(&p) || s.trim().is_empty() {
                 continue;
             }
             if heading(p, s) {
-                active = false;
                 section_level = Some(ranges.titles.get(&p).copied().unwrap_or(6));
                 ns = heading_namespace(s);
                 continue;
@@ -537,7 +699,6 @@ impl Index {
             if ranges.titles.contains_key(&p)
                 || central && s.starts_with('第') && s.contains('章') && s.len() < 128
             {
-                active = false;
                 if central {
                     scope = Some(normalize(s));
                     ns = heading_namespace(title);
@@ -550,130 +711,88 @@ impl Index {
                 continue;
             }
             let explicit = central || section_level.is_some() || ranges.definitions.contains(&p);
-            if !explicit && ranges.ordered.contains_key(&p) {
-                active = false;
+            if !explicit && ranges.list_items.contains(&p) {
                 continue;
             }
             let spans = ranges.sup.get(&p).map(Vec::as_slice).unwrap_or_default();
-            if active && let Some(last) = blocks.last() {
-                // Do not extend a semantic aside into the next ordinary paragraph.
-                active = ranges.definitions.contains(&last.rows.start)
-                    == ranges.definitions.contains(&p);
-            }
-            let lead = leading_marker(s, spans, ranges.ordered.get(&p));
             let mut leading_run = false;
-            if let Some((mut marker, rest)) = lead {
+            if let Some((mut marker, rest)) = leading_marker(s, spans, ranges.ordered.get(&p)) {
                 let text = rest.trim();
-                let attribution = ATTRIBUTION.captures(text);
-                if marker.ns.is_empty() {
-                    marker.ns = attribution
-                        .as_ref()
-                        .map(|c| c[1].chars().map(fold_namespace).collect())
-                        .unwrap_or_else(|| ns.clone());
-                }
-                // A source can be a whole paragraph, or a run right before prose.
-                // Without a section heading, require an earlier matching reference
-                // and a plausible definition boundary before taking continuations.
-                let adjacent = TOKEN.find(rest).is_some_and(|m| m.start() == 0);
-                let only_labels = text.is_empty()
-                    || !text.chars().all(|c| matches!(c, '0'..='9' | '０'..='９'))
-                        && TOKEN.find(text).is_some_and(|m| m.start() == 0)
-                        && TOKEN.split(text).all(|part| part.trim().is_empty());
-                leading_run = only_labels || adjacent;
+                attribute(&mut marker, text, &ns);
+                let adjacent = lexicon::leading_marker(rest).is_some_and(|m| m.start_byte == 0);
+                leading_run = only_markers(text) || adjacent;
                 let ordinary = marker.ns.is_empty()
                     && marker.family == "decimal"
                     && !text.starts_with([':', '：']);
-                let separated = rest.starts_with(char::is_whitespace)
-                    || text.starts_with([':', '：'])
-                    || attribution.is_some();
-                let implicit = p >= tail_start
-                    && !ordinary
-                    && !adjacent
-                    && (!only_labels || text.is_empty())
-                    && (active && separated
-                        || seen.get(&marker.value).is_some_and(|refs| {
-                            refs.iter()
-                                .any(|&i| self.refs[i].marker.score(&marker).is_some())
-                        }))
-                    // Only a standalone label needs the last-lead check before
-                    // borrowing the next paragraph. "[5]text" has its own body.
-                    && (!text.is_empty()
-                        || last_lead.get(&(marker.family_key(), marker.value.clone())) == Some(&p));
-                // An already linked definition need not have an unlinked
-                // source. Its text must not produce a second marker either.
+                let referenced = |m: &Marker| {
+                    seen.get(&m.value).is_some_and(|refs| {
+                        refs.iter().any(|&i| self.refs[i].marker.score(m).is_some())
+                    })
+                };
+                let detached = text.is_empty()
+                    && ranges
+                        .containers
+                        .get(&p)
+                        .is_some_and(|id| ranges.containers.get(&(p + 1)) == Some(id));
+                let plausible = !leading_run || detached;
+                let implicit = !ordinary && plausible && referenced(&marker);
                 if ranges.linked.contains(&p)
                     && (explicit
                         || implicit
-                        || p >= tail_start && separated && !ordinary && !leading_run)
+                        || !ordinary && !leading_run && rest.starts_with(char::is_whitespace))
                 {
-                    active = false;
                     continue;
                 }
-                if (explicit || implicit) && !text.starts_with('年') {
-                    blocks.push(Block {
-                        rows: p..p + 1,
-                        first: text,
-                        scope: scope.clone(),
-                        marker,
-                    });
-                    active = true;
+                if plausible && (explicit || implicit) {
+                    blocks.extend(ranges.split_line(
+                        p,
+                        s,
+                        (marker, rest),
+                        scope.as_deref(),
+                        &ns,
+                        |m| explicit || referenced(m),
+                    ));
                     continue;
                 }
-            }
-            if active && let Some(last) = blocks.last_mut() {
-                last.rows.end = p + 1;
+            } else if let Some(container) = ranges.containers.get(&p)
+                && let Some(last) = blocks.last_mut()
+                && last.rows.end == p
+                && ranges.containers.get(&last.rows.start) == Some(container)
+            {
+                last.rows.end += 1;
+                last.end_utf16 = s.trim_end().encode_utf16().count();
+                last.returns.extend(ranges.backlinks(p, 0..s.len()));
                 continue;
             }
             if explicit || count >= MAX_REFERENCES {
                 continue;
             }
-            // Flattening neighboring <sup> elements can turn two markers into
-            // one number. Only split a numeric run at a recorded element edge.
-            let mut sup_boundaries = spans
-                .windows(2)
-                .filter_map(|pair| (pair[0].1 == pair[1].0).then_some(pair[1].0))
-                .peekable();
-            let mut found = Vec::new();
             let remaining = MAX_REFERENCES - count;
-            for m in TOKEN.find_iter(s).take(remaining) {
-                let mut start = m.start();
-                if m.as_str().chars().all(char::is_numeric) {
-                    while let Some(edge) = sup_boundaries.next_if(|&edge| edge < m.end()) {
-                        if start < edge && found.len() < remaining {
-                            found.push((start, edge));
-                            start = edge;
-                        }
-                    }
-                }
-                if found.len() == remaining {
-                    break;
-                }
-                found.push((start, m.end()));
-            }
+            let mut found: Vec<_> = lexicon::scan_markers(s)
+                .take(remaining)
+                .map(|m| (m.start_byte, m.end_byte, printed(m)))
+                .collect();
             for &(start, end) in spans {
                 if found.len() == remaining {
                     break;
                 }
-                if s.get(start..end).is_some_and(|v| SUP_LABEL.is_match(v)) {
-                    found.push((start, end));
+                if let Some(marker) = s.get(start..end).and_then(superscript) {
+                    found.push((start, end, marker));
                 }
             }
-            found.sort_unstable();
+            found.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
             let mut prev = 0;
             let mut previous_sup_end = None;
             let mut offset = 0;
-            for (start, end) in found {
-                if count >= MAX_REFERENCES {
-                    break;
+            for (start, end, marker) in found {
+                if start < prev {
+                    continue;
                 }
                 let label = &s[start..end];
                 let sup = spans
                     .get(spans.partition_point(|&(_, b)| b <= start))
                     .is_some_and(|&(a, b)| a <= start && end <= b);
                 let adjacent_sup = sup && previous_sup_end == Some(start);
-                let Some(marker) = parse(label, sup) else {
-                    continue;
-                };
                 let before = s[..start].chars().next_back();
                 if marker.family == "decimal" && marker.ns.is_empty()
                     || marker.family == "letter"
@@ -683,7 +802,8 @@ impl Index {
                     continue;
                 }
                 if before.is_none() && marker.ns.is_empty() && !leading_run
-                    || s[end..].starts_with(['年', '月', '日'])
+                    || sup
+                        && (s[end..].starts_with(['年', '月', '日']) || in_formula(s, start, end))
                     || (marker.family == "sup" || marker.family == "decimal")
                         && !adjacent_sup
                         && before.is_some_and(|c| {
@@ -692,8 +812,9 @@ impl Index {
                 {
                     continue;
                 }
-                offset += s[prev..start].encode_utf16().count();
-                prev = start;
+                let start_utf16 = offset + s[prev..start].encode_utf16().count();
+                offset = start_utf16 + label.encode_utf16().count();
+                prev = end;
                 previous_sup_end = sup.then_some(end);
                 seen.entry(marker.value.clone())
                     .or_default()
@@ -701,9 +822,10 @@ impl Index {
                 self.refs.push(Candidate {
                     chapter,
                     p,
-                    span: offset..offset + label.encode_utf16().count(),
+                    span: start_utf16..offset,
                     label: label.to_owned(),
                     marker,
+                    fragment: ranges.fragment(p, start),
                 });
                 count += 1;
             }
@@ -712,11 +834,25 @@ impl Index {
         for block in blocks {
             let text = block.body(lines);
             if !text.is_empty() {
+                let p = block.rows.start;
+                let start = block.start_utf16;
+                let fragment = match block.fragment {
+                    Some(id) => id,
+                    _ if start == 0 => format!(":paragraph:{p}"),
+                    _ => format!(":paragraph:{p}:{start}"),
+                };
                 self.defs.push(Def {
-                    chapter,
-                    p: block.rows.start,
+                    range: DefinitionRange {
+                        chapter,
+                        start_paragraph: p,
+                        start_utf16: start,
+                        end_paragraph: block.rows.end - 1,
+                        end_utf16: block.end_utf16,
+                    },
                     scope: block.scope,
                     marker: block.marker,
+                    fragment,
+                    returns: block.returns,
                     text,
                 });
                 covered.push(block.rows);
@@ -725,7 +861,7 @@ impl Index {
         covered
     }
     pub(super) fn resolve(
-        self,
+        &self,
         chapters: &HashMap<&str, (usize, &[String])>,
         toc: &HashSet<usize>,
         out: &mut Vec<Resolved>,
@@ -733,11 +869,11 @@ impl Index {
         let paths: HashMap<_, _> = chapters.iter().map(|(&path, &(i, _))| (i, path)).collect();
         let mut index = HashMap::<(Option<usize>, &str), Vec<&Def>>::new();
         for d in &self.defs {
-            if toc.contains(&d.chapter) {
+            if toc.contains(&d.range.chapter) {
                 continue;
             }
             let chapter = match d.scope.as_deref() {
-                None => Some(d.chapter),
+                None => Some(d.range.chapter),
                 Some("") => None,
                 Some(name) => {
                     let Some(&Some(chapter)) = self.titles.get(name) else {
@@ -771,12 +907,19 @@ impl Index {
                 .or_default()
                 .push(r.start..r.start + r.label.encode_utf16().count());
         }
-        // An unscoped central note cannot disambiguate numbering that restarts
-        // in several chapters. Explicit chapter headings still bind normally.
+        let eligible = |c: &&Candidate| {
+            !toc.contains(&c.chapter)
+                && !definitions.contains(&(c.chapter, c.p))
+                && !occupied.get(&(c.chapter, c.p)).is_some_and(|spans| {
+                    spans
+                        .iter()
+                        .any(|s| s.start < c.span.end && c.span.start < s.end)
+                })
+        };
         let mut owners = HashMap::new();
-        for c in &self.refs {
+        for c in self.refs.iter().filter(eligible) {
             owners
-                .entry(&c.marker.value)
+                .entry((&c.marker.value, &c.marker.ns, c.marker.family_key()))
                 .and_modify(|owner| {
                     if *owner != Some(c.chapter) {
                         *owner = None;
@@ -786,86 +929,89 @@ impl Index {
         }
         let mut bodies = HashMap::new();
         let mut selected = Vec::new();
-        for c in &self.refs {
-            if toc.contains(&c.chapter)
-                || definitions.contains(&(c.chapter, c.p))
-                || occupied.get(&(c.chapter, c.p)).is_some_and(|spans| {
-                    spans
-                        .iter()
-                        .any(|s| s.start < c.span.end && c.span.start < s.end)
-                })
-            {
-                continue;
-            }
+        for c in self.refs.iter().filter(eligible) {
             let m = &c.marker;
             let count = counts.entry(c.chapter).or_default();
             if *count >= MAX_REFERENCES {
                 continue;
             }
+            let Some(&source_doc) = paths.get(&c.chapter) else {
+                continue;
+            };
+            selected.clear();
+            let mut best = (false, false, 0);
             for scope in [Some(c.chapter), None] {
-                if scope.is_none() && owners[&m.value] != Some(c.chapter) {
-                    continue;
-                }
                 let Some(defs) = index.get(&(scope, &m.value)) else {
                     continue;
                 };
-                let mut best = 0;
-                selected.clear();
                 for &d in defs {
-                    if d.chapter == c.chapter && d.p <= c.p {
-                        continue;
-                    }
-                    let Some(score) = m.score(&d.marker) else {
+                    let range = d.range;
+                    let Some(&doc) = paths.get(&range.chapter) else {
                         continue;
                     };
+                    let Some(shape) = m.score(&d.marker) else {
+                        continue;
+                    };
+                    let backlink = d.returns_to(doc, source_doc, c);
+                    if !backlink && range.chapter == c.chapter && range.start_paragraph <= c.p {
+                        continue;
+                    }
+                    let score = (backlink, scope.is_some(), shape);
                     if score > best {
                         best = score;
                         selected.clear();
                     }
-                    if score == best && selected.len() <= MAX_REFERENCES - *count {
-                        selected.push(d);
+                    if score == best && selected.len() < 128 {
+                        selected.push((scope, d, doc));
                     }
                 }
-                if selected.is_empty() {
-                    continue;
-                }
-                // The reader groups annotations with the exact same source span.
-                // Emit each best location with its own body, in publication order.
-                // Never let the chapter limit turn a tie into a false singleton.
-                if selected.len() > MAX_REFERENCES - *count {
-                    break;
-                }
-                *count += selected.len();
-                for d in &selected {
-                    let key = paths[&d.chapter];
+            }
+            // A single unscoped note cannot bind a number that was restarted
+            // in another chapter. Exact backlinks still identify their source.
+            if selected.is_empty()
+                || selected.len() == 1
+                    && !best.0
+                    && !best.1
+                    && owners[&(&m.value, &m.ns, m.family_key())] != Some(c.chapter)
+            {
+                continue;
+            }
+            *count += 1;
+            let mut matches = selected.iter().map(|&(scope, d, doc)| {
+                let r = d.range;
+                let target = (r.chapter, r.start_paragraph, r.start_utf16);
+                let def = bodies.entry(target).or_insert_with(|| {
                     let series = format!(
                         "{}:{}:{}",
                         scope.map_or("book".into(), |v| v.to_string()),
                         d.marker.ns,
                         d.marker.family
                     );
-                    let def = bodies
-                        .entry((d.chapter, d.p))
-                        .or_insert_with(|| Definition::new(&d.text, series, m.value.clone()));
-                    out.push(Resolved {
-                        chapter: c.chapter,
-                        paragraph: c.p,
-                        start: c.span.start,
-                        label: c.label.clone(),
-                        image: None,
-                        point: false,
-                        kind: if d.scope.is_some() {
-                            "endnote"
-                        } else {
-                            "footnote"
-                        },
-                        doc: key.into(),
-                        fragment: format!(":paragraph:{}", d.p),
-                        target: Some((d.chapter, d.p, 0)),
-                        definition: Some(def.clone()),
-                    });
+                    Definition::new(&d.text, series, d.marker.value.clone())
+                });
+                Resolved {
+                    chapter: c.chapter,
+                    paragraph: c.p,
+                    start: c.span.start,
+                    label: c.label.clone(),
+                    image: None,
+                    point: false,
+                    kind: if d.scope.is_some() {
+                        "endnote"
+                    } else {
+                        "footnote"
+                    },
+                    doc: doc.into(),
+                    fragment: d.fragment.clone(),
+                    target: Some(target),
+                    definition: Some(def.clone()),
                 }
-                break;
+            });
+            if let Some(mut first) = matches.next() {
+                for candidate in matches {
+                    first.add_candidate(&candidate);
+                }
+                out.push(first);
             }
         }
     }
@@ -922,7 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_definitions_keep_continuations_out_of_reference_scanning() {
+    fn ordinary_prose_after_a_definition_can_still_contain_references() {
         let text = lines(&[
             "𠮷[1]［２］③",
             "正文仍在这里。",
@@ -935,13 +1081,10 @@ mod tests {
         ]);
         let mut index = Index::default();
         let covered = index.collect(0, "正文", &text, Ranges::default());
-        assert_eq!(covered, [2..5, 5..6, 6..8]);
+        assert_eq!(covered, [2..3, 5..6, 6..7]);
         assert_eq!(index.defs.len(), 3);
-        assert_eq!(
-            index.defs[0].text,
-            "第一段。\n\n续段也提及③。\n\n再续一段。"
-        );
-        assert_eq!(index.defs[2].text, "第三条。\n\n末段。");
+        assert_eq!(index.defs[0].text, "第一段。");
+        assert_eq!(index.defs[2].text, "第三条。");
         let out = resolve(&text, Ranges::default(), vec![]);
         assert_eq!(
             out.iter()
@@ -950,7 +1093,8 @@ mod tests {
             [
                 (0, 2, Some((0, 2, 0))),
                 (0, 5, Some((0, 5, 0))),
-                (0, 8, Some((0, 6, 0)))
+                (0, 8, Some((0, 6, 0))),
+                (3, 5, Some((0, 6, 0)))
             ]
         );
     }
@@ -970,7 +1114,11 @@ mod tests {
             "③ 第三条。",
             "[4] 第四条。",
         ]);
-        let out = resolve(&text, Ranges::default(), vec![]);
+        let xml = "<body><p>序文。</p><p>[1]</p><p>紧接的正文②。</p><p>③［４］下一句。</p>
+            <h2>注释</h2><aside role='doc-footnote'><p>［１］</p>
+            <p>第一条的正文。</p><p>续段提及②。</p></aside><p>② 第二条。</p>
+            <p>③ 第三条。</p><p>[4] 第四条。</p></body>";
+        let out = resolve(&text, ranges(xml, &text), vec![]);
         let refs: Vec<_> = out
             .iter()
             .map(|r| (r.paragraph, r.start, r.target))
@@ -987,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_badges_and_namespaces_keep_ties_at_the_same_source() {
+    fn unnamed_tie_has_one_ambiguous_link_while_named_sources_are_unique() {
         let text = lines(&[
             "甲①、译注①、原注①、编注2、注3。",
             "章末注",
@@ -1005,7 +1153,6 @@ mod tests {
             refs,
             [
                 ("①", 1, Some((0, 2, 0))),
-                ("①", 1, Some((0, 3, 0))),
                 ("译注①", 3, Some((0, 2, 0))),
                 ("原注①", 7, Some((0, 3, 0))),
                 ("编注2", 11, Some((0, 4, 0))),
@@ -1015,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_repeated_definitions_keep_their_own_continuations() {
+    fn compact_repeated_definitions_end_at_their_own_paragraph() {
         let text = lines(&[
             "正文[5]。",
             "[5]",
@@ -1029,10 +1176,10 @@ mod tests {
         let mut index = Index::default();
         assert_eq!(
             index.collect(0, "正文", &text, Ranges::default()),
-            [3..5, 5..7, 7..8]
+            [3..4, 5..6, 7..8]
         );
-        assert_eq!(index.defs[0].text, "甲\n\n甲的续段也提到[5]。");
-        assert_eq!(index.defs[1].text, "乙\n\n乙的续段。");
+        assert_eq!(index.defs[0].text, "甲");
+        assert_eq!(index.defs[1].text, "乙");
         assert_eq!(index.defs[2].text, "丙");
     }
 
@@ -1051,12 +1198,12 @@ mod tests {
         index.resolve(&chapters, &HashSet::new(), &mut out);
         assert_eq!(
             out.iter().map(|r| r.target).collect::<Vec<_>>(),
-            [Some((0, 1, 0)), Some((0, 2, 0)), Some((0, 3, 0))]
+            [Some((0, 1, 0)), Some((0, 3, 0))]
         );
     }
 
     #[test]
-    fn inferred_split_labels_need_prior_sources_and_do_not_steal_an_earlier_reference() {
+    fn standalone_badges_cannot_borrow_prose_without_a_note_container() {
         let text = lines(&[
             "行文[1]②",
             "[1]",
@@ -1068,17 +1215,12 @@ mod tests {
             "解释乙",
         ]);
         let mut index = Index::default();
-        assert_eq!(
-            index.collect(0, "正文", &text, Ranges::default()),
-            [3..6, 6..8]
+        assert!(
+            index
+                .collect(0, "正文", &text, Ranges::default())
+                .is_empty()
         );
-        assert_eq!(index.defs[0].text, "解释甲\n\n续甲");
-        assert_eq!(index.defs[1].text, "解释乙");
-        let out = resolve(&text, Ranges::default(), vec![]);
-        assert_eq!(
-            out.iter().map(|r| r.paragraph).collect::<Vec<_>>(),
-            [0, 0, 1]
-        );
+        assert!(resolve(&text, Ranges::default(), vec![]).is_empty());
     }
 
     #[test]
@@ -1087,7 +1229,7 @@ mod tests {
         let mut index = Index::default();
         assert_eq!(
             index.collect(0, "正文", &text, Ranges::default()),
-            [1..2, 2..4]
+            std::slice::from_ref(&(1..2))
         );
         assert_eq!(index.defs[0].text, "解释");
         let text = lines(&["甲[1]", "[1]"]);
@@ -1122,6 +1264,187 @@ mod tests {
                 ("[译注]", Some((0, 4, 0))),
                 ("编注", Some((0, 5, 0)))
             ]
+        );
+    }
+
+    #[test]
+    fn unstructured_note_stops_before_two_prose_paragraphs_and_a_heading() {
+        let text = lines(&[
+            "前文①",
+            "① 注文",
+            "正文第一段",
+            "正文第二段[黑幕]",
+            "下一节",
+        ]);
+        let xml = "<body><p>前文①</p><p>① 注文</p><p>正文第一段</p>
+            <p>正文第二段[黑幕]</p><h2>下一节</h2></body>";
+        let mut index = Index::default();
+        assert_eq!(
+            index.collect(0, "正文", &text, ranges(xml, &text)),
+            std::slice::from_ref(&(1..2))
+        );
+        let def = &index.defs[0];
+        assert_eq!(def.text, "注文");
+        assert_eq!((def.range.end_paragraph, def.range.end_utf16), (1, 4));
+    }
+
+    #[test]
+    fn adjacent_asides_and_headings_end_even_a_structured_definition() {
+        let text = lines(&[
+            "甲①②",
+            "① 解释",
+            "续𠮷",
+            "未编号",
+            "② 第二条",
+            "小节",
+            "正文",
+        ]);
+        let xml = "<body><p>甲①②</p><aside role='doc-footnote'><p>① 解释</p><p>续𠮷</p></aside>
+            <aside role='doc-footnote'><p>未编号</p><p>② 第二条</p>
+            <h3>小节</h3><p>正文</p></aside></body>";
+        let mut index = Index::default();
+        assert_eq!(
+            index.collect(0, "正文", &text, ranges(xml, &text)),
+            [1..3, 4..5]
+        );
+        let def = &index.defs[0];
+        assert_eq!(def.text, "解释\n\n续𠮷");
+        assert_eq!((def.range.end_paragraph, def.range.end_utf16), (2, 3));
+        assert_eq!(index.defs[1].text, "第二条");
+    }
+
+    #[test]
+    fn three_definitions_on_one_line_have_distinct_utf16_ranges_and_previews() {
+        let text = lines(&["𠮷③④⑤", "③ 𠮷 ④ 甲 ⑤ 末", "正文"]);
+        let mut index = Index::default();
+        index.collect(0, "正文", &text, Ranges::default());
+        let actual: Vec<_> = index
+            .defs
+            .iter()
+            .map(|d| {
+                let r = d.range;
+                (
+                    d.text.as_str(),
+                    r.start_paragraph,
+                    r.start_utf16,
+                    r.end_paragraph,
+                    r.end_utf16,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [("𠮷", 1, 0, 1, 4), ("甲", 1, 5, 1, 8), ("末", 1, 9, 1, 12)]
+        );
+        let out = resolve(&text, Ranges::default(), vec![]);
+        assert_eq!(
+            out.iter().map(|r| (r.start, r.target)).collect::<Vec<_>>(),
+            [
+                (2, Some((0, 1, 0))),
+                (3, Some((0, 1, 5))),
+                (4, Some((0, 1, 9)))
+            ]
+        );
+        assert_ne!(out[0].fragment, out[1].fragment);
+        assert!(!Rc::ptr_eq(
+            out[0].definition.as_ref().unwrap(),
+            out[1].definition.as_ref().unwrap()
+        ));
+
+        let text = lines(&["③④⑤", "③甲④[黑幕]⑤丙"]);
+        let mut index = Index::default();
+        index.collect(0, "正文", &text, Ranges::default());
+        assert_eq!(
+            index
+                .defs
+                .iter()
+                .map(|d| d.text.as_str())
+                .collect::<Vec<_>>(),
+            ["甲", HEIMU, "丙"]
+        );
+    }
+
+    #[test]
+    fn extended_labels_and_both_note_headings_use_the_shared_lexer() {
+        for heading in ["注文", "註文"] {
+            assert!(notes_title(heading));
+            for label in [
+                "①",
+                "[3]",
+                "［３］",
+                "【３】",
+                "〔３〕",
+                "（３）",
+                "³",
+                "㉑",
+                "❸",
+                "注3",
+            ] {
+                let text = lines(&[&format!("𠮷{label}"), heading, &format!("{label} 解释")]);
+                let out = resolve(&text, Ranges::default(), vec![]);
+                assert_eq!(out.len(), 1, "{heading} {label}");
+                assert_eq!(
+                    (out[0].label.as_str(), out[0].start, out[0].target),
+                    (label, 2, Some((0, 2, 0)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn years_formulae_and_list_items_are_not_sources_even_with_matching_notes() {
+        let text = lines(&[
+            "[2026] 2026年3月",
+            "x³ 2+（３）=5 x3",
+            "普通项①",
+            "注释",
+            "³ 三",
+            "（３） 三",
+            "① 一",
+        ]);
+        let xml = "<body><p>[2026] 2026年3月</p><p>x³ 2+（３）=5 x<sup>3</sup></p>
+            <ol><li>普通项①</li></ol><h2>注释</h2><p>³ 三</p><p>（３） 三</p><p>① 一</p></body>";
+        assert!(resolve(&text, ranges(xml, &text), vec![]).is_empty());
+    }
+
+    #[test]
+    fn repeated_numbers_stay_in_their_chapter_and_keep_all_source_spans() {
+        let a = lines(&["甲[1]又[1]", "[1] 甲注"]);
+        let b = lines(&["乙[1]", "[1] 乙注"]);
+        let mut index = Index::default();
+        index.collect(0, "一", &a, Ranges::default());
+        index.collect(1, "二", &b, Ranges::default());
+        let chapters = HashMap::from([("a", (0, a.as_slice())), ("b", (1, b.as_slice()))]);
+        let mut out = vec![];
+        index.resolve(&chapters, &HashSet::new(), &mut out);
+        assert_eq!(
+            out.iter()
+                .map(|r| (r.doc.as_str(), r.start, r.target))
+                .collect::<Vec<_>>(),
+            [
+                ("a", 1, Some((0, 1, 0))),
+                ("a", 5, Some((0, 1, 0))),
+                ("b", 1, Some((1, 1, 0)))
+            ]
+        );
+        assert!(Rc::ptr_eq(
+            out[0].definition.as_ref().unwrap(),
+            out[1].definition.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn exact_backlink_selects_the_right_fragment_among_equal_numbers() {
+        let text = lines(&["甲[1]", "乙[1]", "[1] 乙注回", "[1] 甲注回"]);
+        let xml = "<body><p id='fnref1'>甲[1]</p><p id='fnref2'>乙[1]</p>
+            <aside id='fn2'><p>[1] 乙注<a href='#fnref2'>回</a></p></aside>
+            <aside id='fn1'><p>[1] 甲注<a href='#fnref1'>回</a></p></aside></body>";
+        let out = resolve(&text, ranges(xml, &text), vec![]);
+        assert_eq!(
+            out.iter()
+                .map(|r| (r.paragraph, r.fragment.as_str(), r.target))
+                .collect::<Vec<_>>(),
+            [(0, "fn1", Some((0, 3, 0))), (1, "fn2", Some((0, 2, 0)))]
         );
     }
 

@@ -149,13 +149,7 @@ fn titles_come_from_the_table_of_contents() -> Result<()> {
         "<nav epub:type='landmarks'><a href='2.xhtml'>错</a></nav><nav epub:type='toc'><ol><li><a href='1.xhtml'>序</a></li><li><a href='3.xhtml#s'>第二章　<b>对岸</b></a></li><li><a href='4.xhtml#mid'>中间小节</a></li></ol></nav>",
     );
     let ncx = "<!DOCTYPE ncx PUBLIC '-//NISO//DTD ncx 2005-1//EN' 'http://www.daisy.org/z3986/2005/ncx-2005-1.dtd'><ncx xmlns='http://www.daisy.org/z3986/2005/ncx/'><navMap><navPoint><navLabel><text>序</text></navLabel><content src='1.xhtml'/></navPoint><navPoint><navLabel><text>第二章　对岸</text></navLabel><content src='3.xhtml#s'/></navPoint></navMap></ncx>";
-    let expected = [
-        "序",
-        "第一章 渡船",
-        "第二章 对岸",
-        "第三章",
-        "一段没有章名也没有目录的文字，需要能被认出来才行…",
-    ];
+    let expected = ["序", "第一章 渡船", "第二章 对岸", "第三章", "未命名章节 5"];
     for (manifest, attr, file) in [
         (
             "<item id='n' href='nav.xhtml' properties='nav'/>",

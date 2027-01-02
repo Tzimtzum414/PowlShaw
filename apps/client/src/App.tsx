@@ -434,6 +434,29 @@ function readerLocation<T extends OpenTarget>(target: T | null) {
   const { spans, ...location } = target;
   return spans ? { ...location, spans } : location;
 }
+
+type OpenReaderSession = {
+  readonly target: OpenTarget & { key: number };
+  readonly book: ShelfBook;
+  chapterIndex: number;
+  window: BookWindow;
+  reparsing?: boolean;
+};
+
+const emptyReaderChapters: readonly ReaderChapter[] = [];
+
+function readerSnapshot(session: OpenReaderSession) {
+  const { book, target, window: view } = session;
+  return {
+    bookId: book.id,
+    target,
+    window: view,
+    chapters: view.chapters,
+    logicalToc: view.logicalToc,
+    semanticGeneration: view.semanticGeneration,
+  };
+}
+
 const readingKey = (id: string) => `coreading:${id}`;
 
 type DownloadMap = Record<string, CoReadingDownloadProgress>;
@@ -1010,8 +1033,12 @@ export function App() {
   }, []);
 
   // Active reader state
-  const [openBookId, setOpenBookId] = useState<string | null>(null);
-  const [openTarget, setOpenTarget] = useState<(OpenTarget & { key: number }) | null>(null);
+  const [openReader, setOpenReader] = useState<ReturnType<typeof readerSnapshot> | null>(null);
+  const openBookId = openReader?.bookId ?? null;
+  const openTarget = openReader?.target ?? null;
+  const openChapters = openReader?.chapters ?? emptyReaderChapters;
+  const openWindow = openReader?.window;
+  const openSemanticGeneration = openReader?.semanticGeneration;
   const [progressWrites] = useState(() => new ProgressQueue());
   const opener = useRef<HTMLElement | null>(null);
   useEffect(() => {
@@ -1026,20 +1053,83 @@ export function App() {
   const openGeneration = useRef(0);
   const txtReloadSequence = useRef(0);
   const pendingBook = useRef<ShelfBook | null>(null);
-  const openingUpgrades = useRef(new Set<number>());
+  const upgradedWhileOpening = useRef(false);
   const retainChapterAnchor = useRef<((index: number) => void) | null>(null);
   const cancelPendingOpen = useCallback(() => {
     ++openGeneration.current;
     pendingBook.current = null;
   }, []);
-  const reader = useRef<{
-    key: number;
-    book: ShelfBook;
-    chapterIndex: number;
-    window: BookWindow;
-    reparsing?: boolean;
-  } | null>(null);
-  const [openChapters, setOpenChapters] = useState<readonly ReaderChapter[]>([]);
+  const reader = useRef<OpenReaderSession | null>(null);
+  const syncReaderWindow = useCallback((session: OpenReaderSession) => {
+    if (reader.current !== session) return;
+    // Capture now. React can process the update after another load or even a close.
+    const next = readerSnapshot(session);
+    setOpenReader((previous) =>
+      previous?.window === next.window &&
+      previous.chapters === next.chapters &&
+      previous.logicalToc === next.logicalToc &&
+      previous.semanticGeneration === next.semanticGeneration
+        ? previous
+        : next,
+    );
+  }, []);
+  const replaceReaderWindow = useCallback(
+    async (
+      session: OpenReaderSession,
+      replacement: BookWindow,
+      live: () => boolean,
+      accept?: (view: BookWindow) => boolean,
+    ) => {
+      const source = session.window;
+      const current = () => reader.current === session && session.window === source && live();
+      try {
+        const chapterIndex = session.chapterIndex;
+        const chapterKey = source.chapters.find((ch) => ch.index === chapterIndex)?.key;
+        if (
+          !(await replacement.open({
+            mode: "open",
+            chapterIndex,
+            ...(chapterKey && { chapterKey }),
+          })) ||
+          !current()
+        )
+          return false;
+        // A turn can finish during the rebuild. Never pair the new directory with
+        // the reader's retained body from the previous window.
+        let requested: number;
+        let index: number;
+        do {
+          requested = session.chapterIndex;
+          // Match the reader's first-entry fallback if reparsing removed a spine item.
+          const entry =
+            replacement.chapters.find((ch) => ch.index === requested) ?? replacement.chapters[0];
+          if (!entry || entry.windowInvalidated?.aborted) return false;
+          index = entry.index;
+          if (!entry.deferred) break;
+          const chapter = await replacement.load(index);
+          if (!current() || !chapter || chapter.windowInvalidated?.aborted) return false;
+        } while (session.chapterIndex !== requested);
+        if (
+          source.logicalToc &&
+          replacement.logicalToc &&
+          replacement.logicalToc.generation < source.logicalToc.generation
+        )
+          return false;
+        if (accept && !accept(replacement)) return false;
+        replacement.activate(index);
+        retainChapterAnchor.current?.(requested);
+        session.chapterIndex = index;
+        session.window = replacement;
+        if (!accept) setPublisherStatus(replacement.publisherStatus);
+        syncReaderWindow(session);
+        source.close();
+        return true;
+      } finally {
+        if (session.window !== replacement) replacement.close();
+      }
+    },
+    [syncReaderWindow],
+  );
   const [openBookmarks, setOpenBookmarks] = useState<readonly ReaderBookmark[]>([]);
   const [openBubbles, setOpenBubbles] = useState<readonly CoReadingBubbleItem[]>([]);
 
@@ -1573,33 +1663,60 @@ export function App() {
   const refreshUpgradedBook = useCallback(
     (bookId: string, indices: readonly number[]) => {
       const current = reader.current;
-      if (!current || current.book.id !== bookId || current.book.origin !== "local") return;
+      if (
+        !current ||
+        current.book.id !== bookId ||
+        current.book.origin !== "local" ||
+        current.reparsing
+      )
+        return;
       const source = current.window;
       const owner = accountGeneration.current;
       const live = () =>
         reader.current === current &&
-        current.window === source &&
+        !current.reparsing &&
         owner === accountGeneration.current &&
         !changingSession.current;
-      for (const index of new Set(indices)) {
-        void source
-          .refreshChapter(index)
-          .then((chapter) => {
-            if (!chapter || !live() || chapter.windowInvalidated?.aborted) return;
-            retainChapterAnchor.current?.(index);
-            setOpenChapters(current.window.chapters);
-          })
-          .catch(() => {}); // Keep the old window usable if the replacement failed.
+      // A rebuild can emit one event per spine item, including non-resident ones.
+      // Catalog-aware windows need one fresh open after the burst, even for an empty diff.
+      const reopen =
+        source.logicalToc !== undefined ||
+        source.semanticGeneration !== undefined ||
+        !indices.length;
+      if (!reopen) {
+        for (const index of new Set(indices)) {
+          void source
+            .refreshChapter(index)
+            .then((chapter) => {
+              if (
+                !chapter ||
+                !live() ||
+                current.window !== source ||
+                chapter.windowInvalidated?.aborted
+              )
+                return;
+              retainChapterAnchor.current?.(index);
+              syncReaderWindow(current);
+            })
+            .catch(() => {}); // Keep the old window usable if the replacement failed.
+        }
       }
       window.clearTimeout(upgradeTimer.current);
-      upgradeTimer.current = window.setTimeout(() => {
-        if (!live()) return;
+      const timer = window.setTimeout(() => {
+        const latest = () => live() && upgradeTimer.current === timer;
+        if (!latest() || current.window !== source) return;
+        if (reopen) {
+          const replacement = new BookWindow(port, bookId);
+          void replaceReaderWindow(current, replacement, latest).catch(() => {
+            // Leave the current snapshot intact on a failed background read.
+          });
+        }
         const marksRequest = requests.current.get("marks");
         const bookmarksRequest = requests.current.get("bookmarks");
         void port
           .listMarks(bookId)
           .then((items) => {
-            if (live() && requests.current.get("marks") === marksRequest) {
+            if (latest() && requests.current.get("marks") === marksRequest) {
               setMarks((previous) => [
                 ...previous.filter((mark) => mark.bookId !== bookId),
                 ...items,
@@ -1610,13 +1727,14 @@ export function App() {
         void port
           .listBookmarks(bookId)
           .then((items) => {
-            if (live() && requests.current.get("bookmarks") === bookmarksRequest)
+            if (latest() && requests.current.get("bookmarks") === bookmarksRequest)
               setOpenBookmarks(items);
           })
           .catch(() => {});
       }, 120);
+      upgradeTimer.current = timer;
     },
-    [port],
+    [port, replaceReaderWindow, syncReaderWindow],
   );
 
   const refreshWatchRoots = useCallback(
@@ -1646,9 +1764,7 @@ export function App() {
           "ps-book-upgraded",
           ({ payload }) => {
             if (disposed || !Array.isArray(payload?.chapterIndices)) return;
-            if (pendingBook.current?.id === payload.bookId) {
-              for (const index of payload.chapterIndices) openingUpgrades.current.add(index);
-            }
+            if (pendingBook.current?.id === payload.bookId) upgradedWhileOpening.current = true;
             refreshUpgradedBook(payload.bookId, payload.chapterIndices);
           },
         ),
@@ -1657,6 +1773,7 @@ export function App() {
     return () => {
       disposed = true;
       window.clearTimeout(upgradeTimer.current);
+      upgradeTimer.current = undefined;
       void upgraded.then((unlisten) => unlisten?.());
       void listen.then((unlisten) => unlisten?.());
     };
@@ -2703,6 +2820,8 @@ export function App() {
     (keepPendingOpen = false) => {
       readerShares.close();
       if (!keepPendingOpen) cancelPendingOpen();
+      window.clearTimeout(upgradeTimer.current);
+      upgradeTimer.current = undefined;
       ++txtReloadSequence.current;
       requests.current.delete("bubbles");
       requests.current.delete("bookmarks");
@@ -2714,9 +2833,8 @@ export function App() {
       reader.current = null;
       mountedReaderId.current = null;
       clearBookTypography();
-      setOpenBookId(null);
-      setOpenTarget(null);
-      setOpenChapters([]);
+      setOpenReader(null);
+      setPublisherStatus(undefined);
       setOpenBookmarks([]);
       setOpenBubbles([]);
     },
@@ -3129,7 +3247,7 @@ export function App() {
         !changingSession.current &&
         !isWithdrawn(book, deniedBooks.current);
       ++txtReloadSequence.current;
-      openingUpgrades.current.clear();
+      upgradedWhileOpening.current = false;
       pendingBook.current = book;
       const point = book.currentLocator;
       if (!target && point) {
@@ -3157,13 +3275,21 @@ export function App() {
         mountedReaderId.current = null;
         if (!reader.current && document.activeElement instanceof HTMLElement)
           opener.current = document.activeElement;
-        reader.current?.window.close();
         const chapters = view.chapters;
         const index =
           chapters.find((ch) => ch.key === target?.chapterKey)?.index ??
           chapters.find((ch) => ch.index === chapterIndex)?.index ??
           chapters[0]!.index;
-        reader.current = { key, book, chapterIndex: index, window: view };
+        const session = {
+          target: { ...target, chapterIndex: index, key },
+          book,
+          chapterIndex: index,
+          window: view,
+        };
+        const previous = reader.current;
+        reader.current = session;
+        syncReaderWindow(session);
+        previous?.window.close();
         requests.current.delete("bubbles");
         setPublisherStatus(view.publisherStatus);
         setToasts((items) =>
@@ -3173,15 +3299,11 @@ export function App() {
               item.id === "import:" + book.id || item.id === "undo-typography" || isSyncToast(item),
           ),
         );
-        setOpenChapters(chapters);
         setOpenBookmarks([]);
         setOpenBubbles([]);
-        setOpenTarget({ ...target, chapterIndex: index, key });
-        setOpenBookId(book.id);
         void refreshBookmarks(book.id);
         void refreshBubbles(book);
-        if (openingUpgrades.current.size)
-          refreshUpgradedBook(book.id, [...openingUpgrades.current]);
+        if (upgradedWhileOpening.current) refreshUpgradedBook(book.id, []);
       } catch {
         if (current()) notify("这本书暂时无法打开，请检查本地文件后重试", "error");
       } finally {
@@ -3201,6 +3323,7 @@ export function App() {
       refreshBookmarks,
       refreshUpgradedBook,
       refreshBubbles,
+      syncReaderWindow,
     ],
   );
 
@@ -3209,29 +3332,45 @@ export function App() {
     [books, openBookId],
   );
   // Keep pending endnote reads alive across progress and shelf updates.
+  const annotationWindow = useCallback(() => {
+    const session = reader.current;
+    if (
+      !session ||
+      session.window !== openWindow ||
+      session.window.semanticGeneration !== openSemanticGeneration ||
+      session.book.id !== openBookId ||
+      changingSession.current ||
+      accountVersion !== accountGeneration.current ||
+      isWithdrawn(session.book, deniedBooks.current)
+    )
+      return;
+    return session.window;
+  }, [accountVersion, openBookId, openWindow, openSemanticGeneration]);
   const loadAnnotationBody = useCallback<BookWindow["loadAnnotationBody"]>(
     async (request, signal) => {
-      const session = reader.current;
-      if (
-        !session ||
-        session.key !== openTarget?.key ||
-        session.book.id !== openBookId ||
-        changingSession.current ||
-        accountVersion !== accountGeneration.current ||
-        isWithdrawn(session.book, deniedBooks.current)
-      )
-        return;
-      return session.window.loadAnnotationBody(request, signal);
+      const view = annotationWindow();
+      if (!view) return;
+      const body = await view.loadAnnotationBody(request, signal);
+      if (!signal.aborted && view === annotationWindow()) return body;
     },
-    [accountVersion, openBookId, openTarget?.key],
+    [annotationWindow],
+  );
+  const loadChapterEndnotes = useCallback<BookWindow["loadChapterEndnotes"]>(
+    async (query, signal) => {
+      const view = annotationWindow();
+      if (view?.semanticGeneration === undefined) return;
+      const notes = await view.loadChapterEndnotes(query, signal);
+      if (!signal?.aborted && view === annotationWindow()) return notes;
+    },
+    [annotationWindow],
   );
   useLayoutEffect(() => {
     if (shelfLoadState !== "ready" || !openBookId || activeBook) return;
     const session = reader.current;
-    if (session?.book.id !== openBookId || session.key !== openTarget?.key) return;
+    if (session?.book.id !== openBookId || session.target !== openTarget) return;
     // The removed book no longer mounts a leave handler. Keep any newer open in flight.
     closeReader(!!pendingBook.current);
-  }, [shelfLoadState, openBookId, activeBook, openTarget?.key, closeReader]);
+  }, [shelfLoadState, openBookId, activeBook, openTarget, closeReader]);
 
   const readerMarks = useMemo(() => {
     if (openBookId === null) return emptyReaderMarks;
@@ -3266,7 +3405,7 @@ export function App() {
 
   async function reloadTxtEncoding(encoding: TxtEncoding) {
     const session = reader.current;
-    if (!session || pendingBook.current || session.book.id !== openBookId) return;
+    if (!session || pendingBook.current || session.window !== openWindow) return;
     const id = session.book.id;
     const sequence = ++txtReloadSequence.current;
     const isCurrent = () =>
@@ -3276,7 +3415,11 @@ export function App() {
       session.book.id === id;
     try {
       const view = await port.reloadTxtEncoding(id, encoding);
-      if (!isCurrent()) return;
+      if (!isCurrent() || session.window !== openWindow) return;
+      // TXT already returned all bodies. Bind those exact bytes without a second read.
+      const { chapters } = view;
+      const replacement = new BookWindow({ loadBookChapters: async () => chapters }, id);
+      if (!(await replaceReaderWindow(session, replacement, isCurrent)) || !isCurrent()) return;
       setBooks((prev) =>
         prev.map((book) =>
           book.id === id
@@ -3284,16 +3427,14 @@ export function App() {
                 ...book,
                 txtEncoding: encoding,
                 currentChapterTitle:
-                  view.chapters[book.currentChapterIndex]?.title ?? book.currentChapterTitle,
+                  chapters.find((ch) => ch.index === book.currentChapterIndex)?.title ??
+                  book.currentChapterTitle,
               }
             : book,
         ),
       );
       setMarks((prev) => [...prev.filter((mark) => mark.bookId !== id), ...view.marks]);
       requests.current.delete("bookmarks");
-      // Preserve the mounted reader's page, scroll position, history and time counter.
-      session.window.close();
-      setOpenChapters(view.chapters);
       setOpenBookmarks(view.bookmarks);
     } catch (error) {
       if (isCurrent()) throw error;
@@ -4094,7 +4235,7 @@ export function App() {
 
   async function reparseBook() {
     const session = reader.current;
-    if (!session || session.key !== openTarget?.key || session.reparsing || pendingBook.current)
+    if (!session || session.window !== openWindow || session.reparsing || pendingBook.current)
       return;
     const { book, window: source } = session;
     const live = () =>
@@ -4104,9 +4245,10 @@ export function App() {
       !isWithdrawn(book, deniedBooks.current);
     if (!live()) return;
     session.reparsing = true;
-    const replacement = new BookWindow(port, book.id);
+    let message = "已重新解析";
     try {
       if (book.origin === "coreading") {
+        notify("正在重新下载共读书");
         const downloaded = await downloadBook(book.coReadingBookId ?? book.id);
         if (downloaded === false && live()) notify("共读书正在下载，请稍后重试");
         if (!downloaded) return;
@@ -4115,31 +4257,26 @@ export function App() {
           notify("暂时无法重新解析这本书");
           return;
         }
+        notify("正在重新解析");
         const result = await port.upgradeEpub(book.id);
-        if (!result.upgraded) {
-          if (live()) notify("排版与注释已是最新");
-          return;
-        }
+        if (!result.upgraded) message = "排版与注释已是最新";
       }
       // Both rebuilds invalidate every old resource window, including prefetched chapters.
       if (!live()) return;
-      const index = session.chapterIndex;
-      if (!(await replacement.open({ mode: "open", chapterIndex: index })) || !live()) return;
-      if (session.chapterIndex !== index) replacement.activate(session.chapterIndex);
-      retainChapterAnchor.current?.(session.chapterIndex);
-      session.window = replacement;
-      source.close();
-      setPublisherStatus(replacement.publisherStatus);
-      setOpenChapters(replacement.chapters);
+      const replacement = new BookWindow(port, book.id);
+      if (!(await replaceReaderWindow(session, replacement, live))) {
+        if (live()) notify("重新解析后无法打开，请重试", "error");
+        return;
+      }
+      if (reader.current !== session || session.window !== replacement) return;
       void refreshBookmarks(book.id);
       if (book.origin === "coreading") void refreshBubbles(book);
       else void refreshPartition(true);
-      notify("已重新解析");
-    } catch (error) {
-      if (live()) throw error;
+      notify(message);
+    } catch {
+      if (live()) notify("重新解析失败，请重试", "error");
     } finally {
       session.reparsing = false;
-      if (session.window !== replacement) replacement.close();
     }
   }
 
@@ -4795,69 +4932,68 @@ export function App() {
         retainChapterAnchor,
         onReselectOriginal: async () => {
           const current = reader.current;
-          if (!current || current.book.id !== activeBook.id || activeBook.origin !== "local")
-            return;
-          const replacement = new BookWindow(port, activeBook.id);
+          if (!current || current.window !== openWindow || activeBook.origin !== "local") return;
+          const live = () =>
+            current === reader.current &&
+            current.window === openWindow &&
+            !current.reparsing &&
+            currentAccount(accountVersion);
+          if (!live()) return;
           try {
             const bound = await port.relinkBookFile(activeBook.id);
-            if (!bound || current !== reader.current) return;
+            if (!bound || !live()) return;
             if (bound.id !== activeBook.id) throw new Error("Book identity changed");
-            const index = current.chapterIndex;
-            if (
-              !(await replacement.open({ mode: "open", chapterIndex: index })) ||
-              current !== reader.current ||
-              current.chapterIndex !== index
-            )
-              return;
-            const status =
-              replacement.publisherStatus ??
-              (replacement.chapters.some((ch) => ch.publisher) ? "restored" : "reselect_required");
-            setPublisherStatus(status);
-            notify(
-              publisherMessages[status],
-              status === "parse_failed" || status === "reselect_required" ? "error" : "neutral",
-            );
-            if (status === "parse_failed" || status === "reselect_required") return;
-            current.window.close();
-            current.window = replacement;
-            setOpenChapters(replacement.chapters);
+            const replacement = new BookWindow(port, activeBook.id);
+            await replaceReaderWindow(current, replacement, live, (view) => {
+              const status =
+                view.publisherStatus ??
+                (view.chapters.some((ch) => ch.publisher) ? "restored" : "reselect_required");
+              const failed = status === "parse_failed" || status === "reselect_required";
+              setPublisherStatus(status);
+              notify(publisherMessages[status], failed ? "error" : "neutral");
+              return !failed;
+            });
           } catch {
-            if (current === reader.current) {
+            if (live()) {
               setPublisherStatus("parse_failed");
               notify(publisherMessages.parse_failed, "error");
             }
-          } finally {
-            if (current.window !== replacement) replacement.close();
           }
         },
         onActiveBookId: (id) => {
-          if (reader.current?.book.id === id) mountedReaderId.current = id;
+          if (reader.current?.target === openTarget && activeBook.id === id)
+            mountedReaderId.current = id;
         },
         initialChapterIndex: openTarget?.chapterIndex ?? activeBook.currentChapterIndex,
         ...(openTarget?.paragraphIndex !== undefined
           ? { initialParagraphIndex: openTarget.paragraphIndex }
           : {}),
         onLoadAnnotationBody: loadAnnotationBody,
+        onLoadChapterEndnotes: loadChapterEndnotes,
         onReparse: reparseBook,
         onLoadChapter: async (index) => {
           const current = reader.current;
-          if (!current || current.book.id !== activeBook.id) return;
+          if (!current || current.window !== openWindow) return;
           const source = current.window;
-          const chapter = await source.load(index);
-          if (
-            !chapter ||
-            current !== reader.current ||
-            source !== current.window ||
-            chapter.windowInvalidated?.aborted
-          )
-            return;
-          setOpenChapters(current.window.chapters);
-          return chapter;
+          try {
+            const chapter = await source.load(index);
+            if (
+              current !== reader.current ||
+              source !== current.window ||
+              chapter?.windowInvalidated?.aborted
+            )
+              return;
+            return chapter;
+          } finally {
+            // A miss can also evict invalidated bodies.
+            if (source === current.window) syncReaderWindow(current);
+          }
         },
         onChapterChange: (index) => {
-          if (activeBook.origin === "local" && reader.current?.book.id === activeBook.id)
-            reader.current.chapterIndex = index;
-          reader.current?.window.activate(index);
+          const current = reader.current;
+          if (!current || current.window !== openWindow) return;
+          if (activeBook.origin === "local") current.chapterIndex = index;
+          current.window.activate(index);
           void refreshBubbles(activeBook, index);
         },
         ...(activeBook.origin === "local" && activeBook.format === "TXT"
@@ -4867,6 +5003,7 @@ export function App() {
         readerSyncNotice,
         book: activeBook,
         chapters: openChapters,
+        ...(openReader?.logicalToc && { logicalToc: openReader.logicalToc }),
         getPreviewWindow: (chapter) =>
           chapter.windowId && chapter.windowInvalidated
             ? {
@@ -4908,7 +5045,7 @@ export function App() {
           );
         },
         onSaveProgress: (params) => {
-          if (reader.current?.book.id !== activeBook.id) return;
+          if (reader.current?.target !== openTarget) return;
           const id = activeBook.id;
           const messageId = "progress:" + id;
           const current = () => sameView() && !isWithdrawn(activeBook, deniedBooks.current);

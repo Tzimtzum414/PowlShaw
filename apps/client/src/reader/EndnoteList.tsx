@@ -1,8 +1,23 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import type { ReaderAnnotationBody, ReaderInlineTargetCandidate } from "@powlshaw/contracts";
-import type { ReaderChapter } from "@/ports/types";
-import { getNoteContent, printedLabel } from "./noteContent";
 import {
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type Ref,
+} from "react";
+import type { ReaderAnnotationBody } from "@powlshaw/contracts";
+import { Icon } from "@/components/primitives";
+import type { ReaderChapter } from "@/ports/types";
+import { collectChapterEndnotes, type ChapterEndnoteOptions } from "./chapterEndnotes";
+import { getNoteContent, printedLabel } from "./noteContent";
+import { NoteMarker } from "./NoteMarker";
+import { resolveReaderTitle } from "./readerTitles";
+import { noteMarkerNumber } from "./noteMarkerLexicon";
+import {
+  endnoteReturnEntry,
   resolveNoteOriginal,
   type NoteNavigationResult,
   type NoteOriginal,
@@ -18,10 +33,16 @@ export type EndnoteEntry = ReaderAnnotationBody & {
   readonly original?: Extract<Original, { type: "text" }>;
 };
 
-export interface EndnoteListProps {
+interface EndnoteScope {
   readonly chapter: ReaderChapter;
+  readonly logicalNodeId?: string | undefined;
+  readonly sectionIds?: ChapterEndnoteOptions["sectionIds"];
+  readonly windows?: ChapterEndnoteOptions["windows"];
   /** Ordered definitions, if the host has extracted the printed chapter-end list. */
-  readonly notes?: readonly EndnoteEntry[];
+  readonly notes?: readonly EndnoteEntry[] | undefined;
+}
+
+export interface EndnoteListProps extends EndnoteScope {
   /** Directory of this book only. Deferred chapters are checked by noteHistory.jump on load. */
   readonly chapters?: readonly ReaderChapter[];
   readonly capturePosition: () => Omit<NoteReturnPoint, "entry" | "chapterKey" | "chapterIndex">;
@@ -30,6 +51,51 @@ export interface EndnoteListProps {
   readonly returnPoint?: NoteReturnPoint | null;
   readonly onReparse: (note: EndnoteEntry) => void;
   readonly reparsing?: boolean;
+  /** Called after the list changes height, before the browser paints. */
+  readonly onLayoutChange?: () => void;
+}
+
+/** The chapterKey added by a host is a routing hint, never proof of ownership.
+ * Scope both input paths through the same collector, including hydrated bodies. */
+export function confirmedEndnotes({
+  chapter,
+  notes,
+  logicalNodeId,
+  sectionIds,
+  windows,
+}: EndnoteScope): EndnoteEntry[] {
+  if (chapter.deferred || chapter.windowInvalidated?.aborted || notes?.length === 0) return [];
+
+  // A supplied list replaces the resident dictionary. Do not add unrequested
+  // definitions back when the host has already filtered a logical chapter.
+  const supplied = notes?.filter((note) => note.chapterKey === chapter.key);
+  if (supplied?.length === 0) return [];
+  const entries = collectChapterEndnotes(
+    supplied ? { ...chapter, annotationBodies: {} } : chapter,
+    {
+      ...(logicalNodeId !== undefined && { logicalNodeId }),
+      ...(sectionIds && { sectionIds }),
+      ...(windows && {
+        windows: supplied
+          ? windows.map((part) => ({ ...part, chapter: { ...part.chapter, annotationBodies: {} } }))
+          : windows,
+      }),
+      ...(supplied && { endnotes: supplied }),
+    },
+  );
+  return entries.filter((note) => {
+    if (
+      note.resolution !== "confirmed" ||
+      note.candidates?.length ||
+      note.missingReason ||
+      (note.previewKind && note.previewKind !== "definition")
+    )
+      return false;
+    const content = getNoteContent(note);
+    return (
+      !content.missing && !content.missingReason && (content.hasHeimu || !!content.text.trim())
+    );
+  });
 }
 
 const action: CSSProperties = {
@@ -74,73 +140,45 @@ function sourceFor(link: Original, { chapter, chapters }: EndnoteListProps) {
   )
     return;
   if (!source.deferred && !resolveNoteOriginal(link, source)) return;
-  return `${source.title || `第${source.index + 1}章`} · 第${link.paragraphIndex + 1}段`;
+  return `${resolveReaderTitle({ chapter: source })} · 第${link.paragraphIndex + 1}段`;
 }
 
-function CandidateText({ candidate }: { candidate: ReaderInlineTargetCandidate }) {
-  const [revealed, setRevealed] = useState(false);
-  const item = getNoteContent(candidate, undefined, revealed);
-  if (item.hasHeimu && !revealed) {
-    return (
-      <button type="button" style={action} onClick={() => setRevealed(true)}>
-        显示黑幕内容
-      </button>
-    );
-  }
-  return (
-    <>
-      <div>{candidate.source || candidate.chapterTitle || candidate.label}</div>
-      {item.text ? (
-        <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div>
-      ) : (
-        <div style={hint}>原书注文缺失</div>
-      )}
-    </>
-  );
-}
-
-function EndnoteRow({ note, props }: { note: EndnoteEntry; props: EndnoteListProps }) {
-  const { chapter, returnPoint, onJump, capturePosition, reparsing, onReparse } = props;
-  const row = useRef<HTMLLIElement>(null);
+function EndnoteRow({
+  note,
+  props,
+  rowRef,
+}: {
+  note: EndnoteEntry;
+  props: EndnoteListProps;
+  rowRef: Ref<HTMLLIElement> | undefined;
+}) {
+  const { chapter, logicalNodeId, onJump, capturePosition, reparsing, onReparse } = props;
   const [revealed, setRevealed] = useState(false);
   const [failed, setFailed] = useState(false);
   const content = getNoteContent(note, undefined, revealed);
   const covered = content.hasHeimu && !revealed;
-  const locate = (link: Original) => ({ link, source: sourceFor(link, props) });
-  const links = content.backlinks.map(locate);
-  if (!links.length && note.original) links.push(locate(note.original));
-  const candidates = (note.candidates ?? []).map((candidate) => ({
-    candidate,
-    sources: (candidate.backlinks ?? []).map(locate),
-  }));
-  const marker = note.label?.trim() || printedLabel(content.backlinks[0]?.anchor).trim();
-  const label = !covered && marker && !marker.includes("[黑幕]") ? marker : "注";
-  const sources = covered
-    ? links
-    : [...links, ...candidates.flatMap((candidate) => candidate.sources)];
-  const multiple = sources.length > 1 || candidates.length > 1;
-  // The number returns to the first verified citation in source order. Keep
-  // every individual control below for readers choosing a different passage.
-  const direct = sources.find((item) => item.source)?.link;
-  const unavailable = failed || !sources.length || sources.some((item) => !item.source);
+  const links: Original[] = [...(note.backlinks ?? [])];
+  if (!links.length && note.original) links.push(note.original);
+  const sources = links.flatMap((link) => {
+    const source = sourceFor(link, props);
+    if (!source) return [];
+    // The reference identity survives reordering and loading another citation.
+    const focusId =
+      "refId" in link
+        ? JSON.stringify([link.chapterKey, link.chapterIndex, link.paragraphIndex, link.refId])
+        : "original";
+    return [{ link, source, focusId }];
+  });
+  const direct = sources[0]?.link;
+  const anchor = direct && "anchor" in direct ? direct.anchor : undefined;
+  // Labels from host row order and image alt text never supply a number.
+  const number = covered ? null : noteMarkerNumber(printedLabel(anchor), note.trustedMarker);
+  const label = number === null ? "注释" : `注释 ${number}`;
   const incomplete = content.truncated || content.completeness === "partial";
-
+  const resized = useEffectEvent(() => props.onLayoutChange?.());
   useLayoutEffect(() => {
-    if (
-      !returnPoint ||
-      returnPoint.chapterKey !== chapter.key ||
-      returnPoint.chapterIndex !== chapter.index ||
-      returnPoint.semanticGeneration !== chapter.semanticGeneration ||
-      returnPoint.entry.kind !== "endnote" ||
-      returnPoint.entry.noteId !== note.id
-    )
-      return;
-    const controls = row.current?.querySelectorAll<HTMLButtonElement>("[data-endnote-focus]");
-    const control = Array.from(controls ?? []).find(
-      (item) => item.dataset.endnoteFocus === returnPoint.entry.focusId,
-    );
-    control?.focus({ preventScroll: true });
-  }, [returnPoint, chapter.key, chapter.index, chapter.semanticGeneration, note.id]);
+    if (revealed || failed) resized();
+  }, [revealed, failed]);
 
   async function jump(link: Original, focusId: string) {
     if (chapter.windowInvalidated?.aborted) return;
@@ -156,6 +194,7 @@ function EndnoteRow({ note, props }: { note: EndnoteEntry; props: EndnoteListPro
         entry: {
           kind: "endnote",
           noteId: note.id,
+          ...(logicalNodeId !== undefined && { logicalNodeId }),
           ...("refId" in link && { candidateId: link.refId }),
           focusId,
         },
@@ -166,23 +205,10 @@ function EndnoteRow({ note, props }: { note: EndnoteEntry; props: EndnoteListPro
     }
   }
 
-  function original(link: Original, focusId: string, source: string) {
-    return (
-      <button
-        type="button"
-        style={action}
-        data-endnote-focus={focusId}
-        aria-label={`查看原文 ${label} · ${source}`}
-        onClick={() => void jump(link, focusId)}
-      >
-        查看原文
-      </button>
-    );
-  }
-
   return (
     <li
-      ref={row}
+      ref={rowRef}
+      tabIndex={-1}
       className="reader-endnote"
       style={{
         display: "grid",
@@ -193,110 +219,103 @@ function EndnoteRow({ note, props }: { note: EndnoteEntry; props: EndnoteListPro
         borderBlockStart: "1px solid var(--reader-rule, var(--border-control))",
       }}
     >
-      {direct ? (
-        <button
-          type="button"
-          style={action}
-          data-endnote-focus="marker"
-          aria-label={`${label} 查看原文`}
-          onClick={() => void jump(direct, "marker")}
-        >
-          {label}
-        </button>
-      ) : (
-        <span style={{ color: action.color, textAlign: "center" }}>{label}</span>
-      )}
+      <button
+        type="button"
+        style={{ ...action, cursor: direct ? "pointer" : "default" }}
+        data-endnote-focus="marker"
+        disabled={!direct}
+        aria-label={direct ? `${label} 查看原文` : label}
+        onClick={() => direct && void jump(direct, "marker")}
+      >
+        <NoteMarker variant="endnote" marker={number} />
+      </button>
       <div>
         {covered ? (
           <button type="button" style={action} onClick={() => setRevealed(true)}>
             显示黑幕内容
           </button>
-        ) : content.text ? (
+        ) : (
           <div style={{ whiteSpace: "pre-wrap" }}>{content.text}</div>
-        ) : candidates.length ? null : (
-          <div style={hint}>原书注文缺失</div>
         )}
         {incomplete && <div style={hint}>注文不完整，已保留现有内容</div>}
-        {content.source && !covered && <div>{content.source}</div>}
-        <div>
-          {links.map(({ link, source }, index) => (
-            <div key={index} data-endnote-source="" style={hint}>
-              {multiple && (
-                <span>
-                  出处 {index + 1} · {source ?? "未找到对应原文"}{" "}
-                </span>
-              )}
-              {source && original(link, `source-${index}`, `出处 ${index + 1} · ${source}`)}
-            </div>
-          ))}
-          {!covered &&
-            candidates.map(({ candidate, sources }, index) => (
-              <div key={JSON.stringify([candidate.id, index])} data-endnote-source="">
-                <span style={hint}>候选 {index + 1} </span>
-                <CandidateText candidate={candidate} />
-                {sources.map(({ link, source }, n) =>
-                  source ? (
-                    <div key={n} style={hint}>
-                      出处 {n + 1} · {source}{" "}
-                      {original(
-                        link,
-                        `candidate-${index}-${n}`,
-                        `候选 ${index + 1} · 出处 ${n + 1} · ${source}`,
-                      )}
-                    </div>
-                  ) : (
-                    <div style={hint} key={n}>
-                      未找到对应原文
-                    </div>
-                  ),
-                )}
-                {!sources.length && <div style={hint}>未找到对应原文</div>}
-              </div>
-            ))}
-          {(failed || (!direct && !multiple && !candidates.length)) && (
-            <div role="status" style={hint}>
-              未找到对应原文
-            </div>
-          )}
-          {(unavailable ||
-            content.missing ||
-            (!covered && !content.text) ||
-            incomplete ||
-            candidates.length > 0) && (
+        {sources.map(({ link, source, focusId }, index) => (
+          <div key={focusId} data-endnote-source="" style={hint}>
+            {sources.length > 1 && (
+              <span>
+                第{index + 1}处 · {source}{" "}
+              </span>
+            )}
             <button
               type="button"
               style={action}
-              disabled={reparsing}
-              onClick={() => onReparse(note)}
+              data-endnote-focus={focusId}
+              aria-label={`查看原文 ${label} · 第${index + 1}处 · ${source}`}
+              onClick={() => void jump(link, focusId)}
             >
-              {reparsing ? "正在重新解析" : "重新解析"}
+              查看原文
             </button>
-          )}
-        </div>
+          </div>
+        ))}
+        {(failed || !direct) && (
+          <div role="status" style={hint}>
+            未找到对应原文
+          </div>
+        )}
+        {(failed || !direct || incomplete) && (
+          <button type="button" style={action} disabled={reparsing} onClick={() => onReparse(note)}>
+            {reparsing ? "正在重新解析" : "重新解析"}
+          </button>
+        )}
       </div>
     </li>
   );
 }
 
-export function EndnoteList(props: EndnoteListProps) {
-  const { chapter, notes } = props;
-  if (chapter.deferred || chapter.windowInvalidated?.aborted) return null;
-  const entries = notes
-    ? notes.filter((item) => item.chapterKey === chapter.key)
-    : Object.entries(chapter.annotationBodies ?? {}).flatMap(([id, body]) =>
-        body.kind === "endnote" && id === body.id ? [{ ...body, chapterKey: chapter.key }] : [],
+function EndnoteSection({
+  entries,
+  props,
+}: {
+  entries: readonly EndnoteEntry[];
+  props: EndnoteListProps;
+}) {
+  const panelId = useId();
+  const row = useRef<HTMLLIElement>(null);
+  const entry = endnoteReturnEntry(props.returnPoint, props.chapter, props.logicalNodeId);
+  const target = entry && entries.some((note) => note.id === entry.noteId) ? entry : undefined;
+  const [expanded, setExpanded] = useState(!!target);
+  const restored = useRef<typeof target>(undefined);
+  const lastExpanded = useRef(expanded);
+  const resized = useEffectEvent(() => props.onLayoutChange?.());
+
+  useLayoutEffect(() => {
+    // A return point may stay on the canvas after focus is restored. Consume
+    // it once so a subsequent manual collapse or re-render is respected.
+    const returning = target && target !== restored.current;
+    if (returning && !expanded) {
+      setExpanded(true);
+      return;
+    }
+    restored.current = target;
+    if (returning) {
+      const controls = row.current?.querySelectorAll<HTMLButtonElement>("[data-endnote-focus]");
+      const control = Array.from(controls ?? []).find(
+        (item) => !item.disabled && item.dataset.endnoteFocus === target.focusId,
       );
-  if (!entries.length) return null;
+      (control ?? row.current)?.focus({ preventScroll: true });
+    }
+    if (returning || lastExpanded.current !== expanded) {
+      lastExpanded.current = expanded;
+      resized();
+    }
+  }, [expanded, target]);
+
   return (
-    <ol
+    <section
       className="reader-endnote-list"
       aria-label="章末注释"
-      role="list"
       data-ps-skip="true"
       data-reader-interactive="true"
       style={{
-        listStyle: "none",
-        padding: 0,
         marginBlock: "1em",
         textIndent: 0,
         textAlign: "start",
@@ -309,13 +328,61 @@ export function EndnoteList(props: EndnoteListProps) {
       onPointerUp={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
     >
-      {entries.map((note) => (
-        <EndnoteRow
-          key={JSON.stringify([chapter.key, chapter.index, chapter.semanticGeneration, note.id])}
-          note={note}
-          props={props}
-        />
-      ))}
-    </ol>
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        style={{
+          ...action,
+          ...hint,
+          display: "flex",
+          width: "100%",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "0.5em",
+        }}
+        onClick={(event) => {
+          event.currentTarget.focus({ preventScroll: true });
+          setExpanded((open) => !open);
+        }}
+      >
+        <span>章末注释（{entries.length}）</span>
+        <Icon name={expanded ? "chevron-down" : "chevron-right"} size={18} />
+      </button>
+      <div id={panelId} hidden={!expanded}>
+        {expanded && (
+          <ol
+            aria-label="章末注释"
+            role="list"
+            style={{ listStyle: "none", padding: 0, margin: 0 }}
+          >
+            {entries.map((note) => (
+              <EndnoteRow
+                key={note.id}
+                note={note}
+                props={props}
+                rowRef={note.id === target?.noteId ? row : undefined}
+              />
+            ))}
+          </ol>
+        )}
+      </div>
+    </section>
+  );
+}
+
+export function EndnoteList(props: EndnoteListProps) {
+  const { chapter, notes, logicalNodeId, sectionIds, windows } = props;
+  const entries = useMemo(
+    () => confirmedEndnotes({ chapter, notes, logicalNodeId, sectionIds, windows }),
+    [chapter, notes, logicalNodeId, sectionIds, windows],
+  );
+  if (!entries.length || chapter.windowInvalidated?.aborted) return null;
+  return (
+    <EndnoteSection
+      key={JSON.stringify([chapter.key, chapter.index, chapter.semanticGeneration, logicalNodeId])}
+      entries={entries}
+      props={props}
+    />
   );
 }

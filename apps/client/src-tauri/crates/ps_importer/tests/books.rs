@@ -621,7 +621,7 @@ fn extensionless_epub_rasters_require_a_matching_manifest_signature() -> Result<
     assert_cover(&p, &id, 37, 13)?;
     let rows = chapters(&p, &id)?;
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].0, "photo");
+    assert_eq!(rows[0].0, "封面");
     assert!(rows[0].1.is_empty());
     assert_eq!(rows[1].1, ["BeforeAfter"]);
     assert_eq!(rows[2].1, [""]);
@@ -1274,7 +1274,7 @@ fn bomless_utf16_cjk_with_cr_headings_uses_the_same_auto_decoder_on_reload() -> 
 }
 
 #[test]
-fn pure_cr_txt_preserves_numbered_parts_on_reload_and_restore() -> Result<()> {
+fn pure_cr_txt_preserves_continuations_on_reload_and_restore() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut p = Partition::open(&root.path().join("personal"), "device")?;
     let path = root.path().join("cr.txt");
@@ -1289,7 +1289,12 @@ fn pure_cr_txt_preserves_numbered_parts_on_reload_and_restore() -> Result<()> {
         let titles: Vec<_> = rows.iter().map(|(title, _)| title.as_str()).collect();
         assert_eq!(
             titles,
-            ["Chapter 1", "Chapter 1 (2)", "Chapter 1 (3)", "Chapter 2"]
+            [
+                "Chapter 1",
+                "Chapter 1（续）",
+                "Chapter 1（续）",
+                "Chapter 2"
+            ]
         );
         assert!(rows[0].1 == ["Chapter 1", &paragraph] && rows[1].1 == [paragraph.as_str()]);
         assert_eq!(rows[2].1, ["end"]);
@@ -1324,7 +1329,7 @@ fn txt_exact_limit_distinguishes_crlf_from_internal_whitespace() -> Result<()> {
         assert_eq!(rows.len(), 5);
         assert!(rows[0].1 == ["Chapter 1", full.as_str()]);
         assert!(rows[1].1 == [full.as_str()]);
-        assert_eq!(rows[1].0, "Chapter 1 (2)");
+        assert_eq!(rows[1].0, "Chapter 1（续）");
         assert_eq!(rows[2].0, rows[1].0);
         assert_eq!(rows[2].1, ["\t  续文"]);
         assert_eq!(rows[3].1, ["Chapter 2", "end"]);
@@ -1354,7 +1359,8 @@ fn ultra_long_txt_chunks_survive_reload_and_restore_without_false_headings() -> 
     let check = |p: &Partition| -> Result<()> {
         let rows = chapters(p, &id)?;
         assert_eq!(rows.len(), 4);
-        assert!(rows[..3].iter().all(|row| row.0 == "Chapter 1"));
+        assert_eq!(rows[0].0, "Chapter 1");
+        assert!(rows[1..3].iter().all(|row| row.0 == "Chapter 1（续）"));
         let chunks: Vec<_> = rows[..3].iter().flat_map(|r| r.1.iter()).skip(1).collect();
         assert_eq!(chunks.len(), 3);
         assert!(chunks.iter().all(|s| s.len() <= LIMIT));
@@ -1920,10 +1926,10 @@ fn txt_and_markdown_hide_entire_openings_before_truncation() -> Result<()> {
         )?;
         let id = import(&mut p, &path, Mode::Link)?;
         let card = p.books()?.into_iter().find(|b| b.id == id).unwrap();
-        assert_eq!(card.current_chapter_title, "第 1 章");
-        assert!(p.db.query_row("SELECT title='第 1 章' AND json_extract(title_meta_json,'$.display')='none' AND instr(title_meta_json,'秘密')=0 FROM spine_items WHERE book_id=?",[&id],|r|r.get::<_,bool>(0))?);
+        assert_eq!(card.current_chapter_title, "未命名章节 1");
+        assert!(p.db.query_row("SELECT title='未命名章节 1' AND json_extract(title_meta_json,'$.display')='none' AND instr(title_meta_json,'秘密')=0 FROM spine_items WHERE book_id=?",[&id],|r|r.get::<_,bool>(0))?);
         for hit in p.search(Some(&id), "秘密")? {
-            assert_eq!(hit.chapter_title, "第 1 章");
+            assert_eq!(hit.chapter_title, "未命名章节 1");
             assert!(!hit.snippet.contains("秘密"));
         }
     }

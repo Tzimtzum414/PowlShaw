@@ -1,12 +1,21 @@
 import { HudStats, type ReaderDisplay } from "./ReaderDisplay";
-import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import {
   formatWholeBookPercent,
   resolveFractionToBookTarget,
   type ReadingProgressSnapshot,
 } from "@powlshaw/reader-core";
 import { Icon } from "@/components/primitives";
-import type { ReaderChapter } from "@/ports/types";
+import type { ReaderCatalog, ReaderChapter } from "@/ports/types";
+import { findCurrentTocPath } from "./logicalToc";
+import { resolveReaderTitle, type ReaderTitleContext } from "./readerTitles";
 import type { ReaderViewport } from "./ReaderNavigation";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { ComicThumbnail } from "./ReaderComicView";
@@ -14,6 +23,27 @@ import type { ReadingRestMinutes } from "./readingClock";
 import type { ShareRequest } from "./readerShare";
 
 export type ReaderDrawerKind = "toc" | "search" | "typography" | "notes" | "encoding";
+
+// Resolve labels from the physical anchor. Never substitute a TOC target for the anchor itself.
+export function readerTitleContextAt(
+  catalog: ReaderCatalog | undefined,
+  chapter: ReaderChapter,
+  paragraphIndex?: number,
+  offsetUtf16?: number,
+): ReaderTitleContext {
+  if (!catalog?.nodes.length) return {};
+  const { currentNode, ancestorIds } = findCurrentTocPath(catalog, {
+    chapterKey: chapter.key,
+    chapterIndex: chapter.index,
+    ...(paragraphIndex != null &&
+      paragraphIndex >= 0 && { paragraphIndex, offsetUtf16: offsetUtf16 ?? 0 }),
+  });
+  if (!currentNode) return {};
+  const parentPath = ancestorIds.flatMap(
+    (id) => catalog.nodes.find((entry) => entry.id === id) ?? [],
+  );
+  return { node: currentNode, parentPath };
+}
 
 const graphemes =
   typeof Intl.Segmenter === "function"
@@ -32,11 +62,12 @@ export function excerptPrefix(text: string, limit: number) {
   return text.slice(0, end);
 }
 
+function hudQuoteParagraph(chapter: Pick<ReaderChapter, "paragraphs">) {
+  return chapter.paragraphs.find((p) => !p.hasHeimu && p.text.trim());
+}
+
 export function hudQuote(chapter: Pick<ReaderChapter, "paragraphs">): string {
-  return excerptPrefix(
-    chapter.paragraphs.find((p) => !p.hasHeimu && p.text.trim())?.text ?? "",
-    140,
-  );
+  return excerptPrefix(hudQuoteParagraph(chapter)?.text ?? "", 140);
 }
 
 const hintStorageKey = "powlshaw:reader-gesture-hint-seen";
@@ -126,6 +157,12 @@ export function bookmarkAtPosition(
   });
 }
 
+export type RequestExcerptShare = (
+  destination: ShareRequest["destination"],
+  quote: string,
+  chapterTitle: string,
+) => boolean;
+
 interface HudProps {
   display: ReaderDisplay;
   minutes: () => number;
@@ -142,7 +179,7 @@ interface HudProps {
   setRestMinutes: (minutes: ReadingRestMinutes) => void;
   openDrawer: (kind: ReaderDrawerKind) => void;
   openDisplaySettings?: () => void;
-  requestShare?: (destination: ShareRequest["destination"], quote: string) => boolean;
+  requestShare?: RequestExcerptShare;
   openMemo: () => void;
   openFinis: () => void;
   openTranslation?: () => void;
@@ -151,7 +188,7 @@ interface HudProps {
   goBack: () => void;
   clearHistory: () => void;
   leave: () => void;
-  bookmark: () => void;
+  bookmark: (chapterTitle: string) => void;
   jump: (chapterIndex: number, fraction: number) => void;
   step: (delta: -1 | 1) => void;
   canStep: [boolean, boolean];
@@ -159,6 +196,7 @@ interface HudProps {
 
 function ReaderScrubber({
   reader,
+  currentTitle,
   ordinal,
   comic,
   comicGroup,
@@ -178,7 +216,7 @@ function ReaderScrubber({
   | "canStep"
   | "overallPercent"
   | "progressSnapshot"
->) {
+> & { currentTitle: string }) {
   const [preview, setPreview] = useState<number | null>(null);
   const pointer = useRef<number | null>(null);
   const { chapters } = reader;
@@ -199,6 +237,18 @@ function ReaderScrubber({
       : Math.min(last, pageTarget ? pageTarget.chapterOrdinal : fallbackTarget);
   const progress = formatWholeBookPercent(pct);
   const chapter = chapters[value]!;
+  const previewing = !comic && preview !== null && pct !== current;
+  const title = useMemo(
+    () =>
+      previewing
+        ? resolveReaderTitle({
+            chapter,
+            ...readerTitleContextAt(reader.logicalToc, chapter),
+            surface: "navigation",
+          })
+        : currentTitle,
+    [chapter, currentTitle, previewing, reader.logicalToc],
+  );
   const group = comic && comicGroup ? comicGroup(value) : [value];
   const pageLabel =
     group.length > 1
@@ -239,7 +289,7 @@ function ReaderScrubber({
                   ? `第 ${pageTarget.bookPage} / ${bookTotalLabel} 页`
                   : `${value + 1} / ${chapters.length}`}
               </span>
-              <span className="truncate">{chapter.title}</span>
+              <span className="truncate">{title}</span>
             </>
           )}
         </output>
@@ -262,7 +312,7 @@ function ReaderScrubber({
         value={pct}
         disabled={comic && !last}
         aria-label="全书进度"
-        aria-valuetext={`${comic ? pageLabel : chapter.title} · ${progress}`}
+        aria-valuetext={`${comic ? pageLabel : title} · ${progress}`}
         style={{ "--range-pct": `${pct}%` } as CSSProperties}
         onChange={(event) => setPreview(event.currentTarget.valueAsNumber)}
         onPointerDown={(event) => {
@@ -404,27 +454,64 @@ export function ReaderHud(props: HudProps) {
   const chapter = chapters[ordinal]!;
   const isCoReading = book.origin === "coreading";
   const { display } = props;
-  const { viewport, overallPercent } = props;
-  const [bookmarkPos, setBookmarkPos] = useState<{
+  const { viewport, overallPercent, progressSnapshot } = props;
+  const [position, setPosition] = useState<{
+    chapterKey: string;
     paragraphIndex?: number | undefined;
     offsetUtf16?: number | undefined;
-  }>({});
+  }>();
   useLayoutEffect(() => {
-    if (!reader.bookmarks.some((b) => b.chapterIndex === chapter.index)) return;
-    const snap = viewport.current?.snapshot();
-    setBookmarkPos({
-      paragraphIndex: snap?.paragraphIndex,
-      offsetUtf16: snap?.startUtf16,
-    });
-  }, [viewport, reader.bookmarks, chapter.index, overallPercent]);
-  const bookmarked = !!bookmarkAtPosition(
-    reader,
-    chapter.index,
-    bookmarkPos.paragraphIndex,
-    bookmarkPos.offsetUtf16,
+    const live = viewport.current;
+    if (
+      !live ||
+      (live.chapterKey != null && live.chapterKey !== chapter.key) ||
+      chapter.windowInvalidated?.aborted ||
+      (!reader.logicalToc?.nodes.length &&
+        !reader.bookmarks.some((b) => b.chapterIndex === chapter.index))
+    ) {
+      setPosition(undefined);
+      return;
+    }
+    const { paragraphIndex, startUtf16: offsetUtf16 } = live.snapshot();
+    setPosition((previous) =>
+      previous?.chapterKey === chapter.key &&
+      previous.paragraphIndex === paragraphIndex &&
+      previous.offsetUtf16 === offsetUtf16
+        ? previous
+        : { chapterKey: chapter.key, paragraphIndex, offsetUtf16 },
+    );
+  }, [
+    viewport,
+    reader.bookmarks,
+    reader.logicalToc,
+    chapter,
+    overallPercent,
+    progressSnapshot,
+    menuOpen,
+  ]);
+  const point = position?.chapterKey === chapter.key ? position : undefined;
+  const { paragraphIndex, offsetUtf16 } = point ?? {};
+  const context = useMemo(
+    () => readerTitleContextAt(reader.logicalToc, chapter, paragraphIndex, offsetUtf16),
+    [reader.logicalToc, chapter, paragraphIndex, offsetUtf16],
   );
+  const title = resolveReaderTitle({ chapter, ...context, surface: "header" });
+  const bookmarked = !!bookmarkAtPosition(reader, chapter.index, paragraphIndex, offsetUtf16);
   const toggleLabel = book.hideAnnotations ? "显示批注" : "隐藏批注";
   const quote = hudQuote(chapter);
+  function share(destination: ShareRequest["destination"]) {
+    // The HUD quote is the first unmasked paragraph, which may precede the visible section.
+    const source = hudQuoteParagraph(chapter);
+    if (!source) return;
+    const chapterTitle = resolveReaderTitle({
+      chapter,
+      ...readerTitleContextAt(reader.logicalToc, chapter, source.index),
+      surface: "bookmark",
+    });
+    if (props.requestShare) props.requestShare(destination, quote, chapterTitle);
+    else if (destination === "circle") onShareExcerptToCircle(quote, chapterTitle);
+    else onSendExcerptToSalon?.(quote);
+  }
   const format = book.format === "TXT" && reader.onReloadWithEncoding;
   const menuButton = useRef<HTMLButtonElement>(null);
   function run(action: () => void) {
@@ -446,8 +533,8 @@ export function ReaderHud(props: HudProps) {
           <Icon name="arrow-left" size={20} />
         </button>
         <div className="min-w-0 flex-1 px-1 text-center">
-          <div className="truncate text-[15px]" title={chapter.title || book.title}>
-            {chapter.title || book.title}
+          <div className="truncate text-[15px]" title={title}>
+            {title}
           </div>
         </div>
         {!comic && openTranslation && (
@@ -467,7 +554,7 @@ export function ReaderHud(props: HudProps) {
           className="ps-action-btn"
           aria-label={bookmarked ? "移除书签" : "添加书签"}
           aria-pressed={bookmarked}
-          onClick={bookmark}
+          onClick={() => bookmark(resolveReaderTitle({ chapter, ...context, surface: "bookmark" }))}
         >
           <Icon name="bookmark" size={20} filled={bookmarked} />
         </button>
@@ -553,27 +640,11 @@ export function ReaderHud(props: HudProps) {
             </button>
             {quote && !isCoReading && (
               <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    run(() => {
-                      if (props.requestShare) props.requestShare("circle", quote);
-                      else onShareExcerptToCircle(quote, chapter.title);
-                    })
-                  }
-                >
+                <button type="button" onClick={() => run(() => share("circle"))}>
                   分享书摘到书友圈
                 </button>
                 {(props.requestShare || (onSendExcerptToSalon && reader.isLoggedIn)) && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      run(() => {
-                        if (props.requestShare) props.requestShare("salon", quote);
-                        else onSendExcerptToSalon?.(quote);
-                      })
-                    }
-                  >
+                  <button type="button" onClick={() => run(() => share("salon"))}>
                     发到展厅随笔
                   </button>
                 )}
@@ -621,7 +692,7 @@ export function ReaderHud(props: HudProps) {
             goBack={goBack}
             clearHistory={props.clearHistory}
           />
-          <ReaderScrubber {...props} />
+          <ReaderScrubber {...props} currentTitle={title} />
           <nav aria-label="阅读工具" className="grid grid-cols-4">
             {(
               [

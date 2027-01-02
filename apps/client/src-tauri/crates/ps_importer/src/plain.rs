@@ -11,12 +11,20 @@ fn heading_regex() -> &'static regex::Regex {
     })
 }
 
-fn short_title(s: &str) -> String {
+// Only use text from a recognized heading, never a sample of a paragraph.
+fn heading_title(s: &str) -> String {
     if s.contains("[黑幕]") {
         String::new()
     } else {
         s.chars().take(100).collect()
     }
+}
+
+fn is_page_label(s: &str) -> bool {
+    matches!(
+        s,
+        "封面" | "扉页" | "版权页" | "版权声明" | "声明" | "献词" | "题献" | "题记" | "目录"
+    )
 }
 
 fn is_txt_heading(s: &str) -> bool {
@@ -34,16 +42,20 @@ fn is_txt_heading(s: &str) -> bool {
 }
 
 pub(super) fn metadata(title: &str, lines: &[String], index: usize) -> serde_json::Value {
-    if ps_db::hidden_opening(lines) {
+    if title.is_empty() || ps_db::hidden_opening(lines) {
         return ps_db::title_metadata("", index, "generated");
     }
-    if let Some(first) = lines.first().map(|s| s.trim())
-        && (is_txt_heading(first) || parse_md_chapter_heading(first).is_some())
+    let first = lines.first().map(|s| s.trim()).unwrap_or_default();
+    if is_page_label(title) && first.lines().next() == Some(title) {
+        return ps_db::title_metadata(title, index, "page_role");
+    }
+    if (is_txt_heading(first) && first.trim_start_matches('#').trim() == title)
+        || parse_md_chapter_heading(first).as_deref() == Some(title)
     {
         let level = first.bytes().take_while(|&c| c == b'#').count().clamp(1, 6);
         return heading(title, index, level);
     }
-    ps_db::title_metadata(title, index, "opening")
+    ps_db::title_metadata(title, index, "generated")
 }
 pub(super) fn heading(title: &str, index: usize, level: usize) -> serde_json::Value {
     let mut meta = ps_db::title_metadata(title, index, "heading");
@@ -72,7 +84,7 @@ fn parse_md_chapter_heading(raw: &str) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    Some(short_title(title))
+    Some(heading_title(title))
 }
 
 fn parse_fence_open(raw: &str) -> Option<(u8, usize)> {
@@ -115,11 +127,12 @@ fn is_md_block_start(s: &str) -> bool {
     digits > 0 && s[digits..].starts_with(". ")
 }
 
-fn format_chunk_title(base: &str, part: usize) -> String {
-    if part <= 1 {
-        base.to_owned()
-    } else {
-        format!("{base} ({part})")
+fn mark_continuation(title: &mut String, parent_index: usize) {
+    if title.is_empty() {
+        *title = ps_db::safe_chapter_title("", parent_index);
+    }
+    if !title.ends_with("（续）") {
+        title.push_str("（续）");
     }
 }
 
@@ -128,8 +141,8 @@ fn format_chunk_title(base: &str, part: usize) -> String {
 pub(super) struct TxtChapters<R> {
     lines: txt::TextLines<R>,
     pending: Option<txt::TextLine>,
-    base_title: String,
-    part: usize,
+    title: String,
+    chapter_count: usize,
     size: usize,
 }
 
@@ -138,8 +151,8 @@ impl<R: BufRead> TxtChapters<R> {
         Self {
             lines: txt::TextLines::new(reader),
             pending: None,
-            base_title: String::new(),
-            part: 0,
+            title: String::new(),
+            chapter_count: 0,
             size: 0,
         }
     }
@@ -171,14 +184,18 @@ impl<R: BufRead> TxtChapters<R> {
             let s = line.trimmed();
             let heading = !line.continuation && !line.more && is_txt_heading(s);
             if lines.is_empty() {
-                if self.part == 0
+                if self.chapter_count == 0
                     || heading
                     || (!line.continuation && self.size < CHUNK_SPLIT_BYTES)
                 {
-                    self.base_title = short_title(s.trim_start_matches('#').trim());
-                    self.part = 1;
-                } else if !line.continuation {
-                    self.part += 1;
+                    self.title = if heading || (!line.more && is_page_label(s)) {
+                        heading_title(s.trim_start_matches('#').trim())
+                    } else {
+                        ps_db::safe_chapter_title("", self.chapter_count)
+                    };
+                    self.chapter_count += 1;
+                } else {
+                    mark_continuation(&mut self.title, self.chapter_count - 1);
                 }
                 self.size = 0;
             } else if count.is_none() && (heading || self.size >= CHUNK_SPLIT_BYTES) {
@@ -192,7 +209,7 @@ impl<R: BufRead> TxtChapters<R> {
             }
         }
         ensure!(count.is_none_or(|n| n == lines.len()), "TXT layout changed");
-        Ok((!lines.is_empty()).then(|| (format_chunk_title(&self.base_title, self.part), lines)))
+        Ok((!lines.is_empty()).then(|| (self.title.clone(), lines)))
     }
 
     pub fn chapter(&mut self, count: usize) -> Result<(String, Vec<String>)> {
@@ -214,8 +231,10 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
     } else {
         let mut definitions = md::Definitions::default();
         let mut reader = txt::TextLines::new(reader);
-        let mut base_title = String::new();
-        let mut part_index = 1usize;
+        // An empty title lets the sink number an untitled preface. In particular,
+        // a code block can start with what looks like a heading.
+        let mut title = String::new();
+        let mut chapter_index = 0;
         let mut lines = Vec::new();
         let mut size = 0usize;
         let mut fence_bytes = 0;
@@ -238,15 +257,6 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                 if !line.continuation && is_fence_close(line_str, fch, flen) {
                     fence = None;
                     let block = code_lines.join("\n");
-                    if base_title.is_empty() && !block.is_empty() {
-                        base_title = code_lines
-                            .iter()
-                            .map(|l| l.trim())
-                            .find(|l| !l.is_empty())
-                            .filter(|_| !block.contains("[黑幕]"))
-                            .map(short_title)
-                            .unwrap_or_else(|| "Code".to_owned());
-                    }
                     code_lines.clear();
                     fence_bytes = 0;
                     if !block.is_empty() {
@@ -261,12 +271,9 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
                         definitions.code.insert((sink.n, lines.len()));
                         lines.push(block);
                         code_lines.clear();
-                        if base_title.is_empty() {
-                            base_title = String::from("Code");
-                        }
-                        sink.plain(&format_chunk_title(&base_title, part_index), &lines)?;
+                        sink.plain(&title, &lines)?;
                         lines.clear();
-                        part_index += 1;
+                        mark_continuation(&mut title, chapter_index);
                         size = 0;
                         fence_bytes = len;
                     }
@@ -280,10 +287,10 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
             {
                 flush_para(&mut para_buf, &mut lines, &mut size);
                 if size >= CHUNK_SPLIT_BYTES && !lines.is_empty() {
-                    sink.plain(&format_chunk_title(&base_title, part_index), &lines)?;
+                    sink.plain(&title, &lines)?;
                     lines.clear();
                     size = 0;
-                    part_index += 1;
+                    mark_continuation(&mut title, chapter_index);
                 }
                 fence = Some(open);
                 continue;
@@ -310,12 +317,14 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
             if is_heading {
                 flush_para(&mut para_buf, &mut lines, &mut size);
                 if !lines.is_empty() {
-                    sink.plain(&format_chunk_title(&base_title, part_index), &lines)?;
+                    sink.plain(&title, &lines)?;
                     lines.clear();
                     size = 0;
                 }
-                base_title = md_heading.unwrap_or_else(|| short_title(s));
-                part_index = 1;
+                if sink.n > 0 {
+                    chapter_index += 1;
+                }
+                title = md_heading.unwrap_or_else(|| heading_title(s));
                 lines.push(s.to_owned());
                 size += len;
                 continue;
@@ -326,14 +335,20 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
             }
 
             if para_buf.is_empty() && size >= CHUNK_SPLIT_BYTES && !lines.is_empty() {
-                sink.plain(&format_chunk_title(&base_title, part_index), &lines)?;
+                sink.plain(&title, &lines)?;
                 lines.clear();
                 size = 0;
-                part_index += 1;
+                mark_continuation(&mut title, chapter_index);
             }
 
-            if base_title.is_empty() {
-                base_title = short_title(s.trim_start_matches('#').trim());
+            if title.is_empty()
+                && lines.is_empty()
+                && para_buf.is_empty()
+                && !line.continuation
+                && !line.more
+                && is_page_label(s)
+            {
+                title = s.to_owned();
             }
 
             if !line.continuation && !para_buf.is_empty() {
@@ -344,24 +359,131 @@ pub(super) fn parse(reader: &mut impl BufRead, sink: &mut Sink, md: bool) -> Res
 
         if fence.is_some() && !code_lines.is_empty() {
             let block = code_lines.join("\n");
-            if base_title.is_empty() && !block.is_empty() {
-                base_title = code_lines
-                    .iter()
-                    .map(|l| l.trim())
-                    .find(|l| !l.is_empty())
-                    .filter(|_| !block.contains("[黑幕]"))
-                    .map(short_title)
-                    .unwrap_or_else(|| "Code".to_owned());
-            }
             size += block.len();
             definitions.code.insert((sink.n, lines.len()));
             lines.push(block);
         }
         flush_para(&mut para_buf, &mut lines, &mut size);
         if !lines.is_empty() {
-            sink.plain(&format_chunk_title(&base_title, part_index), &lines)?;
+            sink.plain(&title, &lines)?;
         }
         md::extract(sink, &definitions)?;
     }
     Ok(Meta::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn txt_preface_keeps_all_prose_out_of_the_title() -> Result<()> {
+        for len in [24, 50] {
+            let prose = "文".repeat(len);
+            let input = format!("\n{prose}\n下一段\n第一章 正文\n内容");
+            let mut chapters = TxtChapters::new(input.as_bytes());
+            let (title, lines) = chapters.read(None)?.unwrap();
+            assert_eq!(title, "未命名章节 1");
+            assert_eq!(lines, [prose.as_str(), "下一段"]);
+            assert_eq!(metadata(&title, &lines, 0)["source"], "generated");
+            let (title, lines) = chapters.read(None)?.unwrap();
+            assert_eq!(title, "第一章 正文");
+            assert_eq!(metadata(&title, &lines, 1)["display"], "existing_heading");
+            chapters.finish()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn txt_only_uses_exact_page_labels() -> Result<()> {
+        for label in ["封面", "献词", "声明"] {
+            let mut chapters = TxtChapters::new(label.as_bytes());
+            let (title, lines) = chapters.chapter(1)?;
+            assert_eq!(title, label);
+            assert_eq!(metadata(&title, &lines, 0)["source"], "page_role");
+        }
+        let mut chapters = TxtChapters::new("献词写给每一位读者。\n下一段".as_bytes());
+        assert_eq!(chapters.chapter(1)?.0, "未命名章节 1");
+        assert_eq!(chapters.chapter(1)?.0, "未命名章节 2");
+        chapters.finish()
+    }
+
+    #[test]
+    fn txt_continuations_share_a_parent_across_replayed_boundaries() -> Result<()> {
+        let body = "x".repeat(CHUNK_SPLIT_BYTES);
+        let input = format!("第一章\n{body}\n{body}\n末段\n第二章");
+        let mut fresh = TxtChapters::new(input.as_bytes());
+        let mut replay = TxtChapters::new(input.as_bytes());
+        for expected in ["第一章", "第一章（续）", "第一章（续）", "第二章"] {
+            let (title, lines) = fresh.read(None)?.unwrap();
+            assert_eq!(title, expected);
+            assert_eq!(replay.chapter(lines.len())?, (title, lines));
+        }
+        fresh.finish()?;
+        replay.finish()
+    }
+
+    fn markdown(source: &str) -> Result<Vec<(serde_json::Value, Vec<String>)>> {
+        let root = tempfile::tempdir()?;
+        let mut p = Partition::open(&root.path().join("personal"), "device")?;
+        let path = root.path().join("book.md");
+        std::fs::write(&path, source)?;
+        let id = import(&mut p, &path, Mode::Copy)?;
+        let mut stmt = p.db.prepare(
+            "SELECT title_meta_json,coalesce(paragraphs_json,ps_inflate(paragraphs_blob))
+             FROM spine_items WHERE book_id=? ORDER BY ordinal",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push((
+                serde_json::from_str(&row.get::<_, String>(0)?)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+        Ok(result)
+    }
+
+    #[test]
+    fn markdown_numbers_a_preface_and_preserves_real_headings() -> Result<()> {
+        let preface = "文".repeat(50);
+        let pages = markdown(&format!(
+            "{preface}\n下一行\n# 真标题\n正文\n## 次标题 ##\n尾段"
+        ))?;
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].0["navigationTitle"], "未命名章节 1");
+        assert_eq!(pages[0].0["source"], "generated");
+        assert_eq!(pages[0].1, [format!("{preface}\n下一行")]);
+        assert_eq!(pages[1].0["navigationTitle"], "真标题");
+        assert_eq!(pages[1].0["headingLevel"], 1);
+        assert_eq!(pages[2].0["navigationTitle"], "次标题");
+        assert_eq!(pages[2].0["headingLevel"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_never_uses_code_as_a_heading_even_at_eof() -> Result<()> {
+        for source in ["```text\n# 代码首行\n```", "~~~\n# 代码首行"] {
+            let pages = markdown(source)?;
+            assert_eq!(pages.len(), 1);
+            assert_eq!(pages[0].0["navigationTitle"], "未命名章节 1");
+            assert_eq!(pages[0].0["source"], "generated");
+            assert_eq!(pages[0].0["display"], "none");
+            assert_eq!(pages[0].1, ["# 代码首行"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_code_keeps_its_parent_until_the_next_real_heading() -> Result<()> {
+        let code = "x".repeat(CHUNK_SPLIT_BYTES);
+        let pages = markdown(&format!("# 示例\n~~~\n{code}\n# 仍是代码\n~~~\n# 下一章"))?;
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].0["navigationTitle"], "示例");
+        assert_eq!(pages[1].0["navigationTitle"], "示例（续）");
+        assert_eq!(pages[1].0["display"], "none");
+        assert_eq!(pages[1].1, ["# 仍是代码"]);
+        assert_eq!(pages[2].0["navigationTitle"], "下一章");
+        Ok(())
+    }
 }

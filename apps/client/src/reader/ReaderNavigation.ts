@@ -21,7 +21,9 @@ import {
 } from "./readerGestures";
 import { readerImageTarget } from "./inlineHitTest";
 import { readingPoint, readingPercent } from "./reading-progress";
-import type { ReaderChapter } from "@/ports/types";
+import { readerTitleContextAt } from "./ReaderHud";
+import { resolveReaderTitle } from "./readerTitles";
+import type { ReaderChapter, ReadingInterval } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { observeReadingVisibility } from "./readingClock";
 import { ReadingSessionTracker, loadReadingIdleMinutes } from "./readingTracker";
@@ -29,7 +31,7 @@ import type { ReaderLocation, ReaderPosition } from "./readerAnchor";
 import { commitDrag, createTurnQueue, type TurnDirection, type TurnResult } from "./pageTurn";
 import type { PageMotion } from "./pageMotion";
 
-export type { ReaderPosition } from "./readerAnchor";
+export type { ReaderPosition, ReaderSectionTarget } from "./readerAnchor";
 
 export type ReaderSettlement = {
   chapterKey: string;
@@ -143,6 +145,20 @@ interface ReaderScope {
   active?: boolean;
 }
 
+function placedViewport(
+  live: ReaderViewport | null | undefined,
+  chapter: ReaderChapter | undefined,
+): live is ReaderViewport {
+  return !!(
+    live &&
+    live.placed !== false &&
+    chapter &&
+    !chapter.deferred &&
+    !chapter.windowInvalidated?.aborted &&
+    (!live.chapterKey || live.chapterKey === chapter.key)
+  );
+}
+
 export function useReadingProgress(
   reader: UnifiedReaderViewProps,
   ordinal: number,
@@ -156,6 +172,7 @@ export function useReadingProgress(
   const tracker = useRef<ReadingSessionTracker | null>(null);
   if (!tracker.current) tracker.current = new ReadingSessionTracker(loadReadingIdleMinutes());
   const pending = useRef<number | undefined>(undefined);
+  const awaitingPosition = useRef<ReadingInterval[]>([]);
   const cancel = useCallback(() => {
     window.clearTimeout(pending.current);
     pending.current = undefined;
@@ -166,6 +183,18 @@ export function useReadingProgress(
     position: Partial<ReaderPosition>;
     fraction: number;
   } | null>(null);
+  function progressTitle(chapter: ReaderChapter, position?: Partial<ReaderPosition>) {
+    return resolveReaderTitle({
+      chapter,
+      ...readerTitleContextAt(
+        reader.logicalToc,
+        chapter,
+        position?.paragraphIndex,
+        position?.startUtf16,
+      ),
+      surface: "navigation",
+    });
+  }
   const commit = (
     next: number,
     completed?: ReaderChapter,
@@ -180,6 +209,16 @@ export function useReadingProgress(
     let position: Partial<ReaderPosition> | undefined = target;
     let fraction = 1;
     if (target) {
+      // The navigation owner loads and validates the physical window first.
+      // A late request must never write its coordinates against a different body.
+      if (
+        chapter.deferred ||
+        chapter.windowInvalidated?.aborted ||
+        (target.chapterKey
+          ? target.chapterKey !== chapter.key
+          : target.chapterIndex !== chapter.index)
+      )
+        return;
       const value = target.chapterFraction;
       fraction =
         target.landing === "chapter-end" || target.atEnd
@@ -188,7 +227,7 @@ export function useReadingProgress(
             ? value
             : 0;
     } else if (viewport) {
-      if (!live || live.placed === false || (live.chapterKey && live.chapterKey !== chapter.key)) {
+      if (!placedViewport(live, chapter)) {
         // A missing handle during hydration is not the end of the chapter.
         const point = last.current;
         if (!final || !point || point.chapter.windowInvalidated?.aborted) return;
@@ -201,7 +240,10 @@ export function useReadingProgress(
     }
     if (position) last.current = { chapter, ordinal: next, position, fraction };
     cancel();
-    const intervals = final ? tracker.current!.pause() : tracker.current!.drain(false);
+    const intervals = awaitingPosition.current.concat(
+      final ? tracker.current!.pause() : tracker.current!.drain(false),
+    );
+    awaitingPosition.current = [];
     const totalSeconds = intervals.reduce((sum, item) => sum + item.creditedSeconds, 0);
     const finished =
       !!completed &&
@@ -211,7 +253,7 @@ export function useReadingProgress(
     reader.onSaveProgress({
       chapterIndex: chapter.index,
       chapterKey: chapter.key,
-      chapterTitle: chapter.title,
+      chapterTitle: progressTitle(chapter, position),
       ...readingPoint(chapter, position),
       progressPercent: readingPercent(
         next,
@@ -224,76 +266,42 @@ export function useReadingProgress(
     });
   };
   const latest = useRef(() => commit(ordinal));
-  const latestFlushPaused = useRef(
-    (drained: readonly import("@/ports/types").ReadingInterval[]) => {
-      const live = viewport?.current;
-      const currentChapter = reader.chapters[ordinal];
-      const useLive =
-        live &&
-        live.placed !== false &&
-        currentChapter &&
-        (!live.chapterKey || live.chapterKey === currentChapter.key);
-      const point = last.current;
-      const chapter = useLive ? currentChapter : (point?.chapter ?? currentChapter);
-      if (!chapter) return;
-      const position = useLive ? live.snapshot() : point?.position;
-      const liveFraction = useLive ? live.fraction() : undefined;
-      const fraction =
-        liveFraction !== undefined && Number.isFinite(liveFraction)
-          ? liveFraction
-          : (point?.fraction ?? 0);
-      const totalSeconds = drained.reduce((sum, item) => sum + item.creditedSeconds, 0);
-      reader.onSaveProgress({
-        chapterIndex: chapter.index,
-        chapterKey: chapter.key,
-        chapterTitle: chapter.title,
-        ...readingPoint(chapter, position),
-        progressPercent: readingPercent(
-          useLive ? ordinal : (point?.ordinal ?? ordinal),
-          reader.chapters.length,
-          fraction,
-          reader.book.isFinished,
-        ),
-        intervals: drained,
-        elapsedSeconds: totalSeconds,
-      });
-    },
-  );
+  const flushPaused = (drained: readonly ReadingInterval[]) => {
+    const live = viewport?.current;
+    const chapter = reader.chapters[ordinal];
+    // During a window swap, retain the last physical coordinate as a unit.
+    // Mixing the new chapter with an old fraction would save a false opening.
+    const point =
+      chapter && placedViewport(live, chapter)
+        ? { chapter, ordinal, position: live.snapshot(), fraction: live.fraction() }
+        : last.current;
+    const intervals = awaitingPosition.current.concat(drained);
+    if (!point || point.chapter.windowInvalidated?.aborted || !Number.isFinite(point.fraction)) {
+      awaitingPosition.current = intervals;
+      return;
+    }
+    awaitingPosition.current = [];
+    last.current = point;
+    const totalSeconds = intervals.reduce((sum, item) => sum + item.creditedSeconds, 0);
+    reader.onSaveProgress({
+      chapterIndex: point.chapter.index,
+      chapterKey: point.chapter.key,
+      chapterTitle: progressTitle(point.chapter, point.position),
+      ...readingPoint(point.chapter, point.position),
+      progressPercent: readingPercent(
+        point.ordinal,
+        reader.chapters.length,
+        point.fraction,
+        reader.book.isFinished,
+      ),
+      intervals,
+      elapsedSeconds: totalSeconds,
+    });
+  };
+  const latestFlushPaused = useRef(flushPaused);
   useLayoutEffect(() => {
     latest.current = () => commit(ordinal);
-    latestFlushPaused.current = (drained) => {
-      const live = viewport?.current;
-      const currentChapter = reader.chapters[ordinal];
-      const useLive =
-        live &&
-        live.placed !== false &&
-        currentChapter &&
-        (!live.chapterKey || live.chapterKey === currentChapter.key);
-      const point = last.current;
-      const chapter = useLive ? currentChapter : (point?.chapter ?? currentChapter);
-      if (!chapter) return;
-      const position = useLive ? live.snapshot() : point?.position;
-      const liveFraction = useLive ? live.fraction() : undefined;
-      const fraction =
-        liveFraction !== undefined && Number.isFinite(liveFraction)
-          ? liveFraction
-          : (point?.fraction ?? 0);
-      const totalSeconds = drained.reduce((sum, item) => sum + item.creditedSeconds, 0);
-      reader.onSaveProgress({
-        chapterIndex: chapter.index,
-        chapterKey: chapter.key,
-        chapterTitle: chapter.title,
-        ...readingPoint(chapter, position),
-        progressPercent: readingPercent(
-          useLive ? ordinal : (point?.ordinal ?? ordinal),
-          reader.chapters.length,
-          fraction,
-          reader.book.isFinished,
-        ),
-        intervals: drained,
-        elapsedSeconds: totalSeconds,
-      });
-    };
+    latestFlushPaused.current = flushPaused;
   });
   const touchActivity = useCallback((readChars = 0) => {
     tracker.current?.setIdleMinutes(loadReadingIdleMinutes());
@@ -351,9 +359,11 @@ export function noteJumpLocation(
   chapterIndex: number,
   paragraphIndex: number,
   startUtf16 = 0,
+  chapterKey?: string,
 ): ReaderLocation {
   return {
     chapterIndex,
+    ...(chapterKey && { chapterKey }),
     paragraphIndex,
     startUtf16: Number.isSafeInteger(startUtf16) && startUtf16 >= 0 ? startUtf16 : 0,
     status: "attached",

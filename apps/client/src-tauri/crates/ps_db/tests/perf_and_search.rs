@@ -1183,7 +1183,7 @@ fn v3_queue_upgrade_and_worker_pragmas_are_partition_specific() -> Result<()> {
                 1
             );
             for (key, expected) in [
-                ("user_version", 5),
+                ("user_version", 6),
                 ("busy_timeout", timeout),
                 ("synchronous", synchronous),
                 ("foreign_keys", 1),

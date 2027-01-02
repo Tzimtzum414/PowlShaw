@@ -9,10 +9,15 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+mod definition_ranges;
 mod intervals;
 mod migration_v4;
 mod migration_v5;
+mod migration_v6;
+mod reader_catalog;
+pub use definition_ranges::*;
 pub use intervals::*;
+pub use reader_catalog::*;
 pub mod content;
 pub mod maintenance;
 mod progress;
@@ -58,6 +63,7 @@ impl DenialWriter {
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(BUSY_TIMEOUT)?;
+        supported_version(&db)?;
         write_denial(&db, &self.scope, reference, None, "taken_down")
     }
 }
@@ -158,10 +164,17 @@ pub fn normalize_legacy_reading_refs(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn supported_version(db: &Connection) -> Result<i64> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(version <= migration_v6::VERSION, "unsupported database");
+    Ok(version)
+}
+
 pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
     let personal = scope == "device";
     ensure!(personal || scope.strip_prefix("acct:").is_some_and(safe_key));
     db.busy_timeout(BUSY_TIMEOUT)?;
+    let version = supported_version(db)?;
     ensure!(rusqlite::version_number() >= 3045000);
     ensure!(
         db.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| r
@@ -176,8 +189,7 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
     ensure!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))? == "wal");
     // Avoid taking a writer lock or replaying V3 repairs on a current database.
     // Retain the repair path for older queue layouts and missing lookup indexes.
-    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == migration_v5::VERSION
-    {
+    if version == migration_v6::VERSION {
         ensure!(
             db.query_row(
                 "SELECT scope FROM partition_identity WHERE singleton=1",
@@ -194,11 +206,14 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
              FROM sqlite_schema WHERE name IN ('pending_book_purges','spine_completion_lookup','bookmarks_in_order','epub_links','epub_definitions','epub_links_chapter','epub_links_definition','epub_links_spine')",
             [], |r| r.get::<_,bool>(0),
         )? && migration_v5::is_current(db)?
+            && migration_v6::is_current(db)?
         {
             return verify_fts_config(db);
         }
     }
-    let tx = db.unchecked_transaction()?;
+    // Another opener may have migrated the partition while we waited for the writer lock.
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let version = supported_version(&tx)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS partition_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),scope TEXT NOT NULL) STRICT")?;
     tx.execute(
         "INSERT OR IGNORE INTO partition_identity VALUES(1,?)",
@@ -210,9 +225,6 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
             == scope,
         "partition scope mismatch"
     );
-    // Another opener may have migrated the partition before we acquired the writer lock.
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= migration_v5::VERSION, "unsupported database");
     tx.execute_batch(
         &include_str!("base.sql")
             .replace("@scope", scope)
@@ -337,13 +349,21 @@ pub fn initialize(db: &Connection, scope: &str) -> Result<()> {
     }
     tx.execute_batch(include_str!("semantics.sql"))?;
     migration_v5::migrate(&tx)?;
+    migration_v6::migrate(&tx)?;
     verify_fts_config(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
+// A whole-book purge must also discard stale and partially built generations.
+fn clear_catalog_generations(db: &Connection, book: &str) -> Result<()> {
+    db.execute("DELETE FROM epub_definition_ranges WHERE book_id=?", [book])?;
+    delete_reader_catalog(db, book)
+}
+
 /// Call in the same transaction as a spine release or D94 purge.
 pub fn clear_epub_semantics(db: &Connection, book: &str) -> Result<()> {
+    clear_catalog_generations(db, book)?;
     db.execute("DELETE FROM epub_links WHERE book_id=?", [book])?;
     db.execute("DELETE FROM epub_definitions WHERE book_id=?", [book])?;
     db.execute("DELETE FROM epub_index_entries WHERE book_id=?", [book])?;
@@ -356,7 +376,7 @@ pub fn clear_epub_semantics(db: &Connection, book: &str) -> Result<()> {
 
 pub fn safe_chapter_title(title: &str, index: usize) -> String {
     if title.contains("[黑幕]") || title.trim().is_empty() {
-        format!("第 {} 章", index.saturating_add(1))
+        format!("未命名章节 {}", index.saturating_add(1))
     } else {
         title.to_owned()
     }
@@ -557,6 +577,11 @@ impl SearchPage {
 pub fn detach_and_delete(db: &Connection, id: &str) -> Result<()> {
     detach_metadata_without_deleting_row(db, id)?;
     db.execute("DELETE FROM pending_book_purges WHERE book_id=?", [id])?;
+    delete_book_row(db, id)
+}
+
+fn delete_book_row(db: &Connection, id: &str) -> Result<()> {
+    clear_catalog_generations(db, id)?;
     db.execute("DELETE FROM local_books WHERE id=?", [id])?;
     Ok(())
 }
@@ -846,6 +871,7 @@ impl Partition {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         db.busy_timeout(timeout)?;
+        supported_version(&db)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         configure_durability(&db, scope)?;
         content::register(&db)?;
@@ -892,9 +918,9 @@ impl Partition {
             "account.sqlite"
         }))?;
         db.busy_timeout(BUSY_TIMEOUT)?;
-        let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+        let version = supported_version(&db)?;
         ensure!(
-            matches!(version, 3 | 4 | migration_v5::VERSION)
+            (3..=migration_v6::VERSION).contains(&version)
                 || db.query_row(
                     "SELECT count(*)=0 FROM sqlite_master WHERE type='table'",
                     [],
@@ -1494,7 +1520,7 @@ impl Partition {
                         [&id],
                     )?;
                 } else {
-                    tx.execute("DELETE FROM local_books WHERE id=?", [&id])?;
+                    delete_book_row(&tx, &id)?;
                 }
                 tx.execute("DELETE FROM pending_book_purges WHERE book_id=?", [&id])?;
             }
@@ -1867,6 +1893,113 @@ fn extract_snippet(body: &str, match_byte_idx: usize) -> String {
 }
 
 #[cfg(test)]
+mod schema_v6_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_v5_and_repair_either_index_set_before_fast_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = Partition::open(dir.path(), "device")?;
+        assert_eq!(supported_version(&p.db)?, 6);
+        p.db.execute_batch(
+            "DROP TABLE epub_definition_ranges;
+             DROP TABLE reader_toc_nodes;
+             DROP TABLE reader_catalog_state;
+             PRAGMA user_version=5;",
+        )?;
+        drop(p);
+
+        let mut p = Partition::open(dir.path(), "device")?;
+        assert_eq!(supported_version(&p.db)?, 6);
+        assert!(migration_v5::is_current(&p.db)? && migration_v6::is_current(&p.db)?);
+        for change in [
+            "DROP INDEX epub_index_entries_term",
+            "DROP INDEX reader_toc_children",
+            "DROP INDEX reader_toc_target",
+            "DROP INDEX epub_definition_ranges_chapter",
+        ] {
+            p.db.execute_batch(change)?;
+            drop(p);
+            p = Partition::open(dir.path(), "device")?;
+            assert!(migration_v5::is_current(&p.db)? && migration_v6::is_current(&p.db)?);
+        }
+        drop(p);
+        let reopened = Partition::open(dir.path(), "device")?;
+        assert_eq!(reopened.db.total_changes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn future_version_blocks_even_an_empty_partition() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Connection::open(dir.path().join("library.sqlite"))?;
+        db.pragma_update(None, "user_version", 7)?;
+        assert!(initialize(&db, "device").is_err());
+        assert!(Partition::open(dir.path(), "device").is_err());
+        assert!(db.query_row(
+            "SELECT user_version=7 AND NOT EXISTS(SELECT 1 FROM sqlite_schema)
+             FROM pragma_user_version",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn release_removal_and_takedown_clear_only_the_target_book_across_generations() -> Result<()> {
+        for mode in [
+            Some(RemoveMode::ReleaseCopy),
+            Some(RemoveMode::RemoveEntry),
+            None,
+        ] {
+            let (scope, source) = if mode.is_some() {
+                ("device", "local")
+            } else {
+                ("acct:reader", "reading_book")
+            };
+            let dir = tempfile::tempdir()?;
+            let mut p = Partition::open(dir.path(), scope)?;
+            p.db.execute(
+                "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+                 VALUES('a',?1,'a','A','EPUB',0),('b',?1,'b','B','EPUB',0)",
+                [source],
+            )?;
+            p.db.execute_batch(
+                "INSERT INTO reader_toc_nodes
+                    (book_id,generation,node_id,ordinal,depth,title,title_source,role)
+                 SELECT id,g,'n',0,0,'Title','nav','chapter'
+                 FROM local_books CROSS JOIN (SELECT 1 g UNION ALL SELECT 2);
+                 INSERT INTO epub_definition_ranges
+                    (book_id,generation,definition_id,ordinal,chapter_key,chapter_index,
+                     start_paragraph,start_utf16,end_paragraph,end_utf16,evidence)
+                 SELECT book_id,generation,'d',0,'ch',0,0,0,0,1,'explicit_container'
+                 FROM reader_toc_nodes;
+                 INSERT INTO reader_catalog_state
+                    (book_id,catalog_version,catalog_generation,node_count,chapter_count)
+                 SELECT id,1,2,1,1 FROM local_books;",
+            )?;
+            if let Some(mode) = mode {
+                p.stage_remove_books(&["a"], mode)?;
+                p.flush_purge_for_book("a")?;
+            } else {
+                p.purge_taken_down_book("a")?;
+            }
+            for (book, expected) in [("a", 0), ("b", 5)] {
+                let count: i64 = p.db.query_row(
+                    "SELECT (SELECT count(*) FROM reader_toc_nodes WHERE book_id=?1)
+                          + (SELECT count(*) FROM epub_definition_ranges WHERE book_id=?1)
+                          + (SELECT count(*) FROM reader_catalog_state WHERE book_id=?1)",
+                    [book],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, expected);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod fts_tests {
     use super::*;
 
@@ -2008,7 +2141,7 @@ mod fts_tests {
         assert_eq!(cursor(&p)?, (7, 77));
         for (pragma, value) in [
             ("schema_version", version),
-            ("user_version", migration_v5::VERSION),
+            ("user_version", migration_v6::VERSION),
         ] {
             assert_eq!(
                 p.db.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?,

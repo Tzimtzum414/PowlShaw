@@ -344,7 +344,6 @@ fn linked_and_numbered_references_with_utf16_and_semantic_markup() -> Result<()>
             ("（注3）", "注三"),
             ("④", "注四"),
             ("[5]", "重复"),
-            ("[5]", "歧义"),
             ("6", "列表说明"),
             ("〔7〕", "注七"),
             ("（1）", "cross file"),
@@ -353,9 +352,13 @@ fn linked_and_numbered_references_with_utf16_and_semantic_markup() -> Result<()>
         .map(|(a, b)| (a.into(), b.into()))
     );
     assert!(p.db.query_row(
-        "SELECT count(*)=2 AND count(DISTINCT paragraph_index)=1 AND count(DISTINCT start_utf16)=1
-           AND count(DISTINCT definition_id)=2 AND count(DISTINCT target_paragraph)=2
-         FROM epub_links WHERE label='[5]' AND channel='annotation' AND target_chapter=1",
+        "SELECT count(*)=1 AND json_array_length(candidates_json)=2
+           AND json_extract(candidates_json,'$[0].body')='重复'
+           AND json_extract(candidates_json,'$[1].body')='歧义'
+           AND json_extract(candidates_json,'$[0].paragraphIndex')<>json_extract(candidates_json,'$[1].paragraphIndex')
+           AND (SELECT count(*) FROM epub_definition_ranges r WHERE r.book_id=l.book_id
+             AND r.generation=l.generation AND r.definition_id=l.definition_id AND NOT hide_eligible)=2
+         FROM epub_links l WHERE label='[5]' AND channel='annotation' AND target_chapter=1",
         [],
         |r| r.get::<_, bool>(0),
     )?);

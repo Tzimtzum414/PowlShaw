@@ -25,12 +25,10 @@ import {
 import { splitHits, type TextPlace } from "./earlier-hits";
 import { editableMark, hasPublishedReceipt, quoteIsVisible } from "./ReaderSelection";
 import { BUBBLE_BODY_MAX_LENGTH, noteCapabilities } from "./NoteQuickEditor";
-import {
-  buildContentsIndex,
-  chapterWindowSize,
-  filterContents,
-  initialChapterWindow,
-} from "./contentsIndex";
+import { buildContentsIndex } from "./contentsIndex";
+import { resolveReaderTitle } from "./readerTitles";
+import { readerTitleContextAt } from "./ReaderHud";
+import { LogicalContents, useLogicalContents } from "./LogicalContents";
 import {
   Icon,
   MoonWindowAvatar,
@@ -45,6 +43,24 @@ import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
 import { PinnedReaderPane, type ReaderPaneMode } from "./PinnedReaderPane";
 import { ReaderDictionaryPanel } from "./ReaderDictionaryPanel";
 import { BookImageGallery } from "./BookImageGallery";
+
+function drawerTitle(
+  item: {
+    chapterIndex: number;
+    chapterTitle: string;
+    paragraphIndex?: number;
+    startUtf16?: number;
+  },
+  reader: UnifiedReaderViewProps,
+  chapter?: ReaderChapter,
+) {
+  return resolveReaderTitle({
+    chapter: chapter ?? { index: item.chapterIndex, title: "" },
+    ...(chapter &&
+      readerTitleContextAt(reader.logicalToc, chapter, item.paragraphIndex, item.startUtf16)),
+    surface: "bookmark",
+  });
+}
 
 export type PinnablePanel = "toc" | "notes" | { paragraphs: readonly number[]; chapterKey: string };
 export type SidePanel =
@@ -176,149 +192,15 @@ function Submit({
   );
 }
 
-// Compute the hierarchy in book order, before filtering, reversing or paging.
-// Plain chapter lists stay flat unless there is a recognizable parent.
-function chapterDepths(chapters: readonly ReaderChapter[]) {
-  const depths = new Map<string, number>();
-  let inVolume = false;
-  let inChapter = false;
-  for (const entry of chapters) {
-    const title = entry.title.trim();
-    const volume =
-      /^(?:第[〇零一二三四五六七八九十百千万两\d０-９]+\s*[卷部编篇]|卷[〇零一二三四五六七八九十百\d]|(?:vol(?:ume)?\.?|book|part)\s+[\divxlcdm]+\b)/i.test(
-        title,
-      );
-    const section = /^第[〇零一二三四五六七八九十百千万两\d０-９]+\s*节/.test(title);
-    if (volume) {
-      inVolume = true;
-      inChapter = false;
-    } else if (!section) {
-      inChapter = true;
-    }
-    const depth = "depth" in entry ? entry.depth : undefined;
-    const level = "level" in entry ? entry.level : undefined;
-    const inferred = volume ? 0 : Number(inVolume) + Number(section && inChapter);
-    const indent =
-      typeof depth === "number" ? depth : typeof level === "number" ? level - 1 : inferred;
-    if (Number.isFinite(indent) && indent > 0)
-      depths.set(entry.key, Math.min(4, Math.trunc(indent)));
-  }
-  return depths;
-}
-
-function ChapterWindow({
-  chapters,
-  chapter,
-  jump,
-  counts,
-  markers,
-  depths,
-  reverse,
-  filtering,
-  reset,
-}: Pick<Subject, "chapter" | "jump"> & {
-  reset: string;
-  chapters: readonly ReaderChapter[];
-  counts: ReadonlyMap<number, number>;
-  markers: ReturnType<typeof buildContentsIndex>;
-  depths: ReadonlyMap<string, number>;
-  reverse: boolean;
-  filtering: boolean;
-}) {
-  const target = useRef<HTMLButtonElement>(null);
-  const initial = () => ({ reset, ...initialChapterWindow(chapters, chapter.key, reverse) });
-  const [page, setPage] = useState(initial);
-  const needsReset = page.reset !== reset;
-  const current = needsReset ? initial() : page;
-  if (needsReset) setPage(current);
-  const { start, end, focus } = current;
-  const setWindow = (next: ReturnType<typeof initialChapterWindow>) => setPage({ reset, ...next });
-  const rows = chapters.slice(start, end);
-  if (reverse) rows.reverse();
-
-  useLayoutEffect(() => {
-    if (!end || document.activeElement?.matches("[data-toc-filters] input")) return;
-    if (focus !== null) target.current?.focus();
-    else if (!filtering) target.current?.scrollIntoView({ block: "center" });
-  }, [start, end, focus, filtering, reset]);
-  if (!rows.length) return <p>{filtering ? "没有符合条件的章节" : "暂无章节"}</p>;
-
-  // Keep ranges in book order. Focus the adjacent chapter when the old control disappears.
-  const earlier = start > 0 && (
-    <button
-      type="button"
-      className="ps-action-btn"
-      onClick={() =>
-        setWindow({ start: Math.max(0, start - chapterWindowSize), end: start, focus: start - 1 })
-      }
-    >
-      显示更早章节
-    </button>
-  );
-  const later = end < chapters.length && (
-    <button
-      type="button"
-      className="ps-action-btn"
-      onClick={() =>
-        setWindow({
-          start: end,
-          end: Math.min(chapters.length, end + chapterWindowSize),
-          focus: end,
-        })
-      }
-    >
-      显示后续章节
-    </button>
-  );
-  return (
-    <>
-      {reverse ? later : earlier}
-      {rows.map((ch, i) => {
-        const here = chapter.key === ch.key;
-        const count = counts.get(ch.index);
-        const read = markers.completed.has(ch.key);
-        const bookmarks = markers.bookmarkCounts.get(ch.key);
-        const position = reverse ? end - 1 - i : start + i;
-        return (
-          <button
-            key={ch.key}
-            type="button"
-            ref={(focus === null ? here : position === focus) ? target : null}
-            className="reader-row reader-entry reader-toc"
-            style={{ paddingInlineStart: 10 + (depths.get(ch.key) ?? 0) * 14 }}
-            aria-current={here ? "location" : undefined}
-            onClick={() => jump({ chapterIndex: ch.index, chapterKey: ch.key })}
-          >
-            <span className="min-w-0">{ch.title}</span>
-            {(read || bookmarks || count) && (
-              <span className="reader-toc-meta ps-ui-label ps-tabular">
-                {read && <span>已读</span>}
-                {bookmarks && (
-                  <span>
-                    <Icon name="bookmark" size={14} />
-                    {bookmarks}
-                    <span className="sr-only">个书签</span>
-                  </span>
-                )}
-                {count && <span>{count} 条批注</span>}
-              </span>
-            )}
-          </button>
-        );
-      })}
-      {reverse ? earlier : later}
-    </>
-  );
-}
-
 function Contents({
   reader,
   chapter,
+  firstParagraph,
   jump,
   paneMode,
   returnActions,
   onPreviewImage,
-}: Subject & Pick<Props, "paneMode" | "returnActions" | "onPreviewImage">) {
+}: Subject & Pick<Props, "firstParagraph" | "paneMode" | "returnActions" | "onPreviewImage">) {
   const [tocTab, setTocTab] = useState<"chapters" | "bookmarks" | "images">("chapters");
   const bookmarks = tocTab === "bookmarks";
   const imagesTab = tocTab === "images";
@@ -342,17 +224,24 @@ function Contents({
   useLayoutEffect(() => {
     if (searching) search.current?.focus();
   }, [searching]);
-  const depths = useMemo(() => chapterDepths(reader.chapters), [reader.chapters]);
   const markers = useMemo(
     () => buildContentsIndex(reader.book, reader.chapters, reader.bookmarks),
     [reader.book, reader.chapters, reader.bookmarks],
   );
   const deferredQuery = useDeferredValue(query);
   const appliedQuery = searching ? deferredQuery : "";
-  const chapters = useMemo(
-    () => filterContents(reader.chapters, markers.bookmarkCounts, appliedQuery, bookmarkedOnly),
-    [reader.chapters, markers.bookmarkCounts, appliedQuery, bookmarkedOnly],
-  );
+  const toc = useLogicalContents({
+    bookId: reader.book.id,
+    catalog: reader.logicalToc,
+    chapters: reader.chapters,
+    chapter,
+    firstParagraph,
+    bookmarks: markers.bookmarks,
+    completed: markers.completed,
+    query: appliedQuery,
+    bookmarkedOnly,
+    reverse,
+  });
   function clearConditions() {
     setQuery("");
     setBookmarkedOnly(false);
@@ -384,7 +273,7 @@ function Contents({
         <div className="reader-tabs-track mb-3 flex min-h-11" role="tablist" aria-label="目录分栏">
           {(
             [
-              ["chapters", `章节 · ${reader.chapters.length}`],
+              ["chapters", `章节 · ${toc.chapterCount}`],
               ["bookmarks", `书签 · ${markers.bookmarks.length}`],
               ["images", "插图"],
             ] as const
@@ -395,7 +284,7 @@ function Contents({
               role="tab"
               aria-selected={tocTab === key}
               tabIndex={tocTab === key ? 0 : -1}
-              className="reader-tab"
+              className="reader-tab min-h-11 min-w-11"
               onKeyDown={(e) => {
                 const move: Record<string, number> = {
                   ArrowLeft: (index + list.length - 1) % list.length,
@@ -417,24 +306,43 @@ function Contents({
             </button>
           ))}
         </div>
+        {tocTab === "chapters" && toc.sectionTitle && (
+          <p className="truncate px-1 pt-2 text-[var(--ink-secondary)]" title={toc.sectionTitle}>
+            {toc.sectionTitle}
+          </p>
+        )}
         {tocTab === "chapters" && (
           <div className="reader-toc-tools">
             <button
               type="button"
-              className="reader-action"
+              className="reader-action min-h-11 min-w-11"
               onClick={() => {
                 clearConditions();
                 setSearching(false);
+                toc.revealCurrent();
                 setLocate((value) => value + 1);
               }}
             >
               定位当前章
             </button>
-            <button type="button" className="reader-action" onClick={() => setReverse(!reverse)}>
+            <button
+              type="button"
+              className="reader-action min-h-11 min-w-11"
+              onClick={() => setReverse(!reverse)}
+            >
               {reverse ? "正序排列" : "倒序排列"}
             </button>
+            {toc.hasParents && (
+              <button
+                type="button"
+                className="reader-action min-h-11 min-w-11"
+                onClick={() => toc.toggle()}
+              >
+                {toc.allExpanded ? "全部折叠" : "全部展开"}
+              </button>
+            )}
             <button
-              className="reader-action"
+              className="reader-action min-h-11 min-w-11"
               type="button"
               aria-expanded={searching}
               onClick={() => {
@@ -450,6 +358,7 @@ function Contents({
       </div>
       {imagesTab ? (
         <BookImageGallery
+          logicalToc={reader.logicalToc}
           bookId={reader.book.id}
           chapters={reader.chapters}
           onJumpToImage={(chapterIndex, paragraphIndex) =>
@@ -460,37 +369,40 @@ function Contents({
       ) : bookmarks ? (
         <>
           {!markers.bookmarks.length && <p>还没有书签</p>}
-          {markers.bookmarks.map((b) => (
-            <div className="reader-row reader-bookmark flex items-center" key={b.id}>
-              <button
-                type="button"
-                className="reader-entry"
-                onClick={() => jump({ ...b, startUtf16: b.startUtf16 ?? b.offsetUtf16 ?? 0 })}
-              >
-                <strong>{b.chapterTitle}</strong>
-                <span className="line-clamp-2 text-[var(--ink-secondary)]">{b.excerpt}</span>
-              </button>
-              <Submit
-                reader={reader}
-                label={`删除书签 · ${b.chapterTitle}`}
-                run={() =>
-                  reader.onToggleBookmark({
-                    bookmarkId: b.bookmarkId ?? b.id,
-                    chapterIndex: b.chapterIndex,
-                    chapterKey: b.chapterKey,
-                    chapterTitle: b.chapterTitle,
-                    ...(b.paragraphIndex !== undefined && {
-                      paragraphIndex: b.paragraphIndex,
-                      offsetUtf16: b.startUtf16 ?? b.offsetUtf16 ?? 0,
-                    }),
-                    excerpt: b.excerpt,
-                  })
-                }
-              >
-                删除
-              </Submit>
-            </div>
-          ))}
+          {markers.bookmarks.map((b) => {
+            const title = toc.bookmarkTitle(b);
+            return (
+              <div className="reader-row reader-bookmark flex items-center" key={b.id}>
+                <button
+                  type="button"
+                  className="reader-entry"
+                  onClick={() => jump({ ...b, startUtf16: b.startUtf16 ?? b.offsetUtf16 ?? 0 })}
+                >
+                  <strong>{title}</strong>
+                  <span className="line-clamp-2 text-[var(--ink-secondary)]">{b.excerpt}</span>
+                </button>
+                <Submit
+                  reader={reader}
+                  label={`删除书签 · ${title}`}
+                  run={() =>
+                    reader.onToggleBookmark({
+                      bookmarkId: b.bookmarkId ?? b.id,
+                      chapterIndex: b.chapterIndex,
+                      chapterKey: b.chapterKey,
+                      chapterTitle: b.chapterTitle,
+                      ...(b.paragraphIndex !== undefined && {
+                        paragraphIndex: b.paragraphIndex,
+                        offsetUtf16: b.startUtf16 ?? b.offsetUtf16 ?? 0,
+                      }),
+                      excerpt: b.excerpt,
+                    })
+                  }
+                >
+                  删除
+                </Submit>
+              </div>
+            );
+          })}
         </>
       ) : (
         <>
@@ -500,7 +412,7 @@ function Contents({
                 inputRef={search}
                 onExit={() => {
                   setSearching(false);
-                  setQuery("");
+                  clearConditions();
                 }}
                 aria-label="输入章节名"
                 placeholder="输入章节名"
@@ -517,7 +429,7 @@ function Contents({
                 只看有书签的章节
               </label>
               <div className="flex items-center justify-between">
-                <span role="status">找到 {chapters.length} 章</span>
+                <span role="status">目录共 {toc.resultCount} 项</span>
                 <button
                   type="button"
                   className="reader-action min-h-11 min-w-11 px-2 text-[var(--ink-secondary)]"
@@ -528,17 +440,22 @@ function Contents({
               </div>
             </div>
           )}
-          <ChapterWindow
-            {...{ chapters, chapter, jump, counts, markers, depths, reverse }}
-            reset={JSON.stringify([
-              chapter.key,
+          <LogicalContents
+            key={JSON.stringify([
+              toc.currentId,
               reverse,
+              searching,
               appliedQuery,
               bookmarkedOnly,
               locate,
-              chapters.length,
             ])}
-            filtering={!!appliedQuery.trim() || bookmarkedOnly}
+            catalog={toc.catalog}
+            rows={toc.rows}
+            searching={searching}
+            reverse={reverse}
+            onToggle={toc.toggle}
+            jump={jump}
+            counts={counts}
           />
         </>
       )}
@@ -685,7 +602,12 @@ function BookSearch({
       onClick={() => visit(hit)}
     >
       <strong>
-        {hit.chapterTitle} · 第 {hit.paragraphIndex + 1} 段
+        {drawerTitle(
+          hit,
+          reader,
+          reader.chapters.find((ch) => ch.index === hit.chapterIndex),
+        )}{" "}
+        · 第 {hit.paragraphIndex + 1} 段
       </strong>
       <span>
         <Match hit={hit} term={term} />
@@ -1039,7 +961,17 @@ function PersonalNotes({
       }
       if (
         needle &&
-        ![mark.exact, mark.note, mark.chapterTitle]
+        ![
+          mark.exact,
+          mark.note,
+          drawerTitle(
+            mark,
+            reader,
+            mark.chapterKey
+              ? origins.byKey.get(mark.chapterKey)
+              : origins.byIndex.get(mark.chapterIndex),
+          ),
+        ]
           .filter(Boolean)
           .some((t) => t.toLowerCase().includes(needle))
       ) {
@@ -1057,7 +989,7 @@ function PersonalNotes({
       attachedGroups: Array.from(byChapter).sort(([a], [b]) => a - b),
       unanchored: loose,
     };
-  }, [reader.marks, kind, color, needle]);
+  }, [reader, origins, kind, color, needle]);
 
   const matchingBookmarks = useMemo(() => {
     if (kind !== "bookmarks") return [];
@@ -1065,11 +997,11 @@ function PersonalNotes({
       (b) =>
         b.bookId === reader.book.id &&
         (!needle ||
-          [b.chapterTitle, b.excerpt]
+          [drawerTitle(b, reader, origins.byKey.get(b.chapterKey)), b.excerpt]
             .filter(Boolean)
             .some((t) => t!.toLowerCase().includes(needle))),
     );
-  }, [reader.bookmarks, reader.book.id, kind, needle]);
+  }, [reader, origins, kind, needle]);
 
   if (!reader.marks.length && !reader.bookmarks.length) {
     return (
@@ -1167,7 +1099,7 @@ function PersonalNotes({
                   }
                 >
                   <div className="ps-ui-label text-[13px] font-medium text-[var(--ink-primary)]">
-                    {b.chapterTitle || `第 ${b.chapterIndex + 1} 章`}
+                    {drawerTitle(b, reader, origins.byKey.get(b.chapterKey))}
                   </div>
                   {b.excerpt && (
                     <p className="ps-marginalia m-0 mt-1 line-clamp-2 text-[13px] text-[var(--ink-secondary)]">
@@ -1203,7 +1135,9 @@ function PersonalNotes({
                     }
                     className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent p-0 text-left text-inherit"
                   >
-                    <span className="min-w-0 truncate">{items[0]!.chapterTitle}</span>
+                    <span className="min-w-0 truncate">
+                      {drawerTitle(items[0]!, reader, origins.byKey.get(items[0]!.chapterKey))}
+                    </span>
                     <span className="ps-ui-label ps-tabular shrink-0 text-[12px] text-[var(--ink-muted)]">
                       {items.length} 条 {collapsed ? "▸" : "▾"}
                     </span>

@@ -1,5 +1,5 @@
 import type { ReaderDisplay } from "./ReaderDisplay";
-import { ReaderFilament } from "./ReaderHud";
+import { ReaderFilament, readerTitleContextAt } from "./ReaderHud";
 import { typographyVars } from "../lib/typography";
 import {
   buildProgressSnapshot,
@@ -36,15 +36,15 @@ import type {
   InlineImageSlot,
   ReaderAnnotationBodyLoad,
   ReaderChapter,
+  ReaderEndnoteQuery,
   ReaderParagraph,
   ReaderHighlightMark,
   TranslationDisplayMode,
 } from "@/ports/types";
 import type {
   EffectivePublisherMode,
-  ReaderAnnotationBacklink,
   ReaderAnnotationBody,
-  ReaderDefinitionLocation,
+  ReaderCatalog,
   ReaderInlineReference,
   ReaderInternalTarget,
   ReaderNavigationRef,
@@ -79,7 +79,17 @@ import {
   verifiedFootnotes,
 } from "./InlineNote";
 import { getNoteContent, loadNoteContent, printedLabel } from "./noteContent";
-import { EndnoteList, type EndnoteEntry, type EndnoteListProps } from "./EndnoteList";
+import { NoteMarker } from "./NoteMarker";
+import {
+  confirmedEndnotes,
+  EndnoteList,
+  type EndnoteEntry,
+  type EndnoteListProps,
+} from "./EndnoteList";
+import { chapterDefinitionRanges } from "./definitionRanges";
+import { buildTocTree, flattenVisibleToc } from "./logicalToc";
+import { collectChapterEndnotes, type ChapterEndnoteOptions } from "./chapterEndnotes";
+import { sameNoteRange } from "./noteResolution";
 import { resolveNoteOriginal } from "./noteHistory";
 import { useMarkPaint } from "./MarkColorPicker";
 import { hasExplicitLineBreaks, useReadingFocus, type ReadingFocusMode } from "./useReadingFocus";
@@ -103,12 +113,19 @@ import {
   type ResolvedFlowGroup,
 } from "./typographyResolver";
 import { resolveChapterTitleDisplay } from "./chapterTitle";
+import { resolveReaderTitle } from "./readerTitles";
 import { PublisherFontFaces, PublisherCanvas } from "./PublisherFontFaces";
 import "./inline-reading.css";
 
 const readerTextStyle = { fontFamily: "var(--ps-reader-font)" } as const;
 
 type AnnotationCallbacks = {
+  onLoadChapterEndnotes?:
+    | ((
+        query: ReaderEndnoteQuery,
+        signal: AbortSignal,
+      ) => Promise<readonly ReaderAnnotationBody[] | undefined>)
+    | undefined;
   onReparse?: (() => void | Promise<void>) | undefined;
   onLoadAnnotationBody?:
     | ((
@@ -193,7 +210,11 @@ type CanvasImage = Pick<InlineImageSlot, "offsetUtf16" | "occurrence" | "url"> &
     publisherStyle?: ImageStyle | null | undefined;
   };
 
-type CanvasNote = InlineFootnote & { definitionId?: string };
+type CanvasNote = InlineFootnote & {
+  definitionId?: string;
+  trustedMarker?: string;
+  presentation?: "marker" | "term" | "phrase" | "icon";
+};
 
 type InlinePart = TextRange & {
   notes: CanvasNote[];
@@ -259,12 +280,22 @@ function paragraphImages(para: ReaderParagraph, style?: object): CanvasImage[] {
   ];
 }
 
-function isChapterLink(ref: ReaderNavigationRef, destination: ReaderChapter | undefined) {
+// An explicit chapter link is actionable even when only the directory is loaded.
+// Never promote an annotation based on its originalKind or the shape of its target.
+function isChapterLink(
+  ref: ReaderInlineReference,
+): ref is ReaderNavigationRef & { kind: "nav" | "toc" | "chapter_nav" } {
+  return (
+    ref.channel === "navigation" &&
+    (ref.kind === "nav" || ref.kind === "toc" || ref.kind === "chapter_nav")
+  );
+}
+
+function isLegacyJump(ref: ReaderNavigationRef, destination: ReaderChapter | undefined) {
   const { kind, target } = ref;
   if (kind === "backlink") return target.type === "text";
   if (target.type !== "chapter" && target.type !== "text") return false;
-  if (kind === "toc") return true;
-  if (kind !== "nav" && kind !== "internal_link") return false;
+  if (kind !== "internal_link") return false;
   return (
     target.type === "chapter" ||
     (destination?.titleMetadata?.display === "existing_heading" &&
@@ -294,7 +325,7 @@ function referencePreview(
     const matches = legacy.filter((old) => old.id === definitionId || old.id === ref.id);
     if (matches.length === 1 && hasPreview(matches[0])) {
       definition = { ...definition, id: definitionId, body: matches[0]!.body };
-    } else if (target?.type === "text" && destination) {
+    } else if (ref.channel === "navigation" && target?.type === "text" && destination) {
       const line = paragraphMap(destination.paragraphs).get(target.paragraphIndex);
       const { startUtf16: start, exact } = target;
       const end = target.endUtf16 ?? start + (exact?.length ?? 0);
@@ -310,9 +341,13 @@ function referencePreview(
       }
     }
   }
-  const note: InlineFootnote =
+  const note: CanvasNote =
     ref.channel === "annotation"
-      ? annotationNote(ref, definition)
+      ? {
+          ...annotationNote(ref, definition),
+          ...(ref.presentation && { presentation: ref.presentation }),
+          ...(ref.trustedMarker && { trustedMarker: ref.trustedMarker }),
+        }
       : {
           ...definition,
           id: ref.id,
@@ -361,102 +396,150 @@ function inScope(chapter: ReaderChapter, para: ReaderParagraph, stamp: SourceSta
   );
 }
 
-// A definition owns one row, even when several distinct passages cite it.
-// Older imports may supply only the forward links, in source order.
-function chapterEndnotes(chapter: ReaderChapter): EndnoteEntry[] {
-  const bodies = chapter.annotationBodies ?? {};
-  const links = new Map<string, ReaderAnnotationBacklink[]>();
-  const locations = new Map<string, ReaderDefinitionLocation | null>();
-  for (const para of chapter.paragraphs) {
-    for (const ref of para.inlineRefs ?? []) {
-      if (
-        ref.channel !== "annotation" ||
-        !inScope(chapter, para, ref) ||
-        !inScope(chapter, para, ref.anchor as SourceStamp)
-      )
-        continue;
-      const id = ref.definitionId;
-      if (
-        !Object.hasOwn(bodies, id) ||
-        bodies[id]?.id !== id ||
-        (ref.kind !== "endnote" &&
-          bodies[id]?.kind !== "endnote" &&
-          bodies[id]?.kind !== "footnote")
-      )
-        continue;
-      if (ref.definitionLocation) {
-        const prior = locations.has(id) ? locations.get(id) : bodies[id]?.definitionLocation;
-        locations.set(
-          id,
-          prior === undefined || (prior && sameLocation(prior, ref.definitionLocation))
-            ? ref.definitionLocation
-            : null,
-        );
-      }
-      const list = links.get(id) ?? [];
-      links.set(id, list);
-      if (ref.hasHeimu || para.hasHeimu) continue;
-      list.push({
-        refId: ref.id,
-        anchor: ref.anchor,
-        paragraphIndex: para.index,
-        chapterKey: chapter.key,
-        chapterIndex: chapter.index,
-        ...(chapter.semanticGeneration !== undefined && {
-          semanticGeneration: chapter.semanticGeneration,
-        }),
-      });
-    }
-  }
-  const entries: EndnoteEntry[] = [];
-  for (const [id, body] of Object.entries(bodies)) {
-    const location = locations.has(id) ? locations.get(id) : body.definitionLocation;
-    const ownedFootnote =
-      body.kind === "footnote" &&
-      location?.chapterKey === chapter.key &&
-      location.chapterIndex === chapter.index;
+// Block artwork lives outside the text span. Give its existing button the
+// reference instead of adding a second, invisible-to-selection arrow at zero.
+function figureNavigation(chapter: ReaderChapter, para: ReaderParagraph, style?: object) {
+  const links = new Map<number, ReaderNavigationRef>();
+  if (!para.inlineRefs?.length || !blockImage(para, style)) return links;
+  const primary = para as ReaderParagraph & {
+    imageOccurrence?: number;
+    imageMetadata?: { occurrence?: number };
+  };
+  const first = primary.imageOccurrence ?? primary.imageMetadata?.occurrence;
+  const others = para.additionalBlockImages ?? [];
+  const singleCover = !para.text.trim() && !others.length && !para.inlineImages?.length;
+  for (const ref of para.inlineRefs) {
     if (
-      !id.trim() ||
-      body.id !== id ||
-      (body.kind === "footnote" ? !ownedFootnote : body.kind !== "endnote" && !links.has(id)) ||
-      (body.semanticGeneration !== undefined &&
-        body.semanticGeneration !== (chapter.semanticGeneration ?? 0))
+      !isChapterLink(ref) ||
+      !ref.id.trim() ||
+      !inScope(chapter, para, ref) ||
+      !inScope(chapter, para, ref.anchor as SourceStamp) ||
+      ref.anchor.type === "text"
     )
       continue;
-    const backlinks = [...(body.backlinks ?? [])];
-    for (const link of links.get(id) ?? []) {
-      if (
-        !backlinks.some(
-          (item) =>
-            item.chapterKey === link.chapterKey &&
-            item.chapterIndex === link.chapterIndex &&
-            item.refId === link.refId,
-        )
-      )
-        backlinks.push(link);
+    const { occurrence, offsetUtf16 } = ref.anchor;
+    if (offsetUtf16 !== undefined && !isGraphemeBoundary(para.text, offsetUtf16)) continue;
+    if (occurrence !== undefined && (!Number.isSafeInteger(occurrence) || occurrence < 0)) continue;
+    // -1 is the render key of the primary block, not a source occurrence.
+    if (occurrence !== undefined && others.some((item) => item.occurrence === occurrence)) {
+      if (!links.has(occurrence)) links.set(occurrence, ref);
+    } else if (
+      !links.has(-1) &&
+      ((first !== undefined && first === occurrence) ||
+        (singleCover && (first === undefined || occurrence === undefined)))
+    ) {
+      links.set(-1, ref);
     }
-    const anchor = backlinks[0]?.anchor;
-    if (ownedFootnote && !backlinks.length) continue;
-    entries.push({
-      ...body,
-      chapterKey: chapter.key,
-      backlinks,
-      definitionLocation: location ?? undefined,
-      ...(anchor?.type === "image" && { label: "[" + (entries.length + 1) + "]" }),
-    });
   }
-  return entries;
+  return links;
 }
 
-function sameLocation(a: ReaderDefinitionLocation, b: ReaderDefinitionLocation) {
-  return (
-    a.chapterKey === b.chapterKey &&
-    a.chapterIndex === b.chapterIndex &&
-    a.startParagraphIndex === b.startParagraphIndex &&
-    a.endParagraphIndex === b.endParagraphIndex &&
-    a.startUtf16 === b.startUtf16 &&
-    a.endUtf16 === b.endUtf16
-  );
+type EndnoteScope = ChapterEndnoteOptions & {
+  missingSections?: readonly string[];
+  // An exclusive boundary inside the current file. Keep paragraph nodes intact.
+  beforeParagraph?: number;
+};
+
+type EndnoteSection = { scope: EndnoteScope; notes: readonly EndnoteEntry[] };
+
+function endnoteScopes(
+  chapter: ReaderChapter,
+  chapters: readonly ReaderChapter[],
+  catalog: ReaderCatalog | undefined,
+): EndnoteScope[] {
+  if (chapter.deferred || chapter.windowInvalidated?.aborted) return [];
+  if (!catalog?.nodes.length) return [{}];
+  // Directory revisions are independent of the semantic generation. The
+  // collector checks membership and generation against the live chapter.
+
+  const tree = buildTocTree(catalog);
+  const nodes = flattenVisibleToc(tree, new Set(catalog.nodes.map((node) => node.id)))
+    .filter(
+      (node) =>
+        node.target &&
+        (node.countAsChapter || node.kind === "chapter") &&
+        node.titleSource !== "continuation" &&
+        node.role !== "continuation",
+    )
+    .sort((a, b) => a.order - b.order);
+  if (!nodes.length) return [{}];
+
+  const scopes: EndnoteScope[] = [];
+  for (const [i, node] of nodes.entries()) {
+    const start = node.target!;
+    if (start.chapterIndex > chapter.index) continue;
+    const end = node.endTarget ?? nodes[i + 1]?.target;
+    if (end && end.chapterIndex < chapter.index) continue;
+    // The last chapter may end in a child file and have no following sibling.
+    // Stop at nested chapter boundaries, irrespective of the drawer's fold state.
+    const pending = [...node.children];
+    const sections = [];
+    let lastChild = start.chapterIndex;
+    while (pending.length) {
+      const child = pending.pop()!;
+      if (
+        child.kind !== "section" &&
+        child.kind !== "subsection" &&
+        child.titleSource !== "continuation" &&
+        child.role !== "continuation"
+      )
+        continue;
+      sections.push(child);
+      lastChild = Math.max(lastChild, child.target?.chapterIndex ?? lastChild);
+      // A section can span files without a separate continuation row.
+      const stop = child.endTarget;
+      if (!end && stop) {
+        const exclusive = !stop.paragraphIndex && !stop.startUtf16;
+        lastChild = Math.max(lastChild, stop.chapterIndex - (exclusive ? 1 : 0));
+      }
+      pending.push(...child.children);
+    }
+    // A boundary at the start of a new file belongs to the preceding file.
+    const atFileStart = end && !end.paragraphIndex && !end.startUtf16;
+    const last = end ? end.chapterIndex - (atFileStart ? 1 : 0) : lastChild;
+    if (last !== chapter.index || (end && !atFileStart && end.chapterKey !== chapter.key)) continue;
+    if (start.chapterIndex === chapter.index && start.chapterKey !== chapter.key) continue;
+
+    // Only pass live windows. The lightweight index can provide owned
+    // notes from evicted files without changing the reader's current window.
+    const files = chapters.filter(
+      (file) =>
+        file.index >= start.chapterIndex &&
+        file.index < chapter.index &&
+        !file.deferred &&
+        !file.windowInvalidated?.aborted &&
+        file.semanticGeneration === chapter.semanticGeneration &&
+        (file.index !== start.chapterIndex || file.key === start.chapterKey),
+    );
+    const boundary = end && !atFileStart ? end : undefined;
+    const windows = [...files, chapter].map((file) => ({
+      logicalNodeId: node.id,
+      chapter: file,
+      ...(file.key === start.chapterKey &&
+        start.paragraphIndex !== undefined && {
+          startParagraphIndex: start.paragraphIndex,
+          startUtf16: start.startUtf16 ?? 0,
+        }),
+      ...(file === chapter &&
+        boundary?.paragraphIndex !== undefined && {
+          endParagraphIndex: boundary.paragraphIndex,
+          endUtf16: boundary.startUtf16 ?? 0,
+        }),
+    }));
+    const liveKeys = new Set(windows.map((part) => part.chapter.key));
+    scopes.push({
+      logicalNodeId: node.id,
+      sectionIds: new Set(sections.map((section) => section.id)),
+      missingSections: sections
+        .filter((section) => section.target && !liveKeys.has(section.target.chapterKey))
+        .map((section) => section.id),
+      windows,
+      ...(boundary?.paragraphIndex !== undefined && {
+        beforeParagraph: boundary.paragraphIndex + (boundary.startUtf16 ? 1 : 0),
+      }),
+    });
+  }
+  return scopes;
 }
 
 function needsEndnoteBody(note: ReaderAnnotationBody) {
@@ -466,199 +549,125 @@ function needsEndnoteBody(note: ReaderAnnotationBody) {
 
 function useEndnotes(
   chapter: ReaderChapter,
+  chapters: readonly ReaderChapter[],
+  catalog: ReaderCatalog | undefined,
   bookId: string,
   load: AnnotationCallbacks["onLoadAnnotationBody"],
+  loadIndex: AnnotationCallbacks["onLoadChapterEndnotes"],
 ) {
-  const notes = useMemo(() => chapterEndnotes(chapter), [chapter]);
+  const sections = useMemo(
+    () =>
+      endnoteScopes(chapter, chapters, catalog).map((scope) => ({
+        scope,
+        notes: collectChapterEndnotes(chapter, scope),
+      })),
+    [chapter, chapters, catalog],
+  );
   const [loaded, setLoaded] = useState<{
     bookId: string;
-    source: readonly EndnoteEntry[];
-    entries: readonly EndnoteEntry[];
+    source: typeof sections;
+    sections: readonly EndnoteSection[];
   }>();
   useEffect(() => {
     const windowSignal = chapter.windowInvalidated;
-    if (
-      chapter.deferred ||
-      windowSignal?.aborted ||
-      (!load && (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)))
-    )
-      return;
-    const pending = notes.filter((note) => !note.candidates?.length && needsEndnoteBody(note));
-    if (!pending.length) return;
+    const canRead = load || (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window);
+    if (!sections.length || windowSignal?.aborted || (!loadIndex && !canRead)) return;
     const controller = new AbortController();
     const abort = () => controller.abort();
     windowSignal?.addEventListener("abort", abort, { once: true });
     const { signal } = controller;
-    const semanticGeneration = chapter.semanticGeneration ?? 0;
-    // Read definitions only, one at a time. Never replace the active chapter window.
+    const generation = chapter.semanticGeneration;
+
     async function readBodies() {
-      const complete = new Map<string, ReaderAnnotationBody>();
-      for (const note of pending) {
+      const result: EndnoteSection[] = [];
+      let changed = false;
+      for (const { scope, notes } of sections) {
         if (signal.aborted) return;
-        const request = { definitionId: note.id, semanticGeneration };
-        try {
-          const body = await (load
-            ? load(request, signal)
-            : loadNoteContent({ ...request, bookId }, signal));
-          if (
-            body?.id !== note.id ||
-            needsEndnoteBody(body) ||
-            (body.semanticGeneration !== undefined &&
-              body.semanticGeneration !== semanticGeneration) ||
-            (body.definitionLocation &&
-              note.definitionLocation &&
-              !sameLocation(body.definitionLocation, note.definitionLocation))
-          )
-            continue;
-          complete.set(note.id, body);
-        } catch {
-          // Keep the printed source and the row's recovery action on a failed read.
+        let entries = notes;
+        const physical = catalog?.generation === 0 && scope.logicalNodeId?.startsWith("physical:");
+        if (loadIndex && !physical) {
+          const owners = scope.logicalNodeId
+            ? [scope.logicalNodeId, ...(scope.missingSections ?? [])].map((logicalNodeId) => ({
+                logicalNodeId,
+              }))
+            : [{ chapterKey: chapter.key }];
+          try {
+            const endnotes: ReaderAnnotationBody[] = [];
+            for (const owner of owners) {
+              const batch = await loadIndex(
+                { ...owner, ...(generation !== undefined && { semanticGeneration: generation }) },
+                signal,
+              );
+              if (signal.aborted) return;
+              if (batch) endnotes.push(...batch);
+            }
+            if (endnotes.length) {
+              entries = collectChapterEndnotes(chapter, { ...scope, endnotes });
+              changed = true;
+            }
+          } catch {
+            // Keep locally confirmed notes if the lightweight index is unavailable.
+          }
         }
+        const complete: EndnoteEntry[] = [];
+        for (const note of entries) {
+          if (signal.aborted) return;
+          complete.push(note);
+          if (!canRead || !needsEndnoteBody(note)) continue;
+          const request = { definitionId: note.id, semanticGeneration: generation ?? 0 };
+          try {
+            const body = await (load
+              ? load(request, signal)
+              : loadNoteContent({ ...request, bookId }, signal));
+            if (
+              !body ||
+              body.id !== note.id ||
+              body.candidates?.length ||
+              body.missingReason ||
+              (body.resolution !== undefined && body.resolution !== "confirmed") ||
+              (body.semanticGeneration !== undefined && body.semanticGeneration !== generation) ||
+              (body.ownerNodeId !== undefined &&
+                body.ownerNodeId !== (note.ownerNodeId ?? scope.logicalNodeId)) ||
+              (body.ownerChapterKey !== undefined &&
+                body.ownerChapterKey !== (note.ownerChapterKey ?? chapter.key)) ||
+              (body.definitionLocation &&
+                note.definitionLocation &&
+                !sameNoteRange(body.definitionLocation, note.definitionLocation)) ||
+              needsEndnoteBody(body)
+            )
+              continue;
+            // Fill only a previously accepted row. A preview read cannot assign
+            // ownership, invent a label, or confer new hiding permissions.
+            complete[complete.length - 1] = {
+              ...note,
+              ...body,
+              chapterKey: note.chapterKey,
+              kind: note.kind,
+              backlinks: note.backlinks,
+              hasHeimu: note.hasHeimu || body.hasHeimu,
+              truncated: body.truncated,
+              completeness: body.completeness,
+              definitionRanges: note.definitionRanges ?? [],
+              definitionRangeVerified: note.definitionRangeVerified === true,
+              semanticVersion: note.semanticVersion,
+              semanticGeneration: note.semanticGeneration,
+            };
+            changed = true;
+          } catch {
+            // Preserve the printed source and the row's recovery action.
+          }
+        }
+        result.push({ scope, notes: complete });
       }
-      if (!complete.size || signal.aborted) return;
-      const annotationBodies = { ...chapter.annotationBodies };
-      for (const [id, body] of complete) {
-        const prior = annotationBodies[id]!;
-        annotationBodies[id] = {
-          ...body,
-          kind: prior.kind ?? body.kind,
-          definitionLocation: prior.definitionLocation ?? body.definitionLocation,
-          backlinks: body.backlinks?.length ? body.backlinks : prior.backlinks,
-          source: body.source ?? prior.source,
-          hasHeimu: prior.hasHeimu || body.hasHeimu,
-        };
-      }
-      // Reconcile the full definitions with the same source refs and conflicts.
-      const entries = chapterEndnotes({ ...chapter, annotationBodies });
-      setLoaded({ source: notes, bookId, entries });
+      if (changed && !signal.aborted) setLoaded({ source: sections, bookId, sections: result });
     }
     void readBodies();
     return () => {
       windowSignal?.removeEventListener("abort", abort);
       abort();
     };
-  }, [chapter, notes, bookId, load]);
-  return loaded?.source === notes && loaded.bookId === bookId ? loaded.entries : notes;
-}
-
-// Validate the entire half-open span before hiding any of it. Paragraph indices
-// are source coordinates, not array offsets. Never infer a boundary from prose.
-function printedDefinitions(chapter: ReaderChapter, notes: readonly EndnoteEntry[]) {
-  const ranges = new Map<number, TextRange[]>();
-  if (!notes.length || chapter.deferred || chapter.windowInvalidated?.aborted) return ranges;
-  const positions = new Map<number, number>();
-  chapter.paragraphs.forEach(({ index }, i) => positions.set(index, positions.has(index) ? -1 : i));
-  for (const note of notes) {
-    const loc = note.definitionLocation;
-    if (
-      !loc ||
-      loc.chapterKey !== chapter.key ||
-      loc.chapterIndex !== chapter.index ||
-      note.candidates?.length ||
-      needsEndnoteBody(note)
-    )
-      continue;
-    const { startParagraphIndex: first, startUtf16 } = loc;
-    let { endParagraphIndex: last, endUtf16 } = loc;
-    const from = positions.get(first);
-    const original = getNoteContent(note, undefined, true).text;
-    // Native imports can store just the start. Only consume complete paragraphs
-    // from that exact point, and only after verifying all the text below.
-    if (first === last && startUtf16 === endUtf16) {
-      if (from === undefined || from < 0 || note.completeness === "partial") continue;
-      const count = original.split(/\n{2,}/u).length;
-      last = first + count - 1;
-      endUtf16 = chapter.paragraphs[from + count - 1]?.text.length ?? 0;
-    }
-    const to = positions.get(last);
-    if (
-      from === undefined ||
-      to === undefined ||
-      from < 0 ||
-      to < from ||
-      first < 0 ||
-      last - first !== to - from ||
-      ![first, last, startUtf16, endUtf16].every(Number.isSafeInteger) ||
-      !isGraphemeBoundary(chapter.paragraphs[from]!.text, startUtf16) ||
-      !isGraphemeBoundary(chapter.paragraphs[to]!.text, endUtf16) ||
-      (first === last && startUtf16 >= endUtf16)
-    )
-      continue;
-    const span = chapter.paragraphs.slice(from, to + 1);
-    if (
-      span.some(
-        (para, i) =>
-          para.index !== first + i ||
-          positions.get(para.index) !== from + i ||
-          para.hasHeimu ||
-          para.imageUrl ||
-          para.inlineImages?.length,
-      )
-    )
-      continue;
-    if (
-      note.backlinks?.some((link) => {
-        if (
-          link.chapterKey !== chapter.key ||
-          link.chapterIndex !== chapter.index ||
-          link.paragraphIndex < first ||
-          link.paragraphIndex > last
-        )
-          return false;
-        const { anchor, paragraphIndex } = link;
-        return (
-          anchor.type !== "text" ||
-          ((paragraphIndex !== first || anchor.endUtf16 > startUtf16) &&
-            (paragraphIndex !== last || anchor.startUtf16 < endUtf16))
-        );
-      })
-    )
-      continue;
-    // Extracted notes keep their pre-sanitization positions. Only omit a
-    // printed copy if the surviving text at that exact span still matches.
-    const printed = span
-      .map((para) =>
-        para.text.slice(
-          para.index === first ? startUtf16 : 0,
-          para.index === last ? endUtf16 : undefined,
-        ),
-      )
-      .join("\n");
-    const normalized = original.replace(/\n{2,}/gu, "\n");
-    const label = printedLabel(note.backlinks?.[0]?.anchor).trim();
-    const prefix = span[0]!.text.slice(0, startUtf16).trim();
-    // Some editions include the number in the span, others put it just
-    // before the start. Only absorb an isolated matching number, never prose.
-    const numbered = /^(?:\[\d+\]|【\d+】|\(\d+\)|（\d+）|[①-⑳])$/u.test(label);
-    const withoutNumber =
-      numbered && !startUtf16 && printed.startsWith(label)
-        ? printed.slice(label.length).trimStart()
-        : printed;
-    if (printed !== original && printed !== normalized && withoutNumber !== normalized) continue;
-    const includeNumber =
-      numbered &&
-      prefix === label &&
-      !span[0]!.inlineRefs?.some((ref) => ref.channel !== "navigation");
-    for (const para of span) {
-      const start = para.index === first && !includeNumber ? startUtf16 : 0;
-      const end = para.index === last ? endUtf16 : para.text.length;
-      if (start >= end) continue;
-      const cuts = ranges.get(para.index) ?? [];
-      cuts.push({ start, end });
-      ranges.set(para.index, cuts);
-    }
-  }
-  for (const [index, cuts] of ranges) {
-    const merged: TextRange[] = [];
-    for (const cut of cuts.sort((a, b) => a.start - b.start)) {
-      const last = merged.at(-1);
-      if (last && last.end >= cut.start)
-        merged[merged.length - 1] = { start: last.start, end: Math.max(last.end, cut.end) };
-      else merged.push(cut);
-    }
-    ranges.set(index, merged);
-  }
-  return ranges;
+  }, [chapter, sections, bookId, load, loadIndex, catalog]);
+  return loaded?.source === sections && loaded.bookId === bookId ? loaded.sections : sections;
 }
 
 function omitPrintedRanges(parts: InlinePart[], cuts: readonly TextRange[]) {
@@ -684,6 +693,7 @@ function projectInline(
   chapters: readonly ReaderChapter[],
   para: ReaderParagraph,
   indexRow: boolean,
+  figureLinks: ReadonlyMap<number, ReaderNavigationRef>,
   blockStyle?: object,
 ): InlinePart[] {
   if (
@@ -698,12 +708,15 @@ function projectInline(
   const points: InlinePart[] = [];
   const occurrences = new Map<number, InlinePart | null>();
   const markers = new Map<number, InlinePart | null>();
-  for (const image of paragraphImages(para, blockStyle)) {
+  const images = paragraphImages(para, blockStyle);
+  let cover: InlinePart | undefined;
+  for (const image of images) {
     const at = image.offsetUtf16;
     if (!isGraphemeBoundary(para.text, at)) continue;
     const point: InlinePart = { start: at, end: at, image, notes: [] };
     points.push(point);
     if (!inScope(chapter, para, image)) continue;
+    if (images.length === 1 && !para.text.trim()) cover = point;
     if (artworkKind(image) === "note-icon") markers.set(at, markers.has(at) ? null : point);
     const id = image.occurrence;
     if (Number.isSafeInteger(id) && id >= 0)
@@ -730,6 +743,19 @@ function projectInline(
   }
 
   function addReference(part: InlinePart, ref: ReaderInlineReference) {
+    if (isChapterLink(ref)) {
+      if (part.navigation) {
+        points.push({ start: part.end, end: part.end, notes: [], navigation: ref });
+      } else {
+        // Keep a coincident annotation accessible without turning the link into a note.
+        if (part.notes.length) {
+          points.push({ start: part.end, end: part.end, notes: part.notes });
+          part.notes = [];
+        }
+        part.navigation = ref;
+      }
+      return;
+    }
     const definitionId = ref.channel === "annotation" ? ref.definitionId : ref.id;
     const entry = bodies && Object.hasOwn(bodies, definitionId) ? bodies[definitionId] : undefined;
     const body = entry?.id === definitionId ? entry : undefined;
@@ -740,11 +766,7 @@ function projectInline(
         target.type !== "auxiliary" && target.chapterKey === chapter.key ? [chapter] : chapters,
         target,
       );
-    if (
-      ref.channel === "navigation" &&
-      isChapterLink(ref, loaded) &&
-      (!indexRow || ref.kind === "toc" || ref.kind === "nav")
-    ) {
+    if (ref.channel === "navigation" && !indexRow && isLegacyJump(ref, loaded)) {
       if (part.notes.length || part.navigation)
         points.push({ start: part.end, end: part.end, notes: [], navigation: ref });
       else part.navigation = ref;
@@ -756,6 +778,10 @@ function projectInline(
       if (indexRow && ref.channel === "navigation") note = { ...note, kind: "index" };
       previews.set(ref, note);
     }
+    if (part.navigation && isChapterLink(part.navigation)) {
+      addNote(markerAt(part.end), note);
+      return;
+    }
     if (part.navigation) {
       points.push({ start: part.end, end: part.end, notes: [], navigation: part.navigation });
       delete part.navigation;
@@ -765,9 +791,11 @@ function projectInline(
 
   // Text consumes a range. Points and image occurrences consume no code units,
   // including offset zero in a paragraph that has no text at all.
-  let bound = false;
+  const blockRefs = new Set(figureLinks.values());
+  let bound = blockRefs.size > 0;
   const textRefs: ReaderInlineReference[] = [];
   for (const ref of refs) {
+    if (isChapterLink(ref) && blockRefs.has(ref)) continue;
     const { anchor } = ref;
     if (anchor.type === "text") {
       textRefs.push(ref);
@@ -785,8 +813,22 @@ function projectInline(
         (slot && slot.start !== at))
     )
       continue;
-    const match = occurrence === undefined ? markers.get(at) : slot;
-    const part = match?.image && artworkKind(match.image) === "note-icon" ? match : markerAt(at);
+    const chapterLink = isChapterLink(ref);
+    const match =
+      occurrence !== undefined
+        ? slot
+        : chapterLink && cover?.start === at
+          ? cover
+          : markers.get(at);
+    if (chapterLink && !match) {
+      points.push({ start: at, end: at, notes: [], navigation: ref });
+      bound = true;
+      continue;
+    }
+    const part =
+      match?.image && (chapterLink || artworkKind(match.image) === "note-icon")
+        ? match
+        : markerAt(at);
     addReference(part, ref);
     bound = true;
   }
@@ -1126,7 +1168,7 @@ const inlineCanvasStyles = `
 .reader-canvas .reader-inline-recovery::before {
   content: attr(data-label);
 }
-.reader-canvas :is(.inline-note-anchor, .reader-internal-link)[data-ps-skip] {
+.reader-canvas :is(.inline-note-anchor, .reader-internal-link)[data-ps-skip]:not([data-note-marker], [data-image-link]) {
   display: inline-block;
   margin-inline: 0.08em;
   vertical-align: super;
@@ -1355,12 +1397,23 @@ const Paragraph = memo(function Paragraph({
         ref.kind === "index_reference" ||
         (ref.channel === "annotation" && ref.originalKind === "index_reference"),
     );
+  const figureLinks = useMemo(
+    () => figureNavigation(chapter, para, blockStyle),
+    [chapter, para, blockStyle],
+  );
   const parts = useMemo(() => {
     if (hidden) return [];
-    const projected = projectInline(chapter, scope.chapters, para, indexRow, blockStyle);
+    const projected = projectInline(
+      chapter,
+      scope.chapters,
+      para,
+      indexRow,
+      figureLinks,
+      blockStyle,
+    );
     const visible = omitted ? omitPrintedRanges(projected, omitted) : projected;
     return indexControls(visible, chapter, para, entries, indexRow);
-  }, [hidden, chapter, scope.chapters, para, blockStyle, omitted, indexRow, entries]);
+  }, [hidden, chapter, scope.chapters, para, blockStyle, figureLinks, omitted, indexRow, entries]);
   const noIndent =
     hasExplicitLineBreaks(para) ||
     Boolean(role && role !== "body") ||
@@ -1418,27 +1471,35 @@ const Paragraph = memo(function Paragraph({
         }
         const zeroWidth = start === end;
         const primary = notes[0];
-        const marker = primary && !primary.label.includes("※") && isNoteMarker(primary);
+        const marker =
+          primary &&
+          !isIndexNote(primary) &&
+          (zeroWidth ||
+            (primary.presentation !== "term" &&
+              primary.presentation !== "phrase" &&
+              primary.label === para.text.slice(start, end) &&
+              isNoteMarker(primary)));
         const label =
           primary?.label || printedLabel(navigation?.anchor) || (navigation ? "→" : "注");
         const textCue = marker ? undefined : cue;
-        const content = image ? (
-          <InlineArtwork image={image} smart={smartGlyph} blockStyle={blockStyle} />
-        ) : zeroWidth ? (
-          <span
-            className="reader-ref-marker"
-            data-label={label.length <= 4 ? label : navigation ? "→" : "注"}
-            aria-hidden="true"
-          />
-        ) : !rich && !textCue && !publisher && slices.length === 1 ? (
-          renderSliceText(start, end, para.text.slice(start, end))
-        ) : (
-          renderInlineText(
-            para.text,
-            inlineGroups(start, end, rich, textCue, slices, publisher),
-            renderSliceText,
-          )
-        );
+        const content =
+          marker && zeroWidth ? null : image ? (
+            <InlineArtwork image={image} smart={smartGlyph} blockStyle={blockStyle} />
+          ) : zeroWidth ? (
+            <span
+              className="reader-ref-marker"
+              data-label={label.length <= 4 ? label : navigation ? "→" : "注"}
+              aria-hidden="true"
+            />
+          ) : !rich && !textCue && !publisher && slices.length === 1 ? (
+            renderSliceText(start, end, para.text.slice(start, end))
+          ) : (
+            renderInlineText(
+              para.text,
+              inlineGroups(start, end, rich, textCue, slices, publisher),
+              renderSliceText,
+            )
+          );
         const key = `${start}-${end}-${index}`;
         if (primary) {
           let entry = anchored.get(primary.id);
@@ -1457,7 +1518,7 @@ const Paragraph = memo(function Paragraph({
               }
               data-inline-ref-id={isIndexNote(primary) ? "index-label:" + primary.id : primary.id}
               data-ps-skip={zeroWidth ? "true" : undefined}
-              data-note-marker={zeroWidth || marker || undefined}
+              data-note-marker={marker || undefined}
               data-reader-interactive="true"
               onPointerDown={(event) => event.stopPropagation()}
               onPointerUp={(event) => event.stopPropagation()}
@@ -1483,7 +1544,19 @@ const Paragraph = memo(function Paragraph({
                 );
               }}
             >
-              {content}
+              {marker ? (
+                <>
+                  {/* The source counts in mark-ranges. Only the generated glyph is skipped. */}
+                  {!zeroWidth && <span hidden>{content}</span>}
+                  <NoteMarker
+                    variant="inline"
+                    marker={primary.hasHeimu ? undefined : primary.label}
+                    trustedMarker={primary.hasHeimu ? undefined : primary.trustedMarker}
+                  />
+                </>
+              ) : (
+                content
+              )}
             </label>
           );
         }
@@ -1495,7 +1568,8 @@ const Paragraph = memo(function Paragraph({
               className="reader-internal-link"
               data-inline-ref-id={navigation.id}
               data-kind={navigation.kind}
-              aria-label={zeroWidth ? label : undefined}
+              aria-label={zeroWidth ? image?.alt || "前往章节" : undefined}
+              data-image-link={image ? "true" : undefined}
               data-ps-skip={zeroWidth ? "true" : undefined}
               data-reader-interactive="true"
               onPointerDown={(event) => event.stopPropagation()}
@@ -1547,29 +1621,40 @@ const Paragraph = memo(function Paragraph({
       data-caption={role === "caption" || para.isCaption || rich?.caption || undefined}
       data-epigraph={role === "epigraph" || undefined}
     >
-      {figures.map((figure) => (
-        <button
-          key={figure.occurrence}
-          type="button"
-          className="reader-figure"
-          data-reader-image="illustration"
-          aria-label={figure.alt || "查看插图"}
-          onClick={(event) => {
-            // Pointer taps, swipes and pinch belong to ReaderNavigation.
-            if (event.detail !== 0) return;
-            event.currentTarget.focus({ preventScroll: true });
-            onImage(figure.url, figure.alt ?? "");
-          }}
-        >
-          <img
-            draggable={false}
-            src={figure.url}
-            alt={figure.alt ?? ""}
-            width={figure.width ?? undefined}
-            height={figure.height ?? undefined}
-          />
-        </button>
-      ))}
+      {figures.map((figure) => {
+        const link = figureLinks.get(figure.occurrence);
+        return (
+          <button
+            key={figure.occurrence}
+            type="button"
+            className={link ? "reader-figure reader-internal-link" : "reader-figure"}
+            data-inline-ref-id={link?.id}
+            data-kind={link?.kind}
+            data-reader-interactive={link ? "true" : undefined}
+            data-reader-image={link ? undefined : "illustration"}
+            aria-label={figure.alt || (link ? "前往章节" : "查看插图")}
+            onClick={(event) => {
+              if (link) {
+                event.stopPropagation();
+                onNavigateInternal?.(link.target, link.kind);
+                return;
+              }
+              // Pointer taps, swipes and pinch belong to ReaderNavigation.
+              if (event.detail !== 0) return;
+              event.currentTarget.focus({ preventScroll: true });
+              onImage(figure.url, figure.alt ?? "");
+            }}
+          >
+            <img
+              draggable={false}
+              src={figure.url}
+              alt={figure.alt ?? ""}
+              width={figure.width ?? undefined}
+              height={figure.height ?? undefined}
+            />
+          </button>
+        );
+      })}
       <Line
         style={line}
         className={
@@ -1747,6 +1832,7 @@ function RunningHeader({
   layout,
   ordinal,
   chapter,
+  headerTitle,
   reader,
   hudVisible,
   placed,
@@ -1769,7 +1855,7 @@ function RunningHeader({
   Pick<
     ReturnType<typeof useReaderLayout>,
     "frame" | "paged" | "vertical" | "layout" | "atChapterEnd" | "placed"
-  > & { showFinis: boolean }) {
+  > & { showFinis: boolean; headerTitle: string }) {
   const [scrolled, setScrolled] = useState(0);
   // The frame is a later sibling, so attach after its ref and initial scroll
   // position are committed, including when the layout never changes again.
@@ -1890,7 +1976,7 @@ function RunningHeader({
               {warning.text}
             </span>
           ) : (
-            <span className="truncate">{chapter.title}</span>
+            <span className="truncate">{headerTitle}</span>
           )}
         </div>
       )}
@@ -2133,6 +2219,7 @@ function ReadyReaderCanvas({
   onOpenFootnote,
   onReparse = reader.onReparse,
   onLoadAnnotationBody = reader.onLoadAnnotationBody,
+  onLoadChapterEndnotes = reader.onLoadChapterEndnotes,
   onJumpEndnote,
   endnoteReturnPoint,
   translationMode,
@@ -2149,8 +2236,39 @@ function ReadyReaderCanvas({
     [book.id, chapters, reader.getPreviewWindow],
   );
   const chapter = useMemo(() => withDisplayParagraphs(sourceChapter), [sourceChapter]);
-  const endnotes = useEndnotes(chapter, book.id, onLoadAnnotationBody);
-  const printed = useMemo(() => printedDefinitions(chapter, endnotes), [chapter, endnotes]);
+  const sections = useEndnotes(
+    chapter,
+    chapters,
+    reader.logicalToc,
+    book.id,
+    onLoadAnnotationBody,
+    onLoadChapterEndnotes,
+  );
+  const endnoteSections = useMemo(
+    () =>
+      sections.flatMap(({ scope, notes }) => {
+        const confirmed = confirmedEndnotes({
+          chapter,
+          notes,
+          logicalNodeId: scope.logicalNodeId,
+          sectionIds: scope.sectionIds,
+          windows: scope.windows,
+        });
+        return confirmed.length ? [{ scope, notes: confirmed }] : [];
+      }),
+    [chapter, sections],
+  );
+  const endnotes = useMemo(() => endnoteSections.flatMap(({ notes }) => notes), [endnoteSections]);
+  // Only the verified source ranges can remove print. A point, a legacy
+  // location or even a complete preview is never evidence of a boundary.
+  const printed = useMemo(
+    () =>
+      chapterDefinitionRanges(
+        chapter,
+        endnotes.filter((note) => !needsEndnoteBody(note)),
+      ),
+    [chapter, endnotes],
+  );
   const [reparsing, setReparsing] = useState(false);
   const reparse = useCallback(async () => {
     if (reparsing || chapter.windowInvalidated?.aborted) return;
@@ -2167,7 +2285,22 @@ function ReadyReaderCanvas({
   const readable = useMemo(() => hasReadableContent(chapter), [chapter]);
   const next = chapters[ordinal + 1];
   const isLastChapter = !next;
-  const nextTitle = next?.title?.trim();
+  const context = useMemo(
+    () => readerTitleContextAt(reader.logicalToc, chapter),
+    [chapter, reader.logicalToc],
+  );
+  const headerTitle = resolveReaderTitle({ chapter, ...context, surface: "header" });
+  const nextTitle = useMemo(
+    () =>
+      next
+        ? resolveReaderTitle({
+            chapter: next,
+            ...readerTitleContextAt(reader.logicalToc, next),
+            surface: "navigation",
+          })
+        : undefined,
+    [next, reader.logicalToc],
+  );
   const mode = publisherMode(prefs);
   const rich = useMemo(() => richChapter(chapter), [chapter]);
   const resolved = useMemo(
@@ -2330,18 +2463,26 @@ function ReadyReaderCanvas({
     return map;
   }, [marks]);
   const titleDecision = useMemo(
-    () => resolveChapterTitleDisplay(chapter, book.title, rich),
-    [chapter, book.title, rich],
+    () => resolveChapterTitleDisplay(chapter, book.title, rich, context),
+    [chapter, book.title, rich, context],
   );
   const smartGlyph = display.smartGlyph.enabled;
   const activeTranslationMode = translationMode ?? "off";
   // A progress update should not rebuild every paragraph in a long chapter.
-  const paragraphs = useMemo(
+  const bodyParagraphs = useMemo(
     () =>
       chapter.paragraphs.map((para) => {
         const omitted = printed.get(para.index);
         // Keep one array slot per source paragraph for publisher group and page slices.
-        if (omitted?.some(({ start, end }) => start === 0 && end === para.text.length)) return null;
+        // A point at the exclusive end (e.g. an illustration) is outside
+        // the cut and must survive even when all text in this line is print.
+        if (
+          !para.inlineImages?.length &&
+          !para.inlineRefs?.length &&
+          !para.footnotes?.length &&
+          omitted?.some(({ start, end }) => start === 0 && end === para.text.length)
+        )
+          return null;
         const headingLevel =
           titleDecision.display === "existing_heading" &&
           titleDecision.headingParagraphIndex === para.index
@@ -2403,6 +2544,78 @@ function ReadyReaderCanvas({
       onRetryTranslation,
     ],
   );
+  const { paragraphs, trailingNotes } = useMemo(() => {
+    const trailingNotes: ReactNode[] = [];
+    if (!endnoteSections.length) return { paragraphs: bodyParagraphs, trailingNotes };
+    const paragraphs: ReactNode[] = [...bodyParagraphs];
+    for (const { scope, notes } of endnoteSections) {
+      const list = (
+        <EndnoteList
+          key={scope.logicalNodeId ?? chapter.key}
+          {...(scope.logicalNodeId !== undefined && { logicalNodeId: scope.logicalNodeId })}
+          sectionIds={scope.sectionIds}
+          {...(scope.windows && { windows: scope.windows })}
+          chapter={chapter}
+          chapters={chapters}
+          notes={notes}
+          reparsing={reparsing}
+          onReparse={reparse}
+          returnPoint={endnoteReturnPoint ?? null}
+          capturePosition={() => ({
+            page: layout.page,
+            scrollOffset: vertical
+              ? (frame.current?.scrollLeft ?? 0)
+              : (frame.current?.scrollTop ?? 0),
+          })}
+          onJump={
+            onJumpEndnote ??
+            (async (link) => {
+              const source =
+                link.chapterIndex === chapter.index
+                  ? chapter
+                  : chapters.find((item) => item.index === link.chapterIndex);
+              const original = source && resolveNoteOriginal(link, source);
+              if (!onJumpFootnote || original?.paragraphIndex === undefined) return "unavailable";
+              onJumpFootnote(original.chapterIndex, original.paragraphIndex, original.startUtf16);
+              return "applied";
+            })
+          }
+        />
+      );
+      const before = scope.beforeParagraph;
+      const at =
+        before === undefined || canvas
+          ? -1
+          : chapter.paragraphs.findIndex((para) => para.index >= before);
+      if (at < 0) {
+        trailingNotes.push(list);
+      } else {
+        // Multiple logical chapters may share one file. Keep publisher group
+        // indices and the paragraph's source span unchanged.
+        paragraphs[at] = (
+          <Fragment key={chapter.paragraphs[at]!.id}>
+            {list}
+            {paragraphs[at]}
+          </Fragment>
+        );
+      }
+    }
+    return { paragraphs, trailingNotes };
+  }, [
+    bodyParagraphs,
+    endnoteSections,
+    canvas,
+    chapter,
+    chapters,
+    reparsing,
+    reparse,
+    endnoteReturnPoint,
+    frame,
+    layout.page,
+    vertical,
+    onJumpEndnote,
+    onJumpFootnote,
+  ]);
   const renderedFlow = useMemo(() => {
     if (canvas || !resolved.groups.length) return paragraphs;
     const byParent = new Map<string | undefined, ResolvedFlowGroup[]>();
@@ -2563,6 +2776,7 @@ function ReadyReaderCanvas({
         showFinis={showFinis}
         ordinal={ordinal}
         chapter={chapter}
+        headerTitle={headerTitle}
         reader={reader}
         hudVisible={hudVisible}
         onProgress={onProgress}
@@ -2612,40 +2826,7 @@ function ReadyReaderCanvas({
                 )}
               </div>
             )}
-            {endnotes.length > 0 && (
-              <EndnoteList
-                chapter={chapter}
-                chapters={chapters}
-                notes={endnotes}
-                reparsing={reparsing}
-                onReparse={reparse}
-                returnPoint={endnoteReturnPoint ?? null}
-                capturePosition={() => ({
-                  page: layout.page,
-                  scrollOffset: vertical
-                    ? (frame.current?.scrollLeft ?? 0)
-                    : (frame.current?.scrollTop ?? 0),
-                })}
-                onJump={
-                  onJumpEndnote ??
-                  (async (link) => {
-                    const source =
-                      link.chapterIndex === chapter.index
-                        ? chapter
-                        : chapters.find((item) => item.index === link.chapterIndex);
-                    const original = source && resolveNoteOriginal(link, source);
-                    if (!onJumpFootnote || original?.paragraphIndex === undefined)
-                      return "unavailable";
-                    onJumpFootnote(
-                      original.chapterIndex,
-                      original.paragraphIndex,
-                      original.startUtf16,
-                    );
-                    return "applied";
-                  })
-                }
-              />
-            )}
+            {trailingNotes}
           </article>
         </div>
       </div>

@@ -6,7 +6,120 @@ fn prefix(book: &str) -> String {
     format!("window:{}:{book}:", book.len())
 }
 
-fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
+// A pre-v6 database may not have either table. A version-zero state is also
+// repairable, but the strict catalog reader rejects it.
+pub(super) fn catalog_ready(db: &rusqlite::Connection, book: &str) -> Result<bool> {
+    let installed: bool = db
+        .prepare_cached(
+            "SELECT count(*)=2 FROM sqlite_schema WHERE type='table'
+             AND name IN ('reader_catalog_state','reader_toc_nodes')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if !installed {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM reader_catalog_state WHERE book_id=?
+             AND catalog_version=1 AND catalog_generation>0)",
+        )?
+        .query_row([book], |r| r.get(0))?)
+}
+
+pub(super) fn read_catalog(
+    db: &rusqlite::Connection,
+    book: &str,
+) -> Result<Option<ps_db::ReaderCatalog>> {
+    if !catalog_ready(db, book)? {
+        return Ok(None);
+    }
+    let mut catalog = match ps_db::read_reader_catalog(db, book) {
+        Ok(Some(catalog)) => catalog,
+        Ok(None) => return Ok(None),
+        // A stale or incomplete catalog must not block the opening that repairs it.
+        Err(error) if !error.is::<rusqlite::Error>() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    for node in &mut catalog.nodes {
+        let index = node.target.as_ref().map_or(node.order, |t| t.chapter_index);
+        if node.title.contains("[黑幕]") || opening_title(&node.title, &node.title_source) {
+            node.title = ps_db::safe_chapter_title("", index as usize);
+            node.title_source = "generated".into();
+        }
+    }
+    Ok(Some(catalog))
+}
+
+fn target_json(target: Option<&ps_db::ReaderTocTarget>) -> V {
+    let Some(t) = target else {
+        return V::Null;
+    };
+    let mut value = json!({"chapterKey":t.chapter_key,"chapterIndex":t.chapter_index});
+    if let Some(index) = t.paragraph_index {
+        value["paragraphIndex"] = json!(index);
+    }
+    if let Some(offset) = t.start_utf16 {
+        value["startUtf16"] = json!(offset);
+    }
+    value
+}
+
+fn node_json(node: &ps_db::ReaderTocNode) -> V {
+    // v6 stores the role in the field ps_db exposes as kind. Preserve the
+    // specific page role even when the wire kind is a broader category.
+    let kind = match node.kind.as_str() {
+        "volume" | "chapter" | "section" | "subsection" | "frontmatter" | "preface"
+        | "appendix" | "auxiliary" => node.kind.as_str(),
+        "cover" | "titlepage" | "copyright" | "toc" => "auxiliary",
+        "part" => "volume",
+        _ if node.count_as_chapter => "chapter",
+        _ => "auxiliary",
+    };
+    let source = match node.title_source.as_str() {
+        "nav" | "ncx" | "heading" | "inferred" | "generated" | "page_role" | "continuation" => {
+            node.title_source.as_str()
+        }
+        "toc" => "nav",
+        _ => "inferred",
+    };
+    json!({
+        "id":node.id, "parentId":node.parent_id, "order":node.order, "depth":node.depth,
+        "kind":kind, "role":node.kind, "title":node.title, "titleSource":source,
+        "target":target_json(node.target.as_ref()), "endTarget":target_json(node.end_target.as_ref()),
+        "fragment":node.fragment, "countAsChapter":node.count_as_chapter,
+        "defaultCollapsed":node.default_collapsed
+    })
+}
+
+fn logical_toc(catalog: Option<ps_db::ReaderCatalog>, toc: &[V]) -> V {
+    if let Some(catalog) = catalog {
+        let mut result = json!({"version":1, "generation":catalog.generation,
+            "chapterCount":catalog.chapter_count});
+        result["nodes"] = V::Array(catalog.nodes.iter().map(node_json).collect());
+        return result;
+    }
+    let nodes: Vec<_> = toc.iter().enumerate().map(|(order, entry)| {
+        let source = match entry["titleMetadata"]["source"].as_str() {
+            Some("heading") => "heading",
+            Some("toc") => "nav",
+            Some("generated") => "generated",
+            _ => "inferred",
+        };
+        json!({
+            "id":format!("physical:{}:{}", entry["index"], entry["key"].as_str().unwrap_or_default()),
+            "parentId":null,
+            "order":order, "depth":0, "kind":"chapter", "role":"chapter",
+            "title":entry["title"], "titleSource":source,
+            "target":{"chapterKey":entry["key"], "chapterIndex":entry["index"]},
+            "endTarget":null, "fragment":null, "countAsChapter":true, "defaultCollapsed":false
+        })
+    }).collect();
+    let mut result = json!({"version":1, "generation":0, "chapterCount":nodes.len()});
+    result["nodes"] = V::Array(nodes);
+    result
+}
+
+fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, V, bool)> {
     // TEMP is scoped to this connection. Local writes invalidate just the
     // affected chapters. Another WAL writer changes main.data_version, so
     // never reuse counts across an unobserved commit or partition change.
@@ -47,14 +160,16 @@ fn contents(p: &Partition, book: &str) -> Result<(Vec<V>, bool)> {
     let mut comic = true;
     while let Some(row) = rows.next()? {
         comic &= row.get_ref(3)?.as_str()? == "comic_page";
-        let index = row.get(0)?;
-        let meta = ps_db::read_title(row.get_ref(2)?.as_str()?, index, row.get(5)?, &[]);
-        toc.push(json!({"index":index, "key":row.get_ref(1)?.as_str()?, "title":meta["navigationTitle"],"titleMetadata":meta,"contentVersion":row.get::<_,u64>(6)?,"semanticGeneration":row.get::<_,u64>(7)?, "wordCount":row.get::<_,u64>(4)?}));
+        let mut header = chapter_header(row, &[])?;
+        header["semanticGeneration"] = json!(row.get::<_, u64>(7)?);
+        header["wordCount"] = json!(row.get::<_, u64>(4)?);
+        toc.push(header);
     }
     drop(rows);
     drop(query);
+    let logical = logical_toc(read_catalog(&tx, book)?, &toc);
     tx.commit()?;
-    Ok((toc, comic))
+    Ok((toc, logical, comic))
 }
 
 impl Client {
@@ -89,10 +204,14 @@ impl Client {
         if mode == "annotationBody" {
             return self.read_annotation_body(book, request);
         }
-        let mut view = json!({});
+        if mode == "annotationBodies" {
+            return self.read_endnotes(book, request);
+        }
+        let mut view = json!({"semanticVersion":ps_importer::EPUB_SEMANTIC_VERSION});
         let selected = match mode {
             "open" | "contents" => {
-                let (toc, comic) = contents(self.part(book)?, book)?;
+                let (toc, logical, comic) = contents(self.part(book)?, book)?;
+                view["logicalToc"] = logical;
                 if mode == "contents" {
                     self.part(book)?;
                     view["toc"] = V::Array(toc);
@@ -185,5 +304,200 @@ impl Client {
             self.host.close(&old);
         }
         Ok(chapters)
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+
+    fn fixture(root: &Path) -> Result<Client> {
+        let c = test_client(root)?;
+        c.personal.db.execute_batch(
+            r#"INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at,semantic_version)
+               VALUES('b','local','b','Book','TXT',0,3);
+               INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,html,paragraphs_json,title,title_meta_json)
+               VALUES('a','b',0,'chapter','cover',1,'','[]','封面',NULL),
+                     ('b','b',1,'chapter','body',2,'<p>甲</p><p>乙丙丁</p>','["甲","乙丙丁"]','第一章',
+                      '{"navigationTitle":"第一章","source":"heading","display":"existing_heading","headingLevel":2,"depth":1}');"#,
+        )?;
+        Ok(c)
+    }
+
+    fn catalog(p: &Partition) -> Result<()> {
+        p.db.execute_batch(
+            "INSERT INTO reader_catalog_state(book_id,catalog_version,catalog_generation,node_count,chapter_count)
+             VALUES('b',1,7,5,2);
+             INSERT INTO reader_toc_nodes(book_id,generation,node_id,parent_id,ordinal,depth,title,
+                title_source,role,chapter_key,chapter_index,fragment,paragraph_index,offset_utf16,
+                count_as_chapter,default_collapsed)
+             VALUES('b',6,'obsolete',NULL,0,0,'旧目录','nav','chapter','body',1,NULL,NULL,NULL,1,0),
+                   ('b',7,'front',NULL,0,0,'卷首','page_role','frontmatter',NULL,NULL,NULL,NULL,NULL,0,1),
+                   ('b',7,'cover','front',1,1,'封面','page_role','cover','cover',0,NULL,NULL,NULL,0,0),
+                   ('b',7,'one',NULL,2,0,'第一章','nav','chapter','body',1,'a',0,0,1,0),
+                   ('b',7,'sub','one',3,1,'子节','heading','section','body',1,'s',1,1,0,0),
+                   ('b',7,'two',NULL,4,0,'第二章','ncx','chapter','body',1,'b',1,2,1,0);",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_keeps_physical_indices_and_projects_the_active_tree() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        catalog(&c.personal)?;
+        let view = c.load_window("b", &json!({"mode":"open","chapterKey":"body"}))?;
+        assert_eq!(view["semanticVersion"], 4);
+        assert_eq!(view["toc"].as_array().unwrap().len(), 2);
+        let chapter = &view["chapters"][0];
+        assert_eq!(chapter["index"], 1);
+        assert_eq!(chapter["headingLevel"], 2);
+        assert_eq!(chapter["depth"], 1);
+        for field in [
+            "key",
+            "index",
+            "title",
+            "titleMetadata",
+            "headingLevel",
+            "depth",
+        ] {
+            assert_eq!(view["toc"][1][field], chapter[field]);
+        }
+        let logical = &view["logicalToc"];
+        assert_eq!(logical["version"], 1);
+        assert_eq!(logical["generation"], 7);
+        assert_eq!(logical["chapterCount"], 2);
+        let nodes = logical["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 5);
+        assert!(nodes[0]["target"].is_null());
+        assert_eq!(nodes[0]["defaultCollapsed"], true);
+        assert_eq!(nodes[1]["role"], "cover");
+        assert_eq!(
+            nodes[1]["target"],
+            json!({"chapterKey":"cover","chapterIndex":0})
+        );
+        assert_eq!(
+            nodes[3],
+            json!({
+                "id":"sub", "parentId":"one", "order":3, "depth":1,
+                "kind":"section", "role":"section", "title":"子节", "titleSource":"heading",
+                "target":{"chapterKey":"body","chapterIndex":1,"paragraphIndex":1,"startUtf16":1},
+                "endTarget":{"chapterKey":"body","chapterIndex":1,"paragraphIndex":1,"startUtf16":2},
+                "fragment":"s", "countAsChapter":false, "defaultCollapsed":false
+            })
+        );
+        assert_eq!(nodes[2]["endTarget"], nodes[4]["target"]);
+        let directory = c.load_window("b", &json!({"mode":"contents"}))?;
+        assert_eq!(directory["logicalToc"], *logical);
+        assert_eq!(directory["toc"], view["toc"]);
+        assert!(directory.get("chapters").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_titles_follow_utf16_boundaries_without_moving_locators() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let c = fixture(root.path())?;
+        catalog(&c.personal)?;
+        c.personal.db.execute_batch(
+            "INSERT INTO bookmarks(id,book_id,chapter_index,chapter_key,chapter_title,excerpt,created_at)
+             VALUES('rb:1:0:a','b',1,'body','旧','乙',1),
+                   ('rb:1:1:b','b',1,'body','旧','丙',2),
+                   ('rb:1:2:c','b',1,'body','旧','丁',3);",
+        )?;
+        let items = execute(&c, "reader_list_bookmarks", &json!({"bookId":"b"}))?;
+        for (offset, title) in ["第一章", "第一章 · 子节", "第二章"].iter().enumerate()
+        {
+            let item = &items[offset];
+            assert_eq!(item["chapterTitle"], *title);
+            assert_eq!(item["chapterKey"], "body");
+            assert_eq!(item["chapterIndex"], 1);
+            assert_eq!(item["paragraphIndex"], 1);
+            assert_eq!(item["startUtf16"], offset);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v3_opening_is_not_reused_by_the_fallback_directory_or_body() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        c.personal.db.execute_batch(
+            r#"UPDATE spine_items SET title='正文摘录',
+                title_meta_json='{"source":"opening","navigationTitle":"正文摘录","independentTitle":"正文摘录"}'
+                WHERE id='b';"#,
+        )?;
+        let view = c.load_window("b", &json!({"mode":"open","chapterIndex":1}))?;
+        let logical = &view["logicalToc"];
+        assert_eq!(logical["generation"], 0);
+        assert_eq!(logical["chapterCount"], 2);
+        assert_eq!(logical["nodes"][1]["titleSource"], "generated");
+        assert_eq!(
+            logical["nodes"][1]["target"],
+            json!({"chapterKey":"body","chapterIndex":1})
+        );
+        for item in [&view["toc"][1], &view["chapters"][0], &logical["nodes"][1]] {
+            assert_eq!(item["title"], "未命名章节 2");
+            assert!(!item.to_string().contains("正文摘录"));
+        }
+        let excerpt = "这是一个旧版导入器截取的首段正文片段…";
+        assert_eq!(
+            navigation_metadata(excerpt, 1, None, &[])["source"],
+            "generated"
+        );
+        let raw = ps_db::title_metadata(excerpt, 1, "heading").to_string();
+        assert_eq!(
+            navigation_metadata(excerpt, 1, Some(raw), &[])["source"],
+            "heading"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn physical_title_sources_and_continuations_match_the_reader_contract() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        catalog(&c.personal)?;
+        c.personal.db.execute_batch(
+            r#"UPDATE spine_items SET title_meta_json='{"source":"page_role","navigationTitle":"封面","display":"none"}' WHERE id='a';
+               UPDATE reader_toc_nodes SET title='第一章（续）',title_source='continuation',role='auxiliary' WHERE node_id='sub';"#,
+        )?;
+        let view = c.load_window("b", &json!({"mode":"contents"}))?;
+        assert_eq!(view["toc"][0]["titleMetadata"]["source"], "legacy");
+        assert_eq!(view["toc"][0]["title"], "封面");
+        assert_eq!(view["logicalToc"]["nodes"][1]["titleSource"], "page_role");
+        let mut titles = BookTitles::load(&c.personal, "b")?;
+        assert_eq!(titles.title(&c.personal, "b", (1, 1, 1))?, "第一章（续）");
+        for (source, expected) in [("generated", "未命名章节 1"), ("heading", "第 1 章")] {
+            let raw = ps_db::title_metadata("第 1 章", 0, source).to_string();
+            assert_eq!(
+                navigation_metadata("第 1 章", 0, Some(raw), &[])["navigationTitle"],
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intentionally_empty_catalog_does_not_resurrect_suppressed_entries() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        c.personal
+            .db
+            .execute_batch("INSERT INTO reader_catalog_state VALUES('b',1,7,0,0);")?;
+        let view = c.load_window("b", &json!({"mode":"contents"}))?;
+        assert_eq!(view["toc"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            view["logicalToc"],
+            json!({"version":1,"generation":7,"chapterCount":0,"nodes":[]})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn old_database_without_catalog_tables_is_readable() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        assert!(read_catalog(&db, "legacy")?.is_none());
+        Ok(())
     }
 }

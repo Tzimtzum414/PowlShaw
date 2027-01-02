@@ -86,14 +86,25 @@ describe("inline references and copy filtering", () => {
       "腳註8",
       "尾註9",
       "【譯註 12】",
-      "1",
     ];
     for (const label of labels) {
       expect(isNoteMarker({ id: "legacy", label, body: "" }), label).toBe(true);
       expect(isNoteMarker(annotation("n", label)), label).toBe(true);
       expect(isNoteMarker(navigation(label)), label).toBe(false);
     }
-    for (const label of ["目录", "1.2", "〈1】", "按", "（注）", "[5]⁴", "****"])
+    for (const label of [
+      "目录",
+      "1.2",
+      "1. 正文",
+      "1984",
+      "x²",
+      "10³",
+      "〈1】",
+      "按",
+      "（注）",
+      "[5]⁴",
+      "****",
+    ])
       expect(isNoteMarker(annotation("n", label)), label).toBe(false);
   });
 
@@ -123,13 +134,15 @@ describe("inline references and copy filtering", () => {
     ).toEqual(["[5]", "⁴"]);
   });
 
-  it("exposes nested legacy notes through a single stable leading control", () => {
+  it("preserves both overlapping anchors for selection without changing the primary body", () => {
     const a = { id: "a", label: "词条", startUtf16: 0, endUtf16: 2, body: "甲" };
     const b = { id: "b", label: "条", startUtf16: 1, endUtf16: 2, body: "乙" };
     const { segments } = segmentInlineFootnotes("词条", [a, b]);
     expect(segments[0]?.notes[0]).toBe(segments[1]?.notes[0]);
-    expect(segments[1]?.notes[0]?.alternatives).toEqual([b]);
-    expect(segments[1]?.notes[1]).toBe(b);
+    expect(segments[1]?.notes.map(({ id, body }) => [id, body])).toEqual([
+      ["a", "甲"],
+      ["b", "乙"],
+    ]);
     expect(a).not.toHaveProperty("alternatives");
   });
 
@@ -230,12 +243,32 @@ describe("annotation body reads", () => {
   const request = { definitionId: "d1", semanticGeneration: 7, candidateId: "choice" };
 
   it("reads a candidate through the native port without disturbing the active chapter", async () => {
-    const body = { id: "d1", body: "完整注文", semanticGeneration: 7 };
+    const body = {
+      id: "d1",
+      body: "完整注文",
+      semanticGeneration: 7,
+      definitionLocation: {
+        chapterIndex: 0,
+        chapterKey: "chapter",
+        startParagraphIndex: 1,
+        endParagraphIndex: 1,
+        startUtf16: 0,
+        endUtf16: 4,
+      },
+    };
+    const response = { ...body, candidateId: request.candidateId };
     const invoke = vi
       .fn()
-      .mockResolvedValueOnce({ windowId: "active", chapters: [{ index: 0, key: "chapter" }] })
+      .mockResolvedValueOnce({
+        windowId: "active",
+        chapters: [
+          { index: 0, key: "chapter", title: "正文", paragraphs: [], html: "", wordCount: 0 },
+        ],
+      })
+      .mockResolvedValueOnce(response)
+      .mockResolvedValueOnce({ ...response, semanticGeneration: 6 })
       .mockResolvedValueOnce(body)
-      .mockResolvedValueOnce({ ...body, semanticGeneration: 6 });
+      .mockResolvedValueOnce({ ...response, definitionLocation: undefined });
     vi.stubGlobal("window", {
       __TAURI_INTERNALS__: { invoke },
       location: { hostname: "localhost" },
@@ -249,9 +282,11 @@ describe("annotation body reads", () => {
     const { signal } = new AbortController();
     expect(await view.loadAnnotationBody(request, signal)).toEqual(body);
     expect(await view.loadAnnotationBody(request, signal)).toBeUndefined();
+    expect(await view.loadAnnotationBody(request, signal)).toBeUndefined();
+    expect(await view.loadAnnotationBody(request, signal)).toBeUndefined();
     expect(view.chapters).toBe(chapters);
     expect(chapters[0]?.windowInvalidated?.aborted).toBe(false);
-    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenCalledTimes(5);
     expect(invoke.mock.calls[1]?.slice(0, 2)).toEqual([
       "reader_load_window",
       { bookId: "book", request: { mode: "annotationBody", ...request } },
@@ -296,7 +331,11 @@ describe("fragment-local hit arbitration", () => {
       element: b,
       refId: "⁴",
     });
-    expect(resolveInlineHit(host(a), 37, 47, true)?.kind).toBe("nearby");
+    expect(resolveInlineHit(host(a), 37, 47, true)).toEqual({
+      kind: "nearby",
+      element: a,
+      refId: "[5]",
+    });
     expect(resolveInlineHit(host(a), 37.01, 25, true)).toBeNull();
     expect(resolveInlineHit(host(a), 37, 25, false)).toBeNull();
     expect(resolveInlineHit(host(a), 20, 25, false)?.kind).toBe("exact");
@@ -305,7 +344,7 @@ describe("fragment-local hit arbitration", () => {
     const hit = resolveInlineHit(host(a, b), 24, 25, true);
     expect(hit?.kind === "ambiguous" && hit.candidates.map((c) => c.refId)).toEqual(["[5]", "⁴"]);
     expect(resolveInlineHit(host(a, marker("2", rect(30, 20))), 21, 25, true)).toMatchObject({
-      kind: "nearby",
+      kind: "closest",
       refId: "[5]",
     });
     expect(resolveInlineHit(host(a, marker("2", rect(26, 20))), 21, 25, true)?.kind).toBe(
@@ -316,7 +355,12 @@ describe("fragment-local hit arbitration", () => {
     const last = rect(105, 80);
     const link = marker("link", rect(10, 20), rect(10, 32), last);
     expect(resolveInlineHit(host(link), 60, 52, true)).toBeNull();
-    expect(resolveInlineHit(host(link), 25, 32, true)?.kind).toBe("nearby");
+    // Multiple fragments of the same control still represent one expanded target.
+    expect(resolveInlineHit(host(link), 25, 32, true)).toEqual({
+      kind: "nearby",
+      element: link,
+      refId: "link",
+    });
     expect(inlineAnchorRect(link, { x: 108, y: 83 })).toBe(last);
   });
   it("rejects hidden, inert, occluded and offscreen fragments", () => {

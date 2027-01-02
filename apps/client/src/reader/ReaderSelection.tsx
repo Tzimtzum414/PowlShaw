@@ -21,7 +21,8 @@ import {
 import { selectionIsBackward } from "./selectionGeometry";
 import { isGraphemeRange, excerptAnnotation, safeExcerptText } from "@powlshaw/reader-core";
 import type { ReaderChapter, ReaderHighlightMark, MarkSpan, ReaderParagraph } from "@/ports/types";
-import type { ShareRequest } from "./readerShare";
+import { readerTitleContextAt, type RequestExcerptShare } from "./ReaderHud";
+import { resolveReaderTitle } from "./readerTitles";
 import { getClientPort, desktopOs, isTauriRuntime, nativePlatform } from "@/ports/client-port";
 import { segmentInlineFootnotes, verifiedFootnotes, isNoteMarker } from "./InlineNote";
 import type { ExcerptSourceAccess } from "./ExcerptAndLightbox";
@@ -250,6 +251,19 @@ export interface PendingSelectionState {
 }
 export type NoteTarget = Parameters<UnifiedReaderViewProps["onUpsertMark"]>[0];
 
+function selectionTitle(
+  catalog: UnifiedReaderViewProps["logicalToc"],
+  chapter: ReaderChapter | undefined,
+  { paragraphIndex, startUtf16 }: Pick<MarkSpan, "paragraphIndex" | "startUtf16">,
+) {
+  if (!chapter) return "";
+  return resolveReaderTitle({
+    chapter,
+    ...readerTitleContextAt(catalog, chapter, paragraphIndex, startUtf16),
+    surface: "bookmark",
+  });
+}
+
 function recolored(
   base: NoteTarget,
   paint: Pick<NoteTarget, "color" | "style" | "customColor">,
@@ -337,7 +351,7 @@ export type ReaderExcerptTarget = MarkSpan & {
 // Keep source ownership live. A stale text offset may disable automatic note
 // matching, but it does not invalidate the reader's actual selection.
 export function readerExcerptProps(
-  { book, chapters, marks, coReadingBubbles = [] }: UnifiedReaderViewProps,
+  { book, chapters, logicalToc, marks, coReadingBubbles = [] }: UnifiedReaderViewProps,
   target: ReaderExcerptTarget,
 ) {
   const chapter = chapters.find((item) => item.key === target.chapterKey);
@@ -437,7 +451,7 @@ export function readerExcerptProps(
   return {
     source,
     quote: target.exact,
-    chapterTitle: chapter?.title ?? "",
+    chapterTitle: selectionTitle(logicalToc, chapter, target),
     ...(canShareNote && note
       ? {
           note,
@@ -668,7 +682,7 @@ type SelectionProps = {
   excerpt: (selection: PendingSelectionState) => void;
   lookup: (term: string) => void;
   translate: () => void;
-  requestShare?: (destination: ShareRequest["destination"], quote: string) => boolean;
+  requestShare?: RequestExcerptShare;
 };
 
 function nativeRangeIsValid(anchor: PendingSelectionState["dockAnchor"]) {
@@ -786,13 +800,13 @@ function SelectionSession({
     };
   }, [selection, setSelection]);
 
-  const target = (): NoteTarget =>
-    activeMark
+  const target = (saved: ReaderHighlightMark | null): NoteTarget =>
+    saved
       ? {
-          ...editableMark(activeMark),
+          ...editableMark(saved),
           chapterIndex: chapter.index,
           chapterKey: chapter.key,
-          chapterTitle: chapter.title,
+          chapterTitle: selectionTitle(reader.logicalToc, chapter, saved),
         }
       : {
           id: draftId,
@@ -801,7 +815,7 @@ function SelectionSession({
           bookAuthor: book.author,
           chapterIndex: chapter.index,
           chapterKey: chapter.key,
-          chapterTitle: chapter.title,
+          chapterTitle: selectionTitle(reader.logicalToc, chapter, selection),
           paragraphIndex,
           startUtf16,
           endUtf16,
@@ -835,7 +849,7 @@ function SelectionSession({
         const { sequence, pending } = queue;
         queue.pending = null;
         try {
-          const base = queue.lastSaved ? editableMark(queue.lastSaved) : target();
+          const base = target(queue.lastSaved ?? activeMark);
           const saved = await reader.onUpsertMark(recolored(base, pending));
           if (!mounted.current) return;
           queue.lastSaved = saved;
@@ -990,14 +1004,7 @@ function SelectionSession({
           if (queue.deleting) return;
           if (queue.running) await queue.running;
           if (!requireVisible()) return;
-          const draft = queue.lastSaved
-            ? {
-                ...editableMark(queue.lastSaved),
-                chapterIndex: chapter.index,
-                chapterKey: chapter.key,
-                chapterTitle: chapter.title,
-              }
-            : target();
+          const draft = target(queue.lastSaved ?? activeMark);
           edit(
             isCoReading && !activeMark && !draft.spans ? { ...draft, visibility: "public" } : draft,
           );
@@ -1024,10 +1031,11 @@ function SelectionSession({
         }}
         onShareToCircle={() => {
           if (isCoReading || !requireVisible()) return;
+          const chapterTitle = selectionTitle(reader.logicalToc, chapter, selection);
           if (requestShare) {
-            if (requestShare("circle", exact)) close();
+            if (requestShare("circle", exact, chapterTitle)) close();
           } else {
-            reader.onShareExcerptToCircle(exact, chapter.title);
+            reader.onShareExcerptToCircle(exact, chapterTitle);
             close();
           }
         }}
@@ -1036,7 +1044,8 @@ function SelectionSession({
               onSendToSalon: () => {
                 if (!requireVisible()) return;
                 if (requestShare) {
-                  if (requestShare("salon", exact)) close();
+                  const chapterTitle = selectionTitle(reader.logicalToc, chapter, selection);
+                  if (requestShare("salon", exact, chapterTitle)) close();
                 } else {
                   onSendExcerptToSalon?.(exact);
                   close();
@@ -1175,7 +1184,12 @@ export function ReaderNoteEditor({
           requested,
         );
         const mark = recolored(
-          { ...target, note, visibility },
+          {
+            ...target,
+            chapterTitle: selectionTitle(reader.logicalToc, chapter, target),
+            note,
+            visibility,
+          },
           { color, style, ...(customColor && { customColor }) },
         );
         const { bookId, chapterIndex } = mark;

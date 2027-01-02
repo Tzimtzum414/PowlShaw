@@ -9,7 +9,7 @@ fn check(db: &Connection, sql: &str) -> Result<()> {
 }
 
 fn assert_v5(db: &Connection) -> Result<()> {
-    check(db, "SELECT user_version=5 FROM pragma_user_version")?;
+    check(db, "SELECT user_version=6 FROM pragma_user_version")?;
     check(
         db,
         "SELECT count(*)=5 FROM pragma_table_list WHERE schema='main' AND strict=1 AND (
@@ -260,10 +260,10 @@ fn incomplete_v5_repairs_missing_columns_and_indexes_but_rejects_newer_versions(
     p.db.execute_batch("DROP INDEX byos_sync_attempts_destination")?;
     initialize(&p.db, "device")?;
     assert_v5(&p.db)?;
-    p.db.execute_batch("PRAGMA user_version=6")?;
+    p.db.execute_batch("PRAGMA user_version=7")?;
     assert!(initialize(&p.db, "device").is_err());
     assert!(Partition::open(dir.path(), "device").is_err());
-    check(&p.db, "SELECT user_version=6 FROM pragma_user_version")
+    check(&p.db, "SELECT user_version=7 FROM pragma_user_version")
 }
 
 #[test]

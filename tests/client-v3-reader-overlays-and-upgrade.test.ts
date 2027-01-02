@@ -15,6 +15,65 @@ const source = (file: string) =>
   readFileSync(new URL("../apps/client/src/" + file, import.meta.url), "utf8");
 const reader = source("reader/UnifiedReaderView.tsx");
 describe("reader overlays", () => {
+  it("keeps the candidate list inside the safe viewport and returns keyboard focus", () => {
+    const modal = source("reader/NoteCandidatePicker.tsx");
+    expect(modal).toMatch(/<dialog\b[^>]*aria-labelledby=\{titleId\}/);
+    expect(modal).toContain("node.showModal()");
+    expect(modal).toMatch(/\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
+    expect(modal).toContain("trigger?.isConnected");
+    expect(modal).toMatch(/width:\s*"min\([^"]*100vw[^"]*--reader-left[^"]*--reader-right/);
+    expect(modal).toMatch(/maxHeight:[^\n]+--ps-overlay-available/);
+    expect(modal).toContain('overflowWrap: "anywhere"');
+    expect(modal).toMatch(/tabIndex=\{0\}[^>]*overflow-y-auto/);
+    expect(modal).toContain("entries.map(");
+    expect(modal).toContain("onSelect(item, index)");
+  });
+
+  it("waits for a choice before loading ambiguous content and cancels a stale request", () => {
+    const modal = source("reader/AnnotationModal.tsx");
+    expect(modal).toMatch(/if \(multiple && !selected\)[\s\S]*?<NoteCandidatePicker/);
+    expect(modal).toContain("selection.choices === choices");
+    expect(modal).toContain("setSelection({ choices, item })");
+    expect(modal).toMatch(/!covered\s*&&\s*!stale\s*\?\s*item\?\.request/);
+    expect(modal).toContain("loadNoteContent(request, controller.signal)");
+    expect(modal).toContain("if (!controller.signal.aborted)");
+    expect(modal).toContain("return () => controller.abort()");
+  });
+
+  it("keeps endnotes in the measured track and clears paged insets on scroll", () => {
+    const canvas = source("reader/ReaderCanvas.tsx");
+    const article = canvas.match(/<article\b[^>]*\bref=\{track\}[\s\S]*?<\/article>/)?.[0];
+    expect(canvas).toContain("<EndnoteList");
+    expect(canvas).toContain("trailingNotes.push(list)");
+    expect(article).toContain("{trailingNotes}");
+    const list = source("reader/EndnoteList.tsx");
+    expect(list).toMatch(/chapter\.deferred\s*\|\|\s*chapter\.windowInvalidated\?\.aborted/);
+    expect(list).toContain("note.chapterKey === chapter.key");
+    expect(list).toContain("collectChapterEndnotes(");
+    expect(list).toContain("aria-expanded={expanded}");
+    expect(list).toContain("hidden={!expanded}");
+    expect(list).toMatch(/lastExpanded\.current !== expanded[\s\S]{0,160}resized\(\)/);
+    const layout = source("reader/useReaderLayout.ts");
+    expect(layout).toMatch(/pagedBoxMetrics\(\s*frame\.getBoundingClientRect\(\)\.height,/);
+    expect(layout).toContain("Math.max(font, headingFont");
+    expect(layout).toContain("article.style.paddingBlockStart");
+    expect(layout).toContain('removeProperty("padding-block-start")');
+    expect(layout).toMatch(/noteChanges = new MutationObserver[\s\S]*?queueMeasure\("content"\)/);
+    expect(layout).toMatch(/noteChanges\.observe\(article,[^}]*childList: true/);
+    expect(layout).toContain("noteChanges.disconnect()");
+    const reset = layout.match(
+      /for \(const name of \[([^\]]+)\]\)\s*el\.style\.removeProperty\(name\)/,
+    )?.[1];
+    const insets = ["--reader-paged-height", "--reader-ink-pad-top", "--reader-ink-pad-bottom"];
+    for (const key of insets) {
+      expect(layout).toContain('setProperty("' + key + '"');
+      expect(reset).toContain(key);
+    }
+    expect(layout).toContain('removeProperty("padding-block")');
+    expect(layout).toContain('addEventListener("resize"');
+    expect(layout).toContain('addEventListener("loadingdone"');
+  });
+
   it("keeps lazy settings over the live reader and refreshes the underlying panel", () => {
     const app = source("App.tsx");
     expect(app).not.toMatch(/onOpen(?:Dictionary|Translation)Settings/);

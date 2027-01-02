@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -88,18 +88,82 @@ pub(crate) fn open_archive(
     };
     Ok(File::open(path)?)
 }
-// The IPC consumer owns the HTML. Do not mirror the whole book into a second
-// ReaderHost session: only the lazily loaded image URLs reference that host.
-pub fn chapter_dto(row: &rusqlite::Row<'_>, html: String, lines: Vec<String>) -> Result<V> {
+
+// Older importers used the first 24 characters and an ellipsis as a title.
+// Keep explicit headings, even when the author ended one with an ellipsis.
+fn opening_title(title: &str, source: &str) -> bool {
+    if source == "opening" {
+        return true;
+    }
+    if matches!(
+        source,
+        "heading" | "toc" | "nav" | "ncx" | "document_title" | "filename"
+    ) {
+        return false;
+    }
+    let title = title.trim();
+    let length = title.chars().count();
+    length >= 12 && title.ends_with(['…', '⋯'])
+        || length >= 15 && title.ends_with("...")
+        || length >= 20 && title.contains(['。', '！', '？', '；', '\n'])
+}
+
+fn navigation_metadata(title: &str, index: usize, raw: Option<String>, lines: &[String]) -> V {
+    // A partially migrated row can disagree with navigationTitle. read_title
+    // then labels it legacy, but its original opening source still disqualifies it.
+    let was_opening = raw
+        .as_deref()
+        .filter(|s| s.contains("opening"))
+        .and_then(|s| serde_json::from_str::<V>(s).ok())
+        .is_some_and(|meta| meta["source"] == "opening");
+    let mut meta = ps_db::read_title(title, index, raw, lines);
+    if meta["source"] == "page_role" {
+        // Physical ChapterTitleSource has no page_role variant. Preserve the
+        // stored label without suggesting a heading. Logical nodes keep the role.
+        meta["source"] = json!("legacy");
+    }
+    if meta["source"] == "generated" && title == format!("第 {} 章", index.saturating_add(1)) {
+        meta["navigationTitle"] = json!(ps_db::safe_chapter_title("", index));
+    }
+    if !was_opening && !opening_title(title, meta["source"].as_str().unwrap_or_default()) {
+        return meta;
+    }
+    let mut safe = ps_db::title_metadata("", index, "generated");
+    for field in ["headingLevel", "depth"] {
+        if let Some(value) = meta.get(field) {
+            safe[field] = value.clone();
+        }
+    }
+    safe
+}
+
+// The directory and loaded body must expose the same header, including after eviction.
+fn chapter_header(row: &rusqlite::Row<'_>, lines: &[String]) -> Result<V> {
     let index = row.get::<_, usize>(0)?;
-    let meta = ps_db::read_title(
+    let meta = navigation_metadata(
         row.get_ref(2)?.as_str()?,
         index,
         row.get("title_meta_json")?,
-        &lines,
+        lines,
     );
-    let mut dto = json!({"index":index, "key":row.get::<_,String>(1)?,
-        "title":meta["navigationTitle"],"titleMetadata":meta,"contentVersion":row.get::<_,u64>("content_version")?, "wordCount":lines.iter().map(|s|s.chars().count()).sum::<usize>()});
+    let mut header = json!({
+        "index":index, "key":row.get_ref(1)?.as_str()?,
+        "title":meta["navigationTitle"], "contentVersion":row.get::<_,u64>("content_version")?
+    });
+    for field in ["headingLevel", "depth"] {
+        if let Some(value) = meta.get(field) {
+            header[field] = value.clone();
+        }
+    }
+    header["titleMetadata"] = meta;
+    Ok(header)
+}
+
+// The IPC consumer owns the HTML. Do not mirror the whole book into a second
+// ReaderHost session: only the lazily loaded image URLs reference that host.
+pub fn chapter_dto(row: &rusqlite::Row<'_>, html: String, lines: Vec<String>) -> Result<V> {
+    let mut dto = chapter_header(row, &lines)?;
+    dto["wordCount"] = json!(lines.iter().map(|s| s.chars().count()).sum::<usize>());
     dto["html"] = V::String(html);
     dto["paragraphs"] = V::Array(paragraphs(lines));
     Ok(dto)
@@ -521,7 +585,7 @@ impl Client {
         // The window owner already prefetches neighbours. Reuse query plans across
         // those loads without retaining chapter text or bypassing access checks.
         let snapshot = p.db.unchecked_transaction()?;
-        let (reference, format, version, generation): (String, String,u64,u64) =
+        let (reference, format, version, generation): (String, String, i64, u64) =
             p.db.prepare_cached(
                 "SELECT coalesce(remote_ref,id),format,semantic_version,semantic_generation FROM local_books
                  WHERE id=? AND availability='ready'",
@@ -529,7 +593,11 @@ impl Client {
             .query_row([book], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let mut out = Vec::new();
         // Read slots, text and notes from the same WAL snapshot during upgrades.
-        let mut check_upgrade = opening || version < 2 || generation == 0;
+        let local_epub = p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB");
+        let mut check_upgrade = opening
+            || version < ps_importer::EPUB_SEMANTIC_VERSION
+            || generation == 0
+            || (local_epub && !window::catalog_ready(&snapshot, book)?);
         let mut pages: HashMap<String, Loader> = HashMap::new();
         let mut source = None;
         let mut mobi_binding = None;
@@ -582,7 +650,7 @@ impl Client {
         while let Some(row) = rows.next()? {
             let index = row.get::<_, usize>(0)?;
             let raw = row.get_ref(3)?.as_str()?;
-            check_upgrade |= row.get::<_, u64>(11)? < 3
+            check_upgrade |= row.get::<_, i64>(11)? < ps_importer::EPUB_CONTENT_VERSION
                 || matches!(row.get_ref(12)?, rusqlite::types::ValueRef::Null)
                 || raw.contains("<img") && !raw.contains("psimg:");
             let mut html = if raw.is_empty() {
@@ -712,7 +780,7 @@ impl Client {
                 chapter["paragraphs"][position]["imageKind"] = json!("illustration");
                 chapter["paragraphs"][position]["imageUrl"] = json!(format!("image{index}_{n}"));
             }
-            if p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") {
+            if local_epub {
                 let status = if let Some(
                     status @ (publisher::Status::ReselectRequired | publisher::Status::ParseFailed),
                 ) = report
@@ -746,8 +814,7 @@ impl Client {
         // A published generation can cover only part of a migrated book.
         attach_epub_notes(p, book, chapter_index, &mut out)?;
         snapshot.commit()?;
-        if check_upgrade && p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB")
-        {
+        if check_upgrade && local_epub {
             let _ = illustrations::schedule(
                 p,
                 book,
@@ -892,20 +959,117 @@ fn custom_color(value: &V) -> Option<String> {
         .then(|| format!("#{}", hex.to_ascii_uppercase()))
 }
 
+type TitlePosition = (u64, u64, u64);
+
+#[derive(Default)]
+struct BookTitles {
+    logical: BTreeMap<TitlePosition, String>,
+    physical: HashMap<u64, String>,
+}
+
+impl BookTitles {
+    fn load(p: &Partition, book: &str) -> Result<Self> {
+        let mut titles = Self::default();
+        let Some(catalog) = window::read_catalog(&p.db, book)? else {
+            return Ok(titles);
+        };
+        let parents: HashMap<_, _> = catalog.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        for node in &catalog.nodes {
+            let Some(target) = &node.target else {
+                continue;
+            };
+            let position = (
+                target.chapter_index as u64,
+                target.paragraph_index.unwrap_or_default() as u64,
+                target.start_utf16.unwrap_or_default() as u64,
+            );
+            let mut ancestor = node;
+            while !ancestor.count_as_chapter && ancestor.kind != "chapter" {
+                let Some(parent) = ancestor.parent_id.as_deref().and_then(|id| parents.get(id))
+                else {
+                    break;
+                };
+                if parent.depth >= ancestor.depth {
+                    break;
+                }
+                ancestor = parent;
+            }
+            let title = if node.title_source != "continuation"
+                && ancestor.title != node.title
+                && (ancestor.count_as_chapter || ancestor.kind == "chapter")
+            {
+                format!("{} · {}", ancestor.title, node.title)
+            } else {
+                node.title.clone()
+            };
+            // In TOC order a child at its parent's start is more specific.
+            titles.logical.insert(position, title);
+        }
+        Ok(titles)
+    }
+
+    fn title(&mut self, p: &Partition, book: &str, point: TitlePosition) -> Result<&str> {
+        if let Some((_, title)) = self.logical.range(..=point).next_back() {
+            return Ok(title);
+        }
+        let title = match self.physical.entry(point.0) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let row: Option<(String, Option<String>)> = p.db.prepare_cached(
+                    "SELECT coalesce(title,''),title_meta_json FROM spine_items WHERE book_id=? AND ordinal=?",
+                )?.query_row(params![book, point.0], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let (title, meta) = row.unwrap_or_default();
+                let safe = navigation_metadata(&title, point.0 as usize, meta, &[]);
+                entry.insert(
+                    safe["navigationTitle"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            }
+        };
+        Ok(title)
+    }
+}
+
+// Scope caches to one response and partition. A later generation or account
+// must never inherit titles from a previous read of the same book id.
+#[derive(Default)]
+struct NavigationTitles(HashMap<String, BookTitles>);
+
+impl NavigationTitles {
+    fn apply(&mut self, p: &Partition, item: &mut V) -> Result<()> {
+        let point = (
+            item["chapterIndex"].as_u64().unwrap_or_default(),
+            item["paragraphIndex"].as_u64().unwrap_or_default(),
+            item["startUtf16"].as_u64().unwrap_or_default(),
+        );
+        if let Some(book) = item["bookId"].as_str() {
+            let titles = match self.0.entry(book.to_owned()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(BookTitles::load(p, book)?),
+            };
+            item["chapterTitle"] = json!(titles.title(p, book, point)?);
+        } else if let Some(title) = item["chapterTitle"].as_str()
+            && (title.contains("[黑幕]") || opening_title(title, "legacy"))
+        {
+            item["chapterTitle"] = json!(ps_db::safe_chapter_title("", point.0 as usize));
+        }
+        Ok(())
+    }
+}
+
 fn marks(c: &Client, p: &Partition, book: Option<&str>) -> Result<Vec<V>> {
     read_marks(c, p, book, None)
 }
 
 fn read_marks(c: &Client, p: &Partition, book: Option<&str>, only: Option<&str>) -> Result<Vec<V>> {
-    let mut titles = HashMap::new();
+    let mut titles = NavigationTitles::default();
     let mut items = Vec::new();
     let base = "SELECT m.id,m.book_id,coalesce(b.title,''),coalesce(b.author,''),m.locator_json,m.quote,m.note,m.color,m.style,m.visibility,m.anchor_state,m.origin_label,strftime('%Y-%m-%dT%H:%M:%fZ',m.updated_at/1000.0,'unixepoch') FROM marks m LEFT JOIN local_books b ON b.id=m.book_id WHERE m.owned=1 AND m.state='active' AND (?1 IS NULL OR m.book_id=?1)";
     let filter = if only.is_some() { " AND m.id=?2" } else { "" };
     let mut st =
         p.db.prepare(&format!("{base}{filter} ORDER BY m.updated_at DESC"))?;
-    let mut title_st = p.db.prepare_cached(
-        "SELECT title, title_meta_json FROM spine_items WHERE book_id=? AND ordinal=?",
-    )?;
     let mut rows = if let Some(id) = only {
         st.query(params![book, id])?
     } else {
@@ -935,32 +1099,7 @@ fn read_marks(c: &Client, p: &Partition, book: Option<&str>, only: Option<&str>)
                 v[k] = loc[k].clone()
             }
         }
-        let chapter_index = v["chapterIndex"].as_u64().unwrap_or_default() as usize;
-        if let Some(book_id) = v["bookId"].as_str() {
-            let saved = titles
-                .entry((book_id.to_owned(), chapter_index))
-                .or_insert_with(|| {
-                    title_st
-                        .query_row(params![book_id, chapter_index], |r| {
-                            let title = r.get::<_, String>(0)?;
-                            let meta = r.get::<_, Option<String>>(1)?;
-                            let resolved = meta
-                                .as_deref()
-                                .and_then(|m| serde_json::from_str::<V>(m).ok())
-                                .and_then(|m| m["navigationTitle"].as_str().map(str::to_owned))
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(title);
-                            Ok(ps_db::safe_chapter_title(&resolved, chapter_index))
-                        })
-                        .ok()
-                });
-            if let Some(title) = saved {
-                v["chapterTitle"] = json!(title);
-            }
-        }
-        if let Some(title) = v["chapterTitle"].as_str().filter(|s| s.contains("[黑幕]")) {
-            v["chapterTitle"] = json!(ps_db::safe_chapter_title(title, chapter_index));
-        }
+        titles.apply(p, &mut v)?;
         if loc["publicationStatus"] == "unpublished" {
             v["publicationStatus"] = json!("unpublished");
         }
@@ -1046,7 +1185,11 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
                 let p = c.part(id)?;
                 let cursor = serde_json::from_value(query["cursor"].clone())?;
                 let page = p.search_page(Some(id), text(query, "term")?, cursor)?;
-                let result = serde_json::to_value(page)?;
+                let mut result = serde_json::to_value(page)?;
+                let mut titles = NavigationTitles::default();
+                for hit in result["hits"].as_array_mut().context("search hits")? {
+                    titles.apply(p, hit)?;
+                }
                 // Do not expose hits or the truncation flag after a live denial.
                 c.ensure_readable(p, id)?;
                 return Ok(result);
@@ -1054,15 +1197,20 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
             let mut personal_hits = Vec::new();
             let mut account_hits = Vec::new();
             for p in c.parts() {
+                let mut titles = NavigationTitles::default();
                 for hit in p.search(book, text(a, "query")?)? {
                     if p.scope == "device" {
-                        personal_hits.push(json!(hit));
+                        let mut item = json!(hit);
+                        titles.apply(p, &mut item)?;
+                        personal_hits.push(item);
                     } else {
                         let local_id = hit.book_id.clone();
                         let reference = Client::book_reference(p, &local_id)?
                             .unwrap_or_else(|| local_id.clone());
                         if !p.is_book_denied(&local_id)? && !p.is_book_denied(&reference)? {
-                            account_hits.push((json!(hit), local_id, reference));
+                            let mut item = json!(hit);
+                            titles.apply(p, &mut item)?;
+                            account_hits.push((item, local_id, reference));
                         }
                     }
                 }
@@ -1147,6 +1295,10 @@ pub fn execute(c: &Client, name: &str, a: &V) -> Result<V> {
         "reader_list_bookmarks" => {
             let p = c.part(book.context("book")?)?;
             out = positions::bookmarks(p, book.context("book")?)?;
+            let mut titles = NavigationTitles::default();
+            for item in &mut out {
+                titles.apply(p, item)?;
+            }
             c.ensure_readable(p, book.context("book")?)?;
         }
         "reader_toggle_bookmark" => {

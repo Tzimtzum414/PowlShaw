@@ -1,3 +1,4 @@
+mod catalog;
 mod chapter;
 pub(super) mod text;
 use super::*;
@@ -484,6 +485,7 @@ pub use upgrade::{upgrade_epub, upgrade_epub_prioritized};
 #[derive(Default)]
 struct Chapter {
     key: String,
+    toc_anchors: HashMap<String, Option<(i64, i64)>>,
     title: String,
     title_meta: serde_json::Value,
     html: String,
@@ -496,11 +498,14 @@ struct Chapter {
     notes: Vec<epub_notes::Resolved>,
 }
 impl Chapter {
-    fn page(key: &str, title: &str) -> Self {
+    fn page(key: &str, title_meta: serde_json::Value) -> Self {
         Self {
             key: key.into(),
-            title: title.into(),
-
+            title: title_meta["navigationTitle"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            title_meta,
             comic: true,
             ..Default::default()
         }
@@ -567,7 +572,8 @@ impl Chapter {
     fn save_title(&self, db: &Connection, spine: &str, index: usize) -> Result<()> {
         let meta = self.metadata(index);
         db.execute(
-            "UPDATE spine_items SET title=?,title_meta_json=? WHERE id=?",
+            "UPDATE spine_items SET title=?1,title_meta_json=?2
+             WHERE id=?3 AND (title IS NOT ?1 OR title_meta_json IS NOT ?2)",
             params![meta["navigationTitle"].as_str(), meta.to_string(), spine],
         )?;
         Ok(())
@@ -610,6 +616,7 @@ fn bind_image_refs(db: &Connection, book: &str, generation: i64) -> Result<()> {
 pub(super) struct Prepared {
     meta: Meta,
     chapters: Vec<Chapter>,
+    catalog: Vec<ps_db::ReaderTocNode>,
     semantic_complete: bool,
     presentation: publisher_layout::Presentation,
 }
@@ -641,17 +648,122 @@ impl Prepared {
         self.publish_notes(sink)
     }
 
+    // A slot repair may only have restored classifier data. Reuse the active
+    // definitions and their ranges if every source still addresses the same
+    // occurrence. A matching link count alone cannot establish this.
+    fn sources_match(&self, sink: &Sink, generation: i64) -> Result<bool> {
+        let mut stmt = sink.db.prepare(
+            "SELECT chapter_index,ordinal,paragraph_index,start_utf16,image_occurrence
+             FROM epub_links WHERE book_id=? AND generation=? ORDER BY chapter_index,ordinal",
+        )?;
+        let mut rows = stmt.query(params![sink.id, generation])?;
+        for (chapter, ch) in self.chapters.iter().enumerate() {
+            for (ordinal, note) in ch.notes.iter().enumerate() {
+                let Some(row) = rows.next()? else {
+                    return Ok(false);
+                };
+                if row.get::<_, usize>(0)? != chapter
+                    || row.get::<_, usize>(1)? != ordinal
+                    || row.get::<_, usize>(2)? != note.paragraph
+                    || row.get::<_, Option<usize>>(3)? != Some(note.start)
+                    || row.get::<_, Option<usize>>(4)? != note.image
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(rows.next()?.is_none())
+    }
+
+    fn refresh_after_image_repair(&self, sink: &Sink, text_changed: bool) -> Result<()> {
+        let (version, generation): (i64, i64) = sink.db.query_row(
+            "SELECT semantic_version,semantic_generation FROM local_books
+             WHERE id=? AND status!='taken_down'",
+            [sink.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ensure!(version <= EPUB_SEMANTIC_VERSION, "newer EPUB generation");
+        if text_changed
+            || version != EPUB_SEMANTIC_VERSION
+            || generation <= 0
+            || !self.sources_match(sink, generation)?
+        {
+            self.refresh_notes(sink)?;
+        } else {
+            bind_image_refs(sink.db, sink.id, generation)?;
+            self.refresh_catalog(sink)?;
+        }
+        Ok(())
+    }
+
+    // Catalog and titles can be repaired independently of chapter content and
+    // note generations. All callers already hold the book write transaction.
+    fn refresh_catalog(&self, sink: &Sink) -> Result<()> {
+        let db = sink.db;
+        let book = sink.id;
+        ensure!(!db.is_autocommit(), "EPUB catalog needs a transaction");
+        let mut stmt = db.prepare(
+            "SELECT id,ordinal,href,coalesce(stable_chapter_key,href)
+             FROM spine_items WHERE book_id=? ORDER BY ordinal",
+        )?;
+        let mut rows = stmt.query([book])?;
+        for (index, chapter) in self.chapters.iter().enumerate() {
+            let row = rows.next()?.context("missing EPUB spine item")?;
+            ensure!(
+                row.get::<_, usize>(1)? == index
+                    && row.get::<_, String>(2)? == chapter.key
+                    && row.get::<_, String>(3)? == chapter.key,
+                "EPUB spine changed"
+            );
+            chapter.save_title(db, &row.get::<_, String>(0)?, index)?;
+        }
+        ensure!(rows.next()?.is_none(), "EPUB spine changed");
+        let state: Option<(i64, bool)> = db
+            .query_row(
+                "SELECT catalog_version, catalog_generation>0 AND node_count=(
+                     SELECT count(*) FROM reader_toc_nodes n
+                     WHERE n.book_id=c.book_id AND n.generation=c.catalog_generation
+                 ) FROM reader_catalog_state c WHERE book_id=?",
+                [book],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        ensure!(
+            !matches!(state, Some((v, _)) if v > 1),
+            "newer EPUB catalog"
+        );
+        let current = if state == Some((1, true)) {
+            ps_db::read_reader_catalog(db, book)?
+        } else {
+            None
+        };
+        if !current.is_some_and(|mut old| {
+            // Ends are derived by the reader, never persisted in version one.
+            for node in &mut old.nodes {
+                node.end_target = None;
+            }
+            old.generation > 0 && old.nodes == self.catalog
+        }) {
+            ps_db::write_reader_catalog(db, book, &self.catalog)?;
+        }
+        ps_db::prune_reader_catalog(db, book)?;
+        Ok(())
+    }
+
     fn publish_notes(&self, sink: &Sink) -> Result<()> {
         ensure!(
             !sink.db.is_autocommit(),
             "EPUB publication needs a transaction"
         );
         let book = sink.id;
-        let generation: i64 = sink.db.query_row(
-            "SELECT semantic_generation+1 FROM local_books WHERE id=? AND status!='taken_down'",
+        let previous: i64 = sink.db.query_row(
+            "SELECT semantic_generation FROM local_books WHERE id=? AND status!='taken_down'",
             [book],
             |r| r.get(0),
         )?;
+        let generation = previous
+            .checked_add(1)
+            .context("EPUB generation overflow")?;
         let mut seen = HashMap::new();
         let count: usize = sink.db.query_row(
             "SELECT count(*) FROM spine_items WHERE book_id=?",
@@ -659,9 +771,13 @@ impl Prepared {
             |r| r.get(0),
         )?;
         ensure!(count == self.chapters.len(), "EPUB spine changed");
+        // A reset generation counter can leave detached v6 ranges behind.
+        // Clear just the incoming snapshot inside the publication transaction.
+        ps_db::clear_definition_ranges(sink.db, book, generation)?;
         for (chapter, ch) in self.chapters.iter().enumerate() {
             let spine: String = sink.db.query_row(
-                "SELECT id FROM spine_items WHERE book_id=? AND ordinal=? AND href=?",
+                "SELECT id FROM spine_items WHERE book_id=?1 AND ordinal=?2
+                 AND href=?3 AND coalesce(stable_chapter_key,href)=?3",
                 params![book, chapter, ch.key],
                 |r| r.get(0),
             )?;
@@ -681,9 +797,19 @@ impl Prepared {
         } else {
             2
         };
+        ensure!(
+            sink.db.execute(
+                "UPDATE local_books SET semantic_version=?1,semantic_generation=?2
+                 WHERE id=?3 AND semantic_generation=?4 AND status!='taken_down'",
+                params![version, generation, book, previous],
+            )? == 1,
+            "EPUB generation changed"
+        );
+        // Definition ranges belong to the same snapshot as the links. Remove
+        // their old rows before deleting the definitions they refer to.
         sink.db.execute(
-            "UPDATE local_books SET semantic_version=?1,semantic_generation=?2 WHERE id=?3",
-            params![version, generation, book],
+            "DELETE FROM epub_definition_ranges WHERE book_id=? AND generation<>?",
+            params![book, generation],
         )?;
         sink.db.execute(
             "DELETE FROM epub_links WHERE book_id=? AND generation<>?",
@@ -695,7 +821,21 @@ impl Prepared {
         )?;
         sink.db
             .execute("DELETE FROM epub_notes WHERE book_id=?", [book])?;
-        Ok(())
+        ensure!(
+            !sink.db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM epub_definition_ranges r
+                    LEFT JOIN epub_definitions d USING(book_id,generation,definition_id)
+                    LEFT JOIN spine_items s ON s.book_id=r.book_id AND s.ordinal=r.chapter_index
+                       AND coalesce(s.stable_chapter_key,s.href)=r.chapter_key
+                    WHERE r.book_id=?1 AND (r.generation<>?2 OR d.definition_id IS NULL OR s.id IS NULL)
+                )",
+                params![book, generation],
+                |r| r.get::<_, bool>(0),
+            )?,
+            "orphan EPUB definition range"
+        );
+        self.refresh_catalog(sink)
     }
 }
 
@@ -824,6 +964,275 @@ pub(super) fn prepare(file: &mut File, cover: bool, existing: Option<&Sink>) -> 
     bail!("import_no_readable_content (no readable EPUB package)")
 }
 
+// Resolve manifest ids first. A stale spine@toc must not mask an otherwise
+// usable NCX.
+fn toc_documents<'a>(
+    package: &Document,
+    items: &HashMap<&str, &'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let mut nav = None;
+    let mut ncx = package
+        .descendants()
+        .find(|n| n.has_tag_name("spine"))
+        .and_then(|n| n.attribute("toc"))
+        .and_then(|id| items.get(id.trim()).copied());
+    for item in package.descendants().filter(|n| n.has_tag_name("item")) {
+        let Some(&path) = item.attribute("id").and_then(|id| items.get(id)) else {
+            continue;
+        };
+        if nav.is_none()
+            && item
+                .attribute("properties")
+                .is_some_and(|s| s.split_ascii_whitespace().any(|property| property == "nav"))
+        {
+            nav = Some(path);
+        }
+        if ncx.is_none()
+            && item
+                .attribute("media-type")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/x-dtbncx+xml"))
+        {
+            ncx = Some(path);
+        }
+    }
+    (nav, ncx)
+}
+
+fn read_toc(
+    z: &mut ZipArchive<&mut File>,
+    entries: &Entries,
+    path: Option<&str>,
+) -> Vec<chapter::TocEntry> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let Some(raw) = read(z, path).ok().and_then(|bytes| text::xml(bytes).ok()) else {
+        return Vec::new();
+    };
+    let Ok(doc) = Document::parse(&raw) else {
+        return Vec::new();
+    };
+    // Keep the actual ZIP key for #id. Resolving an empty path relative to
+    // the OPF would lose the target or attach it to an unrelated chapter.
+    chapter::toc_tree(&doc, path, &|link| {
+        entries.resolve(path, link).map(str::to_owned)
+    })
+}
+
+// Record only requested ids. Walk the reading DOM and the actual stored text
+// together once. An unaligned prefix can prove an id exists, but cannot prove
+// an offset. Never search for a repeated caption in the chapter text.
+fn toc_anchors(
+    body: Node,
+    lines: &[String],
+    entries: &[chapter::Entry],
+) -> HashMap<String, Option<(i64, i64)>> {
+    let wanted: HashSet<_> = entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut anchors = HashMap::new();
+    if wanted.is_empty() {
+        return anchors;
+    }
+    let mut chars = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(p, line)| {
+            let mut offset = 0;
+            line.chars().map(move |c| {
+                let at = (p as i64, offset);
+                offset += c.len_utf16() as i64;
+                (c, at)
+            })
+        })
+        .filter(|(c, _)| !c.is_whitespace())
+        .peekable();
+    let mut aligned = true;
+    for node in body.descendants() {
+        if node.is_element()
+            && let Some(id) = epub_notes::identifier(node)
+            && wanted.contains(id)
+        {
+            let at = chars.peek().filter(|_| aligned).map(|(_, at)| *at);
+            anchors
+                .entry(id.to_owned())
+                .and_modify(|p| *p = None)
+                .or_insert(at);
+        }
+        if aligned && node.is_text() {
+            for c in node
+                .text()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+            {
+                if chars.next().map(|(stored, _)| stored) != Some(c) {
+                    aligned = false;
+                    break;
+                }
+            }
+        }
+    }
+    anchors
+}
+
+fn logical_catalog(
+    chapters: &[Chapter],
+    tree: &[chapter::TocEntry],
+    nav_entries: &HashSet<(Option<String>, String, String)>,
+) -> Vec<ps_db::ReaderTocNode> {
+    let spine: Vec<_> = chapters
+        .iter()
+        .map(|ch| catalog::CatalogPage {
+            chapter_key: &ch.key,
+            title_meta: &ch.title_meta,
+            role: None,
+        })
+        .collect();
+    let by_path: HashMap<_, _> = chapters
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| (ch.key.as_str(), i))
+        .collect();
+    let mut navigation = Vec::with_capacity(tree.len());
+    let mut parents = vec![None; tree.len()];
+    for entry in tree {
+        // Keep children of rejected targets under their nearest valid parent.
+        let parent_index = entry.parent.and_then(|p| parents[p]);
+        parents[entry.order] = parent_index;
+        let fragment = (!entry.fragment.is_empty()).then_some(entry.fragment.as_str());
+        let target = if let Some(path) = entry.path.as_deref() {
+            let Some(&index) = by_path.get(path) else {
+                continue;
+            };
+            let at = if let Some(id) = fragment {
+                let Some(at) = chapters[index].toc_anchors.get(id) else {
+                    continue;
+                };
+                *at
+            } else {
+                None
+            };
+            Some(catalog::ReaderTocTarget {
+                chapter_key: path.to_owned(),
+                chapter_index: index as i64,
+                paragraph_index: at.map(|p| p.0),
+                start_utf16: at.map(|p| p.1),
+            })
+        } else {
+            // A broken leaf is not a volume.
+            if tree
+                .get(entry.order + 1)
+                .is_none_or(|n| n.parent != Some(entry.order))
+            {
+                continue;
+            }
+            None
+        };
+        let source = if nav_entries.contains(&toc_identity(entry)) {
+            catalog::NavSource::Nav
+        } else {
+            catalog::NavSource::Ncx
+        };
+        parents[entry.order] = Some(navigation.len());
+        navigation.push(catalog::NavEntry {
+            parent_index,
+            title: &entry.label,
+            source,
+            target,
+            fragment,
+            role: None,
+        });
+    }
+    // The database allocates the durable generation on a changed snapshot.
+    let built = catalog::build_catalog(1, &spine, &navigation);
+    built
+        .nodes
+        .into_iter()
+        .map(|node| ps_db::ReaderTocNode {
+            id: node.id,
+            parent_id: node.parent_id,
+            order: node.order,
+            depth: node.depth,
+            // The v6 role column carries the specific page role. The window
+            // maps it back to the broader logical kind for the reader.
+            kind: if node.kind == "auxiliary" && node.title_source != "continuation" {
+                node.role.unwrap_or(node.kind)
+            } else {
+                node.kind
+            },
+            title: node.title,
+            title_source: node.title_source,
+            target: node.target.map(|at| ps_db::ReaderTocTarget {
+                chapter_key: at.chapter_key,
+                chapter_index: at.chapter_index,
+                paragraph_index: at.paragraph_index,
+                start_utf16: at.start_utf16,
+            }),
+            end_target: None,
+            fragment: node.fragment,
+            count_as_chapter: node.count_as_chapter,
+            default_collapsed: node.default_collapsed,
+        })
+        .collect()
+}
+
+fn toc_identity(entry: &chapter::TocEntry) -> (Option<String>, String, String) {
+    (
+        entry.path.clone(),
+        entry.fragment.clone(),
+        entry.label.clone(),
+    )
+}
+
+#[cfg(test)]
+mod catalog_import_tests {
+    use super::*;
+
+    #[test]
+    fn missing_manifest_ids_do_not_block_ncx() {
+        let doc = Document::parse(
+            r#"<package><manifest><item id="gone" properties="nav"/>
+            <item id="n" properties="scripted nav"/>
+            <item id="x" media-type="application/x-dtbncx+xml"/>
+            </manifest><spine toc="missing"/></package>"#,
+        )
+        .unwrap();
+        let items = HashMap::from([("n", "nav.xhtml"), ("x", "index.ncx")]);
+        assert_eq!(
+            toc_documents(&doc, &items),
+            (Some("nav.xhtml"), Some("index.ncx"))
+        );
+    }
+
+    #[test]
+    fn anchor_offsets_follow_stored_utf16_and_reject_missing_ids() {
+        let doc =
+            Document::parse(r#"<body><p>𠀀<a id="a"/>甲</p><p id="b">乙</p></body>"#).unwrap();
+        let entries = ["a", "b", "missing"].map(|id| chapter::Entry {
+            id: id.into(),
+            label: String::new(),
+        });
+        let anchors = toc_anchors(doc.root_element(), &["𠀀甲".into(), "乙".into()], &entries);
+        assert_eq!(anchors["a"], Some((0, 2)));
+        assert_eq!(anchors["b"], Some((1, 0)));
+        assert!(!anchors.contains_key("missing"));
+        let changed = toc_anchors(doc.root_element(), &["另文".into()], &entries);
+        assert_eq!(changed["a"], None);
+    }
+
+    #[test]
+    fn local_fragment_keeps_the_navigation_document_key() {
+        let doc = Document::parse(r##"<nav><ol><li><a href="#part">第一卷</a></li></ol></nav>"##)
+            .unwrap();
+        let tree = chapter::toc_tree(&doc, "OPS/nav.xhtml", &|_| None);
+        assert_eq!(tree[0].path.as_deref(), Some("OPS/nav.xhtml"));
+        assert_eq!(tree[0].fragment, "part");
+    }
+}
+
 fn parse_package<'a>(
     z: &mut ZipArchive<&mut File>,
     cover: bool,
@@ -932,35 +1341,14 @@ fn parse_package<'a>(
     let manifest: HashSet<_> = items.values().copied().collect();
     let mut first = Vec::new();
     let mut later = Vec::new();
-    let spine = doc.descendants().find(|n| n.has_tag_name("spine"));
-    let toc_item = doc
-        .descendants()
-        .find(|n| {
-            n.has_tag_name("item")
-                && n.attribute("properties")
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .any(|s| s == "nav")
-        })
-        .and_then(|n| n.attribute("id"));
-    let ncx_item = spine.and_then(|n| n.attribute("toc")).or_else(|| {
-        doc.descendants()
-            .find(|n| n.attribute("media-type") == Some("application/x-dtbncx+xml"))
-            .and_then(|n| n.attribute("id"))
-    });
-    // 目录损坏不影响读正文，章名退回正文标题。
-    let toc = [toc_item, ncx_item]
-        .into_iter()
-        .flatten()
-        .filter_map(|id| items.get(id))
-        .find_map(|path| {
-            let raw = text::xml(read(z, path).ok()?).ok()?;
-            let toc = chapter::toc(&Document::parse(&raw).ok()?, &|link| {
-                entries.resolve(path, link).map(str::to_owned)
-            });
-            (!toc.is_empty()).then_some(toc)
-        })
-        .unwrap_or_default();
+    let (nav_path, ncx_path) = toc_documents(doc, &items);
+    let nav = read_toc(z, entries, nav_path);
+    let nav_entries = nav.iter().map(toc_identity).collect();
+    let ncx = read_toc(z, entries, ncx_path.filter(|path| Some(*path) != nav_path));
+    let tree = chapter::merge_toc(nav, ncx);
+    // Only physical title lookup is grouped by path. The logical catalog
+    // retains global preorder, grouping nodes and repeated document targets.
+    let toc = chapter::toc_by_path(&tree);
     let mut seen = HashSet::new();
     let mut titles: HashSet<String> = HashSet::new();
     let mut notes = epub_notes::Notes::default();
@@ -997,7 +1385,12 @@ fn parse_package<'a>(
             if rasters.candidate(key) {
                 candidates.push(key);
                 if rasters.readable(z, key) {
-                    let mut page = Chapter::page(key, key);
+                    let title = if chapters.is_empty() || explicit.contains(&key) {
+                        ps_db::title_metadata("封面", chapters.len(), "page_role")
+                    } else {
+                        ps_db::title_metadata("", chapters.len(), "generated")
+                    };
+                    let mut page = Chapter::page(key, title);
                     page.size = read(z, key)
                         .and_then(|bytes| ps_reader_host::validate_image(&bytes))
                         .ok()
@@ -1043,7 +1436,7 @@ fn parse_package<'a>(
                 })
                 .map(value)
                 .filter(|t| !t.is_empty() && titles.insert(t.clone()));
-            let title_meta = chapter::metadata(
+            let mut title_meta = chapter::metadata(
                 body,
                 lines,
                 toc.get(key)
@@ -1053,6 +1446,12 @@ fn parse_package<'a>(
                 chapters.len(),
                 fixed,
             );
+            if chapters.is_empty()
+                && !lines.iter().any(|s| has_visible_text(s))
+                && (has_image || image_links(body).next().is_some())
+            {
+                title_meta = ps_db::title_metadata("封面", 0, "page_role");
+            }
             let title = title_meta["navigationTitle"].as_str().unwrap().to_owned();
             if !has_image && !lines.iter().any(|s| has_visible_text(s)) {
                 // Some EPUB 2 cover pages point at a single unlisted raster.
@@ -1066,7 +1465,7 @@ fn parse_package<'a>(
                     && rasters.readable(z, name)
                 {
                     ordinals.push(chapters.len());
-                    chapters.push(Chapter::page(name, &title));
+                    chapters.push(Chapter::page(name, title_meta));
                 }
                 continue;
             }
@@ -1104,7 +1503,7 @@ fn parse_package<'a>(
                 .unwrap_or(body);
             let lines = &page.chapter.lines;
             if usable {
-                if n.attribute("idref").is_some_and(|id| Some(id) == toc_item) {
+                if nav_path == Some(key) {
                     notes.mark_toc(ordinal);
                 }
                 let links = epub_notes::references(body, key, entries, &documents);
@@ -1133,6 +1532,9 @@ fn parse_package<'a>(
             };
             chapters.push(Chapter {
                 key: key.into(),
+                toc_anchors: toc
+                    .get(key)
+                    .map_or_else(HashMap::new, |entries| toc_anchors(body, lines, entries)),
                 title,
                 title_meta,
                 presentation: Some(data),
@@ -1180,6 +1582,7 @@ fn parse_package<'a>(
     Ok(Some(Prepared {
         semantic_complete: semantic_complete && !missing_view,
         meta,
+        catalog: logical_catalog(&chapters, &tree, &nav_entries),
         chapters,
         presentation: publisher.finish(has_styles, incomplete),
     }))
@@ -1223,6 +1626,7 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
         // its expected link count, then let the upgrader handle any older rows.
         upgrade::stamp_presentation(&sink, prepared.link_count())?;
         prepared.publish_upgrade(&tx, book, None, false)?;
+        prepared.refresh_catalog(&sink)?;
     }
 
     ensure!(
@@ -2056,6 +2460,7 @@ pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<
             .unwrap_or_default();
     let mut total = 0;
     let mut repaired_any = false;
+    let mut text_changed_any = false;
     for (spine, key, ordinal, digest) in rows {
         let bytes = read(&mut z, &key)?;
         total += bytes.len() as u64;
@@ -2142,13 +2547,22 @@ pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<
                 continue;
             }
         }
-        ps_db::content::write_chapter_content(&tx, &spine, &chapter.lines, Some(&chapter.html))?;
-        tx.execute(
-            "UPDATE spine_items SET content_digest=? WHERE id=?",
-            params![format!("{:x}", Sha256::digest(&chapter.html)), spine],
-        )?;
-        if !stored_digest {
+        let text_changed = stored.paragraphs != chapter.lines;
+        if text_changed || stored.html.as_deref() != Some(chapter.html.as_str()) {
+            ps_db::content::write_chapter_content(
+                &tx,
+                &spine,
+                &chapter.lines,
+                Some(&chapter.html),
+            )?;
+            tx.execute(
+                "UPDATE spine_items SET content_digest=? WHERE id=?",
+                params![format!("{:x}", Sha256::digest(&chapter.html)), spine],
+            )?;
+        }
+        if text_changed {
             ps_db::index_chapter(&tx, book, ordinal, &chapter.lines)?;
+            text_changed_any = true;
         }
         chapter.bind(&Sink::new(&tx, book)?, &spine)?;
         repaired_any = true;
@@ -2161,7 +2575,7 @@ pub fn repair_epub_images(p: &Partition, book: &str, file: &mut File) -> Result<
             // Do not publish a partial set of slots or lose old annotations.
             return Ok(());
         }
-        parsed.refresh_notes(&sink)?;
+        parsed.refresh_after_image_repair(&sink, text_changed_any)?;
     } else if repaired_any {
         let generation = tx.query_row(
             "SELECT semantic_generation FROM local_books WHERE id=?",

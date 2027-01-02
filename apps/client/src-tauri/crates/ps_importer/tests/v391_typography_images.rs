@@ -354,8 +354,9 @@ fn image_repair_and_upgrade_keep_only_the_current_printed_index() -> Result<()> 
     b.p.db
         .execute("UPDATE spine_image_slots SET classifier_version=1", [])?;
     ps_importer::repair_epub_images(&b.p, &b.id, &mut File::open(&b.path)?)?;
-    b.check_generation(2)?;
-    check_index(2)?;
+    // Restoring only the slot classification reuses the verified sources.
+    b.check_generation(1)?;
+    check_index(1)?;
     assert!(!EpubUpgrade::needed(&b.p.db, &b.id)?);
 
     // A v3.9.1 book still needs a full upgrade, even with unchanged prose.
@@ -368,8 +369,8 @@ fn image_repair_and_upgrade_keep_only_the_current_printed_index() -> Result<()> 
     )?;
     assert!(EpubUpgrade::needed(&b.p.db, &b.id)?);
     b.upgrade()?;
-    b.check_generation(3)?;
-    check_index(3)?;
+    b.check_generation(2)?;
+    check_index(2)?;
     assert_eq!(
         EpubUpgrade::run(
             &b.p,
@@ -380,13 +381,13 @@ fn image_repair_and_upgrade_keep_only_the_current_printed_index() -> Result<()> 
         )?,
         EpubUpgrade::Current
     );
-    check_index(3)?;
+    check_index(2)?;
     assert_eq!(
         EpubUpgrade::reparse(&b.p, &b.id, &mut File::open(&b.path)?, |_| {})?,
         EpubUpgrade::Upgraded
     );
-    b.check_generation(4)?;
-    check_index(4)
+    b.check_generation(3)?;
+    check_index(3)
 }
 
 #[test]

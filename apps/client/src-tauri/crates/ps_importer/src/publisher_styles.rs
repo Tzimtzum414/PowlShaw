@@ -1056,7 +1056,8 @@ fn named_role(token: &str) -> Option<&'static str> {
         | "illustration-caption" => "caption",
         "copyright" | "copyright-page" => "copyright",
         "titlepage" | "title-page" => "title_page",
-        "toc" | "contents" | "mulu" | "page-list" | "landmarks" => "toc",
+        "toc" | "contents" | "mulu" | "table-of-contents" | "toc-item" | "tocentry"
+        | "toc-list" | "page-list" | "landmarks" => "toc",
         "footnote"
         | "footnotes"
         | "endnote"
@@ -1120,6 +1121,169 @@ fn explicit_role(n: Node) -> Option<&'static str> {
     fallback
 }
 
+fn toc_title(n: Node) -> bool {
+    if !matches!(
+        n.tag_name().name(),
+        "title" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div"
+    ) {
+        return false;
+    }
+    let mut text = String::new();
+    for (index, part) in n.descendants().enumerate() {
+        if index >= 32 || part.has_tag_name("a") && part.has_attribute("href") {
+            return false;
+        }
+        if part.is_text() {
+            for c in part
+                .text()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+            {
+                if text.len() >= 16 {
+                    return false;
+                }
+                text.push(c);
+            }
+        }
+    }
+    matches!(
+        text.to_ascii_lowercase().as_str(),
+        "tableofcontents" | "contents" | "toc" | "目录" | "目錄" | "目次" | "总目录" | "總目錄"
+    )
+}
+
+// A printed contents heading alone is insufficient. Require links and stop
+// at the first prose outside those links, even in a frontmatter document.
+pub(super) fn is_toc_region(n: Node) -> bool {
+    if !n.is_element() {
+        return false;
+    }
+    if crate::epub_notes::is_toc_container(n) {
+        return true;
+    }
+    if !matches!(
+        n.tag_name().name(),
+        "body" | "section" | "article" | "main" | "nav" | "div" | "blockquote" | "p"
+    ) {
+        return false;
+    }
+    let title = n.first_element_child().filter(|a| toc_title(*a));
+    if title.is_none()
+        && !n.prev_sibling_element().is_some_and(toc_title)
+        && !(n.has_tag_name("body")
+            && n.document()
+                .root_element()
+                .first_element_child()
+                .filter(|a| a.has_tag_name("head"))
+                .and_then(|head| head.children().find(|a| a.has_tag_name("title")))
+                .is_some_and(toc_title))
+    {
+        return false;
+    }
+    let mut linked = false;
+    let mut skip = 0;
+    for a in n.descendants() {
+        if a.range().start < skip {
+            continue;
+        }
+        if is_single_note_container(a) {
+            return false;
+        }
+        if Some(a) == title || matches!(a.tag_name().name(), "script" | "style") {
+            skip = a.range().end;
+        } else if a.has_tag_name("a") && a.attribute("href").is_some_and(|h| !h.trim().is_empty()) {
+            linked = true;
+            skip = a.range().end;
+        } else if a.is_text()
+            && a.text().is_some_and(|s| {
+                s.chars()
+                    .any(|c| !c.is_whitespace() && !c.is_numeric() && !matches!(c, '.' | '·' | '…'))
+            })
+        {
+            return false;
+        }
+    }
+    linked
+}
+
+// A numbered destination can identify an aside, but never use the destination
+// number as the label of a reference. A plural collection is not one item.
+pub(crate) fn is_single_note_container(n: Node) -> bool {
+    if !matches!(
+        n.tag_name().name(),
+        "aside" | "div" | "section" | "article" | "blockquote" | "li" | "dd"
+    ) {
+        return false;
+    }
+    let mut single = false;
+    for token in [
+        n.attribute(("http://www.idpf.org/2007/ops", "type")),
+        n.attribute("role"),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(str::split_ascii_whitespace)
+    {
+        match token.to_ascii_lowercase().trim_start_matches("doc-") {
+            "footnote" | "endnote" | "rearnote" => single = true,
+            "notes" | "footnotes" | "endnotes" | "rearnotes" | "toc" => return false,
+            _ => {}
+        }
+    }
+    if single {
+        return true;
+    }
+    if !n.has_tag_name("aside") {
+        return false;
+    }
+    let mut item = false;
+    for token in n.attribute("class").unwrap_or("").split_ascii_whitespace() {
+        match token.to_ascii_lowercase().as_str() {
+            "notes" | "footnotes" | "endnotes" | "rearnotes" | "toc" => return false,
+            _ => item |= named_role(token) == Some("footnote"),
+        }
+    }
+    item || crate::epub_notes::identifier(n).is_some_and(|id| {
+        let id = id.trim_start_matches(['_', '-']).to_ascii_lowercase();
+        [
+            "fn", "ftn", "edn", "note", "footnote", "endnote", "rearnote",
+        ]
+        .iter()
+        .any(|prefix| {
+            id.strip_prefix(prefix).is_some_and(|tail| {
+                let digits = tail.trim_start_matches(['-', '_', ':', '.']);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+    })
+}
+
+// Weak converter classes can wrap an entire chapter. They must not make
+// unmarked paragraphs following an item inherit that item's footnote role.
+fn mixed_note_wrapper(n: Node) -> bool {
+    if !matches!(
+        n.tag_name().name(),
+        "body" | "main" | "article" | "div" | "section" | "aside"
+    ) {
+        return false;
+    }
+    let mut blocks = 0;
+    let mut plain = false;
+    for child in n.children().filter(Node::is_element) {
+        if matches!(
+            child.tag_name().name(),
+            "p" | "div" | "aside" | "section" | "blockquote"
+        ) {
+            blocks += 1;
+            plain |= !child.has_tag_name("aside")
+                && explicit_role(child) != Some("footnote")
+                && !is_single_note_container(child);
+        }
+    }
+    plain && blocks > 1
+}
+
 pub(super) fn role(n: Node) -> Option<&'static str> {
     let tag = n.tag_name().name();
     match tag {
@@ -1140,7 +1304,22 @@ pub(super) fn role(n: Node) -> Option<&'static str> {
         | "blockquote" => {}
         _ => return None,
     }
-    if let Some(r) = explicit_role(n) {
+    if is_toc_region(n) {
+        return Some("toc");
+    }
+    let explicit = explicit_role(n);
+    let single = is_single_note_container(n);
+    if single || explicit == Some("footnote") {
+        if (!single && mixed_note_wrapper(n))
+            || n.descendants()
+                .find(|a| matches!(a.tag_name().name(), "img" | "image"))
+                .is_some_and(crate::images::is_cover_image)
+        {
+            return None;
+        }
+        return Some("footnote");
+    }
+    if let Some(r) = explicit {
         return Some(r);
     }
     match tag {
@@ -1178,6 +1357,65 @@ mod tests {
         let mut sheet = Sheet::default();
         sheet.parse(css, |_| None);
         sheet.compute(doc.root_element(), &json!({})).unwrap()
+    }
+
+    #[test]
+    fn structural_roles_outweigh_converter_wrappers() {
+        for xml in [
+            "<blockquote role='doc-toc'><p><a href='x'>章</a></p></blockquote>",
+            "<div class='quote table-of-contents'><a href='x'>章</a></div>",
+            "<section><h2>Table of Contents</h2><p><a href='a'>A</a> … 1</p></section>",
+        ] {
+            assert_eq!(styled(xml, "")["semanticRole"], "toc", "{xml}");
+        }
+        for xml in [
+            "<blockquote><h2>Table of Contents</h2><p>正文</p></blockquote>",
+            "<blockquote><p><a href='a'>A</a></p></blockquote>",
+        ] {
+            assert_eq!(styled(xml, "")["semanticRole"], "quote", "{xml}");
+        }
+        assert!(
+            styled("<div class='note'><img src='cover.jpg'/></div>", "")["semanticRole"].is_null()
+        );
+        assert!(
+            styled(
+                "<div class='note'><p class='note'>A</p><p>B</p><p>C</p></div>",
+                ""
+            )["semanticRole"]
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn note_collections_and_unrelated_asides_are_not_single_items() {
+        let doc = Document::parse(
+            "<body><h1>目录</h1><section role='doc-endnote'><a href='#back'>1</a></section></body>",
+        )
+        .unwrap();
+        assert_eq!(role(doc.root_element()), None);
+        assert_eq!(
+            role(doc.root_element().last_element_child().unwrap()),
+            Some("footnote")
+        );
+        for (xml, expected) in [
+            ("<aside id='fn-12'/>", true),
+            ("<section role='doc-endnote'/>", true),
+            (
+                "<div xmlns:e='http://www.idpf.org/2007/ops' e:type='footnote'/>",
+                true,
+            ),
+            ("<aside role='doc-endnotes'/>", false),
+            ("<aside class='sidebar'/>", false),
+            ("<aside id='fnref12'/>", false),
+            ("<p class='note-text'/>", false),
+        ] {
+            let doc = Document::parse(xml).unwrap();
+            assert_eq!(
+                is_single_note_container(doc.root_element()),
+                expected,
+                "{xml}"
+            );
+        }
     }
 
     #[test]

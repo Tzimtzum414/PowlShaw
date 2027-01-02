@@ -3,6 +3,7 @@ import type {
   ReaderAnnotationKind,
   ReaderAnnotationMissingReason,
   ReaderDefinitionLocation,
+  ReaderDefinitionMetadata,
   ReaderInlineAnchor,
   ReaderInlineTargetCandidate,
   ReaderInternalTarget,
@@ -45,7 +46,7 @@ export interface ReaderInlineRefBase extends Partial<ReaderSemanticVersions> {
 }
 
 /** Preview in place. A resolved target or originalKind never implies navigation. */
-export interface ReaderAnnotationRef extends ReaderInlineRefBase {
+export interface ReaderAnnotationRef extends ReaderInlineRefBase, ReaderDefinitionMetadata {
   readonly channel: "annotation";
   readonly kind: ReaderAnnotationKind;
   readonly definitionId: string;
@@ -77,7 +78,8 @@ export type ReaderInlineReference = ReaderAnnotationRef | ReaderNavigationRef;
 /** Printed labels (including Roman numerals and ranges) are never reader page numbers.
  * An unresolved label can still be displayed without inventing a destination.
  */
-export interface ReaderIndexPageRef {
+export interface ReaderIndexPageRef
+  extends Partial<ReaderSemanticVersions>, ReaderDefinitionMetadata {
   readonly printedPageLabel: string;
   readonly definitionId?: string;
   readonly definitionLocation?: ReaderDefinitionLocation;

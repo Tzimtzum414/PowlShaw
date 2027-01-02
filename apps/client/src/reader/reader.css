@@ -11,11 +11,6 @@ html:has(.ps-reader-root) {
   /* Surface variables are scoped to the reader, including its dialog portal. */
   --reader-rule: var(--border-control, var(--ink-secondary));
   --reader-note-paper: var(--bg-sheet);
-  --reader-note-ink: color-mix(
-    in oklab,
-    var(--reading-accent, var(--accent-vermilion-ink)) 65%,
-    var(--ink-primary)
-  );
   --reader-wash: color-mix(in oklab, var(--reader-note-ink) 6%, var(--bg-sheet));
   --reader-fangsong: "Zhuque Fangsong", STFangsong, FangSong, var(--font-body-serif, serif);
   --reader-kai: "Kaiti SC", KaiTi, STKaiti, "LXGW WenKai", var(--font-body-serif, serif);
@@ -178,6 +173,8 @@ html:has(.ps-reader-root) {
 .reader-canvas {
   position: absolute;
   inset: 0;
+  /* Keep a gutter even with a zero custom margin. Pagination measures the inset frame. */
+  --meta-top: 12px;
   --reader-folio-edge: max(var(--reader-margin), var(--reader-edge));
 }
 .reader-canvas[data-placed="false"] {
@@ -233,6 +230,7 @@ html:has(.ps-reader-root) {
   box-sizing: border-box;
 }
 .reader-frame[data-mode="scroll"] {
+  scroll-padding-block-start: 8px;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior-x: none;
@@ -281,7 +279,7 @@ html:has(.ps-reader-root) {
   box-sizing: border-box;
 }
 .reader-frame[data-mode="scroll"] .reader-track {
-  padding-block: 4px 68px;
+  padding-block: 8px 68px;
 }
 .reader-frame[data-mode="paged"] .reader-track {
   height: var(--reader-paged-height, 100%);
@@ -393,16 +391,19 @@ html:has(.ps-reader-root) {
   ) {
   font-family: var(--reader-fangsong);
 }
-.reader-flow-group[data-kind="quote"] {
+/* Imported navigation may have a quote wrapper. Reserve the rule for
+   actual blockquotes and keep the TOC's normal paragraph alignment. */
+.reader-flow-group[data-kind="quote"]:not(:has([data-role="toc"])) {
   padding-inline: min(1.1em, 8%);
 }
-/* The resolver distinguishes long passages from short, opening quotations.
-   A rule belongs to the outer group only, including across column breaks. */
-.reader-flow-group[data-kind="quote"][data-rule="subtle"],
-:where([data-publisher-mode="uniform"])
-  .reader-flow-group[data-kind="quote"]:has(> [data-quoted] ~ [data-quoted]) {
-  border-inline-start: 1.5px solid var(--reader-rule);
-  border-radius: 0;
+blockquote.reader-flow-group[data-kind="quote"]:not(
+    .reader-flow-group[data-kind="quote"] *,
+    :has([data-role="toc"])
+  ) {
+  &[data-rule="subtle"],
+  :where([data-publisher-mode="uniform"]) &:has(> [data-quoted] ~ [data-quoted]) {
+    border-inline-start: 1.5px solid var(--reader-rule);
+  }
 }
 .reader-flow-group[data-kind="quote"] .reader-flow-group[data-kind="quote"] {
   border-inline-start: 0;
@@ -657,7 +658,44 @@ html:has(.ps-reader-root) {
   overflow-wrap: anywhere;
 }
 
-/* Keep endnotes in the chapter flow. Only the row owns a rule, never the list. */
+/* EndnoteList uses a button and hidden panel. Native details also works. */
+.endnote-section,
+section.reader-endnote-list {
+  margin-block: 1em;
+  min-inline-size: 0;
+  border-block-start: 1px solid var(--reader-rule);
+  color: var(--ink-primary);
+  text-indent: 0;
+  overflow-wrap: anywhere;
+
+  & > :is(summary, button[aria-expanded]) {
+    box-sizing: border-box;
+    inline-size: 100%;
+    min-block-size: 44px;
+    padding: 10px 4px;
+    border: 0;
+    background: transparent;
+    color: var(--reader-note-ink);
+    font: 500 14px/1.7 var(--font-ui);
+    text-align: start;
+    white-space: normal;
+    cursor: pointer;
+    break-inside: avoid;
+  }
+  &[open] > summary,
+  & > button[aria-expanded="true"] {
+    break-after: avoid;
+  }
+  & > button[aria-expanded="false"] + .reader-endnote-list {
+    display: none;
+  }
+  & > :is(summary, button):focus-visible {
+    outline: 2px solid var(--ink-primary);
+    outline-offset: -2px;
+  }
+}
+
+/* Keep individual notes in the chapter flow across column breaks. */
 .reader-endnote-list {
   --reader-fangsong: var(--font-marginalia, "Zhuque Fangsong", STFangsong, FangSong, serif);
   margin-inline: 0;
@@ -719,6 +757,61 @@ html:has(.ps-reader-root) {
 .reader-endnote :focus-visible {
   outline: 2px solid var(--ink-primary);
   outline-offset: -2px;
+}
+
+/* NoteCandidatePicker can also be a bare action list in the shared dialog. */
+.note-candidate-picker,
+.annotation-modal [tabindex="0"] > ul:has(> li > button) {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  background: var(--reader-note-paper, var(--bg-sheet));
+  color: var(--ink-primary);
+  text-align: start;
+  text-indent: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+
+  &:is(ol, ul),
+  & :is(ol, ul) {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  & li + li {
+    border-block-start: 1px solid var(--reader-rule);
+  }
+  & :is(button, [role="option"]) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 4px 8px;
+    box-sizing: border-box;
+    inline-size: 100%;
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    padding: 8px;
+    color: inherit;
+    font: 500 14px/1.6 var(--font-ui);
+    text-align: start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  & :is(button, [role="option"]) > * {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    white-space: normal;
+  }
+  & :is([aria-selected="true"], [aria-pressed="true"]) {
+    color: var(--reader-note-ink);
+    background: var(--reader-wash);
+    box-shadow: inset 2px 0 currentColor;
+  }
+  & :focus-visible {
+    outline: 2px solid var(--ink-primary);
+    outline-offset: -2px;
+  }
 }
 
 /* Older imports can repeat a group's role on the paragraph inside it. */
@@ -2062,6 +2155,11 @@ span.reader-drop-cap {
   padding: 10px 0 8px;
   border-bottom: 1px solid var(--reader-rule);
 }
+/* LogicalContents measures the sticky header into --toc-top. Keep that
+   clearance on each scroll target so it is counted once in either pane. */
+.reader-drawer > .ps-drawer-scroll:has(.reader-toc-header) {
+  padding-block-start: 8px;
+}
 .reader-toc-header {
   position: sticky;
   top: 0;
@@ -2101,34 +2199,98 @@ span.reader-drop-cap {
   min-width: 0;
   gap: 2px;
 }
-.reader-toc {
+/* Keep the disclosure and the chapter link as separate touch targets. */
+:where(.reader-side, .reader-toc) .toc-row {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-inline-size: 0;
+  padding-inline-start: calc(var(--toc-depth, 0) * min(16px, 4%));
+}
+:where(.reader-side, .reader-toc) {
+  & .toc-row[data-depth="0"] {
+    --toc-depth: 0;
+  }
+  & .toc-row[data-depth="1"] {
+    --toc-depth: 1;
+  }
+  & .toc-row[data-depth="2"] {
+    --toc-depth: 2;
+  }
+  & .toc-row[data-depth="3"] {
+    --toc-depth: 3;
+  }
+  & .toc-row[data-depth="4"] {
+    --toc-depth: 4;
+  }
+}
+.reader-side .reader-row:has(> .reader-toc) > button[aria-expanded],
+:where(.reader-side, .reader-toc) .toc-row > button[aria-expanded] {
+  display: inline-flex;
+  flex: 0 0 44px;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+.reader-toc.reader-entry,
+:where(.reader-side, .reader-toc) .toc-row > button:not([aria-expanded]) {
+  display: flex;
+  flex: 1 1 auto;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
+  min-inline-size: 0;
+  min-block-size: 44px;
   gap: 8px;
-  scroll-margin-block-start: 96px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-weight: 400;
   font-size: 14px;
 }
-.reader-toc[aria-current="location"] {
+.reader-toc.reader-entry,
+:where(.reader-side, .reader-toc) .toc-row > button {
+  scroll-margin-block-start: var(--toc-top, 108px);
+}
+.reader-toc[aria-current="location"],
+.reader-toc [aria-current="location"] {
   color: var(--reader-note-ink);
   font-weight: 500;
   box-shadow: inset 2px 0 var(--reader-note-ink);
 }
+/* LogicalContents already supplies the current label before the read status. */
+.reader-toc[aria-current="location"] .reader-toc-meta > :first-child {
+  color: var(--reader-note-ink);
+  white-space: nowrap;
+}
+.reader-toc:focus-visible,
+.reader-side .reader-row:has(> .reader-toc) > button:focus-visible,
+:where(.reader-side, .reader-toc) .toc-row > button:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: -2px;
+}
 .reader-toc-meta {
   display: flex;
   flex-wrap: wrap;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-inline-size: 0;
   justify-content: end;
   gap: 2px 8px;
   max-width: 48%;
   color: var(--ink-secondary);
+  font: 500 12px/1.5 var(--font-ui);
 }
 .reader-toc-meta > span {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .reader-entry mark {
   color: var(--reader-note-ink);

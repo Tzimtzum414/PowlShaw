@@ -364,7 +364,7 @@ pub(super) fn parse(f: &mut File, sink: &mut Sink) -> Result<Meta> {
                 );
                 std::borrow::Cow::Owned(html)
             };
-            chapters.parse_html(&html, sink, &meta.title, i, &mut section)?;
+            chapters.parse_html(&html, sink, i, &mut section)?;
             text.drain(..end);
         }
     }
@@ -415,6 +415,7 @@ struct Chapters {
     breaks: regex::Regex,
     headings: regex::Regex,
     heading_layout: Option<bool>,
+    continuation_title: Option<String>,
     images: Vec<u16>,
 }
 
@@ -425,6 +426,7 @@ impl Chapters {
             breaks: regex::Regex::new(r"(?i)</?mbp:pagebreak[^>]*>")?,
             headings: regex::Regex::new(r"(?i)<h[1-6]\b")?,
             heading_layout: None,
+            continuation_title: None,
             images: Vec::new(),
         })
     }
@@ -433,7 +435,6 @@ impl Chapters {
         &mut self,
         html: &str,
         sink: &mut Sink,
-        book: &str,
         record: usize,
         section: &mut usize,
     ) -> Result<()> {
@@ -448,17 +449,38 @@ impl Chapters {
                     format!("part-{record}-{section}")
                 };
                 let meta = if hidden || ps_db::hidden_opening(lines) {
+                    self.continuation_title = None;
                     ps_db::title_metadata("", sink.n, "generated")
                 } else if let Some(level) = level {
-                    plain::heading(
-                        &lines[0].chars().take(100).collect::<String>(),
-                        sink.n,
-                        level,
-                    )
-                } else if let Some(title) = archive::text::opening(lines) {
-                    ps_db::title_metadata(&title, sink.n, "opening")
+                    let mut title = lines[0].chars().take(100).collect::<String>();
+                    let meta = plain::heading(&title, sink.n, level);
+                    if !title.ends_with("（续）") {
+                        title.push_str("（续）");
+                    }
+                    self.continuation_title = Some(title);
+                    meta
+                } else if matches!(
+                    lines[0].trim(),
+                    "封面"
+                        | "扉页"
+                        | "版权页"
+                        | "版权声明"
+                        | "声明"
+                        | "献词"
+                        | "题献"
+                        | "题记"
+                        | "目录"
+                ) && !clean.contains("<pre")
+                    && !clean.contains("<code")
+                {
+                    self.continuation_title = None;
+                    ps_db::title_metadata(lines[0].trim(), sink.n, "page_role")
                 } else {
-                    ps_db::title_metadata(book, sink.n, "document_title")
+                    ps_db::title_metadata(
+                        self.continuation_title.as_deref().unwrap_or_default(),
+                        sink.n,
+                        "generated",
+                    )
                 };
                 sink.insert_clean(&key, meta, clean, lines, false)?;
                 *section += 1;
@@ -512,6 +534,15 @@ fn store_section(
             [b'<', b'h' | b'H', digit @ b'1'..=b'6'] => Some(usize::from(*digit - b'0')),
             _ => None,
         });
+    // Empty headings produce no paragraph. The next paragraph is still prose.
+    if level.is_some()
+        && let Some((heading, _)) = html.split_once("</h")
+        && !ps_reader_host::illustrated_lines(heading)
+            .iter()
+            .any(|(text, _)| has_visible_text(text))
+    {
+        level = None;
+    }
     let hidden = ps_db::hidden_opening(&paragraphs);
     if !heading_layout && paragraphs.iter().all(|p| p.len() <= CHAPTER_BYTES) {
         return store(html, &paragraphs, level, hidden);
@@ -565,6 +596,58 @@ fn collect_image_records(html: &str, images: &mut Vec<u16>) {
         }
     }
 }
+#[test]
+fn kindle_titles_follow_headings_across_pages_and_windows() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let p = Partition::open(root.path(), "device")?;
+    p.db.execute(
+        "INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+         VALUES('kindle','local','kindle','书名','MOBI',0)",
+        [],
+    )?;
+    let mut sink = Sink::new(&p.db, "kindle")?;
+    let mut chapters = Chapters::new()?;
+    for (record, html) in [
+        "<p>没有标题的正文。</p><mbp:pagebreak/><h1></h1><p>仍是正文。</p>",
+        "<h2>渡口</h2><p>一。</p><mbp:pagebreak/><p>二。</p>",
+        "<p>三。</p><mbp:pagebreak/><h1>[黑幕]隐去</h1><p>四。</p>",
+        "<p>版权页</p><mbp:pagebreak/><p>末页正文。</p>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut section = 0;
+        chapters.parse_html(html, &mut sink, record + 1, &mut section)?;
+    }
+    let mut query = p.db.prepare(
+        "SELECT title, title_meta_json FROM spine_items WHERE book_id='kindle' ORDER BY ordinal",
+    )?;
+    let mut rows = query.query([])?;
+    for (expected, source) in [
+        ("未命名章节 1", "generated"),
+        ("未命名章节 2", "generated"),
+        ("渡口", "heading"),
+        ("渡口（续）", "generated"),
+        ("渡口（续）", "generated"),
+        ("未命名章节 6", "generated"),
+        ("版权页", "page_role"),
+        ("未命名章节 8", "generated"),
+    ] {
+        let row = rows.next()?.unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        assert_eq!(row.get::<_, String>(0)?, expected);
+        assert_eq!(meta["navigationTitle"], expected);
+        assert_eq!(meta["source"], source);
+        if source == "heading" {
+            assert_eq!(meta["headingLevel"], 2);
+        } else {
+            assert_eq!(meta["display"], "none");
+        }
+    }
+    assert!(rows.next()?.is_none());
+    Ok(())
+}
+
 #[test]
 fn palm_backreference() {
     assert_eq!(palm(b"abc\x80\x18\xc1").unwrap(), b"abcabc A");

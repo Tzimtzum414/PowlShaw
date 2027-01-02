@@ -63,7 +63,7 @@ fn large_v3_upgrade_queues_only_readable_text_and_reopens_without_writes() -> Re
         reopened
             .db
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     assert_eq!(reopened.pending_fts_count()?, 2);
@@ -149,14 +149,14 @@ fn old_v4_adds_semantics_atomically_and_reopens_read_only() -> Result<()> {
     drop(p);
     let p = Partition::open(root.path(), "device")?;
     assert!(p.db.query_row(
-        "SELECT user_version=5
+        "SELECT user_version=6
          AND EXISTS(SELECT 1 FROM pragma_table_info('epub_links') WHERE name='target_occurrence')
          AND EXISTS(SELECT 1 FROM pragma_table_info('epub_definitions') WHERE name='has_heimu')
          FROM pragma_user_version",
         [],
         |r| r.get::<_, bool>(0)
     )?);
-    assert!(p.db.query_row("SELECT semantic_version=0 AND semantic_generation=0 AND (SELECT title='第 1 章' AND title_meta_json IS NULL FROM spine_items)
+    assert!(p.db.query_row("SELECT semantic_version=0 AND semantic_generation=0 AND (SELECT title='未命名章节 1' AND title_meta_json IS NULL FROM spine_items)
  AND (SELECT count(*) FROM epub_links)=0 AND (SELECT count(*) FROM epub_definitions)=0 AND (SELECT count(*) FROM marks)=1 AND (SELECT count(*) FROM bookmarks)=1 AND (SELECT count(*) FROM reading_progress)=1 FROM local_books",[],|r|r.get::<_,bool>(0))?);
     p.db.execute_batch("BEGIN IMMEDIATE")?;
     let reader = Partition::open(root.path(), "device")?;

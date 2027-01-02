@@ -1,5 +1,6 @@
 //! Definition reads share the published snapshot, never a chapter window.
 use super::*;
+use semantics::ReaderDefinitionRange;
 
 const HEIMU: &str = "[黑幕]";
 
@@ -23,7 +24,14 @@ impl Client {
         ensure!(current == generation, "stale annotation");
         let body = if generation > 0 && (1..=ps_importer::EPUB_SEMANTIC_VERSION).contains(&version)
         {
-            definition(&tx, book, generation, id, request.get("candidateId"))?
+            definition(
+                &tx,
+                book,
+                generation,
+                version,
+                id,
+                request.get("candidateId"),
+            )?
         } else {
             None
         };
@@ -46,7 +54,7 @@ fn response(id: &str, body: &str, truncated: bool, hidden: bool) -> V {
     let hidden = hidden || body.contains(HEIMU);
     let mut value = json!({"id":id, "body":if hidden { HEIMU } else { body },
         "truncated":truncated, "hasHeimu":hidden,
-        "completeness":if truncated { "truncated" } else { "complete" }});
+        "completeness":if truncated { "partial" } else { "complete" }});
     if !hidden && body.trim().is_empty() {
         value["previewKind"] = json!("unavailable");
         value["completeness"] = json!("missing");
@@ -59,11 +67,11 @@ struct Target<'a> {
     key: Option<&'a str>,
     chapter: u64,
     paragraph: u64,
-    start: usize,
-    end: Option<(u64, usize)>,
+    start: u64,
 }
 
-fn byte_offset(line: &str, utf16: usize) -> Option<usize> {
+fn byte_offset(line: &str, utf16: u64) -> Option<usize> {
+    let utf16 = usize::try_from(utf16).ok()?;
     if !positions::is_boundary(line, utf16) {
         return None;
     }
@@ -78,10 +86,53 @@ fn byte_offset(line: &str, utf16: usize) -> Option<usize> {
 }
 
 impl Target<'_> {
-    // Only read the stored destination. Never scan adjacent paragraphs or
-    // reinterpret a printed page label as an ordinal.
-    fn read(&self, db: &rusqlite::Connection, book: &str) -> Result<Option<String>> {
-        let last = self.end.map_or(self.paragraph, |(p, _)| p);
+    fn candidate_range<'r>(
+        &self,
+        item: &V,
+        ranges: &'r [ReaderDefinitionRange],
+    ) -> Option<&'r ReaderDefinitionRange> {
+        // The importer deduplicates spans across candidates. A choice index
+        // is not a range ordinal, and JSON alone can never supply a bound.
+        let hint = match item.get("ranges").or_else(|| item.get("definitionRanges")) {
+            Some(value) => match value.as_array()?.as_slice() {
+                [span] => Some(span),
+                [] => None,
+                _ => return None,
+            },
+            None => None,
+        };
+        let mut matching = ranges.iter().filter(|range| {
+            self.key == Some(range.chapter_key.as_str())
+                && self.chapter == range.chapter_index
+                && match hint {
+                    Some(span) => {
+                        span["chapterKey"] == range.chapter_key
+                            && span["chapterIndex"] == range.chapter_index
+                            && span["startParagraphIndex"] == range.start_paragraph_index
+                            && span["startUtf16"] == range.start_utf16
+                            && span["endParagraphIndex"] == range.end_paragraph_index
+                            && span["endUtf16"] == range.end_utf16
+                    }
+                    None => {
+                        self.paragraph == range.start_paragraph_index
+                            && self.start == range.start_utf16
+                    }
+                }
+        });
+        let range = matching.next()?;
+        matching.next().is_none().then_some(range)
+    }
+
+    // A point target can only check concealment. It never authorizes text.
+    fn read(
+        &self,
+        db: &rusqlite::Connection,
+        book: &str,
+        (last, end): (u64, u64),
+    ) -> Result<Option<String>> {
+        if (last, end) < (self.paragraph, self.start) {
+            return Ok(None);
+        }
         let mut query = db.prepare_cached(
                 "WITH target AS MATERIALIZED (
                 SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)) AS lines
@@ -99,9 +150,17 @@ impl Target<'_> {
             if row.get::<_, u64>(0)? != paragraph {
                 return Ok(None);
             }
+            if paragraph == last && paragraph != self.paragraph && end == 0 {
+                // The separator is inside the span, the next paragraph is not.
+                body.push_str("\n\n");
+                break;
+            }
             let line = row.get_ref(1)?.as_str()?;
             if line.contains(HEIMU) {
                 return Ok(Some(HEIMU.to_owned()));
+            }
+            if (last, end) == (self.paragraph, self.start) {
+                return Ok(None);
             }
             let start = if paragraph == self.paragraph {
                 self.start
@@ -111,10 +170,8 @@ impl Target<'_> {
             let Some(from) = byte_offset(line, start) else {
                 return Ok(None);
             };
-            let to = if let Some((end, offset)) = self.end
-                && paragraph == end
-            {
-                let Some(to) = byte_offset(line, offset) else {
+            let to = if paragraph == last {
+                let Some(to) = byte_offset(line, end) else {
                     return Ok(None);
                 };
                 to
@@ -129,7 +186,7 @@ impl Target<'_> {
             }
             body.push_str(part);
         }
-        Ok(Some(body))
+        Ok((!body.is_empty()).then_some(body))
     }
 }
 
@@ -137,10 +194,17 @@ fn definition(
     db: &rusqlite::Connection,
     book: &str,
     generation: u64,
+    version: i64,
     id: &str,
     candidate: Option<&V>,
 ) -> Result<Option<V>> {
-    let mut query = db.prepare_cached(semantics::DEFINITION_SQL)?;
+    // During repair a V3 book can still be opened before the v6 migration.
+    let mut query = db.prepare_cached(if version >= 4 {
+        semantics::DEFINITION_SQL
+    } else {
+        "SELECT d.* FROM epub_definitions d
+         WHERE d.book_id=? AND d.generation=? AND d.definition_id=?"
+    })?;
     let mut rows = query.query(params![book, generation, id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -183,6 +247,11 @@ fn definition(
     {
         return Ok(Some(response(id, HEIMU, false, true)));
     }
+    // DEFINITION_SQL joins epub_definition_ranges to the live chapter key
+    // and scopes reader_ranges to this book, generation and definition.
+    let ranges: Vec<ReaderDefinitionRange> = string("reader_ranges")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
     if let Some(candidate) = candidate {
         // Match the id emitted by semantics::candidate, including its original
         // position before invalid candidates were filtered out.
@@ -201,15 +270,24 @@ fn definition(
             paragraph: dest["paragraphIndex"]
                 .as_u64()
                 .context("candidate paragraph")?,
-            start: usize::try_from(dest["startUtf16"].as_u64().context("candidate offset")?)?,
-            end: None,
+            start: dest["startUtf16"].as_u64().context("candidate offset")?,
         };
-        let excerpt = item["excerpt"].as_str().unwrap_or_default();
-        return Ok(Some(expand(db, book, id, target, excerpt, false)?));
+        let exact = target.candidate_range(item, &ranges);
+        let excerpt = item["excerpt"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| item["body"].as_str())
+            .unwrap_or_default();
+        let mut value = expand(db, book, id, Some(target), exact, excerpt)?;
+        // The reader verifies both the selected ID and its bounds before
+        // replacing a candidate's local preview.
+        value["candidateId"] = candidate.clone();
+        return Ok(Some(value));
     }
-    let truncated = projected["truncated"] == true;
     let preview = string("preview_kind");
-    if projected.get("missingReason").is_some() {
+    if projected.get("missingReason").is_some()
+        && !(projected["missingReason"] == "definition_missing" && ranges.len() == 1)
+    {
         projected["previewKind"] = json!("unavailable");
         return Ok(Some(projected));
     }
@@ -217,72 +295,92 @@ fn definition(
     let excerpt = preview == Some("excerpt")
         || string("printed_page_label").is_some()
         || string("kind") == Some("index");
-    if (truncated || excerpt)
-        && choices.len() <= 1
-        && !body.is_empty()
-        && preview != Some("image")
-        && let Some(key) = string("target_chapter_key").filter(|key| !key.is_empty())
-        && let Some(chapter) = row.get("target_chapter")?
-        && let Some(paragraph) = row.get("target_paragraph")?
+    if choices.len() > 1
+        || preview == Some("image")
+        || (ranges.is_empty()
+            && !excerpt
+            && projected["truncated"] != true
+            && projected["completeness"] != "partial")
     {
-        let location = &projected["definitionLocation"];
-        if location.is_null()
-            && (semantics::present(row, "target_end_paragraph")
-                || semantics::present(row, "target_end_utf16"))
-        {
-            // A broken bound is not permission to read the rest of the paragraph.
-            return Ok(Some(projected));
-        }
-        let start = match location["startUtf16"].as_u64() {
-            Some(value) => usize::try_from(value)?,
-            None => row
-                .get::<_, Option<usize>>("target_offset_utf16")?
-                .unwrap_or_default(),
-        };
-        let end = location["endParagraphIndex"]
-            .as_u64()
-            .zip(
-                location["endUtf16"]
-                    .as_u64()
-                    .and_then(|u| usize::try_from(u).ok()),
-            )
-            .filter(|end| *end > (paragraph, start));
-        let target = Target {
-            key: Some(key),
+        return Ok(Some(projected));
+    }
+    // The jump may precede the marker or even land in a different chapter.
+    // DEFINITION_SQL verifies the owner of the actual span independently.
+    let exact = match ranges.as_slice() {
+        [range] => Some(range),
+        _ => None,
+    };
+    let point = if exact.is_none() {
+        let chapter = row.get::<_, u64>("target_chapter").ok();
+        let paragraph = row.get::<_, u64>("target_paragraph").ok();
+        chapter.zip(paragraph).map(|(chapter, paragraph)| Target {
+            key: string("target_chapter_key"),
             chapter,
             paragraph,
-            start,
-            end,
-        };
-        let mut expanded = expand(db, book, id, target, body, truncated)?;
-        if !location.is_null() {
-            expanded["definitionLocation"] = location.clone();
+            start: 0,
+        })
+    } else {
+        None
+    };
+    let mut expanded = expand(db, book, id, point, exact, body)?;
+    if expanded["hasHeimu"] != true {
+        if let Some(kind) = projected.get("kind") {
+            expanded["kind"] = kind.clone();
         }
-        return Ok(Some(expanded));
+        if expanded["body"] == projected["body"] {
+            for field in ["runs", "paragraphs"] {
+                if let Some(value) = projected.get(field) {
+                    expanded[field] = value.clone();
+                }
+            }
+        }
     }
-    Ok(Some(projected))
+    Ok(Some(expanded))
 }
 
 fn expand(
     db: &rusqlite::Connection,
     book: &str,
     id: &str,
-    target: Target<'_>,
+    point: Option<Target<'_>>,
+    exact: Option<&ReaderDefinitionRange>,
     excerpt: &str,
-    known_truncated: bool,
 ) -> Result<V> {
-    if let Some(line) = target.read(db, book)? {
-        let line = line.trim_start();
-        if line == HEIMU
-            || (!excerpt.trim().is_empty()
-                && line.starts_with(excerpt.trim())
-                && (!known_truncated || line.len() > excerpt.trim().len()))
-        {
-            return Ok(response(id, line, false, false));
+    if let Some(range) = exact {
+        let target = Target {
+            key: Some(&range.chapter_key),
+            chapter: range.chapter_index,
+            paragraph: range.start_paragraph_index,
+            start: range.start_utf16,
+        };
+        let end = (range.end_paragraph_index, range.end_utf16);
+        if let Some(body) = target.read(db, book, end)? {
+            let mut value = response(id, &body, false, false);
+            if value["hasHeimu"] != true {
+                value["definitionLocation"] = json!({
+                    "chapterKey":range.chapter_key, "chapterIndex":range.chapter_index,
+                    "startParagraphIndex":range.start_paragraph_index, "startUtf16":range.start_utf16,
+                    "endParagraphIndex":range.end_paragraph_index, "endUtf16":range.end_utf16
+                });
+            }
+            return Ok(value);
         }
+    } else if let Some(target) = point
+        && target
+            .read(db, book, (target.paragraph, target.start))?
+            .is_some()
+    {
+        return Ok(response(id, HEIMU, false, true));
     }
-    // Preserve the original when its source is missing, stale or ambiguous.
-    Ok(response(id, excerpt, true, false))
+    let mut value = response(id, excerpt, true, false);
+    if value["completeness"] == "partial" {
+        value["missingReason"] = if exact.is_some() {
+            json!("invalid_anchor")
+        } else {
+            json!("target_missing")
+        };
+    }
+    Ok(value)
 }
 
 fn legacy(db: &rusqlite::Connection, book: &str, id: &str) -> Result<V> {
@@ -297,7 +395,7 @@ fn legacy(db: &rusqlite::Connection, book: &str, id: &str) -> Result<V> {
         "legacy note id"
     );
     let mut query = db.prepare_cached(
-        "SELECT n.body_text,n.label,n.target_chapter,n.target_paragraph
+        "SELECT n.body_text,n.target_chapter,n.target_paragraph
          FROM epub_notes n JOIN spine_items s ON s.id=n.spine_id AND s.book_id=n.book_id
            AND s.ordinal=n.chapter_index
          WHERE n.book_id=? AND n.chapter_index=? AND n.paragraph_index=? AND n.ordinal=?",
@@ -307,26 +405,19 @@ fn legacy(db: &rusqlite::Connection, book: &str, id: &str) -> Result<V> {
     let body = row.get_ref(0)?.as_str()?;
     // The old table has a 16384-character CHECK and no truncation flag.
     let clipped = body.chars().count() == 16_384;
-    if clipped && let (Some(chapter), Some(paragraph)) = (row.get(2)?, row.get(3)?) {
-        let target = Target {
-            key: None,
-            chapter,
-            paragraph,
-            start: 0,
-            end: None,
-        };
-        if let Some(line) = target.read(db, book)? {
-            let label = row.get_ref(1)?.as_str()?;
-            let text = line
-                .strip_prefix(&format!("{label}:"))
-                .unwrap_or(&line)
-                .trim_start();
-            if text == HEIMU || (text.starts_with(body) && text.len() > body.len()) {
-                return Ok(response(id, text, false, false));
-            }
-        }
+    if clipped {
+        let point = row
+            .get::<_, Option<u64>>(1)?
+            .zip(row.get(2)?)
+            .map(|(chapter, paragraph)| Target {
+                key: None,
+                chapter,
+                paragraph,
+                start: 0,
+            });
+        return expand(db, book, id, point, None, body);
     }
-    Ok(response(id, body, clipped, false))
+    Ok(response(id, body, false, false))
 }
 
 #[cfg(all(test, desktop))]
@@ -337,7 +428,7 @@ mod tests {
         let c = test_client(root)?;
         c.personal.db.execute_batch(
             r#"INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at,semantic_version,semantic_generation)
-               VALUES('b','local','b','book','TXT',0,2,7);
+               VALUES('b','local','b','book','TXT',0,4,7);
                INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,paragraphs_json)
                VALUES ('s','b',0,'chapter','source',1,'["A1B1"]'),
                       ('t','b',9,'chapter','notes',2,'["target"]');
@@ -356,6 +447,22 @@ mod tests {
 
     fn request(id: &str) -> V {
         json!({"mode":"annotationBody","definitionId":id,"semanticGeneration":7})
+    }
+
+    // test_client opens a migrated partition. Exercise the real v6 key and CHECKs.
+    fn insert_range(
+        db: &rusqlite::Connection,
+        ordinal: i64,
+        (first, start): (i64, i64),
+        (last, end): (i64, i64),
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO epub_definition_ranges(book_id,generation,definition_id,ordinal,
+                chapter_key,chapter_index,start_paragraph,start_utf16,end_paragraph,end_utf16,evidence)
+             VALUES ('b',7,'d',?,'notes',9,?,?,?,?,'explicit_container')",
+            params![ordinal, first, start, last, end],
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -411,45 +518,58 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut c = fixture(root.path())?;
         c.personal.db.execute_batch(
-            "ALTER TABLE epub_definitions ADD COLUMN target_end_paragraph INTEGER;
-             ALTER TABLE epub_definitions ADD COLUMN target_end_utf16 INTEGER;
-             UPDATE epub_definitions SET kind='endnote',target_offset_utf16=2,
-                    target_end_paragraph=1,target_end_utf16=3,body_text='开',truncated=1;",
+            "UPDATE epub_definitions SET kind='endnote',target_offset_utf16=2,body_text='开',truncated=1;",
         )?;
+        insert_range(&c.personal.db, 0, (0, 2), (1, 3))?;
         ps_db::content::write_chapter_content(
             &c.personal.db,
             "t",
             &["𠮷开头".into(), "末𠮷不能带出".into(), "下一条".into()],
             None,
         )?;
+        let result = c.load_window("b", &request("d"))?;
         let chapter = c.load_window("b", &json!({"mode":"chapter","chapterIndex":0}))?;
-        let location = &chapter["chapters"][0]["annotationBodies"]["d"]["definitionLocation"];
         assert_eq!(
-            location,
-            &json!({"chapterKey":"notes","chapterIndex":9,
+            chapter["chapters"][0]["annotationBodies"]["d"]["definitionLocation"],
+            result["definitionLocation"]
+        );
+        assert_eq!(
+            result["definitionLocation"],
+            json!({"chapterKey":"notes","chapterIndex":9,
             "startParagraphIndex":0,"startUtf16":2,"endParagraphIndex":1,"endUtf16":3})
         );
-        let result = c.load_window("b", &request("d"))?;
         assert_eq!(result["body"], "开头\n\n末𠮷");
         assert_eq!(result["semanticGeneration"], 7);
-        assert_eq!(&result["definitionLocation"], location);
         assert_eq!(result["completeness"], "complete");
         c.personal
             .db
-            .execute_batch("UPDATE epub_definitions SET target_end_utf16=2")?;
+            .execute_batch("UPDATE epub_definition_ranges SET end_utf16=0")?;
+        assert_eq!(c.load_window("b", &request("d"))?["body"], "开头\n\n");
+        c.personal
+            .db
+            .execute_batch("UPDATE epub_definition_ranges SET end_utf16=99")?;
+        let beyond = c.load_window("b", &request("d"))?;
+        assert_eq!(beyond["body"], "开");
+        assert_eq!(beyond["completeness"], "partial");
+        c.personal
+            .db
+            .execute_batch("UPDATE epub_definition_ranges SET end_utf16=2")?;
         let split = c.load_window("b", &request("d"))?;
         assert_eq!(split["body"], "开");
         assert_eq!(split["truncated"], true);
-        c.personal.db.execute_batch(
-            "UPDATE epub_definitions SET target_end_paragraph=0,target_end_utf16=1",
-        )?;
-        let reversed = c.load_window("b", &request("d"))?;
-        assert_eq!(reversed["body"], "开");
-        assert_eq!(reversed["truncated"], true);
-        assert!(reversed.get("definitionLocation").is_none());
-        c.personal.db.execute_batch(
-            "UPDATE epub_definitions SET target_end_paragraph=1,target_end_utf16=2",
-        )?;
+        assert_eq!(split["completeness"], "partial");
+        assert_eq!(split["missingReason"], "invalid_anchor");
+        assert!(split.get("definitionLocation").is_none());
+        assert!(insert_range(&c.personal.db, 1, (0, 2), (0, 1)).is_err());
+        c.personal
+            .db
+            .execute_batch("UPDATE epub_definition_ranges SET start_utf16=1,end_utf16=3")?;
+        let split_start = c.load_window("b", &request("d"))?;
+        assert_eq!(split_start["body"], "开");
+        assert_eq!(split_start["completeness"], "partial");
+        c.personal
+            .db
+            .execute_batch("UPDATE epub_definition_ranges SET start_utf16=2,end_utf16=2")?;
         ps_db::content::write_chapter_content(
             &c.personal.db,
             "t",
@@ -457,6 +577,61 @@ mod tests {
             None,
         )?;
         assert_eq!(c.load_window("b", &request("d"))?["body"], HEIMU);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_body_uses_only_its_own_range_even_when_the_jump_differs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        c.personal.db.execute_batch(
+            r#"UPDATE spine_items SET paragraphs_json='["①甲注②乙注正文"]' WHERE id='t';
+               UPDATE epub_definitions SET body_text='甲注②乙注正文',
+                   target_chapter_key='source',target_chapter=0;
+               INSERT INTO local_books(id,source_kind,stable_identity,title,format,created_at)
+                 VALUES('x','local','x','other','TXT',0);
+               INSERT INTO epub_definition_ranges VALUES
+                 ('b',6,'d',0,'notes',9,0,1,0,8,'explicit_container',0),
+                 ('b',7,'other',0,'notes',9,0,4,0,6,'explicit_container',0),
+                 ('x',7,'d',0,'notes',9,0,1,0,8,'explicit_container',0);"#,
+        )?;
+        insert_range(&c.personal.db, 0, (0, 1), (0, 3))?;
+        let result = c.load_window("b", &request("d"))?;
+        assert_eq!(result["body"], "甲注");
+        assert_eq!(result["completeness"], "complete");
+        assert_eq!(result["definitionLocation"]["chapterKey"], "notes");
+        assert_eq!(result["definitionLocation"]["endUtf16"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn old_or_unscoped_ranges_cannot_complete_a_truncated_note() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        c.personal.db.execute_batch(
+            r#"UPDATE spine_items SET paragraphs_json='["摘录剩余②另一注正文"]' WHERE id='t';
+               UPDATE epub_definitions SET body_text='摘录',truncated=1;
+               UPDATE local_books SET semantic_version=3;"#,
+        )?;
+        insert_range(&c.personal.db, 0, (0, 0), (0, 4))?;
+        let v3 = c.load_window("b", &request("d"))?;
+        assert_eq!(v3["body"], "摘录");
+        assert_eq!(v3["completeness"], "partial");
+        assert_eq!(v3["missingReason"], "target_missing");
+        assert!(v3.get("definitionLocation").is_none());
+        c.personal.db.execute_batch(
+            "UPDATE local_books SET semantic_version=4;
+             UPDATE epub_definition_ranges SET generation=6;",
+        )?;
+        let stale = c.load_window("b", &request("d"))?;
+        assert_eq!(stale["body"], "摘录");
+        assert_eq!(stale["completeness"], "partial");
+        c.personal.db.execute_batch(
+            r#"UPDATE spine_items SET paragraphs_json='["摘录剩余[黑幕]"]' WHERE id='t';"#,
+        )?;
+        let hidden = c.load_window("b", &request("d"))?;
+        assert_eq!(hidden["body"], HEIMU);
+        assert_eq!(hidden["hasHeimu"], true);
         Ok(())
     }
 
@@ -524,6 +699,12 @@ mod tests {
         db.execute(
             "UPDATE epub_definitions SET body_text=?,truncated=1,target_offset_utf16=2",
             ["文".repeat(16_384)],
+        )?;
+        insert_range(
+            db,
+            0,
+            (0, 2),
+            (0, 2 + i64::try_from(long.encode_utf16().count())?),
         )?;
         let current = c.load_window("b", &json!({"mode":"chapter","chapterIndex":0}))?;
         assert_eq!(current["chapters"][0]["semanticGeneration"], 7);
@@ -618,6 +799,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut c = fixture(root.path())?;
         let long = format!("{}tail", "a".repeat(1000));
+        insert_range(&c.personal.db, 0, (0, 0), (0, i64::try_from(long.len())?))?;
         for n in [240, 320] {
             ps_db::content::write_chapter_content(
                 &c.personal.db,
@@ -633,13 +815,13 @@ mod tests {
         }
         c.personal
             .db
-            .execute_batch("UPDATE epub_definitions SET target_chapter_key='wrong'")?;
+            .execute_batch("UPDATE epub_definition_ranges SET chapter_key='wrong'")?;
         let mismatch = c.load_window("b", &request("d"))?;
         assert_eq!(mismatch["truncated"], true);
         assert_eq!(mismatch["body"], "a".repeat(320));
         c.personal
             .db
-            .execute_batch("UPDATE epub_definitions SET target_chapter_key='notes'")?;
+            .execute_batch("UPDATE epub_definition_ranges SET chapter_key='notes'")?;
         ps_db::content::write_chapter_content(
             &c.personal.db,
             "t",
@@ -649,6 +831,100 @@ mod tests {
         let hidden = c.load_window("b", &request("d"))?;
         assert_eq!(hidden["body"], HEIMU);
         assert_eq!(hidden["hasHeimu"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_candidate_id_round_trips_with_the_definition_and_published_bounds() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        let choices = json!([
+            {"type":"text","chapterKey":"notes","chapterIndex":9,"paragraphIndex":0,
+             "startUtf16":0,"excerpt":"a","resolution":"ambiguous",
+             "definitionRanges":[{"chapterKey":"notes","chapterIndex":9,
+                "startParagraphIndex":0,"startUtf16":1,"endParagraphIndex":0,"endUtf16":4,
+                "evidence":"explicit_container","hideEligible":true}]},
+            {"type":"text","chapterKey":"notes","chapterIndex":9,"paragraphIndex":0,
+             "startUtf16":4,"excerpt":"e","resolution":"ambiguous"}
+        ]);
+        for table in ["epub_links", "epub_definitions"] {
+            c.personal.db.execute(
+                &format!("UPDATE {table} SET candidates_json=?"),
+                [choices.to_string()],
+            )?;
+        }
+        insert_range(&c.personal.db, 0, (0, 1), (0, 4))?;
+        insert_range(&c.personal.db, 1, (0, 4), (0, 6))?;
+        let window = c.load_window("b", &json!({"mode":"chapter","chapterIndex":0}))?;
+        let chapter = &window["chapters"][0];
+        let link = &chapter["paragraphs"][0]["inlineRefs"][0];
+        let choice = &link["candidates"][0];
+        assert_eq!(
+            choice["id"],
+            chapter["annotationBodies"]["d"]["candidates"][0]["id"]
+        );
+        assert_eq!(choice["definitionRanges"][0]["hideEligible"], false);
+        let mut read = request("d");
+        read["candidateId"] = choice["id"].clone();
+        let full = c.load_window("b", &read)?;
+        assert_eq!(full["candidateId"], "d:0");
+        assert_eq!(full["body"], "arg");
+        assert_eq!(full["definitionLocation"]["startUtf16"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn same_paragraph_choices_must_have_a_unique_published_span() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture(root.path())?;
+        let choices = json!([
+            {"type":"text","chapterIndex":9,"chapterKey":"notes","paragraphIndex":0,"startUtf16":1,"excerpt":"甲"},
+            {"target":{"type":"text","chapterIndex":9,"chapterKey":"notes","paragraphIndex":0,"startUtf16":5},
+             "excerpt":"乙","ranges":[{"chapterKey":"notes","chapterIndex":9,
+                "startParagraphIndex":0,"startUtf16":5,"endParagraphIndex":0,"endUtf16":7}]}
+        ]);
+        c.personal.db.execute(
+            "UPDATE epub_definitions SET candidates_json=?",
+            [choices.to_string()],
+        )?;
+        ps_db::content::write_chapter_content(
+            &c.personal.db,
+            "t",
+            &["①甲𠮷②乙注正文".into()],
+            None,
+        )?;
+        insert_range(&c.personal.db, 0, (0, 5), (0, 7))?;
+        insert_range(&c.personal.db, 1, (0, 1), (0, 4))?;
+        let mut read = request("d");
+        read["candidateId"] = json!("d:0");
+        let first = c.load_window("b", &read)?;
+        assert_eq!(first["candidateId"], "d:0");
+        assert_eq!(first["body"], "甲𠮷");
+        assert_eq!(first["completeness"], "complete");
+        assert_eq!(first["definitionLocation"]["endUtf16"], 4);
+        insert_range(&c.personal.db, 2, (0, 1), (0, 7))?;
+        let ambiguous = c.load_window("b", &read)?;
+        assert_eq!(ambiguous["body"], "甲");
+        assert_eq!(ambiguous["completeness"], "partial");
+        read["candidateId"] = json!("d:1");
+        let second = c.load_window("b", &read)?;
+        assert_eq!(second["candidateId"], "d:1");
+        assert_eq!(second["body"], "乙注");
+        assert_eq!(second["definitionLocation"]["startUtf16"], 5);
+        assert_eq!(second["definitionLocation"]["endUtf16"], 7);
+        c.personal
+            .db
+            .execute_batch("DELETE FROM epub_definition_ranges WHERE ordinal=0")?;
+        let absent = c.load_window("b", &read)?;
+        assert_eq!(absent["body"], "乙");
+        assert_eq!(absent["truncated"], true);
+        assert_eq!(absent["completeness"], "partial");
+        assert!(absent.get("definitionLocation").is_none());
+        c.personal
+            .db
+            .execute_batch("UPDATE local_books SET semantic_version=3")?;
+        read["candidateId"] = json!("d:0");
+        assert_eq!(c.load_window("b", &read)?["body"], "甲");
         Ok(())
     }
 
@@ -666,6 +942,8 @@ mod tests {
             {"type":"text","chapterIndex":9,"chapterKey":"notes","paragraphIndex":0,"startUtf16":1,"excerpt":"alpha"},
             {"target":{"type":"text","chapterIndex":9,"chapterKey":"notes","paragraphIndex":1,"startUtf16":0},"excerpt":"beta"}
         ]);
+        insert_range(&c.personal.db, 0, (1, 0), (1, 9))?;
+        insert_range(&c.personal.db, 1, (0, 1), (0, 12))?;
         c.personal.db.execute(
             "UPDATE epub_definitions SET candidates_json=?",
             [choices.to_string()],
@@ -682,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_markdown_recovers_only_its_matched_long_definition() -> Result<()> {
+    fn legacy_markdown_never_extends_a_clipped_definition_by_prefix() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut c = fixture(root.path())?;
         let long = format!("{} tail", "x".repeat(22_000));
@@ -704,8 +982,9 @@ mod tests {
         let mut read = request(note["id"].as_str().unwrap());
         read["semanticGeneration"] = ch["chapters"][0]["semanticGeneration"].clone();
         let result = c.load_window("b", &read)?;
-        assert_eq!(result["body"], long);
-        assert_eq!(result["completeness"], "complete");
+        assert_eq!(result["body"], &long[..16_384]);
+        assert_eq!(result["completeness"], "partial");
+        assert_eq!(result["missingReason"], "target_missing");
         Ok(())
     }
 

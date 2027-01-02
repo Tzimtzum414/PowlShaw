@@ -15,6 +15,8 @@ export interface NoteReturnPoint extends Readonly<ReaderPosition> {
   readonly entry: {
     readonly kind: "endnote" | "popup";
     readonly noteId: string;
+    /** A physical chapter can contain several independently collapsible note lists. */
+    readonly logicalNodeId?: string;
     readonly candidateId?: string;
     readonly focusId?: string;
     readonly scrollTop?: number;
@@ -59,6 +61,22 @@ function matchesChapter(chapter: ReaderChapter, key: string, ordinal: number) {
     !chapter.deferred &&
     !chapter.windowInvalidated?.aborted
   );
+}
+
+/** Only the list that captured this entry may expand and take focus on return. */
+export function endnoteReturnEntry(
+  point: NoteReturnPoint | null | undefined,
+  chapter: ReaderChapter,
+  logicalNodeId?: string,
+) {
+  if (
+    point?.entry.kind !== "endnote" ||
+    point.entry.logicalNodeId !== logicalNodeId ||
+    point.semanticGeneration !== chapter.semanticGeneration ||
+    !matchesChapter(chapter, point.chapterKey, point.chapterIndex)
+  )
+    return;
+  return point.entry;
 }
 
 type Destination = ReaderAnnotationBacklink | Extract<ReaderInternalTarget, { type: "text" }>;

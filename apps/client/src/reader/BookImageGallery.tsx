@@ -2,12 +2,16 @@ import { isGraphemeBoundary } from "@powlshaw/reader-core";
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { EmptyPlate } from "@/components/primitives";
 import { getClientPort } from "@/ports/client-port";
-import type { BookImageItem, ReaderChapter, ReaderParagraph } from "@/ports/types";
+import type { BookImageItem, ReaderCatalog, ReaderChapter, ReaderParagraph } from "@/ports/types";
+import { isStandaloneImage } from "./readerAnchor";
+import { readerTitleContextAt } from "./ReaderHud";
+import { resolveReaderTitle } from "./readerTitles";
 import { galleryBlockResource, localGalleryResource } from "./rich-text";
 
 export interface BookImageGalleryProps {
   readonly bookId: string;
   readonly chapters: readonly ReaderChapter[];
+  readonly logicalToc?: ReaderCatalog | undefined;
   readonly onJumpToImage: (chapterIndex: number, paragraphIndex: number) => void;
   readonly onPreviewImage?: (src: string, alt: string) => void;
 }
@@ -56,9 +60,10 @@ function excluded(image: ImageDetails) {
 
 type NativeImage = BookImageItem & ImageDetails;
 type GalleryEntry = {
-  item: BookImageItem;
+  item: Omit<BookImageItem, "chapterTitle">;
   chapter: ReaderChapter;
   native: boolean;
+  offsetUtf16?: number;
 };
 
 function chapterImages(paragraph: ReaderParagraph) {
@@ -119,6 +124,24 @@ function chapterImages(paragraph: ReaderParagraph) {
     );
 }
 
+function galleryParagraphs(chapter: ReaderChapter): readonly ReaderParagraph[] {
+  if (chapter.paragraphs.length || !chapter.imageUrl) return chapter.paragraphs;
+  // Comic pages can reach the gallery without the canvas's synthetic image paragraph.
+  const image = chapter as ReaderChapter & ImageDetails & { imageMetadata?: ImageDetails };
+  if (excluded(image) || excluded(image.imageMetadata ?? {})) return [];
+  const kind = image.imageKind ?? image.imageMetadata?.kind ?? "fixed-page";
+  if (!isGalleryKind(kind)) return [];
+  return [
+    {
+      index: 0,
+      id: `${chapter.key}-image`,
+      text: "",
+      imageUrl: chapter.imageUrl,
+      imageKind: kind,
+    },
+  ];
+}
+
 function galleryItems(items: readonly NativeImage[], chapters: readonly ReaderChapter[]) {
   const rows = new Map<number, Map<number, NativeImage[]>>();
   for (const item of items) {
@@ -156,7 +179,7 @@ function galleryItems(items: readonly NativeImage[], chapters: readonly ReaderCh
       }
       continue;
     }
-    for (const paragraph of chapter.paragraphs) {
+    for (const paragraph of galleryParagraphs(chapter)) {
       if (paragraph.hasHeimu || (!paragraph.imageUrl && !paragraph.inlineImages?.length)) continue;
       const native =
         groups?.get(paragraph.index)?.filter((item) => item.chapterKey === chapter.key) ?? [];
@@ -175,6 +198,7 @@ function galleryItems(items: readonly NativeImage[], chapters: readonly ReaderCh
       }
       for (const [index, slot] of slots.entries()) {
         const { ordinal } = slot as ImageDetails;
+        const offsetUtf16 = Math.max(0, slot.offsetUtf16);
         // Ordinals identify assets, not their position. Consume one row per
         // occurrence so a repeated image keeps both locations and save IDs.
         const match = native.findIndex((row) => {
@@ -186,7 +210,7 @@ function galleryItems(items: readonly NativeImage[], chapters: readonly ReaderCh
             : native.length === 1 || row.url === slot.url;
         });
         if (match >= 0) {
-          result.push({ item: native.splice(match, 1)[0]!, chapter, native: true });
+          result.push({ item: native.splice(match, 1)[0]!, chapter, native: true, offsetUtf16 });
           continue;
         }
         // Flattened inline and SVG occurrences use the same chapter-bound
@@ -201,11 +225,11 @@ function galleryItems(items: readonly NativeImage[], chapters: readonly ReaderCh
         result.push({
           chapter,
           native: false,
+          offsetUtf16,
           item: {
             id: `chapter:${chapter.index}:${paragraph.index}:${slot.occurrence ?? index}:${index}`,
             chapterIndex: chapter.index,
             chapterKey: chapter.key,
-            chapterTitle: chapter.title,
             paragraphIndex: paragraph.index,
             imageOrdinal: ordinal ?? index,
             url: slot.url,
@@ -229,6 +253,7 @@ export function BookImageGallery(props: BookImageGalleryProps) {
 function GallerySession({
   bookId,
   chapters,
+  logicalToc,
   onJumpToImage,
   onPreviewImage,
 }: BookImageGalleryProps) {
@@ -284,7 +309,23 @@ function GallerySession({
     () => galleryItems(nativeImages ?? [], chapters),
     [nativeImages, chapters, revision],
   );
-  const visibleImages = useMemo(() => images.slice(0, visibleCount), [images, visibleCount]);
+  const visibleImages = useMemo(
+    () =>
+      images.slice(0, visibleCount).map((entry) => {
+        const { chapter, item, offsetUtf16 } = entry;
+        const context = readerTitleContextAt(logicalToc, chapter, item.paragraphIndex, offsetUtf16);
+        // The reader resolves -1 as a chapter jump without looking for a text range.
+        const imageOnly = chapter.deferred
+          ? context.node?.role === "cover" && context.node.target?.paragraphIndex == null
+          : isStandaloneImage(chapter) || (!chapter.paragraphs.length && !!chapter.imageUrl);
+        return {
+          ...entry,
+          jumpParagraph: imageOnly ? -1 : item.paragraphIndex,
+          chapterTitle: resolveReaderTitle({ chapter, ...context, surface: "navigation" }),
+        };
+      }),
+    [images, visibleCount, logicalToc],
+  );
 
   if (loading && images.length === 0) {
     return (
@@ -314,7 +355,7 @@ function GallerySession({
       {notice && <p role="status">{notice}</p>}
       {broken.size > 0 && <div role="status">部分插图加载失败。{retryButton}</div>}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        {visibleImages.map(({ item, chapter, native }) => (
+        {visibleImages.map(({ item, chapter, native, chapterTitle, jumpParagraph }) => (
           <figure
             key={bookId + ":" + retry + ":" + item.id}
             className="m-0 flex flex-col overflow-hidden rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-page)]"
@@ -327,7 +368,7 @@ function GallerySession({
                 event.stopPropagation();
                 if (chapter.windowInvalidated?.aborted) return;
                 event.currentTarget.focus({ preventScroll: true });
-                onPreviewImage?.(item.url, item.alt || item.chapterTitle);
+                onPreviewImage?.(item.url, item.alt || chapterTitle);
               }}
             >
               {broken.has(item.url) ? (
@@ -337,7 +378,7 @@ function GallerySession({
                   onError={() => setBroken((prev) => new Set(prev).add(item.url))}
                   src={item.url}
                   referrerPolicy="no-referrer"
-                  alt={item.alt || item.chapterTitle}
+                  alt={item.alt || chapterTitle}
                   loading="lazy"
                   decoding="async"
                   className="max-h-full max-w-full object-contain"
@@ -347,13 +388,14 @@ function GallerySession({
             <button
               type="button"
               className="ps-ui-label min-h-[44px] truncate border-0 border-t border-[var(--border-hair)] bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
-              title={`前往 ${item.chapterTitle}`}
-              onClick={() => {
-                if (!chapter.windowInvalidated?.aborted)
-                  onJumpToImage(item.chapterIndex, item.paragraphIndex);
+              title={`前往 ${chapterTitle}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (chapter.windowInvalidated?.aborted) return;
+                onJumpToImage(item.chapterIndex, jumpParagraph);
               }}
             >
-              前往 {item.chapterTitle || `第 ${item.chapterIndex + 1} 章`}
+              前往 {chapterTitle}
             </button>
             {native && port.saveReaderImage && (
               <button

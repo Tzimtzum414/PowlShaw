@@ -225,8 +225,8 @@ fn txt_headings_dialogue_guard_cr_only_encoding_and_1mb_split() -> Result<()> {
         big_titles,
         vec![
             "第一章 漫长之旅",
-            "第一章 漫长之旅 (2)",
-            "第一章 漫长之旅 (3)",
+            "第一章 漫长之旅（续）",
+            "第一章 漫长之旅（续）",
             "第二章 新篇章",
         ]
     );
@@ -315,10 +315,7 @@ Final paragraph here.
         p.db.prepare("SELECT title FROM spine_items WHERE book_id=? ORDER BY ordinal")?
             .query_map([&cf_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-    assert_eq!(
-        cf_titles,
-        vec!["hello_from_opening_fence()", "Next Section"]
-    );
+    assert_eq!(cf_titles, vec!["未命名章节 1", "Next Section"]);
 
     Ok(())
 }

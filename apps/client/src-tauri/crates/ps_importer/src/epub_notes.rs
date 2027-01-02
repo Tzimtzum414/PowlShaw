@@ -41,6 +41,7 @@ fn tokens<'a>(node: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
     })
 }
 
+mod lexicon;
 mod markers;
 use crate::publisher_styles::{heading_level, role};
 use std::{collections::BTreeMap, rc::Rc};
@@ -247,14 +248,22 @@ fn navigation(n: Node) -> Option<&'static str> {
 }
 
 pub(super) fn is_toc_container(n: Node) -> bool {
-    !n.has_tag_name("a")
-        && (matches!(navigation(n), Some("toc" | "nav"))
-            || (n.has_tag_name("nav")
-                && semantic(n).is_none()
-                && n.children()
-                    .find(|c| heading_level(*c).is_some())
-                    .and_then(|c| c.text())
-                    .is_some_and(is_toc_heading)))
+    if n.has_tag_name("a") {
+        return false;
+    }
+    if let Some(kind) = semantic(n) {
+        return matches!(kind, Semantic::Navigation("toc" | "nav"));
+    }
+    let heading = match n.tag_name().name() {
+        "nav" => n.children().find(|c| heading_level(*c).is_some()),
+        "ol" | "ul" => n
+            .prev_siblings()
+            .skip(1)
+            .find(Node::is_element)
+            .filter(|h| heading_level(*h).is_some()),
+        _ => None,
+    };
+    heading.is_some_and(|h| is_toc_heading(&short_text(h)))
 }
 
 pub(super) fn is_printed_pagebreak(n: Node) -> bool {
@@ -292,58 +301,142 @@ fn is_toc_heading(s: &str) -> bool {
     )
 }
 
+// Titles and badges can be split across inline formatting.
+fn short_text(node: Node) -> String {
+    node.descendants()
+        .filter(|n| n.is_text() && !n.ancestors().any(excluded))
+        .filter_map(|n| n.text())
+        .flat_map(str::chars)
+        .skip_while(|c| c.is_whitespace())
+        .take(64)
+        .collect()
+}
+
+fn toc_decoration(text: &str) -> bool {
+    let s = text.trim();
+    matches!(
+        s,
+        "正文" | "封面" | "版权" | "版權" | "版权页" | "版權頁" | "扉页" | "扉頁"
+    ) || is_toc_heading(s)
+        || !s.chars().any(char::is_alphanumeric)
+        || s.chars().count() <= 16
+            && (s.starts_with(['卷', '部', '篇'])
+                || s.starts_with('第') && s.contains(['卷', '部', '篇', '辑', '輯']))
+}
+
 // A manifest nav item may include several lists, or even a whole chapter.
-// Only promote a document when its non-heading text belongs to links or lists.
+// A local TOC must not suppress the marker scan in the rest of that chapter.
 fn document_kind(body: Node, title: &str, manifest_nav: bool) -> Option<&'static str> {
     let heading = body
         .descendants()
         .find(|n| heading_level(*n).is_some() && !n.ancestors().any(|a| a.has_tag_name("nav")))
-        .and_then(|n| n.text())
+        .map(short_text)
         .unwrap_or_default();
     if let Some(Semantic::Group(k)) = semantic(body) {
         return Some(k);
     }
-    if is_index_document_heading(title) || is_index_document_heading(heading) {
+    if is_index_document_heading(title) || is_index_document_heading(&heading) {
         return Some(INDEX_REFERENCE);
     }
-    if !(manifest_nav || is_toc_container(body) || is_toc_heading(title) || is_toc_heading(heading))
+    let opening = body.first_element_child().filter(|n| n.has_tag_name("p"));
+    if !(manifest_nav
+        || is_toc_container(body)
+        || is_toc_heading(title)
+        || is_toc_heading(&heading)
+        || opening.is_some_and(|n| is_toc_heading(&short_text(n))))
     {
         return None;
     }
     let mut linked = false;
+    let mut listed = 0;
+    let mut other = 0;
     for n in body.descendants() {
-        if matches!(
-            semantic(n),
-            Some(Semantic::Definition("footnote" | "endnote" | "annotation"))
-        ) && !n.has_tag_name("a")
-        {
-            return None;
+        if n.is_element() {
+            if !n.has_tag_name("a") && (note_role(n) || note_id(n)) {
+                return None;
+            }
+            if n.has_tag_name("a") && n.has_attribute("href") && !n.ancestors().any(excluded) {
+                linked = true;
+            }
+            continue;
         }
-        if n.has_tag_name("a") && n.has_attribute("href") {
-            linked = true;
+        if !n.is_text() {
+            continue;
         }
-        if n.is_text()
-            && n.text().is_some_and(|s| !s.trim().is_empty())
-            && !n.ancestors().any(|a| {
-                a.has_tag_name("a")
-                    || heading_level(a).is_some()
-                    || excluded(a)
-                    || matches!(a.tag_name().name(), "li" | "nav")
-            })
+        let Some(text) = n.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if n.ancestors()
+            .any(|a| excluded(a) || heading_level(a).is_some())
         {
-            return None;
+            continue;
+        }
+        if n.ancestors()
+            .any(|a| a.has_tag_name("a") && a.has_attribute("href") || a.has_tag_name("li"))
+        {
+            listed += text.chars().count();
+        } else if !toc_decoration(text) {
+            // Even a very long embedded list cannot outweigh surrounding prose.
+            if text.contains(['。', '！', '？'])
+                || n.ancestors().any(|a| a.has_tag_name("aside"))
+                || lexicon::scan_markers(text).next().is_some()
+                || lexicon::is_notes_heading(text)
+            {
+                return None;
+            }
+            other += text.chars().count();
         }
     }
-    linked.then_some("toc")
+    (linked && other <= 24 && listed >= 3 * other).then_some("toc")
+}
+
+fn resolved_kind(
+    r: &Resolved,
+    source: Option<&'static str>,
+    target: Option<&'static str>,
+) -> &'static str {
+    // A validated contents destination may also be an image, a heading named
+    // "fn1", or the target of an unrelated annotation in another chapter.
+    match (source, target) {
+        (Some(k @ ("toc" | "nav" | "chapter_nav")), _) => k,
+        _ if r.kind == "toc" => "toc",
+        (Some(INDEX_REFERENCE), _) => "index",
+        (Some("footnote"), Some("endnote")) => "endnote",
+        (Some(k), _) => k,
+        _ if matches!(r.kind, "nav" | "chapter_nav") => r.kind,
+        _ if r.kind == "backlink" || backlink(&r.label) => "backlink",
+        (None, Some(CROSS_REFERENCE)) => r.kind,
+        (None, Some(k)) => k,
+        _ if r.target.is_some()
+            && (r.kind == "internal_link"
+                || r.kind == CROSS_REFERENCE && !r.fragment.is_empty())
+            && (!r.is_image_preview() || r.fragment.is_empty())
+            && !r.label.starts_with("参见")
+            && !r.label.starts_with("另见")
+            && !r.label.starts_with("参照") =>
+        {
+            "nav"
+        }
+        _ => r.kind,
+    }
 }
 
 fn link_kind(a: Node, document: Option<&'static str>) -> Option<&'static str> {
-    // Legacy TOCs sometimes label every chapter link as a noteref.
-    let whole_chapter =
-        document == Some("toc") && a.attribute("href").is_some_and(|s| !s.contains('#'));
+    // Some legacy contents pages mark even chapter anchors as noterefs.
+    // Respect the closest structural list (including index and page lists).
+    let region = a
+        .ancestors()
+        .take_while(|n| !n.has_tag_name("body"))
+        .find_map(|n| match semantic(n) {
+            Some(Semantic::Group(k)) => Some(k),
+            _ => navigation(n).or_else(|| is_toc_container(n).then_some("toc")),
+        })
+        .or(document);
+    if matches!(region, Some("toc" | "nav")) {
+        return region;
+    }
     for n in a.descendants().filter(|n| n.is_element()) {
         match semantic(n) {
-            Some(Semantic::Reference("footnote")) if whole_chapter => continue,
             Some(Semantic::Reference(k) | Semantic::Group(k)) => return Some(k),
             Some(Semantic::PageBreak) => return Some(PAGE_REFERENCE),
             Some(Semantic::Definition(k))
@@ -375,13 +468,7 @@ fn link_kind(a: Node, document: Option<&'static str>) -> Option<&'static str> {
     }) {
         return Some("chapter_nav");
     }
-    a.ancestors()
-        .take_while(|n| !n.has_tag_name("body"))
-        .find_map(|n| {
-            navigation(n)
-                .or_else(|| (n.has_tag_name("nav") && is_toc_container(n)).then_some("toc"))
-        })
-        .or(document)
+    region
 }
 fn backlink(s: &str) -> bool {
     matches!(
@@ -474,12 +561,17 @@ impl<'z> Notes<'z> {
             self.inner.mark_toc(chapter);
         }
         let mut anchors = Vec::new();
+        let mut seen = HashSet::new();
         let mut image = 0;
         for n in body.descendants().filter(|n| n.is_element()) {
             if let Some(id) = identifier(n) {
+                let unique = seen.insert(id);
                 let target = match semantic(n) {
                     Some(Semantic::PageBreak) if is_printed_pagebreak(n) => Some(PAGE_REFERENCE),
                     Some(Semantic::Definition(k) | Semantic::Group(k)) => Some(k),
+                    // An ambiguous reference needs the resolver's candidate list.
+                    _ if !unique => Some(CROSS_REFERENCE),
+                    _ if heading_level(n).is_some() => Some("chapter_nav"),
                     _ => None,
                 };
                 if let Some(k) = target {
@@ -508,6 +600,18 @@ impl<'z> Notes<'z> {
                     .any(|d| matches!(d.tag_name().name(), "img" | "image"))
                     .then(|| slots.get(image))
                     .flatten();
+                // A mixed chapter may embed real note references inside a
+                // navigation block. Whole-document contents still take priority.
+                let k = if document.is_none()
+                    && matches!(k, "toc" | "nav")
+                    && noteref(n)
+                    && n.attribute("href").is_some_and(|href| {
+                        href.split_once('#').is_some_and(|(_, id)| !id.is_empty())
+                    }) {
+                    kind(n).unwrap_or("footnote")
+                } else {
+                    k
+                };
                 anchors.push((n.range(), k, slot));
             }
             if matches!(n.tag_name().name(), "img" | "image") {
@@ -558,139 +662,43 @@ impl<'z> Notes<'z> {
         chapters: &HashMap<&str, (usize, &[String])>,
     ) -> Result<(Vec<Resolved>, bool)> {
         let (mut rows, complete) = self.inner.resolve(zip, entries, chapters)?;
-        let mut previews = HashMap::new();
-        let mut auxiliary: HashMap<String, Vec<&mut Resolved>> = HashMap::new();
-        for r in &mut rows {
-            // Expanded index entries already carry the resolver's printed-page
-            // candidates. Their offsets may coincide with an original link.
-            if r.kind == "index" {
-                continue;
-            }
-            if r.target.is_some_and(|(c, _, _)| {
-                self.self_links
-                    .get(&c)
-                    .is_some_and(|ids| ids.contains(&r.fragment))
-            }) {
-                r.definition = None;
-                r.kind = CROSS_REFERENCE;
-                continue;
-            }
-            let source = self
-                .sources
-                .get(&(r.chapter, r.paragraph, r.start, r.point))
-                .copied();
-            if let Some(k @ ("toc" | "nav" | "chapter_nav")) = source
-                && r.target.is_some()
-                && !r.is_image_preview()
-            {
-                r.kind = k;
-                r.definition = None;
-                continue;
-            }
-            // Only source-side navigation evidence authorizes a jump. A target
-            // at offset zero or a high density of chapter links isn't enough.
-            let target = r
-                .target
-                .and_then(|(c, _, _)| self.targets.get(&c)?.get(&r.fragment))
-                .copied();
-            r.kind = match source {
-                Some("toc" | "nav" | "chapter_nav") => CROSS_REFERENCE,
-                Some(INDEX_REFERENCE) => "index",
-                Some("footnote") if target == Some("endnote") => "endnote",
-                Some(k) => k,
-                None if r.kind == "chapter_nav" && r.target.is_some() => continue,
-                None if r.kind == "backlink" || backlink(&r.label) => "backlink",
-                None if r.kind == "toc" => target
-                    .or_else(|| conventional(&r.fragment))
-                    .unwrap_or(CROSS_REFERENCE),
-                None => target.unwrap_or(match r.kind {
-                    "internal_link" | "nav" | "chapter_nav" => CROSS_REFERENCE,
-                    k => k,
-                }),
-            };
-            if r.definition.is_some() {
-                continue;
-            }
-            if let Some((_, p, _)) = r.target {
-                let Some((_, lines)) = chapters.get(r.doc.as_str()) else {
-                    continue;
-                };
-                if let Some(text) = lines
-                    .get(p..)
-                    .and_then(|tail| tail.iter().take(8).find(|s| !s.trim().is_empty()))
-                {
-                    let def = previews
-                        .entry((r.doc.clone(), r.fragment.clone()))
-                        .or_insert_with(|| {
-                            resolve::Definition::new(
-                                text,
-                                format!("{}:{}", r.doc, r.kind),
-                                r.label.clone(),
-                            )
-                        });
-                    r.definition = Some(def.clone());
-                }
-            } else if !chapters.contains_key(r.doc.as_str()) {
-                auxiliary.entry(r.doc.clone()).or_default().push(r);
-            }
-        }
-        // A non-spine XHTML target has no stored paragraph. Only revisit
-        // documents with validated links for which no definition was found.
-        for (path, links) in auxiliary {
-            let Ok(raw) = archive::read(zip, &path).and_then(archive::page_xml) else {
-                continue;
-            };
-            let mut repaired = String::new();
-            let Ok(doc) = archive::parse_page(&raw, &mut repaired) else {
-                continue;
-            };
-            let body = doc
-                .descendants()
-                .find(|n| n.has_tag_name("body"))
-                .unwrap_or(doc.root_element());
-            // Duplicate fragments belong to the resolver's candidate list.
-            // A fallback without candidate metadata must not pick a winner.
-            let mut targets = HashMap::new();
-            for n in body.descendants().filter(|n| n.is_element()) {
-                if let Some(id) = identifier(n).filter(|id| !id.trim().is_empty()) {
-                    targets
-                        .entry(id)
-                        .and_modify(|v| *v = None)
-                        .or_insert(Some(n));
-                }
-            }
-            targets.insert("", Some(body));
-            for r in links {
-                let Some(&Some(node)) = targets.get(r.fragment.as_str()) else {
-                    continue;
-                };
-                if node.ancestors().any(excluded) {
-                    continue;
-                }
-                let key = (path.clone(), r.fragment.clone());
-                if let Some(def) = previews.get(&key) {
-                    r.definition = Some(def.clone());
-                } else if let Some(text) = note_text(node, &path, entries, &HashSet::new()) {
-                    let def = resolve::Definition::new(
-                        &text,
-                        format!("{path}:{}", r.kind),
-                        r.label.clone(),
-                    );
-                    previews.insert(key, def.clone());
-                    r.definition = Some(def);
-                }
-            }
-        }
-        // An empty or unresolved preview must never fall through to the
-        // resolver's definition-less (navigation) database representation.
-        // Reapply the per-channel limit after converting unresolved jumps to previews.
         let mut counts = HashMap::new();
-        rows.retain(|r| {
-            let annotation = r.definition.is_some();
-            if !annotation && !matches!(r.kind, "toc" | "nav" | "chapter_nav") {
+        rows.retain_mut(|r| {
+            // Expanded index entries can share offsets with the original links.
+            if r.kind != "index" {
+                let source = self
+                    .sources
+                    .get(&(r.chapter, r.paragraph, r.start, r.point))
+                    .copied();
+                let target = r
+                    .target
+                    .and_then(|(c, _, _)| self.targets.get(&c)?.get(&r.fragment))
+                    .copied();
+
+                r.kind = resolved_kind(r, source, target);
+                if r.kind != "toc"
+                    && r.target.is_some_and(|(c, _, _)| {
+                        self.self_links
+                            .get(&c)
+                            .is_some_and(|ids| ids.contains(&r.fragment))
+                    })
+                {
+                    return false;
+                }
+            }
+
+            let navigation = matches!(r.kind, "toc" | "nav" | "chapter_nav");
+            if navigation {
+                if r.target.is_none() {
+                    return false;
+                }
+                r.definition = None;
+            } else if r.definition.is_none() {
+                // Never manufacture a preview from neighbouring spine paragraphs
+                // or reparse a whole auxiliary document as a single definition.
                 return false;
             }
-            let count = counts.entry((r.chapter, annotation)).or_insert(0usize);
+            let count = counts.entry((r.chapter, navigation)).or_insert(0usize);
             *count += 1;
             *count <= MAX_REFERENCES
         });
@@ -838,44 +846,86 @@ fn return_link(
         .collect();
     // Some books omit the source id but put the note id on the linked number.
     let label = label.trim_end();
-    backlink(label)
-        || dest.is_some()
-            && note_id(node)
-            && NOTE_NUMBER
-                .find(label)
-                .is_some_and(|m| m.end() == label.len())
+    backlink(label) || dest.is_some() && note_id(node) && lexicon::is_pure_note_marker(label)
 }
 
 fn paragraph_block(n: Node) -> bool {
     matches!(n.tag_name().name(), "p" | "div" | "blockquote")
 }
 
-fn continuation(block: Node) -> bool {
-    paragraph_block(block)
-        && identifier(block).is_none()
-        && !note_role(block)
-        && heading_level(block).is_none()
-        && !block
-            .descendants()
-            .filter(|n| n.is_text() && !n.ancestors().any(excluded))
-            .filter_map(|n| n.text())
-            .map(str::trim_start)
-            .find(|s| !s.is_empty())
-            .is_some_and(|s| NOTE_NUMBER.is_match(s))
+fn single_item(n: Node) -> bool {
+    matches!(n.tag_name().name(), "aside" | "li" | "dd")
 }
 
-// Only grow paragraphs with evidence of a note. Empty, unlinked anchors
-// already have their own sibling walk in resolve.rs.
-fn has_note_start(block: Node) -> bool {
-    note_id(block)
+fn note_collection(n: Node) -> bool {
+    tokens(n).any(|s| {
+        matches!(
+            unprefixed(&s.to_ascii_lowercase()),
+            "footnotes" | "endnotes" | "rearnotes" | "notes"
+        )
+    })
+}
+
+fn continuation(block: Node) -> bool {
+    if !paragraph_block(block)
+        || identifier(block).is_some()
         || note_role(block)
-        || identifier(block).is_some() && block.ancestors().skip(1).any(note_role)
-        || block
-            .descendants()
-            .any(|n| matches!(n.tag_name().name(), "a" | "span") && note_id(n))
-            && block
-                .descendants()
-                .any(|n| n.is_text() && n.text().is_some_and(|s| !s.trim().is_empty()))
+        || heading_level(block).is_some()
+    {
+        return false;
+    }
+    let start = short_text(block);
+    if start.is_empty() || lexicon::is_note_start_line(&start) || lexicon::is_notes_heading(&start)
+    {
+        return false;
+    }
+    let Some(parent) = block.parent_element() else {
+        return false;
+    };
+    if single_item(parent) && !note_collection(parent) {
+        return true;
+    }
+    let Some(previous) = block
+        .prev_siblings()
+        .skip(1)
+        .find(|n| n.is_element() || n.is_text() && n.text().is_some_and(|s| !s.trim().is_empty()))
+    else {
+        return false;
+    };
+    // An empty target immediately before its explanation owns just that block.
+    if matches!(previous.tag_name().name(), "a" | "span" | "sup")
+        && note_id(previous)
+        && !previous.has_attribute("href")
+        && short_text(previous).is_empty()
+    {
+        return true;
+    }
+    if previous.tag_name().name() != block.tag_name().name()
+        || previous.attribute("class") != block.attribute("class")
+        || previous.attribute("style") != block.attribute("style")
+    {
+        return false;
+    }
+    // Matching bare paragraphs are meaningful only inside a declared collection.
+    // A heading alone requires positive formatting evidence as well.
+    if note_collection(parent) {
+        return true;
+    }
+    (block.has_attribute("class") || block.has_attribute("style"))
+        && parent.first_element_child().is_some_and(|h| {
+            heading_level(h).is_some() && lexicon::is_notes_heading(&short_text(h))
+        })
+}
+
+fn next_note_offset(text: &str, marker: lexicon::ParsedMarker<'_>) -> Option<usize> {
+    lexicon::scan_markers(text)
+        .find(|m| {
+            m.family == marker.family
+                && m.namespace == marker.namespace
+                && m.number.is_some()
+                && m.number != marker.number
+        })
+        .map(|m| m.start_byte)
 }
 
 fn note_text(
@@ -884,9 +934,18 @@ fn note_text(
     entries: &archive::Entries,
     origins: &HashSet<(&str, String)>,
 ) -> Option<String> {
-    // A fragment can land on the return link itself. Walk the suffix of
-    // each inline wrapper, then only contiguous continuation paragraphs.
+    if matches!(
+        node.tag_name().name(),
+        "html" | "body" | "ol" | "ul" | "dl" | "nav"
+    ) || note_collection(node)
+    {
+        return None;
+    }
+    // A fragment may point directly to the linked number. Keep its suffix,
+    // stopping at the next numbered item even inside the same text node.
     let on_return = return_link(node, path, entries, origins);
+    let label = short_text(node);
+    let marker = lexicon::leading_marker(&label);
     let first = if on_return {
         node.ancestors()
             .skip(1)
@@ -901,7 +960,8 @@ fn note_text(
     } else {
         node
     };
-    let follow = paragraph_block(first) && (on_return || has_note_start(first));
+    let follow = paragraph_block(first)
+        && (on_return || note_id(first) || note_role(first) || marker.is_some());
     let suffix = node
         .ancestors()
         .take_while(|&n| n != first)
@@ -925,7 +985,11 @@ fn note_text(
     let mut skip_until = 0;
     let mut remaining = MAX_BODY + 1;
     let mut matched = 0;
+    let mut ended = false;
     for n in blocks.flat_map(|b| b.descendants()) {
+        if ended {
+            break;
+        }
         if n.range().start < skip_until {
             continue;
         }
@@ -933,16 +997,21 @@ fn note_text(
             skip_until = n.range().end;
             continue;
         }
-        if (follow || on_return) && n != first && n.is_element() {
+        if n != first && n.is_element() {
             let next = on_return || n.range().start >= first.range().end || !body.is_empty();
             if heading_level(n).is_some()
-                || matches!(n.tag_name().name(), "hr" | "section" | "aside")
-                || next && (note_id(n) || n.has_tag_name("a") && identifier(n).is_some())
+                || matches!(n.tag_name().name(), "hr" | "section" | "article" | "nav")
+                || single_item(n)
+                || next && (note_role(n) || identifier(n).is_some())
+                || !body.is_empty() && paragraph_block(n) && !continuation(n)
             {
                 break;
             }
         }
         if return_link(n, path, entries, origins) {
+            if !body.is_empty() || !lexicon::is_pure_note_marker(&short_text(n)) {
+                break;
+            }
             skip_until = n.range().end;
             continue;
         }
@@ -952,7 +1021,11 @@ fn note_text(
         if !n.is_text() {
             continue;
         }
-        let text = n.text().unwrap_or_default();
+        let mut text = n.text().unwrap_or_default();
+        if let Some(end) = marker.and_then(|m| next_note_offset(text, m)) {
+            text = &text[..end];
+            ended = true;
+        }
         if scan_heimu(&mut matched, text) {
             return Some(HEIMU.into());
         }
@@ -999,6 +1072,16 @@ mod tests {
         fixture_spine(root, body, notes, false)
     }
     fn fixture_spine(root: &Path, body: &str, notes: &str, linear: bool) -> Result<PathBuf> {
+        fixture_with_slot(root, body, notes, linear, &[])
+    }
+
+    fn fixture_with_slot(
+        root: &Path,
+        body: &str,
+        notes: &str,
+        linear: bool,
+        slot: &[u8],
+    ) -> Result<PathBuf> {
         let path = root.join("notes.epub");
         let mut zip = ZipWriter::new(File::create(&path)?);
         let page = format!(r#"<html xmlns:epub="{OPS}"><body>{body}</body></html>"#);
@@ -1020,7 +1103,9 @@ mod tests {
             ("slot.png", ""),
         ] {
             zip.start_file(name, SimpleFileOptions::default())?;
-            if linear && name == "book.opf" {
+            if name == "slot.png" {
+                zip.write_all(slot)?;
+            } else if linear && name == "book.opf" {
                 zip.write_all(
                     text.replace("</spine>", r#"<itemref idref="end"/></spine>"#)
                         .as_bytes(),
@@ -1034,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn only_contents_landmarks_and_explicit_chapter_links_navigate() -> Result<()> {
+    fn navigation_sources_remain_distinct_from_indexes_and_untyped_links() -> Result<()> {
         let doc = roxmltree::Document::parse(
             r##"<body xmlns:epub="http://www.idpf.org/2007/ops">
             <nav epub:type="toc"><a href="#ch">Contents</a></nav>
@@ -1048,17 +1133,17 @@ mod tests {
         let actual: Vec<_> = doc
             .descendants()
             .filter(|n| n.has_tag_name("a"))
-            .map(|a| link_kind(a, None).unwrap_or(CROSS_REFERENCE))
+            .map(|a| link_kind(a, None))
             .collect();
         assert_eq!(
             actual,
             [
-                "toc",
-                "nav",
-                "chapter_nav",
-                INDEX_REFERENCE,
-                PAGE_REFERENCE,
-                CROSS_REFERENCE
+                Some("toc"),
+                Some("nav"),
+                Some("chapter_nav"),
+                Some(INDEX_REFERENCE),
+                Some(PAGE_REFERENCE),
+                None
             ]
         );
         for token in [
@@ -1159,6 +1244,84 @@ mod tests {
     }
 
     #[test]
+    fn inferred_contents_outrank_target_names_and_roles() {
+        let row = Resolved {
+            chapter: 0,
+            paragraph: 1,
+            start: 0,
+            label: "第一章".into(),
+            image: None,
+            point: false,
+            kind: "toc",
+            doc: "chapter.xhtml".into(),
+            fragment: "fn1".into(),
+            target: Some((1, 3, 0)),
+            definition: None,
+        };
+        for target in [None, Some("footnote"), Some("chapter_nav")] {
+            assert_eq!(resolved_kind(&row, None, target), "toc");
+        }
+    }
+
+    #[test]
+    fn contents_allow_labels_and_misclassified_links_but_stay_local_in_prose() -> Result<()> {
+        let doc = roxmltree::Document::parse(
+            r##"<body><h1>Table of <em>Contents</em></h1><p>封面</p><p>版权页</p>
+            <p>正文</p><p>——</p><p>第一卷　初遇</p>
+            <p><a role="doc-noteref" href="book.xhtml#fn1">第一章</a></p>
+            <ul><li><a href="book.xhtml#two">第二章</a></li></ul></body>"##,
+        )?;
+        let body = doc.root_element();
+        let kind = document_kind(body, "", false);
+        assert_eq!(kind, Some("toc"));
+        assert!(
+            body.descendants()
+                .filter(|n| n.has_tag_name("a"))
+                .all(|a| link_kind(a, kind) == Some("toc"))
+        );
+
+        let doc = roxmltree::Document::parse(
+            r##"<body><nav><h2>目次</h2><a role="doc-noteref" href="#fn1">章节</a></nav>
+            <p>正文<a role="doc-noteref" href="#fn2">①</a>。</p>
+            <p id="fn2">① 解释</p></body>"##,
+        )?;
+        let body = doc.root_element();
+        assert_eq!(document_kind(body, "目录", true), None);
+        let kinds: Vec<_> = body
+            .descendants()
+            .filter(|n| n.has_tag_name("a"))
+            .map(|a| link_kind(a, None))
+            .collect();
+        assert_eq!(kinds, [Some("toc"), Some("footnote")]);
+        Ok(())
+    }
+
+    #[test]
+    fn contents_can_navigate_to_an_image_only_cover() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        let path = fixture_with_slot(
+            dir.path(),
+            r#"<h1>目录</h1><p>正文</p>
+            <p><a epub:type="noteref" href="../end%20notes.xhtml">封面</a></p>"#,
+            r#"<body><img src="slot.png" alt="封面"/></body>"#,
+            true,
+            png.get_ref(),
+        )?;
+        import(&mut p, &path, Mode::Link)?;
+        assert!(p.db.query_row(
+            "SELECT count(*)=1 FROM epub_links WHERE label='封面' AND channel='navigation'
+             AND kind='toc' AND target_chapter=1 AND definition_id IS NULL",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn mixed_navigation_and_previews_keep_their_channels_even_for_shared_targets() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut p = Partition::open(dir.path(), "device")?;
@@ -1192,7 +1355,7 @@ mod tests {
         for (row, (label, channel, k, body)) in rows.iter().zip([
             ("Start", "navigation", "toc", None),
             ("Index", "annotation", "index", Some("The chapter")),
-            ("Other", "annotation", CROSS_REFERENCE, Some("The chapter")),
+            ("Other", "navigation", "chapter_nav", None),
             ("Page", "annotation", PAGE_REFERENCE, Some("Text")),
             ("Note", "annotation", "footnote", Some("Explanation")),
             ("End", "annotation", "endnote", Some("Later")),
@@ -1398,23 +1561,17 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
         };
-        p.db.execute(
-            "UPDATE spine_items SET title='kept' WHERE book_id=?",
-            [&book],
+        // A link-only repair must not touch an already current chapter.
+        p.db.execute_batch(
+            "CREATE TEMP TRIGGER keep_chapter BEFORE UPDATE ON spine_items
+             BEGIN SELECT RAISE(ABORT,'chapter rewritten'); END;",
         )?;
         let current = (r#"["甲 𠮷 乙"]"#.to_owned(), 0, 2, 4);
         assert_eq!(note(&p.db)?, current);
         assert_eq!(p.db.execute("DELETE FROM epub_links", [])?, 1);
         assert_eq!(import(&mut p, &file, Mode::Link)?, book);
         assert_eq!(note(&p.db)?, current);
-        assert_eq!(
-            p.db.query_row(
-                "SELECT title FROM spine_items WHERE book_id=?",
-                [&book],
-                |r| r.get::<_, String>(0)
-            )?,
-            "kept"
-        );
+        p.db.execute_batch("DROP TRIGGER keep_chapter")?;
         // A notes-only repair uses the existing split layout and UTF-16 offsets.
         assert_eq!(p.db.execute("DELETE FROM epub_links", [])?, 1);
         p.db.execute(
@@ -1462,7 +1619,7 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(labels, "yesverified");
-        assert!(p.db.query_row("SELECT count(*)=0 FROM epub_links WHERE label IN ('a','b','c','d','e','f','i','j','k','self') OR channel='navigation'", [], |r| r.get::<_,bool>(0))?);
+        assert!(p.db.query_row("SELECT count(*)=0 FROM epub_links WHERE label IN ('a','b','c','d','e','f','i','j','k','self') OR (channel='navigation' AND label NOT IN ('g','h'))", [], |r| r.get::<_,bool>(0))?);
         Ok(())
     }
 
@@ -1598,7 +1755,78 @@ mod tests {
             p.db.prepare("SELECT body_text FROM epub_definitions ORDER BY fragment")?
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(rows, ["甲", "乙\n\n续", "正文"]);
+        assert_eq!(rows, ["甲", "乙", "正文"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unstructured_notes_stop_at_prose_and_at_the_next_inline_number() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let path = fixture(
+            dir.path(),
+            r#"<p>文<a epub:type="noteref" href="../end%20notes.xhtml#fn1">①</a>
+            <a epub:type="noteref" href="../end%20notes.xhtml#fn3">③</a>
+            <a epub:type="noteref" href="../end%20notes.xhtml#fn6">⑥</a></p>"#,
+            r#"<body><p id="fn1">① 第一条</p><p>普通正文一</p><p>普通正文二</p>
+            <p id="fn3"><b>③</b>第三条④第四条⑤第五条[黑幕]</p>
+            <aside id="fn6"><p>第六条</p><p>续<em>段</em><a role="doc-backlink"
+            href="text/page.xhtml">返回正文</a>不属于注文</p><p>正文</p></aside></body>"#,
+        )?;
+        import(&mut p, &path, Mode::Link)?;
+        let rows =
+            p.db.prepare("SELECT body_text FROM epub_definitions ORDER BY fragment")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows, ["第一条", "第三条", "第六条\n\n续段"]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_matching_blocks_continue_in_named_note_sections() -> Result<()> {
+        for title in ["注文", "註文"] {
+            let xml = format!(
+                r#"<section><h2>{title}</h2><p class="entry" id="fn1">①甲</p>
+                <p class="entry">续段</p><p class="entry"><em>②</em>乙</p>
+                <p>正文</p><hr/><p class="entry">下一节</p></section>"#
+            );
+            let doc = roxmltree::Document::parse(&xml)?;
+            let blocks: Vec<_> = doc
+                .descendants()
+                .filter(|n| n.has_tag_name("p"))
+                .map(continuation)
+                .collect();
+            assert_eq!(blocks, [false, true, false, false, false]);
+        }
+        let doc = roxmltree::Document::parse(
+            "<body><p id='fn1'>①甲</p><p>正文</p><div>另一段</div><blockquote>引文</blockquote></body>",
+        )?;
+        assert!(!doc.descendants().any(continuation));
+        Ok(())
+    }
+
+    #[test]
+    fn plain_spine_anchors_do_not_borrow_following_paragraphs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let path = fixture_spine(
+            dir.path(),
+            r#"<p><a href="../end%20notes.xhtml#spot">继续</a></p>"#,
+            r#"<body><h1>章节</h1><p id="spot"></p><p>不应弹出这段正文</p></body>"#,
+            true,
+        )?;
+        import(&mut p, &path, Mode::Link)?;
+        assert!(p.db.query_row(
+            "SELECT count(*)=1 FROM epub_links WHERE label='继续' AND channel='navigation'
+             AND target_chapter=1 AND definition_id IS NULL",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        assert_eq!(
+            p.db.query_row("SELECT count(*) FROM epub_definitions", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
         Ok(())
     }
 
@@ -1612,8 +1840,8 @@ mod tests {
             r#"<p><a href="../end%20notes.xhtml#fn1">[1]</a>
             <a href="../end%20notes.xhtml#fn2">[2]</a></p>"#,
             &format!(
-                r#"<body><p id="fn1">{long}</p><p>尾</p>
-                <p id="fn2">{long}乙</p><p>[黑<em>幕</em>]秘密</p></body>"#
+                r#"<body><aside id="fn1"><p>{long}</p><p>尾</p></aside>
+                <aside id="fn2"><p>{long}乙</p><p>[黑<em>幕</em>]秘密</p></aside></body>"#
             ),
         )?;
         import(&mut p, &file, Mode::Link)?;

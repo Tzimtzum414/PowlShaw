@@ -34,7 +34,7 @@ pub use txt::reload_txt_encoding;
 
 pub const MAX: u64 = 512 * 1024 * 1024;
 pub const EPUB_CONTENT_VERSION: i64 = 5;
-pub const EPUB_SEMANTIC_VERSION: i64 = 3;
+pub const EPUB_SEMANTIC_VERSION: i64 = 4;
 pub const EPUB_CLASSIFIER_VERSION: i64 = images::CLASSIFIER_VERSION;
 
 /// A missing original is recoverable. The previously published book stays readable.
@@ -673,6 +673,8 @@ pub fn import_with_options(
     if let Some((found, status, released)) = existing {
         if status != "missing" && !released {
             if status == "ready" && format == "EPUB" {
+                // A matching source can still have stale semantics or a missing catalog.
+                // Let the shared plan decide what to refresh without forcing reflow.
                 prepared
                     .context("missing EPUB")?
                     .publish_upgrade(&tx, &found, None, false)?;
@@ -1357,6 +1359,82 @@ pub fn scan_report(p: &mut Partition, root: &Path, watch: bool) -> Result<ScanRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_epub_refreshes_stale_semantics_or_catalog_without_reflow() -> Result<()> {
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let root = tempfile::tempdir()?;
+        let mut p = Partition::open(root.path(), "device")?;
+        let path = root.path().join("book.epub");
+        let mut zip = ZipWriter::new(File::create(&path)?);
+        zip.start_file("book.opf", SimpleFileOptions::default())?;
+        zip.write_all(
+            b"<package><manifest><item id='a' href='chapter.xhtml'/></manifest>\
+              <spine><itemref idref='a'/></spine></package>",
+        )?;
+        zip.start_file("chapter.xhtml", SimpleFileOptions::default())?;
+        zip.write_all(b"<html><body><p>text</p></body></html>")?;
+        zip.finish()?;
+
+        let id = import(&mut p, &path, Mode::Link)?;
+        assert!(!EpubUpgrade::needed(&p.db, &id)?);
+        let generation: i64 = p.db.query_row(
+            "SELECT semantic_generation FROM local_books WHERE id=?",
+            [&id],
+            |r| r.get(0),
+        )?;
+        p.db.execute(
+            "UPDATE local_books SET semantic_version=3 WHERE id=?",
+            [&id],
+        )?;
+        assert!(EpubUpgrade::needed(&p.db, &id)?);
+        ps_db::delete_reader_catalog(&p.db, &id)?;
+        let locator = r#"{"chapterIndex":0,"paragraphIndex":0,"startUtf16":0,"endUtf16":4}"#;
+        p.db.execute(
+            "INSERT INTO marks(id,book_id,kind,locator_json,quote,note,updated_at)
+             VALUES('mark',?,'highlight',?,'text','keep',17)",
+            params![id, locator],
+        )?;
+        p.db.execute_batch(
+            "CREATE TEMP TRIGGER no_reflow BEFORE UPDATE OF html,paragraphs_json ON spine_items
+             BEGIN SELECT RAISE(ABORT,'unexpected chapter rewrite'); END;",
+        )?;
+
+        let reimport = |p: &mut Partition, expected_generation: i64| -> Result<i64> {
+            assert_eq!(import(p, &path, Mode::Link)?, id);
+            let state: (i64, i64, String, i64) = p.db.query_row(
+                "SELECT b.semantic_version,b.semantic_generation,m.note,m.updated_at
+                 FROM local_books b JOIN marks m ON m.book_id=b.id
+                 WHERE b.id=? AND m.id='mark' AND m.locator_json=? AND m.quote='text'",
+                params![id, locator],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(
+                state,
+                (
+                    EPUB_SEMANTIC_VERSION,
+                    expected_generation,
+                    "keep".to_owned(),
+                    17
+                )
+            );
+            let catalog = ps_db::read_reader_catalog(&p.db, &id)?.context("missing catalog")?;
+            assert_eq!(catalog.version, 1);
+            assert!(catalog.generation > 0);
+            assert!(!EpubUpgrade::needed(&p.db, &id)?);
+            Ok(catalog.generation)
+        };
+        let catalog_generation = reimport(&mut p, generation + 1)?;
+        assert_eq!(reimport(&mut p, generation + 1)?, catalog_generation);
+
+        // Recreate just the missing catalog. The existing annotation IDs stay valid.
+        ps_db::delete_reader_catalog(&p.db, &id)?;
+        assert!(EpubUpgrade::needed(&p.db, &id)?);
+        let restored = reimport(&mut p, generation + 1)?;
+        assert_eq!(reimport(&mut p, generation + 1)?, restored);
+        Ok(())
+    }
 
     #[test]
     fn comic_pages_keep_spine_positions_without_indexing_blank_text() -> Result<()> {

@@ -252,7 +252,7 @@ fn kindle_headings_pagebreaks_and_inline_text() -> Result<()> {
     let mut rows = query.query([&id])?;
     for (title, lines) in [
         ("First", vec!["First", "你好世界！", "Two", "Three"]),
-        ("Four & five", vec!["Four & five"]),
+        ("First（续）", vec!["Four & five"]),
         ("Last", vec!["Last", "六"]),
     ] {
         let row = rows.next()?.unwrap();
@@ -342,6 +342,6 @@ fn hidden_opening_is_never_a_kindle_title() -> Result<()> {
     let html = format!("<p>{}[黑幕]保密</p>", "开篇".repeat(30));
     std::fs::write(&path, uncompressed(&[html.as_bytes()], 65001, false))?;
     let book = import(&mut p, &path, Mode::Link)?;
-    assert!(p.db.query_row("SELECT title='第 1 章' AND json_extract(title_meta_json,'$.display')='none' AND instr(title_meta_json,'开篇')=0 FROM spine_items WHERE book_id=?",[book],|r|r.get::<_,bool>(0))?);
+    assert!(p.db.query_row("SELECT title='未命名章节 1' AND json_extract(title_meta_json,'$.display')='none' AND instr(title_meta_json,'开篇')=0 FROM spine_items WHERE book_id=?",[book],|r|r.get::<_,bool>(0))?);
     Ok(())
 }

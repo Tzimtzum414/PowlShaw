@@ -31,6 +31,11 @@ export type ReaderLocation = {
   readonly resumed?: boolean;
 };
 
+/** Directory entries can share one physical chapter and have no ordinal of their own. */
+export type ReaderSectionTarget = Required<
+  Pick<ReaderLocation, "chapterKey" | "paragraphIndex" | "startUtf16">
+>;
+
 /** A persisted note locator. Every field is part of the identity of the quote. */
 export interface ReaderNoteLocation {
   readonly chapterKey: string;
@@ -58,6 +63,8 @@ export function buildReaderNoteLocation(input: ReaderNoteLocationInput): ReaderN
 
 type Chapter = { index: number; key: string };
 type NoteChapter = Chapter & {
+  deferred?: boolean;
+  windowInvalidated?: AbortSignal;
   paragraphs?: readonly { index: number; text: string }[];
 };
 type Mark = Required<
@@ -161,8 +168,9 @@ function matchesParagraph(mark: Mark, chapter: NoteChapter) {
   if (!Number.isSafeInteger(paragraphIndex) || paragraphIndex < 0) return false;
   if (!Number.isSafeInteger(startUtf16) || startUtf16 < 0) return false;
   if (mark.spans) return !!verifiedSpans(mark, paragraphMap(chapter.paragraphs));
-  // Legacy position-only callers have neither a quote nor chapter text.
-  if (!chapter.paragraphs) return exact === undefined && endUtf16 === undefined;
+  // A window placeholder has an empty paragraph list. Carry a coordinate-only
+  // request through hydration, but never certify a quote against a placeholder.
+  if (chapter.deferred || !chapter.paragraphs) return exact === undefined && endUtf16 === undefined;
   const text = paragraphMap(chapter.paragraphs).get(paragraphIndex)?.text;
   if (text === undefined || startUtf16 >= text.length) return false;
   if (
@@ -219,7 +227,7 @@ export function resolveNoteJumpTarget(
   if (mark.anchorState === "detached") return { kind: "detached", position: null };
   const keyed = mark.chapterKey && chapters.find((ch) => ch.key === mark.chapterKey);
   const chapter = keyed || chapters.find((ch) => ch.index === mark.chapterIndex);
-  if (!chapter) return { kind: "detached", position: null };
+  if (!chapter || chapter.windowInvalidated?.aborted) return { kind: "detached", position: null };
   const position = { chapterKey: chapter.key, chapterIndex: chapter.index };
   if (mark.anchorState === "needs_relocation" || (mark.chapterKey && !keyed))
     return { kind: "chapter", position, notice: "原文位置已变化" };
@@ -408,8 +416,10 @@ function firstCharacter(
 type Axis = "paged" | "scroll" | "vertical";
 
 export function normalizeCrossAxis(frame: HTMLElement, mode: Axis) {
-  if (mode === "scroll" && frame.scrollLeft !== 0) frame.scrollLeft = 0;
-  if (mode === "vertical" && frame.scrollTop !== 0) frame.scrollTop = 0;
+  // In paged mode only the track transform moves. Focus and mode switches
+  // can still scroll an overflow:hidden clipping box in older WebViews.
+  if (mode !== "vertical" && frame.scrollLeft !== 0) frame.scrollLeft = 0;
+  if (mode !== "scroll" && frame.scrollTop !== 0) frame.scrollTop = 0;
 }
 
 export function originForPage(
@@ -436,6 +446,10 @@ const columnBlocks = [
   ".reader-paragraph",
   ".reader-chapter-title",
   ".reader-flow-group",
+  "section[data-ps-skip][data-reader-interactive]",
+  ".reader-endnote-list",
+  ".reader-endnote",
+  "details",
   "img",
   ".ps-work-masthead",
   ".ps-editorial-html",
@@ -594,7 +608,7 @@ export function pageBlocks(container: Element, left: number, right: number): Ele
 /** Return a positive distance from the beginning, including for vertical-rl.
  * Only probe blocks around the destination. Range fragments follow actual
  * glyph lines even when line spacing, headings or inline styles vary. */
-export function findFullLineScrollTarget(frame: HTMLElement, delta: -1 | 1) {
+export function findFullLineScrollTarget(frame: HTMLElement, delta: -1 | 1, inkPad = 2) {
   const vertical = frame.dataset.mode === "vertical";
   const size = vertical ? frame.clientWidth : frame.clientHeight;
   const current = vertical ? -frame.scrollLeft : frame.scrollTop;
@@ -608,7 +622,7 @@ export function findFullLineScrollTarget(frame: HTMLElement, delta: -1 | 1) {
   const from = delta > 0 ? edge - size * 0.35 : edge;
   const to = delta > 0 ? edge : edge + size * 0.35;
   const sources = frame.querySelectorAll<HTMLElement>(
-    "[data-para-index], .reader-chapter-title, .reader-translation-inline, .reader-translation-text",
+    "[data-para-index], .reader-chapter-title, .reader-translation-inline, .reader-translation-text, .reader-endnote",
   );
   const range = frame.ownerDocument.createRange();
   const lines: { top: number; bottom: number }[] = [];
@@ -630,11 +644,17 @@ export function findFullLineScrollTarget(frame: HTMLElement, delta: -1 | 1) {
   }
   lines.sort((a, b) => delta * (b.top - a.top));
   for (const line of lines) {
-    const next = line.top - start - 2;
+    const next = line.top - start - lineInset(size, line.bottom - line.top, inkPad, inkPad);
     if (delta < 0 && next < -size + (line.bottom - line.top)) continue;
     if (next * delta >= 1) return clamp(current + next);
   }
   return fallback();
+}
+
+function lineInset(size: number, line: number, requested: number, inkPad: number) {
+  const space = Math.max(0, size - line);
+  const pad = Math.min(space / 2, Number.isFinite(inkPad) ? Math.max(0, inkPad) : 2);
+  return Number.isFinite(requested) ? Math.max(pad, Math.min(space - pad, requested)) : pad;
 }
 
 function visibleTranslation(source: HTMLElement) {
@@ -784,41 +804,75 @@ function positionRect(container: HTMLElement, position: ReaderPosition) {
   return source.getClientRects()[0] ?? null;
 }
 
+function scrollExtent(container: HTMLElement, vertical: boolean) {
+  return vertical
+    ? container.scrollWidth - (container.clientWidth || 0)
+    : container.scrollHeight - (container.clientHeight || 0);
+}
+
+// Clamp before comparing. Browsers round scroll offsets and clamp near the end
+// of a chapter, where repeatedly requesting the unclamped offset cancels inertia.
+function setScrollOffset(container: HTMLElement, vertical: boolean, offset: number) {
+  const axis = vertical ? "scrollLeft" : "scrollTop";
+  const extent = scrollExtent(container, vertical);
+  const limit = Number.isFinite(extent) ? Math.max(0, extent) : Infinity;
+  const value = vertical
+    ? Math.max(-limit, Math.min(0, offset))
+    : Math.max(0, Math.min(limit, offset));
+  if (!Number.isFinite(value) || Math.abs(container[axis] - value) <= 0.5) return;
+  container[axis] = value;
+}
+
 /** Called with final column geometry. Subtracting the track cancels its current translation. */
 export function placeReaderPosition(
   container: HTMLElement,
   position: ReaderPosition,
   pagination?: { track: HTMLElement; stride: number; origins?: readonly number[] },
+  inkPad = 2,
+  reflow?: Pick<ReaderPosition, "page" | "scrollOffset">,
 ) {
-  if (!pagination)
-    normalizeCrossAxis(container, container.dataset.mode === "vertical" ? "vertical" : "scroll");
-  if (position.atEnd) {
-    if (pagination) return Number.MAX_SAFE_INTEGER;
-    if (container.dataset.mode === "vertical") container.scrollLeft = -container.scrollWidth;
-    else container.scrollTop = container.scrollHeight;
-    return 0;
+  const vertical = container.dataset.mode === "vertical";
+  if (!pagination) normalizeCrossAxis(container, vertical ? "vertical" : "scroll");
+  const atEnd = position.atEnd || position.landing === "chapter-end";
+  const fraction = atEnd ? 1 : position.chapterFraction;
+  const hasCharacter =
+    position.paragraphIndex !== undefined &&
+    position.paragraphIndex >= 0 &&
+    position.startUtf16 !== undefined;
+  if (fraction !== undefined && (atEnd || !hasCharacter)) {
+    const progress = Number.isFinite(fraction) ? Math.max(0, Math.min(1, fraction)) : 0;
+    if (!pagination) {
+      const extent = scrollExtent(container, vertical);
+      setScrollOffset(container, vertical, (vertical ? -progress : progress) * extent);
+      return 0;
+    }
+    const pages = pagination.origins?.length;
+    if (pages) return Math.min(pages - 1, Math.floor(progress * pages));
+    if (atEnd) return Number.MAX_SAFE_INTEGER;
   }
   const rect = positionRect(container, position);
+  if (!rect) {
+    // Extracted definitions can disappear as a disclosure is mounted. Keep
+    // the live page/offset until the character can be resolved again.
+    const fallback = hasCharacter && reflow ? reflow : position;
+    if (pagination) return position.paragraphIndex === -1 ? 0 : (fallback.page ?? 0);
+    const offset = position.paragraphIndex === -1 ? 0 : (fallback.scrollOffset ?? 0);
+    setScrollOffset(container, vertical, offset);
+    return 0;
+  }
   if (pagination) {
-    if (!rect) return position.paragraphIndex === undefined ? (position.page ?? 0) : 0;
     const x = rect.left - pagination.track.getBoundingClientRect().left;
     return pageForOffset(pagination.origins, x + 1, pagination.stride);
   }
   const box = container.getBoundingClientRect();
+  const size = vertical ? box.width : box.height;
   const ratio = position.viewportRatio;
-  const fallback = position.paragraphIndex === undefined ? (position.scrollOffset ?? 0) : 0;
-  if (container.dataset.mode === "vertical") {
-    container.scrollLeft = rect
-      ? container.scrollLeft +
-        rect.right -
-        box.right +
-        (ratio === undefined ? 12 : ratio * box.width)
-      : fallback;
-  } else {
-    container.scrollTop = rect
-      ? container.scrollTop + rect.top - box.top - (ratio === undefined ? 16 : ratio * box.height)
-      : fallback;
-  }
+  const requested = ratio === undefined ? (vertical ? 12 : 16) : ratio * size;
+  const inset = lineInset(size, vertical ? rect.width : rect.height, requested, inkPad);
+  const offset = vertical
+    ? container.scrollLeft + rect.right - box.right + inset
+    : container.scrollTop + rect.top - box.top - inset;
+  setScrollOffset(container, vertical, offset);
   return 0;
 }
 
@@ -896,9 +950,16 @@ export function jumpToReaderLocation(container: HTMLElement, position: ReaderPos
 }
 
 export function resolveLocation(
-  location: ReaderLocation,
+  input: ReaderLocation | ReaderSectionTarget,
   chapters: readonly NoteChapter[],
 ): NoteJumpTarget {
+  let location: ReaderLocation;
+  if ("chapterIndex" in input) location = input;
+  else {
+    const chapter = chapters.find((item) => item.key === input.chapterKey);
+    if (!chapter) return { kind: "detached", position: null };
+    location = { ...input, chapterIndex: chapter.index };
+  }
   const {
     status,
     chapterIndex,
@@ -917,7 +978,7 @@ export function resolveLocation(
     const chapter =
       (chapterKey && chapters.find((c) => c.key === chapterKey)) ||
       chapters.find((c) => c.index === chapterIndex);
-    if (!chapter) return { kind: "detached", position: null };
+    if (!chapter || chapter.windowInvalidated?.aborted) return { kind: "detached", position: null };
     const parts = verifiedSpans(
       { ...location, exact: location.exact ?? "" },
       paragraphMap(chapter.paragraphs),

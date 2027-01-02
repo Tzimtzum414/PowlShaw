@@ -585,16 +585,20 @@ describe("E10 · 下载契约逐次绑定同一资源的图像角色", () => {
     imageOccurrences: images,
   };
 
-  it("保留五次出现及各自的动作，兼容原生 note-icon 别名", () => {
-    const semantics = readingChapterSemanticsSchema.parse(payload);
-    const projection = projectReadingChapter({ chapterIndex: 1, semantics });
-    expect(projection?.imageOccurrences).toEqual(
-      images.map((image, i) => ({ ...image, semantic: expected.kinds[i] })),
-    );
-    expect(projection?.originalNotes).toMatchObject([
-      { status: "resolved", definitionId: "fn1", references: [marker] },
-    ]);
-  });
+  it.each([3, 4])(
+    "语义 v%i 保留五次出现及各自的动作，兼容原生 note-icon 别名",
+    (semanticVersion) => {
+      const semantics = readingChapterSemanticsSchema.parse({ ...payload, semanticVersion });
+      expect(semantics.semanticVersion).toBe(semanticVersion);
+      const projection = projectReadingChapter({ chapterIndex: 1, semantics });
+      expect(projection?.imageOccurrences).toEqual(
+        images.map((image, i) => ({ ...image, semantic: expected.kinds[i] })),
+      );
+      expect(projection?.originalNotes).toMatchObject([
+        { status: "resolved", definitionId: "fn1", references: [marker] },
+      ]);
+    },
+  );
 
   it.each([
     [0, "zoom"],
@@ -744,16 +748,16 @@ describe("v3.10.0 · 切书、渐进升级与共读撤书", () => {
     const view = (semanticGeneration: number) => ({
       chapters: [{ ...chapter("river", [input.source]), semanticGeneration }],
     });
-    // 在读窗口边界模拟原生事务失败，未提交的章节不得替换当前章节。
+    // 重解析提交整书快照。单章增量回包不能单独推进全书代次。
     const loadBookWindow = vi
       .fn<() => Promise<ReaderWindow>>()
       .mockResolvedValueOnce(view(input.fromGeneration))
       .mockRejectedValueOnce(new Error(input.interrupt))
       .mockResolvedValueOnce(view(input.toGeneration));
     const book = new BookWindow({ loadBookChapters, loadBookWindow }, "old-book");
-    await book.open(opening);
+    expect(await book.open(opening)).toBe(true);
     const previous = book.chapters[0];
-    await expect(book.refreshChapter(0)).rejects.toThrow(input.interrupt);
+    await expect(book.open(opening)).rejects.toThrow(input.interrupt);
     expect(book.chapters[0]).toBe(previous);
     expect(previous?.semanticGeneration).toBe(expected.afterInterrupt);
     expect(Object.keys(saved)).toEqual(expected.preserve);
@@ -771,7 +775,7 @@ describe("v3.10.0 · 切书、渐进升级与共读撤书", () => {
       ).toMatchObject({ kind: "chapter", position: { paragraphIndex: -1 } });
     };
     checkAnchors();
-    await book.refreshChapter(0);
+    expect(await book.open(opening)).toBe(true);
     expect(book.chapters[0]?.semanticGeneration).toBe(expected.afterRetry);
     checkAnchors();
     book.close();

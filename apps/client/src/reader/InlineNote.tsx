@@ -21,6 +21,8 @@ import {
   type AnnotationModalCandidate,
   type AnnotationModalProps,
 } from "./AnnotationModal";
+import { NoteMarker } from "./NoteMarker";
+import { noteMarkerNumber, parseNoteMarker } from "./noteMarkerLexicon";
 import type { InlineCandidate } from "./inlineHitTest";
 import {
   getNoteContent,
@@ -29,6 +31,7 @@ import {
   type NoteBodyRequest,
 } from "./noteContent";
 import { noteTextTarget } from "./noteHistory";
+import { narrowNoteCandidates, noteDefinitionRange } from "./noteResolution";
 import {
   previewChapter,
   previewImage,
@@ -48,6 +51,7 @@ type PreviewKind =
   | "unavailable";
 
 interface PreviewFields {
+  readonly trustedMarker?: string;
   readonly previewKind?: ReaderAnnotationRef["previewKind"];
   readonly hasHeimu?: boolean | undefined;
   readonly term?: string | undefined;
@@ -69,7 +73,10 @@ type PreviewTarget = PreviewFields &
   );
 type ImageTarget = Extract<PreviewTarget, { type: "image" }>;
 
-interface PreviewCandidate extends PreviewFields {
+interface PreviewCandidate
+  extends
+    PreviewFields,
+    Pick<ReaderAnnotationBody, "semanticGeneration" | "resolution" | "backlinks"> {
   readonly id?: string;
   readonly label?: string;
   readonly kind?: PreviewKind;
@@ -112,11 +119,19 @@ export function annotationNote(
     PreviewDetails & { readonly kind: PreviewKind },
   definition?: Omit<ReaderAnnotationBody, "target"> & PreviewDetails,
 ): InlineFootnote {
-  if (definition?.id !== ref.definitionId) definition = undefined;
+  const referenceGeneration = ref.semanticGeneration ?? ref.generation;
+  if (
+    !definition ||
+    definition.id !== ref.definitionId ||
+    (referenceGeneration !== undefined &&
+      definition.semanticGeneration !== undefined &&
+      referenceGeneration !== definition.semanticGeneration)
+  )
+    definition = undefined;
   const target = ref.target ?? definition?.target;
   const offset = pointOffset(ref.anchor);
   const candidates = mergeNoteCandidates<PreviewCandidate>(ref.candidates, definition?.candidates);
-  const generation = ref.semanticGeneration ?? ref.generation ?? definition?.semanticGeneration;
+  const generation = referenceGeneration ?? definition?.semanticGeneration;
   return {
     ...definition,
     body: definition?.body ?? "",
@@ -125,6 +140,11 @@ export function annotationNote(
     ...(generation !== undefined && { semanticGeneration: generation }),
     label: printedLabel(ref.anchor) || "注",
     kind: ref.kind,
+    ...(ref.resolution &&
+      (ref.resolution !== "confirmed" || !definition?.resolution) && {
+        resolution: ref.resolution,
+      }),
+    ...(ref.definitionLocation && { definitionLocation: ref.definitionLocation }),
     ...(ref.completeness && { completeness: ref.completeness }),
     ...(ref.missingReason && { missingReason: ref.missingReason }),
     // Legacy canvases normalize newer annotation kinds to "annotation".
@@ -134,6 +154,7 @@ export function annotationNote(
         : ref.kind,
     ...(ref.previewKind && { previewKind: ref.previewKind }),
     ...(ref.hasHeimu && { hasHeimu: true }),
+    ...(ref.trustedMarker && { trustedMarker: ref.trustedMarker }),
     ...(ref.image && { image: ref.image }),
     ...(target && { target }),
     ...(ref.term && { term: ref.term }),
@@ -163,32 +184,14 @@ export function annotationNote(
   };
 }
 
-const brackets: Record<string, string> = {
-  "[": "]",
-  "［": "］",
-  "【": "】",
-  "〔": "〕",
-  "(": ")",
-  "（": "）",
-  "{": "}",
-  "｛": "｝",
-  "「": "」",
-  "〈": "〉",
-  "〖": "〗",
-};
-const prefix = /^(?:(?:[译譯编編校原脚腳尾]|作者)?[注註]|按)\s*/u;
-
 export function isNoteMarker(note: InlineFootnote | ReaderInlineReference) {
   if ("channel" in note && note.channel === "navigation") return false;
   const label = ("anchor" in note ? printedLabel(note.anchor) : note.label).trim();
   if (/^\[\^[^\]]+\]$/u.test(label)) return true;
-  let token = label.replace(prefix, "");
-  const closing = brackets[token.charAt(0)];
-  if (closing) {
-    if (!token.endsWith(closing)) return false;
-    token = token.slice(1, -1).trim().replace(prefix, "");
-  }
-  return /^(?:[0-9０-９⁰¹²³⁴⁵⁶⁷⁸⁹]+|[①-⑳㉑-㉟㊱-㊿❶-❿⑴-⒇†‡§¶※]|\*{1,3})$/u.test(token);
+  // Bare digits are valid only on a legacy control already classified as a note.
+  if (!("channel" in note) && /^[0-9０-９]{1,3}$/u.test(label)) return true;
+  const parsed = parseNoteMarker(label.replace(/([注註])\s+(?=[0-9０-９])/u, "$1"));
+  return parsed !== null && parsed.family !== "named";
 }
 
 export interface FootnoteSegment {
@@ -425,17 +428,17 @@ function noteHeading(
   const kind = note.referenceKind ?? note.kind;
   if (kind === "index" || kind === "index_reference" || kind === "page_reference")
     return { title: "索引" };
-  // A marker can carry an entire image alt sentence. Only accept a complete
-  // short label. Never scan a term, page description or body for a number.
-  if (masked || note.label.length > 24) return { title: "注释" };
-  const label = note.label.trim().normalize("NFKC");
-  const marker = label.replace(/^(?:注释|[译譯][注註])\s*:?\s*/u, "").replace(prefix, "");
-  const closing = brackets[marker.charAt(0)];
-  const token = closing && marker.endsWith(closing) ? marker.slice(1, -1).trim() : marker;
-  const number = token.replace(prefix, "").replace(/^\^/u, "");
-  const translated = /^[译譯][注註]/u.test(label) || /^[译譯][注註]/u.test(token);
-  if (!/^\d{1,5}$/u.test(number)) return { title: "注释" };
-  return { title: translated ? "译注" : "注释", marker: number };
+  if (masked) return { title: "注释" };
+  const label = note.trustedMarker ?? note.label;
+  const parsed = parseNoteMarker(label);
+  const number = noteMarkerNumber(
+    parsed,
+    note.trustedMarker ?? (/^[0-9０-９]{1,3}$/u.test(label) ? label : undefined),
+  );
+  return {
+    title: parsed?.namespace === "translator" ? "译注" : "注释",
+    ...(number !== null && { marker: String(number) }),
+  };
 }
 
 function expandCandidates(notes: readonly InlineFootnote[]): InlineFootnote[] {
@@ -451,7 +454,7 @@ function expandCandidates(notes: readonly InlineFootnote[]): InlineFootnote[] {
     const covered = previewContent(note).covered;
     // Each location owns its content. Never substitute a sibling's body or
     // the parent's target for an unresolved choice.
-    return candidates.map((item, index): InlineFootnote => ({
+    return narrowNoteCandidates(note, candidates).map((item, index): InlineFootnote => ({
       ...(note.term && { term: note.term }),
       ...item,
       id: item.id || note.id + "-" + index,
@@ -461,7 +464,10 @@ function expandCandidates(notes: readonly InlineFootnote[]): InlineFootnote[] {
       ...(note.semanticGeneration !== undefined && { semanticGeneration: note.semanticGeneration }),
       kind: item.kind ?? note.referenceKind ?? note.kind ?? "reference",
       hasHeimu: covered || !!item.hasHeimu,
-      label: item.label || item.printedPageLabel || item.chapterTitle || note.label,
+      label: note.label,
+      ...((item.trustedMarker ?? note.trustedMarker) && {
+        trustedMarker: item.trustedMarker ?? note.trustedMarker,
+      }),
       body: item.body ?? "",
     }));
   });
@@ -680,43 +686,6 @@ function clearFocus(element: HTMLElement | null | undefined) {
   element?.removeAttribute("data-keyboard-focus");
 }
 
-// ReaderCanvas renders the point's synthetic label as a single text child.
-// Swap only that placeholder, never a range's own text or marked-up children.
-// An empty, raised ring keeps textContent and the line height unchanged. The
-// native label remains the hit-test target and its button has the full name.
-function mountPointMarker(anchor: HTMLElement, label: string, title: string) {
-  const placeholder = anchor.firstChild;
-  if (
-    placeholder &&
-    (placeholder.nodeType !== Node.TEXT_NODE ||
-      placeholder.nextSibling ||
-      placeholder.nodeValue !== label)
-  )
-    return;
-  const marker = anchor.ownerDocument.createElement("span");
-  marker.setAttribute("data-ps-skip", "true");
-  marker.setAttribute("aria-hidden", "true");
-  marker.title = title;
-  Object.assign(marker.style, {
-    display: "inline-block",
-    boxSizing: "border-box",
-    width: "0.55em",
-    height: "0.55em",
-    marginInline: "0.12em",
-    verticalAlign: "0.3em",
-    border: "0.12em solid currentColor",
-    borderRadius: "50%",
-    userSelect: "none",
-  });
-  if (placeholder) anchor.replaceChild(marker, placeholder);
-  else anchor.appendChild(marker);
-  return () => {
-    if (marker.parentNode !== anchor) return;
-    if (placeholder) anchor.replaceChild(placeholder, marker);
-    else marker.remove();
-  };
-}
-
 // Only inspect the owning reference on activation. A repeated label or a
 // definition in a different chapter cannot supply a generation or a body.
 function owningChapter(note: InlineFootnote, scope?: ReaderPreviewScope) {
@@ -745,7 +714,7 @@ function modalCandidate(
   canJump: boolean,
   generation: number | undefined,
 ): AnnotationModalCandidate {
-  const { kind, text, source, chapter, covered, alt, caption } = previewContent(note);
+  const { kind, text, source, covered, alt, caption } = previewContent(note);
   const raw = note.target;
   const target = raw?.type === "candidates" || raw?.type === "unavailable" ? undefined : raw;
   const original =
@@ -766,6 +735,8 @@ function modalCandidate(
     note.previewKind === "excerpt" ||
     !!note.excerpt ||
     unavailable;
+  const location =
+    note.definitionLocation || target?.type === "text" ? noteDefinitionRange(note) : undefined;
   const request: NoteBodyRequest | undefined =
     needsBody &&
     !image &&
@@ -779,24 +750,20 @@ function modalCandidate(
           bookId: scope.bookId,
           definitionId: note.definitionId ?? note.id,
           semanticGeneration: generation,
+          ...(location && { definitionLocation: location }),
           ...(note.candidateId && { candidateId: note.candidateId }),
         }
       : undefined;
-  const destination =
-    target && target.type !== "auxiliary"
-      ? scope?.chapters.find(
-          (ch) => ch.key === target.chapterKey && ch.index === target.chapterIndex,
-        )
-      : undefined;
-  const chapterTitle =
-    chapter ||
-    destination?.title ||
-    (note.candidateId && target?.type === "text" ? `第 ${target.chapterIndex + 1} 章` : undefined);
+  const hidden = covered || hiddenTarget(note, scope);
+  const { marker } = noteHeading(note, hidden);
   const printedPageLabel = note.printedPageLabel ?? raw?.printedPageLabel;
   return {
     id: note.id,
     body: text,
-    hasHeimu: covered || hiddenTarget(note, scope),
+    hasHeimu: hidden,
+    ...(marker && { trustedMarker: marker }),
+    ...(note.resolution && { resolution: note.resolution }),
+    ...(generation !== undefined && { semanticGeneration: generation }),
     ...(request && { request }),
     ...(note.body.trim() === spoiler && { revealText: () => revealedParagraph(note, scope) }),
     ...(image && {
@@ -808,10 +775,8 @@ function modalCandidate(
       ),
     }),
     ...(resolved && { target: original }),
-    ...(chapterTitle && { chapterTitle }),
     ...(source && { source }),
     ...(printedPageLabel && { printedPageLabel }),
-    ...(note.candidateId && { label: note.label }),
     ...(note.truncated && { truncated: true }),
     ...(note.completeness && { completeness: note.completeness }),
     ...(note.missingReason && { missingReason: note.missingReason }),
@@ -843,9 +808,8 @@ interface OpenNote {
   readonly group: readonly AnnotationModalCandidate[];
   readonly bookId: string | undefined;
   readonly noteId: string;
+  readonly generation: number | undefined;
   readonly signals: ReadonlySet<AbortSignal>;
-  readonly original?: string;
-  readonly covered?: boolean;
   readonly trigger: HTMLButtonElement;
   readonly source: HTMLElement;
   readonly keyboard: boolean;
@@ -867,7 +831,12 @@ export function InlineNote({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [session, setActive] = useState<OpenNote | null>(null);
   const active =
-    session && session.bookId === scope?.bookId && session.noteId === primary.id ? session : null;
+    session &&
+    session.bookId === scope?.bookId &&
+    session.noteId === primary.id &&
+    session.generation === primary.semanticGeneration
+      ? session
+      : null;
   const open = active !== null;
   const masked = maskedNote(primary, scope);
   const heading = noteHeading(primary, masked);
@@ -902,16 +871,12 @@ export function InlineNote({
         owner.semanticGeneration !== item.semanticGeneration
       )
         return [];
-      const generation = item.semanticGeneration ?? owner?.semanticGeneration ?? (owner && 0);
+      const generation = item.semanticGeneration ?? owner?.semanticGeneration;
       return expandCandidates([item]).map((choice) =>
         modalCandidate(choice, scope, !!onViewOriginal, !!onJump, generation),
       );
     });
-    const parent =
-      items.length === 1 &&
-      (items[0]?.candidates?.length || items[0]?.target?.type === "candidates")
-        ? previewContent(items[0]!)
-        : undefined;
+    if (!group.length) return;
     setActive({
       group,
       trigger,
@@ -919,18 +884,11 @@ export function InlineNote({
       keyboard: !click,
       bookId: scope?.bookId,
       noteId: primary.id,
+      generation: primary.semanticGeneration,
       signals,
-      ...(parent?.text && { original: parent.text, covered: parent.covered }),
     });
     onOpen?.(navigationNote(primary, group));
   }
-
-  useLayoutEffect(() => {
-    const synthetic =
-      primary.point || (primary.startUtf16 != null && primary.startUtf16 === primary.endUtf16);
-    const source = synthetic && anchor?.();
-    if (source) return mountPointMarker(source, primary.label, title);
-  }, [anchor, primary, title]);
 
   useLayoutEffect(() => {
     const trigger = triggerRef.current;
@@ -1026,14 +984,26 @@ export function InlineNote({
         onMouseDown={stop}
         onClick={toggle}
       >
-        {!anchor && (masked ? spoiler : title)}
+        {!anchor &&
+          (masked ? (
+            spoiler
+          ) : heading.title === "索引" ? (
+            title
+          ) : (
+            <NoteMarker
+              marker={primary.label}
+              trustedMarker={primary.trustedMarker}
+              aria-label={title}
+            />
+          ))}
       </button>
       {active && (
         <AnnotationModal
           {...heading}
           trigger={active.trigger}
-          candidates={active.group}
-          {...(active.original && { originalNote: active.original, hasHeimu: !!active.covered })}
+          {...(active.group.length === 1
+            ? { candidate: active.group[0]! }
+            : { candidates: active.group })}
           onClose={close}
           onViewOriginal={(target, item) => {
             if (onViewOriginal) return onViewOriginal(target, item);

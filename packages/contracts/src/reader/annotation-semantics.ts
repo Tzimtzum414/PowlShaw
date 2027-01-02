@@ -3,11 +3,12 @@ import { isGraphemeBoundary, isGraphemeRange } from "../mobile/grapheme.ts";
 
 // Parser versions are independent of the port protocol, download format and book generation.
 export const READER_CONTENT_VERSION = 5;
-export const READER_SEMANTIC_VERSION = 3;
-export const READER_CLASSIFIER_VERSION = 2;
+export const READER_SEMANTIC_VERSION = 4;
+export const READER_CLASSIFIER_VERSION = 3;
+export const READER_CATALOG_VERSION = 1;
 export const readerSemanticVersionsSchema = z.strictObject({
   contentVersion: z.literal(READER_CONTENT_VERSION),
-  semanticVersion: z.literal(READER_SEMANTIC_VERSION),
+  semanticVersion: z.literal([3, READER_SEMANTIC_VERSION]),
   classifierVersion: z.literal(READER_CLASSIFIER_VERSION),
 });
 export type ReaderSemanticVersions = Readonly<z.infer<typeof readerSemanticVersionsSchema>>;
@@ -15,6 +16,57 @@ export type ReaderSemanticVersions = Readonly<z.infer<typeof readerSemanticVersi
 const position = z.int().nonnegative();
 const identity = z.string().regex(/\S/u);
 const chapter = { chapterKey: identity, chapterIndex: position };
+
+/** Image-only destinations can identify just the spine item. */
+export const readerTocTargetSchema = z.strictObject({
+  ...chapter,
+  paragraphIndex: position.exactOptional(),
+  startUtf16: position.exactOptional(),
+});
+export type ReaderTocTarget = Readonly<z.infer<typeof readerTocTargetSchema>>;
+
+export const readerTocNodeSchema = z.strictObject({
+  id: identity,
+  parentId: identity.nullable(),
+  order: position,
+  depth: position,
+  kind: z.enum([
+    "volume",
+    "chapter",
+    "section",
+    "subsection",
+    "frontmatter",
+    "preface",
+    "appendix",
+    "auxiliary",
+  ]),
+  role: z.string().exactOptional(),
+  title: z.string(),
+  titleSource: z.enum([
+    "nav",
+    "ncx",
+    "heading",
+    "inferred",
+    "generated",
+    "page_role",
+    "continuation",
+  ]),
+  target: readerTocTargetSchema.readonly().nullable().exactOptional(),
+  endTarget: readerTocTargetSchema.readonly().nullable().exactOptional(),
+  fragment: z.string().nullable().exactOptional(),
+  countAsChapter: z.boolean(),
+  defaultCollapsed: z.boolean(),
+});
+export type ReaderTocNode = Readonly<z.infer<typeof readerTocNodeSchema>>;
+
+export const readerCatalogSchema = z.strictObject({
+  version: z.literal(READER_CATALOG_VERSION),
+  generation: position,
+  chapterCount: position,
+  nodes: z.array(readerTocNodeSchema.readonly()).readonly(),
+});
+export type ReaderCatalog = Readonly<z.infer<typeof readerCatalogSchema>>;
+
 const range = { startUtf16: position, endUtf16: position };
 export const readerSourceRangeSchema = z
   .strictObject(range)
@@ -35,6 +87,18 @@ export const readerDefinitionLocationSchema = z
     "Reversed definition range",
   );
 export type ReaderDefinitionLocation = Readonly<z.infer<typeof readerDefinitionLocationSchema>>;
+
+/** A legacy location may be a point. A definition range must span actual content. */
+export const readerDefinitionRangeSchema = readerDefinitionLocationSchema
+  .safeExtend({
+    evidence: z.enum(["explicit_container", "reciprocal_anchor", "bounded_marker"]),
+    hideEligible: z.boolean(),
+  })
+  .refine(
+    (r) => r.startParagraphIndex !== r.endParagraphIndex || r.startUtf16 < r.endUtf16,
+    "Empty definition range",
+  );
+export type ReaderDefinitionRange = Readonly<z.infer<typeof readerDefinitionRangeSchema>>;
 
 // Half-open, paragraph-relative UTF-16. Only a text anchor consumes code units.
 export const readerInlineAnchorSchema = z.discriminatedUnion("type", [
@@ -221,10 +285,54 @@ export const readerAnnotationMissingReasonSchema = z.enum([
 ]);
 export type ReaderAnnotationMissingReason = z.infer<typeof readerAnnotationMissingReasonSchema>;
 
+const definitionMetadata = z.strictObject({
+  definitionRanges: z.array(readerDefinitionRangeSchema.readonly()).readonly().exactOptional(),
+  definitionRangeVerified: z.boolean().exactOptional(),
+  resolution: z.enum(["confirmed", "ambiguous", "unavailable"]).exactOptional(),
+  ownerChapterKey: identity.exactOptional(),
+  ownerNodeId: identity.exactOptional(),
+  trustedMarker: z.string().exactOptional(),
+});
+export type ReaderDefinitionMetadata = Readonly<z.infer<typeof definitionMetadata>>;
+
 const definitionFields = {
+  ...versionFields,
+  ...definitionMetadata.shape,
   definitionLocation: readerDefinitionLocationSchema.readonly().optional(),
   semanticGeneration: position.optional(),
 };
+
+// Keep legacy coordinates for display. Only a v4 owner can confer hiding eligibility
+// on an unversioned candidate, and an explicitly older candidate always stays untrusted.
+type VersionedDefinition = ReaderDefinitionMetadata & { semanticVersion?: number | undefined };
+function normalizeDefinition<T extends VersionedDefinition>(
+  note: T,
+  owner: VersionedDefinition = note,
+): T {
+  if (
+    owner.semanticVersion === READER_SEMANTIC_VERSION &&
+    (note.semanticVersion === undefined || note.semanticVersion === READER_SEMANTIC_VERSION)
+  ) {
+    return note;
+  }
+  if (
+    !note.definitionRangeVerified &&
+    !note.definitionRanges?.some((range) => range.hideEligible)
+  ) {
+    return note;
+  }
+  return {
+    ...note,
+    ...(note.definitionRangeVerified && { definitionRangeVerified: false }),
+    ...(note.definitionRanges && {
+      definitionRanges: Object.freeze(
+        note.definitionRanges.map((range) =>
+          range.hideEligible ? Object.freeze({ ...range, hideEligible: false }) : range,
+        ),
+      ),
+    }),
+  };
+}
 
 // Preserve original text independently of resolution. Missing-state UI copy is never note text.
 const content = z.strictObject({
@@ -246,7 +354,7 @@ function consistentContent(note: z.infer<typeof content>) {
   return note.completeness !== "truncated" || note.truncated !== false;
 }
 
-export const readerInlineTargetCandidateSchema = z
+const targetCandidate = z
   .strictObject({
     id: identity,
     label: z.string(),
@@ -265,6 +373,7 @@ export const readerInlineTargetCandidateSchema = z
       (c.target.type === "image" && c.target.occurrence === c.imageOccurrence),
     "Mismatched candidate image occurrence",
   );
+export const readerInlineTargetCandidateSchema = targetCandidate.overwrite(normalizeDefinition);
 export type ReaderInlineTargetCandidate = Readonly<
   z.infer<typeof readerInlineTargetCandidateSchema>
 >;
@@ -276,7 +385,7 @@ export const readerAnnotationPreviewSchema = z
     ...definitionFields,
     previewKind: readerPreviewKindSchema.optional(),
     target: readerInternalTargetSchema.readonly().optional(),
-    candidates: z.array(readerInlineTargetCandidateSchema.readonly()).min(1).readonly().optional(),
+    candidates: z.array(targetCandidate.readonly()).min(1).readonly().optional(),
     printedPageLabel: z.string().optional(),
     missingReason: readerAnnotationMissingReasonSchema.optional(),
     hasHeimu,
@@ -284,11 +393,22 @@ export const readerAnnotationPreviewSchema = z
   .refine(
     (p) => p.previewKind !== "candidates" || p.candidates !== undefined,
     "Candidate preview requires candidates",
-  );
+  )
+  .overwrite((preview) => {
+    const normalized = normalizeDefinition(preview);
+    if (!preview.candidates) return normalized;
+    return {
+      ...normalized,
+      candidates: Object.freeze(
+        preview.candidates.map((candidate) =>
+          Object.freeze(normalizeDefinition(candidate, preview)),
+        ),
+      ),
+    };
+  });
 
 export const readerAnnotationBodySchema = readerAnnotationPreviewSchema
   .safeExtend({
-    ...versionFields,
     ...content.shape,
     id: identity,
     body: z.string(),
@@ -312,7 +432,6 @@ export type ReaderAnnotationBody = Readonly<z.infer<typeof readerAnnotationBodyS
 /** Legacy flattened notes allow nullable destinations and collapsed start/end points. */
 export const readerInlineNoteSchema = z
   .strictObject({
-    ...versionFields,
     ...content.shape,
     id: identity,
     definitionId: identity.exactOptional(),
@@ -330,5 +449,44 @@ export const readerInlineNoteSchema = z
   .refine(
     (n) => n.startUtf16 === undefined || n.endUtf16 === undefined || n.startUtf16 <= n.endUtf16,
     "Reversed note range",
-  );
+  )
+  .overwrite(normalizeDefinition);
 export type ReaderInlineNote = Readonly<z.infer<typeof readerInlineNoteSchema>>;
+
+// Run with Node 24 directly on this file. Imports never run these contract checks.
+if ((import.meta as ImportMeta & { main?: boolean }).main === true) {
+  const span: ReaderDefinitionRange = {
+    chapterKey: "c",
+    chapterIndex: 0,
+    startParagraphIndex: 1,
+    startUtf16: 2,
+    endParagraphIndex: 1,
+    endUtf16: 4,
+    evidence: "explicit_container",
+    hideEligible: true,
+  };
+  const note = { id: "n", body: "注", definitionRanges: [span], definitionRangeVerified: true };
+  for (const semanticVersion of [3, 4, undefined]) {
+    const parsed = readerAnnotationBodySchema.parse({ ...note, semanticVersion });
+    const trusted = semanticVersion === 4;
+    if (
+      parsed.semanticVersion !== semanticVersion ||
+      parsed.definitionRanges?.[0]?.hideEligible !== trusted ||
+      parsed.definitionRangeVerified !== trusted
+    ) {
+      throw new Error("Unexpected definition trust for semantic version " + semanticVersion);
+    }
+  }
+  for (const invalid of [
+    { endParagraphIndex: 0 },
+    { endUtf16: 1 },
+    { endUtf16: 2 },
+    { endUtf16: 3.5 },
+    { startUtf16: -1 },
+  ]) {
+    if (readerDefinitionRangeSchema.safeParse({ ...span, ...invalid }).success) {
+      throw new Error("Invalid definition range accepted " + JSON.stringify(invalid));
+    }
+  }
+  readerDefinitionRangeSchema.parse({ ...span, endParagraphIndex: 2, endUtf16: 0 });
+}

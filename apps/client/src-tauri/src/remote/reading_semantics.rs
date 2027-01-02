@@ -705,7 +705,7 @@ mod tests {
         let img = r#"<img src="/api/mobile/reading/media?mediaRef=art">"#;
         ch["sanitizedHtml"] = json!(format!("<p>𠮷{img}①{img}{img}{img}</p><p>{img}</p>"));
         ch["semantics"] = json!({
-            "version":1,"contentVersion":5,"semanticVersion":3,"classifierVersion":2,"semanticGeneration":9,
+            "version":1,"contentVersion":5,"semanticVersion":EPUB_SEMANTIC_VERSION,"classifierVersion":EPUB_CLASSIFIER_VERSION,"semanticGeneration":9,
             "inlineRefs":[{"id":"link","paragraphIndex":0,"kind":"index","channel":"annotation",
               "anchor":{"type":"text","label":"①","startUtf16":2,"endUtf16":3},
               "definitionId":"note","printedPageLabel":"iv","previewKind":"excerpt"},
@@ -718,15 +718,15 @@ mod tests {
             "indexEntries":[{"id":"entry","term":"甲","paragraphIndex":0,
               "pages":[{"printedPageLabel":"iv","definitionId":"note"}]}],
             "imageOccurrences":[
-              {"occurrence":0,"mediaRef":"art","semantic":"glyph","action":"none","classifierVersion":2,
+              {"occurrence":0,"mediaRef":"art","semantic":"glyph","action":"none","classifierVersion":EPUB_CLASSIFIER_VERSION,
                "paragraphIndex":0,"placement":"inline","offsetUtf16":2},
-              {"occurrence":1,"mediaRef":"art","semantic":"note-marker","action":"annotation","classifierVersion":2,
+              {"occurrence":1,"mediaRef":"art","semantic":"note-marker","action":"annotation","classifierVersion":EPUB_CLASSIFIER_VERSION,
                "paragraphIndex":0,"placement":"inline","offsetUtf16":3,"targetRefId":"marker"},
-              {"occurrence":2,"mediaRef":"art","semantic":"formula","action":"preview","classifierVersion":2,
+              {"occurrence":2,"mediaRef":"art","semantic":"formula","action":"preview","classifierVersion":EPUB_CLASSIFIER_VERSION,
                "paragraphIndex":0,"placement":"inline","offsetUtf16":3},
-              {"occurrence":3,"mediaRef":"art","semantic":"ornament","action":"none","classifierVersion":2,
+              {"occurrence":3,"mediaRef":"art","semantic":"ornament","action":"none","classifierVersion":EPUB_CLASSIFIER_VERSION,
                "paragraphIndex":0,"placement":"inline","offsetUtf16":3},
-              {"occurrence":4,"mediaRef":"art","semantic":"illustration","action":"zoom","classifierVersion":2,
+              {"occurrence":4,"mediaRef":"art","semantic":"illustration","action":"zoom","classifierVersion":EPUB_CLASSIFIER_VERSION,
                "paragraphIndex":1,"placement":"block","offsetUtf16":null}
             ]
         });
@@ -942,8 +942,14 @@ mod tests {
                 image["targetRefId"].as_str()
             );
             assert_eq!(slot.get::<_, u64>("content_version")?, 5);
-            assert_eq!(slot.get::<_, u64>("semantic_version")?, 3);
-            assert_eq!(slot.get::<_, u64>("classifier_version")?, 2);
+            assert_eq!(
+                slot.get::<_, i64>("semantic_version")?,
+                EPUB_SEMANTIC_VERSION
+            );
+            assert_eq!(
+                slot.get::<_, i64>("classifier_version")?,
+                EPUB_CLASSIFIER_VERSION
+            );
             assert_eq!(slot.get::<_, u64>("semantic_generation")?, 9);
         }
         assert!(rows.next()?.is_none());
@@ -1135,8 +1141,8 @@ mod tests {
     #[test]
     fn resume_checks_identity_versions_and_digest_even_for_valid_json() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut info = json!({"chapterCount":1,"contentVersion":5,"semanticVersion":3,
-            "classifierVersion":2,"semanticGeneration":9});
+        let mut info = json!({"chapterCount":1,"contentVersion":5,"semanticVersion":EPUB_SEMANTIC_VERSION,
+            "classifierVersion":EPUB_CLASSIFIER_VERSION,"semanticGeneration":9});
         let open = |info: &V| ChapterResume::open(root.path(), "b", "slug", 1, info);
         let dir = open(&info)?.dir;
         let path = dir.join("ch-1.json");
@@ -1185,8 +1191,8 @@ mod tests {
         let (_dir, mut c) = account()?;
         save(&c, &[text_chapter()])?;
         let root = c.account.as_ref().unwrap().dir.join(".ps-resume");
-        let info = json!({"chapterCount":2,"contentVersion":5,"semanticVersion":3,
-            "classifierVersion":2,"semanticGeneration":9});
+        let info = json!({"chapterCount":2,"contentVersion":5,"semanticVersion":EPUB_SEMANTIC_VERSION,
+            "classifierVersion":EPUB_CLASSIFIER_VERSION,"semanticGeneration":9});
         let open = || ChapterResume::open(&root, "b", "slug", 1, &info);
         let dir = open()?.dir;
         let first = chapter();
