@@ -185,14 +185,26 @@ describe("3.10.1 client version consistency", () => {
   });
 
   it("checks the generated Android metadata read-only, including the patch component", () => {
-    const properties = read("src-tauri/gen/android/app/tauri.properties");
+    // Tauri Android encodes major, minor, patch as groups of three digits.
+    const versionCode = (version: string) =>
+      version.split(".").reduce((n, part) => n * 1000 + Number(part), 0);
+    let properties: string;
+    try {
+      properties = read("src-tauri/gen/android/app/tauri.properties");
+    } catch (error) {
+      // Tauri generates this gitignored file locally. A clean checkout only has tauri.conf.json.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const version: string = JSON.parse(read("src-tauri/tauri.conf.json")).version;
+      expect(version).toBe(target);
+      expect(versionCode(version)).toBe(3010001);
+      return;
+    }
     const values = (key: string) =>
       Array.from(properties.matchAll(/^tauri\.android\.(versionName|versionCode)=(\S+)\s*$/gm))
         .filter((match) => match[1] === key)
         .map((match) => match[2]);
     expect.soft(values("versionName")).toEqual([target]);
-    // Tauri Android encodes major, minor, patch as groups of three digits.
-    const code = target.split(".").reduce((n, part) => n * 1000 + Number(part), 0);
+    const code = versionCode(target);
     expect(values("versionCode")).toEqual([String(code)]);
   });
 });
