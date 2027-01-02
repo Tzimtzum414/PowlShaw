@@ -23,17 +23,17 @@
 - 工作流：`client-v3-release.yml`，run **`53264663492`**（attempt 1，`version=3.10.0`、`platform=all`、`publish_release=true`、`source_ref=0a35c830`），全部任务成功。
 - Release **`app-v3.10.0`** 已创建并提升为 Latest（非 draft、非 prerelease，`targetCommitish=0a35c830df8848076f2191c196565ff0241bc355`），共 9 份公开资产，8 份安装包摘要与 `SHA256SUMS.txt` 逐项匹配：
 
-| 文件名 | 字节数 | SHA-256 |
-| ------ | ------ | ------- |
-| `PowlShaw-v3.10.0-android-arm64-release.apk` | 40,496,322 | `77089c2e11d78ffc92384fb713e5817d0027a77a315431ca3a1eebf76377b613` |
-| `PowlShaw-v3.10.0-android-release.apk` | 152,893,602 | `6b1cf9d3f7795212244dd63e0cdfe583ce916b96ce687e1edef304ba61b2ff01` |
-| `PowlShaw-v3.10.0-android-release.aab` | 100,482,638 | `0bebb6e022198b7ff408fbc9e0a0c4b6b18ce1c3ee820fb7ca76b00c8effd9a9` |
-| `PowlShaw-v3.10.0-ios-unsigned.ipa` | 25,190,781 | `d751c9426b992480ca29c576c7dbcf328feb850c7d32de048fae2a76a3c020eb` |
-| `PowlShaw-v3.10.0-windows-x64-setup.exe` | 22,367,106 | `d83d09fe07d500dfb4318959df554f2a9c3e43d7a7474d3f7190d6fa0ffb5bd3` |
-| `PowlShaw-v3.10.0-macos-arm64.zip` | 24,938,047 | `1f97bc13e61eea5e7f6c8860317ce043bdd9fcfd119dbc2e540c015e98551233` |
-| `PowlShaw-v3.10.0-macos-x64.zip` | 25,131,638 | `f4a7514a4aa25a334f8b437a7215ac4db4f4ac850cd8dab38a67da8a1056f209` |
-| `PowlShaw-v3.10.0-linux-amd64.deb` | 24,971,402 | `4fa0f90ca870f6d8bbf4e512843400d476491c2b34cedf858037cba199470931` |
-| `SHA256SUMS.txt` | 815 | 含上述 8 条安装包校验摘要 |
+| 文件名                                       | 字节数      | SHA-256                                                            |
+| -------------------------------------------- | ----------- | ------------------------------------------------------------------ |
+| `PowlShaw-v3.10.0-android-arm64-release.apk` | 40,496,322  | `77089c2e11d78ffc92384fb713e5817d0027a77a315431ca3a1eebf76377b613` |
+| `PowlShaw-v3.10.0-android-release.apk`       | 152,893,602 | `6b1cf9d3f7795212244dd63e0cdfe583ce916b96ce687e1edef304ba61b2ff01` |
+| `PowlShaw-v3.10.0-android-release.aab`       | 100,482,638 | `0bebb6e022198b7ff408fbc9e0a0c4b6b18ce1c3ee820fb7ca76b00c8effd9a9` |
+| `PowlShaw-v3.10.0-ios-unsigned.ipa`          | 25,190,781  | `d751c9426b992480ca29c576c7dbcf328feb850c7d32de048fae2a76a3c020eb` |
+| `PowlShaw-v3.10.0-windows-x64-setup.exe`     | 22,367,106  | `d83d09fe07d500dfb4318959df554f2a9c3e43d7a7474d3f7190d6fa0ffb5bd3` |
+| `PowlShaw-v3.10.0-macos-arm64.zip`           | 24,938,047  | `1f97bc13e61eea5e7f6c8860317ce043bdd9fcfd119dbc2e540c015e98551233` |
+| `PowlShaw-v3.10.0-macos-x64.zip`             | 25,131,638  | `f4a7514a4aa25a334f8b437a7215ac4db4f4ac850cd8dab38a67da8a1056f209` |
+| `PowlShaw-v3.10.0-linux-amd64.deb`           | 24,971,402  | `4fa0f90ca870f6d8bbf4e512843400d476491c2b34cedf858037cba199470931` |
+| `SHA256SUMS.txt`                             | 815         | 含上述 8 条安装包校验摘要                                          |
 
 - 说明：以上仅证明 CI 已完成五端打包与发布，**不代表**原生渠道签名信任（Authenticode / Android keystore 谱系 / iOS 侧载重签 / codesign / Gatekeeper / Linux 渠道）与真机安装已通过人工核验。
 
@@ -146,15 +146,15 @@ Node 24.21.0，pnpm 11.19.0。两个共享包均无独立 typecheck 脚本或 ts
 
 每行独立登记。产物栏附源码提交、run ID、attempt、artifact ID、最终文件名、字节数及 SHA-256。回归栏附系统、架构、升级起点、R1–R7 结果及报告编号。Web 改记部署编号和浏览器。签名列写实际渠道与核验结论，缺证据保留待核。分发记录须来自用户实际入口。
 
-| 对象                    | 生产部署或产物 | 签名           | 真实入口 | 新装与覆盖 | 回归与签收 |
-| ----------------------- | -------------- | -------------- | -------- | ---------- | ---------- |
-| Web 共读                | 生产部署 `6b38a9c7801676e596319870`（Netlify 主源 + `powlshaw-continuity@35b8e02a`；源码 `0a35c830`；CI `53263044690`；源站与 `powlshaw.com` 返回 200） | 不适用         | 源站与主域 HTTP 200 已验；桌面/触屏实点待验 | 旧客户端兼容待验 | 待验（R1–R5、R7 人工待验） |
-| Android `android` APK   | `PowlShaw-v3.10.0-android-release.apk`（152,893,602，`6b1cf9d3...`）+ `android-arm64-release.apk`（40,496,322，`77089c2e...`）+ `android-release.aab`（100,482,638，`0bebb6e0...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 渠道/真机核签待验 | 待验     | 待验       | 待验       |
-| iOS `ios` IPA           | `PowlShaw-v3.10.0-ios-unsigned.ipa`（25,190,781，`d751c942...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 分发与侧载待核 | 待验     | 待验       | 待验       |
-| Windows `windows` EXE   | `PowlShaw-v3.10.0-windows-x64-setup.exe`（22,367,106，`d83d09fe...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | Authenticode/时间戳待核 | 待验     | 待验       | 待验       |
-| macOS `macos-arm64` ZIP | `PowlShaw-v3.10.0-macos-arm64.zip`（24,938,047，`1f97bc13...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 签名/Gatekeeper/公证待核 | 待验     | 待验       | 待验       |
-| macOS `macos-x64` ZIP   | `PowlShaw-v3.10.0-macos-x64.zip`（25,131,638，`f4a7514a...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 签名/Gatekeeper/公证待核 | 待验     | 待验       | 待验       |
-| Linux `linux` DEB       | `PowlShaw-v3.10.0-linux-amd64.deb`（24,971,402，`4fa0f90c...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 渠道待核       | 待验     | 待验       | 待验       |
+| 对象                    | 生产部署或产物                                                                                                                                                                                                                      | 签名                     | 真实入口                                    | 新装与覆盖       | 回归与签收                 |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------- | ---------------- | -------------------------- |
+| Web 共读                | 生产部署 `6b38a9c7801676e596319870`（Netlify 主源 + `powlshaw-continuity@35b8e02a`；源码 `0a35c830`；CI `53263044690`；源站与 `powlshaw.com` 返回 200）                                                                             | 不适用                   | 源站与主域 HTTP 200 已验；桌面/触屏实点待验 | 旧客户端兼容待验 | 待验（R1–R5、R7 人工待验） |
+| Android `android` APK   | `PowlShaw-v3.10.0-android-release.apk`（152,893,602，`6b1cf9d3...`）+ `android-arm64-release.apk`（40,496,322，`77089c2e...`）+ `android-release.aab`（100,482,638，`0bebb6e0...`）；`0a35c830` / run `53264663492` / `app-v3.10.0` | 渠道/真机核签待验        | 待验                                        | 待验             | 待验                       |
+| iOS `ios` IPA           | `PowlShaw-v3.10.0-ios-unsigned.ipa`（25,190,781，`d751c942...`）；`0a35c830` / run `53264663492` / `app-v3.10.0`                                                                                                                    | 分发与侧载待核           | 待验                                        | 待验             | 待验                       |
+| Windows `windows` EXE   | `PowlShaw-v3.10.0-windows-x64-setup.exe`（22,367,106，`d83d09fe...`）；`0a35c830` / run `53264663492` / `app-v3.10.0`                                                                                                               | Authenticode/时间戳待核  | 待验                                        | 待验             | 待验                       |
+| macOS `macos-arm64` ZIP | `PowlShaw-v3.10.0-macos-arm64.zip`（24,938,047，`1f97bc13...`）；`0a35c830` / run `53264663492` / `app-v3.10.0`                                                                                                                     | 签名/Gatekeeper/公证待核 | 待验                                        | 待验             | 待验                       |
+| macOS `macos-x64` ZIP   | `PowlShaw-v3.10.0-macos-x64.zip`（25,131,638，`f4a7514a...`）；`0a35c830` / run `53264663492` / `app-v3.10.0`                                                                                                                       | 签名/Gatekeeper/公证待核 | 待验                                        | 待验             | 待验                       |
+| Linux `linux` DEB       | `PowlShaw-v3.10.0-linux-amd64.deb`（24,971,402，`4fa0f90c...`）；`0a35c830` / run `53264663492` / `app-v3.10.0`                                                                                                                     | 渠道待核                 | 待验                                        | 待验             | 待验                       |
 
 ## 异常处理
 
