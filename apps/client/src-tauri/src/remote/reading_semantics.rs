@@ -524,6 +524,7 @@ pub(super) fn rebuild(
     }
     let mut notice = None;
     let mut active_version = 0;
+    let mut retained_chapters = Vec::new();
     tx.execute(
         "DELETE FROM spine_items WHERE book_id=? AND ordinal>=?",
         params![book, chapters.len()],
@@ -576,6 +577,7 @@ pub(super) fn rebuild(
         ps_db::content::write_chapter_content(tx, &spine, &lines, Some(&html))?;
         ps_db::index_chapter(tx, book, index, &lines)?;
         if retain {
+            retained_chapters.push(index);
             active_version = active_version.max(previous_version);
             continue;
         }
@@ -627,11 +629,14 @@ pub(super) fn rebuild(
             &mut 0,
         )?;
     }
-    // Move retained definitions and their foreign keys together before commit.
+    // An uncited note has no epub_links row. Keep it only when its owning
+    // chapter was reused with the same revision and content digest.
     tx.execute("DELETE FROM epub_definitions WHERE book_id=?1 AND generation<>?2
+        AND (generation<>?3 OR kind NOT IN ('endnote','footnote','annotation')
+             OR target_chapter IS NULL OR target_chapter NOT IN (SELECT value FROM json_each(?4)))
         AND NOT EXISTS(SELECT 1 FROM epub_links l WHERE l.book_id=?1
         AND l.generation=epub_definitions.generation AND l.definition_id=epub_definitions.definition_id)",
-        params![book,generation])?;
+        params![book, generation, previous, serde_json::to_string(&retained_chapters)?])?;
     if previous != 0 {
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         // Move links first: deleting a superseded definition while it still
@@ -751,6 +756,43 @@ mod tests {
             view["chapters"][0]["annotationBodies"]["note"]["definitionLocation"],
             expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_rebuild_keeps_uncited_notes_only_for_unchanged_legacy_chapters() -> Result<()> {
+        let (_dir, mut c) = account()?;
+        let mut ch = text_chapter();
+        ch["semantics"]["inlineRefs"] = json!([]);
+        ch["semantics"]["indexEntries"] = json!([]);
+        ch["semantics"]["annotationBodies"] = json!({
+            "end": {"id":"end","kind":"endnote","body":"章末原注","previewKind":"definition",
+                "target":{"type":"text","chapterIndex":0,"chapterKey":"chapter-1",
+                    "paragraphIndex":0,"startUtf16":0}}
+        });
+        let mut second = text_chapter();
+        second["chapterIndex"] = json!(2);
+        save(&c, &[ch, second.clone()])?;
+        let open = json!({"mode":"open"});
+        let view = c.load_window("b", &open)?;
+        assert_eq!(
+            view["chapters"][0]["annotationBodies"]["end"]["body"],
+            "章末原注"
+        );
+
+        second["semantics"]["semanticGeneration"] = json!(10);
+        save(&c, &[old(), second.clone()])?;
+        let view = c.load_window("b", &open)?;
+        assert_eq!(
+            view["chapters"][0]["annotationBodies"]["end"]["body"],
+            "章末原注"
+        );
+
+        let mut changed = old();
+        changed["sanitizedHtml"] = json!("<p>修订后的正文</p>");
+        save(&c, &[changed, second])?;
+        let view = c.load_window("b", &open)?;
+        assert!(view["chapters"][0]["annotationBodies"].get("end").is_none());
         Ok(())
     }
 

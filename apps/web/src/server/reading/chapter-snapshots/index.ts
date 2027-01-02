@@ -8,6 +8,7 @@ import {
   readingChapterSemanticsSchema,
   readingSourceFormat,
   z,
+  type ReaderAnnotationBody,
   type ReadingChapterSemanticsV3,
 } from "@powlshaw/contracts";
 import type { EpubChapter } from "../../../lib/server/epub-splitter.ts";
@@ -46,30 +47,37 @@ export function publishedSemantics(data: ReadingChapterSemanticsV3, raw: unknown
   const next = Number(raw);
   if (!Number.isSafeInteger(next) || next <= 0) return data;
   const previous = data.semanticGeneration;
-  const stamp = (item: { readonly semanticGeneration?: number | undefined }) =>
-    item.semanticGeneration !== undefined && item.semanticGeneration === previous
-      ? { semanticGeneration: next }
-      : {};
+  type Stamped = Pick<ReaderAnnotationBody, "semanticGeneration" | "backlinks" | "candidates">;
+  function rebase<T extends Stamped>(item: T): T {
+    return {
+      ...item,
+      ...(previous !== undefined &&
+        item.semanticGeneration === previous && {
+          semanticGeneration: next,
+        }),
+      ...(item.backlinks && { backlinks: item.backlinks.map(rebase) }),
+      ...(item.candidates && { candidates: item.candidates.map(rebase) }),
+    };
+  }
+  type IndexEntry = ReadingChapterSemanticsV3["indexEntries"][number];
+  function rebaseEntry(entry: IndexEntry): IndexEntry {
+    return {
+      ...entry,
+      pages: entry.pages.map(rebase),
+      ...(entry.subentries && { subentries: entry.subentries.map(rebaseEntry) }),
+    };
+  }
   return {
     ...data,
     semanticGeneration: next,
     inlineRefs: data.inlineRefs.map((ref) => ({
-      ...ref,
-      ...stamp(ref),
+      ...rebase(ref),
       ...(ref.generation !== undefined && ref.generation === previous && { generation: next }),
     })),
     annotationBodies: Object.fromEntries(
-      Object.entries(data.annotationBodies).map(([id, body]) => [
-        id,
-        {
-          ...body,
-          ...stamp(body),
-          ...(body.backlinks && {
-            backlinks: body.backlinks.map((link) => ({ ...link, ...stamp(link) })),
-          }),
-        },
-      ]),
+      Object.entries(data.annotationBodies).map(([id, body]) => [id, rebase(body)]),
     ),
+    indexEntries: data.indexEntries.map(rebaseEntry),
   };
 }
 type Writer = Pick<LibsqlClient, "execute">;

@@ -250,7 +250,21 @@ export const readingBookOutput = z.discriminatedUnion("kind", [
     kind: z.literal("bundle"),
     ...downloadMetadata,
     totalChapters: count,
-    chapters: z.array(readingDownloadChapterSchema).max(100),
+    chapters: z
+      .array(readingDownloadChapterSchema)
+      .max(100)
+      .refine((chapters) => {
+        // Legacy chapters can lack snapshots during a batched rebuild. They
+        // neither establish a generation nor reset the one already seen.
+        let generation: number | undefined;
+        for (const { semantics } of chapters) {
+          const current = semantics?.semanticGeneration;
+          if (current === undefined) continue;
+          generation ??= current;
+          if (current !== generation) return false;
+        }
+        return true;
+      }, "Conflicting chapter semantic generations"),
     nextChapterIndex: chapterIndex.nullable(),
   }),
 ]);

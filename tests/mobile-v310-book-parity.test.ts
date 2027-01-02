@@ -17,6 +17,7 @@ import { createSession } from "../apps/web/src/server/auth/session-store";
 import { takeDownReadingBook } from "../apps/web/src/server/reading/admin";
 import {
   buildReadingChapterSnapshot,
+  publishedSemantics,
   readingSnapshotVersions,
   saveReadingSnapshotsInTransaction,
 } from "../apps/web/src/server/reading/chapter-snapshots";
@@ -272,6 +273,37 @@ describe("v3.10 reading/book", () => {
     }
   });
 
+  it("also bounds the legacy manifest and chapter requests after a shorter reupload", async () => {
+    await db.execute("UPDATE reading_books SET total_chapters=1");
+    await db.execute("UPDATE reading_chapters SET sanitized_html='' WHERE chapter_index=2");
+    const manifest = await book(request("book", { bookSlug }, member, false));
+    expect(manifest.status).toBe(200);
+    expect(await manifest.json()).toMatchObject({ chapters: [{ chapterIndex: 1 }] });
+    const retired = await book(request("book", { bookSlug, chapterIndex: 2 }, member, false));
+    expect(retired.status).toBe(404);
+  });
+
+  it("accepts legacy gaps but rejects conflicting explicit generations across them", async () => {
+    const page = await download(bundle);
+    if (page.kind !== "bundle") throw new Error("Expected a bundle");
+    const [ready, legacy] = page.chapters;
+    const withGeneration = (semanticGeneration: number) => ({
+      ...ready,
+      chapterIndex: 3,
+      semantics: { ...semanticData, semanticGeneration },
+    });
+    const mixed = { ...page, totalChapters: 3, chapters: [ready, legacy, withGeneration(4)] };
+    expect(readingBookOutput.parse(mixed)).toStrictEqual(mixed);
+    expect(
+      readingBookOutput.safeParse({ ...mixed, chapters: [ready, legacy, withGeneration(5)] })
+        .success,
+    ).toBe(false);
+    expect(
+      readingBookOutput.safeParse({ ...mixed, chapters: [ready, legacy, withGeneration(0)] })
+        .success,
+    ).toBe(false);
+  });
+
   it("matches every chapter field after pagination and media rewriting, including repeated occurrences", async () => {
     const first = await download({ ...bundle, maxChapters: 1 });
     expect(first).toMatchObject({ kind: "bundle", totalChapters: 2, nextChapterIndex: 2 });
@@ -418,6 +450,73 @@ describe("v3.10 reading/book", () => {
       generation,
     ]);
     expect(first.contentRevision).toBe(1);
+  });
+
+  it("advances the whole book on each committed batch without dropping the pending tail", async () => {
+    const { createReadingRebuildQueue } =
+      await import("../apps/web/src/server/reading/reading-rebuild");
+    await db.execute("UPDATE reading_books SET total_chapters=5");
+    for (let index = 3; index <= 5; index++) {
+      await db.execute({
+        sql: `INSERT INTO reading_chapters(id,book_id,chapter_index,title,sanitized_html,word_count)
+              VALUES(?,?,?,'续章','<p>潮声</p>',2)`,
+        args: [String(index), bookRef, index],
+      });
+    }
+    const generations = async () => {
+      const result = await download(bundle);
+      if (result.kind !== "bundle") throw new Error("Expected a bundle");
+      return result.chapters.map((item) => item.semantics?.semanticGeneration);
+    };
+    let during: (number | undefined)[] = [];
+    const queue = createReadingRebuildQueue(db, async ({ chapterIndex }) => {
+      if (chapterIndex === 5) during = await generations();
+      const html = chapterIndex === 2 ? "<aside>第二章原注</aside>" : "<p>潮声</p>";
+      return buildReadingChapterSnapshot({ index: chapterIndex, html }, "TXT", []);
+    });
+    expect(await queue.enqueue(bookRef)).toMatchObject({ status: "rebuilt", rebuilt: 4 });
+    const first = during[0]!;
+    expect(first).toBeGreaterThan(semanticData.semanticGeneration!);
+    expect(during).toEqual([first, first, first, first, undefined]);
+    const after = await generations();
+    expect(after[0]).toBeGreaterThan(first);
+    expect(after).toEqual(Array(5).fill(after[0]));
+  });
+
+  it("rebases matching nested index and candidate stamps while leaving stale ones stale", () => {
+    const candidate = {
+      id: "east",
+      label: "东岸",
+      previewKind: "definition" as const,
+      target: semanticData.indexEntries[0]!.pages[0]!.target!,
+      semanticGeneration: 4,
+      backlinks: [{ ...backlinks[0]!, semanticGeneration: 4 }],
+    };
+    const page = {
+      printedPageLabel: "12",
+      semanticGeneration: 4,
+      candidates: [candidate, { ...candidate, id: "west", semanticGeneration: 3 }],
+    };
+    const subentry = { id: "east-bank", term: "东岸", pages: [page] };
+    const data = publishedSemantics(
+      {
+        ...semanticData,
+        indexEntries: [{ ...semanticData.indexEntries[0]!, subentries: [subentry] }],
+        annotationBodies: {
+          fn1: { ...semanticData.annotationBodies.fn1!, candidates: [candidate] },
+        },
+      },
+      "7",
+    );
+    expect(data.indexEntries[0]?.subentries?.[0]?.pages[0]).toMatchObject({
+      semanticGeneration: 7,
+      candidates: [
+        { semanticGeneration: 7, backlinks: [{ semanticGeneration: 7 }] },
+        { semanticGeneration: 3 },
+      ],
+    });
+    expect(data.annotationBodies.fn1?.candidates?.[0]?.semanticGeneration).toBe(7);
+    expect(candidate.semanticGeneration).toBe(4);
   });
 
   it("ignores a stale snapshot in both paths without replacing the revised prose", async () => {

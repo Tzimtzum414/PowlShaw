@@ -74,7 +74,7 @@ async function legacy(request: Request) {
                 FROM reading_books b
                 JOIN users viewer ON viewer.id = ?
                 JOIN reading_enrollments enr ON enr.book_id = b.id AND enr.user_id = viewer.id
-                LEFT JOIN reading_chapters c ON c.book_id = b.id
+                LEFT JOIN reading_chapters c ON c.book_id = b.id AND c.chapter_index <= b.total_chapters
                WHERE b.slug = ? AND ${readingInteractionSql()}
                ORDER BY c.chapter_index ASC`,
         args: [userId, bookSlug],
@@ -115,6 +115,7 @@ async function legacy(request: Request) {
               JOIN users viewer ON viewer.id = ?
               JOIN reading_enrollments enr ON enr.book_id = b.id AND enr.user_id = viewer.id
               JOIN reading_chapters c ON c.book_id = b.id AND c.chapter_index = ?
+                   AND c.chapter_index <= b.total_chapters
              WHERE b.slug = ? AND ${readingInteractionSql()}`,
       args: [userId, chapterIndex, bookSlug],
     });
