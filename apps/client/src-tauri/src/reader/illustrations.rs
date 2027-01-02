@@ -1,7 +1,5 @@
 use super::*;
 use anyhow::bail;
-use std::sync::LazyLock;
-use std::sync::mpsc;
 
 const SLOT_METADATA: &[(&str, &str)] = &[
     ("semantic", "semantic"),
@@ -147,11 +145,32 @@ pub(super) fn attach(
         };
         // Only a classified block formula may omit its inline coordinate.
         // A damaged marker must never become a full-page illustration.
-        if matches!(slot["kind"].as_str(), Some("illustration" | "fixed-page"))
-            || (slot["kind"] == "formula" && slot["placement"] == "block")
+        // A block can occur between words. Keep its text coordinate so the
+        // renderer can break the line there without moving the image ahead of
+        // the entire paragraph. Fixed pages have no inline reading order.
+        let positioned = para["text"].as_str().is_some_and(|text| !text.is_empty())
+            && inline_offset(para, &slot).is_some();
+        if slot["kind"] == "fixed-page"
+            || (!positioned
+                && (slot["kind"] == "illustration"
+                    || (slot["kind"] == "formula" && slot["placement"] == "block")))
         {
             if pages.contains_key(&key) {
+                // Keep the first block in the legacy fields. A shared paragraph
+                // or a reused asset does not identify a unique occurrence.
+                if para["imageMetadata"]["occurrence"].is_u64() {
+                    slot["url"] = json!(key);
+                    if !para["additionalBlockImages"].is_array() {
+                        para["additionalBlockImages"] = json!([]);
+                    }
+                    para["additionalBlockImages"]
+                        .as_array_mut()
+                        .context("block images")?
+                        .push(slot);
+                    continue;
+                }
                 para["imageUrl"] = json!(key);
+                para["imageAlt"] = slot["alt"].clone();
                 para["imageKind"] = slot["kind"].clone();
                 para["imageWidth"] = slot["width"].clone();
                 para["imageHeight"] = slot["height"].clone();
@@ -212,196 +231,19 @@ pub(super) fn attach(
     Ok(())
 }
 
-fn binding(p: &Partition, book: &str) -> Result<(String, bool)> {
-    ensure!(p.scope == "device");
-    Ok(p.db.query_row("SELECT uri,storage_mode='copy' FROM file_bindings f JOIN local_books b ON b.id=f.book_id WHERE b.id=? AND b.format IN ('EPUB','FIXED_EPUB') AND b.status!='taken_down' AND b.availability='ready' AND f.status='ready' AND f.fingerprint=b.stable_identity",[book],|r|Ok((r.get(0)?,r.get(1)?)))?)
-}
-type UpgradeKey = (PathBuf, String);
-#[derive(Clone, Copy)]
-enum UpgradeOutcome {
-    Skipped,
-    Committed,
-    Failed,
-}
-type Waiter = mpsc::Sender<UpgradeOutcome>;
-static ACTIVE: LazyLock<Mutex<HashMap<UpgradeKey, Vec<Waiter>>>> = LazyLock::new(Default::default);
-fn upgraded(book: &str, index: usize) {
-    use tauri::Emitter;
-    if let Some(app) = UPGRADE_APP.get() {
-        let _ = app.emit(
-            "ps-book-upgraded",
-            json!({"bookId":book,"chapterIndices":[index]}),
-        );
-    }
-}
+mod rebuild;
 
-struct Active(UpgradeKey, UpgradeOutcome);
-impl Active {
-    fn start(p: &Partition, book: &str, wait: Option<Waiter>) -> Option<Self> {
-        let key = (p.dir.clone(), book.to_owned());
-        let mut active = ACTIVE.lock().unwrap();
-        if let Some(listeners) = active.get_mut(&key) {
-            listeners.extend(wait);
-            return None;
-        }
-        active.insert(key.clone(), Vec::new());
-        Some(Self(key, UpgradeOutcome::Failed))
-    }
-}
-impl Drop for Active {
-    fn drop(&mut self) {
-        for waiter in ACTIVE.lock().unwrap().remove(&self.0).unwrap_or_default() {
-            let _ = waiter.send(self.1);
-        }
-    }
-}
-
-#[cfg(all(test, desktop))]
-pub(super) fn wait_for_upgrade(p: &Partition, book: &str) {
-    for _ in 0..500 {
-        if !ACTIVE
-            .lock()
-            .unwrap()
-            .contains_key(&(p.dir.clone(), book.to_owned()))
-        {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    panic!("background EPUB upgrade did not finish");
-}
-
-pub(super) fn schedule(
-    p: &Partition,
-    book: &str,
-    chapter: Option<u64>,
-    #[cfg(target_os = "android")] app: &AppHandle,
-) -> Result<()> {
-    let Some(mut active) = Active::start(p, book, None) else {
-        return Ok(());
-    };
-    #[cfg(target_os = "android")]
-    let app = app.clone();
-    std::thread::Builder::new()
-        .name("epub-upgrade".into())
-        .spawn(move || {
-            let (dir, book) = &active.0;
-            active.1 = match run_upgrade(
-                dir,
-                book,
-                chapter,
-                #[cfg(target_os = "android")]
-                &app,
-            ) {
-                Ok(outcome) => outcome,
-                Err(_) => UpgradeOutcome::Failed,
-            };
-            drop(active);
-        })?;
-    Ok(())
-}
-
+#[cfg(test)]
 fn needs_upgrade(db: &rusqlite::Connection, book: &str) -> Result<bool> {
-    // A pre-v5 slot has never been classified by the versioned classifier.
-    let columns = slot_columns(db)?;
-    let classifier = if columns.contains("classifier_version") {
-        "coalesce(x.classifier_version,0)"
-    } else {
-        "0"
-    };
-    // Header validation may succeed even when intrinsic dimensions cannot
-    // be decoded. A current slot with publisher or fallback sizing is final.
-    let placement = if columns.contains("placement") {
-        "coalesce(x.placement,'inline')"
-    } else {
-        "'inline'"
-    };
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM local_books WHERE id=?1
-                       AND (semantic_version<2 OR semantic_generation=0))
-         OR NOT EXISTS(SELECT 1 FROM publisher_books WHERE book_id=?1 AND version IN (1,2)
-            AND CASE WHEN json_valid(manifest) THEN json_extract(manifest,'$._inline')=4 END)
-         OR EXISTS(SELECT 1 FROM spine_items s WHERE s.book_id=?1 AND (
-            s.content_version<4 OR s.title_meta_json IS NULL
-            OR (s.kind='chapter' AND NOT EXISTS(
-                SELECT 1 FROM publisher_chapters c WHERE c.spine_id=s.id
-                  AND c.digest='inline4:'||s.content_digest))
-            OR EXISTS(SELECT 1 FROM spine_images i WHERE i.spine_id=s.id AND
-                 NOT EXISTS(SELECT 1 FROM spine_image_slots x
-                 WHERE x.spine_id=i.spine_id AND x.image_ordinal=i.ordinal))
-            OR EXISTS(SELECT 1 FROM spine_image_slots x WHERE x.spine_id=s.id AND (
-                {classifier}<1 OR ((x.kind IN ('glyph','inline','note-icon')
-                   OR (x.kind='formula' AND {placement}<>'block'))
-                   AND (typeof(x.offset_utf16)<>'integer' OR x.offset_utf16<0))))))"
-    );
-    Ok(db.query_row(&sql, [book], |r| r.get(0))?)
+    Ok(rebuild::plan(db, book)? != rebuild::Plan::Current)
 }
+pub(super) use rebuild::schedule;
+#[cfg(all(test, desktop))]
+pub(super) use rebuild::wait_for_upgrade;
 
-fn run_upgrade(
-    dir: &Path,
-    book: &str,
-    chapter: Option<u64>,
-    #[cfg(target_os = "android")] app: &AppHandle,
-) -> Result<UpgradeOutcome> {
-    let p = Partition::attach_worker(dir, "device")?;
-    p.db.busy_timeout(std::time::Duration::from_millis(10))?;
-    if !needs_upgrade(&p.db, book)?
-        && publisher::prepare(&p, book)?.is_some()
-        && repair_candidate(&p, book, chapter)?.is_none()
-    {
-        return Ok(UpgradeOutcome::Skipped);
-    }
-    let (uri, copy) = binding(&p, book)?;
-    let mut file = open_archive(
-        #[cfg(target_os = "android")]
-        app,
-        dir,
-        &uri,
-        copy,
-    )?;
-    // A window's immutable loaders remain valid until its replacement
-    // is bound. release_window and list_book_images retire only the old token.
-    positions::guard_reflow(&p.db)?;
-    ps_importer::upgrade_epub_prioritized(&p, book, &mut file, chapter.map(|i| i as usize), |i| {
-        upgraded(book, i)
-    })?;
-    // The importer has already committed. A wake-up failure cannot undo it.
-    if p.is_book_fts_pending(book).unwrap_or(true)
-        && let Some(app) = UPGRADE_APP.get()
-    {
-        crate::library_ops::wake_fts_worker(app);
-    }
-    Ok(UpgradeOutcome::Committed)
-}
 pub(crate) fn upgrade_epub(c: &mut Client, book_id: &str) -> Result<V> {
     let p = c.part(book_id)?;
-    loop {
-        let (send, recv) = mpsc::channel();
-        if let Some(mut active) = Active::start(p, book_id, Some(send)) {
-            let (uri, copy) = binding(p, book_id)?;
-            let mut file = open_archive(
-                #[cfg(target_os = "android")]
-                crate::library_ops::READER_APP
-                    .get()
-                    .context("reader unavailable")?,
-                &p.dir,
-                &uri,
-                copy,
-            )?;
-            let worker = Partition::attach(&p.dir, "device")?;
-            positions::guard_reflow(&worker.db)?;
-            ps_importer::upgrade_epub_prioritized(&worker, book_id, &mut file, None, |i| {
-                upgraded(book_id, i)
-            })?;
-            active.1 = UpgradeOutcome::Committed;
-            break;
-        }
-        match recv.recv()? {
-            UpgradeOutcome::Committed => break,
-            UpgradeOutcome::Skipped => continue,
-            UpgradeOutcome::Failed => bail!("background EPUB upgrade failed"),
-        }
-    }
+    rebuild::manual(p, book_id)?;
     let notes_count: u64 = p.db.query_row(
         "SELECT count(*) FROM epub_links WHERE book_id=? AND channel='annotation'",
         [book_id],
@@ -657,6 +499,41 @@ mod tests {
     }
 
     #[test]
+    fn positioned_blocks_keep_their_order_between_graphemes() -> Result<()> {
+        let (mut ch, mut pages) = chapter();
+        let first = slot("illustration", json!(2));
+        let mut second = slot("formula", json!(4));
+        second["occurrence"] = json!(8);
+        second["placement"] = json!("block");
+        attach(&mut ch, &mut pages, 0, vec![first, second])?;
+        let para = &ch["paragraphs"][0];
+        assert!(para["imageUrl"].is_null());
+        assert_eq!(para["inlineImages"][0]["offsetUtf16"], 2);
+        assert_eq!(para["inlineImages"][1]["offsetUtf16"], 4);
+        assert_eq!(para["inlineImages"][1]["placement"], "block");
+        Ok(())
+    }
+
+    #[test]
+    fn same_paragraph_reused_asset_keeps_distinct_block_occurrences() -> Result<()> {
+        let (mut ch, mut pages) = chapter();
+        let mut first = slot("illustration", V::Null);
+        first["alt"] = json!("一");
+        let mut second = first.clone();
+        second["occurrence"] = json!(8);
+        second["alt"] = json!("二");
+        attach(&mut ch, &mut pages, 0, vec![first, second])?;
+        let para = &ch["paragraphs"][0];
+        assert_eq!(para["imageOccurrence"], 7);
+        assert_eq!(para["imageAlt"], "一");
+        let other = &para["additionalBlockImages"][0];
+        assert_eq!(other["url"], para["imageUrl"]);
+        assert_eq!(other["occurrence"], 8);
+        assert_eq!(other["alt"], "二");
+        Ok(())
+    }
+
+    #[test]
     fn illustration_and_fixed_page_with_null_offsets_are_figures() -> Result<()> {
         for kind in ["illustration", "fixed-page"] {
             let (mut ch, mut pages) = chapter();
@@ -712,7 +589,9 @@ mod tests {
     fn database() -> Result<Connection> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(
-            "CREATE TABLE local_books(id,semantic_version,semantic_generation);
+            "CREATE TABLE local_books(id,semantic_version,semantic_generation,source_kind,status,
+                availability,local_file_released,format);
+             CREATE TABLE epub_links(book_id,generation);
              CREATE TABLE publisher_books(book_id,version,manifest);
              CREATE TABLE publisher_chapters(spine_id,digest);
              CREATE TABLE spine_items(id,book_id,ordinal,stable_chapter_key,href,title,kind,
@@ -722,11 +601,11 @@ mod tests {
                 offset_utf16,kind,alt);
              CREATE TABLE assets(book_id,origin,relative_path,width,height,canonical_chapter_slug,
                 id,kind,state);
-             INSERT INTO local_books VALUES('b',2,1);
-             INSERT INTO publisher_books VALUES('b',1,'{\"_inline\":4}');
-             INSERT INTO publisher_chapters VALUES('s','inline4:d');
+             INSERT INTO local_books VALUES('b',3,1,'local','ready','ready',0,'EPUB');
+             INSERT INTO publisher_books VALUES('b',1,'{\"_inline\":5,\"_classifier\":2,\"_links\":0,\"_flow\":\"restored\"}');
+             INSERT INTO publisher_chapters VALUES('s','inline5:d');
              INSERT INTO spine_items VALUES('s','b',0,NULL,'a','Chapter','chapter',
-                NULL,NULL,NULL,4,'{}','d');
+                NULL,NULL,NULL,5,'{}','d');
              INSERT INTO spine_images VALUES('s',1,'a.png',12,20);
              INSERT INTO spine_image_slots VALUES('s',0,1,0,NULL,'note-icon','note');",
         )?;
@@ -796,7 +675,7 @@ mod tests {
     fn block_formula_and_missing_intrinsic_size_do_not_loop() -> Result<()> {
         let db = database()?;
         db.execute_batch(
-            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 1;
+            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 2;
              ALTER TABLE spine_image_slots ADD COLUMN placement TEXT DEFAULT 'block';
              ALTER TABLE spine_image_slots ADD COLUMN size_source TEXT DEFAULT 'fallback';
              UPDATE publisher_books SET version=2;
@@ -817,20 +696,27 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_gate_detects_v3_inline3_and_each_stale_signal() -> Result<()> {
+    fn upgrade_gate_checks_each_v5_v3_v2_stamp_and_inline_coordinate() -> Result<()> {
         let db = database()?;
         db.execute_batch(
-            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 1;
+            "ALTER TABLE spine_image_slots ADD COLUMN classifier_version INTEGER DEFAULT 2;
+             ALTER TABLE spine_image_slots ADD COLUMN placement TEXT DEFAULT 'inline';
              UPDATE spine_image_slots SET offset_utf16=0;",
         )?;
         assert!(!needs_upgrade(&db, "b")?);
         for change in [
-            "UPDATE spine_items SET content_version=3",
-            "UPDATE publisher_books SET manifest='{\"_inline\":3}'",
+            "UPDATE spine_items SET content_version=4",
+            "UPDATE spine_items SET content_version=NULL",
+            "UPDATE publisher_books SET manifest=json_set(manifest,'$._inline',4)",
+            "UPDATE publisher_books SET manifest=json_set(manifest,'$._classifier',1)",
+            "UPDATE publisher_books SET manifest=json_set(manifest,'$._links',1)",
             "UPDATE publisher_books SET manifest='broken'",
-            "UPDATE publisher_chapters SET digest='inline3:d'",
-            "UPDATE local_books SET semantic_version=1",
-            "UPDATE spine_image_slots SET classifier_version=0",
+            "UPDATE publisher_chapters SET digest='inline4:d'",
+            "UPDATE local_books SET semantic_version=2",
+            "UPDATE local_books SET semantic_generation=0",
+            "UPDATE spine_image_slots SET classifier_version=1",
+            "UPDATE spine_image_slots SET classifier_version=NULL",
+            "DELETE FROM spine_image_slots",
             "UPDATE spine_image_slots SET offset_utf16=NULL",
             "UPDATE spine_image_slots SET offset_utf16=-1",
             "UPDATE spine_image_slots SET offset_utf16='bad'",
@@ -868,6 +754,79 @@ fn write_gallery_fixture(path: &Path) -> Result<Vec<u8>> {
     zip.write_all(buf.get_ref())?;
     zip.finish()?;
     Ok(buf.into_inner())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn missing_source_is_durable_and_relink_rebuilds_once() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut c = test_client(root.path())?;
+    let path = root.path().join("source.epub");
+    write_gallery_fixture(&path)?;
+    let p = &mut c.personal;
+    let book = ps_importer::import(p, &path, ps_importer::Mode::Copy)?;
+    p.db.execute(
+        "UPDATE local_books SET semantic_version=2 WHERE id=?",
+        [&book],
+    )?;
+    p.db.execute(
+        "UPDATE file_bindings SET status='missing' WHERE book_id=?",
+        [&book],
+    )?;
+    p.db.execute(
+        "INSERT INTO marks(id,book_id,kind,locator_json,quote,updated_at)
+         VALUES('kept',?,'highlight','{}','乙',0)",
+        [&book],
+    )?;
+    let snapshot = || {
+        p.db.query_row(
+            "SELECT b.semantic_generation,s.content_digest,m.locator_json,m.quote
+         FROM local_books b JOIN spine_items s ON s.book_id=b.id JOIN marks m ON m.book_id=b.id
+         WHERE b.id=? AND m.id='kept'",
+            [&book],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+    };
+    let jobs = || {
+        p.db.query_row(
+            "SELECT count(*) FROM jobs WHERE root_ref=?
+             AND kind='migrate' AND phase='source_required'",
+            [&book],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let before = snapshot()?;
+    schedule(p, &book, Some(0))?;
+    wait_for_upgrade(p, &book);
+    assert_eq!(jobs()?, 1);
+    assert!(
+        rebuild::manual(p, &book)
+            .unwrap_err()
+            .to_string()
+            .contains("原书")
+    );
+    assert_eq!(snapshot()?, before);
+    assert_eq!(jobs()?, 1);
+
+    p.db.execute(
+        "UPDATE file_bindings SET status='ready' WHERE book_id=?",
+        [&book],
+    )?;
+    for _ in 0..12 {
+        schedule(p, &book, Some(0))?;
+    }
+    wait_for_upgrade(p, &book);
+    assert_eq!(jobs()?, 0);
+    assert_eq!(snapshot()?, (before.0 + 1, before.1, before.2, before.3));
+    assert!(!needs_upgrade(&p.db, &book)?);
+    Ok(())
 }
 
 #[cfg(all(test, desktop))]
@@ -1019,22 +978,5 @@ fn gallery_and_mask_urls_follow_distinct_reader_sessions() -> Result<()> {
     assert_eq!(c.host.handle(original)?.body.bytes, png);
     c.close_book(&book);
     assert!(c.host.handle(original).is_err());
-    Ok(())
-}
-
-#[cfg(all(test, desktop))]
-#[test]
-fn background_and_manual_upgrades_share_a_book_guard() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let p = Partition::open(dir.path(), "device")?;
-    let mut task = Active::start(&p, "a", None).unwrap();
-    let (send, receive) = mpsc::channel();
-    assert!(Active::start(&p, "a", Some(send)).is_none());
-    assert!(Active::start(&p, "b", None).is_some());
-    assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    task.1 = UpgradeOutcome::Committed;
-    drop(task);
-    assert!(matches!(receive.try_recv()?, UpgradeOutcome::Committed));
-    assert!(Active::start(&p, "a", None).is_some());
     Ok(())
 }

@@ -23,6 +23,7 @@ import {
   type ShareCoverImage,
 } from "@powlshaw/reader-core/share-card";
 import { ReaderDisplayName } from "./ReaderDisplayName";
+import { isImageDoubleTap, withinTapSlop, type ImageTap } from "./readerGestures";
 import { getFontCustomScale } from "../lib/local-fonts";
 import { ensureOptionalReadingFontsLoaded, type ReadingFontPreset } from "../lib/v3-tokens";
 import {
@@ -35,7 +36,6 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent,
 } from "react";
 import { Icon, SegmentTrack, WarmDialog } from "@/components/primitives";
 import { getClientPort, isTauriRuntime, nativePlatform, useBackHandler } from "@/ports/client-port";
@@ -1098,7 +1098,10 @@ function ReadyExcerpt(props: PreviewProps & { scope?: ShareScope }) {
                 <button
                   type="button"
                   aria-label="全屏查看书摘图"
-                  onClick={() => setZoomOpen(true)}
+                  onClick={(event) => {
+                    event.currentTarget.focus({ preventScroll: true });
+                    setZoomOpen(true);
+                  }}
                   className="block w-full cursor-zoom-in border-0 bg-transparent p-0"
                 >
                   <img className="mx-auto" src={previewSrc} alt={quote} />
@@ -1524,7 +1527,10 @@ function ReadyBookplate(props: FinisBookplateModalProps & { scope?: ShareScope }
                 <button
                   type="button"
                   aria-label="全屏查看藏书票"
-                  onClick={() => setZoomOpen(true)}
+                  onClick={(event) => {
+                    event.currentTarget.focus({ preventScroll: true });
+                    setZoomOpen(true);
+                  }}
                   className="block w-full cursor-zoom-in border-0 bg-transparent p-0"
                 >
                   <img
@@ -1742,19 +1748,11 @@ function ReadyBookplate(props: FinisBookplateModalProps & { scope?: ShareScope }
   );
 }
 
-export function ImageLightbox({
-  src,
-  alt,
-  initialScale = 1,
-  gesture,
-  canSave = true,
-  onSavePng,
-  onNotify,
-  onClose,
-}: Readonly<{
+type LightboxProps = Readonly<{
   src: string | null;
   alt?: string;
   initialScale?: number;
+  trigger?: HTMLElement | null;
   gesture?: import("./ReaderNavigation").ImagePinch;
   canSave?: boolean;
   onSavePng?:
@@ -1765,142 +1763,210 @@ export function ImageLightbox({
     | undefined;
   onNotify?: ((message: string, tone?: "neutral" | "success" | "error") => void) | undefined;
   onClose: () => void;
-}>) {
-  const [scale, setScale] = useState(initialScale);
-  useLayoutEffect(() => gesture?.subscribe(setScale), [gesture]);
-  const tap = useRef<{ x: number; y: number; time: number } | null>(null);
-  const down = useRef<{ x: number; y: number } | null>(null);
-  const pointers = useRef(new Map<number, { x: number; y: number }>());
-  const pinch = useRef<{ distance: number; scale: number } | null>(null);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const dragRef = useRef<{
-    pointerId: number;
-    x: number;
-    y: number;
-    ox: number;
-    oy: number;
-  } | null>(null);
+}>;
+
+type Point = { x: number; y: number };
+type ImageView = Point & { scale: number };
+
+function pointerPair(points: Map<number, Point>) {
+  const [a, b] = points.values();
+  if (!a || !b) return;
+  return {
+    center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+    distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+  };
+}
+
+// Keep the image point beneath the fingers fixed as their midpoint moves.
+// Offsets are in viewport pixels, independent of the image's CSS scale.
+function transformImage(
+  view: ImageView,
+  zoom: (scale: number) => number,
+  viewport: DOMRect,
+  width: number,
+  height: number,
+  maxScale: number,
+  from?: Point,
+  to = from,
+): ImageView {
+  const scale = Math.max(1, Math.min(maxScale, zoom(view.scale)));
+  if (scale === 1) return { scale, x: 0, y: 0 };
+  function axis(key: "x" | "y", size: number, available: number) {
+    const center = viewport[key] + available / 2;
+    const start = from ? from[key] - center : 0;
+    const end = to ? to[key] - center : 0;
+    const offset = end + (view[key] - start) * (scale / view.scale);
+    const limit = Math.max(0, (size * scale - available) / 2);
+    return Math.min(limit, Math.max(-limit, offset));
+  }
+  return {
+    scale,
+    x: axis("x", width, viewport.width),
+    y: axis("y", height, viewport.height),
+  };
+}
+
+export function ImageLightbox(props: LightboxProps) {
+  // A source change also ends the pointer sequence and the reader pinch subscription.
+  return props.src ? <LightboxSession key={props.src} {...props} src={props.src} /> : null;
+}
+
+function LightboxSession({
+  src,
+  alt,
+  initialScale = 1,
+  trigger,
+  gesture,
+  canSave = true,
+  onSavePng,
+  onNotify,
+  onClose,
+}: LightboxProps & { src: string }) {
+  const [view, setView] = useState<ImageView>(() => ({
+    scale: Math.max(1, Math.min(5, initialScale)),
+    x: 0,
+    y: 0,
+  }));
+  const { scale, x, y } = view;
+  const [originalScale, setOriginalScale] = useState(1);
+  const tap = useRef<ImageTap | null>(null);
+  const down = useRef<ImageTap | null>(null);
+  const lastTouch = useRef(-Infinity);
+  const pointers = useRef(new Map<number, Point>());
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
-  useBackHandler(Boolean(src), onClose);
+  useBackHandler(true, onClose);
   useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!src || !dialog) return;
+    const dialog = dialogRef.current!;
     const root = dialog.closest(".ps-reader-root");
     const opener = document.activeElement;
-    const fallback = root?.querySelector<HTMLElement>(".reader-stage");
+    const stage = root?.querySelector<HTMLElement>(".reader-stage");
     dialog.showModal();
     closeRef.current?.focus({ preventScroll: true });
     return () => {
       dialog.close();
-      const target =
-        opener instanceof HTMLElement && opener.isConnected && root?.contains(opener)
-          ? opener
-          : fallback;
-      target?.focus({ preventScroll: true });
+      // Restore the exact occurrence, even when several images share one URL.
+      const target = [trigger, opener, stage].find(
+        (node): node is HTMLElement =>
+          node instanceof HTMLElement &&
+          node !== document.body &&
+          node.isConnected &&
+          (!root || root.contains(node)),
+      );
+      if (target?.isConnected && document.activeElement !== target) {
+        const temporary = target.tabIndex < 0 && !target.hasAttribute("tabindex");
+        if (temporary) target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        if (temporary) target.removeAttribute("tabindex");
+      }
     };
-  }, [src]);
-  useLayoutEffect(() => {
-    if (!src) {
-      pointers.current.clear();
-      pinch.current = null;
-      setScale(1);
-      setOffset({ x: 0, y: 0 });
-      dragRef.current = null;
-    }
-  }, [src]);
-  if (!src) return null;
-  const clampOffset = (value: { x: number; y: number }, nextScale: number) => {
+  }, [trigger]);
+
+  const updateView = useCallback((zoom: (value: number) => number, from?: Point, to?: Point) => {
     const viewport = viewportRef.current;
     const image = imageRef.current;
-    if (!viewport || !image) return value;
-    const imageWidth =
-      image.offsetWidth || image.getBoundingClientRect().width / Math.max(scale, 1);
-    const imageHeight =
-      image.offsetHeight || image.getBoundingClientRect().height / Math.max(scale, 1);
-    const maxX = Math.max(0, (imageWidth * nextScale - viewport.clientWidth) / 2);
-    const maxY = Math.max(0, (imageHeight * nextScale - viewport.clientHeight) / 2);
-    return {
-      x: Math.min(maxX, Math.max(-maxX, value.x)),
-      y: Math.min(maxY, Math.max(-maxY, value.y)),
+    if (!viewport || !image) return;
+    const rect = viewport.getBoundingClientRect();
+    const width = image.offsetWidth;
+    const height = image.offsetHeight;
+    const original = Math.max(
+      1,
+      Math.max(image.naturalWidth, image.naturalHeight) / Math.max(1, width, height),
+    );
+    setOriginalScale(original);
+    setView((current) =>
+      transformImage(current, zoom, rect, width, height, Math.max(5, original), from, to),
+    );
+  }, []);
+  const fitBounds = useCallback(() => updateView((value) => value), [updateView]);
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current!;
+    const resize = new ResizeObserver(fitBounds);
+    resize.observe(viewport);
+    resize.observe(imageRef.current!);
+    // React's delegated wheel listener is passive. Keep zoom local to this dialog.
+    function wheel(event: WheelEvent) {
+      event.preventDefault();
+      const delta =
+        event.deltaY *
+        (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1);
+      updateView((value) => value - delta * 0.002, { x: event.clientX, y: event.clientY });
+    }
+    viewport.addEventListener("wheel", wheel, { passive: false });
+    return () => {
+      resize.disconnect();
+      viewport.removeEventListener("wheel", wheel);
     };
-  };
-  const updateScale = (next: number) => {
-    const clamped = Math.max(1, Math.min(5, Number(next.toFixed(2))));
-    setScale(clamped);
-    if (clamped === 1) {
-      setOffset({ x: 0, y: 0 });
-      dragRef.current = null;
-    } else setOffset((value) => clampOffset(value, clamped));
-  };
-  const onWheel = (event: WheelEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    updateScale(scale - event.deltaY * 0.002);
-  };
-  function distance() {
-    const [a, b] = pointers.current.values();
-    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  }, [fitBounds, updateView]);
+  useLayoutEffect(
+    () => gesture?.subscribe((value) => updateView(() => value)),
+    [gesture, updateView],
+  );
+
+  function toggleZoom(point: Point) {
+    updateView((value) => (value > 1 ? 1 : 2), point);
   }
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || pointers.current.size >= 2) return;
+    const points = pointers.current;
+    if (event.button !== 0 || points.size >= 2) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    down.current = pointers.current.size ? null : { x: event.clientX, y: event.clientY };
-    if (!down.current) tap.current = null;
-    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    if (pointers.current.size === 2) {
-      dragRef.current = null;
-      pinch.current = { distance: Math.max(1, distance()), scale };
-      return;
-    }
-    if (scale <= 1) return;
-    dragRef.current = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      ox: offset.x,
-      oy: offset.y,
-    };
+    const point = { x: event.clientX, y: event.clientY };
+    down.current = points.size
+      ? null
+      : {
+          ...point,
+          image: event.currentTarget,
+          pointerType: event.pointerType,
+          time: event.timeStamp,
+        };
+    if (points.size || event.pointerType === "mouse") tap.current = null;
+    points.set(event.pointerId, point);
   };
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!pointers.current.has(event.pointerId)) return;
-    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    if (pinch.current) {
-      updateScale((pinch.current.scale * distance()) / pinch.current.distance);
-      return;
+    const points = pointers.current;
+    const previous = points.get(event.pointerId);
+    if (!previous) return;
+    const next = { x: event.clientX, y: event.clientY };
+    const start = down.current;
+    if (start && !withinTapSlop(next.x - start.x, next.y - start.y)) {
+      down.current = null;
+      tap.current = null;
     }
-    const start = dragRef.current;
-    if (!start || start.pointerId !== event.pointerId) return;
-    setOffset(
-      clampOffset(
-        { x: start.ox + event.clientX - start.x, y: start.oy + event.clientY - start.y },
-        scale,
-      ),
-    );
+    const before = pointerPair(points);
+    points.set(event.pointerId, next);
+    const after = pointerPair(points);
+    if (before && after) {
+      updateView(
+        (value) => (value * after.distance) / before.distance,
+        before.center,
+        after.center,
+      );
+    } else {
+      // Continue panning immediately with the finger left after a pinch.
+      updateView((value) => value, previous, next);
+    }
   };
   const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (
-      down.current &&
-      event.type === "pointerup" &&
-      event.pointerType !== "mouse" &&
-      Math.hypot(event.clientX - down.current.x, event.clientY - down.current.y) < 12
-    ) {
-      const last = tap.current;
-      if (
-        last &&
-        event.timeStamp - last.time < 300 &&
-        Math.hypot(last.x - event.clientX, last.y - event.clientY) < 24
-      ) {
-        tap.current = null;
-        onClose();
-      } else tap.current = { x: event.clientX, y: event.clientY, time: event.timeStamp };
-    }
+    // Ignore lostpointercapture following pointerup and any untracked third finger.
+    if (!pointers.current.delete(event.pointerId)) return;
+    const start = down.current;
     down.current = null;
-    pointers.current.delete(event.pointerId);
-    if (pointers.current.size < 2) pinch.current = null;
-    if (dragRef.current?.pointerId !== event.pointerId) return;
-    dragRef.current = null;
+    if (event.pointerType === "mouse") return;
+    lastTouch.current = event.timeStamp;
+    if (
+      !start ||
+      event.type !== "pointerup" ||
+      !withinTapSlop(event.clientX - start.x, event.clientY - start.y)
+    ) {
+      tap.current = null;
+      return;
+    }
+    if (isImageDoubleTap(tap.current, start)) {
+      tap.current = null;
+      toggleZoom(start);
+    } else tap.current = { ...start, time: event.timeStamp };
   };
   return (
     <dialog
@@ -1916,14 +1982,16 @@ export function ImageLightbox({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="flex items-center justify-between px-4 py-3">
-        <span className="ps-ui-label truncate text-[13px] opacity-80">{alt || "插图预览"}</span>
-        <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex items-center justify-between px-2 py-2 sm:px-4">
+        <span className="ps-ui-label min-w-0 truncate text-[13px] opacity-80">
+          {alt || "插图预览"}
+        </span>
+        <div className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
           <button
             type="button"
             aria-label="缩小"
             disabled={scale <= 1}
-            onClick={() => updateScale(scale - 0.5)}
+            onClick={() => updateView((value) => value - 0.5)}
             className={lightboxControl}
           >
             <Icon name="zoom-out" size={17} />
@@ -1931,12 +1999,33 @@ export function ImageLightbox({
           <button
             type="button"
             aria-label="放大"
-            disabled={scale >= 5}
-            onClick={() => updateScale(scale + 0.5)}
+            disabled={scale >= Math.max(5, originalScale)}
+            onClick={() => updateView((value) => value + 0.5)}
             className={lightboxControl}
           >
             <Icon name="zoom-in" size={17} />
           </button>
+          <button
+            type="button"
+            aria-label="还原尺寸"
+            title="还原尺寸（适应窗口）"
+            disabled={scale === 1}
+            onClick={() => updateView(() => 1)}
+            className={`${lightboxControl} ps-ui-label text-[13px]`}
+          >
+            还原
+          </button>
+          {originalScale > 1 && (
+            <button
+              type="button"
+              aria-label="原图尺寸"
+              title="原图尺寸"
+              onClick={() => updateView(() => originalScale)}
+              className={`${lightboxControl} ps-ui-label text-[13px]`}
+            >
+              1:1
+            </button>
+          )}
           {canSave && (
             <button
               type="button"
@@ -1993,19 +2082,26 @@ export function ImageLightbox({
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
         onLostPointerCapture={onPointerUp}
-        className="flex flex-1 touch-none items-center justify-center overflow-hidden p-4"
-        onWheel={onWheel}
-        onDoubleClick={onClose}
+        className="flex min-h-0 flex-1 touch-none items-center justify-center overflow-hidden"
+        onDoubleClick={(event) => {
+          // A touch double tap can also synthesize a mouse double click.
+          if (event.timeStamp - lastTouch.current < 500) return;
+          toggleZoom({ x: event.clientX, y: event.clientY });
+        }}
       >
         <img
           ref={imageRef}
           src={src}
           alt={alt || "插图"}
           draggable={false}
-          onLoad={() => setOffset((value) => clampOffset(value, scale))}
-          className="max-h-full max-w-full select-none object-contain"
+          onLoad={fitBounds}
+          referrerPolicy="no-referrer"
+          className="max-h-full max-w-full flex-none select-none object-contain"
           style={{
-            transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+            filter: "none",
+            mixBlendMode: "normal",
+            opacity: 1,
+            transform: `translate3d(${x}px, ${y}px, 0) scale(${scale})`,
           }}
         />
       </div>

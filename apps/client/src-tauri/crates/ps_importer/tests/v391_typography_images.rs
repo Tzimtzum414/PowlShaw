@@ -1,7 +1,10 @@
-//! End-to-end EPUB fixtures for the v3.9.1 image and locator contract.
+//! End-to-end EPUB fixtures for image classification and legacy locator upgrades.
 use anyhow::Result;
 use ps_db::Partition;
-use ps_importer::{Mode, import, upgrade_epub, upgrade_epub_prioritized};
+use ps_importer::{
+    EPUB_CLASSIFIER_VERSION, EPUB_CONTENT_VERSION, EPUB_SEMANTIC_VERSION, EpubUpgrade, Mode,
+    import, upgrade_epub, upgrade_epub_prioritized,
+};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +27,10 @@ struct Book {
 
 impl Book {
     fn open(body: &str) -> Result<Self> {
+        Self::with_image(body, 512, 512)
+    }
+
+    fn with_image(body: &str, width: u32, height: u32) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("images.epub");
         let mut zip = ZipWriter::new(File::create(&path)?);
@@ -59,9 +66,10 @@ impl Book {
         glyph.write_to(&mut mask, image::ImageFormat::Png)?;
         zip.write_all(mask.get_ref())?;
         zip.start_file("a.png", opt)?;
-        let mut pixels = image::RgbaImage::from_pixel(512, 512, image::Rgba([255, 255, 255, 0]));
-        for y in 80..432 {
-            for x in 200..312 {
+        let mut pixels =
+            image::RgbaImage::from_pixel(width, height, image::Rgba([255, 255, 255, 0]));
+        for y in height / 6..height * 5 / 6 {
+            for x in width * 2 / 5..width * 3 / 5 {
                 pixels.put_pixel(x, y, image::Rgba([36, 68, 120, 255]));
             }
         }
@@ -107,14 +115,20 @@ impl Book {
 
     fn check_generation(&self, generation: i64) -> Result<()> {
         assert!(self.p.db.query_row(
-            "SELECT s.content_version=4 AND c.digest='inline4:'||s.content_digest
-             AND json_extract(p.manifest,'$._inline')=4
-             AND json_extract(p.manifest,'$._classifier')=1
-             AND b.semantic_version=2 AND b.semantic_generation=?2
+            "SELECT s.content_version=?3 AND c.digest='inline'||?3||':'||s.content_digest
+             AND json_extract(p.manifest,'$._inline')=?3
+             AND json_extract(p.manifest,'$._classifier')=?4
+             AND b.semantic_version=?5 AND b.semantic_generation=?2
              FROM spine_items s JOIN publisher_chapters c ON c.spine_id=s.id
              JOIN publisher_books p ON p.book_id=s.book_id JOIN local_books b ON b.id=s.book_id
              WHERE s.book_id=?1 AND s.ordinal=0",
-            params![self.id, generation],
+            params![
+                self.id,
+                generation,
+                EPUB_CONTENT_VERSION,
+                EPUB_CLASSIFIER_VERSION,
+                EPUB_SEMANTIC_VERSION
+            ],
             |r| r.get::<_, bool>(0)
         )?);
         Ok(())
@@ -132,12 +146,12 @@ impl Book {
                 AND d.definition_id=l.definition_id
              WHERE b.id=?1 AND i.href='a.png' AND i.width=512 AND i.height=512
              AND s.kind='note-icon' AND s.paragraph_index=?2 AND s.offset_utf16=?3
-             AND s.semantic='note-marker' AND s.placement='inline' AND s.action='annotation'
-             AND s.classifier_version=1 AND s.target_ref_id=l.link_id
+             AND s.semantic='note-icon' AND s.placement='inline' AND s.action='annotation'
+             AND s.classifier_version=?4 AND s.target_ref_id=l.link_id
              AND l.channel='annotation' AND l.source_kind='image'
              AND l.paragraph_index=?2 AND l.start_utf16=?3 AND l.end_utf16 IS NULL
              AND d.body_text='注释正文'",
-            params![self.id, paragraph, offset],
+            params![self.id, paragraph, offset, EPUB_CLASSIFIER_VERSION],
             |r| r.get::<_, bool>(0)
         )?);
         Ok(())
@@ -158,6 +172,79 @@ impl Book {
             params![id, quote], |r| r.get(0))?;
         Ok(serde_json::from_str(&raw)?)
     }
+}
+
+#[test]
+fn legacy_and_current_marker_classes_bind_only_their_own_occurrences() -> Result<()> {
+    let b = Book::with_image(
+        "<p>𠮷<a href='#alpha'><img class='note-icon' src='a.png'/></a>甲\
+         <a href='#beta'><img class='note-marker' src='a.png'/></a>乙\
+         <img class='note-marker-extra' src='a.png'/></p>\
+         <aside role='doc-footnote' id='alpha'>甲注</aside>\
+         <aside role='doc-footnote' id='beta'>乙注</aside>",
+        32,
+        32,
+    )?;
+    assert_eq!(b.paragraphs()?, ["𠮷甲乙", "甲注", "乙注"]);
+    let mut stmt = b.p.db.prepare(
+        "SELECT s.occurrence,s.offset_utf16,d.body_text
+         FROM spine_image_slots s
+         JOIN epub_links l ON l.spine_id=s.spine_id AND l.image_occurrence=s.occurrence
+                          AND l.link_id=s.target_ref_id
+         JOIN local_books b ON b.id=l.book_id AND b.semantic_generation=l.generation
+         JOIN epub_definitions d ON d.book_id=l.book_id AND d.generation=l.generation
+                                AND d.definition_id=l.definition_id
+         WHERE s.kind='note-icon' AND s.semantic='note-icon' AND s.action='annotation'
+           AND s.placement='inline' AND s.classifier_version=? AND l.channel='annotation'
+           AND l.source_kind='image' AND l.start_utf16=s.offset_utf16
+           AND l.paragraph_index=0 AND s.paragraph_index=0 ORDER BY s.occurrence",
+    )?;
+    let rows = stmt
+        .query_map([EPUB_CLASSIFIER_VERSION], |row| {
+            Ok((
+                row.get::<_, usize>(0)?,
+                row.get::<_, usize>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(rows, [(0, 2, "甲注".into()), (1, 3, "乙注".into())]);
+    assert!(b.p.db.query_row(
+        "SELECT kind<>'note-icon' AND action<>'annotation' AND target_ref_id IS NULL
+         FROM spine_image_slots WHERE occurrence=2",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    Ok(())
+}
+
+#[test]
+fn wide_plate_next_to_a_number_stays_a_block_and_the_number_remains_clickable() -> Result<()> {
+    let b = Book::with_image(
+        "<p>图前</p><p><img src='a.png'/><a role='doc-noteref' href='#ftn1'>[1]</a></p>\
+         <p>图后</p><aside id='ftn1' role='doc-footnote'>图注正文</aside>",
+        1200,
+        180,
+    )?;
+    assert_eq!(b.paragraphs()?, ["图前", "", "[1]", "图后", "图注正文"]);
+    assert!(b.p.db.query_row(
+        "SELECT count(*)=1 FROM spine_image_slots s
+         JOIN spine_images i ON i.spine_id=s.spine_id AND i.ordinal=s.image_ordinal
+         WHERE i.width=1200 AND i.height=180 AND s.paragraph_index=1
+           AND s.kind='illustration' AND s.semantic='illustration' AND s.placement='block'
+           AND s.action='zoom' AND s.offset_utf16 IS NULL AND s.target_ref_id IS NULL",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    assert!(b.p.db.query_row(
+        "SELECT count(*)=1 FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)
+         WHERE l.channel='annotation' AND l.source_kind='text' AND l.image_occurrence IS NULL
+           AND l.label='[1]' AND l.paragraph_index=2 AND l.start_utf16=0 AND l.end_utf16=3
+           AND d.body_text='图注正文'",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
+    Ok(())
 }
 
 #[test]
@@ -182,8 +269,8 @@ fn mixed_note_link_svg_glyph_formula_and_illustration_keep_their_roles() -> Resu
                  AND action='preview')=1
          AND sum(kind='illustration' AND placement='block' AND offset_utf16 IS NULL
                  AND action='zoom' AND paragraph_index=1)=1
-         FROM spine_image_slots WHERE classifier_version=1",
-        [],
+         FROM spine_image_slots WHERE classifier_version=?",
+        [EPUB_CLASSIFIER_VERSION],
         |r| r.get::<_, bool>(0)
     )?);
     Ok(())
@@ -204,8 +291,8 @@ fn repair_reclassifies_bound_occurrences_without_reusing_the_first_size() -> Res
              AND sum(occurrence=1 AND placement='block' AND action='zoom'
                      AND display_width_em=12 AND display_height_em=9 AND vertical_align IS NULL
                      AND offset_utf16 IS NULL AND target_ref_id IS NULL)=1
-             FROM spine_image_slots WHERE classifier_version=1 AND size_source='publisher'",
-            [],
+             FROM spine_image_slots WHERE classifier_version=? AND size_source='publisher'",
+            [EPUB_CLASSIFIER_VERSION],
             |r| r.get::<_, bool>(0)
         )?);
         Ok(())
@@ -246,7 +333,6 @@ fn image_repair_and_upgrade_keep_only_the_current_printed_index() -> Result<()> 
         "<h1>索引</h1><p>𠮷字 102</p><p>插图 217</p><figure><img src='a.png'/></figure>",
     )?;
     let check_index = |generation: i64| -> Result<()> {
-        b.check_generation(generation)?;
         // Count all rows for the book, including any stale or orphaned entries.
         assert!(b.p.db.query_row(
             "SELECT count(*)=2 AND count(l.link_id)=2 AND sum(e.generation=?2)=2
@@ -262,13 +348,45 @@ fn image_repair_and_upgrade_keep_only_the_current_printed_index() -> Result<()> 
         )?);
         Ok(())
     };
+    b.check_generation(1)?;
     check_index(1)?;
+    // Repairing a stale classification on current text must not downgrade it.
     b.p.db
-        .execute("UPDATE spine_image_slots SET classifier_version=0", [])?;
+        .execute("UPDATE spine_image_slots SET classifier_version=1", [])?;
     ps_importer::repair_epub_images(&b.p, &b.id, &mut File::open(&b.path)?)?;
+    b.check_generation(2)?;
     check_index(2)?;
+    assert!(!EpubUpgrade::needed(&b.p.db, &b.id)?);
+
+    // A v3.9.1 book still needs a full upgrade, even with unchanged prose.
+    b.p.db.execute_batch(
+        "UPDATE local_books SET semantic_version=2;
+         UPDATE spine_items SET content_version=4;
+         UPDATE publisher_chapters SET digest='inline4:old';
+         UPDATE publisher_books SET manifest=json_set(manifest,'$._inline',4,'$._classifier',1);
+         UPDATE spine_image_slots SET classifier_version=1;",
+    )?;
+    assert!(EpubUpgrade::needed(&b.p.db, &b.id)?);
     b.upgrade()?;
-    check_index(3)
+    b.check_generation(3)?;
+    check_index(3)?;
+    assert_eq!(
+        EpubUpgrade::run(
+            &b.p,
+            &b.id,
+            Some(&mut File::open(&b.path)?),
+            None,
+            |_| panic!("already current")
+        )?,
+        EpubUpgrade::Current
+    );
+    check_index(3)?;
+    assert_eq!(
+        EpubUpgrade::reparse(&b.p, &b.id, &mut File::open(&b.path)?, |_| {})?,
+        EpubUpgrade::Upgraded
+    );
+    b.check_generation(4)?;
+    check_index(4)
 }
 
 #[test]
@@ -520,7 +638,7 @@ fn failed_semantic_publication_rolls_back_relocated_marks_and_can_retry() -> Res
     let result = upgrade_epub_prioritized(&b.p, &b.id, &mut File::open(&b.path)?, None, |i| {
         callbacks.push(i)
     });
-    assert!(result.is_err());
+    assert!(format!("{:#}", result.unwrap_err()).contains("test publication failure"));
     assert!(callbacks.is_empty());
     assert!(b.p.db.is_autocommit());
     assert_eq!(b.paragraphs()?[0], "甲※乙");

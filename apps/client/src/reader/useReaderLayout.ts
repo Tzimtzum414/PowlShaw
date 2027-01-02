@@ -725,8 +725,17 @@ export function useReaderLayout({
     const observer = new ResizeObserver(resize);
     observer.observe(el);
     if (!paged && el.firstElementChild) observer.observe(el.firstElementChild);
+    // A figure can shift a paragraph to the next column without changing the
+    // frame or total scroll width. Reflow through the same anchored queue as
+    // late fonts, including when a failed image is replaced by its fallback.
+    const images = new ResizeObserver(changed);
+    for (const image of article.querySelectorAll(
+      ".reader-figure img, img.reader-inline-image, img.reader-inline-formula, img.reader-inline-ornament",
+    ))
+      images.observe(image);
     article.addEventListener("ps-publisher-ready", publisherReady);
     article.addEventListener("load", changed, true);
+    article.addEventListener("error", changed, true);
     article.addEventListener(turnSettled, onTurnSettled);
     document.fonts?.addEventListener("loadingdone", fontChanged);
     document.fonts?.addEventListener("loadingerror", fontChanged);
@@ -748,8 +757,10 @@ export function useReaderLayout({
       cancelAnimationFrame(endFrame);
       cancelAnimationFrame(measureFrame);
       observer.disconnect();
+      images.disconnect();
       article.removeEventListener("ps-publisher-ready", publisherReady);
       article.removeEventListener("load", changed, true);
+      article.removeEventListener("error", changed, true);
       article.removeEventListener(turnSettled, onTurnSettled);
       turns?.dispose();
       motion.current = undefined;

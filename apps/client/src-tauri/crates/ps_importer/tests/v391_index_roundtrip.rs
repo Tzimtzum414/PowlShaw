@@ -183,6 +183,39 @@ fn see_also_missing_and_restarted_labels_have_no_guessed_location() -> Result<()
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
             assert_eq!((total, see, ambiguous, missing), (4, 1, 2, 1));
+            // The two printed 12s point at different paragraphs. Neither may
+            // silently replace the other or provide an excerpt for page 999.
+            let mut stmt = p.db.prepare(
+                "SELECT i.printed_label,i.context_excerpt,d.body_text,l.candidates_json
+                 FROM epub_index_entries i
+                 JOIN epub_links l ON i.book_id=l.book_id AND i.generation=l.generation
+                                  AND i.entry_id=l.link_id
+                 JOIN epub_definitions d ON d.book_id=l.book_id AND d.generation=l.generation
+                                        AND d.definition_id=l.definition_id
+                 WHERE i.book_id=? AND i.printed_label IS NOT NULL ORDER BY l.ordinal",
+            )?;
+            let mut rows = stmt.query([book])?;
+            for label in ["12", "12", "999"] {
+                let row = rows.next()?.expect("missing printed reference");
+                assert_eq!(row.get::<_, String>(0)?, label);
+                let candidates: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+                if label == "999" {
+                    assert!(row.get::<_, Option<String>>(1)?.is_none());
+                    assert_eq!(row.get::<_, String>(2)?, "");
+                    assert_eq!(candidates[0]["type"], "unavailable");
+                    assert_eq!(candidates[0]["searchHint"], "子项");
+                    assert!(candidates[0].get("excerpt").is_none());
+                    assert!(candidates[0].get("body").is_none());
+                } else {
+                    for (paragraph, excerpt) in ["卷一", "卷二"].into_iter().enumerate() {
+                        let candidate = &candidates[paragraph];
+                        assert_eq!(candidate["chapterKey"], "b.xhtml");
+                        assert_eq!(candidate["paragraphIndex"], paragraph);
+                        assert_eq!(candidate["excerpt"], excerpt);
+                    }
+                }
+            }
+            assert!(rows.next()?.is_none());
             Ok(())
         },
     )

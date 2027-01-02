@@ -11,11 +11,15 @@ import {
 import {
   gestureStart,
   horizontalDrag,
+  imageDoubleTapMs,
+  isImageDoubleTap,
   moveGesture,
   tapTurn,
   withinTapSlop,
+  type ImageTap,
   type ReaderGesture,
 } from "./readerGestures";
+import { readerImageTarget } from "./inlineHitTest";
 import { readingPoint, readingPercent } from "./reading-progress";
 import type { ReaderChapter } from "@/ports/types";
 import type { UnifiedReaderViewProps } from "./UnifiedReaderView";
@@ -379,7 +383,7 @@ interface InputOptions extends ReaderScope {
 
 const interactive =
   'button, a, input, select, textarea, [role=button], [data-reader-interactive], [contenteditable]:not([contenteditable="false"])';
-const modal = 'dialog[open], [aria-modal="true"]';
+const modal = 'dialog[open], [aria-modal="true"], .inline-note-popover, .annotation-modal';
 const turnKeys = new Set(["ArrowLeft", "ArrowRight", "PageUp", "PageDown", " "]);
 const readerBoundary =
   ".reader-frame, .reader-stage, .ps-work-frame, .ps-work-canvas, .ps-reader-root";
@@ -452,10 +456,6 @@ export function beginImagePinch(
     },
   };
 }
-function imageTarget(target: Element) {
-  return target.closest<HTMLElement>("[data-reader-image]");
-}
-
 function turnBlocked(target: Element | null) {
   return (
     window.getSelection()?.isCollapsed === false ||
@@ -465,13 +465,7 @@ function turnBlocked(target: Element | null) {
 }
 
 export function readerKeyBlocked(event: KeyboardEvent, ownerDialog: ReaderScope["ownerDialog"]) {
-  if (
-    event.defaultPrevented ||
-    event.isComposing ||
-    (typeof HTMLElement.prototype.showPopover === "function" &&
-      document.querySelector(".inline-note-popover:popover-open"))
-  )
-    return true;
+  if (event.defaultPrevented || event.isComposing) return true;
   const target = event.target instanceof Element ? event.target : null;
   if (
     turnKeys.has(event.key) &&
@@ -480,7 +474,11 @@ export function readerKeyBlocked(event: KeyboardEvent, ownerDialog: ReaderScope[
       (target !== document.activeElement && ownsScroll(document.activeElement)))
   )
     return true;
-  if (!ownerDialog) return !!(target?.closest(modal) || document.querySelector(modal));
+  return readerLayerBlocked(ownerDialog, target);
+}
+
+function readerLayerBlocked(ownerDialog: ReaderScope["ownerDialog"], target: Element | null) {
+  if (!ownerDialog) return !!(target?.closest(modal) || document.querySelector?.(modal));
   const owner = ownerDialog.current;
   if (!owner?.open || document.activeElement?.closest(modal) !== owner) return true;
   if (target && target.closest(modal) !== owner) return true;
@@ -489,6 +487,16 @@ export function readerKeyBlocked(event: KeyboardEvent, ownerDialog: ReaderScope[
   return Array.from(document.querySelectorAll(modal)).some(
     (layer) => !layer.contains(owner) && (owner.contains(layer) || !layer.matches("dialog:modal")),
   );
+}
+
+function coarsePointer(type: string) {
+  return type
+    ? type === "touch" || type === "pen"
+    : !!window.matchMedia?.("(pointer: coarse)").matches;
+}
+
+function imageTapAt(image: HTMLElement, event: MouseEvent, pointerType: string): ImageTap {
+  return { image, x: event.clientX, y: event.clientY, pointerType, time: performance.now() };
 }
 
 export function useReaderInputs(options: InputOptions) {
@@ -512,17 +520,21 @@ export function useReaderInputs(options: InputOptions) {
     x: number;
     y: number;
     id: number;
+    lastX: number;
+    lastY: number;
     state: ReaderGesture;
     image: HTMLElement | null;
+    secondTap: boolean;
     direction: 1 | -1;
     preview?: ReaderViewport["motion"];
     started: number;
   } | null>(null);
   const suppressClick = useRef(0);
+  const suppressNextClick = useCallback(() => {
+    suppressClick.current = performance.now() + 500;
+  }, []);
   const pointerType = useRef("");
-  const pendingTap = useRef<{ image: HTMLElement; x: number; y: number; timer: number } | null>(
-    null,
-  );
+  const pendingTap = useRef<(ImageTap & { timer: number }) | null>(null);
   const cancelTap = useCallback(() => {
     if (pendingTap.current) window.clearTimeout(pendingTap.current.timer);
     pendingTap.current = null;
@@ -532,8 +544,8 @@ export function useReaderInputs(options: InputOptions) {
     if (!drag) return;
     drag.preview?.reset();
     pointer.current = null;
-    suppressClick.current = performance.now() + 500;
-  }, []);
+    suppressNextClick();
+  }, [suppressNextClick]);
   useLayoutEffect(() => {
     const clear = () => {
       cancelTap();
@@ -555,29 +567,37 @@ export function useReaderInputs(options: InputOptions) {
     const img = image instanceof HTMLImageElement ? image : image.querySelector("img");
     if (img && img.isConnected) options.zoomImage(img.currentSrc || img.src, img.alt, gesture);
   }
-  function tapImage(image: HTMLElement, stage: HTMLElement, x: number, y: number) {
+  function inOverlay(target: Element) {
+    const layer = target.closest(modal);
+    return layer && layer !== ownerDialog?.current;
+  }
+  function tapImage(tap: ImageTap, stage: HTMLElement, secondTap = false) {
+    const { image, x, y } = tap;
     const previous = pendingTap.current;
     cancelTap();
-    if (previous?.image === image && Math.hypot(previous.x - x, previous.y - y) < 24) {
+    if (options.onInlineHit?.(x, y, coarsePointer(tap.pointerType))) return;
+    if (secondTap || isImageDoubleTap(previous, tap)) {
       zoom(image);
       return;
     }
-    // Wait only on images. A second tap must not turn the page underneath the viewer.
-    const delta = tapTurn(x, stage.getBoundingClientRect(), rtl, oneHand, options.zone);
+    // Only text taps toggle the HUD. The center of an image advances one page.
+    const delta = tapTurn(x, stage.getBoundingClientRect(), rtl, oneHand, options.zone) || 1;
     const timer = window.setTimeout(() => {
+      if (pendingTap.current?.timer !== timer) return;
       pendingTap.current = null;
       const current = latest.current;
       if (
         !image.isConnected ||
+        current.active === false ||
+        readerLayerBlocked(current.ownerDialog, image) ||
         window.getSelection()?.isCollapsed === false ||
         current.blocked ||
         current.canTurn?.() === false
       )
         return;
-      if (delta) current.turn(delta);
-      else current.toggle();
-    }, 280);
-    pendingTap.current = { timer, image, x, y };
+      current.turn(delta);
+    }, imageDoubleTapMs);
+    pendingTap.current = { ...tap, timer };
   }
   useEffect(() => {
     if (!active) return;
@@ -633,7 +653,12 @@ export function useReaderInputs(options: InputOptions) {
     const volumeKey = (event: Event) => {
       const { blocked, turn } = latest.current;
       cancelTap();
-      if (blocked || turnBlocked(document.activeElement)) return;
+      if (
+        blocked ||
+        readerLayerBlocked(ownerDialog, document.activeElement) ||
+        turnBlocked(document.activeElement)
+      )
+        return;
       const detail = (event as CustomEvent).detail;
       const key = detail?.direction ?? detail?.key ?? detail;
       if (key === "up" || key === "volumeUp" || key === "previous" || key === -1) turn(-1);
@@ -649,43 +674,44 @@ export function useReaderInputs(options: InputOptions) {
   function end(e: ReactPointerEvent<HTMLDivElement>, cancel: boolean) {
     const drag = pointer.current;
     if (!drag || e.pointerId !== drag.id) return;
-    if (cancel) {
+    if (cancel || !active || blocked || readerLayerBlocked(ownerDialog, e.target as Element)) {
       cancelTap();
       resetPointer();
       return;
     }
     const dx = e.clientX - drag.x;
     const dy = e.clientY - drag.y;
-    if (drag.state === "TapCandidate" && !withinTapSlop(dx, dy)) drag.state = "Undecided";
+    // A fast swipe can go straight from down to up on a busy WebView.
+    const movedOnRelease = drag.state === "TapCandidate" && !withinTapSlop(dx, dy);
+    if (movedOnRelease) drag.state = "Undecided";
     pointer.current = null;
     // On touch, the browser can omit click for a tap immediately after a
     // swipe. Resolve the illustration on release and consume any later click.
     if (drag.state === "TapCandidate" && drag.image) {
-      suppressClick.current = performance.now() + 500;
+      suppressNextClick();
       if (
-        !active ||
-        blocked ||
         e.altKey ||
+        options.canTurn?.() === false ||
         window.getSelection()?.isCollapsed === false ||
         dismissSelection()
       )
         return;
-      tapImage(drag.image, e.currentTarget, e.clientX, e.clientY);
+      tapImage(imageTapAt(drag.image, e, e.pointerType), e.currentTarget, drag.secondTap);
       return;
     }
-    if (drag.state !== "TapCandidate") suppressClick.current = performance.now() + 500;
+    if (drag.state !== "TapCandidate") suppressNextClick();
     const rightward = dx > 0;
     const direction = rightward === rtl ? 1 : -1;
     if (
-      drag.state === "PageDrag" &&
-      active &&
-      !blocked &&
+      swipe &&
+      (drag.state === "PageDrag" || (movedOnRelease && e.timeStamp - drag.started <= 450)) &&
+      options.canTurn?.() !== false &&
       !e.altKey &&
       window.getSelection()?.isCollapsed !== false &&
       horizontalDrag(dx, dy) &&
-      direction === drag.direction &&
       commitDrag(Math.abs(dx), drag.width, !!drag.image) &&
-      turn(drag.direction) !== false
+      (movedOnRelease ? options.queue.interrupt() : direction === drag.direction) &&
+      turn(direction) !== false
     )
       return;
     drag.preview?.rollback();
@@ -693,36 +719,60 @@ export function useReaderInputs(options: InputOptions) {
   return {
     onWheelCapture(e: WheelEvent<HTMLDivElement>) {
       cancelTap();
+      const target = e.target as Element;
+      // Dialog portals bubble through React. Keep their own zoom and scroll handlers live.
+      if (inOverlay(target)) return;
       // Keep the frame's wheel-to-page handler out of nested scroll gestures.
       // Leave the browser's native scrolling and zooming intact.
-      if (e.altKey || turnBlocked(e.target instanceof Element ? e.target : null))
+      if (
+        !active ||
+        blocked ||
+        readerLayerBlocked(ownerDialog, target) ||
+        e.altKey ||
+        turnBlocked(target)
+      )
         e.stopPropagation();
     },
+    onPointerDownCapture(e: ReactPointerEvent<HTMLDivElement>) {
+      // A reference may stop propagation before the stage's pointerdown.
+      const target = e.target as Element;
+      if (inOverlay(target) || (target.closest(interactive) && !readerImageTarget(target))) {
+        cancelTap();
+        resetPointer();
+        suppressNextClick();
+      }
+    },
     onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+      const previous = pendingTap.current;
+      cancelTap();
       if (e.isPrimary) {
         resetPointer();
         pointerType.current = e.pointerType;
         suppressClick.current = 0;
       }
-      if (!active || blocked || e.button !== 0 || e.altKey || options.canTurn?.() === false) return;
       const target = e.target as Element;
-      const image = imageTarget(target);
-      if (pendingTap.current?.image !== image) cancelTap();
+      if (!active || blocked || readerLayerBlocked(ownerDialog, target)) {
+        resetPointer();
+        suppressNextClick();
+        return;
+      }
+      const image = readerImageTarget(target);
       if (!e.isPrimary) {
-        cancelTap();
+        suppressNextClick();
         const drag = pointer.current;
         if (drag) {
           if (drag.state === "TextSelection" || drag.state === "ImageZoom") return;
           drag.state = "ImageZoom";
           drag.preview?.reset();
           delete drag.preview;
-          if (drag.image && window.getSelection()?.isCollapsed !== false) {
-            suppressClick.current = performance.now() + 500;
-            zoom(drag.image, beginImagePinch(drag, e));
+          const subject = drag.image ?? image;
+          if (subject && window.getSelection()?.isCollapsed !== false) {
+            zoom(subject, beginImagePinch({ id: drag.id, x: drag.lastX, y: drag.lastY }, e));
           }
         }
         return;
       }
+      if (e.button !== 0 || e.altKey || options.canTurn?.() === false) return;
       if (!image && (!swipe || e.pointerType === "mouse")) return;
       const control = target.closest(interactive);
       const state = gestureStart(
@@ -735,17 +785,26 @@ export function useReaderInputs(options: InputOptions) {
         width: e.currentTarget.clientWidth,
         x: e.clientX,
         y: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
         id: e.pointerId,
         state,
         image,
+        secondTap: !!image && isImageDoubleTap(previous, imageTapAt(image, e, e.pointerType)),
         direction: 1,
         started: e.timeStamp,
       };
-      if (image && state === "TapCandidate") image.setPointerCapture(e.pointerId);
+      if (image && state === "TapCandidate") image.setPointerCapture?.(e.pointerId);
     },
     onPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
       const drag = pointer.current;
-      if (!active || !drag || e.pointerId !== drag.id) return;
+      if (!drag || e.pointerId !== drag.id) return;
+      if (!active || blocked || inOverlay(e.target as Element)) {
+        resetPointer();
+        return;
+      }
+      drag.lastX = e.clientX;
+      drag.lastY = e.clientY;
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
       const previous = drag.state;
@@ -790,24 +849,31 @@ export function useReaderInputs(options: InputOptions) {
     // Capture before a child button can open its lightbox. A fresh pointerdown
     // clears suppression, so even rapid consecutive turns remain independent.
     onClickCapture(e: MouseEvent<HTMLDivElement>) {
-      if (e.detail === 0) return;
       const target = e.target as Element;
-      const image = imageTarget(target);
-      const control = target.closest(interactive);
-      if (control && control !== image) return;
+      if (inOverlay(target)) return cancelTap();
       const consume = () => {
         e.preventDefault();
         e.stopPropagation();
       };
+      if (readerLayerBlocked(ownerDialog, target)) {
+        cancelTap();
+        return consume();
+      }
+      if (e.detail === 0) return cancelTap();
+      const image = readerImageTarget(target);
+      const control = target.closest(interactive);
+      if (control && control !== image) return cancelTap();
       if (performance.now() < suppressClick.current) {
         suppressClick.current = 0;
         consume();
         return;
       }
-      if (!image) return;
+      // A compatibility click may target the stage rather than the captured image.
+      if (!image) return cancelTap();
       if (
         !active ||
         blocked ||
+        options.canTurn?.() === false ||
         e.altKey ||
         window.getSelection()?.isCollapsed === false ||
         dismissSelection()
@@ -816,16 +882,22 @@ export function useReaderInputs(options: InputOptions) {
         return;
       }
       consume();
-      tapImage(image, e.currentTarget, e.clientX, e.clientY);
+      const type = (e.nativeEvent as PointerEvent | undefined)?.pointerType || pointerType.current;
+      tapImage(imageTapAt(image, e, type), e.currentTarget);
     },
     onClick(e: MouseEvent<HTMLDivElement>) {
       const target = e.target as Element;
-      if (!active || e.altKey || target.closest(interactive)) return;
+      if (
+        !active ||
+        e.defaultPrevented ||
+        e.altKey ||
+        target.closest(interactive) ||
+        readerLayerBlocked(ownerDialog, target)
+      )
+        return;
       if (dismissSelection() || blocked || turnBlocked(target)) return;
       const type = (e.nativeEvent as PointerEvent | undefined)?.pointerType || pointerType.current;
-      const coarse = type
-        ? type === "touch" || type === "pen"
-        : !!window.matchMedia?.("(pointer: coarse)").matches;
+      const coarse = coarsePointer(type);
       if (e.detail !== 0 && options.onInlineHit?.(e.clientX, e.clientY, coarse)) {
         e.preventDefault();
         e.stopPropagation();

@@ -9,6 +9,7 @@ const messages = {
   revision_conflict: "书籍内容已更新，请重新下载",
   forbidden: "暂无阅读权限，请检查报名状态",
   not_found: "暂时无法获取该书，请刷新书目",
+  source_missing: "缺少共读源文件，暂时无法下载或重新解析，请联系发起人补充源文件",
 };
 
 function knownCode(value: unknown): keyof typeof messages | undefined {
@@ -26,6 +27,10 @@ function knownCode(value: unknown): keyof typeof messages | undefined {
       return "not_found";
     case "http_429":
       return "rate_limited";
+    case "missing_source":
+    case "no_source":
+    case "source_unavailable":
+      return "source_missing";
     case "internal_error":
       return "unavailable";
   }
@@ -35,7 +40,7 @@ function knownCode(value: unknown): keyof typeof messages | undefined {
 }
 
 // IPC can reject with a code or an error object. Never search arbitrary text for codes.
-function downloadCode(error: unknown) {
+export function downloadCode(error: unknown) {
   if (!error || typeof error !== "object") return knownCode(error);
   try {
     const { code, errorCode, status, message } = error as Record<string, unknown>;
@@ -65,11 +70,9 @@ const nonResumableCodes = new Set([
   "forbidden",
   "revision_conflict",
   "unauthorized",
-  "session_expired",
-  "session_revoked",
-  "http_401",
-  "http_403",
   "not_enrolled",
+  "not_found",
+  "source_missing",
 ]);
 
 export function isResumableDownloadError(error: unknown): boolean {

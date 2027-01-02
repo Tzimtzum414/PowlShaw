@@ -10,6 +10,14 @@ import {
 import { ingestion, prepareReadingStep, discardReadingUpload } from "./reading-ingest";
 import { cleanupReadingStage, readReadingSource } from "./reading-chunks";
 import { saveReadingBookMetaInTransaction } from "../reading/meta";
+import { epubSnapshotBuilder } from "../reading/chapter-snapshots/epub";
+import {
+  buildReadingChapterSnapshot,
+  retireReadingSnapshotsInTransaction,
+  saveReadingSnapshotsInTransaction,
+  type ReadingChapterSnapshot,
+  type SnapshotMedia,
+} from "../reading/chapter-snapshots";
 import { beginBookReset, finishBookReset } from "../reading/book-reset";
 import { readingPublicSql } from "../reading/permissions";
 import { mergePendingTagsInTransaction } from "../cache/pending-tags";
@@ -274,8 +282,9 @@ export async function processUploadJob(jobId: string, deps: ProcessDeps): Promis
 
 interface StoredChapterImage {
   url: string;
-  width?: number;
-  height?: number;
+  mediaRef: string;
+  width: number;
+  height: number;
 }
 
 const IMG_TAG = /<img\b[^>]*>/giu;
@@ -287,8 +296,14 @@ const SRC_ATTR = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/iu;
  * `width`/`height` attributes (EPUB content has no CSS constraint), which keeps
  * CLS at zero without touching the frozen `media_assets` contract.
  */
-function rewriteImageSources(html: string, images: Map<string, StoredChapterImage>): string {
+function rewriteImageSources(
+  html: string,
+  images: Map<string, StoredChapterImage>,
+  media: SnapshotMedia[],
+): string {
+  let order = 0;
   return html.replace(IMG_TAG, (tag) => {
+    const sourceOrder = order++;
     const src = SRC_ATTR.exec(tag);
     if (!src) return "";
     const raw = src[1] ?? src[2] ?? src[3] ?? "";
@@ -297,6 +312,12 @@ function rewriteImageSources(html: string, images: Map<string, StoredChapterImag
     if (!stored) return "";
     let next = tag.replace(src[0], `src="${stored.url}"`);
     if (stored.width && stored.height) {
+      media.push({
+        order: sourceOrder,
+        mediaRef: stored.mediaRef,
+        width: stored.width,
+        height: stored.height,
+      });
       next = next
         .replace(/\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu, "")
         .replace(/\s*\/?>$/u, "");
@@ -509,14 +530,38 @@ async function commitReadingBook(input: {
       const images = rendered.get(asset.chapterIndex) ?? new Map<string, StoredChapterImage>();
       const image = {
         url: `/api/private/media/books/${encodeURIComponent(bookId)}/${asset.fileName}`,
+        mediaRef: asset.fileName,
         width: asset.width,
         height: asset.height,
       };
       for (const src of sources[i]!.srcs) images.set(src, image);
       rendered.set(asset.chapterIndex, images);
     });
-    for (const chapter of chapters)
-      chapter.html = rewriteImageSources(chapter.html, rendered.get(chapter.index) ?? new Map());
+    // Bind the snapshot to the exact published HTML, after image conversion
+    // and before opening the write transaction. Never put notes in result_json.
+    const chapterMedia = new Map<number, SnapshotMedia[]>();
+    for (const chapter of chapters) {
+      const media: SnapshotMedia[] = [];
+      chapter.html = rewriteImageSources(
+        chapter.html,
+        rendered.get(chapter.index) ?? new Map(),
+        media,
+      );
+      chapterMedia.set(chapter.index, media);
+    }
+    const populate = epubSnapshotBuilder(chapters, chapterMedia);
+    const snapshots = new Map<number, ReadingChapterSnapshot | null>();
+    for (const chapter of chapters) {
+      snapshots.set(
+        chapter.index,
+        buildReadingChapterSnapshot(
+          chapter,
+          meta.sourceFormat,
+          chapterMedia.get(chapter.index)!,
+          populate,
+        ),
+      );
+    }
 
     const first = assets[0];
     const resultJson = JSON.stringify({
@@ -602,8 +647,13 @@ async function commitReadingBook(input: {
  RETURNING id,chapter_index`,
           args: [bookId, JSON.stringify(rows)],
         });
-        for (const row of saved.rows)
-          chapterIds.set(Number(row["chapter_index"]), String(row["id"]));
+        const updates = saved.rows.map((row) => {
+          const index = Number(row["chapter_index"]);
+          const id = String(row["id"]);
+          chapterIds.set(index, id);
+          return [id, snapshots.get(index) ?? null] as const;
+        });
+        await saveReadingSnapshotsInTransaction(tx, updates, timestamp);
       }
       await saveReadingBookMetaInTransaction(tx, bookId, job.uploaderUserId, meta);
 
@@ -624,6 +674,7 @@ async function commitReadingBook(input: {
       // Keep chapter notes and valid historical anchors at their original index.
       // In a never-opened book, a detached legacy excerpt without a usable span
       // still keeps its note row, but does not create an empty chapter entry.
+      if (hasChapters) await retireReadingSnapshotsInTransaction(tx, bookId, chapters.length);
       await tx.execute({
         sql: `DELETE FROM reading_chapters WHERE book_id = ? AND chapter_index > ?
                AND NOT EXISTS (SELECT 1 FROM margin_bubbles m

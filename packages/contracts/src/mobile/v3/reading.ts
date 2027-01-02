@@ -8,8 +8,11 @@ import {
   cursorPageRequestSchema as page,
   cursorPageResponseSchema as paged,
 } from "./pagination.ts";
+import { readingChapterSemanticsSchema } from "./reading-semantics.ts";
 import { liveReadingStatusSchema } from "./revocation.ts";
 import { edit, reaction, ref, revision, timestamp, visibility, write } from "./shared.ts";
+
+export * from "./reading-semantics.ts";
 
 const book = z.strictObject({ bookSlug: ref });
 const pageOfBook = page.extend(book.shape);
@@ -186,54 +189,68 @@ export const readingMatrixOutput = paged(
 );
 
 // POST /book is a read. Page the account shelf and manifests independently of the chapter body.
+// Only send semantics when requested. Older clients validate strict response objects.
+const download = book.extend({
+  contentRevision: revision,
+  semanticsVersion: readingChapterSemanticsSchema.shape.version.optional(),
+});
 export const readingBookInput = z.discriminatedUnion("kind", [
   page.extend({ kind: z.literal("shelf") }),
   pageOfBook.extend({ kind: z.literal("manifest") }),
-  book.extend({ kind: z.literal("chapter"), chapterIndex, contentRevision: revision }),
-  book.extend({
+  download.extend({ kind: z.literal("chapter"), chapterIndex }),
+  download.extend({
     kind: z.literal("bundle"),
-    contentRevision: revision,
     fromChapterIndex: chapterIndex.optional(),
     maxChapters: z.int().min(1).max(100).optional(),
     maxBytes: z.int().min(65536).max(2_097_152).optional(),
   }),
 ]);
+const downloadMetadata = {
+  ...formatFields,
+  bookRef: ref,
+  contentRevision: revision,
+  coverMediaRef: ref.nullish(),
+};
+export const readingDownloadChapterSchema = chapter
+  .omit({ bubbleCount: true })
+  .extend({
+    sanitizedHtml: z.string(),
+    mediaRefs: z.array(ref),
+    semantics: readingChapterSemanticsSchema.optional(),
+    semanticsStatus: z.enum(["ready", "pending_rebuild"]).optional(),
+  })
+  // Older downloads signal an unavailable snapshot by omitting semantics.
+  .refine(
+    ({ semanticsStatus, semantics }) =>
+      semanticsStatus === undefined || (semanticsStatus === "ready") === (semantics !== undefined),
+    { path: ["semanticsStatus"], message: "Snapshot status does not match chapter semantics" },
+  )
+  .refine(
+    ({ semantics, mediaRefs }) => {
+      if (!semantics?.imageOccurrences.length) return true;
+      const media = new Set(mediaRefs);
+      return semantics.imageOccurrences.every((image) => media.has(image.mediaRef));
+    },
+    { path: ["semantics", "imageOccurrences"], message: "Unknown chapter media reference" },
+  );
+export type ReadingDownloadChapterV3 = z.infer<typeof readingDownloadChapterSchema>;
+
 export const readingBookOutput = z.discriminatedUnion("kind", [
   paged(summary).extend({ kind: z.literal("shelf") }),
   paged(chapter).extend({
     kind: z.literal("manifest"),
-    ...formatFields,
-    bookRef: ref,
-    contentRevision: revision,
-    coverMediaRef: ref.nullish(),
+    ...downloadMetadata,
   }),
-  chapter.extend({
+  readingDownloadChapterSchema.safeExtend({
     kind: z.literal("chapter"),
-    ...formatFields,
-    bookRef: ref,
-    contentRevision: revision,
-    coverMediaRef: ref.nullish(),
-    sanitizedHtml: z.string(),
-    mediaRefs: z.array(ref),
+    ...downloadMetadata,
+    bubbleCount: chapter.shape.bubbleCount,
   }),
   z.strictObject({
     kind: z.literal("bundle"),
-    ...formatFields,
-    bookRef: ref,
-    contentRevision: revision,
-    coverMediaRef: ref.nullish(),
+    ...downloadMetadata,
     totalChapters: count,
-    chapters: z
-      .array(
-        z.strictObject({
-          chapterIndex,
-          title: z.string(),
-          wordCount: count.optional(),
-          sanitizedHtml: z.string(),
-          mediaRefs: z.array(ref),
-        }),
-      )
-      .max(100),
+    chapters: z.array(readingDownloadChapterSchema).max(100),
     nextChapterIndex: chapterIndex.nullable(),
   }),
 ]);

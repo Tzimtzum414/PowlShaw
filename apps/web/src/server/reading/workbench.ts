@@ -9,13 +9,23 @@ import type { MarginBubbleViewDto, ReadingWorkbenchDto } from "@powlshaw/contrac
 
 import type { LibsqlClient } from "../db/index.ts";
 import { listMarginBubbles } from "./bubble-queries.ts";
+import { loadChapterSemantics, type ChapterSemantics } from "./chapter-semantics.ts";
 import { findEnrollment, findReadingBookBySlug, loadChapterAccess } from "./permissions.ts";
 import { listReadingChapterShells, loadReadingToc } from "./queries.ts";
 
 export type WorkbenchDenial = "not_found" | "login_required" | "not_enrolled" | "invalid_input";
 
+type ReadingWorkbench = ReadingWorkbenchDto & {
+  readonly currentChapter: ReadingWorkbenchDto["currentChapter"] &
+    ChapterSemantics & {
+      readonly rebuildState?: NonNullable<ChapterSemantics["rebuildState"]> & {
+        readonly canRequest: boolean;
+      };
+    };
+};
+
 export type WorkbenchResult =
-  | { readonly ok: true; readonly workbench: ReadingWorkbenchDto }
+  | { readonly ok: true; readonly workbench: ReadingWorkbench }
   | { readonly ok: false; readonly reason: WorkbenchDenial };
 
 // Both loaders use the same permission queries. Share only this workbench's
@@ -104,7 +114,7 @@ export async function loadReadingWorkbench(
   const { access, chapter } = lookup;
   const { book, enrollment } = access;
 
-  const [tocChapters, bubbleResult] = await Promise.all([
+  const [tocChapters, bubbleResult, semantics] = await Promise.all([
     loadReadingToc(client, book, enrollment),
     access.canWriteBubbles
       ? listMarginBubbles(reader, actorId, {
@@ -112,8 +122,9 @@ export async function loadReadingWorkbench(
           chapterIndex: chapter.chapter_index,
         })
       : { ok: true as const, bubbles: [] },
+    loadChapterSemantics(client, actorId, chapter),
   ]);
-  if (!tocChapters.some((entry) => entry.chapterIndex === resolved)) {
+  if (!semantics || !tocChapters.some((entry) => entry.chapterIndex === resolved)) {
     return { ok: false, reason: "not_found" };
   }
   if (!bubbleResult.ok) {
@@ -123,6 +134,9 @@ export async function loadReadingWorkbench(
     };
   }
   const bubbles = bubbleResult.bubbles;
+  // A pending projection is still a readable chapter. Keep its HTML, original
+  // notes (when validated) and reader bubbles separate from the repair notice.
+  const { rebuildState, ...projection } = semantics;
 
   const navigation = historical ? shells : currentShells;
   const position = navigation.findIndex((shell) => shell.chapterIndex === resolved);
@@ -158,6 +172,13 @@ export async function loadReadingWorkbench(
       },
       tocChapters,
       currentChapter: {
+        ...projection,
+        ...(rebuildState && {
+          rebuildState: {
+            ...rebuildState,
+            canRequest: access.isEnrolled && rebuildState.status === "pending_rebuild",
+          },
+        }),
         chapterIndex: chapter.chapter_index,
         title: chapter.title,
         sanitizedHtml: chapter.sanitized_html,

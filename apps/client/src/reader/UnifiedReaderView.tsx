@@ -38,8 +38,16 @@ import {
   type InterfacePaper,
 } from "@/lib/v3-tokens";
 import { readingPoint } from "./reading-progress";
-import type { ReadingProgressSnapshot } from "@powlshaw/reader-core";
-import { validChapter, type ChapterRequest } from "./book-window";
+import { isGraphemeBoundary, type ReadingProgressSnapshot } from "@powlshaw/reader-core";
+import { validChapter, type BookWindow, type ChapterRequest } from "./book-window";
+import { useReaderOverlayLock } from "./ReaderOverlayHost";
+import {
+  resolveNoteOriginal,
+  type NoteNavigationResult,
+  type NoteReturnPoint,
+} from "./noteHistory";
+import type { EndnoteListProps } from "./EndnoteList";
+import { getNoteContent, printedLabel } from "./noteContent";
 import type {
   CustomReadingFont,
   FontBatchImportResult,
@@ -60,7 +68,7 @@ import type {
   TxtEncoding,
 } from "@/ports/types";
 import { hasReadableContent, ReaderCanvas, withDisplayParagraphs } from "./ReaderCanvas";
-import { InlineNoteBody, openInlineNoteGroup } from "./InlineNote";
+import { InlineNoteBody, openInlineNoteGroup, type InlineFootnote } from "./InlineNote";
 import {
   activateReaderPreview,
   bindPreviewDismissal,
@@ -227,6 +235,8 @@ export interface UnifiedReaderViewProps {
   readonly onSelectionMenuSuppressed?: import("@/ports/client-port").ClientPort["setSelectionMenuSuppressed"];
   readonly initialParagraphIndex?: number;
   readonly onLoadChapter?: (request: ChapterRequest) => Promise<ReaderChapter | undefined>;
+  readonly onLoadAnnotationBody?: BookWindow["loadAnnotationBody"];
+  readonly onReparse?: () => Promise<void>;
   readonly onChapterChange?: (chapterIndex: number) => void;
   readonly onSavePng?: (
     filename: string,
@@ -409,6 +419,7 @@ type Overlay =
       src: string;
       alt: string;
       initialScale?: number;
+      trigger?: HTMLElement | null;
       gesture?: import("./ReaderNavigation").ImagePinch;
     }
   | { excerpt: ReaderExcerptTarget; useSavedQuote?: boolean };
@@ -494,7 +505,6 @@ type ReferencePreview = {
   definition: ReaderAnnotationBody | undefined;
   indexEntries: readonly IndexEntry[];
   trigger: HTMLElement | null;
-  focus: HTMLElement | null;
 };
 
 function previewDefinition(chapter: ReaderChapter, id: string | undefined) {
@@ -541,10 +551,10 @@ function previewChoices({ chapter, reference, indexEntries, definition }: Refere
         const name = candidate.label || candidate.printedPageLabel;
         choices.push({
           label: typeof name === "string" ? name : printed,
-          target: candidate.target,
-          definition: undefined,
-          ...(typeof candidate.excerpt === "string" && { excerpt: candidate.excerpt }),
-          concealed: concealed || ("hasHeimu" in candidate && !!candidate.hasHeimu),
+          target: candidate.previewKind === "unavailable" ? undefined : candidate.target,
+          definition: { ...candidate, body: candidate.body ?? "" },
+          ...(!candidate.body && candidate.excerpt && { excerpt: candidate.excerpt }),
+          concealed: concealed || !!candidate.hasHeimu || !!candidate.body?.includes("[黑幕]"),
         });
       }
     }
@@ -557,7 +567,7 @@ function previewChoices({ chapter, reference, indexEntries, definition }: Refere
         target: unavailable
           ? undefined
           : (page?.target ?? (single ? reference.target : undefined) ?? body?.target),
-        definition: unavailable ? undefined : body,
+        definition: body,
         ...(!unavailable && excerpt && { excerpt }),
         concealed,
       });
@@ -566,46 +576,115 @@ function previewChoices({ chapter, reference, indexEntries, definition }: Refere
   return choices;
 }
 
-// Never hydrate a chapter here. BookWindow.load can promote a prefetch or evict
-// the displayed chapter. Use only the resident snapshot and literal EPUB data.
-function previewContent(
-  { target, definition, excerpt }: PreviewChoice,
-  chapters: readonly ReaderChapter[],
-) {
-  const fallback = "暂无可用的预览内容";
-  let body = excerpt || definition?.body;
-  if (target && target.type !== "auxiliary") {
-    const chapter = previewChapter(chapters, target);
-    if (chapter) {
-      const paragraphs = chapter.paragraphs;
-      switch (target.type) {
-        case "chapter": {
-          const first = paragraphs.find((p) => !p.hasHeimu && p.text.trim());
-          body ||= [chapter.title, first?.text.slice(0, 800)].filter(Boolean).join("\n\n");
-          break;
-        }
-        case "text": {
-          const line = paragraphs.find((p) => p.index === target.paragraphIndex);
-          if (line) {
-            const start = Math.max(0, target.startUtf16 - 160);
-            body ||= line.text.slice(start, start + 800) || target.exact || chapter.title;
-          }
-          break;
-        }
-        case "image":
-          // InlineNoteBody resolves the mounted occurrence only after reveal.
-          break;
-      }
-    }
-  }
-  return body || (target?.type === "image" ? "" : fallback);
+type TextTarget = Extract<ReaderInternalTarget, { type: "text" }>;
+type OriginalJump = {
+  target: Parameters<EndnoteListProps["onJump"]>[0];
+  refId?: string | undefined;
+  from?: NoteReturnPoint;
+  settle?: (result: NoteNavigationResult) => void;
+};
+type ReturnPosition = ReaderPosition & { focusRef?: string; endnote?: NoteReturnPoint };
+
+function needsOriginalText(definition?: ReaderAnnotationBody) {
+  if (!definition) return true;
+  const content = getNoteContent(definition);
+  return content.missing || content.truncated || content.completeness === "partial";
 }
 
-function inlinePreview(
-  chapter: ReaderChapter,
-  element: HTMLElement,
-  focus: HTMLElement | null,
-): ReferencePreview | undefined {
+// An EPUB anchor is only evidence for its own range. Never search a nearby
+// paragraph or silently degrade a broken backlink to the start of a chapter.
+function originalText(chapter: ReaderChapter, target: TextTarget) {
+  if (
+    chapter.deferred ||
+    chapter.windowInvalidated?.aborted ||
+    chapter.key !== target.chapterKey ||
+    chapter.index !== target.chapterIndex
+  )
+    return;
+  const matches = chapter.paragraphs.filter((item) => item.index === target.paragraphIndex);
+  const line = matches[0];
+  if (!line || matches.length !== 1) return;
+  const { startUtf16: start, exact } = target;
+  const end = target.endUtf16 ?? (exact ? start + exact.length : line.text.length);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    end <= start ||
+    end > line.text.length ||
+    !isGraphemeBoundary(line.text, start) ||
+    !isGraphemeBoundary(line.text, end)
+  )
+    return;
+  const text = line.text.slice(start, end);
+  if (exact !== undefined && text !== exact) return;
+  return { text, hidden: line.hasHeimu || line.text.includes("[黑幕]") };
+}
+
+function usePreviewChapter(
+  source: ReaderChapter,
+  choice: PreviewChoice,
+  chapters: readonly ReaderChapter[],
+  load: UnifiedReaderViewProps["onLoadChapter"],
+) {
+  const { target, definition, excerpt } = choice;
+  const resident = target && previewChapter(chapters, target);
+  const requested =
+    target &&
+    (target.type === "image" ||
+      (target.type === "text" && !excerpt && needsOriginalText(definition))) &&
+    !resident &&
+    load &&
+    chapters.some(
+      (ch) => ch.deferred && ch.key === target.chapterKey && ch.index === target.chapterIndex,
+    )
+      ? target
+      : undefined;
+  const [result, setResult] = useState<{
+    target: ReaderInternalTarget;
+    chapter: ReaderChapter | undefined;
+  }>();
+  const [attempt, retry] = useState(0);
+  // The shell recreates onLoadChapter on every render. An unrelated progress
+  // update must not restart the read or discard the user's selected candidate.
+  const read = useEffectEvent((request: ChapterRequest) => load?.(request));
+  useLayoutEffect(() => {
+    if (!requested || source.windowInvalidated?.aborted) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const finish = (chapter?: ReaderChapter) => {
+      if (signal.aborted || source.windowInvalidated?.aborted) return;
+      const live = chapter && previewChapter([chapter], requested);
+      setResult({ target: requested, chapter: live && withDisplayParagraphs(live) });
+    };
+    const timer = window.setTimeout(() => {
+      finish();
+      controller.abort();
+    }, 30000);
+    void Promise.resolve()
+      .then(() =>
+        signal.aborted ? undefined : read({ from: source.index, preview: requested, signal }),
+      )
+      .then(finish, () => finish())
+      .finally(() => window.clearTimeout(timer));
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [source, requested, attempt]);
+  const completed = requested && result?.target === requested ? result : undefined;
+  return {
+    chapter: resident ?? completed?.chapter,
+    loading: !!requested && !completed,
+    failed: !!completed && !completed.chapter,
+    retry: () => {
+      setResult(undefined);
+      retry((value) => value + 1);
+    },
+  };
+}
+
+function inlinePreview(chapter: ReaderChapter, element: HTMLElement): ReferencePreview | undefined {
   const control = element.closest<HTMLElement>("[data-inline-ref-id]");
   const row = element.closest<HTMLElement>(
     '[data-index-entry-id], [data-index-entry], [data-index-row], [data-role="index"], ' +
@@ -637,6 +716,11 @@ function inlinePreview(
     return ref.kind === "index_reference" || ref.kind === "page_reference";
   });
   const target = reference?.target ?? definition?.target;
+  // Let the shared dialog own text notes, including printed index labels.
+  // Its definition read and reparse action must not be intercepted by a chapter preview.
+  if (target?.type !== "image" && control?.matches(".inline-note-anchor, .inline-note-trigger"))
+    return;
+  const backlink = reference?.channel === "navigation" && reference.kind === "backlink";
   const entries =
     reference && target?.type === "image" && !pages.includes(reference)
       ? []
@@ -667,6 +751,7 @@ function inlinePreview(
   if (reference) {
     if (
       target?.type !== "image" &&
+      !backlink &&
       !pages.includes(reference) &&
       !(indexRow && reference.channel === "navigation")
     )
@@ -679,7 +764,7 @@ function inlinePreview(
     const printed: ReaderIndexPageRef[] = pages.map((ref) => {
       const annotation = ref.channel === "annotation" ? ref : undefined;
       return {
-        printedPageLabel: String(annotation?.printedPageLabel ?? ref.anchor.label ?? "").trim(),
+        printedPageLabel: String(annotation?.printedPageLabel ?? printedLabel(ref.anchor)).trim(),
         ...(annotation?.definitionId && { definitionId: annotation.definitionId }),
         ...(annotation?.candidates && { candidates: annotation.candidates }),
         ...(annotation?.hasHeimu && { hasHeimu: true }),
@@ -688,7 +773,7 @@ function inlinePreview(
     });
     entries.push({
       id: paragraph?.id ?? "index",
-      term: row?.dataset.indexTerm || reference?.anchor.label || "索引",
+      term: row?.dataset.indexTerm || printedLabel(reference?.anchor) || "索引",
       pages: printed,
     });
   }
@@ -706,7 +791,6 @@ function inlinePreview(
     definition,
     indexEntries: entries,
     trigger: control ?? page ?? row ?? line ?? null,
-    focus,
   };
 }
 
@@ -733,17 +817,34 @@ function chapterForCanvas(chapter: ReaderChapter): ReaderChapter {
 function ReferencePopover({
   preview,
   scope,
+  load,
+  onViewOriginal,
   close,
 }: {
   preview: ReferencePreview;
   scope: ReaderPreviewScope;
+  load: UnifiedReaderViewProps["onLoadChapter"];
+  onViewOriginal: (target: TextTarget) => void;
   close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [selected, setSelected] = useState(0);
-  const { chapters } = scope;
   const [revealed, setRevealed] = useState<number | null>(null);
-  const choices = previewChoices(preview).map((item) => ({
+  const entries = useMemo(() => previewChoices(preview), [preview]);
+  const choice = entries[selected] ?? entries[0]!;
+  const { target, definition } = choice;
+  const { chapter, loading, failed, retry } = usePreviewChapter(
+    preview.chapter,
+    choice,
+    scope.chapters,
+    load,
+  );
+  const chapters =
+    chapter && !scope.chapters.includes(chapter)
+      ? scope.chapters.map((item) => (item.index === chapter.index ? chapter : item))
+      : scope.chapters;
+  const original = chapter && target?.type === "text" ? originalText(chapter, target) : undefined;
+  const choices = entries.map((item) => ({
     ...item,
     concealed:
       item.concealed ||
@@ -751,86 +852,56 @@ function ReferencePopover({
       !!item.excerpt?.includes("[黑幕]") ||
       previewTargetHidden(chapters, item.target),
   }));
-  const choice = choices[selected] ?? choices[0]!;
-  const { trigger, focus } = preview;
-  const covered = choice.concealed && revealed !== selected;
-  const body = covered ? "" : previewContent(choice, chapters);
+  const covered = (choices[selected]?.concealed || original?.hidden) && revealed !== selected;
+  const useOriginal =
+    !!original &&
+    !choice.excerpt &&
+    needsOriginalText(definition) &&
+    (!definition ||
+      original.text.length >= getNoteContent(definition, undefined, true).text.length);
+  const body = useOriginal ? original.text : choice.excerpt || definition?.body || "";
   const label = preview.indexEntries[0]?.term || preview.reference.anchor?.label;
   const title =
+    !loading &&
+    !original?.hidden &&
     !choices.some((item) => item.concealed) &&
     typeof label === "string" &&
     label &&
     !label.includes("[黑幕]")
       ? label
       : "引用预览";
-  const targetChapter = choice.target && previewChapter(chapters, choice.target);
-  const [originalTarget] = useState(
-    () =>
-      new Map(
-        chapters
-          .filter((item) => !item.deferred)
-          .map((item) => [
-            item.index,
-            {
-              key: item.key,
-              signal: item.windowInvalidated,
-              windowId: item.windowId,
-            },
-          ]),
-      ),
-  );
-  const initial =
-    choice.target && choice.target.type !== "auxiliary"
-      ? originalTarget.get(choice.target.chapterIndex)
-      : undefined;
-  const changedWindow =
-    initial?.signal !== targetChapter?.windowInvalidated ||
-    initial?.windowId !== targetChapter?.windowId ||
-    (targetChapter && initial?.key !== targetChapter.key);
+  const binding = useRef<{ selected: number; chapter: ReaderChapter } | null>(null);
   useLayoutEffect(() => {
-    if (changedWindow) {
+    const prior = binding.current;
+    if (prior?.selected === selected && prior.chapter !== chapter) {
       close();
       return;
     }
-    const signal = targetChapter?.windowInvalidated;
+    binding.current = chapter ? { selected, chapter } : null;
+    const signal = chapter?.windowInvalidated;
     if (signal?.aborted) close();
     signal?.addEventListener("abort", close);
     return () => signal?.removeEventListener("abort", close);
-  }, [targetChapter, selected, changedWindow, close]);
+  }, [chapter, selected, close]);
   useLayoutEffect(() => {
     const node = dialog.current!;
-    const place = () => {
-      const rect = trigger?.getBoundingClientRect();
-      const x = rect?.left ?? (window.innerWidth - node.offsetWidth) / 2;
-      const y = rect ? rect.bottom + 8 : (window.innerHeight - node.offsetHeight) / 2;
-      const above = rect && y + node.offsetHeight > window.innerHeight - 12;
-      node.style.left = Math.max(12, Math.min(x, window.innerWidth - node.offsetWidth - 12)) + "px";
-      node.style.top = Math.max(12, above ? rect.top - node.offsetHeight - 8 : y) + "px";
-    };
     if (typeof node.showModal === "function") node.showModal();
     else node.setAttribute("open", "");
-    place();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
-    observer?.observe(node);
-    window.addEventListener("resize", place);
+    node.querySelector("button")?.focus({ preventScroll: true });
     return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", place);
       if (node.open) {
         if (typeof node.close === "function") node.close();
         else node.removeAttribute("open");
       }
-      const restore = focus && focus !== document.body && focus.isConnected ? focus : trigger;
-      if (trigger?.isConnected) restore?.focus({ preventScroll: true });
     };
-  }, [focus, trigger]);
+  }, []);
   return (
     <dialog
       ref={dialog}
       className="inline-note-popover"
       aria-label={title}
+      aria-modal="true"
       data-reader-interactive="true"
-      style={{ width: "min(400px, 100vw - 24px)", maxHeight: "min(480px, 72dvh)" }}
       onPointerDown={(event) => event.stopPropagation()}
       onPointerUp={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
@@ -855,7 +926,7 @@ function ReferencePopover({
       }}
     >
       <header className="inline-note-head">
-        <strong className="ps-display-title">{title}</strong>
+        <strong>{title}</strong>
         <button
           type="button"
           className="reader-action min-h-[44px] min-w-[44px]"
@@ -885,7 +956,11 @@ function ReferencePopover({
           </div>
         )}
         <div aria-live="polite">
-          {changedWindow ? null : covered ? (
+          {loading ? (
+            <p role="status" className="select-none">
+              正在读取原注…
+            </p>
+          ) : covered ? (
             <button
               type="button"
               className="reader-action min-h-[44px] min-w-[44px]"
@@ -894,18 +969,46 @@ function ReferencePopover({
               此处含手动黑幕内容，点按揭开
             </button>
           ) : (
-            <InlineNoteBody
-              key={selected}
-              scope={scope}
-              revealed={revealed === selected}
-              note={{
-                ...choice.definition,
-                ...(choice.target && { target: choice.target }),
-                id: "preview",
-                label: title,
-                body,
-              }}
-            />
+            <>
+              {failed && (
+                <div role="status" className="select-none">
+                  未能读取原注
+                  <button type="button" className="reader-action" onClick={retry}>
+                    重试
+                  </button>
+                </div>
+              )}
+              {(!failed || body) && (
+                <InlineNoteBody
+                  key={selected}
+                  scope={{ ...scope, chapters }}
+                  revealed={revealed === selected}
+                  note={{
+                    ...(!useOriginal && definition?.runs && { runs: definition.runs }),
+                    ...(!useOriginal &&
+                      definition?.paragraphs && { paragraphs: definition.paragraphs }),
+                    ...(!useOriginal &&
+                      definition?.previewKind && { previewKind: definition.previewKind }),
+                    ...(definition?.source && { source: definition.source }),
+                    ...(definition?.kind && { kind: definition.kind }),
+                    ...(target && { target }),
+                    ...(chapter && choices.length > 1 && { chapterTitle: chapter.title }),
+                    id: "preview",
+                    label: title,
+                    body,
+                  }}
+                />
+              )}
+              {target?.type === "text" && original && !original.hidden && (
+                <button
+                  type="button"
+                  className="reader-action min-h-[44px] min-w-[44px]"
+                  onClick={() => onViewOriginal(target)}
+                >
+                  查看原文
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -1168,7 +1271,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const retryCurrentChapter = useCallback(() => {
     setRetryChapter((value) => value + 1);
   }, []);
-  const [history, setHistory] = useState<readonly ReaderPosition[]>([]);
+  const [history, setHistory] = useState<readonly ReturnPosition[]>([]);
+  const restoreEntry = useRef<{ command: number; point: ReturnPosition } | null>(null);
+  const [endnoteReturn, setEndnoteReturn] = useState<NoteReturnPoint | null>(null);
+  const pendingOriginal = useRef<((result: NoteNavigationResult) => void) | null>(null);
   const [returnHint, setReturnHint] = useState<ReturnHint | null>(null);
   const clearHistory = () => {
     setHistory([]);
@@ -1307,9 +1413,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   const pinned = !!side && pinRequested && canPin;
   const [readingFocus, setReadingFocus] = useLocalChoice("ps_v3_reading_focus", focusModes, "off");
   const [restMinutes, setRestMinutes] = useState<ReadingRestMinutes>(0);
-  const [inlineOpen, setInlineOpen] = useState(false);
+  const [inlineNote, setInlineNote] = useState<InlineFootnote | null>(null);
+  const inlineOpen = !!inlineNote;
   const [preview, setPreview] = useState<ReferencePreview | null>(null);
   const footnoteOpen = inlineOpen || !!preview;
+  const image = panel && typeof panel === "object" && "src" in panel ? panel : null;
+  const inspecting = footnoteOpen || !!image;
+  useReaderOverlayLock(stage, inspecting, preview?.trigger ?? image?.trigger ?? null);
   const [typePage, setTypePage] = useState<TypographyPage>("main");
   const [selection, setSelection] = useState<PendingSelectionState | null>(null);
   const nextEditorId = useRef(0);
@@ -1451,16 +1561,17 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   }, []);
   useReaderIdle(surface, hud, blocked || !!side || typePinned, hideHud);
   const canvasChapter = useMemo(() => chapterForCanvas(chapter), [chapter]);
-  const openFootnote = useCallback(() => {
-    setInlineOpen(true);
-  }, []);
+  const openFootnote = setInlineNote;
   const closeFootnote = () => {
     if (preview) setPreview(null);
     if (inlineOpen) {
-      stage.current
-        ?.querySelector<HTMLButtonElement>('.inline-note-trigger[aria-expanded="true"]')
-        ?.click();
-      setInlineOpen(false);
+      // A synthetic click on a now-inert trigger would re-enter hit testing.
+      surface.current
+        ?.querySelector<HTMLDialogElement>(
+          "dialog.annotation-modal[open], dialog.inline-note-popover[open]",
+        )
+        ?.close();
+      setInlineNote(null);
     }
   };
   useLayoutEffect(() => {
@@ -1468,12 +1579,12 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     const root = stage.current;
     const trigger = root?.querySelector('.inline-note-trigger[aria-expanded="true"]');
     if (!root || !trigger) {
-      setInlineOpen(false);
+      setInlineNote(null);
       return;
     }
     const observer = new MutationObserver(() => {
       if (!trigger.isConnected || trigger.getAttribute("aria-expanded") !== "true")
-        setInlineOpen(false);
+        setInlineNote(null);
     });
     observer.observe(trigger, { attributes: true, attributeFilter: ["aria-expanded"] });
     observer.observe(root, { childList: true, subtree: true });
@@ -1489,17 +1600,48 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     }
     return bindPreviewDismissal(document, signal, dismiss);
   }, [preview, chapter]);
-  const openPreviewAt = (element: HTMLElement) => {
+  const openPreviewAt = (element: HTMLElement, direct = false) => {
     if (comic || chapter.windowInvalidated?.aborted || window.getSelection()?.isCollapsed === false)
       return false;
-    const focus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : stage.current;
-    const next = inlinePreview(chapter, element, focus);
+    const next = inlinePreview(chapter, element);
     if (!next) return false;
+    const { reference } = next;
+    if (reference.channel === "navigation" && reference.kind === "backlink") {
+      // A hit-test near two controls is never permission to follow either.
+      if (!direct) return true;
+      if (!reference.hasHeimu && reference.target?.type === "text")
+        viewOriginal(reference.target, reference.id);
+      else reader.onNotify("找不到原文位置");
+      return true;
+    }
     setPreview(next);
     return true;
   };
   const openInternalLink = useRef<(location: ReaderLocation) => void>(() => {});
+  const originalLink = useRef<(target: TextTarget, refId?: string) => void>(() => {});
+  const jumpFootnote = useCallback(
+    (chapterIndex: number, paragraphIndex: number, startUtf16 = 0) => {
+      // The canvas callback carries only offsets. Recover the full, unique
+      // target from this dialog so a stale key or changed quote still fails.
+      const matches = [
+        inlineNote?.target,
+        ...(inlineNote?.candidates ?? []).map((item) => item.target),
+      ].filter(
+        (target): target is TextTarget =>
+          target?.type === "text" &&
+          target.chapterIndex === chapterIndex &&
+          target.paragraphIndex === paragraphIndex &&
+          target.startUtf16 === startUtf16,
+      );
+      const target = matches[0];
+      if (!target || matches.length !== 1 || chapter.windowInvalidated?.aborted) {
+        reader.onNotify("找不到原文位置");
+        return;
+      }
+      originalLink.current(target, inlineNote?.id);
+    },
+    [chapter, inlineNote, reader.onNotify],
+  );
   const navigateInternal = useCallback(
     (target: ReaderInternalTarget, kind: ReaderNavigationKind) => {
       if (chapter.windowInvalidated?.aborted || !stage.current?.isConnected) return;
@@ -1517,6 +1659,10 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             indexEntries = matchingIndexEntries(chapter, paragraph, null);
           break;
         }
+      }
+      if (reference.id && !reference.hasHeimu && kind === "backlink" && target.type === "text") {
+        originalLink.current(target, reference.id);
+        return;
       }
       const location =
         reference.id && !indexEntries.length
@@ -1536,7 +1682,6 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         definition: previewDefinition(chapter, reference.definitionId ?? reference.id),
         indexEntries,
         trigger,
-        focus: document.activeElement instanceof HTMLElement ? document.activeElement : trigger,
       });
     },
     [canvasChapter, chapter, displayedChapters],
@@ -1574,9 +1719,15 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     [queue, releaseCrossing],
   );
   const advance = useCallback(() => {
+    pendingOriginal.current?.("cancelled");
     if (crossing.current) cancelCrossing(crossing.current.ticket);
     return ++navigation.current;
   }, [cancelCrossing]);
+  // A jump awaiting a chapter can outlive a click, even after the modal
+  // closes. Invalidate its ticket as soon as an overlay takes ownership.
+  useLayoutEffect(() => {
+    if (inspecting) advance();
+  }, [inspecting, advance]);
   const liveChapters = useRef(chapters);
   const mayLeave = useRef(false);
   useLayoutEffect(() => {
@@ -1595,6 +1746,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   });
   useLayoutEffect(() => {
     const cancel = () => {
+      pendingOriginal.current?.("cancelled");
       if (crossing.current) cancelCrossing(crossing.current.ticket);
     };
     window.addEventListener("pagehide", cancel);
@@ -1605,6 +1757,23 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   }, [cancelCrossing]);
   // Placement unlocks the turn queue even when a banner obscures the cue.
   const acknowledge = useCallback(() => {
+    const restore = restoreEntry.current;
+    if (restore?.command === command && !blocked) {
+      restoreEntry.current = null;
+      const { endnote, focusRef } = restore.point;
+      if (endnote) setEndnoteReturn(endnote);
+      else if (focusRef) {
+        const controls = stage.current?.querySelectorAll<HTMLElement>(
+          "button[data-inline-ref-id], [data-note-id]",
+        );
+        const button =
+          controls &&
+          Array.from(controls).find(
+            (node) => (node.dataset.inlineRefId ?? node.dataset.noteId) === focusRef,
+          );
+        (button ?? stage.current)?.focus({ preventScroll: true });
+      }
+    }
     const active = crossing.current;
     if (
       !active ||
@@ -1956,6 +2125,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       loadingChapter.current !== null ||
       document.hidden ||
       comic ||
+      inspecting ||
       modalPanel ||
       !reader.onLoadChapter
     )
@@ -1970,17 +2140,35 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     }
   }
   function navigate(
-    input: ReaderPosition,
-    mode: "jump" | "turn" | "back" | "strip",
+    input: ReturnPosition,
+    mode: "jump" | "turn" | "back" | "strip" | OriginalJump,
     location?: ReaderLocation,
     countTurn = false,
     fromQueue = false,
   ): NavigationResult {
     const refused = { accepted: false } as const;
-    if (closed.current || deciding.current || !surface.current?.isConnected) return refused;
+    const original = typeof mode === "object" ? mode : undefined;
+    if (
+      (inspecting && !original) ||
+      closed.current ||
+      deciding.current ||
+      !surface.current?.isConnected
+    )
+      return refused;
     const keyed = input.chapterKey ? chapters.findIndex((ch) => ch.key === input.chapterKey) : -1;
     let next = keyed < 0 ? chapters.findIndex((ch) => ch.index === input.chapterIndex) : keyed;
     const first = chapters[next];
+    if (
+      original &&
+      (!first ||
+        !input.chapterKey ||
+        first.key !== input.chapterKey ||
+        first.index !== input.chapterIndex ||
+        chapter.windowInvalidated?.aborted)
+    ) {
+      reader.onNotify("找不到原文位置");
+      return refused;
+    }
     if (!first) {
       reader.onNotify("找不到对应章节", "error");
       return refused;
@@ -1991,6 +2179,17 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       return refused;
     }
     const ticket = advance();
+    if (original) {
+      const timer = window.setTimeout(() => {
+        if (navigation.current === ticket) pendingOriginal.current?.("timeout");
+      }, 30000);
+      pendingOriginal.current = (result) => {
+        window.clearTimeout(timer);
+        pendingOriginal.current = null;
+        if (result !== "applied") navigation.current++;
+        original.settle?.(result);
+      };
+    }
     const waiting = fromQueue && !comic;
     if (!fromQueue) queue.reset();
     if (waiting) crossing.current = { ticket, key: destination.key };
@@ -2005,10 +2204,14 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       !closed.current &&
       !!surface.current?.isConnected &&
       navigation.current === ticket &&
+      (!original || !chapter.windowInvalidated?.aborted) &&
       (!waiting || crossing.current?.ticket === ticket) &&
       liveChapters.current[next]?.key === destination.key &&
       liveChapters.current[next]?.index === destination.index;
-    const cancel = () => cancelCrossing(ticket);
+    const cancel = () => {
+      if (original && navigation.current === ticket) pendingOriginal.current?.("unavailable");
+      cancelCrossing(ticket);
+    };
     const currentBody = (ready: ReaderChapter) =>
       valid() &&
       !ready.deferred &&
@@ -2021,15 +2224,25 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     const display = (ready: ReaderChapter) => {
       const current = () => currentBody(ready);
       const resolved = location ? resolveLocation(location, [ready]) : undefined;
-      if (resolved?.kind === "detached") {
+      const sourcePosition = original && resolveNoteOriginal(original.target, ready);
+      if (
+        resolved?.kind === "detached" ||
+        (original && !sourcePosition) ||
+        (mode === "back" &&
+          input.endnote &&
+          (input.endnote.chapterKey !== ready.key ||
+            input.endnote.chapterIndex !== ready.index ||
+            input.endnote.semanticGeneration !== ready.semanticGeneration))
+      ) {
         reader.onNotify("找不到原文位置");
         return false;
       }
-      const target = resolved?.position ?? {
-        ...input,
-        chapterIndex: ready.index,
-        chapterKey: ready.key,
-      };
+      const target = sourcePosition ??
+        resolved?.position ?? {
+          ...input,
+          chapterIndex: ready.index,
+          chapterKey: ready.key,
+        };
       const active = crossing.current;
       if (active?.ticket === ticket) {
         active.key = ready.key;
@@ -2041,13 +2254,30 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         active.detach = () => signal.removeEventListener("abort", cancel);
       }
       const proceed = () => {
+        if (original) pendingOriginal.current?.("applied");
+        setEndnoteReturn(null);
         if (resolved?.kind === "chapter" && resolved.notice) reader.onNotify(resolved.notice);
-        if (mode === "jump") {
-          const point = {
-            chapterIndex: chapter.index,
-            chapterKey: chapter.key,
-            ...viewport.current?.snapshot(),
-          };
+        restoreEntry.current =
+          mode === "back" && (input.focusRef || input.endnote)
+            ? { command: ticket, point: input }
+            : null;
+        if (mode === "jump" || original) {
+          const point: ReturnPosition = original?.from
+            ? {
+                chapterIndex: original.from.chapterIndex,
+                chapterKey: original.from.chapterKey,
+                ...(original.from.page !== undefined && { page: original.from.page }),
+                ...(original.from.scrollOffset !== undefined && {
+                  scrollOffset: original.from.scrollOffset,
+                }),
+                endnote: original.from,
+              }
+            : {
+                chapterIndex: chapter.index,
+                chapterKey: chapter.key,
+                ...viewport.current?.snapshot(),
+                ...(original?.refId && { focusRef: original.refId }),
+              };
           setHistory((stack) => [...stack, point]);
           setReturnHint({ chapter: ready.index, turns: 0 });
         }
@@ -2130,8 +2360,27 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     return { accepted: true, ticket };
   }
   const jump = (location: ReaderLocation) => navigate(location, "jump", location);
+  const jumpEndnote: EndnoteListProps["onJump"] = (target, from) =>
+    new Promise((settle) => {
+      if (
+        blocked ||
+        from.chapterKey !== chapter.key ||
+        from.chapterIndex !== chapter.index ||
+        from.semanticGeneration !== chapter.semanticGeneration
+      ) {
+        settle("cancelled");
+        return;
+      }
+      const result = navigate(target, { target, from, settle });
+      if (!result.accepted) settle("unavailable");
+    });
+  function viewOriginal(target: TextTarget, refId = preview?.reference.id) {
+    if (image || chapter.windowInvalidated?.aborted) return;
+    navigate(target, { target, refId });
+  }
   useLayoutEffect(() => {
     openInternalLink.current = jump;
+    originalLink.current = viewOriginal;
   });
   const returnActions = {
     backTitle:
@@ -2148,8 +2397,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
     if (!request || lastJump.current === request.nonce || note || pending || panel === "memo")
       return;
     lastJump.current = request.nonce;
-    acceptJump(request);
-  }, [reader.jumpRequest, note, panel, pending]);
+    if (!inspecting) acceptJump(request);
+  }, [reader.jumpRequest, note, panel, pending, inspecting]);
   const before = comic ? layout.prev : ordinal - 1;
   const after = comic ? layout.next : ordinal + 1;
   function step(delta: -1 | 1, manual: boolean, fromQueue = false) {
@@ -2196,6 +2445,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
   }
   function turn(delta: -1 | 1) {
     if (blocked || deciding.current || (!crossing.current && !canTurn())) return false;
+    pendingOriginal.current?.("cancelled");
     viewport.current?.dismissCue?.();
     return queue.push(delta);
   }
@@ -2292,13 +2542,18 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       reader.onNotify("书签更新失败", "error");
     }
   }
-  const image = panel && typeof panel === "object" && "src" in panel ? panel : null;
+  const imageTrigger = useRef<HTMLElement | null>(null);
   const inputs = useReaderInputs({
-    active: !sharing && !pending,
+    active: !sharing && !pending && !inspecting,
     ownerKey: command,
     canTurn,
     zoomImage: (src, alt, gesture) =>
-      open({ src, alt, ...(gesture ? { gesture } : { initialScale: 2 }) }),
+      open({
+        src,
+        alt,
+        trigger: imageTrigger.current,
+        ...(gesture ? { gesture } : { initialScale: 2 }),
+      }),
     rtl: comic ? direction === "rtl" : prefs.writingDirection === "vertical-rl",
     blocked,
     swipe: comic
@@ -2359,6 +2614,7 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       <div
         {...inputs}
         className="reader-stage"
+        data-reader-command={command}
         data-jump-target={
           (!position.resumed &&
             position.paragraphIndex !== undefined &&
@@ -2369,6 +2625,13 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         tabIndex={-1}
         role="region"
         aria-label={book.title}
+        onPointerDownCapture={(event) => {
+          if (event.isPrimary && !inspecting)
+            imageTrigger.current = (event.target as Element).closest<HTMLElement>(
+              "[data-reader-image]",
+            );
+          inputs.onPointerDownCapture(event);
+        }}
         onMouseDownCapture={(event) => {
           // Keep pointer activation from focusing (and scrolling to) an inline
           // button before the dialog records the reader's previous focus.
@@ -2377,17 +2640,15 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
         }}
         onClickCapture={(event) => {
           const element = event.target as HTMLElement;
-          if (element.closest(".inline-note-popover")) return;
-          if (!footnoteOpen) {
-            inputs.onClickCapture(event);
-            if (!event.defaultPrevented) activateReaderPreview(event, () => openPreviewAt(element));
+          if (element.closest(".inline-note-popover, .annotation-modal")) return;
+          if (inspecting) {
+            event.preventDefault();
+            event.stopPropagation();
             return;
           }
-          if (element.closest(".inline-note-host")?.querySelector('[aria-expanded="true"]'))
-            return inputs.onClickCapture(event);
-          event.preventDefault();
-          event.stopPropagation();
-          closeFootnote();
+          inputs.onClickCapture(event);
+          if (!event.defaultPrevented)
+            activateReaderPreview(event, () => openPreviewAt(element, true));
         }}
       >
         {comic ? (
@@ -2414,6 +2675,11 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
             focusFrozen={blocked}
             resumeCue={resumeCue === "on"}
             onOpenFootnote={openFootnote}
+            onJumpFootnote={jumpFootnote}
+            onJumpEndnote={jumpEndnote}
+            endnoteReturnPoint={endnoteReturn}
+            onLoadAnnotationBody={reader.onLoadAnnotationBody}
+            onReparse={reader.onReparse}
             onNavigateInternal={navigateInternal}
             chapter={canvasChapter}
             ordinal={ordinal}
@@ -2451,6 +2717,8 @@ function ReaderSession({ reader }: { reader: UnifiedReaderViewProps }) {
       {preview && preview.chapter === chapter && !chapter.windowInvalidated?.aborted && (
         <ReferencePopover
           preview={preview}
+          load={reader.onLoadChapter}
+          onViewOriginal={viewOriginal}
           scope={{
             bookId: book.id,
             chapters: displayedChapters,

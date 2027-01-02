@@ -7,23 +7,28 @@ fn string(row: &Row<'_>, name: &str) -> Option<String> {
     row.get(name).ok()
 }
 
-fn present(row: &Row<'_>, name: &str) -> bool {
+pub(super) fn present(row: &Row<'_>, name: &str) -> bool {
     row.get_ref(name)
         .is_ok_and(|v| !matches!(v, rusqlite::types::ValueRef::Null))
 }
 
+fn auxiliary(row: &Row<'_>) -> Option<V> {
+    let doc = string(row, "target_document_key")
+        .or_else(|| string(row, "document_key"))
+        .filter(|s| !s.trim().is_empty())?;
+    let fragment = string(row, "target_fragment").or_else(|| string(row, "fragment"));
+    Some(json!({"type":"auxiliary","documentKey":doc,"fragment":fragment}))
+}
+
 fn target(row: &Row<'_>) -> Option<V> {
     let explicit = string(row, "target_type").or_else(|| string(row, "target_kind"));
-    // In legacy links image_occurrence identifies the *source* icon. It
-    // must never turn an icon pointing to a note into an image destination.
+    // A link's image_occurrence identifies the source slot, including on
+    // point anchors. Definitions and legacy index rows have no source_kind.
     let kind = if present(row, "target_occurrence") {
         "image"
     } else if let Some(kind) = explicit.as_deref() {
         kind
-    } else if present(row, "image_occurrence")
-        && (string(row, "source_kind").as_deref() != Some("image")
-            || string(row, "kind").as_deref() == Some("image"))
-    {
+    } else if present(row, "image_occurrence") && !present(row, "source_kind") {
         "image"
     } else if present(row, "target_paragraph") {
         "text"
@@ -33,23 +38,31 @@ fn target(row: &Row<'_>) -> Option<V> {
         "auxiliary"
     };
     if kind == "auxiliary" {
-        let doc = string(row, "target_document_key").or_else(|| string(row, "document_key"))?;
-        let fragment = string(row, "target_fragment").or_else(|| string(row, "fragment"));
-        return Some(json!({"type":"auxiliary","documentKey":doc,"fragment":fragment}));
+        return auxiliary(row);
     }
-    let key = string(row, "target_chapter_key").filter(|s| !s.is_empty())?;
+    let key = string(row, "target_chapter_key").filter(|s| !s.trim().is_empty())?;
     let index = row.get::<_, usize>("target_chapter").ok()?;
     let mut value = json!({"type":kind,"chapterKey":key,"chapterIndex":index});
     match kind {
         "chapter" => {}
         "text" => {
-            value["paragraphIndex"] = json!(row.get::<_, usize>("target_paragraph").ok()?);
-            let start = if present(row, "target_offset_utf16") {
+            let paragraph = row.get::<_, usize>("target_paragraph").ok()?;
+            value["paragraphIndex"] = json!(paragraph);
+            let start = if present(row, "target_start_utf16") {
+                row.get::<_, usize>("target_start_utf16").ok()?
+            } else if present(row, "target_offset_utf16") {
                 row.get::<_, usize>("target_offset_utf16").ok()?
             } else {
                 0
             };
             value["startUtf16"] = json!(start);
+            if let Ok(end) = row.get::<_, usize>("target_end_utf16")
+                && (!present(row, "target_end_paragraph")
+                    || row.get::<_, usize>("target_end_paragraph").ok() == Some(paragraph))
+                && end >= start
+            {
+                value["endUtf16"] = json!(end);
+            }
             if let Some(exact) = string(row, "target_exact").or_else(|| string(row, "exact")) {
                 value["exact"] = json!(exact);
             }
@@ -57,8 +70,10 @@ fn target(row: &Row<'_>) -> Option<V> {
         "image" => {
             let name = if present(row, "target_occurrence") {
                 "target_occurrence"
-            } else {
+            } else if !present(row, "source_kind") {
                 "image_occurrence"
+            } else {
+                return None;
             };
             value["occurrence"] = json!(row.get::<_, usize>(name).ok()?);
             for (field, column) in [("alt", "target_alt"), ("caption", "target_caption")] {
@@ -77,6 +92,10 @@ fn target(row: &Row<'_>) -> Option<V> {
 
 fn redact(dto: &mut V) {
     dto["hasHeimu"] = json!(true);
+    if let Some(fields) = dto.as_object_mut() {
+        fields.remove("paragraphs");
+        fields.remove("runs");
+    }
     if dto.get("body").is_some() {
         dto["body"] = json!("[黑幕]");
     }
@@ -92,13 +111,72 @@ fn redact(dto: &mut V) {
     if let Some(items) = dto.get_mut("candidates").and_then(V::as_array_mut) {
         for item in items {
             if let Some(fields) = item.as_object_mut() {
-                fields.remove("excerpt");
+                for field in ["excerpt", "source", "chapterTitle"] {
+                    fields.remove(field);
+                }
                 fields.insert("label".into(), json!("隐藏内容"));
                 fields.remove("printedPageLabel");
                 redact(item);
             }
         }
     }
+}
+
+fn missing_reason(reason: &str) -> Option<&str> {
+    match reason {
+        "source_missing" | "definition_missing" | "target_missing" | "ambiguous"
+        | "invalid_anchor" | "stale" | "unsupported" | "parse_failed" => Some(reason),
+        "missing" => Some("definition_missing"),
+        "unavailable" => Some("target_missing"),
+        _ => None,
+    }
+}
+
+fn mark_missing(dto: &mut V, reason: &str) {
+    dto["missingReason"] = json!(reason);
+    // InlineNote stops expanding candidates on an unavailable parent.
+    dto["previewKind"] = if dto.get("candidates").is_some() {
+        json!("candidates")
+    } else {
+        json!("unavailable")
+    };
+}
+
+fn completeness(dto: &V) -> &'static str {
+    if dto.get("missingReason").is_some() {
+        if dto.get("candidates").is_some()
+            || dto["body"].as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            "partial"
+        } else {
+            "missing"
+        }
+    } else if dto["truncated"] == true {
+        "truncated"
+    } else {
+        "complete"
+    }
+}
+
+fn hidden_text(value: &V) -> bool {
+    value.as_str().is_some_and(|s| s.contains("[黑幕]"))
+}
+
+fn hidden_preview(value: &V) -> bool {
+    value["hasHeimu"] == true
+        || [
+            "body",
+            "excerpt",
+            "source",
+            "chapterTitle",
+            "label",
+            "printedPageLabel",
+        ]
+        .iter()
+        .any(|k| hidden_text(&value[*k]))
+        || ["exact", "alt", "caption"]
+            .iter()
+            .any(|k| hidden_text(&value["target"][*k]))
 }
 
 fn preview(row: &Row<'_>, dto: &mut V) {
@@ -138,47 +216,59 @@ fn preview(row: &Row<'_>, dto: &mut V) {
     if let Some((start, end)) = source_range(row) {
         dto["sourceRange"] = json!({"startUtf16":start,"endUtf16":end});
     }
-    let mut hidden = row.get::<_, bool>("has_heimu").unwrap_or(false)
-        || dto["body"].as_str().is_some_and(|s| s.contains("[黑幕]"))
-        || ["exact", "alt", "caption"].iter().any(|k| {
-            dto["target"][*k]
-                .as_str()
-                .is_some_and(|s| s.contains("[黑幕]"))
-        });
+    let mut hidden = row.get::<_, bool>("has_heimu").unwrap_or(false) || hidden_preview(dto);
+    let reason = string(row, "missing_reason").or_else(|| string(row, "unavailable_reason"));
+    let missing = reason
+        .as_deref()
+        .and_then(missing_reason)
+        .or_else(|| kind.as_deref().and_then(missing_reason));
     if let Some(raw) = string(row, "candidates_json")
         && let Ok(V::Array(items)) = serde_json::from_str(&raw)
     {
-        hidden |= raw.contains("[黑幕]") || items.iter().any(|v| v["hasHeimu"] == true);
+        hidden |= items
+            .iter()
+            .any(|v| v["hasHeimu"] == true || v["target"]["hasHeimu"] == true);
         let id = dto["id"].as_str().unwrap_or_default();
         let candidates: Vec<_> = items
             .into_iter()
-            .take(128)
             .enumerate()
             .filter_map(|(n, item)| candidate(item, id, n, printed.as_deref()))
+            .take(128)
             .collect();
-        if !candidates.is_empty() {
+        // Older importers also serialize a single unresolved locator as its
+        // own candidate. That is a missing preview, not a choice of targets.
+        let unresolved = missing.is_some()
+            && candidates.len() == 1
+            && candidates[0]["previewKind"] == "unavailable";
+        if !candidates.is_empty() && !unresolved {
+            hidden |= candidates.iter().any(hidden_preview);
             dto["candidates"] = V::Array(candidates);
         }
     }
-    if let Some(kind) = kind.as_deref() {
-        let has_choices = dto.get("candidates").is_some();
-        // An unavailable label and a set of ambiguous printed pages have no
-        // primary destination. Their source document is not an auxiliary target.
-        if kind == "unavailable"
-            || (kind == "auxiliary"
-                && has_choices
-                && printed.is_some()
-                && dto["candidates"][0]["target"]["type"] != "auxiliary")
-        {
-            dto.as_object_mut().unwrap().remove("target");
+    let choices = dto.get("candidates").is_some();
+    // Unresolved printed labels can carry the index document itself. This
+    // is not a destination. Keep actual fragments and all proven locations.
+    if printed.is_some()
+        && dto["target"]["type"] == "auxiliary"
+        && dto["target"]["fragment"].as_str().is_none_or(str::is_empty)
+        && (missing.is_some() || (choices && dto["candidates"][0]["target"]["type"] != "auxiliary"))
+    {
+        dto.as_object_mut().unwrap().remove("target");
+    }
+    if let Some(reason) = missing {
+        mark_missing(dto, reason);
+    } else if choices {
+        dto["previewKind"] = json!("candidates");
+    } else if let Some(kind) = kind.as_deref() {
+        match kind {
+            "candidates" => mark_missing(dto, "parse_failed"),
+            "image" if dto["target"]["type"] != "image" => mark_missing(dto, "target_missing"),
+            "image" => dto["previewKind"] = json!("image"),
+            "excerpt" | "text" | "chapter" if printed.is_some() => {
+                dto["previewKind"] = json!("excerpt")
+            }
+            _ => dto["previewKind"] = json!("definition"),
         }
-        dto["previewKind"] = json!(match kind {
-            "unavailable" => "unavailable",
-            _ if has_choices => "candidates",
-            "image" => "image",
-            "excerpt" | "text" | "chapter" if printed.is_some() => "excerpt",
-            _ => "definition",
-        });
     }
     if hidden {
         redact(dto);
@@ -200,35 +290,81 @@ fn source_range(row: &Row<'_>) -> Option<(usize, usize)> {
     (start <= end).then_some((start, end))
 }
 
-// An offset may be exactly at the end, but never inside a surrogate pair.
-fn boundary(text: &str, offset: usize) -> bool {
-    offset == 0
-        || text
-            .encode_utf16()
-            .nth(offset - 1)
-            .is_some_and(|u| !(0xd800..=0xdbff).contains(&u))
-}
-
 fn anchor(row: &Row<'_>, text: &str) -> Option<V> {
-    let start = row.get::<_, usize>("start_utf16").ok()?;
-    if !boundary(text, start) {
+    let kind = string(row, "source_kind")?;
+    let label = string(row, "label")?;
+    let start = if kind == "image" && !present(row, "start_utf16") {
+        if !present(row, "slot_offset") {
+            // A legacy slot without an offset is traceable, but cannot be
+            // placed at a guessed position within the paragraph.
+            let occurrence = row.get::<_, usize>("slot_occurrence").ok()?;
+            return Some(json!({"type":"image","label":label,"occurrence":occurrence}));
+        }
+        row.get::<_, usize>("slot_offset").ok()?
+    } else {
+        row.get::<_, usize>("start_utf16").ok()?
+    };
+    if !positions::is_boundary(text, start) {
         return None;
     }
-    let label = string(row, "label")?;
-    match string(row, "source_kind")?.as_str() {
+    match kind.as_str() {
         "image" => {
             let occurrence = row.get::<_, usize>("slot_occurrence").ok()?;
             Some(json!({"type":"image","label":label,"occurrence":occurrence,"offsetUtf16":start}))
         }
-        "point" => Some(json!({"type":"point","label":label,"offsetUtf16":start})),
+        "point" => {
+            let mut point = json!({"type":"point","label":label,"offsetUtf16":start});
+            if let Ok(occurrence) = row.get::<_, usize>("slot_occurrence") {
+                point["occurrence"] = json!(occurrence);
+            }
+            Some(point)
+        }
         "text" => {
             let end = row.get::<_, usize>("end_utf16").ok()?;
-            if start >= end || !boundary(text, end) || !matches_label(text, start, end, &label) {
+            if start >= end
+                || !positions::is_boundary(text, end)
+                || !matches_label(text, start, end, &label)
+            {
                 return None;
             }
             Some(json!({"type":"text","startUtf16":start,"endUtf16":end,"label":label}))
         }
         _ => None,
+    }
+}
+
+fn compatible(stamp: &V, latest: i64) -> bool {
+    stamp.is_null() || stamp.as_i64().is_some_and(|v| (0..=latest).contains(&v))
+}
+
+// Kind selects the inline artwork. Semantic describes the annotation action.
+fn normalize_icons(para: &mut V) {
+    for slot in para
+        .get_mut("inlineImages")
+        .and_then(V::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if !matches!(slot["kind"].as_str(), Some("note-icon" | "note-marker"))
+            || !compatible(
+                &slot["classifierVersion"],
+                ps_importer::EPUB_CLASSIFIER_VERSION,
+            )
+        {
+            continue;
+        }
+        slot["kind"] = json!("note-icon");
+        if slot["semantic"] == "note-icon"
+            || (slot["semantic"].is_null()
+                && (slot["imageSemantic"].is_null()
+                    || slot["imageSemantic"] == "note-marker"
+                    || slot["imageSemantic"] == "note-icon"))
+        {
+            slot["semantic"] = json!("note-marker");
+        }
+        if slot["imageSemantic"] == "note-icon" {
+            slot["imageSemantic"] = json!("note-marker");
+        }
     }
 }
 
@@ -290,9 +426,13 @@ fn index_query(db: &Connection) -> Result<Option<rusqlite::CachedStatement<'_>>>
 fn checked_target(mut value: V) -> Option<V> {
     let kind = value["type"].as_str()?;
     if kind == "auxiliary" {
-        value["documentKey"].as_str().filter(|s| !s.is_empty())?;
+        value["documentKey"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())?;
     } else {
-        value["chapterKey"].as_str().filter(|s| !s.is_empty())?;
+        value["chapterKey"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())?;
         value["chapterIndex"].as_u64()?;
     }
     let fields: &[&str] = match kind {
@@ -303,6 +443,7 @@ fn checked_target(mut value: V) -> Option<V> {
             "chapterIndex",
             "paragraphIndex",
             "startUtf16",
+            "endUtf16",
             "exact",
         ],
         "image" if value["occurrence"].is_u64() => &[
@@ -310,24 +451,55 @@ fn checked_target(mut value: V) -> Option<V> {
             "chapterKey",
             "chapterIndex",
             "occurrence",
+            "paragraphIndex",
+            "offsetUtf16",
             "alt",
             "caption",
         ],
         "auxiliary" => &["type", "documentKey", "fragment"],
         _ => return None,
     };
-    value
-        .as_object_mut()?
-        .retain(|key, _| fields.contains(&key.as_str()));
+    let start = value["startUtf16"].as_u64();
+    value.as_object_mut()?.retain(|key, v| {
+        fields.contains(&key.as_str())
+            && match key.as_str() {
+                "endUtf16" => v.as_u64().is_some_and(|end| Some(end) >= start),
+                "paragraphIndex" | "offsetUtf16" => v.is_u64(),
+                "fragment" => v.is_string() || v.is_null(),
+                "alt" | "caption" | "exact" => v.is_string(),
+                _ => true,
+            }
+    });
     Some(value)
 }
 
 // The importer originally serialized a flat target plus preview fields.
 // Restrict both shapes to the public target union at the IPC boundary.
 fn candidate(item: V, id: &str, n: usize, printed: Option<&str>) -> Option<V> {
-    let target = checked_target(item.get("target").unwrap_or(&item).clone())?;
+    let raw = item.get("target").unwrap_or(&item);
+    let reason = ["missingReason", "previewKind", "status"]
+        .into_iter()
+        .find_map(|k| item[k].as_str().and_then(missing_reason))
+        .or_else(|| raw["type"].as_str().and_then(missing_reason));
+    let target = if matches!(raw["type"].as_str(), Some("unavailable" | "missing")) {
+        // Missing previews can still identify a document fragment. Never
+        // promote an unresolved printed page to its index's own document.
+        if printed.is_some() && raw["fragment"].as_str().is_none_or(str::is_empty) {
+            return None;
+        }
+        checked_target(
+            json!({"type":"auxiliary","documentKey":raw["documentKey"],"fragment":raw["fragment"]}),
+        )?
+    } else {
+        checked_target(raw.clone())?
+    };
     let label = item["printedPageLabel"].as_str().or(printed);
-    let title = item["label"].as_str().or(label).unwrap_or("预览");
+    let title = item["label"]
+        .as_str()
+        .or(label)
+        .or_else(|| item["chapterTitle"].as_str())
+        .or_else(|| item["source"].as_str())
+        .unwrap_or("预览");
     let mut value = json!({
         "id":format!("{id}:{n}"), "label":title, "target":target,
         "previewKind":if target["type"] == "image" { "image" } else { "excerpt" }
@@ -335,9 +507,20 @@ fn candidate(item: V, id: &str, n: usize, printed: Option<&str>) -> Option<V> {
     if let Some(label) = label {
         value["printedPageLabel"] = json!(label);
     }
-    if let Some(excerpt) = item["excerpt"].as_str() {
-        value["excerpt"] = json!(excerpt);
+    for field in ["excerpt", "body", "source", "chapterTitle"] {
+        if let Some(text) = item[field].as_str().filter(|s| !s.trim().is_empty()) {
+            value[field] = json!(text);
+        }
     }
+    if let Some(truncated) = item["truncated"].as_bool() {
+        value["truncated"] = json!(truncated);
+    }
+    if let Some(reason) = reason {
+        mark_missing(&mut value, reason);
+    } else if item["previewKind"] == "definition" || value.get("body").is_some() {
+        value["previewKind"] = json!("definition");
+    }
+    value["completeness"] = json!(completeness(&value));
     if target["type"] == "image" {
         value["imageOccurrence"] = target["occurrence"].clone();
     }
@@ -425,6 +608,7 @@ fn index_entries(
             for field in [
                 "definitionId",
                 "previewKind",
+                "missingReason",
                 "target",
                 "candidates",
                 "hasHeimu",
@@ -486,6 +670,346 @@ fn nest_index_entries(entries: Vec<V>) -> V {
     V::Array(roots)
 }
 
+pub(super) const DEFINITION_SQL: &str =
+    "SELECT d.*, EXISTS(SELECT 1 FROM spine_items t WHERE t.book_id=d.book_id
+       AND t.ordinal=d.target_chapter AND coalesce(t.stable_chapter_key,t.href)=d.target_chapter_key)
+       AS valid_owner FROM epub_definitions d
+     WHERE d.book_id=? AND d.generation=? AND d.definition_id=?";
+
+// Only literal runs can cross the reader port. Ignore malformed optional
+// formatting without losing the definition's plain text.
+fn literal_runs(value: &V) -> Option<V> {
+    let mut runs = Vec::new();
+    for run in value.as_array()? {
+        let kind = run["type"].as_str()?;
+        match kind {
+            "break" => runs.push(json!({"type":"break"})),
+            "text" | "em" | "strong" | "sup" | "sub" => {
+                let text = run["text"].as_str()?;
+                if text.contains('<') {
+                    return None;
+                }
+                runs.push(json!({"type":kind,"text":text}));
+            }
+            _ => return None,
+        }
+    }
+    Some(V::Array(runs))
+}
+
+fn stored_content(row: &Row<'_>, dto: &mut V) {
+    if let Some(raw) = string(row, "body_runs_json")
+        && let Ok(runs) = serde_json::from_str::<V>(&raw)
+    {
+        if runs.to_string().contains("[黑幕]") {
+            return redact(dto);
+        }
+        if let Some(runs) = literal_runs(&runs) {
+            dto["runs"] = runs;
+        }
+    }
+    let Some(raw) = string(row, "paragraphs_json") else {
+        return;
+    };
+    let Ok(items) = serde_json::from_str::<Vec<V>>(&raw) else {
+        return;
+    };
+    let mut paragraphs = Vec::new();
+    for item in items {
+        if item["hasHeimu"] == true || item.to_string().contains("[黑幕]") {
+            return redact(dto);
+        }
+        let Some(text) = item["text"].as_str() else {
+            continue;
+        };
+        let mut paragraph = json!({"text":text});
+        if let Some(index) = item["paragraphIndex"].as_u64() {
+            paragraph["paragraphIndex"] = json!(index);
+        }
+        if let Some(runs) = literal_runs(&item["runs"]) {
+            paragraph["runs"] = runs;
+        }
+        paragraphs.push(paragraph);
+    }
+    if !paragraphs.is_empty() {
+        if dto["body"].as_str().is_some_and(|s| s.trim().is_empty()) {
+            dto["body"] = json!(
+                paragraphs
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            );
+        }
+        dto["paragraphs"] = V::Array(paragraphs);
+    }
+}
+
+pub(super) fn definition(row: &Row<'_>, id: &str) -> Result<V> {
+    let mut dto = json!({
+        "id":id, "body":row.get::<_,String>("body_text")?,
+        "semanticGeneration":row.get::<_,u64>("generation")?,
+        "truncated":row.get::<_,bool>("truncated")?
+    });
+    let kind = row.get_ref("kind")?.as_str()?;
+    if matches!(
+        kind,
+        "footnote"
+            | "endnote"
+            | "citation"
+            | "glossary"
+            | "annotation"
+            | "index"
+            | "cross_reference"
+            | "reference"
+    ) {
+        dto["kind"] = json!(kind);
+    }
+    if let Some(destination) = target(row).or_else(|| auxiliary(row)) {
+        dto["target"] = destination;
+    }
+    stored_content(row, &mut dto);
+    preview(row, &mut dto);
+    if matches!(kind, "footnote" | "endnote" | "annotation") || present(row, "backlinks_json") {
+        dto["backlinks"] = V::Array(
+            string(row, "backlinks_json")
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+        );
+        if let Some(location) = string(row, "definition_location_json")
+            .and_then(|raw| serde_json::from_str::<V>(&raw).ok())
+            .or_else(|| definition_location(row, &dto))
+        {
+            dto["definitionLocation"] = location;
+        }
+    }
+    // This exact legacy index diagnostic was persisted as body_text. It
+    // belongs to the recovery UI, never to selection or copy.
+    if dto["previewKind"] == "unavailable"
+        && dto.get("printedPageLabel").is_some()
+        && dto["body"] == "未找到可靠的印刷页码对应位置，无法预览。"
+    {
+        dto["body"] = json!("");
+    }
+    if dto["body"].as_str().is_some_and(|s| s.trim().is_empty())
+        && dto["target"]["type"] != "image"
+        && dto.get("candidates").is_none()
+        && dto.get("missingReason").is_none()
+    {
+        mark_missing(&mut dto, "definition_missing");
+    }
+    dto["completeness"] = match string(row, "completeness").as_deref() {
+        Some("partial") => json!("partial"),
+        Some("truncated") => {
+            dto["truncated"] = json!(true);
+            json!("truncated")
+        }
+        _ => json!(completeness(&dto)),
+    };
+    Ok(dto)
+}
+
+// A v4/v5 destination is a point unless the publisher recorded a range.
+// A preview may omit a marker, contain formatting or be clipped. Its length
+// and the next note's position say nothing about the end of this definition.
+fn definition_location(row: &Row<'_>, dto: &V) -> Option<V> {
+    let target = &dto["target"];
+    if target["type"] != "text"
+        || dto.get("candidates").is_some()
+        || dto.get("printedPageLabel").is_some()
+        || !row.get::<_, bool>("valid_owner").ok()?
+    {
+        return None;
+    }
+    let paragraph = target["paragraphIndex"].as_u64()?;
+    let start = target["startUtf16"].as_u64()?;
+    let end_paragraph = if present(row, "target_end_paragraph") {
+        row.get::<_, u64>("target_end_paragraph").ok()?
+    } else {
+        paragraph
+    };
+    let end = if present(row, "target_end_utf16") || end_paragraph != paragraph {
+        row.get::<_, u64>("target_end_utf16").ok()?
+    } else {
+        start
+    };
+    if (end_paragraph, end) < (paragraph, start) {
+        return None;
+    }
+    Some(
+        json!({"chapterKey":target["chapterKey"], "chapterIndex":target["chapterIndex"],
+        "startParagraphIndex":paragraph,"startUtf16":start,
+        "endParagraphIndex":end_paragraph,"endUtf16":end}),
+    )
+}
+
+// Resolve the reverse edges of this window only. Group by source so a compressed
+// chapter is inflated at most once, without opening its images or a second window.
+fn attach_backlinks(
+    db: &Connection,
+    book: &str,
+    generation: u64,
+    chapter: &V,
+    bodies: &mut V,
+) -> Result<()> {
+    let mut ids = Vec::new();
+    let mut saved = Vec::new();
+    for (id, body) in bodies.as_object_mut().context("annotation bodies")? {
+        let Some(links) = body.get_mut("backlinks").and_then(V::as_array_mut) else {
+            continue;
+        };
+        ids.push(id);
+        for link in links.drain(..) {
+            if link
+                .get("semanticGeneration")
+                .is_none_or(|v| v == generation)
+                && link["refId"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && link["chapterKey"].is_string()
+                && link["chapterIndex"].is_u64()
+                && link["paragraphIndex"].is_u64()
+            {
+                saved.push(json!([id, link]));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // A published forward edge supersedes a cached backlink of the same id,
+    // even when the forward edge is stale. Never match by marker text.
+    let mut query = db.prepare_cached(
+        "WITH edges AS (
+           SELECT l.definition_id,l.link_id,l.spine_id,l.chapter_index,l.paragraph_index,
+                  l.ordinal,l.source_kind,l.label,l.start_utf16,l.end_utf16,l.image_occurrence
+           FROM json_each(?1) ids CROSS JOIN epub_links l
+           WHERE l.book_id=?2 AND l.generation=?3 AND l.definition_id=ids.value AND l.channel='annotation'
+           UNION ALL
+           SELECT j.value->>'$[0]',j.value->>'$[1].refId',s.id,s.ordinal,j.value->>'$[1].paragraphIndex',
+                  j.key,j.value->>'$[1].anchor.type',j.value->>'$[1].anchor.label',
+                  coalesce(j.value->>'$[1].anchor.startUtf16',j.value->>'$[1].anchor.offsetUtf16'),
+                  j.value->>'$[1].anchor.endUtf16',j.value->>'$[1].anchor.occurrence'
+           FROM json_each(?4) j JOIN spine_items s ON s.book_id=?2
+              AND s.ordinal=j.value->>'$[1].chapterIndex'
+              AND coalesce(s.stable_chapter_key,s.href)=j.value->>'$[1].chapterKey'
+           WHERE NOT EXISTS(SELECT 1 FROM epub_links l WHERE l.book_id=?2 AND l.generation=?3
+                              AND l.link_id=j.value->>'$[1].refId')
+         )
+         SELECT l.*, coalesce(s.stable_chapter_key,s.href) AS source_key,
+                x.occurrence AS slot_occurrence,x.offset_utf16 AS slot_offset
+         FROM edges l
+         JOIN spine_items s ON s.id=l.spine_id AND s.book_id=?2 AND s.ordinal=l.chapter_index
+         LEFT JOIN spine_image_slots x ON l.source_kind IN ('image','point') AND x.spine_id=l.spine_id
+            AND x.occurrence=l.image_occurrence AND x.paragraph_index=l.paragraph_index
+            AND (l.start_utf16 IS NULL OR coalesce(x.offset_utf16,0)=l.start_utf16)
+         ORDER BY l.chapter_index,l.paragraph_index,l.start_utf16,l.ordinal,l.link_id",
+    )?;
+    let mut rows = query.query(params![
+        serde_json::to_string(&ids)?,
+        book,
+        generation,
+        serde_json::to_string(&saved)?
+    ])?;
+    let mut seen = BTreeSet::new();
+    let mut source_chapter = None;
+    let mut source_lines = Vec::<String>::new();
+    while let Some(row) = rows.next()? {
+        let (Ok(index), Ok(p), Some(key)) = (
+            row.get::<_, u64>("chapter_index"),
+            row.get::<_, usize>("paragraph_index"),
+            string(row, "source_key").filter(|s| !s.trim().is_empty()),
+        ) else {
+            continue;
+        };
+        let line = if chapter["index"] == index {
+            let para = &chapter["paragraphs"][p];
+            if para["hasHeimu"] == true {
+                continue;
+            }
+            para["text"].as_str()
+        } else {
+            if source_chapter != Some(index) {
+                let raw: String = db
+                    .prepare_cached(
+                        "SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob),'[]')
+                     FROM spine_items WHERE id=? AND book_id=?",
+                    )?
+                    .query_row(params![row.get_ref("spine_id")?.as_str()?, book], |r| {
+                        r.get(0)
+                    })?;
+                source_lines = serde_json::from_str(&raw).unwrap_or_default();
+                source_chapter = Some(index);
+            }
+            source_lines.get(p).map(String::as_str)
+        };
+        let Some(anchor) = line
+            .filter(|s| !s.contains("[黑幕]"))
+            .and_then(|s| anchor(row, s))
+        else {
+            continue;
+        };
+        let id = row.get_ref("definition_id")?.as_str()?;
+        let ref_id = row.get_ref("link_id")?.as_str()?;
+        if hidden_text(&anchor["label"]) || !seen.insert((id.to_owned(), ref_id.to_owned())) {
+            continue;
+        }
+        bodies[id]["backlinks"]
+            .as_array_mut()
+            .context("backlinks")?
+            .push(json!({
+                "refId":ref_id, "chapterKey":key,"chapterIndex":index,
+                "paragraphIndex":p,"semanticGeneration":generation,"anchor":anchor
+            }));
+    }
+    Ok(())
+}
+
+// The link owns the source and may have a more specific preview than a
+// shared definition. Older snapshots store the choices only on the latter.
+fn complete_preview(reference: &mut V, body: Option<&V>, concealed: bool) {
+    if let Some(body) = body {
+        for field in [
+            "target",
+            "candidates",
+            "printedPageLabel",
+            "previewKind",
+            "missingReason",
+        ] {
+            if reference.get(field).is_none()
+                && let Some(value) = body.get(field)
+            {
+                reference[field] = value.clone();
+            }
+        }
+        if reference.get("candidates").is_some() {
+            reference["previewKind"] = json!("candidates");
+        } else if reference.get("missingReason").is_some() {
+            reference["previewKind"] = json!("unavailable");
+        }
+        if body["hasHeimu"] == false && reference.get("hasHeimu").is_none() {
+            reference["hasHeimu"] = json!(false);
+        }
+    } else if reference.get("missingReason").is_none()
+        && reference["target"]["type"] != "image"
+        && reference.get("candidates").is_none()
+    {
+        mark_missing(reference, "definition_missing");
+    }
+    reference["completeness"] = if reference.get("missingReason").is_some() {
+        json!(if reference.get("candidates").is_some()
+            || body.is_some_and(|d| d["completeness"] == "partial")
+        {
+            "partial"
+        } else {
+            "missing"
+        })
+    } else {
+        body.map_or_else(|| json!("complete"), |d| d["completeness"].clone())
+    };
+    if concealed || reference["hasHeimu"] == true || body.is_some_and(|d| d["hasHeimu"] == true) {
+        redact(reference);
+    }
+}
+
 // The caller holds a read snapshot covering both the spine and the published
 // generation. Only the requested chapters' definitions cross the IPC boundary.
 pub(super) fn attach(p: &Partition, book: &str, generation: u64, chapters: &mut [V]) -> Result<()> {
@@ -498,44 +1022,99 @@ fn attach_generation(
     generation: u64,
     chapters: &mut [V],
 ) -> Result<()> {
-    let current: u64 = db.query_row(
-        "SELECT semantic_generation FROM local_books WHERE id=?",
+    let (current, version): (u64, i64) = db.query_row(
+        "SELECT semantic_generation,semantic_version FROM local_books WHERE id=?",
         [book],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut links = db.prepare_cached(
-        "SELECT l.*, x.occurrence AS slot_occurrence,
+        "SELECT l.*, x.occurrence AS slot_occurrence, x.offset_utf16 AS slot_offset,
                 EXISTS(SELECT 1 FROM spine_items t WHERE t.book_id=l.book_id
                        AND t.ordinal=l.target_chapter) AS valid_chapter
          FROM epub_links l JOIN spine_items s ON s.id=l.spine_id
             AND s.book_id=l.book_id AND s.ordinal=l.chapter_index
-         LEFT JOIN spine_image_slots x ON l.source_kind='image' AND x.spine_id=l.spine_id
+         LEFT JOIN spine_image_slots x ON l.source_kind IN ('image','point') AND x.spine_id=l.spine_id
             AND x.occurrence=l.image_occurrence AND x.paragraph_index=l.paragraph_index
-            AND coalesce(x.offset_utf16,0)=l.start_utf16
+            AND (l.start_utf16 IS NULL OR coalesce(x.offset_utf16,0)=l.start_utf16)
          WHERE l.book_id=? AND l.generation=? AND l.chapter_index=?
          ORDER BY l.paragraph_index,l.ordinal",
     )?;
-    let mut body = db.prepare_cached(
-        "SELECT * FROM epub_definitions WHERE book_id=? AND generation=? AND definition_id=?",
-    )?;
+    let mut body = db.prepare_cached(DEFINITION_SQL)?;
+    // The definition primary key is (book, generation, id). Collect only the
+    // owners' ids once, even for the legacy caller requesting all chapters.
+    let mut owners = HashMap::<u64, Vec<String>>::new();
+    if generation == current && generation != 0 && !chapters.is_empty() {
+        let keys: HashMap<_, _> = chapters
+            .iter()
+            .filter_map(|ch| {
+                Some((
+                    ch["index"].as_u64()?,
+                    ch["key"].as_str().filter(|s| !s.trim().is_empty())?,
+                ))
+            })
+            .collect();
+        let mut owned = db.prepare_cached(
+            "SELECT target_chapter,target_chapter_key,definition_id FROM epub_definitions
+             WHERE book_id=? AND generation=? AND target_chapter BETWEEN ? AND ?
+               AND kind IN ('endnote','footnote','annotation')
+             ORDER BY target_chapter,target_paragraph,target_offset_utf16,definition_id",
+        )?;
+        let mut rows = owned.query(params![
+            book,
+            generation,
+            keys.keys().min(),
+            keys.keys().max()
+        ])?;
+        while let Some(row) = rows.next()? {
+            let index: u64 = row.get(0)?;
+            if let Some(&key) = keys.get(&index)
+                && row.get_ref(1)?.as_str().ok() == Some(key)
+            {
+                owners.entry(index).or_default().push(row.get(2)?);
+            }
+        }
+    }
     let mut entries = index_query(db)?;
     for ch in chapters {
         let index = ch["index"].as_u64().context("chapter index")?;
+        // Generation is a publication counter, independent of schema versions.
         let active = generation != 0
             && generation == current
-            && ch["semanticGeneration"]
-                .as_u64()
-                .is_none_or(|n| n == generation);
+            && (1..=ps_importer::EPUB_SEMANTIC_VERSION).contains(&version)
+            && compatible(&ch["contentVersion"], ps_importer::EPUB_CONTENT_VERSION)
+            && compatible(
+                &ch["classifierVersion"],
+                ps_importer::EPUB_CLASSIFIER_VERSION,
+            )
+            && (ch["semanticVersion"].is_null() || ch["semanticVersion"] == version)
+            && (ch["semanticGeneration"].is_null() || ch["semanticGeneration"] == generation);
         ch["semanticGeneration"] = json!(current);
         ch["indexEntries"] = json!([]);
         ch["annotationBodies"] = json!({});
         for para in ch["paragraphs"].as_array_mut().context("paragraphs")? {
+            if active {
+                normalize_icons(para);
+            }
             para["inlineRefs"] = json!([]);
         }
         if !active {
             continue;
         }
         let mut bodies = json!({});
+        // The chapter containing the definition can have no outgoing links at all.
+        // Both paths intern by the published id in this book and generation.
+        if let Some(ids) = owners.remove(&index) {
+            for id in ids {
+                let mut definitions = body.query(params![book, generation, id])?;
+                let Some(row) = definitions.next()? else {
+                    continue;
+                };
+                let dto = definition(row, &id)?;
+                if dto.get("candidates").is_none() && dto.get("printedPageLabel").is_none() {
+                    bodies[&id] = dto;
+                }
+            }
+        }
         let paragraphs = ch["paragraphs"].as_array_mut().context("paragraphs")?;
         let mut rows = links.query(params![book, generation, index])?;
         while let Some(row) = rows.next()? {
@@ -549,20 +1128,23 @@ fn attach_generation(
             let Some(anchor) = para["text"].as_str().and_then(|text| anchor(row, text)) else {
                 continue;
             };
-            let Some(destination) = target(row) else {
-                continue;
-            };
+            let destination = target(row).or_else(|| auxiliary(row)).unwrap_or(V::Null);
             let kind: String = row.get("kind")?;
             let channel = channel(row, &kind, &destination);
-            if channel == "navigation" && !row.get::<_, bool>("valid_chapter")? {
+            if (channel == "navigation" && !row.get::<_, bool>("valid_chapter")?)
+                || (destination.is_null()
+                    && !present(row, "definition_id")
+                    && string(row, "channel").as_deref() == Some("navigation"))
+            {
                 continue;
             }
+            let link_id: String = row.get("link_id")?;
             let mut reference = json!({
-                "id":row.get::<_,String>("link_id")?, "generation":generation,
-                "channel":channel, "kind":kind, "anchor":anchor, "target":destination
+                "id":link_id, "generation":generation,
+                "channel":channel, "kind":kind, "anchor":anchor
             });
-            if channel == "annotation" {
-                preview(row, &mut reference);
+            if !destination.is_null() {
+                reference["target"] = destination;
             }
             for (field, column) in [
                 ("groupId", "group_id"),
@@ -573,33 +1155,33 @@ fn attach_generation(
                     reference[field] = json!(s);
                 }
             }
-            if let Some(id) = string(row, "definition_id") {
-                if bodies.get(&id).is_none() {
-                    let mut definitions = body.query(params![book, generation, id])?;
-                    let Some(def) = definitions.next()? else {
-                        continue;
-                    };
-                    let Some(destination) = target(def) else {
-                        continue;
-                    };
-                    let mut dto = json!({
-                        "id":id, "body":def.get::<_,String>("body_text")?,
-                        "truncated":def.get::<_,bool>("truncated")?, "target":destination
-                    });
-                    preview(def, &mut dto);
-                    // Printed index locators own their definitions. Do not
-                    // mask a shared footnote because one source is covered.
-                    if kind == "index" && para["hasHeimu"] == true {
-                        redact(&mut dto);
+            if channel == "annotation" {
+                preview(row, &mut reference);
+                let id = string(row, "definition_id").filter(|id| !id.is_empty());
+                if let Some(id) = &id {
+                    reference["definitionId"] = json!(id);
+                    if bodies.get(id).is_none() {
+                        let mut definitions = body.query(params![book, generation, id])?;
+                        if let Some(def) = definitions.next()? {
+                            let mut dto = definition(def, id)?;
+                            // Printed locators own their definitions. Do not
+                            // mask a shared footnote for one covered source.
+                            if kind == "index" && para["hasHeimu"] == true {
+                                redact(&mut dto);
+                            }
+                            bodies[id] = dto;
+                        }
                     }
-                    bodies[&id] = dto;
+                } else {
+                    // Keep separate controls for unresolved links without
+                    // inventing a body or consulting another chapter.
+                    reference["definitionId"] = json!(format!("unresolved:{link_id}"));
                 }
-                if bodies[&id]["hasHeimu"] == true || para["hasHeimu"] == true {
-                    redact(&mut reference);
-                } else if bodies[&id]["hasHeimu"] == false && reference.get("hasHeimu").is_none() {
-                    reference["hasHeimu"] = json!(false);
-                }
-                reference["definitionId"] = json!(id);
+                complete_preview(
+                    &mut reference,
+                    id.as_ref().and_then(|id| bodies.get(id)),
+                    para["hasHeimu"] == true,
+                );
             }
             para["inlineRefs"]
                 .as_array_mut()
@@ -610,6 +1192,7 @@ fn attach_generation(
             let values = index_entries(query, book, generation, index, paragraphs)?;
             ch["indexEntries"] = values;
         }
+        attach_backlinks(db, book, generation, ch, &mut bodies)?;
         ch["annotationBodies"] = bodies;
     }
     Ok(())
@@ -622,10 +1205,10 @@ mod tests {
     fn database() -> Result<Connection> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(
-            "CREATE TABLE local_books(id TEXT PRIMARY KEY,semantic_generation INTEGER);
-             INSERT INTO local_books VALUES('b',7);
-             CREATE TABLE spine_items(id TEXT PRIMARY KEY,book_id TEXT,ordinal INTEGER);
-             INSERT INTO spine_items VALUES('s','b',0),('other','b',1);
+            "CREATE TABLE local_books(id TEXT PRIMARY KEY,semantic_generation INTEGER,semantic_version INTEGER);
+             INSERT INTO local_books VALUES('b',7,2);
+             CREATE TABLE spine_items(id TEXT PRIMARY KEY,book_id TEXT,ordinal INTEGER,stable_chapter_key TEXT,href TEXT);
+             INSERT INTO spine_items VALUES('s','b',0,NULL,'s'),('other','b',1,NULL,'other');
              CREATE TABLE spine_image_slots(spine_id TEXT,occurrence INTEGER,paragraph_index INTEGER,offset_utf16 INTEGER);
              INSERT INTO spine_image_slots VALUES('s',9,0,2),('s',10,1,NULL);"
         )?;
@@ -795,6 +1378,185 @@ mod tests {
     }
 
     #[test]
+    fn marker_alias_keeps_real_slot_and_point_destinations_separate() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            "UPDATE local_books SET semantic_version=3;
+             INSERT INTO epub_definitions(book_id,generation,definition_id,document_key,fragment,kind,body_text)
+                VALUES('b',7,'d','notes','n','footnote','Note');
+             INSERT INTO epub_links(book_id,generation,link_id,spine_id,chapter_index,paragraph_index,
+                ordinal,channel,kind,definition_id,source_kind,start_utf16,image_occurrence,label,
+                target_document_key,target_fragment) VALUES
+                ('b',7,'a','s',0,0,0,'annotation','footnote','d','image',NULL,9,'*','notes','n'),
+                ('b',7,'b','s',0,0,1,'annotation','footnote','d','point',2,9,'*','notes','n');"
+        )?;
+        let mut chapters = [json!({"index":0,"contentVersion":5,"paragraphs":[{
+            "text":"🌸A","inlineImages":[
+                {"kind":"note-icon","semantic":"note-marker","classifierVersion":2,"occurrence":9,"offsetUtf16":2},
+                {"kind":"note-marker","imageSemantic":"note-marker","occurrence":13},
+                {"kind":"glyph","semantic":"note-marker","occurrence":14}
+            ]
+        }]})];
+        attach_generation(&db, "b", 7, &mut chapters)?;
+        let p = &chapters[0]["paragraphs"][0];
+        assert_eq!(p["inlineImages"][0]["semantic"], "note-marker");
+        assert_eq!(p["inlineImages"][1]["kind"], "note-icon");
+        assert_eq!(p["inlineImages"][1]["imageSemantic"], "note-marker");
+        assert_eq!(p["inlineImages"][2]["kind"], "glyph");
+        assert_eq!(
+            p["inlineRefs"][0]["anchor"],
+            json!({
+                "type":"image","label":"*","offsetUtf16":2,"occurrence":9
+            })
+        );
+        assert_eq!(
+            p["inlineRefs"][1]["anchor"],
+            json!({
+                "type":"point","label":"*","offsetUtf16":2,"occurrence":9
+            })
+        );
+        assert_eq!(p["inlineRefs"][1]["target"]["type"], "auxiliary");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_definition_or_preview_keeps_the_marker_and_proven_target() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             ALTER TABLE epub_links ADD COLUMN preview_kind TEXT;
+             ALTER TABLE epub_definitions ADD COLUMN preview_kind TEXT;
+             INSERT INTO epub_definitions(book_id,generation,definition_id,document_key,fragment,kind,body_text,preview_kind)
+                VALUES('b',7,'d','notes','n','footnote','原注','unavailable');
+             INSERT INTO epub_links(book_id,generation,link_id,spine_id,chapter_index,paragraph_index,
+                ordinal,channel,kind,definition_id,source_kind,start_utf16,end_utf16,label,
+                target_document_key,target_fragment,target_chapter_key,target_chapter,preview_kind) VALUES
+                ('b',7,'a','s',0,0,0,'annotation','footnote','gone','text',2,3,'A','two','n','two',1,NULL),
+                ('b',7,'b','s',0,0,1,'annotation','footnote','d','point',3,NULL,'*','notes','n',NULL,NULL,'unavailable'),
+                ('b',7,'c','s',0,0,2,'annotation','footnote',NULL,'point',3,NULL,'*','',NULL,NULL,NULL,'missing');"
+        )?;
+        let ch = chapter(&db, 7)?;
+        let refs = &ch["paragraphs"][0]["inlineRefs"];
+        assert_eq!(refs.as_array().unwrap().len(), 3);
+        assert_eq!(refs[0]["previewKind"], "unavailable");
+        assert_eq!(refs[0]["missingReason"], "definition_missing");
+        assert_eq!(refs[0]["completeness"], "missing");
+        assert_eq!(refs[0]["target"]["chapterIndex"], 1);
+        assert_eq!(refs[0]["definitionId"], "gone");
+        assert!(ch["annotationBodies"].get("gone").is_none());
+        assert_eq!(refs[1]["missingReason"], "target_missing");
+        assert_eq!(refs[1]["completeness"], "partial");
+        assert_eq!(refs[1]["target"]["fragment"], "n");
+        assert_eq!(ch["annotationBodies"]["d"]["target"]["fragment"], "n");
+        assert_eq!(ch["annotationBodies"]["d"]["body"], "原注");
+        assert_eq!(refs[2]["previewKind"], "unavailable");
+        assert_eq!(refs[2]["definitionId"], "unresolved:c");
+        assert!(refs[2].get("target").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn version_and_grapheme_checks_are_independent_of_generation() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            "UPDATE local_books SET semantic_version=3;
+             INSERT INTO epub_links(book_id,generation,link_id,spine_id,chapter_index,paragraph_index,
+                ordinal,channel,kind,source_kind,start_utf16,label,target_document_key) VALUES
+                ('b',7,'inside','s',0,0,0,'annotation','footnote','point',1,'*','notes'),
+                ('b',7,'end','s',0,0,1,'annotation','footnote','point',2,'*','notes');"
+        )?;
+        let current = json!({"index":0,"contentVersion":5,"semanticVersion":3,"classifierVersion":2,
+            "semanticGeneration":7,"paragraphs":[{"text":"e\u{301}"}]});
+        let mut chapters = [current.clone()];
+        attach_generation(&db, "b", 7, &mut chapters)?;
+        let refs = chapters[0]["paragraphs"][0]["inlineRefs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["id"], "end");
+        for (name, n) in [
+            ("semanticVersion", 4),
+            ("contentVersion", 6),
+            ("classifierVersion", 3),
+            ("semanticGeneration", 6),
+        ] {
+            chapters[0] = current.clone();
+            chapters[0][name] = json!(n);
+            attach_generation(&db, "b", 7, &mut chapters)?;
+            assert_eq!(
+                chapters[0]["paragraphs"][0]["inlineRefs"],
+                json!([]),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_choices_preserve_missing_fragments_and_mask_all_text() -> Result<()> {
+        let db = database()?;
+        let mut items = json!([
+            {"type":"unavailable","status":"missing","documentKey":"notes","fragment":"lost"},
+            {"type":"auxiliary","documentKey":"notes","fragment":"ok","body":"原文",
+             "chapterTitle":"章题","source":"出处","truncated":true}
+        ]);
+        for hidden in [false, true] {
+            items[1]["hasHeimu"] = json!(hidden);
+            let mut dto = json!({"id":"d"});
+            db.query_row("SELECT ? AS candidates_json", [items.to_string()], |row| {
+                preview(row, &mut dto);
+                Ok(())
+            })?;
+            let choices = &dto["candidates"];
+            assert_eq!(dto["previewKind"], "candidates");
+            assert_eq!(choices[0]["target"]["fragment"], "lost");
+            assert_eq!(choices[0]["previewKind"], "unavailable");
+            assert_eq!(choices[0]["completeness"], "missing");
+            assert_eq!(choices[1]["completeness"], "truncated");
+            for text in ["原文", "章题", "出处"] {
+                assert_eq!(dto.to_string().contains(text), !hidden);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn definition_candidates_survive_duplicate_ids_and_cross_chapter_targets() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            r#"ALTER TABLE epub_definitions ADD COLUMN candidates_json TEXT;
+               INSERT INTO epub_definitions(book_id,generation,definition_id,document_key,kind,body_text,candidates_json)
+                 VALUES('b',7,'d','notes','endnote','', '[
+                   {"id":"fn1","type":"text","chapterKey":"a","chapterIndex":0,"paragraphIndex":1,
+                    "startUtf16":0,"endUtf16":2,"excerpt":"甲","chapterTitle":"第一章"},
+                   {"id":"fn1","target":{"type":"text","chapterKey":"b","chapterIndex":1,
+                    "paragraphIndex":2,"startUtf16":4,"extra":true},"body":"乙","source":"第二章"},
+                   {"id":"fn1","type":"text","chapterKey":"b","chapterIndex":1,
+                    "paragraphIndex":3,"startUtf16":0,"excerpt":"丙"},
+                   {"type":"text","chapterIndex":1,"paragraphIndex":0,"startUtf16":0}
+                 ]');
+               INSERT INTO epub_links(book_id,generation,link_id,spine_id,chapter_index,paragraph_index,
+                 ordinal,channel,kind,definition_id,source_kind,start_utf16,end_utf16,label,target_document_key)
+                 VALUES('b',7,'link','s',0,0,0,'annotation','endnote','d','text',2,3,'A','notes');"#
+        )?;
+        let ch = chapter(&db, 7)?;
+        let r = &ch["paragraphs"][0]["inlineRefs"][0];
+        assert_eq!(r["previewKind"], "candidates");
+        let items = r["candidates"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_ne!(items[0]["id"], items[1]["id"]);
+        assert_eq!(items[0]["chapterTitle"], "第一章");
+        assert_eq!(items[0]["target"]["endUtf16"], 2);
+        assert_eq!(items[1]["target"]["chapterIndex"], 1);
+        assert!(items[1]["target"].get("extra").is_none());
+        assert_eq!(items[1]["body"], "乙");
+        assert_eq!(items[1]["source"], "第二章");
+        assert_eq!(items[2]["target"]["paragraphIndex"], 3);
+        assert_eq!(ch["annotationBodies"]["d"]["candidates"], r["candidates"]);
+        Ok(())
+    }
+
+    #[test]
     fn stale_offsets_spines_and_generations_do_not_hide_valid_links() -> Result<()> {
         let db = database()?;
         db.execute_batch(
@@ -960,6 +1722,38 @@ fn published_window_keeps_plain_cross_chapter_notes_in_place() -> Result<()> {
 
 #[cfg(all(test, desktop))]
 #[test]
+fn published_endnote_is_visible_in_its_own_window_without_outgoing_links() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut client = test_client(root.path())?;
+    let path = root.path().join("endnote.epub");
+    write_window_book(
+        &path,
+        "<html><body><p>𠮷<a role='doc-noteref' href='b.xhtml#fn1'>①</a>\
+            乙<a role='doc-noteref' href='b.xhtml#fn1'>①</a></p></body></html>",
+        "<html><body><h2>注释</h2><p role='doc-endnote' id='fn1'>独立的原注</p></body></html>",
+    )?;
+    let book = ps_importer::import(&mut client.personal, &path, ps_importer::Mode::Link)?;
+    // Open the owner first. No source chapter or navigation history is resident.
+    let window = client.load_window(&book, &json!({"mode":"chapter","chapterIndex":1}))?;
+    let owner = &window["chapters"][0];
+    let notes = owner["annotationBodies"]
+        .as_object()
+        .context("owner notes")?;
+    assert_eq!(notes.len(), 1);
+    let (id, note) = notes.iter().next().unwrap();
+    assert_eq!(note["body"], "独立的原注");
+    assert_eq!(note["definitionLocation"]["chapterKey"], owner["key"]);
+    assert_eq!(note["definitionLocation"]["chapterIndex"], 1);
+    assert_eq!(note["definitionLocation"]["startParagraphIndex"], 1);
+    assert_eq!(note["backlinks"][0]["anchor"]["startUtf16"], 2);
+    assert_eq!(note["backlinks"][1]["anchor"]["startUtf16"], 4);
+    let source = client.load_window(&book, &json!({"mode":"chapter","chapterIndex":0}))?;
+    assert_eq!(&source["chapters"][0]["annotationBodies"][id], note);
+    Ok(())
+}
+
+#[cfg(all(test, desktop))]
+#[test]
 fn published_window_hides_complete_segments_before_excerpting() -> Result<()> {
     let chapter = published_window(
         "<html><body class='index'><h1>索引</h1><p>前 10</p><p>后 11</p></body></html>",
@@ -1002,27 +1796,42 @@ fn published_window_keeps_groups_ruby_and_deduplicated_references() -> Result<()
         "<html><body><p>秘密开头，直到很长很长一段话写完之后再放一个黑幕标签[黑幕]</p></body></html>",
     )?;
     let book = ps_importer::import(&mut client.personal, &path, ps_importer::Mode::Link)?;
-    // Generation counts publications independently of the semantic schema
-    // version. Exercise a real refresh on importers starting at generation 1.
+    // A current book skips automatic upgrades. Force a real new publication
+    // and verify its counter independently of the three schema versions.
     let initial: u64 = client.personal.db.query_row(
         "SELECT semantic_generation FROM local_books WHERE id=?",
         [&book],
         |r| r.get(0),
     )?;
-    if initial == 1 {
-        ps_importer::upgrade_epub(&client.personal, &book, &mut File::open(&path)?)?;
-    }
+    ps_importer::EpubUpgrade::reparse(&client.personal, &book, &mut File::open(&path)?, |_| {})?;
     let result = client.load_window(&book, &json!({"mode":"open","chapterIndex":0}))?;
     let chapter = &result["chapters"][0];
+    assert_eq!(chapter["contentVersion"], ps_importer::EPUB_CONTENT_VERSION);
+    assert_eq!(chapter["semanticGeneration"], initial + 1);
+    let refs = &chapter["paragraphs"][0]["inlineRefs"];
+    assert_eq!(refs[0]["channel"], "annotation");
+    assert_eq!(refs[0]["definitionId"], refs[1]["definitionId"]);
+    assert_eq!(refs[2]["target"]["type"], "chapter");
+    assert_eq!(refs[2]["channel"], "navigation");
+    assert_eq!(chapter["annotationBodies"].as_object().unwrap().len(), 1);
     let publisher = &chapter["publisher"];
 
-    let groups = &publisher["layout"]["groups"];
+    let groups = publisher["layout"]["groups"].as_array().with_context(|| {
+        format!(
+            "missing published groups for content version {} (status {})",
+            chapter["contentVersion"], chapter["publisherStatus"]
+        )
+    })?;
     let styles = &publisher["manifest"]["styles"];
     let paragraphs = &publisher["layout"]["paragraphs"];
-    assert_eq!(groups[1]["parentId"], groups[0]["id"]);
-    assert_eq!(groups[1]["kind"], "quote");
-    assert_eq!(groups[1]["endExclusive"], 2);
-    let g = &styles[groups[1]["styleId"].as_str().unwrap()];
+    let quote = groups
+        .iter()
+        .find(|g| g["kind"] == "quote")
+        .context("blockquote group")?;
+    assert_eq!(quote["parentId"], groups[0]["id"]);
+    assert_eq!(quote["start"], 0);
+    assert_eq!(quote["endExclusive"], 2);
+    let g = &styles[quote["styleId"].as_str().context("quote style")?];
     for (key, val) in [
         ("marginLeftPercent", 7.),
         ("marginRightPercent", 5.),
@@ -1038,8 +1847,12 @@ fn published_window_keeps_groups_ruby_and_deduplicated_references() -> Result<()
     assert_eq!(g["breakBefore"], "page");
     assert_eq!(g["breakAfter"], "column");
     assert_eq!(g["breakInside"], "avoid");
+    let list = groups
+        .iter()
+        .find(|g| g["ordered"] == true)
+        .context("ordered list group")?;
     assert_eq!(
-        styles[groups[2]["styleId"].as_str().unwrap()]["listStyleType"],
+        styles[list["styleId"].as_str().context("list style")?]["listStyleType"],
         "lower-roman"
     );
     let style = &styles[paragraphs["0"]["styleId"].as_str().unwrap()];
@@ -1051,14 +1864,6 @@ fn published_window_keeps_groups_ruby_and_deduplicated_references() -> Result<()
     assert_eq!(ruby["semanticRole"], "ruby");
     assert_eq!(ruby["verticalAlign"], "middle");
     assert_eq!(chapter["titleMetadata"]["display"], "none");
-    assert_eq!(chapter["contentVersion"], 4);
-    assert_eq!(chapter["semanticGeneration"], 2);
-    let refs = &chapter["paragraphs"][0]["inlineRefs"];
-    assert_eq!(refs[0]["channel"], "annotation");
-    assert_eq!(refs[0]["definitionId"], refs[1]["definitionId"]);
-    assert_eq!(refs[2]["target"]["type"], "chapter");
-    assert_eq!(refs[2]["channel"], "navigation");
-    assert_eq!(chapter["annotationBodies"].as_object().unwrap().len(), 1);
     assert_eq!(result["toc"][1]["title"], "第 2 章");
     assert!(!result["toc"].to_string().contains("秘密"));
     illustrations::wait_for_upgrade(&client.personal, &book);

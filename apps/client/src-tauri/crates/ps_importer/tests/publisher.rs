@@ -1,6 +1,9 @@
 use anyhow::Result;
 use ps_db::Partition;
-use ps_importer::{Mode, import, publisher_font, repair_publisher_styles};
+use ps_importer::{
+    EPUB_CONTENT_VERSION, EpubUpgrade, Mode, import, publisher_font, repair_publisher_styles,
+    upgrade_epub,
+};
 use serde_json::Value;
 use std::{fs::File, io::Write, path::Path};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -72,6 +75,7 @@ fn styles_and_verified_repair_preserve_every_anchor() -> Result<()> {
     let read = |sql: &str| -> Result<String> { Ok(p.db.query_row(sql, [], |r| r.get(0))?) };
     let manifest = read("SELECT manifest FROM publisher_books")?;
     let m: Value = serde_json::from_str(&manifest)?;
+    assert_eq!(m["_inline"], EPUB_CONTENT_VERSION);
     let first = read(
         "SELECT presentation FROM publisher_chapters JOIN spine_items ON spine_id=id WHERE ordinal=0",
     )?;
@@ -161,7 +165,23 @@ fn styles_and_verified_repair_preserve_every_anchor() -> Result<()> {
     )?;
     repair_publisher_styles(&p, &book, &mut file)?;
     assert_eq!(snapshot()?, before);
-    assert_eq!(read("SELECT manifest FROM publisher_books")?, manifest);
+    let repaired: Value = serde_json::from_str(&read("SELECT manifest FROM publisher_books")?)?;
+    assert_eq!(repaired["_links"], 0);
+    assert_eq!(repaired, m);
+    assert!(!EpubUpgrade::needed(&p.db, &book)?);
+
+    // Simulate a legacy v4 manifest without a recorded link count.
+    p.db.execute(
+        "UPDATE publisher_books SET manifest=json_remove(json_set(manifest,'$._inline',4),'$._links')
+         WHERE book_id=?",
+        [&book],
+    )?;
+    assert!(EpubUpgrade::needed(&p.db, &book)?);
+    upgrade_epub(&p, &book, &mut file)?;
+    assert_eq!(snapshot()?, before);
+    let upgraded: Value = serde_json::from_str(&read("SELECT manifest FROM publisher_books")?)?;
+    assert_eq!(upgraded, m);
+    assert!(!EpubUpgrade::needed(&p.db, &book)?);
     Ok(())
 }
 #[test]

@@ -578,8 +578,8 @@ impl Chapter {
             // stale style ids, without deleting the whole book under one lock.
             db.execute(
                 "INSERT OR REPLACE INTO publisher_chapters
-                 SELECT id,'inline4:'||content_digest,?2 FROM spine_items WHERE id=?1",
-                params![spine, data],
+                 SELECT id,'inline'||?3||':'||content_digest,?2 FROM spine_items WHERE id=?1",
+                params![spine, data, EPUB_CONTENT_VERSION],
             )?;
         }
         Ok(())
@@ -627,29 +627,24 @@ impl Prepared {
             chapter.bind(sink, &spine)?;
             chapter.style(sink.db, &spine)?;
         }
-        self.save_presentation(sink)?;
-        if self.semantic_complete {
-            self.refresh_notes(sink)?;
-        }
+        self.presentation.save(sink)?;
+        // A fresh spine has no old mappings to protect. The resolver skips
+        // unaligned sources, so publish its other chapters in the same transaction.
+        // insert_versioned only certifies a complete extraction.
+        self.publish_notes(sink)?;
         Ok(self.meta)
     }
 
-    fn save_presentation(&self, sink: &Sink) -> Result<()> {
-        self.presentation.save(sink)?;
-        // Only a full bind can certify the book. Readers also check each slot.
-        let stamped = sink.db.execute(
-            "UPDATE publisher_books SET manifest=json_set(manifest,'$._classifier',?2)
-             WHERE book_id=?1",
-            params![sink.id, images::CLASSIFIER_VERSION],
-        )?;
-        ensure!(stamped == 1, "missing EPUB publisher manifest");
-        Ok(())
+    pub(super) fn refresh_notes(&self, sink: &Sink) -> Result<()> {
+        // Replacement must not erase an existing generation on a partial read.
+        ensure!(self.semantic_complete, "incomplete EPUB semantics");
+        self.publish_notes(sink)
     }
 
-    pub(super) fn refresh_notes(&self, sink: &Sink) -> Result<()> {
+    fn publish_notes(&self, sink: &Sink) -> Result<()> {
         ensure!(
-            self.semantic_complete && !sink.db.is_autocommit(),
-            "incomplete EPUB semantics"
+            !sink.db.is_autocommit(),
+            "EPUB publication needs a transaction"
         );
         let book = sink.id;
         let generation: i64 = sink.db.query_row(
@@ -679,9 +674,16 @@ impl Prepared {
             "DELETE FROM epub_index_entries WHERE book_id=? AND generation<>?",
             params![book, generation],
         )?;
+        // v2 is readable by the existing generation-based reader and remains
+        // eligible for a v3 rebuild. Never certify an incomplete extraction.
+        let version = if self.semantic_complete {
+            EPUB_SEMANTIC_VERSION
+        } else {
+            2
+        };
         sink.db.execute(
-            "UPDATE local_books SET semantic_version=2,semantic_generation=? WHERE id=?",
-            params![generation, book],
+            "UPDATE local_books SET semantic_version=?1,semantic_generation=?2 WHERE id=?3",
+            params![version, generation, book],
         )?;
         sink.db.execute(
             "DELETE FROM epub_links WHERE book_id=? AND generation<>?",
@@ -967,6 +969,7 @@ fn parse_package<'a>(
     let mut ordinals = Vec::new();
     let mut has_styles = false;
     let mut incomplete = false;
+    let mut missing_view = false;
     // Only open the auxiliary spine if the main spine yielded no usable
     // chapters. Notes-only repair follows the stored layout from either pass.
     for auxiliary in [false, true] {
@@ -1008,7 +1011,9 @@ fn parse_package<'a>(
             if image::guess_format(&bytes).is_ok() {
                 continue;
             }
-            let raw = page_xml(bytes)?;
+            // A corrupt document has no trustworthy source offsets. Treat it
+            // like an unreadable spine item, never feed rejected XML to HTML recovery.
+            let Ok(raw) = page_xml(bytes) else { continue };
             let mut repaired = String::new();
             let Ok(x) = parse_page(&raw, &mut repaired) else {
                 continue;
@@ -1086,11 +1091,9 @@ fn parse_package<'a>(
                 chapters.len()
             };
             ordinals.push(ordinal);
-            if n.attribute("idref").is_some_and(|id| Some(id) == toc_item) {
-                notes.mark_toc(ordinal);
-            }
             let reading = page.reading_source(body);
-            let view = reading.as_deref().map(Document::parse).transpose()?;
+            let view = reading.as_deref().and_then(|xml| Document::parse(xml).ok());
+            let usable = reading.is_none() || view.is_some();
             let body = view
                 .as_ref()
                 .map(|doc| {
@@ -1099,14 +1102,23 @@ fn parse_package<'a>(
                         .unwrap_or(doc.root_element())
                 })
                 .unwrap_or(body);
-            let links = epub_notes::references(body, key, entries, &documents);
             let lines = &page.chapter.lines;
-            let slots = if matching_layout {
-                page.note_slots.as_slice()
+            if usable {
+                if n.attribute("idref").is_some_and(|id| Some(id) == toc_item) {
+                    notes.mark_toc(ordinal);
+                }
+                let links = epub_notes::references(body, key, entries, &documents);
+                let slots = if matching_layout {
+                    page.note_slots.as_slice()
+                } else {
+                    &[]
+                };
+                notes.collect(ordinal, body, links, lines, slots, &title);
             } else {
-                &[]
-            };
-            notes.collect(ordinal, body, links, lines, slots, &title);
+                // The source DOM still contains dropped images. Its occurrences
+                // cannot be paired with the dense slots from the reading view.
+                missing_view = true;
+            }
             // Empty paragraphs are a successful extraction. A skipped chapter
             // (alignment or resource budget) is explicitly unavailable.
             let data = match publisher.chapter(z, entries, body, key, lines, fixed) {
@@ -1166,7 +1178,7 @@ fn parse_package<'a>(
         );
     }
     Ok(Some(Prepared {
-        semantic_complete,
+        semantic_complete: semantic_complete && !missing_view,
         meta,
         chapters,
         presentation: publisher.finish(has_styles, incomplete),
@@ -1205,7 +1217,13 @@ pub fn repair_publisher_styles(p: &Partition, book: &str, file: &mut File) -> Re
     for (ch, spine) in prepared.chapters.iter().zip(matched) {
         ch.style(&tx, &spine)?;
     }
-    prepared.save_presentation(&sink)?;
+    prepared.presentation.save(&sink)?;
+    if prepared.semantic_complete {
+        // A sidecar repair must not bump a current semantic generation. Restore
+        // its expected link count, then let the upgrader handle any older rows.
+        upgrade::stamp_presentation(&sink, prepared.link_count())?;
+        prepared.publish_upgrade(&tx, book, None, false)?;
+    }
 
     ensure!(
         file.metadata()?.len() == size && file.metadata()?.modified().ok() == stamp,
@@ -1396,19 +1414,65 @@ impl ImageRule {
 struct ImageRules {
     rules: Vec<ImageRule>,
     work: usize,
-    prose: HashSet<roxmltree::NodeId>,
 }
 
-fn paragraph_id(node: Node) -> Option<roxmltree::NodeId> {
-    for a in node.ancestors() {
-        match a.tag_name().name() {
-            "rt" | "rp" | "rtc" | "template" | "figure" => return None,
-            "p" | "div" | "li" | "td" | "dd" | "figcaption" | "h1" | "h2" | "h3" | "h4" | "h5"
-            | "h6" => return Some(a.id()),
-            _ => {}
+// A paragraph can contain a plate, its marker and a separate line of prose.
+// Only lend inline context to occurrences bracketed by words in one text run.
+// Explicit glyph, formula, size and link evidence is collected independently.
+fn prose_images(body: Node) -> HashSet<roxmltree::NodeId> {
+    let mut result = HashSet::new();
+    let mut pending = Vec::new();
+    let mut left = false;
+    let mut end = 0;
+    let mut skip = 0;
+    for node in body.descendants() {
+        let pos = node.range().start;
+        if pos < skip {
+            continue;
+        }
+        let tag = node.tag_name().name();
+        if matches!(tag, "figure" | "figcaption" | "caption" | "dd") || chapter::definition(node) {
+            skip = node.range().end;
+            pending.clear();
+            left = false;
+            continue;
+        }
+        if matches!(
+            tag,
+            "rt" | "rp" | "rtc" | "template" | "script" | "style" | "sup" | "math"
+        ) || epub_notes::noteref(node)
+        {
+            skip = node.range().end;
+            continue;
+        }
+        let block = matches!(
+            tag,
+            "p" | "div" | "li" | "td" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        );
+        if block || matches!(tag, "br" | "hr") {
+            if block {
+                end = node.range().end;
+            }
+            pending.clear();
+            left = false;
+            continue;
+        }
+        if pos >= end {
+            continue;
+        }
+        if is_image(node) && left {
+            pending.push(node.id());
+        } else if node.is_text()
+            && text::prose_word(node.text().unwrap_or_default())
+            && !node
+                .ancestors()
+                .any(|a| matches!(a.tag_name().name(), "svg" | "image"))
+        {
+            result.extend(pending.drain(..));
+            left = true;
         }
     }
-    None
+    result
 }
 
 impl ImageRules {
@@ -1550,8 +1614,7 @@ impl<'a> ImageEvidence<'a> {
             let tag = a.tag_name().name();
             evidence.linked |= tag == "a" && a.has_attribute("href");
             evidence.reference |= epub_notes::noteref(a);
-            evidence.definition |=
-                crate::publisher_styles::role(a) == Some("footnote") || tag == "dd";
+            evidence.definition |= chapter::definition(a) || tag == "dd";
             evidence.figure |= tag == "figure";
             for word in [
                 a.attribute("class"),
@@ -1562,19 +1625,13 @@ impl<'a> ImageEvidence<'a> {
             .flatten()
             .flat_map(str::split_ascii_whitespace)
             {
-                match word.to_ascii_lowercase().trim_start_matches("doc-") {
-                    "cover" | "cover-image" | "figure" | "illustration" => evidence.figure = true,
-                    "noteref" | "note-icon" | "footnote-ref" | "zhushi" => {
-                        evidence.reference = true
-                    }
-                    "footnote-item" | "endnote-item" | "duokan-footnote-item" => {
-                        evidence.definition = true
-                    }
-                    _ => {}
-                }
+                evidence.figure |= matches!(
+                    word.to_ascii_lowercase().trim_start_matches("doc-"),
+                    "cover" | "cover-image" | "figure" | "illustration"
+                );
             }
         }
-        evidence.prose = paragraph_id(node).is_some_and(|id| rules.prose.contains(&id));
+        evidence.reference &= !evidence.definition;
         evidence
     }
 
@@ -1746,21 +1803,19 @@ impl SegmentedChapter {
             }
         }
 
-        // Index prose once even for thousands of images in the same paragraph.
-        if !refs.is_empty() {
-            rules.prose.extend(
-                text_nodes(body)
-                    .filter(|n| n.text().is_some_and(|s| !s.trim().is_empty()))
-                    .filter_map(paragraph_id),
-            );
-        }
+        let prose = if refs.is_empty() {
+            HashSet::new()
+        } else {
+            prose_images(body)
+        };
         // Capture evidence on the original nodes, before any SVG flattening.
         let mut occurrences: Vec<_> = body
             .descendants()
             .filter(|n| is_image(*n))
             .map(|node| {
                 let image = image_source(node).and_then(|src| refs.get(src)).copied();
-                let evidence = ImageEvidence::capture(node, &mut rules);
+                let mut evidence = ImageEvidence::capture(node, &mut rules);
+                evidence.prose = prose.contains(&node.id());
                 let raster = image
                     .and_then(|i| readable.get(&i))
                     .and_then(|&index| chapter.images[index].2.as_ref());
@@ -2130,8 +2185,12 @@ mod image_pipeline_tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     fn fixture(path: &Path, body: &str, css: &str) -> Result<()> {
+        fixture_with_width(path, body, css, 512)
+    }
+
+    fn fixture_with_width(path: &Path, body: &str, css: &str, width: u32) -> Result<()> {
         let mut png = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(512, 512).write_to(&mut png, image::ImageFormat::Png)?;
+        image::DynamicImage::new_rgb8(width, 512).write_to(&mut png, image::ImageFormat::Png)?;
         let mut zip = ZipWriter::new(File::create(path)?);
         let page =
             format!("<html><head><link rel='stylesheet' href='book.css'/></head>{body}</html>");
@@ -2155,6 +2214,127 @@ mod image_pipeline_tests {
             zip.write_all(bytes)?;
         }
         zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn wide_plates_next_to_note_numbers_keep_their_block_slots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("plates.epub");
+        fixture_with_width(
+            &path,
+            "<body><h2>第一章</h2><p><img src='art.png'/>[1]</p>\
+             <p><sup><a role='doc-noteref' href='#fn1'>注一</a></sup><img src='art.png'/></p>\
+             <p>图说<br/><img src='art.png'/><br/>下文</p>\
+             <aside role='doc-footnote' id='fn1'>原注</aside></body>",
+            "",
+            1536,
+        )?;
+        let prepared = prepare(&mut File::open(path)?, false, None)?;
+        let ch = &prepared.chapters[0];
+        assert_eq!(ch.slots.len(), 3);
+        for (slot, detail, _) in &ch.slots {
+            assert_eq!(
+                (
+                    detail.kind,
+                    detail.placement,
+                    detail.action,
+                    slot.offset_utf16
+                ),
+                ("illustration", "block", "zoom", None)
+            );
+        }
+        assert!(ch.lines.iter().any(|s| s == "[1]"));
+        assert!(ch.notes.iter().any(|note| note.paragraph > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_definition_paragraphs_are_preserved_without_supplying_body_context() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("definition.epub");
+        fixture(
+            &path,
+            "<body><aside role='doc-footnote' id='fn1'><h3>注释</h3>\
+             <div><p>第一段</p><p>注中<img src='art.png'/>插图</p></div></aside>\
+             <h1>第一章</h1><p>甲<img src='art.png'/>乙<a role='doc-noteref' href='#fn1'>[1]</a></p></body>",
+            "",
+        )?;
+        let prepared = prepare(&mut File::open(path)?, false, None)?;
+        let ch = &prepared.chapters[0];
+        assert_eq!(ch.title, "第一章");
+        let heading = ch.title_meta["headingParagraphIndex"].as_u64().unwrap() as usize;
+        assert_eq!(ch.lines[heading], "第一章");
+        assert!(ch.lines.iter().any(|s| s == "第一段"));
+        assert_eq!(ch.slots[0].1.placement, "block");
+        assert_eq!(ch.slots[1].0.offset_utf16, Some(1));
+        assert_eq!(ch.lines.last().unwrap(), "甲乙[1]");
+        assert!(
+            ch.notes
+                .iter()
+                .any(|n| n.paragraph > heading && n.start == 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_spine_item_does_not_suppress_its_neighbors_notes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("partial.epub");
+        let mut zip = ZipWriter::new(File::create(&path)?);
+        for (name, xml) in [
+            (
+                "book.opf",
+                "<package><manifest>
+                <item id='a' href='a.xhtml'/><item id='b' href='b.xhtml'/>
+                <item id='c' href='c.xhtml'/><item id='d' href='d.xhtml'/>
+                </manifest><spine><itemref idref='a'/><itemref idref='b'/>
+                <itemref idref='c'/><itemref idref='d'/></spine></package>",
+            ),
+            (
+                "a.xhtml",
+                "<body><p>甲<a role='doc-noteref' href='#fn1'>[1]</a></p><aside id='fn1'>甲注</aside></body>",
+            ),
+            ("b.xhtml", "<body><p>保留<![CDATA[不对齐]]>本章</p></body>"),
+            ("c.xhtml", "<!-- broken"),
+            (
+                "d.xhtml",
+                "<body><p>𠮷乙<a role='doc-noteref' href='#fn1'>[1]</a></p><aside id='fn1'>乙注</aside></body>",
+            ),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(xml.as_bytes())?;
+        }
+        zip.finish()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let book = import(&mut p, &path, Mode::Link)?;
+        let mut query = p.db.prepare(
+            "SELECT s.href,l.start_utf16,d.body_text FROM epub_links l
+             JOIN local_books b ON b.id=l.book_id AND b.semantic_generation=l.generation
+             JOIN spine_items s ON s.id=l.spine_id AND s.ordinal=l.chapter_index
+             JOIN epub_definitions d ON d.book_id=l.book_id AND d.generation=l.generation
+              AND d.definition_id=l.definition_id
+             WHERE l.book_id=? AND l.channel='annotation' AND b.semantic_version>=1
+               AND b.semantic_generation>0 ORDER BY s.ordinal",
+        )?;
+        let rows = query
+            .query_map([&book], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [
+                ("a.xhtml".into(), 1, "甲注".into()),
+                ("d.xhtml".into(), 3, "乙注".into())
+            ]
+        );
+        let middle = ps_db::content::read_chapter_content(&p.db, &format!("{book}-1"))?;
+        assert!(middle.paragraphs[0].starts_with("保留"));
         Ok(())
     }
 
@@ -2312,11 +2492,11 @@ mod image_pipeline_tests {
             assert_eq!(restored.paragraphs, original.paragraphs);
             assert_eq!(restored.html.as_deref(), Some(html));
             assert!(p.db.query_row(
-                "SELECT count(*)=2 AND min(classifier_version)=1 AND count(semantic)=2
+                "SELECT count(*)=2 AND min(classifier_version)=?2 AND max(classifier_version)=?2 AND count(semantic)=2
                  AND count(placement)=2 AND count(action)=2 AND count(confidence)=2
                  AND count(size_source)=2 AND sum(kind='note-icon' AND offset_utf16=2)=1
-                 AND sum(kind='illustration' AND offset_utf16 IS NULL)=1 FROM spine_image_slots WHERE spine_id=?",
-                [&spine], |r| r.get::<_, bool>(0))?);
+                 AND sum(kind='illustration' AND offset_utf16 IS NULL)=1 FROM spine_image_slots WHERE spine_id=?1",
+                params![spine, EPUB_CLASSIFIER_VERSION], |r| r.get::<_, bool>(0))?);
         }
         let tx = p.db.unchecked_transaction()?;
         ps_db::content::write_chapter_content(

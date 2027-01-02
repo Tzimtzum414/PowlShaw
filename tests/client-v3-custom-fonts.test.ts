@@ -17,7 +17,6 @@ import {
 import { ReaderFontFaces, readingFonts } from "../apps/client/src/reader/ReaderTypographyDrawer";
 
 vi.mock("@/components/primitives", () => ({ Icon: () => null }));
-vi.mock("@/ports/client-port", () => ({}));
 vi.mock("@/reader/mark-ranges", () => import("../apps/client/src/reader/mark-ranges"));
 vi.mock("@/lib/v3-tokens", () => import("../apps/client/src/lib/v3-tokens"));
 

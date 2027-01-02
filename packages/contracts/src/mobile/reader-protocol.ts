@@ -1,7 +1,20 @@
-import { z } from "zod";
+import type {
+  ReaderAnnotationCompleteness,
+  ReaderAnnotationKind,
+  ReaderAnnotationMissingReason,
+  ReaderDefinitionLocation,
+  ReaderInlineAnchor,
+  ReaderInlineTargetCandidate,
+  ReaderInternalTarget,
+  ReaderPreviewKind,
+  ReaderSemanticVersions,
+  PureFootnoteRun,
+} from "../reader/annotation-semantics.ts";
 import type { ComicLocator } from "./comic-layout.ts";
 import type { MarkColor } from "./extra-dim.ts";
 import type { TextLocator } from "./text-locator.ts";
+
+export * from "../reader/annotation-semantics.ts";
 
 export interface ReaderEnvelope<T> {
   readonly protocol: 1;
@@ -13,31 +26,6 @@ export interface ReaderEnvelope<T> {
   readonly payload: T;
 }
 
-export interface ReaderInlineNote {
-  readonly id: string;
-  readonly label: string;
-  readonly body: string;
-  readonly kind?: ReaderAnnotationKind;
-  readonly targetChapterIndex?: number | null;
-  readonly targetParagraphIndex?: number | null;
-  readonly targetOffsetUtf16?: number | null;
-  readonly startUtf16?: number;
-  readonly endUtf16?: number;
-  readonly seriesKey?: string | null;
-  readonly truncated?: boolean;
-}
-
-export type ReaderAnnotationKind =
-  | "footnote"
-  | "endnote"
-  | "citation"
-  | "glossary"
-  | "annotation"
-  | "index"
-  | "cross_reference"
-  | "reference";
-export type ReaderPreviewKind = "definition" | "excerpt" | "image" | "candidates" | "unavailable";
-
 /** Legacy navigation kinds may survive as originalKind on in-place previews. */
 export type ReaderNavigationKind =
   | "toc"
@@ -48,69 +36,7 @@ export type ReaderNavigationKind =
   | "page_reference"
   | "index_reference";
 
-export type ReaderInlineAnchor =
-  | {
-      readonly type: "text";
-      readonly startUtf16: number;
-      readonly endUtf16: number;
-      readonly label: string;
-    }
-  | {
-      readonly type: "image";
-      readonly occurrence: number;
-      readonly offsetUtf16?: number;
-      readonly label: string;
-    }
-  | {
-      readonly type: "point";
-      readonly offsetUtf16: number;
-      readonly occurrence?: number;
-      readonly label: string;
-    };
-
-export type ReaderInternalTarget =
-  | {
-      readonly type: "chapter";
-      readonly chapterKey: string;
-      readonly chapterIndex: number;
-    }
-  | {
-      readonly type: "text";
-      readonly chapterKey: string;
-      readonly chapterIndex: number;
-      readonly paragraphIndex: number;
-      readonly startUtf16: number;
-      readonly endUtf16?: number;
-      readonly exact?: string;
-    }
-  | {
-      readonly type: "image";
-      readonly chapterKey: string;
-      readonly chapterIndex: number;
-      readonly occurrence: number;
-      readonly alt?: string;
-      readonly caption?: string;
-      readonly paragraphIndex?: number;
-      readonly offsetUtf16?: number;
-    }
-  | {
-      readonly type: "auxiliary";
-      readonly documentKey: string;
-      readonly fragment?: string | null;
-    };
-
-export interface ReaderInlineTargetCandidate {
-  readonly id: string;
-  readonly label: string;
-  readonly target: ReaderInternalTarget;
-  readonly previewKind: ReaderPreviewKind;
-  readonly excerpt?: string;
-  readonly printedPageLabel?: string;
-  readonly imageOccurrence?: number;
-  readonly hasHeimu?: boolean;
-}
-
-export interface ReaderInlineRefBase {
+export interface ReaderInlineRefBase extends Partial<ReaderSemanticVersions> {
   readonly id: string;
   readonly anchor: ReaderInlineAnchor;
   readonly groupId?: string;
@@ -123,6 +49,7 @@ export interface ReaderAnnotationRef extends ReaderInlineRefBase {
   readonly channel: "annotation";
   readonly kind: ReaderAnnotationKind;
   readonly definitionId: string;
+  readonly definitionLocation?: ReaderDefinitionLocation;
   readonly seriesKey?: string;
   readonly presentation?: "marker" | "term" | "phrase" | "icon";
   readonly target?: ReaderInternalTarget;
@@ -132,6 +59,9 @@ export interface ReaderAnnotationRef extends ReaderInlineRefBase {
   readonly targetOccurrence?: number;
   readonly sourceRange?: { readonly startUtf16: number; readonly endUtf16: number };
   readonly candidates?: readonly ReaderInlineTargetCandidate[];
+  readonly completeness?: ReaderAnnotationCompleteness;
+  readonly missingReason?: ReaderAnnotationMissingReason;
+  readonly source?: string;
   readonly hasHeimu?: boolean;
 }
 
@@ -144,32 +74,16 @@ export interface ReaderNavigationRef extends ReaderInlineRefBase {
 
 export type ReaderInlineReference = ReaderAnnotationRef | ReaderNavigationRef;
 
-export interface ReaderAnnotationBody {
-  readonly id: string;
-  readonly body: string;
-  readonly runs?: readonly PureFootnoteRun[];
-  readonly truncated?: boolean;
-  readonly target?: ReaderInternalTarget;
-  readonly kind?: ReaderAnnotationKind;
-  readonly previewKind?: ReaderPreviewKind;
-  readonly printedPageLabel?: string;
-  readonly sourceRange?: { readonly startUtf16: number; readonly endUtf16: number };
-  readonly candidates?: readonly ReaderInlineTargetCandidate[];
-  readonly image?: {
-    readonly occurrence: number;
-    readonly alt?: string;
-    readonly caption?: string;
-  };
-  readonly hasHeimu?: boolean;
-}
-
 /** Printed labels (including Roman numerals and ranges) are never reader page numbers.
  * An unresolved label can still be displayed without inventing a destination.
  */
 export interface ReaderIndexPageRef {
   readonly printedPageLabel: string;
   readonly definitionId?: string;
+  readonly definitionLocation?: ReaderDefinitionLocation;
+  readonly semanticGeneration?: number;
   readonly previewKind?: ReaderPreviewKind;
+  readonly missingReason?: ReaderAnnotationMissingReason;
   readonly target?: ReaderInternalTarget;
   readonly candidates?: readonly ReaderInlineTargetCandidate[];
   readonly hasHeimu?: boolean;
@@ -200,16 +114,6 @@ export interface ChapterTitleMetadata {
   readonly headingLevel?: 1 | 2 | 3 | 4 | 5 | 6 | null;
   readonly independentTitle?: string | null;
 }
-
-// Footnotes cross the port as literal text runs. No markup or resource fields.
-export const pureFootnoteRunSchema = z.union([
-  z.strictObject({ type: z.literal("break") }),
-  z.strictObject({
-    type: z.enum(["text", "em", "strong", "sup", "sub"]),
-    text: z.string().refine((text) => !/<\/?[a-z!][^>]*>/iu.test(text)),
-  }),
-]);
-export type PureFootnoteRun = z.infer<typeof pureFootnoteRunSchema>;
 
 export type ReaderPosition = { spineItemId: string; locator: TextLocator } | ComicLocator;
 export type ReaderCommand =

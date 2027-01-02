@@ -1,4 +1,20 @@
 import type { ReadingBookRow, ReadingEssayRow } from "../entities/reading";
+import type { ReadingDownloadChapterV3 } from "../mobile/v3/reading.ts";
+
+export * from "./reading-projection.ts";
+
+/** Shared by authorized views and downloads. Legacy chapters may omit semantics and status. */
+export type ReadingChapterSnapshotDto = Readonly<
+  Pick<ReadingDownloadChapterV3, "chapterIndex" | "semantics" | "semanticsStatus">
+>;
+
+/** A readable snapshot can still need a rebuild to recover a missing note. */
+export interface ReadingRebuildStateDto {
+  readonly status: "pending_rebuild" | "source_required" | "newer_version" | "unavailable";
+  readonly contentRevision: number;
+  readonly message: string;
+  readonly canRequest: boolean;
+}
 
 export interface ReadingScheduleWeekDto {
   weekNumber: number;

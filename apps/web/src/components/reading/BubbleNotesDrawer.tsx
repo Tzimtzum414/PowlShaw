@@ -25,6 +25,10 @@ import type { CapturedSelectionAnchor } from "@/lib/ui/bubble-anchors";
 import { formatRetryAfterMessage, parseRetryAfterSeconds } from "@/lib/ui/rate-limit-notice";
 import { useRetryCooldown } from "@/lib/ui/use-retry-cooldown";
 import { PublicSignature } from "@/components/editorial/PublicSignature";
+import { readerAnnotationCopy } from "./readingNoteCopy";
+
+/** Only reader contributions belong in the drawer. Book notes have their own viewer. */
+type BubbleComposeMode = "quote" | "chapter_note";
 
 export interface BubbleNotesDrawerProps {
   readonly open: boolean;
@@ -52,7 +56,7 @@ export interface BubbleNotesDrawerProps {
   readonly onClearFocusedParagraph: () => void;
   readonly pendingAnchor: CapturedSelectionAnchor | null;
   readonly onClearPendingAnchor: () => void;
-  readonly initialComposeMode?: "quote" | "chapter_note";
+  readonly initialComposeMode?: BubbleComposeMode;
   readonly onShareBubble?: ((bubble: MarginBubbleViewDto) => void) | undefined;
   readonly onMutated: () => Promise<void>;
 }
@@ -61,7 +65,7 @@ export interface BubbleNotesDrawerProps {
  * Overlay Co-Reading & Work Margin Bubble Drawer (`07 §3.1, §3.3`, `D75`).
  * - Desktop `>= 640px`: right-side overlay sheet (zero prose squeeze).
  * - Mobile `< 640px`: `68svh` bottom-anchored sheet (`PaperDrawer mobileBottom`).
- * - Pins dedicated 「整章总批 (Chapter Notes)」 slot at top using `CHAPTER_NOTE_PARAGRAPH_INDEX = -1`.
+ * - The 整章批注 tab uses `CHAPTER_NOTE_PARAGRAPH_INDEX = -1`.
  */
 export function BubbleNotesDrawer({
   open,
@@ -72,7 +76,7 @@ export function BubbleNotesDrawer({
   targetType,
   targetRef,
   chapterIndex,
-  bubbles,
+  bubbles: inputBubbles,
   reboundParagraphByBubbleRef,
   coReaderOptions,
   ownAuthors,
@@ -90,14 +94,19 @@ export function BubbleNotesDrawer({
 
   const readingCopy = catalog.pages.reading;
   const p5 = useExtraCopy("p5").reading;
+  const annotations = targetType === "book_chapter" ? readerAnnotationCopy : undefined;
+  const drawerTitle = title ?? annotations?.heading ?? p5.notesDrawerHeading;
+  const quoteTitle = annotations?.quote ?? p5.quoteDrawerTabLabel;
+  const chapterNotesTitle =
+    chapterNoteLabel ?? annotations?.chapter ?? readingCopy.chapterNotesHeading;
   const composerSectionRef = useRef<HTMLElement | null>(null);
 
   const [scopeFilter, setScopeFilter] = useState<"all" | "mine">("all");
   const [partnerFilter, setPartnerFilter] = useState<string>("");
   const [tabOverride, setTabOverride] = useState<{
-    readonly mode: "quote" | "chapter_note";
+    readonly mode: BubbleComposeMode;
     readonly anchor: CapturedSelectionAnchor | null;
-    readonly initial: "quote" | "chapter_note";
+    readonly initial: BubbleComposeMode;
     readonly focused: number | null;
   } | null>(null);
   const [authorSlug, setAuthorSlug] = useState<string>(
@@ -148,8 +157,12 @@ export function BubbleNotesDrawer({
       ? tabOverride.mode
       : null;
 
-  const effectiveComposeMode: "quote" | "chapter_note" =
+  const effectiveComposeMode: BubbleComposeMode =
     activeTabOverride ?? (pendingAnchor ? "quote" : initialComposeMode);
+  const composerTitle =
+    effectiveComposeMode === "chapter_note"
+      ? chapterNotesTitle
+      : (annotations?.quote ?? p5.composerHeading);
 
   useEffect(() => {
     if (!open || pendingAnchor === null || !canWrite) return;
@@ -159,6 +172,20 @@ export function BubbleNotesDrawer({
     return () => window.cancelAnimationFrame(frameId);
   }, [open, pendingAnchor, canWrite]);
 
+  // Only reader threads carry an explicit chapter flag. A book note without that
+  // flag must not fall through to the quote tab, even in the unfiltered counts.
+  const bubbles = useMemo(
+    () =>
+      targetType === "book_chapter"
+        ? inputBubbles.filter(
+            (bubble) =>
+              typeof bubble.isChapterNote === "boolean" &&
+              (bubble.visibility === "co_reading_shared" ||
+                (bubble.visibility === "private_self" && bubble.isMine === true)),
+          )
+        : inputBubbles,
+    [inputBubbles, targetType],
+  );
   const totalChapterNotesCount = useMemo(
     () => bubbles.filter((bubble) => bubble.isChapterNote).length,
     [bubbles],
@@ -323,7 +350,7 @@ export function BubbleNotesDrawer({
       return;
     }
     event.preventDefault();
-    const nextMode: "quote" | "chapter_note" =
+    const nextMode: BubbleComposeMode =
       event.key === "Home"
         ? "quote"
         : event.key === "End"
@@ -676,8 +703,7 @@ export function BubbleNotesDrawer({
     );
   };
 
-  const chapterNotesTitle = chapterNoteLabel ?? readingCopy.chapterNotesHeading;
-  const switchTab = (mode: "quote" | "chapter_note") => {
+  const switchTab = (mode: BubbleComposeMode) => {
     setTabOverride({
       mode,
       anchor: pendingAnchor,
@@ -690,7 +716,7 @@ export function BubbleNotesDrawer({
     <PaperDrawer
       open={open}
       onClose={handleDrawerClose}
-      title={title ?? p5.notesDrawerHeading}
+      title={drawerTitle}
       mobileBottom={true}
       widthClass="sm:w-[clamp(300px,44dvw,360px)] lg:w-[360px] xl:w-[384px]"
       bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -702,7 +728,7 @@ export function BubbleNotesDrawer({
           {/* Single-Mode Hairline Underline Switch (`划线批注` | `整章批注` — never stacked simultaneously) */}
           <div
             role="tablist"
-            aria-label={title ?? p5.notesDrawerHeading}
+            aria-label={drawerTitle}
             className="flex items-center gap-5 border-b border-[var(--border-hair)] font-[family-name:var(--font-ui)] text-[12.5px] font-medium"
           >
             <button
@@ -721,7 +747,7 @@ export function BubbleNotesDrawer({
                   : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
               }`}
             >
-              <span>{p5.quoteDrawerTabLabel}</span>
+              <span>{quoteTitle}</span>
               <span className="font-[family-name:var(--font-mono)] text-[12px] tabular-nums">
                 ({totalQuoteBubblesCount})
               </span>
@@ -806,7 +832,11 @@ export function BubbleNotesDrawer({
               className="flex flex-col gap-2.5"
             >
               {chapterNotes.length === 0 ? (
-                <EmptyState message={p5.chapterNotesEmpty} showWatermark={false} className="py-7" />
+                <EmptyState
+                  message={annotations?.empty(chapterNotesTitle) ?? p5.chapterNotesEmpty}
+                  showWatermark={false}
+                  className="py-7"
+                />
               ) : (
                 <div className="flex flex-col gap-2.5">{chapterNotes.map(renderBubbleCard)}</div>
               )}
@@ -824,7 +854,7 @@ export function BubbleNotesDrawer({
                     {formatSiteCopy(p5.quoteParagraphLabelTemplate, {
                       paragraph: focusedParagraphIndex + 1,
                     })}{" "}
-                    · {p5.quoteBubblesHeading} ({quoteBubbles.length})
+                    · {annotations?.quote ?? p5.quoteBubblesHeading} ({quoteBubbles.length})
                   </span>
                   <button
                     type="button"
@@ -838,7 +868,7 @@ export function BubbleNotesDrawer({
 
               {quoteBubbles.length === 0 ? (
                 <EmptyState
-                  message={catalog.empty.readingChapterBubbles}
+                  message={annotations?.empty(quoteTitle) ?? catalog.empty.readingChapterBubbles}
                   showWatermark={false}
                   className="py-7"
                 />
@@ -852,18 +882,16 @@ export function BubbleNotesDrawer({
         {/* Docked Bottom Single-Mode Composer (strictly matches active tab & fits above mobile keyboards) */}
         <section
           ref={composerSectionRef}
-          aria-label={
-            effectiveComposeMode === "chapter_note" ? chapterNotesTitle : p5.composerHeading
-          }
+          aria-label={composerTitle}
           className="shrink-0 border-t border-[var(--border-hair)] bg-[var(--bg-whisper)] px-3 pt-2.5 pb-2.5 sm:border-t-2 sm:border-t-[var(--ink-primary)] sm:p-3.5"
         >
           {!canWrite ? (
             <p className="m-0 font-[family-name:var(--font-ui)] text-[12px] font-medium leading-[1.6] text-[var(--ink-muted)]">
-              {p5.composerReadonlyBlocked}
+              {annotations?.readOnly ?? p5.composerReadonlyBlocked}
             </p>
           ) : effectiveComposeMode === "quote" && !pendingAnchor ? (
             <p className="m-0 font-[family-name:var(--font-ui)] text-[12px] font-medium leading-[1.55] text-[var(--ink-muted)]">
-              {p5.composerNoSelectionHint}
+              {annotations?.noSelection ?? p5.composerNoSelectionHint}
             </p>
           ) : (
             <form
@@ -873,11 +901,11 @@ export function BubbleNotesDrawer({
               {effectiveComposeMode === "quote" && pendingAnchor ? (
                 <div className="border-l-2 border-[var(--accent-vermilion)] bg-[var(--bg-sheet)] px-2.5 py-1.5">
                   <div className="flex items-center justify-between gap-2 font-[family-name:var(--font-ui)] text-[12px] font-medium text-[var(--ink-muted)]">
-                    <span>{p5.composerSelectedQuoteLabel}</span>
+                    <span>{annotations?.selectedText ?? p5.composerSelectedQuoteLabel}</span>
                     <button
                       type="button"
                       onClick={onClearPendingAnchor}
-                      aria-label={p5.replyCancelAction}
+                      aria-label={annotations?.clearSelection ?? p5.replyCancelAction}
                       className="inline-flex min-h-[28px] min-w-[28px] cursor-pointer items-center justify-center border-0 bg-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px]"
                     >
                       ×
@@ -891,9 +919,7 @@ export function BubbleNotesDrawer({
 
               <HairlineTextarea
                 key={effectiveComposeMode}
-                label={
-                  effectiveComposeMode === "chapter_note" ? chapterNotesTitle : p5.composerHeading
-                }
+                label={composerTitle}
                 required={effectiveComposeMode === "chapter_note"}
                 containerClassName="[&>label]:sr-only"
                 className="py-1.5 leading-[1.6] max-sm:text-[16px]"
@@ -901,8 +927,8 @@ export function BubbleNotesDrawer({
                 maxLength={1000}
                 placeholder={
                   effectiveComposeMode === "chapter_note"
-                    ? readingCopy.chapterNotePlaceholder
-                    : p5.composerNotePlaceholder
+                    ? (annotations?.chapterPlaceholder ?? readingCopy.chapterNotePlaceholder)
+                    : (annotations?.quotePlaceholder ?? p5.composerNotePlaceholder)
                 }
                 value={noteText}
                 onChange={(e) => setNoteText(e.target.value)}

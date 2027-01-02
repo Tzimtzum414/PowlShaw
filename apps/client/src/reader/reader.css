@@ -9,7 +9,8 @@ html:has(.ps-reader-root) {
   --reader-bottom: var(--ps-safe-bottom, 0px);
   --reader-pane-width: 0px;
   /* Surface variables are scoped to the reader, including its dialog portal. */
-  --reader-rule: color-mix(in oklab, var(--ink-primary) 62%, var(--bg-sheet));
+  --reader-rule: var(--border-control, var(--ink-secondary));
+  --reader-note-paper: var(--bg-sheet);
   --reader-note-ink: color-mix(
     in oklab,
     var(--reading-accent, var(--accent-vermilion-ink)) 65%,
@@ -20,6 +21,9 @@ html:has(.ps-reader-root) {
   --reader-kai: "Kaiti SC", KaiTi, STKaiti, "LXGW WenKai", var(--font-body-serif, serif);
   background-color: var(--bg-sheet);
   color: var(--ink-primary);
+}
+.ps-reader-root[data-reading-dark="true"] {
+  --reader-note-paper: var(--bg-whisper);
 }
 @media (prefers-reduced-motion: no-preference) {
   .ps-reader-root {
@@ -652,20 +656,96 @@ html:has(.ps-reader-root) {
   text-indent: calc(-1 * var(--reader-hang));
   overflow-wrap: anywhere;
 }
-.reader-flow-group:is([data-kind="box"], [data-kind="aside"], [data-kind="callout"]),
-.reader-paragraph:is([data-role="box"], [data-role="aside"], [data-role="callout"]),
-.reader-box,
-.reader-aside,
-.reader-callout {
+
+/* Keep endnotes in the chapter flow. Only the row owns a rule, never the list. */
+.reader-endnote-list {
+  --reader-fangsong: var(--font-marginalia, "Zhuque Fangsong", STFangsong, FangSong, serif);
+  margin-inline: 0;
+  padding: 0;
+  list-style: none;
+  text-indent: 0;
+}
+.reader-endnote {
+  display: grid;
+  grid-template-columns: max(44px, 2.8em) minmax(0, 1fr);
+  align-items: start;
+  gap: 0.5em;
+  padding-block: 0.65em;
+  border-block-start: 1px solid var(--reader-rule);
+}
+.reader-endnote > :first-child {
+  color: var(--reader-note-ink);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.reader-endnote > div {
+  min-inline-size: 0;
+}
+/* Legacy imports may only supply consecutive footnote paragraphs. */
+.reader-paragraph[data-role="footnote"]:not(
+    .reader-endnote-list *,
+    .reader-paragraph[data-role="footnote"] + *
+  ) {
+  margin-block-start: 1.5em;
+  padding-block-start: 0.75em;
+  border-block-start: 1px solid var(--reader-rule);
+}
+.reader-endnote-list,
+.reader-paragraph[data-role="footnote"] {
+  color: var(--ink-primary);
+  font-family: var(--font-marginalia, var(--reader-fangsong));
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.reader-paragraph[data-role="footnote"] > p {
+  --reader-hang: min(2.5em, 20%);
+  padding-inline-start: var(--reader-hang);
+  text-indent: calc(-1 * var(--reader-hang));
+}
+.reader-endnote :is(button, a[href]),
+.reader-paragraph[data-role="footnote"] .reader-internal-link[data-kind="backlink"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  max-inline-size: 100%;
+  vertical-align: middle;
+  color: var(--reader-note-ink);
+  font-variant-numeric: tabular-nums;
+  text-indent: 0;
+  overflow-wrap: anywhere;
+}
+.reader-endnote :focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: -2px;
+}
+
+/* Older imports can repeat a group's role on the paragraph inside it. */
+:is(
+  .reader-flow-group:is([data-kind="box"], [data-kind="aside"], [data-kind="callout"]),
+  .reader-paragraph:is([data-box], [data-role="box"], [data-role="aside"], [data-role="callout"]),
+  .reader-box,
+  .reader-aside,
+  .reader-callout
+) {
   box-sizing: border-box;
   min-inline-size: 0;
-  margin-block: 1em;
-  padding: 0.85em 1em;
-  border: 1px solid var(--reader-rule);
   border-radius: 0;
-  background: color-mix(in oklab, var(--ink-primary) 4%, var(--bg-sheet));
   color: var(--ink-primary);
   overflow-wrap: anywhere;
+
+  &:not(& *) {
+    margin-block: 1em;
+    padding: 0.85em 1em;
+    border: 1px solid var(--reader-rule);
+    background: color-mix(in oklab, var(--ink-primary) 4%, var(--bg-sheet));
+  }
+  /* Also cover nested groups framed by the canvas's data-box rule. */
+  & & {
+    padding: 0;
+    border: 0;
+  }
 }
 
 /* Use native two-line initials only when there is room for two lines of
@@ -1305,7 +1385,7 @@ span.reader-drop-cap {
 .reader-top button[aria-pressed="true"]:not(.ps-choice) {
   color: var(--reader-note-ink);
 }
-.reader-float:where(:not(.inline-note-popover)),
+.reader-float:where(:not(.inline-note-popover, .reader-preview-popover, .annotation-modal)),
 .reader-hud .reader-float {
   border-radius: var(--ps-radius-float);
   border: 1px solid var(--reader-rule);

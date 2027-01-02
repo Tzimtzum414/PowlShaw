@@ -176,15 +176,75 @@ function alignment(value: unknown) {
 
 const inlineKinds = new Set(["glyph", "rare-char", "inline", "formula", "note-icon", "emoji"]);
 
-export function legacyInlineKind(image: object) {
-  const { imageSemantic, imageKind } = imageFields(image);
-  if (typeof imageSemantic === "string" && inlineKinds.has(imageSemantic)) return imageSemantic;
-  if (typeof imageKind === "string" && inlineKinds.has(imageKind)) return imageKind;
+// Native blocks carry the slot under imageMetadata. Inline slots expose the
+// same fields directly. A formula's semantic alone says nothing about placement.
+function artwork(image: object | undefined, style?: object, fallback?: string) {
+  const slot = imageFields(image);
+  const meta = imageFields(slot.imageMetadata);
+  const publisher = imageFields(slot.publisherStyle ?? slot.publisherImageStyle);
+  const placement = meta.placement ?? slot.placement ?? slot.imagePlacement;
+  const semantic = meta.semantic ?? slot.semantic ?? slot.imageSemantic;
+  const kind = slot.imageKind ?? slot.kind ?? meta.kind ?? fallback;
+  const role = semantic === "note-marker" ? "note-icon" : (semantic ?? kind);
+  const inline = typeof role === "string" && inlineKinds.has(role) ? role : kind;
+  if (inline === "glyph" || inline === "rare-char" || inline === "note-icon" || inline === "emoji")
+    return { block: false as const, kind: inline };
+
+  const width = positive(slot.imageWidth) || positive(slot.width) || positive(meta.width);
+  const height = positive(slot.imageHeight) || positive(slot.height) || positive(meta.height);
+  const fixed = placement === "fixed" || kind === "fixed-page" || role === "fixed-page";
+  const display = slot.imageDisplay ?? publisher.imageDisplay ?? imageFields(style).imageDisplay;
+  // Old generic slots can be scans of a whole line with stale icon-sized em
+  // hints. Keep true inline math, small icons and marked ornaments in the line.
+  const wide = width > 64 && height > 0 && width > 2 * height;
+  const standalone = slot.imageUrl && typeof slot.text === "string" && !slot.text.trim();
+  if (
+    fixed ||
+    placement === "block" ||
+    role === "block" ||
+    role === "illustration" ||
+    kind === "block" ||
+    kind === "illustration" ||
+    (!kind && !semantic && slot.imageUrl) ||
+    (placement !== "inline" && display === "block") ||
+    (inline !== "formula" && role !== "ornament" && wide) ||
+    (standalone && placement !== "inline" && role !== "ornament" && role !== "icon")
+  )
+    return { block: true as const, fixed, ratio: width && height ? height / width : 0 };
+  return { block: false as const, kind: inline };
+}
+
+export function isBlockImage(image: object, style?: object) {
+  return artwork(image, style).block;
+}
+
+export function legacyInlineKind(image: object, style?: object) {
+  const { block, kind } = artwork(image, style);
+  if (!block && typeof kind === "string" && inlineKinds.has(kind)) return kind;
 }
 
 // Shared by visible images, masks, recovery labels and the book-page estimate.
 // Intrinsic pixels describe the source resolution, never the inline box.
 export function inlineImageMetrics(kind: string, image?: object, style?: object) {
+  const layout = artwork(image, style, kind);
+  if (layout.block) {
+    return {
+      block: true as const,
+      ratio: layout.ratio,
+      fixed: layout.fixed,
+      style: {
+        display: "block",
+        width: "100%",
+        height: "auto",
+        maxWidth: "100%",
+        maxHeight: "min(62dvh, calc(var(--reader-paged-height, 100cqh) - 3em))",
+        objectFit: "contain" as const,
+        marginInline: "auto",
+        breakInside: "avoid" as const,
+      },
+    };
+  }
+  if (typeof layout.kind === "string") kind = layout.kind;
   const slot = imageFields(image);
   const legacy = imageFields(slot.publisherStyle ?? slot.publisherImageStyle);
   const block = imageFields(style);
@@ -218,6 +278,7 @@ export function inlineImageMetrics(kind: string, image?: object, style?: object)
     alignment(block.imageVerticalAlign) ??
     (note || formula ? "middle" : "-0.12em");
   return {
+    block: false as const,
     widthEm,
     heightEm,
     verticalAlign,
@@ -241,17 +302,21 @@ function bodyMetrics(chapter: Chapter): BodyMetrics {
   let lines = 0;
   let inline = 0;
   let imageSignature = "";
+  let fixedPages = 0;
   function measure(kind: string, image?: object, style?: object) {
     const metrics = inlineImageMetrics(kind, image, style);
+    if (metrics.block) {
+      if (metrics.fixed) fixedPages++;
+      else blocks.push(metrics.ratio);
+      return;
+    }
     inline += metrics.weight;
     imageSignature += metrics.widthEm + "/" + metrics.heightEm + "/" + metrics.verticalAlign + ",";
   }
-  let fixedPages = 0;
 
   for (const paragraph of paragraphs) {
     const { imageKind, imageUrl, inlineImages, inlineRefs, index } = paragraph;
-    const legacyKind = imageUrl && legacyInlineKind(paragraph);
-    if (imageUrl?.trim() && !legacyKind && imageKind === "fixed-page") {
+    if (imageUrl?.trim() && imageKind === "fixed-page") {
       fixedPages++;
       continue;
     }
@@ -291,14 +356,9 @@ function bodyMetrics(chapter: Chapter): BodyMetrics {
       measure(slot.kind, slot, style);
     }
     inline += points.size * 0.7;
-    if (imageUrl?.trim()) {
-      if (!legacyKind && (!imageKind || imageKind === "illustration")) {
-        const width = positive(paragraph.imageWidth);
-        blocks.push(width ? positive(paragraph.imageHeight) / width : 0);
-      } else if (!hasSlot) {
-        measure(legacyKind || imageKind || "inline", paragraph, style);
-      }
-    }
+    if (imageUrl?.trim() && (!hasSlot || isBlockImage(paragraph, style)))
+      measure(imageKind ?? "", paragraph, style);
+    for (const slot of paragraph.additionalBlockImages ?? []) measure(slot.kind, slot, style);
     if (chars || inline !== before) lines++;
   }
 
@@ -309,9 +369,8 @@ function bodyMetrics(chapter: Chapter): BodyMetrics {
     else if (html) {
       for (const [tag] of html.matchAll(/<img\b[^>]*>/gi)) {
         const kind = /\bdata-(?:ps-)?(?:image-)?kind\s*=\s*["']?([\w-]+)/i.exec(tag)?.[1];
-        if (kind === "fixed-page") fixedPages++;
-        else if (kind === "illustration" || (!kind && !text)) blocks.push(0);
-        else measure(kind ?? "inline");
+        const placement = /\bdata-(?:ps-)?(?:image-)?placement\s*=\s*["']?([\w-]+)/i.exec(tag)?.[1];
+        measure(kind ?? (text ? "inline" : "illustration"), { placement });
       }
     }
   }

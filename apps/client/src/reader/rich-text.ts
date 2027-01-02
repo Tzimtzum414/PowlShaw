@@ -142,7 +142,10 @@ function mountedImage(chapter: ReaderChapter, target: ImageTarget) {
       }
     | undefined;
   for (const paragraph of chapter.paragraphs) {
-    for (const slot of paragraph.inlineImages ?? []) {
+    for (const slot of [
+      ...(paragraph.inlineImages ?? []),
+      ...(paragraph.additionalBlockImages ?? []),
+    ]) {
       if (slot?.occurrence !== target.occurrence) continue;
       if (match || (target.offsetUtf16 != null && slot.offsetUtf16 !== target.offsetUtf16)) return;
       if ("paragraph" in slot && slot.paragraph !== paragraph.index) return;
@@ -151,7 +154,7 @@ function mountedImage(chapter: ReaderChapter, target: ImageTarget) {
         url: slot.url,
         alt: slot.alt,
         ordinal: "ordinal" in slot ? slot.ordinal : undefined,
-        fixed: false,
+        fixed: slot.kind === "fixed-page",
       };
     }
     const meta = "imageMetadata" in paragraph ? paragraph.imageMetadata : undefined;

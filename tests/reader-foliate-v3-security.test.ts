@@ -5,7 +5,16 @@ import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Browser, Page } from "../node_modules/.pnpm/node_modules/playwright-core";
 import { buildCanonicalParagraph } from "@powlshaw/reader-core";
-import { readerCsp, readerResourceUrl } from "@powlshaw/reader-foliate";
+import {
+  readerCsp,
+  readerResourceUrl,
+  resolveReaderTarget,
+  sanitizeChapter,
+} from "@powlshaw/reader-foliate";
+import {
+  DomUtils,
+  parseDocument,
+} from "../node_modules/.pnpm/node_modules/htmlparser2/dist/index.js";
 
 const root = resolve("packages/reader-foliate");
 it("pins the MIT subset and never enables scripts or PDF", () => {
@@ -62,6 +71,88 @@ it("limits URLs and CSP to the correct platform origin", () => {
   ])
     expect(() => readerResourceUrl("ios", "s", path)).toThrow();
   expect(() => readerResourceUrl("ios", "../s", "image")).toThrow();
+});
+
+describe("Foliate • scoped EPUB note extraction", () => {
+  // Only the inert fragment input is supplied here. The browser suite below
+  // exercises the real document, frame policy and renderer lifecycle.
+  const owner = {
+    implementation: {
+      createHTMLDocument: () => ({
+        createRange: () => ({
+          selectNodeContents() {},
+          createContextualFragment(source: string) {
+            const fragment = parseDocument(source, { recognizeSelfClosing: true });
+            for (const leaf of DomUtils.find(
+              (node) => node.type === "text",
+              fragment.children,
+              true,
+              Infinity,
+            )) {
+              Object.assign(leaf, { textContent: DomUtils.textContent(leaf) });
+            }
+            for (const el of DomUtils.findAll(() => true, fragment.children)) {
+              Object.assign(el, {
+                namespaceURI: "http://www.w3.org/1999/xhtml",
+                localName: el.name,
+                id: el.attribs["id"],
+                getAttribute: (name: string) => el.attribs[name] ?? null,
+              });
+            }
+            return fragment;
+          },
+        }),
+      }),
+    },
+  } as unknown as Document;
+
+  it("resolves the exact spine path in both directions without consuming a local namesake", () => {
+    const page = "OPS/text/a.xhtml";
+    const target = "OPS/notes/b.xhtml#fn5";
+    const chapter = sanitizeChapter(
+      '<h5>𠮷甲<a id="r5" role="doc-noteref" href="../notes/b.xhtml#fn%35">[5]</a>乙</h5><p id="fn5">同名正文</p>',
+      owner,
+      { documentPath: page },
+    );
+    expect(chapter.nodes[0]).toMatchObject({
+      tag: "h5",
+      children: [{ text: "𠮷甲" }, { role: "noteref", id: "r5", target }, { text: "乙" }],
+    });
+    expect(chapter.footnotes.size).toBe(0);
+    expect(buildCanonicalParagraph(chapter.nodes).canonicalText).toBe("𠮷甲乙同名正文");
+    expect(resolveReaderTarget("../text/a.xhtml#r5", "OPS/notes/b.xhtml")).toBe(page + "#r5");
+    expect(resolveReaderTarget("./a.xhtml#r5", page)).toBe("r5");
+  });
+
+  it("retains both [5] candidates in source order without colliding with a publisher ID", () => {
+    const path = "OPS/notes/b.xhtml";
+    const key = path + "#fn5";
+    const notes = sanitizeChapter(
+      '<p id="ps-note-1">正文</p><p id="fn5">重复</p><p id="fn5">歧义</p>',
+      owner,
+      { documentPath: path, knownNoteTargets: new Set([key]) },
+    );
+    const ids = notes.footnoteCandidates.get(key)!;
+    expect(ids).toEqual(notes.footnoteCandidates.get("fn5"));
+    expect(new Set(ids).size).toBe(2);
+    expect(ids).not.toContain("ps-note-1");
+    expect(
+      ids.map((id) => buildCanonicalParagraph(notes.footnotes.get(id)!).canonicalText),
+    ).toEqual(["重复", "歧义"]);
+    expect(buildCanonicalParagraph(notes.nodes).canonicalText).toBe("正文");
+  });
+
+  it("keeps prose after an empty target, but accepts a marked anonymous definition", () => {
+    const chapter = sanitizeChapter(
+      '<p>甲<a epub:type="noteref" href="#n">[1]</a>乙<a epub:type="noteref" href="#m">[2]</a></p>' +
+        '<a id="n"></a><p>仍是正文</p><a id="m"></a><aside role="doc-endnote">原注</aside>',
+      owner,
+    );
+    expect(chapter.footnoteCandidates.has("n")).toBe(false);
+    expect([...chapter.footnotes.keys()]).toEqual(["m"]);
+    expect(buildCanonicalParagraph(chapter.footnotes.get("m")!).canonicalText).toBe("原注");
+    expect(buildCanonicalParagraph(chapter.nodes).canonicalText).toBe("甲乙仍是正文");
+  });
 });
 
 declare global {

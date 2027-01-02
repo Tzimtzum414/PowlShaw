@@ -776,7 +776,7 @@ async function overview(
   const chapters = await page(
     db,
     input,
-    `SELECT c.chapter_index AS sk,c.id AS rid,${chapterColumns} FROM reading_chapters c JOIN reading_books b ON b.id=c.book_id ${viewerJoin} WHERE b.id=? AND b.content_revision=? AND ${gate}`,
+    `SELECT c.chapter_index AS sk,c.id AS rid,${chapterColumns} FROM reading_chapters c JOIN reading_books b ON b.id=c.book_id ${viewerJoin} WHERE b.id=? AND c.chapter_index<=b.total_chapters AND b.content_revision=? AND ${gate}`,
     [WITHDRAWN_BUBBLE_PLACEHOLDER, uid, String(row["id"]), Number(row["content_revision"])],
     chapter,
   );
@@ -860,7 +860,7 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
             )
             SELECT b.content_revision, r.chapter_index, r.title,r.word_count, r.sanitized_html
             FROM reading_books b ${viewerJoin}
-            LEFT JOIN chapter_range r ON b.content_revision = ?
+            LEFT JOIN chapter_range r ON b.content_revision = ? AND r.chapter_index <= b.total_chapters
             WHERE b.id = ? AND ${readingBodySql()}
             ORDER BY r.chapter_index ASC`,
       args: [
@@ -911,7 +911,7 @@ async function book(db: Db, uid: string, input: MobileV3Request<"POST reading/bo
   }
   const row = await one(
     db,
-    `SELECT ${chapterColumns},${metaColumn},b.id,b.content_revision,c.sanitized_html FROM reading_chapters c JOIN reading_books b ON b.id=c.book_id ${viewerJoin} WHERE b.slug=? AND c.chapter_index=? AND ${readingBodySql()}`,
+    `SELECT ${chapterColumns},${metaColumn},b.id,b.content_revision,c.sanitized_html FROM reading_chapters c JOIN reading_books b ON b.id=c.book_id ${viewerJoin} WHERE b.slug=? AND c.chapter_index=? AND c.chapter_index<=b.total_chapters AND ${readingBodySql()}`,
     [WITHDRAWN_BUBBLE_PLACEHOLDER, uid, input.bookSlug, input.chapterIndex],
   );
   if (!row) missing();

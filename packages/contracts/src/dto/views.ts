@@ -25,6 +25,8 @@ import type {
 } from "./reviews.ts";
 import type {
   ReadingBookSummaryDto,
+  ReadingChapterSnapshotDto,
+  ReadingRebuildStateDto,
   PublicReadingBookDto,
   PublicReadingEssayDto,
 } from "./reading.ts";
@@ -1079,8 +1081,9 @@ export interface ReadingWorkbenchDto extends ReadingBookSummaryDto {
     readonly spoilerLockEnabled: boolean;
   };
   readonly tocChapters: readonly ReadingTocChapterDto[];
-  readonly currentChapter: {
-    readonly chapterIndex: number;
+  readonly currentChapter: ReadingChapterSnapshotDto & {
+    /** The viewer's ability to request a rebuild stays on the authorized workbench. */
+    readonly rebuildState?: ReadingRebuildStateDto;
     readonly title: string;
     readonly sanitizedHtml: string;
     readonly wordCount: number;

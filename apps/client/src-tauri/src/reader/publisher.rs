@@ -23,11 +23,11 @@ pub(super) fn set_status(chapter: &mut V, status: Status) {
 fn report(p: &Partition, book: &str) -> Result<Option<Status>> {
     let raw =
         p.db.query_row(
-            "SELECT CASE WHEN json_valid(manifest) THEN CASE WHEN json_extract(manifest,'$._inline')=4
+            "SELECT CASE WHEN json_valid(manifest) THEN CASE WHEN json_extract(manifest,'$._inline') IN (4,?2)
                 AND json_extract(manifest,'$.version') IN (1,2)
                 THEN json_extract(manifest,'$._flow') END END
-         FROM publisher_books WHERE book_id=? AND version IN (1,2)",
-            [book],
+         FROM publisher_books WHERE book_id=?1 AND version IN (1,2)",
+            params![book, ps_importer::EPUB_CONTENT_VERSION],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()?
@@ -317,7 +317,7 @@ const PRESENTATION: &str =
          ELSE c.presentation END
      FROM publisher_books b JOIN spine_items s ON s.book_id=b.book_id
      LEFT JOIN publisher_chapters c ON c.spine_id=s.id
-         AND s.content_version=4 AND c.digest='inline4:'||s.content_digest
+         AND c.digest='inline'||s.content_version||':'||s.content_digest
      WHERE b.book_id=? AND b.version IN (1,2) AND s.ordinal=?";
 
 pub(super) fn attach(
@@ -345,6 +345,10 @@ pub(super) fn attach(
         return Ok(PartialUnavailable);
     };
     let manifest: V = serde_json::from_str(&manifest)?;
+    // A valid legacy layout is usable only with its own chapter generation.
+    if manifest["_inline"] != chapter["contentVersion"] {
+        return Ok(PartialUnavailable);
+    }
     let layout: V = serde_json::from_str(&layout)?;
     let archive = std::cell::OnceCell::new();
     project_chapter(chapter, manifest, layout, |id, key| {
@@ -478,8 +482,10 @@ fn project_chapter(
     mount: impl FnMut(&str, &str) -> Result<()>,
 ) -> Result<Status> {
     let fields = manifest.as_object_mut().context("manifest")?;
-    if fields.remove("_inline") != Some(json!(4))
-        || !matches!(fields.get("version").and_then(V::as_u64), Some(1 | 2))
+    if !matches!(
+        fields.remove("_inline").and_then(|v| v.as_i64()),
+        Some(4 | ps_importer::EPUB_CONTENT_VERSION)
+    ) || !matches!(fields.get("version").and_then(V::as_u64), Some(1 | 2))
     {
         return Ok(ReselectRequired);
     }

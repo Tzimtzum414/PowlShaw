@@ -8,10 +8,17 @@ export type InlineHit =
   | { kind: "ambiguous"; candidates: readonly InlineCandidate[] };
 
 const references =
-  "[data-inline-ref-id], .inline-note-anchor, .reader-internal-link, .reader-inline-bubble";
+  "[data-inline-ref-id], .inline-note-anchor, .inline-note-trigger, .reader-internal-link, .reader-inline-bubble";
 const excluded =
   '[hidden], [inert], [aria-hidden="true"], [disabled], [aria-disabled="true"], .reader-orig-hidden, .inline-note-control, ' +
   "[data-turn-copy], [data-page-copy], .reader-turn-copy, .reader-page-copy, [data-turn-clone], [data-page-clone], .reader-turn-clone, .reader-page-clone";
+
+/** A note or link can use a real image as its label. Leave activation to the reference. */
+export function readerImageTarget(target: Element) {
+  const image = target.closest<HTMLElement>("[data-reader-image]");
+  if (!image || target.closest(references) || target.closest(excluded)) return null;
+  return image;
+}
 
 function candidate(element: HTMLElement): InlineCandidate {
   const control = (element as HTMLLabelElement).control;

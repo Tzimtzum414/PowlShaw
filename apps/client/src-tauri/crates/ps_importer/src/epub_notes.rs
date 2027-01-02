@@ -12,7 +12,9 @@ use zip::ZipArchive;
 
 const OPS: &str = "http://www.idpf.org/2007/ops";
 const MAX_REFERENCES: usize = 8192;
-const MAX_BODY: usize = 16384;
+// Unicode scalars, matching Definition::new. Keep one extra scalar during
+// extraction so even a cut between paragraphs persists as truncated=true.
+const MAX_BODY: usize = 256 * 1024;
 
 fn tokens<'a>(node: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
     [
@@ -646,17 +648,25 @@ impl<'z> Notes<'z> {
                 .descendants()
                 .find(|n| n.has_tag_name("body"))
                 .unwrap_or(doc.root_element());
+            // Duplicate fragments belong to the resolver's candidate list.
+            // A fallback without candidate metadata must not pick a winner.
             let mut targets = HashMap::new();
             for n in body.descendants().filter(|n| n.is_element()) {
-                if let Some(id) = identifier(n) {
-                    targets.insert(id, n);
+                if let Some(id) = identifier(n).filter(|id| !id.trim().is_empty()) {
+                    targets
+                        .entry(id)
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(n));
                 }
             }
-            targets.insert("", body);
+            targets.insert("", Some(body));
             for r in links {
-                let Some(&node) = targets.get(r.fragment.as_str()) else {
+                let Some(&Some(node)) = targets.get(r.fragment.as_str()) else {
                     continue;
                 };
+                if node.ancestors().any(excluded) {
+                    continue;
+                }
                 let key = (path.clone(), r.fragment.clone());
                 if let Some(def) = previews.get(&key) {
                     r.definition = Some(def.clone());
@@ -751,27 +761,121 @@ fn walk_text(
 
 const HEIMU: &str = "[黑幕]";
 
-// Detect a manual marker even when inline markup splits it across text nodes.
-// Scan without allocating a second copy of an unbounded note or caption.
-fn marked(node: Node) -> bool {
-    let mut matched = 0;
+// Match across inline elements, including beyond the stored excerpt, without
+// copying a second, potentially very long, note or caption.
+fn scan_heimu(matched: &mut usize, text: &str) -> bool {
     let marker = HEIMU.as_bytes();
-    for byte in node
-        .descendants()
-        .filter(|n| n.is_text() && !n.ancestors().any(excluded))
-        .filter_map(|n| n.text())
-        .flat_map(str::bytes)
-    {
-        if byte == marker[matched] {
-            matched += 1;
-            if matched == marker.len() {
+    for byte in text.bytes() {
+        if byte == marker[*matched] {
+            *matched += 1;
+            if *matched == marker.len() {
                 return true;
             }
         } else {
-            matched = usize::from(byte == marker[0]);
+            *matched = usize::from(byte == marker[0]);
         }
     }
     false
+}
+
+fn marked(node: Node) -> bool {
+    let mut matched = 0;
+    node.descendants()
+        .filter(|n| n.is_text() && !n.ancestors().any(excluded))
+        .filter_map(|n| n.text())
+        .any(|s| scan_heimu(&mut matched, s))
+}
+
+fn note_id(node: Node) -> bool {
+    matches!(
+        identifier(node).and_then(conventional),
+        Some("footnote" | "endnote")
+    )
+}
+
+fn note_role(node: Node) -> bool {
+    matches!(
+        semantic(node),
+        Some(Semantic::Definition("footnote" | "endnote" | "annotation"))
+    )
+}
+
+// A numbered paragraph can start a new note even if the publisher omitted
+// its id. Treat this as a boundary only, never as evidence for a new link.
+static NOTE_NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^(?:\[[0-9０-９]{1,6}\]|【[0-9０-９]{1,6}】|［[0-9０-９]{1,6}］|[①-⑳])")
+        .expect("valid note number")
+});
+
+fn return_link(
+    node: Node,
+    path: &str,
+    entries: &archive::Entries,
+    origins: &HashSet<(&str, String)>,
+) -> bool {
+    if !node.has_tag_name("a") {
+        return false;
+    }
+    if kind(node) == Some("backlink") {
+        return true;
+    }
+    let dest = node
+        .attribute("href")
+        .and_then(|h| destination(path, h, entries));
+    if dest
+        .as_ref()
+        .is_some_and(|d| origins.contains(d) || reference_id(&d.1))
+    {
+        return true;
+    }
+    let label: String = node
+        .descendants()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .flat_map(str::chars)
+        .skip_while(|c| c.is_whitespace())
+        .take(32)
+        .collect();
+    // Some books omit the source id but put the note id on the linked number.
+    let label = label.trim_end();
+    backlink(label)
+        || dest.is_some()
+            && note_id(node)
+            && NOTE_NUMBER
+                .find(label)
+                .is_some_and(|m| m.end() == label.len())
+}
+
+fn paragraph_block(n: Node) -> bool {
+    matches!(n.tag_name().name(), "p" | "div" | "blockquote")
+}
+
+fn continuation(block: Node) -> bool {
+    paragraph_block(block)
+        && identifier(block).is_none()
+        && !note_role(block)
+        && heading_level(block).is_none()
+        && !block
+            .descendants()
+            .filter(|n| n.is_text() && !n.ancestors().any(excluded))
+            .filter_map(|n| n.text())
+            .map(str::trim_start)
+            .find(|s| !s.is_empty())
+            .is_some_and(|s| NOTE_NUMBER.is_match(s))
+}
+
+// Only grow paragraphs with evidence of a note. Empty, unlinked anchors
+// already have their own sibling walk in resolve.rs.
+fn has_note_start(block: Node) -> bool {
+    note_id(block)
+        || note_role(block)
+        || identifier(block).is_some() && block.ancestors().skip(1).any(note_role)
+        || block
+            .descendants()
+            .any(|n| matches!(n.tag_name().name(), "a" | "span") && note_id(n))
+            && block
+                .descendants()
+                .any(|n| n.is_text() && n.text().is_some_and(|s| !s.trim().is_empty()))
 }
 
 fn note_text(
@@ -780,15 +884,48 @@ fn note_text(
     entries: &archive::Entries,
     origins: &HashSet<(&str, String)>,
 ) -> Option<String> {
-    if marked(node) {
-        return Some(HEIMU.into());
-    }
+    // A fragment can land on the return link itself. Walk the suffix of
+    // each inline wrapper, then only contiguous continuation paragraphs.
+    let on_return = return_link(node, path, entries, origins);
+    let first = if on_return {
+        node.ancestors()
+            .skip(1)
+            .find(|n| {
+                paragraph_block(*n)
+                    || matches!(
+                        n.tag_name().name(),
+                        "li" | "aside" | "dd" | "section" | "body"
+                    )
+            })
+            .unwrap_or(node)
+    } else {
+        node
+    };
+    let follow = paragraph_block(first) && (on_return || has_note_start(first));
+    let suffix = node
+        .ancestors()
+        .take_while(|&n| n != first)
+        .flat_map(|n| n.next_siblings().skip(1));
+    let siblings = first
+        .next_siblings()
+        .skip(1)
+        .take_while(|_| follow)
+        .filter(|n| {
+            !(n.is_comment() || n.is_text() && n.text().is_none_or(|s| s.trim().is_empty()))
+        })
+        .take_while(|n| continuation(*n));
+    let blocks = (!on_return)
+        .then_some(first)
+        .into_iter()
+        .chain(suffix)
+        .chain(siblings);
     let mut body = String::new();
     let mut space = false;
     let mut paragraph = false;
     let mut skip_until = 0;
     let mut remaining = MAX_BODY + 1;
-    for n in node.descendants() {
+    let mut matched = 0;
+    for n in blocks.flat_map(|b| b.descendants()) {
         if n.range().start < skip_until {
             continue;
         }
@@ -796,51 +933,52 @@ fn note_text(
             skip_until = n.range().end;
             continue;
         }
-        if n.has_tag_name("a") {
-            let label: String = n
-                .descendants()
-                .filter(|n| n.is_text())
-                .filter_map(|n| n.text())
-                .collect();
-            if kind(n) == Some("backlink")
-                || backlink(&label)
-                || n.attribute("href")
-                    .and_then(|h| destination(path, h, entries))
-                    .is_some_and(|d| origins.contains(&d))
+        if (follow || on_return) && n != first && n.is_element() {
+            let next = on_return || n.range().start >= first.range().end || !body.is_empty();
+            if heading_level(n).is_some()
+                || matches!(n.tag_name().name(), "hr" | "section" | "aside")
+                || next && (note_id(n) || n.has_tag_name("a") && identifier(n).is_some())
             {
-                skip_until = n.range().end;
-                continue;
+                break;
             }
         }
-        if matches!(
-            n.tag_name().name(),
-            "p" | "li" | "div" | "br" | "dd" | "blockquote"
-        ) {
+        if return_link(n, path, entries, origins) {
+            skip_until = n.range().end;
+            continue;
+        }
+        if paragraph_block(n) || matches!(n.tag_name().name(), "li" | "br" | "dd") {
             paragraph = true;
         }
         if !n.is_text() {
             continue;
         }
-        for c in n.text().unwrap_or_default().chars() {
+        let text = n.text().unwrap_or_default();
+        if scan_heimu(&mut matched, text) {
+            return Some(HEIMU.into());
+        }
+        if remaining == 0 {
+            continue;
+        }
+        for c in text.chars() {
             if c.is_whitespace() {
                 space = true;
                 continue;
             }
             if (space || paragraph) && !body.is_empty() {
                 let sep = if paragraph { "\n\n" } else { " " };
-                if remaining <= sep.len() {
-                    body.push_str(&sep[..remaining]);
-                    return Some(body);
+                let take = remaining.min(sep.len());
+                body.push_str(&sep[..take]);
+                remaining -= take;
+                if remaining == 0 {
+                    break;
                 }
-                body.push_str(sep);
-                remaining -= sep.len();
             }
             paragraph = false;
             space = false;
             body.push(c);
             remaining -= 1;
             if remaining == 0 {
-                return Some(body);
+                break;
             }
         }
     }
@@ -1242,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_uses_existing_paragraphs_and_reimport_only_rebuilds_notes() -> Result<()> {
+    fn note_offsets_follow_stored_paragraphs_on_repair_and_reflow_on_upgrade() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut p = Partition::open(dir.path(), "device")?;
         let file = fixture(
@@ -1255,7 +1393,7 @@ mod tests {
             db.query_row(
                 "SELECT coalesce(paragraphs_json,ps_inflate(paragraphs_blob)),paragraph_index,start_utf16,end_utf16
                  FROM spine_items JOIN epub_links l ON spine_items.id=l.spine_id JOIN epub_definitions d ON d.book_id=l.book_id AND d.generation=l.generation AND d.definition_id=l.definition_id
-                 WHERE spine_items.book_id=? AND title='kept' AND label='𠮷' AND body_text='尾注'",
+                 WHERE spine_items.book_id=? AND label='𠮷' AND body_text='尾注'",
                 [&book],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -1269,14 +1407,28 @@ mod tests {
         assert_eq!(p.db.execute("DELETE FROM epub_links", [])?, 1);
         assert_eq!(import(&mut p, &file, Mode::Link)?, book);
         assert_eq!(note(&p.db)?, current);
-        // A pre-upgrade book keeps the original split layout and offsets.
+        assert_eq!(
+            p.db.query_row(
+                "SELECT title FROM spine_items WHERE book_id=?",
+                [&book],
+                |r| r.get::<_, String>(0)
+            )?,
+            "kept"
+        );
+        // A notes-only repair uses the existing split layout and UTF-16 offsets.
         assert_eq!(p.db.execute("DELETE FROM epub_links", [])?, 1);
         p.db.execute(
-            "UPDATE spine_items SET paragraphs_json=? WHERE book_id=?",
+            "UPDATE spine_items SET paragraphs_json=?,paragraphs_blob=NULL,content_version=4 WHERE book_id=?",
             params![serde_json::to_string(&["甲", "𠮷", "乙"])?, book],
         )?;
-        assert_eq!(import(&mut p, &file, Mode::Link)?, book);
+        let tx = p.db.transaction()?;
+        let sink = Sink::new(&tx, &book)?;
+        archive::prepare(&mut File::open(&file)?, false, Some(&sink))?.refresh_notes(&sink)?;
+        tx.commit()?;
         assert_eq!(note(&p.db)?, (r#"["甲","𠮷","乙"]"#.to_owned(), 1, 0, 2));
+        // Reimporting an older content version reflows the source and its anchors together.
+        assert_eq!(import(&mut p, &file, Mode::Link)?, book);
+        assert_eq!(note(&p.db)?, current);
         p.db.execute("DELETE FROM spine_items WHERE book_id=?", [&book])?;
         assert_eq!(
             p.db.query_row("SELECT count(*) FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)", [], |r| r
@@ -1367,6 +1519,119 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn backlink_targets_keep_their_own_text_and_continuation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let long = "𠮷a".repeat(12000);
+        let file = fixture(
+            dir.path(),
+            r#"<p>文<a id="r1" epub:type="noteref" href="../end%20notes.xhtml#fn1">[1]</a>
+            <a id="r2" epub:type="noteref" href="../end%20notes.xhtml#fn2">[2]</a></p>"#,
+            &format!(
+                r#"<body><section role="doc-endnotes">
+                <p>前文<a id="fn1" href="text/page.xhtml#r1"><sup>[1]</sup></a>首段{long}</p>
+                <p>续<em>段</em><a href="text/page.xhtml#r1">返回</a></p>
+                <p><a id="fn2" role="doc-backlink" href="text/page.xhtml#r2">[2]</a>第二条</p>
+                <h2>下一章</h2><p>正文</p></section></body>"#
+            ),
+        )?;
+        import(&mut p, &file, Mode::Link)?;
+        let rows =
+            p.db.prepare("SELECT body_text,truncated FROM epub_definitions ORDER BY fragment")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [
+                (format!("首段{long}\n\n续段"), false),
+                ("第二条".into(), false)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_targets_stay_separate_and_missing_ids_do_not_borrow_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let file = fixture(
+            dir.path(),
+            r#"<p><a epub:type="noteref" href="../end%20notes.xhtml#fn1">[1]</a>
+            <a epub:type="noteref" href="../end%20notes.xhtml#fn2">[2]</a></p>"#,
+            r#"<body><section class="endnotes"><p id="fn1">甲</p><p>续</p>
+            <p id="fn1">乙</p><p role="doc-endnote">无编号</p></section></body>"#,
+        )?;
+        import(&mut p, &file, Mode::Link)?;
+        let (text, candidates): (String, String) = p.db.query_row(
+            "SELECT body_text,candidates_json FROM epub_definitions WHERE fragment='fn1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(text, "甲\n\n续");
+        let candidates: serde_json::Value = serde_json::from_str(&candidates)?;
+        assert_eq!(candidates[0]["excerpt"], text);
+        assert_eq!(candidates[1]["excerpt"], "乙");
+        assert!(p.db.query_row(
+            "SELECT count(*)=0 FROM epub_definitions WHERE fragment='fn2' AND body_text<>''",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_backlinks_stop_at_the_next_note_even_without_a_block_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let file = fixture(
+            dir.path(),
+            r#"<p><a id="r1" epub:type="noteref" href="../end%20notes.xhtml#fn1">[1]</a>
+            <a id="r2" epub:type="noteref" href="../end%20notes.xhtml#fn2">[2]</a>
+            <a href="../end%20notes.xhtml#prose">参见</a></p>"#,
+            r#"<body><p><sup><a id="fn1" href="text/page.xhtml#r1">[1]</a></sup>甲
+            <script>无关</script><a id="fn2" href="text/page.xhtml#r2">[2]</a>乙</p>
+            <p>续</p><p><span>[3]</span> 没有锚点</p>
+            <p id="prose">正文</p><p>下一段</p></body>"#,
+        )?;
+        import(&mut p, &file, Mode::Link)?;
+        let rows =
+            p.db.prepare("SELECT body_text FROM epub_definitions ORDER BY fragment")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows, ["甲", "乙\n\n续", "正文"]);
+        Ok(())
+    }
+
+    #[test]
+    fn paragraph_cut_sets_truncated_and_late_manual_markers_still_hide_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        let long = "甲".repeat(MAX_BODY);
+        let file = fixture(
+            dir.path(),
+            r#"<p><a href="../end%20notes.xhtml#fn1">[1]</a>
+            <a href="../end%20notes.xhtml#fn2">[2]</a></p>"#,
+            &format!(
+                r#"<body><p id="fn1">{long}</p><p>尾</p>
+                <p id="fn2">{long}乙</p><p>[黑<em>幕</em>]秘密</p></body>"#
+            ),
+        )?;
+        import(&mut p, &file, Mode::Link)?;
+        let rows = p.db.prepare(
+            "SELECT length(body_text),truncated,has_heimu FROM epub_definitions ORDER BY fragment",
+        )?.query_map([], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [
+                (MAX_BODY, true, false),
+                (HEIMU.chars().count(), false, true)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn limits_references_and_unicode_body_without_truncating_source() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut p = Partition::open(dir.path(), "device")?;
@@ -1383,9 +1648,9 @@ mod tests {
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        assert_eq!(counts, (4097, 16384, 2));
+        assert_eq!(counts, (4097, 16400, 2));
         assert!(p.db.query_row(
-            "SELECT count(*)=1 AND min(truncated)=1 FROM epub_definitions",
+            "SELECT count(*)=1 AND min(truncated)=0 FROM epub_definitions",
             [],
             |r| r.get::<_, bool>(0)
         )?);

@@ -39,7 +39,6 @@ vi.mock("@/server/auth/session", () => ({}));
 vi.mock("@/server/http/percent-decode", () => import("../apps/web/src/server/http/percent-decode"));
 vi.mock("@/server/works/ids", () => import("../apps/web/src/server/works/ids"));
 vi.mock("@/server/works/manuscript-access", () => ({}));
-vi.mock("@/server/works/reading", () => ({ loadWorkReadingView: vi.fn() }));
 
 let client: Awaited<ReturnType<typeof createP2Database>>["client"];
 beforeEach(async () => {

@@ -60,6 +60,12 @@ pub(super) fn validate_inline_slots<'a>(
     Ok(())
 }
 
+/// Punctuation, bare numbers and circled/superscript note numbers cannot
+/// establish that the adjacent picture occupies a position within a word.
+pub(super) fn prose_word(s: &str) -> bool {
+    s.chars().any(|c| c.is_alphabetic() && !c.is_numeric())
+}
+
 /// 没有可用标题时，用开头一句辨认章节。
 pub(crate) fn opening(lines: &[String]) -> Option<String> {
     let line = lines

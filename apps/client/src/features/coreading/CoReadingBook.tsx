@@ -1,16 +1,44 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import type { ReadingChapterSemanticsV3 } from "@powlshaw/contracts";
 import { computePaperIndex } from "@/lib/v3-tokens";
 import { Icon } from "@/components/primitives";
-import type { CoReadingBookSummary, ShelfBook } from "@/ports/types";
+import type { CoReadingBookSummary, CoReadingDownloadProgress, ShelfBook } from "@/ports/types";
 import type { CoReadingViewProps } from "./CoReadingView";
-import { Feedback, readingPrimary, usePendingAction } from "./CommunityControls";
+import { Feedback, readingPrimary, readingSecondary, usePendingAction } from "./CommunityControls";
 import {
+  downloadCode,
   isDownloadAuthError,
   isResumableDownloadError,
   readingDownloadFailure,
 } from "./readingDownloadFailure";
 
 const readingRequests = new Map<string, Promise<void>>();
+
+// The native downloader negotiates this chapter wire version. It is independent
+// of contentRevision and the local reader's semanticGeneration.
+const semanticsVersion: ReadingChapterSemanticsV3["version"] = 1;
+
+function cachedVersion(record?: ShelfBook | CoReadingDownloadProgress) {
+  if (!record || !("semanticsVersion" in record)) return;
+  const version = record.semanticsVersion;
+  if (typeof version === "number" && Number.isSafeInteger(version) && version >= 0) return version;
+}
+
+function sourceAvailable(record?: CoReadingBookSummary | ShelfBook | CoReadingDownloadProgress) {
+  if (record && "sourceAvailable" in record && typeof record.sourceAvailable === "boolean")
+    return record.sourceAvailable;
+}
+
+// The native downloader can commit readable HTML with incomplete semantics.
+// A notice is not a transfer failure. Never render raw IPC diagnostics.
+function hasSemanticNotice(record?: ShelfBook | CoReadingDownloadProgress) {
+  return !!(
+    record &&
+    "semanticNotice" in record &&
+    typeof record.semanticNotice === "string" &&
+    record.semanticNotice.trim()
+  );
+}
 
 function dedupeReadingRequest(key: string, action: () => Promise<void>) {
   const existing = readingRequests.get(key);
@@ -141,6 +169,7 @@ export function BookMetadata({
     book.enrolled &&
     book.status !== "taken_down" &&
     !shelf?.coReadingTakenDown &&
+    !shelf?.localFileReleased &&
     shelf?.origin === "coreading" &&
     shelf.offlineReady;
   const meta = [
@@ -166,6 +195,25 @@ export function BookMetadata({
   ) : null;
 }
 
+function downloadProgressLabel(state: CoReadingDownloadProgress | undefined, comic: boolean) {
+  switch (state?.phase) {
+    case "checking":
+      return "正在校验…";
+    case "chapters":
+      return state.totalChapters > 0
+        ? comic
+          ? `同步目录 ${state.completedChapters}/${state.totalChapters} 页`
+          : `下载正文 ${state.completedChapters}/${state.totalChapters} 章`
+        : "正在下载正文…";
+    case "committing":
+      return "正在写入书架…";
+    case "media":
+      return state.totalMedia > 0
+        ? `同步图片 ${state.completedMedia}/${state.totalMedia}`
+        : "正在同步封面与插图…";
+  }
+}
+
 export function readingPercent(book: CoReadingBookSummary) {
   return book.totalChapters
     ? Math.max(
@@ -183,69 +231,108 @@ export function useReadingAction(
   onBeforeOpen?: () => void,
 ) {
   const { pending, error: failure, run } = usePendingAction();
-  const [target, setTarget] = useState<{ index: number | undefined; requiresLogin: boolean }>();
+  type Attempt = {
+    index?: number | undefined;
+    requiresLogin?: boolean;
+    code?: ReturnType<typeof downloadCode>;
+  };
+  const [target, setTarget] = useState<Attempt>();
   const scope = view.session?.accountScope ?? "current";
   const downloadState =
     view.downloadStates?.[book.id] ?? (book.slug ? view.downloadStates?.[book.slug] : undefined);
   useLayoutEffect(() => {
     setTarget(undefined);
-  }, [book.id, book.enrolled, view.isLoggedIn, scope]);
+  }, [book.id, book.enrolled, view.isLoggedIn, scope, view.revocationGeneration]);
 
-  const withdrawn = book.status === "taken_down" || !!shelf?.coReadingTakenDown;
-  // The server summary is only a hint. A real local shelf row is required
-  // before the reader can be opened.
-  const localRecord = shelf?.origin === "coreading" && shelf.offlineReady;
+  const progress = downloadProgressLabel(
+    downloadState,
+    book.presentation === "comic" || shelf?.presentation === "comic",
+  );
+  const busy = pending || !!progress;
   const downloadError = downloadState?.phase === "error";
-  const downloadBusy =
-    downloadState?.phase === "checking" ||
-    downloadState?.phase === "chapters" ||
-    downloadState?.phase === "committing" ||
-    (downloadState?.phase === "media" && !downloadState.textReady && !localRecord);
-  const ready =
-    !withdrawn &&
-    !downloadError &&
-    view.isLoggedIn &&
-    book.enrolled &&
-    (!!localRecord || (downloadState?.phase === "media" && downloadState.textReady)) &&
-    !downloadBusy;
-  const error = downloadError
-    ? readingDownloadFailure(downloadState?.errorCode)
-    : target && !withdrawn && !ready
-      ? failure
-      : "";
-  const requiresLogin = !view.isLoggedIn || (!!error && !!target?.requiresLogin);
+  // The host may clear a denied transfer, or replace a string rejection with
+  // download_failed. Keep its exact public code only for this attempt.
+  const rejected = target && !busy && downloadState?.phase !== "ready" ? failure : "";
+  const code =
+    (downloadError ? downloadCode(downloadState.errorCode) : undefined) ??
+    (rejected ? target?.code : undefined);
+  const withdrawn =
+    book.status === "taken_down" || !!shelf?.coReadingTakenDown || code === "taken_down";
+  const requiresLogin =
+    !view.isLoggedIn || code === "unauthorized" || !!(rejected && target?.requiresLogin);
+  const denied =
+    withdrawn ||
+    requiresLogin ||
+    code === "forbidden" ||
+    code === "not_enrolled" ||
+    code === "revision_conflict";
+  const source = sourceAvailable(book) ?? sourceAvailable(downloadState) ?? sourceAvailable(shelf);
+  const missingSource = source === false || code === "source_missing";
+
+  // A live shelf row is the authority for opening the book. Neither the lobby
+  // flag nor a textReady event can stand in for one during a partition refresh.
+  const localRecord =
+    shelf?.origin === "coreading" &&
+    shelf.offlineReady &&
+    !shelf.localFileReleased &&
+    (!shelf.coReadingScope || shelf.coReadingScope === scope);
+  const needsMedia =
+    downloadState &&
+    !downloadState.textReady &&
+    (downloadState.phase === "media" ||
+      (downloadError && downloadState.totalMedia > downloadState.completedMedia));
+  const ready = !!localRecord && book.enrolled && !denied && !needsMedia;
+  const completed = downloadState?.phase === "ready" && downloadState.textReady;
+  const version = (completed ? cachedVersion(downloadState) : undefined) ?? cachedVersion(shelf);
+  const incomplete = hasSemanticNotice(downloadState) || hasSemanticNotice(shelf);
+  // Old hosts omit version metadata. Do not label every freshly synced copy as old.
+  const legacy =
+    ready && !incomplete && (version === undefined ? !completed : version < semanticsVersion);
+  const reason = code ?? (source === false ? "source_missing" : undefined);
+  const error =
+    book.enrolled && view.isLoggedIn && (reason || downloadError)
+      ? readingDownloadFailure(reason ?? downloadState?.errorCode)
+      : rejected;
   const disabled =
     withdrawn ||
-    pending ||
-    downloadBusy ||
-    (!requiresLogin && book.enrolled && !ready && view.isOffline);
+    (!ready && (busy || (!requiresLogin && book.enrolled && (view.isOffline || source === false))));
+  const canUpdate = ready && !busy && !view.isOffline && source !== false;
 
   function labelFor(index?: number) {
     if (withdrawn) return "已下架";
-    if (downloadError && (index === undefined || index === target?.index)) return "重新下载";
     if (requiresLogin) return "登录后阅读";
-    if (target && index === target.index && pending)
-      return book.enrolled ? "正在下载…" : "正在报名…";
-    if (downloadState?.phase === "checking") return "正在校验…";
-    if (downloadState?.phase === "chapters")
-      return downloadState.totalChapters > 0
-        ? book.presentation === "comic"
-          ? `同步目录 ${downloadState.completedChapters}/${downloadState.totalChapters} 页`
-          : `下载正文 ${downloadState.completedChapters}/${downloadState.totalChapters} 章`
-        : "正在下载正文…";
-    if (downloadState?.phase === "committing") return "正在写入书架…";
-    if (downloadState?.phase === "media") {
-      if (ready) return readingPosition(book, shelf).started ? "继续阅读" : "开始阅读";
-      return downloadState.totalMedia > 0
-        ? `同步图片 ${downloadState.completedMedia}/${downloadState.totalMedia}`
-        : "正在同步封面与插图…";
-    }
     if (ready) return readingPosition(book, shelf).started ? "继续阅读" : "开始阅读";
-    if (book.enrolled && view.isOffline) return "联网下载后可阅读";
+    if (progress) return progress;
+    if (pending) return book.enrolled ? "正在下载…" : "正在报名…";
     if (!book.enrolled) return book.status === "concluded" ? "补报名共读" : "加入共读";
-    // The failed chapter also asks for the short, unindexed label beside its status.
+    if (source === false) return "暂无源文件";
+    if (view.isOffline) return "联网下载后可阅读";
     if (error && (index === undefined || index === target?.index)) return "重新下载";
     return "下载整本后阅读";
+  }
+
+  const bookKey = book.slug || book.id;
+  function download(index?: number) {
+    const attempt: Attempt = { index };
+    setTarget(attempt);
+    void run(
+      () =>
+        dedupeReadingRequest(`${scope}:download:${bookKey}`, () =>
+          view.onDownloadOffline(book.id),
+        ).catch((cause: unknown) => {
+          if (isDownloadAuthError(cause)) {
+            // A late rejection must not redirect a different book or account to login.
+            setTarget((current) =>
+              current === attempt ? { ...attempt, requiresLogin: true } : current,
+            );
+          } else {
+            const code = downloadCode(cause);
+            setTarget((current) => (current === attempt ? { ...attempt, code } : current));
+          }
+          throw cause;
+        }),
+      readingDownloadFailure,
+    );
   }
 
   function activate(index?: number) {
@@ -256,47 +343,54 @@ export function useReadingAction(
       return view.onRequireLogin();
     }
     if (ready) {
-      // A shelf item matched by slug can have a different local identifier.
+      // Upgrade on demand, never by downloading every visible lobby card.
+      if (legacy && canUpdate && source === true && !downloadState && !error) download();
       const id = shelf?.coReadingBookId ?? shelf?.id ?? book.id;
       onBeforeOpen?.();
       return view.onOpenCoReadingBook(id, index);
     }
-    const attempt = { index, requiresLogin: false };
-    setTarget(attempt);
-    const bookKey = book.slug || book.id;
-    if (!book.enrolled)
+    if (!book.enrolled) {
+      setTarget({ index });
       void run(
         () => dedupeReadingRequest(`${scope}:enroll:${bookKey}`, () => view.onEnrollBook(book.id)),
         "报名失败，请重试",
       );
-    else
-      void run(
-        () =>
-          dedupeReadingRequest(`${scope}:download:${bookKey}`, () =>
-            view.onDownloadOffline(book.id),
-          ).catch((cause: unknown) => {
-            if (isDownloadAuthError(cause)) {
-              // A late rejection must not redirect a different book or account to login.
-              setTarget((current) =>
-                current === attempt ? { ...attempt, requiresLogin: true } : current,
-              );
-            }
-            throw cause;
-          }),
-        readingDownloadFailure,
-      );
+    } else download(index);
+  }
+
+  function offlineStatus() {
+    if (missingSource) return "可继续阅读现有离线副本和原注";
+    if (downloadState?.textReady && downloadState.completedMedia < downloadState.totalMedia)
+      return "正文可离线阅读，部分图片尚未同步";
+    if (busy) return "更新期间可继续阅读已下载的内容";
+    if (incomplete) return "当前书源缺少部分注释或索引数据，已保留可用原注。书源更新后可重新解析";
+    if (legacy) return "旧版离线副本仍可阅读，联网后可重新下载整本书，更新注释和图片分类";
+    if (view.isOffline) return "联网后可重新下载整本书并解析";
+    return error ? "可继续阅读已下载的内容" : "";
   }
 
   return {
     ready,
     withdrawn,
     disabled,
-    pending,
+    pending: pending && !ready,
     error,
     requiresLogin,
     downloadState,
-    downloadBusy,
-    showResumeHint: downloadError && isResumableDownloadError(downloadState?.errorCode),
+    downloadBusy: !!progress && !ready,
+    canUpdate,
+    update: () => {
+      if (canUpdate) download();
+    },
+    updateLabel: progress ?? (pending ? "正在更新…" : "重新解析"),
+    status: ready ? offlineStatus() : "",
+    busy,
+    showResumeHint:
+      downloadError &&
+      !denied &&
+      !missingSource &&
+      isResumableDownloadError(code) &&
+      (downloadState.completedChapters > 0 || downloadState.completedMedia > 0),
     labelFor,
     activate,
   };
@@ -330,6 +424,18 @@ export function BookActions({
         )}
         {action.labelFor()}
       </button>
+      {action.ready && (
+        <button
+          type="button"
+          className={readingSecondary}
+          title="重新下载整本书，更新注释和图片分类"
+          aria-busy={action.busy}
+          disabled={!action.canUpdate}
+          onClick={action.update}
+        >
+          {action.updateLabel}
+        </button>
+      )}
       {action.downloadState?.phase === "chapters" && (
         <div
           role="progressbar"
@@ -354,16 +460,14 @@ export function BookActions({
         </div>
       )}
       <Feedback error={action.error} />
-      {action.downloadState?.phase === "media" && (
-        <p className="ps-ui-label basis-full m-0 text-[12px] text-[var(--ink-muted)]">
-          {action.downloadState.totalMedia > 0
-            ? `正在同步插图 ${action.downloadState.completedMedia}/${action.downloadState.totalMedia}…`
-            : "正在同步封面与插图…"}
+      {action.status && (
+        <p role="status" className="ps-ui-label basis-full m-0 text-[12px] text-[var(--ink-muted)]">
+          {action.status}
         </p>
       )}
       {action.showResumeHint && (
         <p role="status" className="ps-ui-label basis-full m-0 text-[12px] text-[var(--ink-muted)]">
-          已保留进度，点击继续下载
+          已保留下载进度，联网后可重试
         </p>
       )}
     </>

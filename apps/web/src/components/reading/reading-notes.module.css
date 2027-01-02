@@ -1,0 +1,300 @@
+/* Use native dialogs under [data-reading-surface="true"]. A portal outside
+   the article must carry that attribute too. globals.css owns ::backdrop. */
+.noteDialog,
+.lightbox {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  /* The root reserves a classic scrollbar gutter even when the reader locks. */
+  left: 50vw;
+  right: auto;
+  margin: auto 0;
+  translate: -50% 0;
+  padding: 0;
+  border: 0;
+  background: var(--bg-sheet);
+  color: var(--ink-primary);
+  text-indent: 0;
+  overscroll-behavior: contain;
+}
+
+/* ReadingAnnotationModal. Let the entire card scroll, even if the actions
+   wrap on a short landscape screen or at large text sizes. */
+.noteDialog {
+  --gutter: max(1rem, var(--safe-area-left), var(--safe-area-right));
+  --safe-block: max(var(--safe-area-top), var(--safe-area-bottom));
+
+  inline-size: min(420px, 100% - 2 * var(--gutter));
+  block-size: fit-content;
+  max-block-size: 76vh;
+  max-block-size: min(76dvh, 100dvh - 2 * var(--safe-block));
+  overflow: auto;
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.noteDialog[open] {
+  display: block;
+}
+
+.noteDialog > header,
+.noteDialog > footer,
+.lightboxToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  font: 500 0.875rem / 1.5 var(--font-ui);
+}
+
+.noteDialog > header {
+  justify-content: space-between;
+  background: var(--bg-sheet);
+  border-block-end: 1px solid var(--border-hair);
+}
+
+.noteTitle {
+  min-inline-size: 0;
+  margin: 0;
+  font: 400 1rem / 1.5 var(--font-body-serif);
+  letter-spacing: 0.02em;
+}
+
+.noteDialog > footer {
+  flex-wrap: wrap;
+  border-block-start: 1px solid var(--border-hair);
+}
+
+.noteDialog > footer:empty {
+  display: none;
+}
+
+.noteBody {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.noteDialog > .noteBody {
+  overflow: visible;
+  padding: 1rem clamp(1rem, 4vw, 1.5rem);
+  font: 400 1rem / 1.8 var(--font-marginalia);
+}
+
+.noteDialog fieldset {
+  min-inline-size: 0;
+  margin-inline: 0;
+  padding: 0;
+  border: 0;
+}
+
+.noteDialog fieldset label {
+  display: flex;
+  align-items: baseline;
+  min-block-size: 44px;
+  gap: 0.75rem;
+  padding-block: 0.5rem;
+  border-block-start: 1px solid var(--border-hair);
+  cursor: pointer;
+}
+
+.noteSource {
+  color: var(--ink-secondary);
+  font: 500 0.875rem / 1.6 var(--font-ui);
+}
+
+.noteDialog input[type="radio"] {
+  flex-shrink: 0;
+  accent-color: var(--accent-vermilion-ink);
+}
+
+/* ReadingEndnotes. Only the outer list has hanging numbers. Nested
+   candidate lists stay in the text column and grow with the page. */
+.endnotes {
+  margin-block-start: var(--spacing-2);
+  padding-block-start: var(--spacing-h);
+  border-block-start: 1px solid var(--border-hair);
+  color: var(--ink-primary);
+  text-indent: 0;
+  overflow-wrap: anywhere;
+}
+
+.endnoteList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font: 400 max(0.9375rem, 0.94em) / var(--book-leading, var(--reading-leading))
+    var(--font-marginalia);
+}
+
+.endnote {
+  display: grid;
+  grid-template-columns: minmax(44px, 3em) minmax(0, 1fr);
+  align-items: start;
+  column-gap: 0.5rem;
+  margin: 0;
+  padding-block: 0.75rem;
+}
+
+.endnote + .endnote {
+  border-block-start: 1px solid var(--border-hair);
+}
+
+.endnoteNumber {
+  align-items: start;
+  text-align: center;
+  line-height: inherit;
+}
+
+.noteNumber,
+.endnoteNumber {
+  color: var(--accent-vermilion-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.noteAction,
+.lightboxToolbar button {
+  align-items: center;
+  padding-inline: 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.endnotes .noteAction,
+button.endnoteNumber {
+  color: var(--accent-vermilion-ink);
+  text-decoration: underline;
+}
+
+.noteAction,
+button.endnoteNumber,
+.lightboxToolbar button {
+  display: inline-flex;
+  justify-content: center;
+  box-sizing: border-box;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  max-inline-size: 100%;
+  border: 0;
+  font-family: var(--font-ui);
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.noteDialog .noteAction,
+.lightboxToolbar button {
+  color: var(--ink-primary);
+}
+
+.noteAction:disabled,
+.lightboxToolbar button:disabled {
+  color: var(--ink-secondary);
+  cursor: default;
+}
+
+/* useReadingNotes can bind the actual a, sup, button or img. Keep the
+   small printed glyph inside a real, non-overlapping touch target. */
+.noteRef[data-note-ref] {
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: center;
+  inset: auto;
+  vertical-align: middle;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  margin: 0;
+  padding: 0 0.15em 0.5em;
+  border: 0;
+  background: transparent;
+  color: var(--accent-vermilion-ink);
+  font: 500 max(0.875rem, 0.75em) / 1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  text-indent: 0;
+  text-decoration: none;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+img.noteRef[data-note-ref],
+.noteRef > :is(img, svg) {
+  display: inline-block;
+  inline-size: 1em;
+  block-size: 1em;
+  margin: 0;
+  padding: 0;
+  object-fit: contain;
+}
+
+img.noteRef[data-note-ref] {
+  padding: max(0px, 22px - 0.5em);
+}
+
+.noteRef:focus-visible,
+.noteDialog :is(button, input):focus-visible,
+.endnotes button:focus-visible,
+.lightboxToolbar button:focus-visible {
+  outline: 2px solid var(--accent-vermilion-ink);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .noteRef[data-note-ref]:hover,
+  .noteDialog button:enabled:hover,
+  .endnotes button:enabled:hover,
+  .lightboxToolbar button:enabled:hover {
+    background: var(--bg-whisper);
+    text-decoration: underline;
+  }
+}
+
+.lightbox {
+  inline-size: 100%;
+  block-size: 100vh;
+  block-size: 100dvh;
+  max-inline-size: none;
+  max-block-size: none;
+  padding: var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);
+  overflow: hidden;
+}
+
+.lightbox[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.lightboxToolbar {
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: center;
+  border-block-start: 1px solid var(--border-hair);
+}
+
+/* Confine custom pinch and pan handling to the image viewport. */
+.lightboxStage {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: clip;
+  touch-action: none;
+  user-select: none;
+}
+
+.lightboxImage {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  object-fit: contain;
+  transform-origin: center;
+}

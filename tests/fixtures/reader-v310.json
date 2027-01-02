@@ -1,0 +1,350 @@
+{
+  "version": "3.10.0",
+  "schemaVersion": 1,
+  "coordinates": "zero-based, UTF-16 [startUtf16,endUtf16)",
+  "modal": {
+    "placement": "center",
+    "paper": "inherit",
+    "marker": "vermilion",
+    "font": "Zhuque Fangsong",
+    "borderLayers": 1,
+    "minHitPx": 44,
+    "restoreFocus": "trigger",
+    "overflow": "scroll",
+    "truncate": false,
+    "dk2MinContrast": { "text": 4.5, "control": 3 }
+  },
+  "cases": {
+    "S01": {
+      "title": "空注释卡，正文仅存于富文本片段",
+      "input": {
+        "text": "渡口[1]。",
+        "anchor": { "label": "[1]", "startUtf16": 2, "endUtf16": 5 },
+        "definition": {
+          "id": "f1",
+          "body": "",
+          "runs": [
+            { "type": "strong", "text": "渡口" },
+            { "type": "text", "text": "即旧津。" },
+            { "type": "break" },
+            { "type": "em", "text": "见县志。" }
+          ]
+        }
+      },
+      "expected": { "surface": "modal", "body": "渡口即旧津。\n见县志。", "pageTurns": 0 }
+    },
+    "S02": {
+      "title": "注标错位，正文被误作标题",
+      "input": {
+        "tag": "h5",
+        "text": "𠮷e\u0301桥[1]，我们到了。",
+        "anchor": { "label": "[1]", "startUtf16": 5, "endUtf16": 8 },
+        "badStartsUtf16": [1, 3, 4, 6]
+      },
+      "expected": {
+        "role": "body",
+        "parts": ["𠮷e\u0301桥", "[1]", "，我们到了。"],
+        "title": "none"
+      }
+    },
+    "S03": {
+      "title": "非嵌字宽图被压进 1.15em 方框",
+      "input": {
+        "asset": "river.png",
+        "alt": "河道全景",
+        "legacyKind": "inline",
+        "width": 1200,
+        "height": 180,
+        "legacyBoxEm": 1.15,
+        "fontPx": 20,
+        "availableWidthPx": 320,
+        "tapX": 306,
+        "swipe": { "dx": -84, "dy": 6 }
+      },
+      "expected": {
+        "kind": "illustration",
+        "fitPx": { "width": 320, "height": 48 },
+        "singleTap": { "turns": 1, "zoom": false },
+        "doubleTap": { "turns": 0, "zoom": true },
+        "pinch": "ImageZoom",
+        "swipe": "PageDrag"
+      }
+    },
+    "S04": {
+      "title": "章末 [1] 到 [5] 失联，正文不是顺序引用",
+      "input": {
+        "chapterKey": "river",
+        "paragraphs": ["东[1]西[3]。", "南[2]北[4]。", "中[5]。"],
+        "endnotes": [
+          { "label": "[1]", "body": "东岸。" },
+          { "label": "[2]", "body": "南渡。" },
+          { "label": "[3]", "body": "西堤。" },
+          { "label": "[4]", "body": "北桥。" },
+          { "label": "[5]", "body": "中洲。" }
+        ]
+      },
+      "expected": {
+        "expanded": true,
+        "separatorLines": 1,
+        "numbering": "hanging",
+        "jumpTriggers": ["number", "查看原文"],
+        "returnTo": "endnote",
+        "targets": [
+          { "paragraphIndex": 0, "startUtf16": 1 },
+          { "paragraphIndex": 1, "startUtf16": 1 },
+          { "paragraphIndex": 0, "startUtf16": 5 },
+          { "paragraphIndex": 1, "startUtf16": 5 },
+          { "paragraphIndex": 2, "startUtf16": 1 }
+        ]
+      }
+    },
+    "S05": {
+      "title": "引文内的注释被套上双层灰框",
+      "input": {
+        "ancestors": ["blockquote", "aside", "blockquote"],
+        "body": "引自旧渡口碑记。",
+        "legacyBorderLayers": 2,
+        "paper": "DK2"
+      },
+      "expected": {
+        "surface": "modal",
+        "outerBorderLayers": 1,
+        "innerBorderLayers": 0,
+        "grayPanels": 0
+      }
+    },
+    "E01": {
+      "title": "跨章同号同定义 ID，缺失时禁止借用邻章",
+      "input": {
+        "label": "[1]",
+        "definitionId": "fn1",
+        "chapters": [
+          { "key": "east", "body": "东岸旧称。" },
+          { "key": "west", "body": "西岸新名。" }
+        ],
+        "mismatch": { "chapterKey": "east", "chapterIndex": 1 }
+      },
+      "expected": { "bodies": ["东岸旧称。", "西岸新名。"], "mismatchedTarget": null }
+    },
+    "E02": {
+      "title": "超长注释可滚动到底，保留末尾字素",
+      "input": {
+        "prefix": "原注起。",
+        "unit": "水退之后，石刻重见天日。",
+        "repeat": 1024,
+        "suffix": "原注止𠮷e\u0301"
+      },
+      "expected": { "surface": "modal", "body": "full", "ellipsis": false }
+    },
+    "E03": {
+      "title": "损坏索引目标仍保留原注和重解析入口",
+      "input": {
+        "original": "见附图，原页码缺损。",
+        "page": {
+          "printedPageLabel": "xiv",
+          "definitionId": "broken",
+          "target": {
+            "type": "text",
+            "chapterKey": "east",
+            "chapterIndex": 0,
+            "paragraphIndex": 1,
+            "startUtf16": "?"
+          }
+        }
+      },
+      "expected": {
+        "target": null,
+        "notice": "未能定位",
+        "keepOriginal": true,
+        "copyPlaceholder": false,
+        "manualReparse": true
+      }
+    },
+    "E04": {
+      "title": "相同图像资源在两段重复出现，重复出现编号有歧义",
+      "input": {
+        "assetOrdinal": 3,
+        "slots": [
+          { "occurrence": 7, "alt": "初见河道" },
+          { "occurrence": 11, "alt": "再看河道" }
+        ]
+      },
+      "expected": { "alts": ["初见河道", "再看河道"], "ambiguousTarget": null }
+    },
+    "E05": {
+      "title": "异步切书，同章键同段号，旧书最后返回",
+      "input": {
+        "chapterKey": "shared",
+        "old": { "bookId": "book-a", "windowId": "wa", "text": "甲书正文" },
+        "next": { "bookId": "book-b", "windowId": "wb", "text": "乙书正文" },
+        "events": ["open-a", "close-a", "open-b", "resolve-b", "resolve-a"]
+      },
+      "expected": { "visible": "乙书正文", "released": [["book-a", "wa"]], "oldAccepted": false }
+    },
+    "E06": {
+      "title": "有源重建写入中断，回滚后重试",
+      "input": {
+        "source": "渡口仍在。",
+        "fromGeneration": 2,
+        "toGeneration": 3,
+        "interrupt": "after-index-before-commit",
+        "saved": {
+          "bookmark": { "paragraphIndex": 0, "startUtf16": 0 },
+          "highlight": { "paragraphIndex": 0, "startUtf16": 0, "endUtf16": 2, "exact": "渡口" },
+          "note": "重读此处。",
+          "progress": { "paragraphIndex": 0, "startUtf16": 2 },
+          "bubble": { "paragraphIndex": -1, "visibility": "private_self", "text": "整章批注。" }
+        }
+      },
+      "expected": {
+        "afterInterrupt": 2,
+        "afterRetry": 3,
+        "autoRebuild": true,
+        "preserve": ["bookmark", "highlight", "note", "progress", "bubble"]
+      }
+    },
+    "E07": {
+      "title": "共读下架立即停读，清除离线内容，仅留本人纯笔记",
+      "input": {
+        "state": {
+          "bookRef": "club-river",
+          "status": "taken_down",
+          "canRead": false,
+          "revision": 9
+        },
+        "cached": {
+          "body": "已撤回的正文",
+          "image": "river.png",
+          "fts5": "已撤回",
+          "annotationBodies": { "fn1": { "id": "fn1", "body": "原书注释。" } },
+          "ownNote": "我的心得。"
+        }
+      },
+      "expected": {
+        "webBlockMs": 0,
+        "onlineStopMaxMs": 1000,
+        "purge": ["body", "image", "fts5", "annotationBodies"],
+        "remaining": { "ownNote": "我的心得。" }
+      }
+    },
+    "E08": {
+      "title": "存量书无源，禁止空重建覆盖",
+      "input": { "source": null, "generation": 2, "text": "旧版正文。", "note": "缺页原注。" },
+      "expected": {
+        "generation": 2,
+        "autoRebuild": false,
+        "keepOriginal": true,
+        "requestSource": true
+      }
+    },
+    "E09": {
+      "title": "同一印刷页码多个可靠出处，逐条保留来源",
+      "input": {
+        "term": "渡口",
+        "pages": [
+          {
+            "printedPageLabel": "12",
+            "definitionId": "east-12",
+            "target": {
+              "type": "text",
+              "chapterKey": "east",
+              "chapterIndex": 0,
+              "paragraphIndex": 2,
+              "startUtf16": 0,
+              "exact": "东岸旧渡"
+            }
+          },
+          {
+            "printedPageLabel": "12",
+            "definitionId": "west-12",
+            "target": {
+              "type": "text",
+              "chapterKey": "west",
+              "chapterIndex": 1,
+              "paragraphIndex": 5,
+              "startUtf16": 3,
+              "exact": "西岸新渡"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "sources": ["east", "west"],
+        "excerpts": ["东岸旧渡", "西岸新渡"],
+        "unknownDefinition": []
+      }
+    },
+    "E10": {
+      "title": "嵌字、注标、公式、装饰、插图分开判定",
+      "input": {
+        "images": [
+          {
+            "width": 48,
+            "height": 48,
+            "alt": "𠮷",
+            "context": "in-word",
+            "semantic": "glyph",
+            "action": "none"
+          },
+          {
+            "width": 48,
+            "height": 48,
+            "alt": "[1]",
+            "context": "noteref",
+            "semantic": "note-icon",
+            "action": "annotation"
+          },
+          {
+            "width": 480,
+            "height": 72,
+            "alt": "a+b=c",
+            "context": "equation",
+            "semantic": "formula",
+            "action": "zoom"
+          },
+          {
+            "width": 480,
+            "height": 72,
+            "alt": "",
+            "context": "separator",
+            "semantic": "ornament",
+            "action": "none"
+          },
+          {
+            "width": 480,
+            "height": 72,
+            "alt": "渡口全景",
+            "context": "figure",
+            "semantic": "illustration",
+            "action": "zoom"
+          }
+        ]
+      },
+      "expected": {
+        "kinds": ["glyph", "note-marker", "formula", "ornament", "illustration"],
+        "blockIndices": [4],
+        "galleryIndices": [4]
+      }
+    },
+    "E11": {
+      "title": "手动黑幕在注释展开前仍受保护",
+      "input": { "label": "[1]", "body": "桥下有船。", "hasHeimu": true },
+      "expected": { "beforeReveal": "[黑幕]", "afterReveal": "桥下有船。" }
+    },
+    "E12": {
+      "title": "普通软删老成员继续读写，结营可补报名",
+      "input": {
+        "softDeleted": {
+          "status": "active",
+          "enrolled": true,
+          "deletedAt": "2026-12-31T00:00:00Z"
+        },
+        "concluded": { "status": "concluded", "enrolled": false, "deletedAt": null }
+      },
+      "expected": {
+        "softDeleted": { "public": false, "body": true, "interaction": true, "enrollment": false },
+        "concluded": { "public": true, "enrollment": true, "interaction": false }
+      }
+    }
+  }
+}

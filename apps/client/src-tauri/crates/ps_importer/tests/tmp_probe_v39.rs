@@ -1,7 +1,10 @@
 //! Regression coverage for mixed navigation and legacy image footnotes.
 use anyhow::Result;
 use ps_db::{Partition, TextLocator};
-use ps_importer::{Mode, import, upgrade_epub};
+use ps_importer::{
+    EPUB_CLASSIFIER_VERSION, EPUB_CONTENT_VERSION, EPUB_SEMANTIC_VERSION, Mode, import,
+    upgrade_epub,
+};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::fs::File;
@@ -63,8 +66,8 @@ fn mixed_chapter_nav_does_not_swallow_notes() -> Result<()> {
         zip.finish()?;
         let id = import(&mut p, &path, Mode::Link)?;
         assert!(p.db.query_row(
-            "SELECT semantic_version=2 AND semantic_generation>0 FROM local_books WHERE id=?",
-            [&id],
+            "SELECT semantic_version=?2 AND semantic_generation>0 FROM local_books WHERE id=?1",
+            params![id, EPUB_SEMANTIC_VERSION],
             |r| r.get::<_, bool>(0),
         )?);
         let mut stmt = p.db.prepare(
@@ -199,12 +202,12 @@ fn legacy_icon_footnote_book_upgrades_and_relocates() -> Result<()> {
     assert!(p.db.query_row(
         "SELECT count(*)=1 FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)
          JOIN spine_image_slots s ON s.spine_id=l.spine_id AND s.occurrence=l.image_occurrence
-         WHERE l.book_id=? AND l.generation=1 AND l.channel='annotation' AND l.source_kind='image'
+         WHERE l.book_id=?1 AND l.generation=1 AND l.channel='annotation' AND l.source_kind='image'
          AND l.start_utf16=1 AND l.end_utf16 IS NULL AND s.offset_utf16=1
-          AND s.kind='note-icon' AND s.semantic='note-marker' AND s.action='annotation'
-          AND s.placement='inline' AND s.classifier_version=1 AND s.target_ref_id=l.link_id
+          AND s.kind='note-icon' AND s.semantic='note-icon' AND s.action='annotation'
+          AND s.placement='inline' AND s.classifier_version=?2 AND s.target_ref_id=l.link_id
           AND d.body_text='注释正文'",
-        [&id], |r| r.get::<_, bool>(0))?);
+        params![id, EPUB_CLASSIFIER_VERSION], |r| r.get::<_, bool>(0))?);
     check_locators(1)?;
     assert_eq!(
         p.db.query_row("SELECT furthest_offset FROM reading_progress", [], |r| r
@@ -227,12 +230,14 @@ fn legacy_icon_footnote_book_upgrades_and_relocates() -> Result<()> {
         0
     );
     check_locators(1)?;
+    // A second upgrade of an already current book must keep the first generation.
     assert!(p.db.query_row(
-        "SELECT semantic_version=2 AND semantic_generation=2 AND
-         (SELECT count(*) FROM epub_links WHERE book_id=?1 AND generation<>2)=0 AND
-         (SELECT count(*) FROM epub_links WHERE book_id=?1 AND generation=2
+        "SELECT semantic_version=?2 AND semantic_generation=1 AND
+         (SELECT content_version FROM spine_items WHERE id=?3)=?4 AND
+         (SELECT count(*) FROM epub_links WHERE book_id=?1 AND generation<>1)=0 AND
+         (SELECT count(*) FROM epub_links WHERE book_id=?1 AND generation=1
           AND source_kind='image' AND start_utf16=1)=1 FROM local_books WHERE id=?1",
-        [&id],
+        params![id, EPUB_SEMANTIC_VERSION, spine, EPUB_CONTENT_VERSION],
         |r| r.get::<_, bool>(0)
     )?);
     Ok(())

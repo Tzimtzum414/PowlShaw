@@ -78,7 +78,7 @@ function stableFaces(chapter: ReaderChapter, faces: Map<string, EmbeddedFace>) {
   return next;
 }
 
-function isBox(kind: unknown): kind is BoxKind {
+export function isBox(kind: unknown): kind is BoxKind {
   return kind === "box" || kind === "callout" || kind === "aside";
 }
 
@@ -308,14 +308,14 @@ function visibleBorder(edge: Style["borderLeft"]) {
   return !!edge && edge.width > 0 && edge.style !== "none";
 }
 
-function boxCss(s: Style, flat: boolean) {
+function boxCss(s: Style, flat: boolean, framed = false) {
   const css: CSSProperties = {};
   const space = s.blockSpacing;
   if (space?.before !== undefined) css.marginBlockStart = space.before + "em";
   if (space?.after !== undefined) css.marginBlockEnd = space.after + "em";
   // Keep publisher tints subordinate to the active paper, including DK2.
-  if (s.backgroundColor === "none") css.backgroundColor = "transparent";
-  else if (s.backgroundColor) {
+  if (!framed && s.backgroundColor === "none") css.backgroundColor = "transparent";
+  else if (!framed && s.backgroundColor) {
     const strength = s.backgroundColor === "panel" ? 6 : 4;
     css.backgroundColor =
       "color-mix(in oklab, var(--ink-primary) " + strength + "%, var(--bg-sheet))";
@@ -334,11 +334,13 @@ function boxCss(s: Style, flat: boolean) {
   for (const key of borderSides) {
     const edge = s[key];
     // A publisher reset on a physical edge can hide the logical group rule.
-    if (edge && (!flat || visibleBorder(edge)))
+    if (!framed && edge && (!flat || visibleBorder(edge)))
       css[key] = edge.width + "px " + edge.style + " currentColor";
   }
-  if (flat) css.borderRadius = 0;
-  else if (s.borderRadius !== undefined) css.borderRadius = s.borderRadius;
+  if (!framed) {
+    if (flat) css.borderRadius = 0;
+    else if (s.borderRadius !== undefined) css.borderRadius = s.borderRadius;
+  }
   if (s.breakBefore) css.breakBefore = s.breakBefore;
   if (s.breakAfter) css.breakAfter = s.breakAfter;
   if (s.breakInside) css.breakInside = s.breakInside;
@@ -818,7 +820,14 @@ function paragraphStyle(
     if (inherited?.textAlign && !ends.has(role) && role !== "closing")
       line.textAlign = inherited.textAlign;
     Object.assign(line, css(style, undefined, family));
-    Object.assign(container, boxCss(style, !!group || quoteKind(role) || isBox(role)));
+    Object.assign(
+      container,
+      boxCss(
+        style,
+        !!group || quoteKind(role) || isBox(role),
+        isBox(group?.kind) && role === "body",
+      ),
+    );
     if (style.paddingLeft !== undefined) delete container.paddingInlineStart;
     if (level) line.textIndent = "0em";
     if (edits?.paragraph) {
@@ -1063,6 +1072,9 @@ export function resolveChapterTypography(
   styleGroups(groups, pub, preserve, css, mode, blocks.length);
   const paragraphs = new Map<number, PublisherParagraph>();
   for (const block of blocks) {
+    // Group first, so a standalone box hint still creates its wrapper. Fixed
+    // canvases render bare paragraphs and need to keep their own frame.
+    if (!canvas && isBox(block.group?.kind) && isBox(block.role)) block.role = "body";
     const { p, row, style, role, level, group } = block;
     const { line, container } = paragraphStyle(block, mode, edits, css);
     if (canvas && !flow && row.box && row.box.x < canvas.width && row.box.y < canvas.height) {

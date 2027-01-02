@@ -27,6 +27,8 @@ mod positions;
 pub(crate) use illustrations::{list_book_images, upgrade_epub};
 mod stats;
 pub(crate) use stats::stats_archive;
+#[path = "reader/semantics/full_body.rs"]
+mod full_body;
 mod publisher;
 mod semantics;
 mod window;
@@ -135,10 +137,15 @@ fn attach_epub_notes(
     // Use the same ordered chapter window as the spine query, including single
     // chapter loads. Books without mappings keep the original paragraph DTO.
     let mut statement = p.db.prepare_cached(
-        "SELECT chapter_index,paragraph_index,ordinal,label,body_text,start_utf16,end_utf16,coalesce(kind,'footnote'),target_chapter,target_paragraph,coalesce(unanchored,0)
-         FROM epub_notes WHERE book_id=?1 AND chapter_index BETWEEN
+        "SELECT n.chapter_index,n.paragraph_index,n.ordinal,n.label,n.body_text,n.start_utf16,n.end_utf16,
+                coalesce(n.kind,'footnote'),n.target_chapter,n.target_paragraph,coalesce(n.unanchored,0),
+                coalesce(t.stable_chapter_key,t.href)
+         FROM epub_notes n JOIN spine_items s ON s.id=n.spine_id AND s.book_id=n.book_id
+              AND s.ordinal=n.chapter_index
+         LEFT JOIN spine_items t ON t.book_id=n.book_id AND t.ordinal=n.target_chapter
+         WHERE n.book_id=?1 AND n.chapter_index BETWEEN
          coalesce(?2,0) AND coalesce(?2,9223372036854775807)
-         ORDER BY chapter_index,paragraph_index,ordinal",
+         ORDER BY n.chapter_index,n.paragraph_index,n.ordinal",
     )?;
     let mut rows = statement.query(params![book, chapter])?;
     let mut chapters = chapters.iter_mut().peekable();
@@ -151,16 +158,15 @@ fn attach_epub_notes(
             chapters.next();
         }
         let paragraph = row.get::<_, usize>(1)?;
-        let Some(para) = chapters
-            .peek_mut()
-            .filter(|ch| ch["index"] == index)
-            .and_then(|ch| ch["paragraphs"].get_mut(paragraph))
-        else {
+        let Some(ch) = chapters.peek_mut().filter(|ch| ch["index"] == index) else {
+            continue;
+        };
+        let generation = ch["semanticGeneration"].as_u64().unwrap_or_default();
+        let Some(para) = ch["paragraphs"].get_mut(paragraph) else {
             continue;
         };
         let ordinal = row.get::<_, usize>(2)?;
         let label = row.get::<_, String>(3)?;
-        let body = row.get::<_, String>(4)?;
         let start = row.get::<_, usize>(5)?;
         let end = row.get::<_, usize>(6)?;
         let Some(line) = para["text"].as_str() else {
@@ -172,11 +178,33 @@ fn attach_epub_notes(
         if !unanchored && !matches_label(line, start, end, &label) {
             continue;
         }
-        if para["footnotes"].is_null() {
-            para["footnotes"] = V::Array(Vec::new());
+        let mixed = para["inlineRefs"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty());
+        // Only a resolved annotation at this exact UTF-16 span supersedes an
+        // old note. A repeated number, navigation link or broken ref does not.
+        if !unanchored
+            && para["inlineRefs"].as_array().is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    r["channel"] == "annotation"
+                        && r["previewKind"] != "unavailable"
+                        && r.get("missingReason").is_none()
+                        && r["definitionId"].is_string()
+                        && r["anchor"]["type"] == "text"
+                        && r["anchor"]["startUtf16"] == start
+                        && r["anchor"]["endUtf16"] == end
+                })
+            })
+        {
+            continue;
         }
+        let id = format!("epub-{index}-{paragraph}-{ordinal}");
+        let body: String = row.get(4)?;
+        let hidden = body.contains("[黑幕]");
+        let body = if hidden { "[黑幕]".to_owned() } else { body };
+        let clipped = body.len() >= 16_384 && body.chars().count() == 16_384;
         let mut note = json!({
-            "id": format!("epub-{index}-{paragraph}-{ordinal}"),
+            "id": id,
             "label": label,
             "body": body,
             "kind": row.get::<_,String>(7)?,
@@ -187,18 +215,58 @@ fn attach_epub_notes(
             note["startUtf16"] = json!(start);
             note["endUtf16"] = json!(end);
         }
+        if clipped {
+            note["truncated"] = json!(true);
+        }
+        // ReaderCanvas prefers inlineRefs for the entire paragraph. Mirror
+        // surviving old markers there without changing pure legacy paragraphs.
+        if mixed {
+            let anchor = if unanchored {
+                json!({"type":"point","label":label,"offsetUtf16":line.encode_utf16().count()})
+            } else {
+                json!({"type":"text","label":label,"startUtf16":start,"endUtf16":end})
+            };
+            let mut reference = json!({"id":id,"generation":generation,"channel":"annotation","kind":note["kind"],
+                "definitionId":id,"anchor":anchor,"hasHeimu":hidden || para["hasHeimu"] == true});
+            if let Some(key) = row.get::<_, Option<String>>(11)?
+                && let Some(target) = note["targetParagraphIndex"].as_u64()
+            {
+                reference["target"] = json!({"type":"text","chapterKey":key,
+                    "chapterIndex":note["targetChapterIndex"],"paragraphIndex":target,"startUtf16":0});
+            }
+            para["inlineRefs"]
+                .as_array_mut()
+                .context("inline references")?
+                .push(reference);
+        }
+        if para["footnotes"].is_null() {
+            para["footnotes"] = V::Array(Vec::new());
+        }
         para["footnotes"]
             .as_array_mut()
             .context("footnotes")?
             .push(note);
+        if mixed {
+            ch["annotationBodies"][&id] =
+                json!({"id":id,"body":body,"hasHeimu":hidden,"truncated":clipped});
+        }
     }
     Ok(())
 }
 
 pub fn plain(html: &str) -> Vec<String> {
     let fragment = scraper::Html::parse_fragment(html);
+    // Match the outermost prose blocks used to number Web annotation anchors.
+    // A paragraph inside a list item or quotation must not advance the index twice.
+    let blocks = scraper::Selector::parse("p,blockquote,li,h2,h3,h5,pre").unwrap();
     let mut lines = fragment
-        .select(&scraper::Selector::parse("p,li,h1,h2,h3,h4,h5,h6,pre").unwrap())
+        .select(&blocks)
+        .filter(|element| {
+            !element
+                .ancestors()
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|ancestor| blocks.matches(&ancestor))
+        })
         .map(|e| e.text().collect())
         .collect::<Vec<String>>();
     if lines.iter().all(|line| line.trim().is_empty()) {
@@ -207,6 +275,16 @@ pub fn plain(html: &str) -> Vec<String> {
     }
     lines
 }
+
+#[test]
+fn prose_indices_keep_h5_and_count_nested_blocks_once() {
+    let html = "<h5>标题</h5><blockquote><p>甲</p><p>乙</p></blockquote>\
+                <ul><li><p>丙𠮷</p></li></ul><pre> 丁 </pre><p>尾</p>";
+    assert_eq!(plain(html), ["标题", "甲乙", "丙𠮷", " 丁 ", "尾"]);
+    assert_eq!(text_lines("[]", html), plain(html));
+    assert_eq!(text_lines(r#"["已存"]"#, html), ["已存"]);
+}
+
 /// Look up settings and the winning local cover in a single statement. Bind
 /// only the ids that survived the shelf query, including single-book edits.
 fn shelf_details(p: &Partition, books: &[ps_db::ShelfBook]) -> Result<HashMap<String, V>> {
@@ -513,6 +591,7 @@ impl Client {
                 sanitize_images(raw, |s| image_index(s).map(|i| format!("psimg:{i}")))
             };
             let mut assets = BTreeSet::new();
+            let spine = row.get_ref(7)?.as_str()?;
             let comic = row.get_ref(5)?.as_str()? == "comic_page";
             if comic {
                 let loader = if p.scope == "device" {
@@ -522,12 +601,10 @@ impl Client {
                     account_image(p, row.get_ref(8)?.as_str()?)?
                 };
                 pages.insert(format!("item{index}"), loader);
-            } else {
-                let spine = row.get::<_, String>(7)?;
-
+            } else if p.scope == "device" {
                 let mut archive =
                     p.db.prepare_cached("SELECT ordinal,href FROM spine_images WHERE spine_id=?")?;
-                for item in archive.query_map([&spine], |r| {
+                for item in archive.query_map([spine], |r| {
                     Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?))
                 })? {
                     let (n, name) = item?;
@@ -538,15 +615,15 @@ impl Client {
                         }
                         // Keep stored image slots in paragraphs_json so cached
                         // text remains readable when the original is offline.
-                        Err(_)
-                            if p.scope == "device"
-                                && matches!(format.as_str(), "EPUB" | "FIXED_EPUB") =>
-                        {
+                        Err(_) if matches!(format.as_str(), "EPUB" | "FIXED_EPUB") => {
                             continue;
                         }
                         Err(error) => return Err(error),
                     }
                 }
+            } else {
+                // Co-reading spine_images hold psimg: ordinals for slot projection.
+                // Only ready account assets supply the image bytes.
                 let mut images = p.db.prepare_cached(
                     "SELECT relative_path,CAST(origin AS INTEGER) FROM assets
                      WHERE book_id=? AND canonical_chapter_slug=?
@@ -561,7 +638,7 @@ impl Client {
                 }
             }
             let stored = row.get_ref(4)?.as_str()?;
-            let slots = illustrations::slots(p, row.get_ref(7)?.as_str()?)?;
+            let slots = illustrations::slots(p, spine)?;
             if html.is_empty() && matches!(format.as_str(), "TXT" | "MD") {
                 for line in serde_json::from_str::<Vec<String>>(stored)? {
                     html.push_str("<p>");
@@ -662,8 +739,12 @@ impl Client {
         if version >= 1 && generation > 0 {
             semantics::attach(p, book, generation, &mut out)?;
         } else {
-            attach_epub_notes(p, book, chapter_index, &mut out)?;
+            for chapter in &mut out {
+                chapter["semanticGeneration"] = json!(generation);
+            }
         }
+        // A published generation can cover only part of a migrated book.
+        attach_epub_notes(p, book, chapter_index, &mut out)?;
         snapshot.commit()?;
         if check_upgrade && p.scope == "device" && matches!(format.as_str(), "EPUB" | "FIXED_EPUB")
         {
@@ -690,7 +771,10 @@ impl Client {
                     }
                 }
                 for para in ch["paragraphs"].as_array_mut().unwrap() {
-                    if let Some(slots) = para.get_mut("inlineImages").and_then(V::as_array_mut) {
+                    for field in ["inlineImages", "additionalBlockImages"] {
+                        let Some(slots) = para.get_mut(field).and_then(V::as_array_mut) else {
+                            continue;
+                        };
                         for slot in slots {
                             for field in ["url", "maskUrl"] {
                                 if let Some(key) = slot[field].as_str() {
@@ -1105,6 +1189,47 @@ fn test_client(root: &Path) -> Result<Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn co_reading_prose_uses_account_images_without_an_archive() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = test_client(root.path())?;
+        let account = Partition::open(&root.path().join("account"), "acct:reader")?;
+        account.db.execute_batch(
+            r#"INSERT INTO local_books(id,remote_ref,source_kind,stable_identity,title,format,created_at,enrolled)
+               VALUES('b','b','reading_book','reading:slug','Book','EPUB',1,1);
+               INSERT INTO spine_items(id,book_id,ordinal,kind,href,fts_rowid,html,paragraphs_json)
+               VALUES('s','b',0,'chapter','chapter-1',1,'<p>正文</p><p><img src="psimg:0"></p>','["正文",""]');
+               INSERT INTO spine_images(spine_id,ordinal,href) VALUES('s',0,'psimg:0');
+               INSERT INTO spine_image_slots(spine_id,occurrence,image_ordinal,paragraph_index,kind)
+               VALUES('s',0,0,1,'illustration');"#,
+        )?;
+        c.account = Some(account);
+
+        let pending = c.load_window("b", &json!({"mode":"open"}))?;
+        let chapter = &pending["chapters"][0];
+        assert_eq!(chapter["paragraphs"][0]["text"], "正文");
+        assert!(chapter["paragraphs"][1]["imageUrl"].is_null());
+        assert!(pending.get("windowId").is_none());
+
+        let p = c.account.as_ref().unwrap();
+        let png = include_bytes!("../icons/32x32.png");
+        std::fs::write(p.dir.join("reading/art.png"), png)?;
+        p.db.execute(
+            "INSERT INTO assets(id,book_id,kind,relative_path,size,digest,mime,state,canonical_chapter_slug,origin)
+             VALUES('art','b','illustration','reading/art.png',?,'art','image/png','ready','s','00000000')",
+            [png.len()],
+        )?;
+        let ready = c.load_window("b", &json!({"mode":"chapter","chapterIndex":0}))?;
+        let figure = &ready["chapters"][0]["paragraphs"][1];
+        assert_eq!(figure["imageKind"], "illustration");
+        let url = figure["imageUrl"]
+            .as_str()
+            .context("missing account image")?;
+        assert_eq!(c.host.handle(url)?.body.bytes, png);
+        Ok(())
+    }
 
     #[test]
     fn missing_archive_is_attempted_once_per_binding() -> Result<()> {

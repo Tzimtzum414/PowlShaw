@@ -1037,7 +1037,9 @@ const statementSql = (stmt: string | { sql: string }) =>
 
 async function seedBundle() {
   await enroll();
-  await db.execute("UPDATE reading_books SET total_chapters=3");
+  // This fixture deliberately uses sparse live ordinals 1, 3 and 5.
+  // The chapter ceiling must include 5, or it represents retired history.
+  await db.execute("UPDATE reading_books SET total_chapters=5");
   await db.execute(
     `INSERT INTO reading_chapters(id,book_id,chapter_index,title,sanitized_html)
      VALUES('ch3','bk',3,'Three','third'),('ch5','bk',5,'Five','fifth')`,
@@ -1054,7 +1056,7 @@ it("routes bundles without a version header and uses one bounded range without b
       bookRef: "bk",
       contentRevision: 1,
       coverMediaRef: null,
-      totalChapters: 3,
+      totalChapters: 5,
       chapters: [{ chapterIndex: 1 }, { chapterIndex: 3 }],
       nextChapterIndex: 5,
     });

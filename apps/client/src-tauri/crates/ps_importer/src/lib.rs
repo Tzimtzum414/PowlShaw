@@ -33,6 +33,18 @@ use tempfile::NamedTempFile;
 pub use txt::reload_txt_encoding;
 
 pub const MAX: u64 = 512 * 1024 * 1024;
+pub const EPUB_CONTENT_VERSION: i64 = 5;
+pub const EPUB_SEMANTIC_VERSION: i64 = 3;
+pub const EPUB_CLASSIFIER_VERSION: i64 = images::CLASSIFIER_VERSION;
+
+/// A missing original is recoverable. The previously published book stays readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpubUpgrade {
+    Current,
+    SourceRequired,
+    Upgraded,
+}
+
 const PART: u64 = 32 * 1024 * 1024;
 const FILE_CHANGED: &str = "import_file_changed (file changed during import)";
 
@@ -619,17 +631,13 @@ pub fn import_with_options(
     };
     let existing = lookup(&p.db)?;
     let prepared = if format == "EPUB" {
-        let previous = existing
+        let ready = existing
             .as_ref()
-            .filter(|(_, status, released)| status == "ready" && !released)
-            .map(|(book, _, _)| Sink::new(&p.db, book))
-            .transpose()?;
+            .is_some_and(|(_, status, released)| status == "ready" && !released);
         let file = copy.as_mut().map_or(&mut input, |tmp| tmp.as_file_mut());
-        Some(archive::prepare(
-            file,
-            previous.is_none(),
-            previous.as_ref(),
-        )?)
+        // Re-extract the source layout. Passing the old sink here would replace
+        // the parsed paragraphs with their legacy counterparts before reflow.
+        Some(archive::prepare(file, !ready, None)?)
     } else {
         None
     };
@@ -664,19 +672,18 @@ pub fn import_with_options(
     let mut prior_marks = Vec::new();
     if let Some((found, status, released)) = existing {
         if status != "missing" && !released {
-            // An explicit re-import can fill in an older book's missing mappings.
-            // Never replace its spine, text, FTS rows, bindings or reader state.
-            if status == "ready" && matches!(format.as_str(), "MD" | "EPUB") {
+            if status == "ready" && format == "EPUB" {
+                prepared
+                    .context("missing EPUB")?
+                    .publish_upgrade(&tx, &found, None, false)?;
+                check_source(&path, size, before)?;
+            } else if status == "ready" && format == "MD" {
                 let file = copy.as_mut().map_or(&mut input, |tmp| tmp.as_file_mut());
                 file.rewind()?;
                 let mut sink = Sink::new(&tx, &found)?;
                 sink.notes_only = true;
-                if format == "MD" {
-                    tx.execute("DELETE FROM epub_notes WHERE book_id=?", [&found])?;
-                    text(file, &mut sink, None, None, true)?;
-                } else {
-                    prepared.context("missing EPUB")?.refresh_notes(&sink)?;
-                }
+                tx.execute("DELETE FROM epub_notes WHERE book_id=?", [&found])?;
+                text(file, &mut sink, None, None, true)?;
             }
             tx.commit()?;
             return Ok(Some(found));
@@ -738,17 +745,13 @@ pub fn import_with_options(
         }
         "TXT" | "MD" => text(file, &mut sink, None, None, format == "MD")?,
         "MOBI" | "AZW3" => mobi::parse(file, &mut sink)?,
-        "EPUB" => prepared.context("missing EPUB")?.insert(&mut sink)?,
+        "EPUB" => prepared
+            .context("missing EPUB")?
+            .insert_versioned(&mut sink)?,
         _ => archive::pages(file, &mut sink)?,
     };
     ensure!(sink.n > 0, "import_no_readable_content (no chapters)");
     restore::reanchor(&tx, &id, prior_marks)?;
-    if format == "EPUB" {
-        tx.execute(
-            "UPDATE spine_items SET content_version=4 WHERE book_id=?",
-            [&id],
-        )?;
-    }
     ps_db::reattach_reading_data(&tx, &id)?;
     if meta.cover.is_none() {
         for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
@@ -1284,30 +1287,58 @@ pub fn scan_report(p: &mut Partition, root: &Path, watch: bool) -> Result<ScanRe
     // A skipped or truncated branch alone is not evidence of deletion.
     let root_metadata = root.metadata().ok();
     let online = root_metadata.as_ref().is_some_and(fs::Metadata::is_dir);
+    let unchanged: HashMap<_, _> = files
+        .iter()
+        .filter(|file| file.already_imported)
+        .map(|file| (file.path.as_path(), file))
+        .collect();
     let links =
         p.db.prepare(
-            "SELECT DISTINCT uri FROM file_bindings f JOIN local_books b ON b.id=f.book_id
+            "SELECT uri,b.id,b.source_kind='local' AND b.format IN ('EPUB','FIXED_EPUB')
+                    AND b.status!='taken_down' AND b.availability='ready' AND b.local_file_released=0
+                    AND f.status='ready' AND f.fingerprint=b.stable_identity
+             FROM file_bindings f JOIN local_books b ON b.id=f.book_id
          WHERE b.storage_mode='link' AND (f.status='ready' OR ?1)",
         )?
-        .query_map([!report.imported.is_empty()], |r| r.get::<_, String>(0))?
+        .query_map([!report.imported.is_empty()], |r| Ok((r.get::<_, String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for uri in links {
+    for (uri, book, epub) in links {
         let normalized = binding_uri(&uri);
         let path = Path::new(&normalized);
         if !path.starts_with(&root) {
             continue;
         }
         match seen.get(path) {
+            // Match normalized legacy URIs too. A timestamp certifies the file,
+            // not its parser. Do not retry a failed import as an upgrade.
+            Some(None) if epub && unchanged.contains_key(path) => {
+                let file = unchanged[path];
+                let result = (|| -> Result<EpubUpgrade> {
+                    if !EpubUpgrade::needed(&p.db, &book)? {
+                        return Ok(EpubUpgrade::Current);
+                    }
+                    let mut original = File::open(&file.path).ok();
+                    EpubUpgrade::run(p, &book, original.as_mut(), None, |_| {})
+                })();
+                match result {
+                    Ok(EpubUpgrade::Current) => {}
+                    Ok(_) => report.changed = true,
+                    Err(error) => report.failures.push((file.name.clone(), error)),
+                }
+            }
             Some(Some((id, stamp))) => {
                 p.db.prepare_cached(
                     "UPDATE file_bindings SET status=CASE WHEN book_id=?1 THEN 'ready' ELSE 'changed' END,
-                     modified_ns=?2 WHERE uri=?3",
-                )?.execute(params![id, stamp, uri])?;
+                     modified_ns=?2 WHERE uri=?3 AND book_id=?4",
+                )?.execute(params![id, stamp, uri, book])?;
             }
             None if online && matches!(path.try_exists(), Ok(false)) => {
+                if epub {
+                    EpubUpgrade::run(p, &book, None, None, |_| {})?;
+                }
                 report.changed |= p.db.execute(
-                    "UPDATE file_bindings SET status='missing' WHERE uri=? AND status='ready'",
-                    [uri],
+                    "UPDATE file_bindings SET status='missing' WHERE book_id=? AND uri=? AND status='ready'",
+                    params![book,uri],
                 )? > 0;
             }
             _ => {}

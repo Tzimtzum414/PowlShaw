@@ -5,7 +5,13 @@ import {
   normalizeCustomMarkColor,
   typographyOverrideSchema,
 } from "@powlshaw/contracts";
-import type { BoxAction, BoxPage, BoxQuery, BoxWorkDirectoryItem } from "@powlshaw/contracts";
+import type {
+  BoxAction,
+  BoxPage,
+  BoxQuery,
+  BoxWorkDirectoryItem,
+  ReaderAnnotationBody,
+} from "@powlshaw/contracts";
 import { verifiedSpans } from "@/reader/mark-ranges";
 import { refreshReadingHabits } from "../reader/readingTracker";
 import { useEffect, useRef } from "react";
@@ -116,6 +122,7 @@ import type {
   LibraryWorkSummary,
   ListReadOptions,
   PowlshawBulletinItem,
+  ReaderAnnotationBodyLoad,
   ReaderBookmark,
   ReaderChapterWindow,
   ReadingProgress,
@@ -567,6 +574,11 @@ export interface ClientPort {
 
   // Reader content, FTS5 search, progress, highlights & bookmarks
   loadBookWindow?(bookId: string, request: ReaderWindowRequest): Promise<ReaderChapterWindow>;
+  loadAnnotationBody?(
+    bookId: string,
+    request: ReaderAnnotationBodyLoad,
+    signal: AbortSignal,
+  ): Promise<ReaderAnnotationBody | undefined>;
   releaseBookWindow?(bookId: string, windowId: string): Promise<void>;
   readerLoadWindow?(bookId: string, request: ReaderWindowRequest): Promise<ReaderChapterWindow>;
   readerReleaseWindow?(bookId: string, windowId: string): Promise<void>;
@@ -615,7 +627,14 @@ export interface ClientPort {
   }): Promise<readonly CoReadingBookSummary[]>;
   listCoReadingLobby(options?: ListReadOptions): Promise<readonly CoReadingBookSummary[] | null>;
   enrollCoReadingBook(bookId: string): Promise<void>;
-  downloadCoReadingOffline(bookId: string): Promise<void>;
+  downloadCoReadingOffline(
+    bookId: string,
+  ): Promise<
+    | void
+    | { status: "ready"; textReady: true }
+    | { status: "in_progress"; phase: "media"; textReady: boolean }
+    | { status: "in_progress"; progress: CoReadingDownloadProgress }
+  >;
   pickCoReadingSubmitFile(): Promise<CoReadingSubmitPickedFile | null>;
   submitCoReadingBook(input: CoReadingSubmitInput): Promise<CoReadingSubmitResult>;
   withdrawCoReadingBook(
@@ -898,7 +917,7 @@ export interface ClientPort {
 // Local browser adapter used outside Tauri or as a fallback.
 // ============================================================================
 const LS_PREFIX = "ps_v3_";
-const CURRENT_APP_VERSION = "3.9.1";
+const CURRENT_APP_VERSION = "3.10.0";
 
 export function getCurrentAppVersion(): string {
   return CURRENT_APP_VERSION;
@@ -4171,6 +4190,11 @@ function createTauriClientAdapter(): ClientPort {
     addWatchRoot: () => tauriInvoke("library_add_watch_root"),
     removeWatchRoot: (id) => tauriInvoke("library_remove_watch_root", { id }),
     loadBookWindow,
+    async loadAnnotationBody(bookId, request, signal) {
+      // Reuse the modal's validated annotationBody IPC without binding a chapter window.
+      const { loadNoteContent } = await import("@/reader/noteContent");
+      return loadNoteContent({ ...request, bookId }, signal);
+    },
     releaseBookWindow,
     readerLoadWindow: loadBookWindow,
     readerReleaseWindow: releaseBookWindow,

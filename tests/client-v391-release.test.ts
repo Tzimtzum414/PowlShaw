@@ -13,7 +13,7 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@/reader/mark-ranges", () => import("../apps/client/src/reader/mark-ranges"));
 
-const version = "3.9.1";
+const version = "3.10.0";
 const read = (file: string) => readFileSync(file, "utf8");
 const tauri = "apps/client/src-tauri";
 const releases = "apps/web/src/config/mobile-releases";
@@ -46,7 +46,7 @@ function verifyVersions(files: typeof sources) {
   }
   const [major, minor, patch] = version.split(".").map(Number);
   const code = major! * 10000 + minor! * 100 + patch!;
-  equal(code, 30901);
+  equal(code, 31000);
   const gradle = files.gradle.split(/\r?\n/).map((line) => line.trim());
   deepStrictEqual(
     gradle.filter((line) => /^versionCode\s*=/.test(line)),
@@ -61,7 +61,7 @@ function verifyVersions(files: typeof sources) {
   ]);
 }
 
-describe("3.9.1 candidate preflight", () => {
+describe("3.10.0 candidate preflight", () => {
   it("matches every client version source and the one client lock package", () => {
     verifyVersions(sources);
     equal(getCurrentAppVersion(), version);
@@ -71,40 +71,40 @@ describe("3.9.1 candidate preflight", () => {
     for (const [key, text] of Object.entries(sources)) {
       const stale =
         key === "lock" || key === "cargo"
-          ? text.replace(/name = "powlshaw-client"\r?\nversion = "3\.9\.1"/, (block) =>
-              block.replace("3.9.1", "3.9.0"),
+          ? text.replace(/name = "powlshaw-client"\r?\nversion = "3\.10\.0"/, (block) =>
+              block.replace("3.10.0", "3.9.1"),
             )
-          : text.replace("3.9.1", "3.9.0");
+          : text.replace("3.10.0", "3.9.1");
       throws(() => verifyVersions({ ...sources, [key]: stale }), key);
     }
   });
 
   it("rejects a stale Android code and duplicate declarations", () => {
     const { client, cargo, gradle, port } = sources;
-    throws(() => verifyVersions({ ...sources, gradle: gradle.replace("30901", "30900") }));
-    throws(() => verifyVersions({ ...sources, gradle: gradle + "\nversionCode = 30901" }));
-    const duplicateJson = client.replace("{", '{"version":"3.9.1",');
+    throws(() => verifyVersions({ ...sources, gradle: gradle.replace("31000", "30901") }));
+    throws(() => verifyVersions({ ...sources, gradle: gradle + "\nversionCode = 31000" }));
+    const duplicateJson = client.replace("{", '{"version":"3.10.0",');
     throws(() => verifyVersions({ ...sources, client: duplicateJson }));
-    const duplicateCargo = cargo.replace("[package]", '[package]\nversion = "3.9.1"');
+    const duplicateCargo = cargo.replace("[package]", '[package]\nversion = "3.10.0"');
     throws(() => verifyVersions({ ...sources, cargo: duplicateCargo }));
-    const duplicatePort = port + '\nconst CURRENT_APP_VERSION = "3.9.1";';
+    const duplicatePort = port + '\nconst CURRENT_APP_VERSION = "3.10.0";';
     throws(() => verifyVersions({ ...sources, port: duplicatePort }));
-    const duplicateConfig = sources.config.replace("{", '{"version":"3.9.1",');
+    const duplicateConfig = sources.config.replace("{", '{"version":"3.10.0",');
     throws(() => verifyVersions({ ...sources, config: duplicateConfig }));
-    const duplicateName = gradle + '\nversionName = "3.9.1"';
+    const duplicateName = gradle + '\nversionName = "3.10.0"';
     throws(() => verifyVersions({ ...sources, gradle: duplicateName }));
   });
 
   it("rejects missing, duplicate and stale lock packages", () => {
-    const block = '[[package]]\nname = "powlshaw-client"\nversion = "3.9.1"\n';
-    for (const lock of ["", block + block, block.replace("3.9.1", "3.9.0")]) {
+    const block = '[[package]]\nname = "powlshaw-client"\nversion = "3.10.0"\n';
+    for (const lock of ["", block + block, block.replace("3.10.0", "3.9.1")]) {
       throws(() => verifyVersions({ ...sources, lock }));
     }
   });
 
-  it("keeps the Chinese v3.9.1 notes and fallback in sync while preserving v3.9.0", () => {
-    const candidate = JSON.parse(read(`${releases}/3.9.1.json`));
-    const previous = JSON.parse(read(`${releases}/3.9.0.json`));
+  it("keeps the Chinese v3.10.0 notes and fallback in sync while preserving v3.9.1", () => {
+    const candidate = JSON.parse(read(`${releases}/3.10.0.json`));
+    const previous = JSON.parse(read(`${releases}/3.9.1.json`));
     deepStrictEqual(Object.keys(candidate).sort(), ["highlights", "version"]);
     equal(candidate.version, version);
     equal(Array.isArray(candidate.highlights) && candidate.highlights.length > 0, true);
@@ -112,27 +112,25 @@ describe("3.9.1 candidate preflight", () => {
       match(line, /[\u4e00-\u9fff]/);
       equal(/已发布|已上线|开放下载|已签名/.test(line), false);
     }
-    match(candidate.highlights.join(""), /同步记录/);
-    match(candidate.highlights.join(""), /不.*重试/);
-    match(candidate.highlights.join(""), /书摘图/);
-    const summary = candidate.highlights[0];
-    match(summary, /OneDrive.*四种云盘.*原书分块.*翻译密钥.*词典和字体文件需本机安装/);
     const changelog = read("CHANGELOG.md").split(/^## /m)[1]!;
     const bulletin = read("apps/web/scripts/sync-changelog-bulletin.ts").split("<h3>")[1]!;
-    const recovery = candidate.highlights[1];
-    match(recovery, /原书目录.*取消批量删除.*书架移除.*保留所有版本/);
-    equal(changelog.includes(recovery) && bulletin.includes(recovery), true);
-    const heading = `v${version}（2027-01-01）`;
+    const heading = "v" + version + "（2027-01-01）";
     equal(changelog.split(/\r?\n/)[0], heading);
     equal(bulletin.split("</h3>")[0], heading);
-    deepStrictEqual(
-      changelog.split(/\r?\n/).filter((line) => line.includes(summary)),
-      [`  - ${summary}`],
-    );
-    deepStrictEqual(
-      bulletin.split(/\r?\n/).filter((line) => line.includes(summary)),
-      [`<li><strong>云同步恢复与网络诊断</strong>：${summary}</li>`],
-    );
+    for (const topic of ["原注", "章末注释", "查看原文", "双击", "共读", "离线", "私密批注"]) {
+      equal(
+        candidate.highlights.join("").includes(topic) &&
+          changelog.includes(topic) &&
+          bulletin.includes(topic),
+        true,
+        topic,
+      );
+    }
+    match(previous.highlights.join(""), /同步记录.*书摘图/);
+    for (const line of previous.highlights.slice(0, 2)) {
+      equal(read("CHANGELOG.md").includes(line), true);
+      equal(read("apps/web/scripts/sync-changelog-bulletin.ts").includes(line), true);
+    }
     for (const workflow of ["client-v3-release", "client-v3-publish-from-run"]) {
       const yaml = read(`.github/workflows/${workflow}.yml`);
       const input = yaml.match(/^      version:\r?\n(?:^        .*\r?\n)+/gm);
@@ -141,8 +139,8 @@ describe("3.9.1 candidate preflight", () => {
         `        default: "${version}"`,
       ]);
     }
-    equal(previous.version, "3.9.0");
-    match(server, /import release from ".*\/mobile-releases\/3\.9\.1\.json"/);
+    equal(previous.version, "3.9.1");
+    match(server, /import release from ".*\/mobile-releases\/3\.10\.0\.json"/);
     match(server, /const FALLBACK_PAYLOAD:[^}]*latestVersion: release\.version,/);
     match(server, /notesSummary: release\.highlights,/);
   });

@@ -214,6 +214,17 @@ export type ReaderWindowRequest =
   | { mode: "open"; chapterIndex: number; chapterKey?: string }
   | { mode: "chapter"; chapterIndex: number };
 
+/** A definition read is deliberately separate from a chapter window. It does
+ * not acquire, replace or evict a resource session. */
+export type ReaderAnnotationBodyRequest = {
+  readonly mode: "annotationBody";
+  readonly definitionId: string;
+  readonly semanticGeneration: number;
+  readonly candidateId?: string;
+};
+
+export type ReaderAnnotationBodyLoad = Omit<ReaderAnnotationBodyRequest, "mode">;
+
 export type PublisherStatus =
   "restored" | "no_styles" | "partial_unavailable" | "reselect_required" | "parse_failed";
 
@@ -292,6 +303,11 @@ export interface ReaderParagraph {
   readonly imageKind?: ImageKind;
   readonly isCaption?: boolean;
   readonly inlineImages?: readonly InlineImageSlot[];
+  readonly additionalBlockImages?: readonly (Omit<InlineImageSlot, "offsetUtf16"> & {
+    readonly ordinal: number;
+    readonly paragraph: number;
+    readonly offsetUtf16?: number | null;
+  })[];
 }
 
 export interface MarkSpan {

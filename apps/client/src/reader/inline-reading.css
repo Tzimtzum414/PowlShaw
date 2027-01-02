@@ -83,7 +83,7 @@
 .reader-strike {
   text-decoration: line-through;
 }
-/* Inline slots never inherit the sizing or hit box of a block illustration. */
+/* Only explicit glyphs and note markers occupy a character cell. */
 .reader-inline-glyph,
 .reader-inline-icon,
 .reader-inline-ornament,
@@ -124,31 +124,17 @@
   filter: invert(1) contrast(1.08);
   mix-blend-mode: screen;
 }
-.reader-inline-icon {
-  width: 1em;
-  height: 1em;
-}
-.reader-inline-ornament {
-  max-width: 1.1em;
-  max-height: 1.1em;
-  vertical-align: middle;
-}
+.reader-inline-icon,
+.reader-inline-ornament,
 .reader-inline-img,
-.reader-inline-image {
-  width: auto;
-  height: auto;
-  max-height: 2.4em;
-  max-width: min(2.4em, 100%);
-}
-.reader-inline-image {
-  height: 1.15em;
-}
+.reader-inline-image,
 .reader-inline-formula {
   width: auto;
   height: auto;
-  max-height: 2.2em;
   max-width: 100%;
+  max-height: min(62dvh, var(--reader-paged-height, 62dvh));
   vertical-align: middle;
+  break-inside: avoid;
 }
 [data-reading-dark="true"] .reader-inline-formula--blend {
   filter: invert(1) hue-rotate(180deg);
@@ -156,8 +142,7 @@
 }
 /* Keep the note's visible glyph small. resolveInlineHit expands the reference
    rectangle on coarse pointers without creating overflow in a paged column. */
-.reader-inline-note-icon,
-.inline-note-anchor[data-note-marker] > :is(.reader-inline-image, .reader-inline-img) {
+.reader-inline-note-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -345,44 +330,57 @@
   border-radius: 2px;
 }
 
-/* Notes and index previews share the same portal and viewport limits.
-   Inline positioning from getPopoverLayout still owns the anchor and safe area. */
-:is(.inline-note-popover, .reader-preview-popover):is([open], :popover-open) {
-  display: flex;
-  flex-direction: column;
+/* The shared dialog is transparent. Only its panel draws a frame, including
+   on dark paper where the shell's floating shadow has an extra inset stroke. */
+.ps-dialog.annotation-modal {
+  inset-inline: var(--ps-safe-left, 0px) var(--ps-safe-right, 0px);
 }
-:is(.inline-note-popover, .reader-preview-popover)::backdrop {
-  background: transparent;
+.ps-reader-root .annotation-modal > .ps-dialog-panel {
+  --bg-sheet: var(--reader-note-paper);
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow: auto;
+  border-radius: var(--ps-radius-modal, 6px);
+  box-shadow: none;
 }
+.annotation-modal > .ps-dialog-panel > [tabindex="0"] {
+  min-height: 44px;
+  overflow-y: auto;
+  overscroll-behavior: auto;
+}
+
+/* Inline notes and index previews use the dialog itself as their card. */
 :is(.inline-note-popover, .reader-preview-popover) {
   position: fixed;
   box-sizing: border-box;
-  inset: auto;
+  inset: var(--ps-overlay-top, 0px) var(--ps-safe-right, 0px) var(--ps-overlay-bottom, 0px)
+    var(--ps-safe-left, 0px);
   z-index: 80;
-  max-width: min(420px, 100vw - 32px);
-  max-height: min(480px, 100dvh - 32px);
-  margin: 0;
-  padding: 10px 14px 8px;
+  width: 420px;
+  max-width: calc(100vw - var(--ps-safe-left, 0px) - var(--ps-safe-right, 0px) - 32px);
+  height: fit-content;
+  max-height: min(560px, var(--ps-overlay-available, 100dvh) - 24px);
+  margin: auto;
+  padding: 8px clamp(12px, 4vw, 20px);
   writing-mode: horizontal-tb;
+  direction: ltr;
   overflow-wrap: anywhere;
   text-indent: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  border: 1px solid var(--reader-rule, var(--ink-secondary));
-  border-radius: var(--ps-radius-float, 12px);
-  background: var(--bg-sheet);
+  border: 1px solid var(--border-control);
+  border-radius: var(--ps-radius-modal, 6px);
+  background: var(--reader-note-paper, var(--bg-sheet));
   color: var(--ink-primary);
-  box-shadow: var(--ps-shadow-float);
-  font: 400 14.5px/1.78 var(--font-marginalia);
-}
-@media (max-width: 639px) {
-  :is(.inline-note-popover, .reader-preview-popover) {
-    max-width: min(344px, 100vw - 32px);
-    padding: 9px 13px 6px;
+  font: 400 1rem/1.8 var(--font-marginalia, var(--reader-fangsong));
+
+  &:is([open], :popover-open) {
+    display: flex;
+    flex-direction: column;
   }
-}
-:is(.inline-note-popover, .reader-preview-popover)[data-sheet] {
-  border-radius: var(--ps-radius-drawer, 16px) var(--ps-radius-drawer, 16px) 0 0;
+  &::backdrop {
+    background: var(--ps-dialog-backdrop, rgb(27 26 24 / 46%));
+  }
 }
 :is(.inline-note-head, .reader-preview-head) {
   flex: none;
@@ -392,25 +390,27 @@
   gap: 8px;
   margin-block-end: 8px;
   padding-block-end: 6px;
-  border-block-end: 1px solid var(--reader-rule, var(--ink-secondary));
+  border-block-end: 1px solid var(--border-control);
 }
 
 :is(.inline-note-head, .reader-preview-head) strong {
-  font-size: 14.5px;
+  min-width: 0;
+  white-space: normal;
+  font-size: 1rem;
   letter-spacing: 0.02em;
-  color: var(--ink-primary);
+  color: var(--reader-note-ink, var(--accent-vermilion-ink));
 }
 
 :is(.inline-note-body, .reader-preview-body) {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: min(3em, 20dvh);
+  min-height: 44px;
   overflow: auto;
-  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
   user-select: text;
   -webkit-user-select: text;
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
 }
 :is(.inline-note-body, .reader-preview-body) p + p {
   margin-top: 0.8em;
@@ -430,31 +430,38 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  border-top: 1px solid var(--reader-rule, var(--ink-secondary));
+  border-top: 1px solid var(--border-control);
   margin-top: 8px;
   font: 500 13px/1.5 var(--font-ui);
   color: var(--ink-secondary);
 }
-:is(.inline-note-popover, .reader-preview-popover) :is(button, .reader-action, [role="button"]) {
+:is(.annotation-modal, .inline-note-popover, .reader-preview-popover)
+  :is(button, a[href], .reader-action, [role="button"]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 44px;
   min-height: 44px;
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
 }
-:is(.inline-note-popover, .reader-preview-popover) button[aria-pressed="true"] {
+:is(.annotation-modal, .inline-note-popover, .reader-preview-popover) :focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: -2px;
+}
+:is(.annotation-modal, .inline-note-popover, .reader-preview-popover) button[aria-pressed="true"] {
   color: var(--reader-note-ink, var(--accent-vermilion-ink));
   text-decoration: underline;
   text-underline-offset: 0.2em;
 }
 @media (prefers-reduced-motion: no-preference) {
   :is(.inline-note-popover, .reader-preview-popover):is([open], :popover-open) {
-    transition:
-      opacity 180ms,
-      translate 180ms;
-    @starting-style {
+    transition: opacity 180ms;
+  }
+  @starting-style {
+    :is(.inline-note-popover, .reader-preview-popover):is([open], :popover-open) {
       opacity: 0;
-      translate: 0 8px;
     }
   }
 }

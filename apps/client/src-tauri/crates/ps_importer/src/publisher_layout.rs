@@ -6,6 +6,27 @@ use serde_json::{Value as V, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use zip::ZipArchive;
 
+fn is_frame(kind: &str) -> bool {
+    matches!(kind, "box" | "aside" | "callout")
+}
+
+// Some converters put a single decorative wrapper around sibling notes.
+// Only promote it when every direct content node is explicitly a note.
+fn wraps_only_notes(n: Node) -> bool {
+    let mut found = false;
+    for child in n.children() {
+        if child.is_element() {
+            if crate::publisher_styles::role(child) != Some("footnote") {
+                return false;
+            }
+            found = true;
+        } else if child.is_text() && child.text().is_some_and(|s| !s.trim().is_empty()) {
+            return false;
+        }
+    }
+    found
+}
+
 fn group_kind(n: Node, style: &V) -> Option<&'static str> {
     let tag = n.tag_name().name();
     match tag {
@@ -49,17 +70,19 @@ fn group_kind(n: Node, style: &V) -> Option<&'static str> {
             _ => {}
         }
     }
+    if role.is_some_and(is_frame) {
+        return role;
+    }
     if tag == "aside" {
         return Some("aside");
     }
-    let owns_box = style.as_object()?.keys().any(|k| {
-        k.starts_with("border")
-            || k.starts_with("padding")
-            || k.starts_with("margin")
-            || k.starts_with("break")
-            || k == "blockSpacing"
-            || (k == "backgroundColor" && style[k] != "none")
-    });
+    // Spacing, pagination and border resets don't imply a visible frame.
+    let owns_box = ["borderTop", "borderRight", "borderBottom", "borderLeft"]
+        .iter()
+        .any(|side| style[*side]["width"].as_f64().is_some_and(|w| w > 0.))
+        || style["backgroundColor"]
+            .as_str()
+            .is_some_and(|v| v != "none");
     (owns_box && tag != "body").then_some("box")
 }
 #[derive(Default)]
@@ -68,6 +91,51 @@ struct Groups {
     data: Vec<V>,
 }
 impl Groups {
+    fn classify(&self, n: Node, style: &mut V) -> Option<&'static str> {
+        let mut kind = group_kind(n, style);
+        if kind.is_none() && !text_block(n.tag_name().name()) {
+            return None;
+        }
+        // Look past intervening lists and quotations without flattening them.
+        let owner = self.active.iter().rev().find_map(|(_, i)| {
+            self.data[*i]["kind"]
+                .as_str()
+                .filter(|k| *k == "notes" || is_frame(k))
+        });
+        if kind.is_some_and(is_frame) && wraps_only_notes(n) {
+            kind = Some("notes");
+            style["semanticRole"] = json!("footnote");
+        }
+        if (owner.is_some() && kind.is_some_and(is_frame))
+            || (owner == Some("notes") && kind == Some("notes"))
+        {
+            kind = None;
+        }
+        // Only the outer group paints. Keep text properties, spacing and
+        // fixed-layout coordinates on their original elements.
+        if (owner.is_some() || kind == Some("notes"))
+            && !matches!(n.tag_name().name(), "table" | "td" | "th")
+        {
+            style
+                .as_object_mut()?
+                .retain(|k, _| !k.starts_with("border") && k != "backgroundColor");
+        }
+        if kind == Some("notes") {
+            style["borderTop"] = json!({"width":1,"style":"solid"});
+        }
+        // A frame is a group kind, not inheritable paragraph/run typography.
+        if (owner.is_some() || kind.is_some())
+            && style["semanticRole"].as_str().is_some_and(is_frame)
+        {
+            if owner == Some("notes") {
+                style["semanticRole"] = json!("footnote");
+            } else {
+                style.as_object_mut()?.remove("semanticRole");
+            }
+        }
+        kind
+    }
+
     fn open(&mut self, n: Node, kind: &str, style: Option<String>) {
         if self.data.len() >= 4096 {
             return;
@@ -605,8 +673,8 @@ impl<'a> Publisher<'a> {
                     continue;
                 }
                 let parent = stack.last().map_or(&base, |(_, v, _, _)| v);
-                let style = sheet.compute_publisher(n, parent, &self.fonts)?;
-                let kind = group_kind(n, &style);
+                let mut style = sheet.compute_publisher(n, parent, &self.fonts)?;
+                let kind = groups.classify(n, &mut style);
                 let is_group = kind.is_some();
                 // Only document-level containers (<body> itself) may set documentRole so
                 // a local <section class="epigraph"> never leaks onto trailing prose.
@@ -817,8 +885,10 @@ impl<'a> Publisher<'a> {
         } else {
             "no_styles"
         };
-        let mut manifest =
-            json!({"_flow":flow,"_inline":4,"version":1,"styles":self.styles,"fontRefs":refs});
+        let mut manifest = json!({
+            "_flow":flow, "_inline":EPUB_CONTENT_VERSION, "_classifier":EPUB_CLASSIFIER_VERSION,
+            "version":1, "styles":self.styles, "fontRefs":refs
+        });
         if !self.fonts.descriptors.is_empty() {
             manifest["fontDescriptors"] = json!(self.fonts.descriptors);
         }
@@ -965,6 +1035,124 @@ mod tests {
     }
 
     #[test]
+    fn nested_borders_belong_to_the_aside_only() {
+        let (layout, styles) = render(
+            r#"<body><aside style="border:2px solid"><div class="box" style="border:1px solid;font-style:italic"><p>A</p><p>B</p></div></aside><p>C</p></body>"#,
+            &["A", "B", "C"],
+        );
+        let groups = layout["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group["kind"], "aside");
+        assert_eq!(group["endExclusive"], 2);
+        assert_eq!(
+            styles[group["styleId"].as_str().unwrap()]["borderLeft"]["width"],
+            2.
+        );
+        for row in ["0", "1"] {
+            let p = &layout["paragraphs"][row];
+            assert_eq!(p["groupId"], group["id"]);
+            assert!(p["role"].is_null());
+            let child = &styles[p["styleId"].as_str().unwrap()];
+            assert!(child["semanticRole"].is_null());
+            assert!(child["borderLeft"].is_null());
+            assert_eq!(child["fontStyle"], "italic");
+        }
+        assert!(layout["paragraphs"]["2"]["groupId"].is_null());
+    }
+
+    #[test]
+    fn spacing_and_border_resets_do_not_frame_a_callout_or_its_quote() {
+        let (layout, styles) = render(
+            r#"<body><section style="padding:1em;margin:1em;break-inside:avoid">
+                <div style="border:none;border-radius:2px"><p>A</p></div>
+                <aside class="callout" style="padding:1em"><p>B</p>
+                    <blockquote><p>C</p></blockquote>
+                </aside>
+                <div style="border:0 solid;margin-top:2em"><p>D</p></div>
+            </section></body>"#,
+            &["A", "B", "C", "D"],
+        );
+        let groups = layout["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        let callout = &groups[0];
+        assert_eq!(callout["kind"], "callout");
+        assert_eq!(callout["start"], 1);
+        assert_eq!(callout["endExclusive"], 3);
+        assert_eq!(
+            styles[callout["styleId"].as_str().unwrap()]["paddingLeft"],
+            1.
+        );
+        assert_eq!(groups[1]["kind"], "quote");
+        assert_eq!(groups[1]["parentId"], callout["id"]);
+        assert!(layout["paragraphs"]["1"]["role"].is_null());
+        assert_eq!(layout["paragraphs"]["2"]["role"], "quote");
+    }
+
+    #[test]
+    fn notes_share_one_rule_across_decorated_wrappers_and_items() {
+        let (layout, styles) = render(
+            r#"<body xmlns:epub="http://www.idpf.org/2007/ops">
+                <section epub:type="endnotes" style="border:3px double;background-color:#ddd">
+                    <aside role="doc-footnote" style="border:1px solid">
+                        <div class="box" style="font-style:italic;border:1px solid">
+                            <p style="border:1px solid;background-color:#ddd">A</p>
+                        </div>
+                    </aside>
+                    <aside><p class="note-text">B</p></aside>
+                </section>
+                <aside><p>C</p></aside>
+            </body>"#,
+            &["A", "B", "C"],
+        );
+        let groups = layout["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        let notes = &groups[0];
+        assert_eq!(notes["kind"], "notes");
+        assert_eq!(notes["endExclusive"], 2);
+        let owner = &styles[notes["styleId"].as_str().unwrap()];
+        assert_eq!(owner["borderTop"], json!({"width":1,"style":"solid"}));
+        assert!(owner["borderRight"].is_null() && owner["borderBottom"].is_null());
+        assert!(owner["borderLeft"].is_null() && owner["backgroundColor"].is_null());
+        for row in ["0", "1"] {
+            let p = &layout["paragraphs"][row];
+            assert_eq!(p["groupId"], notes["id"]);
+            assert_eq!(p["role"], "footnote");
+            let child = &styles[p["styleId"].as_str().unwrap()];
+            assert!(child["borderTop"].is_null() && child["backgroundColor"].is_null());
+        }
+        assert_eq!(groups[1]["kind"], "aside");
+        assert_eq!(groups[1]["start"], 2);
+    }
+
+    #[test]
+    fn only_explicit_note_children_can_replace_a_decorative_wrapper() {
+        let (layout, styles) = render(
+            r#"<body>
+                <div style="border:2px solid">
+                    <aside role="doc-footnote"><p>A</p></aside>
+                    <aside role="doc-footnote"><p>B</p></aside>
+                </div>
+                <div class="pull-quote">C<aside role="doc-footnote">D</aside></div>
+            </body>"#,
+            &["A", "B", "C", "D"],
+        );
+        let groups = layout["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0]["kind"], "notes");
+        assert_eq!(groups[0]["endExclusive"], 2);
+        assert_eq!(
+            styles[groups[0]["styleId"].as_str().unwrap()]["borderTop"]["width"],
+            1
+        );
+        assert_eq!(groups[1]["kind"], "callout");
+        assert!(layout["paragraphs"]["2"]["role"].is_null());
+        assert_eq!(groups[2]["kind"], "notes");
+        assert_eq!(groups[2]["parentId"], groups[1]["id"]);
+        assert_eq!(groups[2]["start"], 3);
+    }
+
+    #[test]
     fn ordinary_div_owns_one_box_and_children_keep_inherited_type() {
         let (layout, styles) = render(
             r#"<body><div style="border:2px solid;padding:1em;margin-inline:2em;font-style:italic"><p>A</p><p>B</p></div></body>"#,
@@ -1016,12 +1204,12 @@ mod tests {
     }
 
     #[test]
-    fn manifest_uses_inline_four_and_at_most_128_font_refs() {
+    fn manifest_uses_inline_five_and_at_most_128_font_refs() {
         let mut book = publisher();
         book.fonts.resources = vec![("dummy", String::new()); 129];
         let result = book.finish(true, false);
         let manifest: V = serde_json::from_str(&result.manifest).unwrap();
-        assert_eq!(manifest["_inline"], 4);
+        assert_eq!(manifest["_inline"], 5);
         assert_eq!(result.fonts.len(), 128);
         assert_eq!(manifest["fontRefs"][127], "f127");
         assert!(manifest["fontRefs"][128].is_null());

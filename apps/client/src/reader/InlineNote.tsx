@@ -1,11 +1,7 @@
-import { createPortal } from "react-dom";
 import {
-  useCallback,
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
-  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type SyntheticEvent,
 } from "react";
@@ -19,8 +15,20 @@ import type {
   ReaderInternalTarget,
   ReaderNavigationRef,
 } from "@powlshaw/contracts";
-import { isGraphemeBoundary, isGraphemeRange, snapGraphemeEnd } from "@powlshaw/reader-core";
-import { inlineAnchorRect, type InlineCandidate } from "./inlineHitTest";
+import { isGraphemeBoundary, isGraphemeRange } from "@powlshaw/reader-core";
+import {
+  AnnotationModal,
+  type AnnotationModalCandidate,
+  type AnnotationModalProps,
+} from "./AnnotationModal";
+import type { InlineCandidate } from "./inlineHitTest";
+import {
+  getNoteContent,
+  mergeNoteCandidates,
+  printedLabel,
+  type NoteBodyRequest,
+} from "./noteContent";
+import { noteTextTarget } from "./noteHistory";
 import {
   previewChapter,
   previewImage,
@@ -41,16 +49,16 @@ type PreviewKind =
 
 interface PreviewFields {
   readonly previewKind?: ReaderAnnotationRef["previewKind"];
-  readonly hasHeimu?: boolean;
-  readonly term?: string;
-  readonly definition?: string;
-  readonly source?: string;
-  readonly printedPageLabel?: string;
-  readonly chapterTitle?: string;
-  readonly excerpt?: string;
-  readonly text?: string;
-  readonly alt?: string;
-  readonly caption?: string;
+  readonly hasHeimu?: boolean | undefined;
+  readonly term?: string | undefined;
+  readonly definition?: string | undefined;
+  readonly source?: string | undefined;
+  readonly printedPageLabel?: string | undefined;
+  readonly chapterTitle?: string | undefined;
+  readonly excerpt?: string | undefined;
+  readonly text?: string | undefined;
+  readonly alt?: string | undefined;
+  readonly caption?: string | undefined;
 }
 
 type PreviewTarget = PreviewFields &
@@ -62,41 +70,63 @@ type PreviewTarget = PreviewFields &
 type ImageTarget = Extract<PreviewTarget, { type: "image" }>;
 
 interface PreviewCandidate extends PreviewFields {
+  readonly id?: string;
   readonly label?: string;
   readonly kind?: PreviewKind;
-  readonly body?: string;
-  readonly runs?: readonly PureFootnoteRun[];
-  readonly truncated?: boolean;
+  readonly body?: string | undefined;
+  readonly runs?: ReaderInlineNote["runs"];
+  readonly paragraphs?: ReaderInlineNote["paragraphs"];
+  readonly truncated?: boolean | undefined;
+  readonly completeness?: ReaderInlineNote["completeness"];
+  readonly missingReason?: ReaderInlineNote["missingReason"];
+  readonly definitionLocation?: ReaderInlineNote["definitionLocation"];
   readonly target?: PreviewTarget;
 }
 
 interface PreviewDetails extends PreviewFields {
   readonly image?: ReaderAnnotationBody["image"];
-  readonly target?: PreviewTarget;
-  readonly candidates?: readonly PreviewCandidate[];
+  readonly target?: PreviewTarget | undefined;
+  readonly candidates?: readonly PreviewCandidate[] | undefined;
 }
 
 export type InlineFootnote = Omit<ReaderInlineNote, "kind"> &
   PreviewDetails & {
-    readonly kind?: PreviewKind;
+    readonly definitionId?: string;
+    readonly candidateId?: string;
+    readonly kind?: PreviewKind | undefined;
     readonly referenceKind?: PreviewKind;
-    readonly runs?: readonly PureFootnoteRun[];
     readonly alternatives?: readonly InlineFootnote[];
     readonly point?: boolean;
   };
+
+function pointOffset(anchor: ReaderInlineReference["anchor"]) {
+  if (anchor.type !== "point" && anchor.type !== "image") return;
+  if (anchor.type === "point" && anchor.occurrence === undefined) return anchor.offsetUtf16;
+  const { occurrence } = anchor;
+  if (occurrence != null && Number.isSafeInteger(occurrence) && occurrence >= 0)
+    return anchor.offsetUtf16;
+}
 
 export function annotationNote(
   ref: Omit<ReaderAnnotationRef, "kind" | "target"> &
     PreviewDetails & { readonly kind: PreviewKind },
   definition?: Omit<ReaderAnnotationBody, "target"> & PreviewDetails,
 ): InlineFootnote {
+  if (definition?.id !== ref.definitionId) definition = undefined;
   const target = ref.target ?? definition?.target;
+  const offset = pointOffset(ref.anchor);
+  const candidates = mergeNoteCandidates<PreviewCandidate>(ref.candidates, definition?.candidates);
+  const generation = ref.semanticGeneration ?? ref.generation ?? definition?.semanticGeneration;
   return {
     ...definition,
     body: definition?.body ?? "",
     id: ref.id,
-    label: ref.anchor.label,
+    definitionId: ref.definitionId,
+    ...(generation !== undefined && { semanticGeneration: generation }),
+    label: printedLabel(ref.anchor) || "注",
     kind: ref.kind,
+    ...(ref.completeness && { completeness: ref.completeness }),
+    ...(ref.missingReason && { missingReason: ref.missingReason }),
     // Legacy canvases normalize newer annotation kinds to "annotation".
     referenceKind:
       ref.originalKind === "page_reference" || ref.originalKind === "index_reference"
@@ -115,10 +145,10 @@ export function annotationNote(
     ...(ref.text && { text: ref.text }),
     ...(ref.alt && { alt: ref.alt }),
     ...(ref.caption && { caption: ref.caption }),
-    ...(ref.candidates && { candidates: ref.candidates }),
+    ...(candidates.length && { candidates }),
     ...(ref.anchor.type === "text"
       ? { startUtf16: ref.anchor.startUtf16, endUtf16: ref.anchor.endUtf16 }
-      : { point: true }),
+      : { point: true, ...(offset != null && { startUtf16: offset, endUtf16: offset }) }),
     ...(ref.seriesKey && { seriesKey: ref.seriesKey }),
     ...(target?.type === "text" && {
       targetChapterIndex: target.chapterIndex,
@@ -150,7 +180,7 @@ const prefix = /^(?:(?:[译譯编編校原脚腳尾]|作者)?[注註]|按)\s*/u;
 
 export function isNoteMarker(note: InlineFootnote | ReaderInlineReference) {
   if ("channel" in note && note.channel === "navigation") return false;
-  const label = ("anchor" in note ? note.anchor.label : note.label).trim();
+  const label = ("anchor" in note ? printedLabel(note.anchor) : note.label).trim();
   if (/^\[\^[^\]]+\]$/u.test(label)) return true;
   let token = label.replace(prefix, "");
   const closing = brackets[token.charAt(0)];
@@ -174,7 +204,7 @@ export interface InlineFootnoteSegmentation {
 }
 
 function validPoint(text: string, offset: number | undefined): offset is number {
-  return text.length > 0 && offset !== undefined && isGraphemeBoundary(text, offset);
+  return offset !== undefined && isGraphemeBoundary(text, offset);
 }
 
 function matchesRange(
@@ -224,7 +254,11 @@ function scanReferences<T extends ReaderInlineReference | InlineFootnote>(
     if ("anchor" in ref) {
       const range = ref.anchor;
       if (range.type !== "text") {
-        fallback.push(ref);
+        // A source offset is a boundary, never a span of the image's alt text.
+        // Occurrence identifies the artwork, not its position in the paragraph.
+        const offset = pointOffset(range);
+        if (validPoint(text, offset)) atPoint(offset, ref);
+        else fallback.push(ref);
         continue;
       }
       const { startUtf16: start, endUtf16: end } = range;
@@ -332,78 +366,25 @@ interface InlineNoteProps {
   readonly onJump?: ((chapter: number, paragraph: number, startUtf16?: number) => void) | undefined;
   readonly onOpen?: ((note: InlineFootnote) => void) | undefined;
   readonly onOpenChange?: ((open: boolean) => void) | undefined;
-}
-
-interface PopoverLayout {
-  readonly style: CSSProperties;
-  readonly sheet: boolean;
-  readonly compact: boolean;
-}
-
-function clamp(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value));
-}
-
-function getPopoverLayout(trigger: DOMRect, tall: boolean): PopoverLayout {
-  const visual = window.visualViewport;
-  const root = getComputedStyle(document.documentElement);
-  const safe = (edge: string) => parseFloat(root.getPropertyValue("--ps-safe-" + edge)) || 0;
-  const left = (visual?.offsetLeft ?? 0) + safe("left") + 16;
-  const top = (visual?.offsetTop ?? 0) + safe("top") + 12;
-  const right = (visual?.offsetLeft ?? 0) + (visual?.width ?? innerWidth) - safe("right") - 16;
-  const bottom = (visual?.offsetTop ?? 0) + (visual?.height ?? innerHeight) - safe("bottom") - 12;
-  const availWidth = Math.max(0, right - left);
-  const availHeight = Math.max(0, bottom - top);
-  const narrow = availWidth < 608;
-  const width = Math.min(narrow ? 344 : 420, availWidth);
-  const offscreen =
-    trigger.bottom < top || trigger.top > bottom || trigger.right < left || trigger.left > right;
-  const above = Math.max(0, trigger.top - top - 10);
-  const below = Math.max(0, bottom - trigger.bottom - 10);
-  const bestVertical = Math.max(above, below);
-  const sheet = offscreen || bestVertical < 180 || (narrow && (width < 320 || tall));
-  const useAbove = above >= below;
-  const preferredLeft = narrow ? trigger.left + (trigger.width - width) / 2 : trigger.left;
-  return {
-    sheet,
-    compact: narrow && !sheet,
-    style: {
-      width,
-      maxWidth: narrow ? "min(344px, calc(100vw - 32px))" : 420,
-      left: sheet ? left + (availWidth - width) / 2 : clamp(preferredLeft, left, right - width),
-      maxHeight: sheet ? Math.min(availHeight, 480) : Math.min(bestVertical, narrow ? 320 : 420),
-      // With an on-screen keyboard even the header and footer may not fit.
-      ...(availHeight < 220 && { overflowY: "auto" }),
-      ...(sheet
-        ? { bottom: innerHeight - bottom }
-        : useAbove
-          ? { bottom: innerHeight - trigger.top + 10 }
-          : { top: trigger.bottom + 10 }),
-    },
-  };
+  readonly onViewOriginal?: AnnotationModalProps["onViewOriginal"];
+  readonly onReparse?: AnnotationModalProps["onReparse"];
+  readonly reparsing?: boolean;
 }
 
 function stop(event: SyntheticEvent<HTMLElement>) {
   event.stopPropagation();
 }
 
-const titles: Record<PreviewKind, string> = {
-  footnote: "注释",
-  endnote: "尾注",
-  citation: "引用",
-  glossary: "词条",
-  annotation: "批注",
-  reference: "参照",
-  index: "索引",
-  index_reference: "索引",
-  page_reference: "页码",
-  cross_reference: "参照",
-  image: "插图",
-  auxiliary: "附文",
-  unavailable: "预览",
-};
+const reparseGuide = "个人 EPUB 可在书架的书籍菜单中选择“重新解析排版与注释”。";
 
-const unavailable = "未能定位到对应内容";
+function MissingNote() {
+  return (
+    <p role="status" style={{ userSelect: "none", WebkitUserSelect: "none" }}>
+      未能定位到对应内容。{reparseGuide}
+    </p>
+  );
+}
+
 const spoiler = "[黑幕]";
 
 function previewKind(note: InlineFootnote): PreviewKind {
@@ -426,64 +407,64 @@ function hiddenTarget(note: InlineFootnote, scope?: ReaderPreviewScope) {
   );
 }
 
-function noteTitle(note: InlineFootnote, scope?: ReaderPreviewScope) {
-  const kind = previewKind(note);
-  const title = titles[kind] ?? "预览";
-  if (
+function maskedNote(note: InlineFootnote, scope?: ReaderPreviewScope) {
+  return (
     previewContent(note).covered ||
     hiddenTarget(note, scope) ||
     (Array.isArray(note.candidates) && note.candidates.some((item) => item?.hasHeimu))
-  )
-    return title;
-  const term = note.term ?? note.target?.term;
-  const page = note.printedPageLabel ?? note.target?.printedPageLabel;
-  const label = [term, page].filter(Boolean).join(" · ") || note.label;
-  return typeof label === "string" && label && !label.includes(spoiler)
-    ? title + " · " + label
-    : title;
+  );
+}
+
+function noteHeading(
+  note: InlineFootnote,
+  masked: boolean,
+): {
+  title: NonNullable<AnnotationModalProps["title"]>;
+  marker?: string;
+} {
+  const kind = note.referenceKind ?? note.kind;
+  if (kind === "index" || kind === "index_reference" || kind === "page_reference")
+    return { title: "索引" };
+  // A marker can carry an entire image alt sentence. Only accept a complete
+  // short label. Never scan a term, page description or body for a number.
+  if (masked || note.label.length > 24) return { title: "注释" };
+  const label = note.label.trim().normalize("NFKC");
+  const marker = label.replace(/^(?:注释|[译譯][注註])\s*:?\s*/u, "").replace(prefix, "");
+  const closing = brackets[marker.charAt(0)];
+  const token = closing && marker.endsWith(closing) ? marker.slice(1, -1).trim() : marker;
+  const number = token.replace(prefix, "").replace(/^\^/u, "");
+  const translated = /^[译譯][注註]/u.test(label) || /^[译譯][注註]/u.test(token);
+  if (!/^\d{1,5}$/u.test(number)) return { title: "注释" };
+  return { title: translated ? "译注" : "注释", marker: number };
 }
 
 function expandCandidates(notes: readonly InlineFootnote[]): InlineFootnote[] {
   return notes.flatMap((note) => {
-    if (previewKind(note) === "unavailable") return [note];
-    const raw =
-      note.candidates ?? (note.target?.type === "candidates" ? note.target.candidates : undefined);
-    const candidates = Array.isArray(raw)
-      ? raw.filter((item): item is PreviewCandidate => !!item && typeof item === "object")
-      : undefined;
-    if (!candidates?.length) {
-      if (note.previewKind !== "candidates" && !candidates) return [note];
+    const candidates = mergeNoteCandidates<PreviewCandidate>(
+      note.candidates,
+      note.target?.type === "candidates" ? note.target.candidates : undefined,
+    );
+    if (!candidates.length) {
+      if (note.previewKind !== "candidates" && note.target?.type !== "candidates") return [note];
       return [{ ...note, kind: "unavailable" as const }];
     }
     const covered = previewContent(note).covered;
     // Each location owns its content. Never substitute a sibling's body or
     // the parent's target for an unresolved choice.
-    return candidates.map((item): InlineFootnote => ({
+    return candidates.map((item, index): InlineFootnote => ({
       ...(note.term && { term: note.term }),
       ...item,
-      id: note.id,
+      id: item.id || note.id + "-" + index,
+      // A synthesized React key must never be sent as a native candidate id.
+      candidateId: item.id ?? "",
+      definitionId: note.definitionId ?? note.id,
+      ...(note.semanticGeneration !== undefined && { semanticGeneration: note.semanticGeneration }),
       kind: item.kind ?? note.referenceKind ?? note.kind ?? "reference",
       hasHeimu: covered || !!item.hasHeimu,
       label: item.label || item.printedPageLabel || item.chapterTitle || note.label,
       body: item.body ?? "",
     }));
   });
-}
-
-function excerpt(text: string): string {
-  if (text.length <= 240) return text;
-  if (typeof Intl.Segmenter !== "function") {
-    const end = snapGraphemeEnd(text, 239);
-    return end > 0 ? text.slice(0, end) + "…" : "";
-  }
-  const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text);
-  let count = 0;
-  let end = 0;
-  for (const { index } of segments) {
-    if (count === 239) end = index;
-    if (++count > 240) return text.slice(0, end) + "…";
-  }
-  return text;
 }
 
 function revealedParagraph(note: InlineFootnote, scope?: ReaderPreviewScope) {
@@ -510,68 +491,27 @@ function revealedParagraph(note: InlineFootnote, scope?: ReaderPreviewScope) {
     target.startUtf16 > line.text.length
   )
     return "";
-  const start = Math.max(0, target.startUtf16 - 160);
-  return line.text.slice(start, start + 800).trim();
+  return line.text;
 }
 
 function previewContent(note: InlineFootnote, revealScope?: ReaderPreviewScope) {
-  const kind = previewKind(note);
   const target = note.target;
-  const runs = note.runs;
-  const runText = runs?.map((run) => (run.type === "break" ? "\n" : run.text)).join("") ?? "";
-  const body = runText.trim() ? runText : note.body.trim() ? note.body : note.text || target?.text;
-  const source = note.source ?? target?.source;
-  const chapter = note.chapterTitle ?? target?.chapterTitle;
-  const caption = note.caption ?? target?.caption ?? note.image?.caption;
-  const alt = note.alt ?? target?.alt ?? note.image?.alt;
-  const location =
-    note.previewKind === "excerpt" ||
-    kind === "reference" ||
-    kind === "index" ||
-    kind === "index_reference" ||
-    kind === "page_reference" ||
-    kind === "cross_reference";
-  const exact = target?.type === "text" ? target.exact : undefined;
-  const full = location
-    ? note.excerpt || target?.excerpt || body || exact || ""
-    : kind === "glossary"
-      ? note.definition || target?.definition || body || ""
-      : body || note.excerpt || target?.excerpt || exact || "";
-  // Do not offer an irreversibly redacted marker as copyable content.
-  const visible = full.trim() === spoiler ? revealedParagraph(note, revealScope) : full;
+  // Keep literal text independent of UI recovery messages. The body and the
+  // modal both withhold this content until their own explicit reveal.
+  const content = getNoteContent(note, undefined, true);
+  const kind = previewKind(note);
+  const redacted = note.body.trim() === spoiler;
   const text =
-    kind === "unavailable" || !visible.trim() || visible.trim() === spoiler
-      ? ""
-      : location
-        ? excerpt(visible)
-        : visible;
-  const protectedText = [
-    note.body,
-    runText,
-    full,
-    source,
-    chapter,
-    caption,
-    alt,
-    note.label,
-    note.term,
-    note.printedPageLabel,
-    target?.term,
-    target?.printedPageLabel,
-    exact,
-  ];
+    redacted && kind !== "unavailable" ? revealedParagraph(note, revealScope) : content.text;
   return {
     kind,
     text,
-    runs: text && text === runText ? runs : undefined,
-    chapter,
-    source,
-    caption,
-    alt,
-    covered:
-      !!note.hasHeimu ||
-      !!target?.hasHeimu ||
-      protectedText.some((value) => typeof value === "string" && value.includes(spoiler)),
+    runs: text === content.text ? content.runs : undefined,
+    chapter: note.chapterTitle ?? target?.chapterTitle,
+    source: content.source ?? target?.source,
+    caption: note.caption ?? target?.caption ?? note.image?.caption,
+    alt: note.alt ?? target?.alt ?? note.image?.alt,
+    covered: content.hasHeimu,
   };
 }
 
@@ -596,7 +536,7 @@ function PreviewImage({ src, alt, signal }: { src: string; alt: string; signal: 
       request.current = null;
     };
   }, [signal]);
-  if (failed || signal.aborted) return <p>{unavailable}</p>;
+  if (failed || signal.aborted) return <MissingNote />;
   return (
     <img
       src={src}
@@ -625,11 +565,16 @@ export function InlineNoteBody({
   if ((content.covered || hidden) && !revealed) return <p>{spoiler}</p>;
   const { kind, text, runs, chapter, source, caption, alt } = content;
   const image = kind === "image";
-  if (kind === "unavailable" || (!text && !image)) return <p>{unavailable}</p>;
+  if (!text && !image) return <MissingNote />;
   const resource = image && target?.type === "image" ? imageSource(target, scope) : undefined;
-  if (image && !resource) return <p>{unavailable}</p>;
+  if (image && !resource) return <MissingNote />;
+  const location = [note.term ?? target?.term, note.printedPageLabel ?? target?.printedPageLabel]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <>
+      {kind === "unavailable" && <MissingNote />}
+      {location && <p>{location}</p>}
       {chapter && (
         <p>
           <strong>{chapter}</strong>
@@ -669,9 +614,50 @@ function TextRuns({ runs }: { runs: readonly PureFootnoteRun[] }) {
 type Point = { x: number; y: number };
 type NoteControl = {
   notes: readonly InlineFootnote[];
-  open: (notes: readonly InlineFootnote[], point: Point) => void;
+  open: (notes: readonly InlineFootnote[], point?: Point) => void;
 };
 const controls = new WeakMap<HTMLElement, NoteControl>();
+const listeners = new WeakMap<Document, number>();
+
+// The stage also captures clicks for legacy index and image previews. Claim
+// only registered native note controls before that fallback can open a second
+// kind of dialog. Neither ordinary links nor text-selection clicks belong here.
+function activateNote(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Element)) return;
+  const hit = event.target.closest<HTMLElement>(".inline-note-anchor, .inline-note-trigger");
+  if (
+    !hit ||
+    !hit.closest(".ps-reader-root") ||
+    hit.closest("[inert], [hidden], .reader-orig-hidden")
+  )
+    return;
+  const button = hit instanceof HTMLLabelElement ? hit.control : hit;
+  const control = button && controls.get(button);
+  if (!control || button.matches(":disabled") || button.getAttribute("aria-expanded") === "true")
+    return;
+  const doc = hit.ownerDocument;
+  if (doc.querySelector('dialog[open], [aria-modal="true"]') && !hit.closest("dialog:modal"))
+    return;
+  const selection = doc.getSelection();
+  if (selection && !selection.isCollapsed && selection.containsNode(hit, true)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  control.open(control.notes, event.detail ? { x: event.clientX, y: event.clientY } : undefined);
+}
+
+function bindNoteClicks(doc: Document) {
+  const count = listeners.get(doc) ?? 0;
+  if (!count) doc.addEventListener("click", activateNote, true);
+  listeners.set(doc, count + 1);
+  return () => {
+    const remaining = (listeners.get(doc) ?? 1) - 1;
+    if (remaining) listeners.set(doc, remaining);
+    else {
+      doc.removeEventListener("click", activateNote, true);
+      listeners.delete(doc);
+    }
+  };
+}
 
 /** Route a nearby hit or an ambiguous group through the actual native control.
  * Mixed link/bubble candidates remain with the caller for action selection. */
@@ -698,7 +684,7 @@ function clearFocus(element: HTMLElement | null | undefined) {
 // Swap only that placeholder, never a range's own text or marked-up children.
 // An empty, raised ring keeps textContent and the line height unchanged. The
 // native label remains the hit-test target and its button has the full name.
-function mountPointMarker(anchor: HTMLElement, label: string) {
+function mountPointMarker(anchor: HTMLElement, label: string, title: string) {
   const placeholder = anchor.firstChild;
   if (
     placeholder &&
@@ -710,7 +696,7 @@ function mountPointMarker(anchor: HTMLElement, label: string) {
   const marker = anchor.ownerDocument.createElement("span");
   marker.setAttribute("data-ps-skip", "true");
   marker.setAttribute("aria-hidden", "true");
-  marker.title = label.includes(spoiler) ? spoiler : label;
+  marker.title = title;
   Object.assign(marker.style, {
     display: "inline-block",
     boxSizing: "border-box",
@@ -731,7 +717,145 @@ function mountPointMarker(anchor: HTMLElement, label: string) {
   };
 }
 
+// Only inspect the owning reference on activation. A repeated label or a
+// definition in a different chapter cannot supply a generation or a body.
+function owningChapter(note: InlineFootnote, scope?: ReaderPreviewScope) {
+  const matches = scope?.chapters.filter(
+    (chapter) =>
+      !chapter.deferred &&
+      !chapter.windowInvalidated?.aborted &&
+      chapter.paragraphs.some((line) =>
+        note.definitionId
+          ? line.inlineRefs?.some(
+              (ref) =>
+                ref.id === note.id &&
+                ref.channel === "annotation" &&
+                ref.definitionId === note.definitionId,
+            )
+          : line.footnotes?.some((item) => item.id === note.id),
+      ),
+  );
+  return matches?.length === 1 ? matches[0] : undefined;
+}
+
+function modalCandidate(
+  note: InlineFootnote,
+  scope: ReaderPreviewScope | undefined,
+  canView: boolean,
+  canJump: boolean,
+  generation: number | undefined,
+): AnnotationModalCandidate {
+  const { kind, text, source, chapter, covered, alt, caption } = previewContent(note);
+  const raw = note.target;
+  const target = raw?.type === "candidates" || raw?.type === "unavailable" ? undefined : raw;
+  const original =
+    !target || target.type === "text"
+      ? noteTextTarget(target, note.definitionLocation, scope?.chapters)
+      : target;
+  const invalid =
+    (target && scope && "bookId" in target && target.bookId !== scope.bookId) ||
+    (!original && (target?.type === "text" || note.definitionLocation));
+  const resolved = !invalid && original && (canView || (canJump && original.type === "text"));
+  const image = target?.type === "image" ? imageSource(target, scope) : undefined;
+  const unavailable = kind === "unavailable" || invalid || (kind === "image" && !image);
+  const needsBody =
+    !text ||
+    note.truncated ||
+    note.completeness === "partial" ||
+    note.completeness === "truncated" ||
+    note.previewKind === "excerpt" ||
+    !!note.excerpt ||
+    unavailable;
+  const request: NoteBodyRequest | undefined =
+    needsBody &&
+    !image &&
+    note.candidateId !== "" &&
+    !invalid &&
+    scope?.bookId &&
+    generation !== undefined &&
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window
+      ? {
+          bookId: scope.bookId,
+          definitionId: note.definitionId ?? note.id,
+          semanticGeneration: generation,
+          ...(note.candidateId && { candidateId: note.candidateId }),
+        }
+      : undefined;
+  const destination =
+    target && target.type !== "auxiliary"
+      ? scope?.chapters.find(
+          (ch) => ch.key === target.chapterKey && ch.index === target.chapterIndex,
+        )
+      : undefined;
+  const chapterTitle =
+    chapter ||
+    destination?.title ||
+    (note.candidateId && target?.type === "text" ? `第 ${target.chapterIndex + 1} 章` : undefined);
+  const printedPageLabel = note.printedPageLabel ?? raw?.printedPageLabel;
+  return {
+    id: note.id,
+    body: text,
+    hasHeimu: covered || hiddenTarget(note, scope),
+    ...(request && { request }),
+    ...(note.body.trim() === spoiler && { revealText: () => revealedParagraph(note, scope) }),
+    ...(image && {
+      media: (
+        <>
+          <PreviewImage key={image.src} {...image} alt={alt || image.alt} />
+          {caption && <p className="m-0">{caption}</p>}
+        </>
+      ),
+    }),
+    ...(resolved && { target: original }),
+    ...(chapterTitle && { chapterTitle }),
+    ...(source && { source }),
+    ...(printedPageLabel && { printedPageLabel }),
+    ...(note.candidateId && { label: note.label }),
+    ...(note.truncated && { truncated: true }),
+    ...(note.completeness && { completeness: note.completeness }),
+    ...(note.missingReason && { missingReason: note.missingReason }),
+    ...(note.previewKind && { previewKind: note.previewKind }),
+    ...(!note.previewKind && !note.body && note.excerpt && { previewKind: "excerpt" }),
+    ...(unavailable && { previewKind: "unavailable" }),
+  };
+}
+
+// The host snapshots the current page and restores focus by the marker id.
+// Give its numeric callback the exact set of targets shown in this dialog.
+function navigationNote(primary: InlineFootnote, group: readonly AnnotationModalCandidate[]) {
+  const targets = new Map<string, PreviewCandidate>();
+  for (const { id, target } of group) {
+    if (target?.type !== "text") continue;
+    const key = JSON.stringify([
+      target.chapterKey,
+      target.chapterIndex,
+      target.paragraphIndex,
+      target.startUtf16,
+      target.endUtf16,
+      target.exact,
+    ]);
+    targets.set(key, { id, target });
+  }
+  return { ...primary, target: undefined, candidates: [...targets.values()] };
+}
+interface OpenNote {
+  readonly group: readonly AnnotationModalCandidate[];
+  readonly bookId: string | undefined;
+  readonly noteId: string;
+  readonly signals: ReadonlySet<AbortSignal>;
+  readonly original?: string;
+  readonly covered?: boolean;
+  readonly trigger: HTMLButtonElement;
+  readonly source: HTMLElement;
+  readonly keyboard: boolean;
+}
+
 export function InlineNote({
+  onJump,
+  onViewOriginal,
+  onReparse,
+  reparsing,
   note: primary,
   notes,
   triggerId,
@@ -740,51 +864,80 @@ export function InlineNote({
   onOpenChange,
   scope,
 }: InlineNoteProps) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const [group, setGroup] = useState<readonly InlineFootnote[]>([]);
-  const [index, setIndex] = useState(0);
-  const note = group[index] ?? primary;
-  const open = group.length > 0;
-  const title = noteTitle(note, scope);
-  const maskedTrigger = previewContent(primary).covered || hiddenTarget(primary, scope);
-  const [feedback, setFeedback] = useState("");
-  const [revealedHeimu, setRevealedHeimu] = useState(false);
-  const content = open ? previewContent(note, revealedHeimu ? scope : undefined) : undefined;
-  const covered = (content?.covered || hiddenTarget(note, scope)) && !revealedHeimu;
-  const copyRequest = useRef(0);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const [layout, setLayout] = useState<PopoverLayout>();
-  const latest = useRef({ anchor, onOpenChange });
-  const keyboard = useRef(false);
-  const point = useRef<Point | undefined>(undefined);
-  const measureCurrent = useRef<(() => void) | null>(null);
-  const close = useCallback(() => {
-    copyRequest.current++;
-    setRevealedHeimu(false);
-    setGroup([]);
-  }, []);
+  const [session, setActive] = useState<OpenNote | null>(null);
+  const active =
+    session && session.bookId === scope?.bookId && session.noteId === primary.id ? session : null;
+  const open = active !== null;
+  const masked = maskedNote(primary, scope);
+  const heading = noteHeading(primary, masked);
+  const title = heading.marker ? heading.title + " [" + heading.marker + "]" : heading.title;
+  const close = () => setActive(null);
 
   function show(items: readonly InlineFootnote[], click?: Point) {
-    point.current = click;
-    keyboard.current = !click;
-    copyRequest.current++;
-    setFeedback("");
-    setRevealedHeimu(false);
-    setIndex(0);
-    setGroup(expandCandidates(items));
-    onOpen?.(items[0]!);
+    const trigger = triggerRef.current;
+    if (!trigger || !items.length) return;
+    // An overlap split can leave several labels attached to one control.
+    const clickedLabel =
+      click && trigger.labels && trigger.labels.length > 1
+        ? Array.from(trigger.labels).find((label) =>
+            Array.from(label.getClientRects()).some(
+              (rect) =>
+                rect.left <= click.x &&
+                click.x <= rect.right &&
+                rect.top <= click.y &&
+                click.y <= rect.bottom,
+            ),
+          )
+        : undefined;
+    const source = clickedLabel ?? (anchor ? anchor() : trigger);
+    if (!source?.isConnected) return;
+    const signals = new Set<AbortSignal>();
+    const group = items.flatMap((item) => {
+      const owner = owningChapter(item, scope);
+      if (owner?.windowInvalidated) signals.add(owner.windowInvalidated);
+      if (
+        owner?.semanticGeneration !== undefined &&
+        item.semanticGeneration !== undefined &&
+        owner.semanticGeneration !== item.semanticGeneration
+      )
+        return [];
+      const generation = item.semanticGeneration ?? owner?.semanticGeneration ?? (owner && 0);
+      return expandCandidates([item]).map((choice) =>
+        modalCandidate(choice, scope, !!onViewOriginal, !!onJump, generation),
+      );
+    });
+    const parent =
+      items.length === 1 &&
+      (items[0]?.candidates?.length || items[0]?.target?.type === "candidates")
+        ? previewContent(items[0]!)
+        : undefined;
+    setActive({
+      group,
+      trigger,
+      source,
+      keyboard: !click,
+      bookId: scope?.bookId,
+      noteId: primary.id,
+      signals,
+      ...(parent?.text && { original: parent.text, covered: parent.covered }),
+    });
+    onOpen?.(navigationNote(primary, group));
   }
 
   useLayoutEffect(() => {
     const synthetic =
       primary.point || (primary.startUtf16 != null && primary.startUtf16 === primary.endUtf16);
     const source = synthetic && anchor?.();
-    if (source) return mountPointMarker(source, maskedTrigger ? spoiler : primary.label);
-  }, [anchor, primary, maskedTrigger]);
+    if (source) return mountPointMarker(source, primary.label, title);
+  }, [anchor, primary, title]);
 
   useLayoutEffect(() => {
-    latest.current = { anchor, onOpenChange };
+    const trigger = triggerRef.current;
+    if (trigger) return bindNoteClicks(trigger.ownerDocument);
+  }, []);
+
+  useLayoutEffect(() => {
     const trigger = triggerRef.current;
     if (!trigger) return;
     controls.set(trigger, {
@@ -799,123 +952,38 @@ export function InlineNote({
     };
   });
 
+  const latestChange = useRef(onOpenChange);
   useLayoutEffect(() => {
-    if (!open) return;
-    const trigger = triggerRef.current;
-    const node = dialog.current;
-    const click = point.current;
-    // A control can have multiple labels after an overlap split. Anchor the
-    // dialog to the clicked label, even when the ref map stores the last one.
-    const clickedLabel =
-      click && trigger?.labels && trigger.labels.length > 1
-        ? Array.from(trigger.labels).find((label) =>
-            Array.from(label.getClientRects()).some(
-              (rect) =>
-                rect.left <= click.x &&
-                click.x <= rect.right &&
-                rect.top <= click.y &&
-                click.y <= rect.bottom,
-            ),
-          )
-        : undefined;
-    const source = clickedLabel ?? (latest.current.anchor ? latest.current.anchor() : trigger);
-    if (!node || !trigger || !source?.isConnected) {
-      close();
+    latestChange.current = onOpenChange;
+  });
+  useLayoutEffect(() => {
+    if (!active) {
+      if (session) setActive(null);
       return;
     }
-    const visual = window.visualViewport;
-    let frame: number | null = null;
-    const measure = () => {
-      frame = null;
-      if (!source.isConnected || !trigger.isConnected) return close();
-      const rect = inlineAnchorRect(source, point.current);
-      if (!rect) return close();
-      const body = bodyRef.current;
-      const tall = (body?.scrollHeight ?? 0) > 260 || (node.textContent?.length ?? 0) > 300;
-      setLayout(getPopoverLayout(rect, tall));
-    };
-    const update = (event: Event) => {
-      if (frame !== null || (event.target instanceof Node && node.contains(event.target))) return;
-      frame = requestAnimationFrame(measure);
-    };
+    const { trigger, source, keyboard, signals } = active;
+    const dismiss = () => setActive((current) => (current === active ? null : current));
+    for (const signal of signals) {
+      if (signal.aborted) dismiss();
+      else signal.addEventListener("abort", dismiss, { once: true });
+    }
     const observer = new MutationObserver(() => {
-      if (!source.isConnected || !trigger.isConnected) close();
+      if (!source.isConnected || !trigger.isConnected) dismiss();
     });
     observer.observe(source.ownerDocument.documentElement, { subtree: true, childList: true });
-    measureCurrent.current = measure;
-    const previous = document.activeElement;
-    // Prevent showModal from remembering a pointer-focused label control.
-    if (!keyboard.current && document.activeElement === trigger) trigger.blur();
-    if (typeof node.showModal === "function") node.showModal();
-    else node.setAttribute("open", "");
-    node.querySelector("button")?.focus({ preventScroll: true });
-    trigger.setAttribute("aria-expanded", "true");
-    latest.current.onOpenChange?.(true);
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
-    visual?.addEventListener("resize", update);
-    visual?.addEventListener("scroll", update);
+    latestChange.current?.(true);
     return () => {
-      copyRequest.current++;
       observer.disconnect();
-      measureCurrent.current = null;
-      if (frame !== null) cancelAnimationFrame(frame);
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
-      visual?.removeEventListener("resize", update);
-      visual?.removeEventListener("scroll", update);
-      if (node.open) {
-        if (typeof node.close === "function") node.close();
-        else node.removeAttribute("open");
-      }
-      // The reader also observes this attribute to release its input lock.
-      trigger.setAttribute("aria-expanded", "false");
-      latest.current.onOpenChange?.(false);
-      if (keyboard.current && trigger.isConnected && source.isConnected) {
+      for (const signal of signals) signal.removeEventListener("abort", dismiss);
+      latestChange.current?.(false);
+      if (keyboard && trigger.isConnected && source.isConnected) {
         trigger.focus({ preventScroll: true });
         trigger.setAttribute("data-keyboard-focus", "true");
         source.setAttribute("data-keyboard-focus", "true");
         source.setAttribute("data-note-focus", "true");
-      } else {
-        if (document.activeElement === trigger) trigger.blur();
-        if (previous instanceof HTMLElement && previous !== trigger && previous.isConnected) {
-          previous.focus({ preventScroll: true });
-        }
-        clearFocus(source);
-        clearFocus(trigger);
       }
     };
-  }, [close, open]);
-
-  useLayoutEffect(() => {
-    if (open) measureCurrent.current?.();
-  }, [open, note, revealedHeimu]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      const node = dialog.current;
-      if (event.key === "Tab" && node) {
-        const items = node.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex="0"]');
-        const first = items[0];
-        const last = items[items.length - 1];
-        if (
-          !node.contains(document.activeElement) ||
-          document.activeElement === (event.shiftKey ? first : last)
-        ) {
-          event.preventDefault();
-          (event.shiftKey ? last : first)?.focus({ preventScroll: true });
-        }
-        return;
-      }
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      close();
-    };
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [close, open]);
+  }, [active, session]);
 
   const toggle = (event: ReactMouseEvent<HTMLButtonElement>) => {
     stop(event);
@@ -948,7 +1016,8 @@ export function InlineNote({
           clearFocus(anchor?.());
         }}
         aria-expanded={open}
-        aria-label={noteTitle(primary, scope)}
+        aria-label={title}
+        style={anchor ? undefined : { minWidth: 44, minHeight: 44 }}
         aria-haspopup="dialog"
         data-note-id={primary.id}
         data-inline-ref-id={primary.id}
@@ -957,138 +1026,24 @@ export function InlineNote({
         onMouseDown={stop}
         onClick={toggle}
       >
-        {!anchor && (maskedTrigger ? spoiler : primary.label || noteTitle(primary, scope))}
+        {!anchor && (masked ? spoiler : title)}
       </button>
-      {open &&
-        content &&
-        createPortal(
-          <dialog
-            ref={dialog}
-            {...({ closedby: "any" } as Record<string, string>)}
-            className="inline-note-popover reader-float"
-            data-sheet={layout?.sheet || undefined}
-            data-compact={layout?.compact || undefined}
-            aria-label={title}
-            aria-modal="true"
-            onKeyDown={stop}
-            onLoad={() => measureCurrent.current?.()}
-            data-reader-interactive="true"
-            style={layout?.style}
-            onCancel={(event) => {
-              event.preventDefault();
-              close();
-            }}
-            onClose={(event) => {
-              if (!event.currentTarget.open) close();
-            }}
-            onPointerDown={stop}
-            onPointerUp={stop}
-            onMouseDown={stop}
-            onCopy={stop}
-            onClick={(event) => {
-              stop(event);
-              const supportsClosedBy =
-                typeof HTMLDialogElement !== "undefined" &&
-                "closedBy" in HTMLDialogElement.prototype;
-              if (!supportsClosedBy && event.target === event.currentTarget) {
-                const r = event.currentTarget.getBoundingClientRect();
-                if (
-                  event.clientX < r.left ||
-                  event.clientX > r.right ||
-                  event.clientY < r.top ||
-                  event.clientY > r.bottom
-                )
-                  close();
-              }
-            }}
-          >
-            <header className="inline-note-head">
-              <strong
-                className="ps-display-title"
-                style={{ overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}
-              >
-                {title}
-              </strong>
-              <button type="button" className="reader-action" aria-label="关闭" onClick={close}>
-                ×
-              </button>
-            </header>
-            <div className="inline-note-body" ref={bodyRef} tabIndex={0} style={{ minHeight: 44 }}>
-              {group.length > 1 && (
-                <div
-                  role="group"
-                  aria-label="选择预览位置"
-                  style={{ display: "flex", flexWrap: "wrap", maxHeight: 132, overflowY: "auto" }}
-                >
-                  {group.map((item, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      className="reader-action"
-                      style={{
-                        maxWidth: "100%",
-                        whiteSpace: "normal",
-                        overflowWrap: "anywhere",
-                        textDecoration: i === index ? "underline" : "none",
-                      }}
-                      aria-pressed={i === index}
-                      onClick={() => {
-                        if (i === index) return;
-                        copyRequest.current++;
-                        setFeedback("");
-                        setRevealedHeimu(false);
-                        setIndex(i);
-                        if (bodyRef.current) bodyRef.current.scrollTop = 0;
-                      }}
-                    >
-                      {i + 1}. {noteTitle(item, scope)}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {covered ? (
-                <button
-                  type="button"
-                  className="reader-action"
-                  onClick={() => {
-                    setRevealedHeimu(true);
-                    bodyRef.current?.focus({ preventScroll: true });
-                  }}
-                >
-                  此处含手动黑幕内容，点按揭开
-                </button>
-              ) : (
-                <InlineNoteBody
-                  note={note}
-                  content={content}
-                  scope={scope}
-                  revealed={revealedHeimu}
-                />
-              )}
-            </div>
-            {!covered && content.text && (
-              <footer style={{ color: "var(--ink-primary)" }}>
-                <button
-                  type="button"
-                  className="reader-action"
-                  onClick={async () => {
-                    const request = ++copyRequest.current;
-                    try {
-                      await navigator.clipboard.writeText(content.text);
-                      if (request === copyRequest.current) setFeedback("已复制");
-                    } catch {
-                      if (request === copyRequest.current) setFeedback("复制失败，请手动复制");
-                    }
-                  }}
-                >
-                  复制
-                </button>
-                <span role="status">{feedback}</span>
-              </footer>
-            )}
-          </dialog>,
-          triggerRef.current?.closest(".ps-reader-root") ?? document.body,
-        )}
+      {active && (
+        <AnnotationModal
+          {...heading}
+          trigger={active.trigger}
+          candidates={active.group}
+          {...(active.original && { originalNote: active.original, hasHeimu: !!active.covered })}
+          onClose={close}
+          onViewOriginal={(target, item) => {
+            if (onViewOriginal) return onViewOriginal(target, item);
+            if (target.type === "text" && noteTextTarget(target, undefined, scope?.chapters))
+              onJump?.(target.chapterIndex, target.paragraphIndex, target.startUtf16);
+          }}
+          onReparse={onReparse}
+          reparsing={!!reparsing}
+        />
+      )}
     </span>
   );
 }

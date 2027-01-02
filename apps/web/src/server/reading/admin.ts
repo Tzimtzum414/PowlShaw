@@ -10,6 +10,8 @@ import { canManageReading } from "../auth/management.ts";
 import { recordAdminAuditLog } from "../admin/audit.ts";
 import { getStorageProvider } from "../storage/index.ts";
 import { beginBookRemoval, beginBookReset, finishBookReset } from "./book-reset.ts";
+import { readingChapterSnapshotSql, readingSnapshotReadySql } from "./chapter-snapshots/index.ts";
+import { reindexReadingSnapshots } from "./chapter-snapshots/reindex.ts";
 import { isReadingSlug, parseCompletedIndices, readingLiveSql } from "./permissions.ts";
 import {
   rebuildBookChapterSearchDocument,
@@ -305,6 +307,7 @@ export interface AdminReadingChapterItemDto {
   readonly wordCount: number;
   readonly bubbleCount: number;
   readonly previewText: string;
+  readonly snapshotStatus: "ready" | "pending_rebuild";
 }
 
 export type AdminReadingChapterOp =
@@ -348,6 +351,7 @@ export async function listAdminReadingChapters(
   const bookId = String(book["id"]);
   const rows = await client.execute({
     sql: `SELECT c.id, c.chapter_index, c.title, c.word_count,
+                 ${readingSnapshotReadySql} AS snapshot_ready,
                  substr(c.sanitized_html, 1, 800) AS sanitized_html_head,
                  (SELECT COUNT(*) FROM margin_bubbles m
                    WHERE m.target_type = 'book_chapter' AND m.target_id = c.id) AS bubble_count
@@ -367,6 +371,7 @@ export async function listAdminReadingChapters(
       wordCount: Number(row["word_count"] ?? 0),
       bubbleCount: Number(row["bubble_count"] ?? 0),
       previewText: previewSnippet(safeHead),
+      snapshotStatus: Number(row["snapshot_ready"]) === 1 ? "ready" : "pending_rebuild",
     };
   });
 }
@@ -521,7 +526,7 @@ async function compactChapterIndices(
   oldIndexById: ReadonlyMap<string, number>,
   activeChapterIds: ReadonlySet<string>,
   mergedTargetOldToSurvivorOld?: ReadonlyMap<number, number>,
-): Promise<void> {
+) {
   // Shift all chapter_index values negative first so UNIQUE(book_id, chapter_index) never collides.
   await tx.execute({
     sql: "UPDATE reading_chapters SET chapter_index = -chapter_index - 100000 WHERE book_id = ?",
@@ -607,6 +612,7 @@ async function compactChapterIndices(
     newIndexByOld,
     chapterNewIndexById,
   );
+  return newIndexByOld;
 }
 
 /** O(1) adjacent swap (`PERF-03`): updates only the two affected chapters instead of rewriting the whole book. */
@@ -618,7 +624,7 @@ async function swapAdjacentChapters(
   second: { readonly id: string; readonly chapterIndex: number },
   activeTotalChapters: number,
   allOldIndices: readonly number[],
-): Promise<void> {
+) {
   const tempA = -first.chapterIndex - 100000;
   const tempB = -second.chapterIndex - 100000;
   await tx.execute({
@@ -681,6 +687,7 @@ async function swapAdjacentChapters(
     newIndexByOld,
     chapterNewIndexById,
   );
+  return newIndexByOld;
 }
 
 export async function mutateAdminReadingChapter(
@@ -711,8 +718,9 @@ export async function mutateAdminReadingChapter(
     const bookId = String(book["id"]);
     const currentTotalChapters = Number(book["total_chapters"] ?? 0);
     const chaptersRes = await tx.execute({
-      sql: `SELECT id, chapter_index, title, sanitized_html, word_count
-              FROM reading_chapters
+      sql: `SELECT id, chapter_index, title, sanitized_html, word_count,
+                   ${op.action === "rename" ? "NULL" : readingChapterSnapshotSql} AS snapshot_json
+              FROM reading_chapters c
              WHERE book_id = ?
              ORDER BY chapter_index ASC`,
       args: [bookId],
@@ -722,6 +730,7 @@ export async function mutateAdminReadingChapter(
       chapterIndex: Number(r["chapter_index"]),
       title: String(r["title"]),
       sanitizedHtml: String(r["sanitized_html"] ?? ""),
+      snapshotJson: r["snapshot_json"],
       wordCount: Number(r["word_count"] ?? 0),
     }));
     const activeChapterIds = new Set(
@@ -788,7 +797,7 @@ export async function mutateAdminReadingChapter(
         args: [target.id],
       });
       const remaining = rows.filter((r) => r.id !== target.id).map((r) => r.id);
-      await compactChapterIndices(
+      const indices = await compactChapterIndices(
         tx,
         bookId,
         String(book["slug"]),
@@ -796,6 +805,7 @@ export async function mutateAdminReadingChapter(
         oldIndexById,
         activeChapterIds,
       );
+      await reindexReadingSnapshots(tx, rows, indices, nowIso);
     } else if (op.action === "merge_prev") {
       if (targetIdx === 0) {
         return { ok: false, code: "invalid_input", status: 400 } as const;
@@ -870,7 +880,7 @@ export async function mutateAdminReadingChapter(
         args: [target.id],
       });
       const remaining = rows.filter((r) => r.id !== target.id).map((r) => r.id);
-      await compactChapterIndices(
+      const indices = await compactChapterIndices(
         tx,
         bookId,
         String(book["slug"]),
@@ -879,6 +889,12 @@ export async function mutateAdminReadingChapter(
         activeChapterIds,
         new Map([[target.chapterIndex, prev.chapterIndex]]),
       );
+      await reindexReadingSnapshots(tx, rows, indices, nowIso, {
+        prev,
+        target,
+        mergedHtml,
+        paraOffset,
+      });
       await rebuildBookChapterSearchDocument(tx, prev.id, nowIso);
     } else if (op.action === "move") {
       const swapIdx = op.direction === "up" ? targetIdx - 1 : targetIdx + 1;
@@ -891,7 +907,7 @@ export async function mutateAdminReadingChapter(
         return { ok: false, code: "invalid_input", status: 400 } as const;
       }
       await beginBookReset(tx, bookId);
-      await swapAdjacentChapters(
+      const indices = await swapAdjacentChapters(
         tx,
         bookId,
         String(book["slug"]),
@@ -900,6 +916,7 @@ export async function mutateAdminReadingChapter(
         activeChapterIds.size,
         rows.map((r) => r.chapterIndex),
       );
+      await reindexReadingSnapshots(tx, rows, indices, nowIso);
       await rebuildBookChapterSearchDocument(tx, first.id, nowIso);
       await rebuildBookChapterSearchDocument(tx, second.id, nowIso);
     } else {

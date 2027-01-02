@@ -7,6 +7,8 @@ const clientRequire = createRequire(new URL("./apps/client/package.json", import
 
 export default defineConfig({
   resolve: {
+    // Resolve @/* against the importing app's tsconfig (client or web).
+    tsconfigPaths: true,
     alias: [
       // Tests run from the workspace root; Next is declared by the web package,
       // and React / Tauri APIs are declared by the client package.

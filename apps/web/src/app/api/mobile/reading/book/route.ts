@@ -1,9 +1,10 @@
 import { readMobileJson } from "../../../../../server/http/request-body";
-import { z } from "@powlshaw/contracts";
+import { READING_SEMANTICS_VERSION, readingBookInput, z } from "@powlshaw/contracts";
 import { withDevice, invalidInput } from "../../../../../server/mobile/session";
 import { WITHDRAWN_BUBBLE_PLACEHOLDER } from "../../../../../server/reading/bubbles";
 import { readingInteractionSql } from "../../../../../server/reading/permissions";
 import { compatibleV3 } from "../../../../../server/mobile/v3-auth-reading";
+import { downloadReadingPayload } from "../../../../../server/mobile/reading-payload";
 import { privateJson } from "../../../../../server/http/private-response";
 
 const bookInput = z
@@ -13,7 +14,29 @@ const bookInput = z
   })
   .strict();
 
-export const POST = compatibleV3("POST reading/book", legacy);
+const compatible = compatibleV3("POST reading/book", legacy);
+
+export async function POST(request: Request) {
+  // readMobileJson memoizes the bounded read for compatibleV3, including headerless V3.
+  const token = /^Bearer ([A-Za-z0-9_-]{1,512})$/i.exec(
+    request.headers.get("authorization") ?? "",
+  )?.[1];
+  if (!token || request.headers.has("cookie") || request.url.length > 8192)
+    return compatible(request);
+  const body = await readMobileJson(request).catch(() => null);
+  if (
+    body &&
+    typeof body === "object" &&
+    "semanticsVersion" in body &&
+    body.semanticsVersion === READING_SEMANTICS_VERSION
+  ) {
+    const input = readingBookInput.safeParse(body);
+    if (input.success && (input.data.kind === "chapter" || input.data.kind === "bundle"))
+      return downloadReadingPayload(token, input.data);
+  }
+  return compatible(request);
+}
+
 async function legacy(request: Request) {
   return withDevice(request, async (client, userId) => {
     const parsed = bookInput.safeParse(await readMobileJson(request).catch(() => null));

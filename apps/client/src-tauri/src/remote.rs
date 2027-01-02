@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 mod comic_upload;
 mod media_bundle;
+mod reading_semantics;
 mod refresh;
 pub(crate) use refresh::{refresh_later, set_foreground};
 
@@ -402,6 +403,8 @@ pub struct DownloadProgress {
     pub completed_media: u64,
     pub total_media: u64,
     pub text_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_notice: Option<&'static str>,
     pub error_code: Option<String>,
 }
 
@@ -2132,69 +2135,172 @@ fn invalid_bundle_input(error: &anyhow::Error) -> bool {
     })
 }
 
-fn write_resume_json(path: &Path, value: &V) -> Result<()> {
+// Older strict servers reject the opt-in field. Only a schema rejection can
+// downgrade the request; access, revision and transport failures must propagate.
+fn request_chapter_data(body: V, mut send: impl FnMut(V) -> Result<V>) -> Result<V> {
+    let mut extended = body.clone();
+    extended["semanticsVersion"] = json!(reading_semantics::VERSION);
+    match send(extended) {
+        Err(error) if invalid_bundle_input(&error) => send(body),
+        result => result,
+    }
+}
+
+fn write_resume_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("resume parent")?;
-    std::fs::create_dir_all(parent)?;
+    // A concurrent revocation may have removed the directory since bind().
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    std::io::Write::write_all(&mut temp, &serde_json::to_vec(value)?)?;
+    {
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::new(&mut temp);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     temp.persist(path)?;
     Ok(())
 }
 
-fn resume_meta(
-    root: &Path,
-    reference: &str,
-    slug: &str,
+// The overview may omit all parser metadata. In that case only a fresh
+// first chapter can establish the generation for the rest of the prefix.
+struct ChapterResume<'a> {
+    dir: PathBuf,
+    book: &'a str,
+    slug: &'a str,
     revision: u64,
-    info: &V,
-) -> Result<PathBuf> {
-    let dir = resume_book_dir(root, reference);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("meta.json");
-    let matches = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<V>(&bytes).ok())
-        .is_some_and(|meta| meta["bookRef"] == reference && meta["revision"] == revision);
-    if !matches {
-        if path.exists() {
-            std::fs::remove_dir_all(&dir)?;
-            std::fs::create_dir_all(&dir)?;
-        }
-        write_resume_json(
-            &path,
-            &json!({
-                "bookRef": reference,
-                "slug": slug,
-                "revision": revision,
-                "totalChapters": info["chapterCount"],
-                "title": info["title"],
-                "author": info["author"],
-                "description": info["description"],
-                "coverMediaRef": info["coverMediaRef"],
-            }),
-        )?;
-    }
-    Ok(dir)
+    total: u64,
+    generation: Option<u64>,
+    chapters: Vec<V>,
 }
 
-fn cached_resume_chapters(dir: &Path, total: u64) -> Result<Vec<V>> {
-    let mut chapters = Vec::new();
-    for index in 1..=total {
-        let path = dir.join(format!("ch-{index}.json"));
-        let Ok(bytes) = std::fs::read(path) else {
-            break;
+impl<'a> ChapterResume<'a> {
+    fn open(root: &Path, book: &'a str, slug: &'a str, revision: u64, info: &V) -> Result<Self> {
+        let total = info["chapterCount"].as_u64().context("chapter count")?;
+        ensure!((1..=10_000).contains(&total), "chapter count");
+        let mut resume = Self {
+            dir: resume_book_dir(root, book),
+            book,
+            slug,
+            revision,
+            total,
+            generation: None,
+            chapters: Vec::new(),
         };
-        let chapter: V = serde_json::from_slice(&bytes)?;
-        ensure!(chapter["chapterIndex"] == index, "resume chapter");
-        chapters.push(chapter);
+        if reading_semantics::current_versions(info)
+            && let Some(generation) = info["semanticGeneration"].as_u64()
+        {
+            resume.bind(Some(generation))?;
+            resume.restore()?;
+        }
+        Ok(resume)
     }
-    Ok(chapters)
+
+    fn bind(&mut self, generation: Option<u64>) -> Result<()> {
+        let path = self.dir.join("meta.json");
+        let expected = json!({
+            "bookRef": self.book, "slug": self.slug, "revision": self.revision,
+            "totalChapters": self.total, "semanticsVersion": reading_semantics::VERSION,
+            "contentVersion": ps_importer::EPUB_CONTENT_VERSION,
+            "semanticVersion": ps_importer::EPUB_SEMANTIC_VERSION,
+            "classifierVersion": ps_importer::EPUB_CLASSIFIER_VERSION,
+            "semanticGeneration": generation,
+        });
+        let matches = generation.is_some()
+            && std::fs::File::open(&path)
+                .ok()
+                .and_then(|file| serde_json::from_reader::<_, V>(file.take(8192)).ok())
+                .is_some_and(|saved| saved == expected);
+        if !matches {
+            purge_resume_path(self.dir.parent().context("resume root")?, self.book)?;
+            std::fs::create_dir_all(&self.dir)?;
+            if generation.is_some() {
+                write_resume_json(&path, &expected)?;
+            }
+        }
+        self.generation = generation;
+        Ok(())
+    }
+
+    fn next(&self) -> u64 {
+        self.chapters.len() as u64 + 1
+    }
+
+    fn push(&mut self, chapter: V) -> Result<()> {
+        let index = self.next();
+        ensure!(index <= self.total, "chapter count");
+        let generation =
+            reading_semantics::validate_chapter(&chapter, self.book, self.revision, index)?;
+        if index == 1 && generation.is_none() && self.generation.is_none() {
+            self.bind(None)?;
+        }
+        // A legacy chapter neither establishes nor contradicts a publication.
+        // Never restore it from a checkpoint without a verifiable generation.
+        if let Some(current) = generation {
+            if self.generation.is_none() {
+                self.bind(Some(current))?;
+            }
+            ensure!(generation == self.generation, "mixed semantic generation");
+            save_resume_chapter(&self.dir, &chapter)?;
+        }
+        self.chapters.push(chapter);
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        let Some(generation) = self.generation else {
+            return Ok(());
+        };
+        for index in self.next()..=self.total {
+            let path = self.dir.join(format!("ch-{index}.json"));
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            };
+            let reader = std::io::BufReader::new(file.take(4 << 20));
+            if let Ok(saved) = serde_json::from_reader::<_, ChapterCheckpoint<V>>(reader)
+                && matches!(
+                    reading_semantics::validate_chapter(&saved.chapter, self.book, self.revision, index),
+                    Ok(Some(g)) if g == generation
+                )
+                && saved.chapter_digest == chapter_digest(&saved.chapter)?
+            {
+                self.chapters.push(saved.chapter);
+                continue;
+            }
+            // Keep the good prefix, unrelated downloads and the published DB intact.
+            std::fs::remove_file(path)?;
+            break;
+        }
+        Ok(())
+    }
+}
+
+// Cover the original HTML, ordered media references and semantics together.
+// The digest belongs only to the local checkpoint, never to the B02 wire DTO.
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChapterCheckpoint<T> {
+    chapter: T,
+    chapter_digest: String,
+}
+
+fn chapter_digest(chapter: &V) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, chapter)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn save_resume_chapter(dir: &Path, chapter: &V) -> Result<()> {
     let index = chapter["chapterIndex"].as_u64().context("chapter index")?;
     ensure!((1..=10_000).contains(&index));
-    write_resume_json(&dir.join(format!("ch-{index}.json")), chapter)
+    write_resume_json(
+        &dir.join(format!("ch-{index}.json")),
+        &ChapterCheckpoint {
+            chapter,
+            chapter_digest: chapter_digest(chapter)?,
+        },
+    )
 }
 
 fn inherit_reading_metadata(chapter: &mut V, page: &V) {
@@ -2208,52 +2314,54 @@ fn inherit_reading_metadata(chapter: &mut V, page: &V) {
 fn fetch_bundle_text(
     api: &ApiClient,
     stage: &DownloadStage,
-    dir: &Path,
-    slug: &str,
-    revision: u64,
-    total: u64,
+    resume: &mut ChapterResume<'_>,
     app: &AppHandle,
-) -> Result<Vec<V>> {
-    let mut chapters = cached_resume_chapters(dir, total)?;
-    let mut from = chapters.len() as u64 + 1;
-    while from <= total {
+) -> Result<()> {
+    while resume.next() <= resume.total {
         stage.check()?;
+        let from = resume.next();
+        let probe =
+            from == 1 && resume.generation.is_none() && resume.dir.join("meta.json").is_file();
         let mut body = json!({
             "kind":"bundle",
-            "bookSlug":slug,
-            "contentRevision":revision,
-            "maxChapters":100,
+            "bookSlug":resume.slug,
+            "contentRevision":resume.revision,
+            "maxChapters":if probe { 1 } else { 100 },
             "maxBytes":1_572_864
         });
         if from > 1 {
             body["fromChapterIndex"] = json!(from);
         }
-        let mut page = request_with_timeout(
-            api,
-            "POST",
-            "reading/book",
-            body,
-            Duration::from_secs(20),
-            4 << 20,
-        )?;
+        let mut page = request_chapter_data(body, |body| {
+            request_with_timeout(
+                api,
+                "POST",
+                "reading/book",
+                body,
+                Duration::from_secs(20),
+                4 << 20,
+            )
+        })?;
         ensure!(page["kind"] == "bundle" && page["bookRef"] == stage.book);
-        ensure!(page["contentRevision"] == revision);
+        ensure!(
+            page["contentRevision"] == resume.revision && page["totalChapters"] == resume.total
+        );
         let rows = page["chapters"].take();
         let rows = rows.as_array().context("bundle chapters")?;
         ensure!(!rows.is_empty() && rows.len() <= 100);
         for chapter in rows {
-            ensure!(chapter["chapterIndex"] == from);
             let mut chapter = chapter.clone();
+            chapter["bookRef"] = page["bookRef"].clone();
+            chapter["contentRevision"] = page["contentRevision"].clone();
             inherit_reading_metadata(&mut chapter, &page);
-            save_resume_chapter(dir, &chapter)?;
-            chapters.push(chapter);
-            from += 1;
+            stage.check()?;
+            resume.push(chapter)?;
             let _ = update_download_progress(
                 app,
                 &stage.owner,
                 &stage.book,
                 Some("chapters"),
-                Some(chapters.len() as u64),
+                Some(resume.chapters.len() as u64),
                 None,
                 None,
                 None,
@@ -2263,24 +2371,25 @@ fn fetch_bundle_text(
         if next.is_none() {
             break;
         }
-        ensure!(next == Some(from), "bundle cursor");
+        ensure!(next == Some(resume.next()), "bundle cursor");
+        resume.restore()?;
     }
-    ensure!(chapters.len() as u64 == total, "chapter count");
-    Ok(chapters)
+    ensure!(
+        resume.chapters.len() as u64 == resume.total,
+        "chapter count"
+    );
+    Ok(())
 }
 
 fn fetch_legacy_text(
     api: &ApiClient,
     stage: &DownloadStage,
-    dir: &Path,
-    slug: &str,
-    revision: u64,
-    total: u64,
+    resume: &mut ChapterResume<'_>,
     app: &AppHandle,
-) -> Result<Vec<V>> {
-    let mut chapters = cached_resume_chapters(dir, total)?;
+) -> Result<()> {
+    let (slug, revision) = (resume.slug, resume.revision);
     let mut cursor = V::Null;
-    while (chapters.len() as u64) < total {
+    while resume.next() <= resume.total {
         stage.check()?;
         let manifest = request_with_timeout(
             api,
@@ -2292,32 +2401,43 @@ fn fetch_legacy_text(
         )?;
         for item in manifest["items"].as_array().context("manifest")? {
             let index = item["chapterIndex"].as_u64().context("chapter index")?;
-            if index <= chapters.len() as u64 {
+            if index < resume.next() {
                 continue;
             }
-            let mut chapter = request_with_timeout(
-                api,
-                "POST",
-                "reading/book",
+            ensure!(
+                index == resume.next() && index <= resume.total,
+                "manifest sequence"
+            );
+            let mut chapter = request_chapter_data(
                 json!({"kind":"chapter","bookSlug":slug,"chapterIndex":index,"contentRevision":revision}),
-                Duration::from_secs(20),
-                4 << 20,
+                |body| {
+                    request_with_timeout(
+                        api,
+                        "POST",
+                        "reading/book",
+                        body,
+                        Duration::from_secs(20),
+                        4 << 20,
+                    )
+                },
             )?;
             ensure!(
-                chapter["contentRevision"] == revision
+                chapter["chapterIndex"] == index
+                    && chapter["contentRevision"] == revision
                     && chapter["bookRef"] == stage.book
                     && manifest["bookRef"] == stage.book
                     && manifest["contentRevision"] == revision
             );
             inherit_reading_metadata(&mut chapter, &manifest);
-            save_resume_chapter(dir, &chapter)?;
-            chapters.push(chapter);
+            stage.check()?;
+            resume.push(chapter)?;
+            resume.restore()?;
             let _ = update_download_progress(
                 app,
                 &stage.owner,
                 &stage.book,
                 Some("chapters"),
-                Some(chapters.len() as u64),
+                Some(resume.chapters.len() as u64),
                 None,
                 None,
                 None,
@@ -2328,8 +2448,11 @@ fn fetch_legacy_text(
             break;
         }
     }
-    ensure!(chapters.len() as u64 == total, "chapter count");
-    Ok(chapters)
+    ensure!(
+        resume.chapters.len() as u64 == resume.total,
+        "chapter count"
+    );
+    Ok(())
 }
 
 fn local_thumbnail_variants(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<Vec<CoverVariant>> {
@@ -2616,24 +2739,30 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                 completed_media: 0,
                 total_media: 0,
                 text_ready: false,
+                semantic_notice: None,
                 error_code: None,
             },
         );
-        let resume = resume_meta(
+        let mut resume = ChapterResume::open(
             &account_dir.join(".ps-resume"),
             &reference,
             slug,
             revision,
             &info,
         )?;
-        let total = info["chapterCount"].as_u64().context("chapter count")?;
-        let chapters = match fetch_bundle_text(api, &started, &resume, slug, revision, total, app) {
-            Ok(chapters) => chapters,
+        match fetch_bundle_text(api, &started, &mut resume, app) {
+            Ok(()) => (),
             Err(error) if invalid_bundle_input(&error) => {
-                fetch_legacy_text(api, &started, &resume, slug, revision, total, app)?
+                fetch_legacy_text(api, &started, &mut resume, app)?
             }
             Err(error) => return Err(error),
-        };
+        }
+        let ChapterResume {
+            dir: resume,
+            total,
+            chapters,
+            ..
+        } = resume;
         let mut size = 0usize;
         ensure!(!chapters.is_empty());
         let metadata = |field: &str| {
@@ -2709,35 +2838,28 @@ fn download(c: &mut Client, api: &ApiClient, slug: &str, app: &AppHandle) -> Res
                 ON CONFLICT(scope_key,target_kind,target_id,key) DO UPDATE SET value_json=excluded.value_json",
                 params![reference,serde_json::to_string(presentation)?],
             )?;
-            ps_db::clear_epub_semantics(&tx, &reference)?;
-            tx.execute("DELETE FROM spine_items WHERE book_id=?", [&reference])?;
+            let notice = reading_semantics::rebuild(
+                &tx,
+                &reference,
+                revision,
+                &chapters,
+                presentation,
+                || started.check(),
+            )?;
             tx.execute(
                 "UPDATE local_books SET description=?,cover_asset_id=NULL WHERE id=?",
                 params![info["description"].as_str(), reference],
             )?;
-            for (ordinal, chapter) in chapters.iter().enumerate() {
-                started.check()?;
-                let html = co_reading_html(chapter)?;
-                let lines = reader::plain(&html);
-                let title = text(chapter, "title")?;
-                tx.execute(
-                    "INSERT INTO spine_items(id,book_id,ordinal,kind,title,href,stable_chapter_key,fts_rowid) VALUES(?1,?2,?3,?5,?4,?1,?1,?3+1)",
-                    params![format!("{reference}-{ordinal}"), reference, ordinal, title, if comic {"comic_page"} else {"chapter"}],
-                )?;
-                ps_db::content::write_chapter_content(
-                    &tx,
-                    &format!("{reference}-{ordinal}"),
-                    &lines,
-                    Some(&html),
-                )?;
-                ps_db::index_chapter(&tx, &reference, ordinal, &lines)?;
-            }
             {
                 let mut gate = owner.lock().unwrap();
                 started.validate(&gate)?;
                 ensure!(c.epoch.load(SeqCst) == generation);
                 tx.commit()?;
                 gate.revisions.insert(reference.clone(), revision);
+                if let Some(progress) = gate.download_states.get_mut(&reference) {
+                    progress.semantic_notice = notice;
+                }
+                c.host.revoke_book_immediately(&reference);
                 c.host.authorize_after_reconciliation(&reference);
             }
         }
@@ -6192,6 +6314,7 @@ mod mapping_tests {
                 completed_media: 0,
                 total_media: 0,
                 text_ready: false,
+                semantic_notice: None,
                 error_code: None,
             },
         );

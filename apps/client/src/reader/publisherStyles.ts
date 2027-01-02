@@ -15,6 +15,7 @@ import {
   type TextRange,
 } from "./rich-text";
 import {
+  isBox,
   resolveChapterTypography as resolveBaseTypography,
   type PublisherParagraph as BaseParagraph,
   type ResolvedFlowGroup as BaseGroup,
@@ -176,7 +177,7 @@ function applyFallback(
     source?.textIndentPercent === undefined
   )
     line.textIndent = "1em";
-  if ((role === "box" || role === "callout" || role === "aside") && role !== group?.kind) {
+  if (isBox(role) && !isBox(group?.kind)) {
     if (!container.borderLeft) container.borderInlineStart ??= "1px solid currentColor";
     if (!container.paddingLeft) container.paddingInlineStart ??= "0.85em";
   }
@@ -225,6 +226,7 @@ export function resolveChapterTypography(
         extraRole(pub?.layout.documentRole);
       if (
         fallback &&
+        (resolved.canvas || !isBox(group?.kind) || !isBox(fallback)) &&
         (!explicit || explicit === "body" || extraRole(explicit)) &&
         (role === "body" || role === "quote" || role === "epigraph" || role === "attribution")
       )

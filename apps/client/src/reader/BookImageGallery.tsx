@@ -1,7 +1,8 @@
+import { isGraphemeBoundary } from "@powlshaw/reader-core";
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { EmptyPlate } from "@/components/primitives";
 import { getClientPort } from "@/ports/client-port";
-import type { BookImageItem, ReaderChapter } from "@/ports/types";
+import type { BookImageItem, ReaderChapter, ReaderParagraph } from "@/ports/types";
 import { galleryBlockResource, localGalleryResource } from "./rich-text";
 
 export interface BookImageGalleryProps {
@@ -25,36 +26,198 @@ function galleryResource(url: string, id: string) {
   return native ? native[1] === id : localGalleryResource(url);
 }
 
-function isGalleryBlock(paragraph: ReaderChapter["paragraphs"][number]) {
-  return !paragraph.hasHeimu && isGalleryKind(paragraph.imageKind) && !!paragraph.imageUrl?.trim();
+// Older port types omit the classifier fields carried by the native manifest
+// and chapter slots. An explicit note/glyph signal wins over legacy imageKind.
+type ImageDetails = {
+  kind?: string;
+  imageKind?: string;
+  semantic?: string;
+  imageSemantic?: string;
+  action?: string;
+  occurrence?: number;
+  ordinal?: number;
+  paragraph?: number;
+  alt?: string;
+  needsRepair?: boolean;
+  hasHeimu?: boolean;
+};
+
+function excluded(image: ImageDetails) {
+  return (
+    image.hasHeimu ||
+    image.needsRepair ||
+    image.action === "none" ||
+    image.action === "annotation" ||
+    [image.kind, image.imageKind, image.semantic, image.imageSemantic].some(
+      (role) => role != null && role !== "inline" && role !== "block" && !isGalleryKind(role),
+    )
+  );
 }
 
-function galleryItems(items: readonly BookImageItem[], chapters: readonly ReaderChapter[]) {
-  // Older native rows carry a locator but no kind. Only a loaded block can
-  // verify those rows. Never infer an illustration from a URL or its size.
-  const loaded = new Map<number, Set<number>>();
-  const directory = new Map(chapters.map((chapter) => [chapter.index, chapter]));
-  for (const chapter of chapters) {
-    if (chapter.deferred || chapter.windowInvalidated?.aborted) continue;
-    const blocks = new Set<number>();
-    for (const paragraph of chapter.paragraphs) {
-      if (isGalleryBlock(paragraph)) blocks.add(paragraph.index);
-    }
-    loaded.set(chapter.index, blocks);
+type NativeImage = BookImageItem & ImageDetails;
+type GalleryEntry = {
+  item: BookImageItem;
+  chapter: ReaderChapter;
+  native: boolean;
+};
+
+function chapterImages(paragraph: ReaderParagraph) {
+  const block = paragraph as ReaderParagraph &
+    ImageDetails & {
+      imageMetadata?: ImageDetails;
+      imageOccurrence?: number;
+    };
+  const meta = block.imageMetadata;
+  const slots = [];
+  if (
+    block.imageUrl?.trim() &&
+    !excluded(block) &&
+    !excluded(meta ?? {}) &&
+    (block.imageOccurrence == null ||
+      meta?.occurrence == null ||
+      block.imageOccurrence === meta.occurrence)
+  ) {
+    slots.push({
+      ...meta,
+      kind: block.imageKind ?? meta?.kind ?? meta?.semantic ?? block.imageSemantic,
+      url: block.imageUrl,
+      occurrence: block.imageOccurrence ?? meta?.occurrence,
+      alt: block.imageAlt || meta?.alt,
+      width: block.imageWidth,
+      height: block.imageHeight,
+      offsetUtf16: -1,
+    });
   }
-  return items.filter((item) => {
-    if (typeof item.url !== "string" || !galleryResource(item.url, item.id)) return false;
-    const imageKind = "imageKind" in item ? item.imageKind : undefined;
-    const kind = "kind" in item ? item.kind : undefined;
-    if (imageKind !== undefined && !isGalleryKind(imageKind)) return false;
-    if (kind !== undefined && !isGalleryKind(kind)) return false;
-    const chapter = directory.get(item.chapterIndex);
-    if (!chapter || chapter.key !== item.chapterKey || chapter.windowInvalidated?.aborted)
-      return false;
-    if ("hasHeimu" in item && item.hasHeimu) return false;
-    const blocks = loaded.get(item.chapterIndex);
-    return blocks ? blocks.has(item.paragraphIndex) : isGalleryKind(imageKind ?? kind);
-  });
+  for (const slot of paragraph.inlineImages ?? []) {
+    if (!excluded(slot) && isGraphemeBoundary(paragraph.text, slot.offsetUtf16)) slots.push(slot);
+  }
+  return slots
+    .filter((slot) => {
+      const details = slot as ImageDetails;
+      if (
+        (!isGalleryKind(slot.kind) && slot.kind !== "inline") ||
+        !slot.url ||
+        (details.paragraph != null && details.paragraph !== paragraph.index)
+      )
+        return false;
+      if (
+        slot.occurrence != null &&
+        paragraph.inlineRefs?.some(
+          ({ channel, anchor }) =>
+            channel === "annotation" &&
+            anchor.type === "image" &&
+            anchor.occurrence === slot.occurrence,
+        )
+      )
+        return false;
+      return true;
+    })
+    .sort((a, b) =>
+      a.occurrence != null && b.occurrence != null
+        ? a.occurrence - b.occurrence
+        : a.offsetUtf16 - b.offsetUtf16,
+    );
+}
+
+function galleryItems(items: readonly NativeImage[], chapters: readonly ReaderChapter[]) {
+  const rows = new Map<number, Map<number, NativeImage[]>>();
+  for (const item of items) {
+    if (
+      typeof item.url !== "string" ||
+      !galleryResource(item.url, item.id) ||
+      excluded(item) ||
+      (item.imageKind !== undefined && !isGalleryKind(item.imageKind)) ||
+      (item.kind !== undefined && !isGalleryKind(item.kind))
+    )
+      continue;
+    const chapter = rows.get(item.chapterIndex) ?? new Map<number, NativeImage[]>();
+    const group = chapter.get(item.paragraphIndex) ?? [];
+    group.push(item);
+    chapter.set(item.paragraphIndex, group);
+    rows.set(item.chapterIndex, chapter);
+  }
+
+  const result: GalleryEntry[] = [];
+  for (const chapter of chapters) {
+    if (chapter.windowInvalidated?.aborted) continue;
+    const groups = rows.get(chapter.index);
+    // A newer manifest may carry source order even before a chapter is loaded.
+    for (const group of groups?.values() ?? []) {
+      if (group.length > 1 && group.every((row) => Number.isSafeInteger(row.occurrence)))
+        group.sort((a, b) => a.occurrence! - b.occurrence!);
+    }
+    if (chapter.deferred) {
+      if (!groups) continue;
+      for (const [, group] of [...groups].sort(([a], [b]) => a - b)) {
+        for (const item of group) {
+          if (item.chapterKey === chapter.key && isGalleryKind(item.imageKind ?? item.kind))
+            result.push({ item, chapter, native: true });
+        }
+      }
+      continue;
+    }
+    for (const paragraph of chapter.paragraphs) {
+      if (paragraph.hasHeimu || (!paragraph.imageUrl && !paragraph.inlineImages?.length)) continue;
+      const native =
+        groups?.get(paragraph.index)?.filter((item) => item.chapterKey === chapter.key) ?? [];
+      const slots = chapterImages(paragraph);
+      // Older chapter views expose just the last block of a multi-image
+      // paragraph. Keep the classified manifest rows in their supplied order.
+      if (
+        native.length > 1 &&
+        !paragraph.inlineImages?.length &&
+        slots.length === 1 &&
+        slots[0]?.kind === "illustration" &&
+        native.every((row) => (row.imageKind ?? row.kind) === "illustration")
+      ) {
+        for (const item of native) result.push({ item, chapter, native: true });
+        continue;
+      }
+      for (const [index, slot] of slots.entries()) {
+        const { ordinal } = slot as ImageDetails;
+        // Ordinals identify assets, not their position. Consume one row per
+        // occurrence so a repeated image keeps both locations and save IDs.
+        const match = native.findIndex((row) => {
+          const kind = row.imageKind ?? row.kind;
+          if (kind ? kind !== slot.kind : !isGalleryKind(slot.kind)) return false;
+          if (row.occurrence != null && row.occurrence !== slot.occurrence) return false;
+          return ordinal != null
+            ? ordinal === row.imageOrdinal
+            : native.length === 1 || row.url === slot.url;
+        });
+        if (match >= 0) {
+          result.push({ item: native.splice(match, 1)[0]!, chapter, native: true });
+          continue;
+        }
+        // Flattened inline and SVG occurrences use the same chapter-bound
+        // resource checks as a standalone illustration. Never load EPUB markup.
+        const resource: ReaderParagraph & { imageMetadata: ImageDetails } = {
+          ...paragraph,
+          imageKind: slot.kind === "fixed-page" ? "fixed-page" : "illustration",
+          imageUrl: slot.url,
+          imageMetadata: slot as ImageDetails,
+        };
+        if (!galleryBlockResource(chapter, resource)) continue;
+        result.push({
+          chapter,
+          native: false,
+          item: {
+            id: `chapter:${chapter.index}:${paragraph.index}:${slot.occurrence ?? index}:${index}`,
+            chapterIndex: chapter.index,
+            chapterKey: chapter.key,
+            chapterTitle: chapter.title,
+            paragraphIndex: paragraph.index,
+            imageOrdinal: ordinal ?? index,
+            url: slot.url,
+            width: slot.width ?? null,
+            height: slot.height ?? null,
+            alt: slot.alt ?? "",
+          },
+        });
+      }
+    }
+  }
+  return result;
 }
 
 export function BookImageGallery(props: BookImageGalleryProps) {
@@ -117,36 +280,10 @@ function GallerySession({
     };
   }, [bookId, port, retry]);
 
-  const nativeGallery = useMemo(
-    () => (nativeImages?.length ? galleryItems(nativeImages, chapters) : []),
+  const images = useMemo(
+    () => galleryItems(nativeImages ?? [], chapters),
     [nativeImages, chapters, revision],
   );
-  const shouldScanFallback = !nativeGallery.length;
-  const fallbackImages = useMemo<BookImageItem[]>(() => {
-    if (!shouldScanFallback) return [];
-    const out: BookImageItem[] = [];
-    for (const ch of chapters) {
-      if (ch.deferred || ch.windowInvalidated?.aborted) continue;
-      for (const para of ch.paragraphs) {
-        if (!para.imageUrl || !galleryBlockResource(ch, para)) continue;
-        out.push({
-          id: `${ch.key}-${para.index}`,
-          chapterIndex: ch.index,
-          chapterKey: ch.key,
-          chapterTitle: ch.title,
-          paragraphIndex: para.index,
-          imageOrdinal: out.length,
-          url: para.imageUrl,
-          width: para.imageWidth ?? null,
-          height: para.imageHeight ?? null,
-          alt: para.imageAlt ?? "",
-        });
-      }
-    }
-    return out;
-  }, [chapters, shouldScanFallback, revision]);
-
-  const images = shouldScanFallback ? fallbackImages : nativeGallery;
   const visibleImages = useMemo(() => images.slice(0, visibleCount), [images, visibleCount]);
 
   if (loading && images.length === 0) {
@@ -177,7 +314,7 @@ function GallerySession({
       {notice && <p role="status">{notice}</p>}
       {broken.size > 0 && <div role="status">部分插图加载失败。{retryButton}</div>}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        {visibleImages.map((item) => (
+        {visibleImages.map(({ item, chapter, native }) => (
           <figure
             key={bookId + ":" + retry + ":" + item.id}
             className="m-0 flex flex-col overflow-hidden rounded-[var(--ps-radius-control)] border border-[var(--border-hair)] bg-[var(--bg-page)]"
@@ -188,21 +325,8 @@ function GallerySession({
               disabled={!onPreviewImage || broken.has(item.url)}
               onClick={(event) => {
                 event.stopPropagation();
-                const owner = chapters.find(
-                  (chapter) =>
-                    chapter.index === item.chapterIndex && chapter.key === item.chapterKey,
-                );
-                if (!owner || owner.windowInvalidated?.aborted) return;
-                if (
-                  shouldScanFallback &&
-                  !owner.paragraphs.some(
-                    (paragraph) =>
-                      paragraph.index === item.paragraphIndex &&
-                      paragraph.imageUrl === item.url &&
-                      galleryBlockResource(owner, paragraph),
-                  )
-                )
-                  return;
+                if (chapter.windowInvalidated?.aborted) return;
+                event.currentTarget.focus({ preventScroll: true });
                 onPreviewImage?.(item.url, item.alt || item.chapterTitle);
               }}
             >
@@ -224,16 +348,20 @@ function GallerySession({
               type="button"
               className="ps-ui-label min-h-[44px] truncate border-0 border-t border-[var(--border-hair)] bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
               title={`前往 ${item.chapterTitle}`}
-              onClick={() => onJumpToImage(item.chapterIndex, item.paragraphIndex)}
+              onClick={() => {
+                if (!chapter.windowInvalidated?.aborted)
+                  onJumpToImage(item.chapterIndex, item.paragraphIndex);
+              }}
             >
               前往 {item.chapterTitle || `第 ${item.chapterIndex + 1} 章`}
             </button>
-            {!!nativeGallery.length && port.saveReaderImage && (
+            {native && port.saveReaderImage && (
               <button
                 className="ps-choice min-h-[44px]"
                 type="button"
                 disabled={!!saving}
                 onClick={async () => {
+                  if (chapter.windowInvalidated?.aborted) return;
                   setSaving(item.id);
                   setNotice("");
                   try {

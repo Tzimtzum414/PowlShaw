@@ -1037,6 +1037,7 @@ export function App() {
     book: ShelfBook;
     chapterIndex: number;
     window: BookWindow;
+    reparsing?: boolean;
   } | null>(null);
   const [openChapters, setOpenChapters] = useState<readonly ReaderChapter[]>([]);
   const [openBookmarks, setOpenBookmarks] = useState<readonly ReaderBookmark[]>([]);
@@ -3207,6 +3208,23 @@ export function App() {
     () => (openBookId === null ? null : (books.find((book) => book.id === openBookId) ?? null)),
     [books, openBookId],
   );
+  // Keep pending endnote reads alive across progress and shelf updates.
+  const loadAnnotationBody = useCallback<BookWindow["loadAnnotationBody"]>(
+    async (request, signal) => {
+      const session = reader.current;
+      if (
+        !session ||
+        session.key !== openTarget?.key ||
+        session.book.id !== openBookId ||
+        changingSession.current ||
+        accountVersion !== accountGeneration.current ||
+        isWithdrawn(session.book, deniedBooks.current)
+      )
+        return;
+      return session.window.loadAnnotationBody(request, signal);
+    },
+    [accountVersion, openBookId, openTarget?.key],
+  );
   useLayoutEffect(() => {
     if (shelfLoadState !== "ready" || !openBookId || activeBook) return;
     const session = reader.current;
@@ -3994,6 +4012,10 @@ export function App() {
   }
 
   async function onDownloadBook(bookId: string) {
+    await downloadBook(bookId);
+  }
+
+  async function downloadBook(bookId: string) {
     const generation = accountGeneration.current;
     const current = () =>
       currentAccount(generation) && sameOverlay() && !deniedBooks.current.has(readingKey(bookId));
@@ -4007,7 +4029,8 @@ export function App() {
     const existing =
       coReadingDownloadsRef.current[bookId] ??
       (slug ? coReadingDownloadsRef.current[slug] : undefined);
-    if (existing && ["chapters", "media", "committing"].includes(existing.phase)) return;
+    if (existing && ["checking", "chapters", "media", "committing"].includes(existing.phase))
+      return false;
     const optimistic: CoReadingDownloadProgress = {
       bookId,
       ...(slug ? { slug } : {}),
@@ -4021,7 +4044,17 @@ export function App() {
     };
     applyCoReadingDownloadProgress(optimistic);
     try {
-      await port.downloadCoReadingOffline(bookId);
+      const result = await port.downloadCoReadingOffline(bookId);
+      // The native download can return while media is still being installed.
+      // Only reopen a rebuilt book once its text is available.
+      if (result?.status === "in_progress") {
+        if (!current()) return;
+        if ("progress" in result) {
+          applyCoReadingDownloadProgress(result.progress);
+          return result.progress.textReady;
+        }
+        return result.textReady;
+      }
     } catch (error) {
       if (!currentAccount(generation)) return;
       const code = downloadErrorCode(error);
@@ -4055,6 +4088,58 @@ export function App() {
         textReady: true,
         errorCode: null,
       });
+    }
+    return true;
+  }
+
+  async function reparseBook() {
+    const session = reader.current;
+    if (!session || session.key !== openTarget?.key || session.reparsing || pendingBook.current)
+      return;
+    const { book, window: source } = session;
+    const live = () =>
+      reader.current === session &&
+      session.window === source &&
+      currentAccount(accountVersion) &&
+      !isWithdrawn(book, deniedBooks.current);
+    if (!live()) return;
+    session.reparsing = true;
+    const replacement = new BookWindow(port, book.id);
+    try {
+      if (book.origin === "coreading") {
+        const downloaded = await downloadBook(book.coReadingBookId ?? book.id);
+        if (downloaded === false && live()) notify("共读书正在下载，请稍后重试");
+        if (!downloaded) return;
+      } else {
+        if (!port.upgradeEpub || (book.format !== "EPUB" && book.format !== "FIXED_EPUB")) {
+          notify("暂时无法重新解析这本书");
+          return;
+        }
+        const result = await port.upgradeEpub(book.id);
+        if (!result.upgraded) {
+          if (live()) notify("排版与注释已是最新");
+          return;
+        }
+      }
+      // Both rebuilds invalidate every old resource window, including prefetched chapters.
+      if (!live()) return;
+      const index = session.chapterIndex;
+      if (!(await replacement.open({ mode: "open", chapterIndex: index })) || !live()) return;
+      if (session.chapterIndex !== index) replacement.activate(session.chapterIndex);
+      retainChapterAnchor.current?.(session.chapterIndex);
+      session.window = replacement;
+      source.close();
+      setPublisherStatus(replacement.publisherStatus);
+      setOpenChapters(replacement.chapters);
+      void refreshBookmarks(book.id);
+      if (book.origin === "coreading") void refreshBubbles(book);
+      else void refreshPartition(true);
+      notify("已重新解析");
+    } catch (error) {
+      if (live()) throw error;
+    } finally {
+      session.reparsing = false;
+      if (session.window !== replacement) replacement.close();
     }
   }
 
@@ -4752,6 +4837,8 @@ export function App() {
         ...(openTarget?.paragraphIndex !== undefined
           ? { initialParagraphIndex: openTarget.paragraphIndex }
           : {}),
+        onLoadAnnotationBody: loadAnnotationBody,
+        onReparse: reparseBook,
         onLoadChapter: async (index) => {
           const current = reader.current;
           if (!current || current.book.id !== activeBook.id) return;

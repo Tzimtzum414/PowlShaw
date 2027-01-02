@@ -20,6 +20,26 @@ export function withinTapSlop(dx: number, dy: number) {
   return Math.hypot(dx, dy) <= 12;
 }
 
+export const imageDoubleTapMs = 280;
+
+export interface ImageTap {
+  image: HTMLElement;
+  x: number;
+  y: number;
+  pointerType: string;
+  time: number;
+}
+
+// The interval ends at the second press. Its release may arrive after the deadline.
+export function isImageDoubleTap(first: ImageTap | null, second: ImageTap) {
+  return (
+    first?.image === second.image &&
+    first.pointerType === second.pointerType &&
+    second.time - first.time < imageDoubleTapMs &&
+    Math.hypot(first.x - second.x, first.y - second.y) < 24
+  );
+}
+
 export function horizontalDrag(dx: number, dy: number) {
   return Math.abs(dx) > 12 && Math.abs(dx) >= Math.abs(dy) * 1.2;
 }

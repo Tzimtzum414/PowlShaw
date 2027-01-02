@@ -22,6 +22,66 @@ fn is_heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
+// A definition can own several paragraphs. Keep it in the reading DOM for
+// anchors and endnotes, but never take a title or inline cues from its children.
+pub(super) fn definition(n: Node) -> bool {
+    if !n.is_element() || crate::epub_notes::noteref(n) {
+        return false;
+    }
+    if crate::publisher_styles::role(n) == Some("footnote") {
+        return true;
+    }
+    if matches!(local(n), "aside" | "li" | "div" | "p" | "dd")
+        && let Some(id) = crate::epub_notes::identifier(n)
+    {
+        let id = id.trim_start_matches(['_', '-']).to_ascii_lowercase();
+        if ["fn", "ftn", "edn", "note", "footnote", "endnote"]
+            .iter()
+            .any(|prefix| {
+                id.strip_prefix(prefix).is_some_and(|tail| {
+                    let number = tail.trim_start_matches(['-', '_', ':', '.']);
+                    number.starts_with(|c: char| c.is_ascii_digit())
+                        && number
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+                })
+            })
+        {
+            return true;
+        }
+    }
+    [
+        n.attribute((OPS, "type")),
+        n.attribute("role"),
+        n.attribute("class"),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(str::split_ascii_whitespace)
+    .filter(|s| s.len() <= 64)
+    .any(|s| {
+        let token = s.to_ascii_lowercase().replace('_', "-");
+        let token = token
+            .trim_start_matches("doc-")
+            .trim_start_matches("duokan-");
+        matches!(
+            token,
+            "footnote-content"
+                | "endnote-content"
+                | "note-content"
+                | "zhushi-content"
+                | "zhushi-item"
+                | "footnote-item"
+                | "endnote-item"
+                | "annotation"
+                | "zhushi"
+                | "footnote"
+                | "endnote"
+                | "rearnote"
+        )
+    })
+}
+
 // An SVG title or a MathML annotation describes an inline
 // object. Counting it again can also make a chapter-start anchor look late.
 fn chapter_text(n: Node) -> bool {
@@ -31,12 +91,39 @@ fn chapter_text(n: Node) -> bool {
             "script" | "style" | "head" | "rt" | "rp" | "rtc" | "img" | "image" => true,
             "title" | "desc" => a.ancestors().any(|p| local(p) == "svg"),
             "annotation" | "annotation-xml" => a.ancestors().any(|p| local(p) == "math"),
-            _ => false,
+            _ => definition(a),
         })
 }
 
 fn has_chapter_text(n: Node) -> bool {
     chapter_text(n) && !n.text().unwrap_or_default().trim().is_empty()
+}
+
+// The stored paragraph indices include note paragraphs and empty image rows.
+// Count visible characters, not DOM paragraphs, before the first body text.
+fn first_body_line(body: Node, lines: &[String]) -> Option<usize> {
+    let mut leading = 0;
+    for n in super::text_nodes(body) {
+        if has_chapter_text(n) {
+            return lines.iter().position(|line| {
+                let len = line.chars().filter(|c| !c.is_whitespace()).count();
+                if len > leading {
+                    return true;
+                }
+                leading -= len;
+                false
+            });
+        }
+        if n.ancestors().any(definition) {
+            leading += n
+                .text()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count();
+        }
+    }
+    None
 }
 
 fn label(n: Node) -> String {
@@ -69,7 +156,7 @@ pub(super) fn metadata(
     fixed: bool,
 ) -> serde_json::Value {
     use serde_json::json;
-    let first = lines.iter().position(|s| !s.trim().is_empty());
+    let first = first_body_line(body, lines);
     let opening = first.map(|i| lines[i].trim()).unwrap_or_default();
     let generated = || ps_db::title_metadata("", index, "generated");
     if opening.contains("[黑幕]") {
@@ -117,7 +204,7 @@ pub(super) fn metadata(
     if let Some(title) = document {
         return ps_db::title_metadata(&title, index, "document_title");
     }
-    if let Some(title) = super::text::opening(lines) {
+    if let Some(title) = first.and_then(|i| super::text::opening(&lines[i..])) {
         return ps_db::title_metadata(&title, index, "opening");
     }
     ps_db::title_metadata(key, index, "filename")
@@ -141,10 +228,14 @@ pub(super) fn title_from_toc(doc: &Document, entries: &[Entry]) -> Option<String
     if target == body {
         return Some(first.label.clone());
     }
-    let heading_before = body
-        .descendants()
-        .take_while(|n| *n != target)
-        .any(|n| is_heading(local(n)) && !target.ancestors().any(|a| a == n));
+    if target.ancestors().any(definition) {
+        return None;
+    }
+    let heading_before = body.descendants().take_while(|n| *n != target).any(|n| {
+        is_heading(local(n))
+            && !n.ancestors().any(definition)
+            && !target.ancestors().any(|a| a == n)
+    });
     let text_before = body
         .descendants()
         .take_while(|n| *n != target)

@@ -83,11 +83,17 @@ impl Client {
         #[cfg(target_os = "android")] app: &AppHandle,
         request: &V,
     ) -> Result<V> {
+        let mode = text(request, "mode")?;
+        // This is a snapshot read, independent of the current window, its
+        // image session, and the reading position. Never enter the bind path.
+        if mode == "annotationBody" {
+            return self.read_annotation_body(book, request);
+        }
         let mut view = json!({});
-        let selected = match text(request, "mode")? {
+        let selected = match mode {
             "open" | "contents" => {
                 let (toc, comic) = contents(self.part(book)?, book)?;
-                if request["mode"] == "contents" {
+                if mode == "contents" {
                     self.part(book)?;
                     view["toc"] = V::Array(toc);
                     return Ok(view);
@@ -112,7 +118,7 @@ impl Client {
             "chapter" => Some(request["chapterIndex"].as_u64().context("chapter index")?),
             _ => anyhow::bail!("invalid reader window"),
         };
-        let report = if request["mode"] == "open" {
+        let report = if mode == "open" {
             publisher::prepare(self.part(book)?, book)?
         } else {
             None
@@ -123,7 +129,7 @@ impl Client {
             app,
             selected,
             report,
-            request["mode"] == "open",
+            mode == "open",
         )?;
         // Each bind owns a fresh generation, even when no URLs were needed.
         // Releasing an older windowId can never close a newer generation.

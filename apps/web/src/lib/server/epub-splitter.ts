@@ -1,5 +1,10 @@
 import { Unzip, UnzipInflate } from "fflate";
 import sanitizeHtml from "sanitize-html";
+import {
+  attachEpubAnnotations,
+  createEpubAnnotationScan,
+  type EpubChapterSemantics,
+} from "./epub-annotations.ts";
 
 /**
  * 07 §4 R2 — the original EPUB package must never become a reader-visible
@@ -21,6 +26,8 @@ export interface EpubChapter {
   title: string;
   html: string;
   images: EpubImage[];
+  /** EPUB only. Other formats share the same chapter ingestion contract. */
+  semantics?: EpubChapterSemantics;
 }
 
 const ALLOWED_TAGS = new Set([
@@ -271,10 +278,29 @@ function balanceHtmlTags(html: string): string {
   return out.join("");
 }
 
+const NON_TEXT_TAGS = new Set([
+  "script",
+  "style",
+  "textarea",
+  "option",
+  "noscript",
+  "iframe",
+  "object",
+  "embed",
+  "svg",
+  "math",
+  "template",
+  "head",
+]);
+
 /** Removes scripts, styles, embedded frames, inline CSS/event handlers, and repairs XHTML self-closing tags. */
 export function sanitizeEpubHtml(input: string): string {
+  return cleanChapter(input);
+}
+
+function cleanChapter(input: string, trace?: ReturnType<typeof createEpubAnnotationScan>): string {
   const prepped = unwrapSvgRasterImages(input.replace(/<!--[\s\S]*?-->/gu, ""));
-  let html = sanitizeHtml(prepped, {
+  const html = sanitizeHtml(prepped, {
     allowedTags: [...ALLOWED_TAGS],
     allowedAttributes: {
       "*": ["dir", "lang", "title"],
@@ -290,20 +316,22 @@ export function sanitizeEpubHtml(input: string): string {
     allowProtocolRelative: false,
     disallowedTagsMode: "discard",
     parser: { recognizeSelfClosing: true },
-    nonTextTags: [
-      "script",
-      "style",
-      "textarea",
-      "option",
-      "noscript",
-      "iframe",
-      "object",
-      "embed",
-      "svg",
-      "math",
-      "template",
-      "head",
-    ],
+    nonTextTags: [...NON_TEXT_TAGS],
+    // onOpenTag runs before the URL/attribute transforms. Keep a single
+    // tokenizer and a single policy for dropped subtrees and accepted images.
+    onOpenTag(tag, attrs) {
+      trace?.open(
+        tag,
+        ALLOWED_TAGS.has(tag) ? attrs : {},
+        NON_TEXT_TAGS.has(tag) || attrs["data-bubble-ui"] === "true",
+      );
+    },
+    onCloseTag: trace?.close,
+    exclusiveFilter: trace?.recordPosition,
+    textFilter(escaped) {
+      trace?.text(decodeHtmlEntities(escaped));
+      return escaped;
+    },
     transformTags: {
       // Don't turn an excluded reader control into prose by stripping its
       // marker on re-sanitization. Template is discarded with its children.
@@ -312,6 +340,7 @@ export function sanitizeEpubHtml(input: string): string {
         attribs,
       }),
       a: (tagName, attribs) => {
+        if (attribs["data-bubble-ui"] === "true") return { tagName: "template", attribs: {} };
         const next: Record<string, string> = {};
         if (attribs["dir"]) next["dir"] = attribs["dir"];
         if (attribs["lang"]) next["lang"] = attribs["lang"];
@@ -322,10 +351,12 @@ export function sanitizeEpubHtml(input: string): string {
         return { tagName, attribs: next };
       },
       img: (tagName, attribs) => {
+        if (attribs["data-bubble-ui"] === "true") return { tagName: "template", attribs: {} };
         const src = attribs["src"] ? decodeHtmlEntities(attribs["src"]).trim() : "";
         if (!src || !isSafeUrl(src, "image") || /\.svgz?(?:[?#].*)?$/iu.test(src)) {
           return { tagName: "span", attribs: {} };
         }
+        trace?.image(src, attribs);
         const next: Record<string, string> = { src };
         if (attribs["alt"] !== undefined) next["alt"] = attribs["alt"];
         if (attribs["title"]) next["title"] = attribs["title"];
@@ -335,7 +366,13 @@ export function sanitizeEpubHtml(input: string): string {
       },
     },
   });
-  html = balanceHtmlTags(html);
+  // Keep sanitizer positions intact until references in later spine items
+  // have identified all the definitions in this document.
+  return trace ? html.replaceAll("\0", "\uFFFD") : finishChapter(html);
+}
+
+function finishChapter(input: string) {
+  let html = balanceHtmlTags(input);
   // Strip empty filler paragraphs, empty spans from dropped imgs, and bare empty anchors/divs.
   let prev = "";
   while (html !== prev) {
@@ -344,6 +381,128 @@ export function sanitizeEpubHtml(input: string): string {
   }
   html = html.replace(/<p>(?:&nbsp;|\u00a0|\s|<br\s*\/?>)*<\/p>/giu, "").trim();
   return html;
+}
+
+type AnnotationScan = ReturnType<typeof createEpubAnnotationScan>["scan"];
+
+/** Strip whole definition subtrees, including their images and return controls.
+ * Only generated markers survive until paragraph cleanup. NUL cannot occur
+ * in sanitized XHTML text and is removed before the chapter leaves the splitter. */
+function separateDefinitions(chapter: EpubChapter, scan: AnnotationScan) {
+  if (!scan.definitions.length && !scan.links.length) {
+    chapter.html = finishChapter(chapter.html);
+    return;
+  }
+  const definitions = new Set(scan.definitions.map((def) => def.span.htmlStart));
+  for (const heading of scan.headings) definitions.add(heading.htmlStart);
+  const links = new Map(scan.links.map((link) => [link.span.htmlStart, link]));
+  const raw = chapter.html;
+  const parts: string[] = [];
+  const images = scan.images;
+  scan.images = [];
+  scan.links = [];
+  let cursor = 0,
+    depth = 0,
+    image = 0;
+  for (const token of raw.matchAll(/<(\/?)([a-z0-9]+)\b[^>]*>/giu)) {
+    const tag = token[2]!;
+    const closing = !!token[1];
+    const skip = depth > 0 || definitions.has(token.index);
+    if (tag === "img" && !closing) {
+      const slot = images[image++];
+      if (!skip && slot) scan.images.push(slot);
+    }
+    if (skip) {
+      if (!depth) parts.push(raw.slice(cursor, token.index));
+      if (!VOID_TAGS.has(tag)) depth += closing ? -1 : 1;
+      cursor = token.index + token[0].length;
+      continue;
+    }
+    const link = links.get(token.index);
+    if (link) {
+      parts.push(raw.slice(cursor, token.index), "\0");
+      cursor = token.index;
+      scan.links.push(link);
+    }
+  }
+  parts.push(raw.slice(cursor));
+  let body = finishChapter(parts.join(""));
+  // Removing a note can leave nested empty containers. Keep point markers
+  // in order, but don't give an otherwise empty paragraph a bubble index.
+  let previous;
+  do {
+    previous = body;
+    body = body
+      .replace(/<(span|sup|sub|em|strong|b|i|a)\b[^>]*>([\s\0]*)<\/\1>/giu, "$2")
+      .replace(
+        /<(p|blockquote|li|ol|ul|dl|dd|section|aside|div)\b[^>]*>((?:[\s\0]|<br\s*\/?>)*)<\/\1>/giu,
+        (_match, _tag, inside: string) => inside.replace(/[^\0]/gu, ""),
+      );
+  } while (body !== previous);
+  // Empty HTML denotes a retired chapter. A notes-only spine item still has
+  // a live snapshot, its own chapter number and possibly cross-chapter links.
+  chapter.html =
+    body.replaceAll("\0", "").trim() || (scan.definitions.length ? "<section></section>" : "");
+  if (images.length !== scan.images.length) {
+    const used = new Set(scan.images.map((img) => img.src));
+    chapter.images = chapter.images.filter((img) => used.has(img.src));
+  }
+  const explicit = scan.links;
+  scan.links = [];
+  let paragraphIndex = 0,
+    offsetUtf16 = 0,
+    compact = 0,
+    marker = 0;
+  const whitespace = /\s/gu;
+  depth = 0;
+  for (const match of body.matchAll(/<[^>]+>|\0|[^<\0]+/gu)) {
+    const token = match[0];
+    if (token === "\0") {
+      const link = explicit[marker++]!;
+      scan.links.push(link);
+      if (depth) link.sourceLocation = { paragraphIndex, offsetUtf16 };
+      const span = link.span;
+      span.endUtf16 = compact + span.endUtf16 - span.startUtf16;
+      span.startUtf16 = compact;
+    } else if (token.startsWith("<")) {
+      if (/^<(?:p|blockquote|li|h2|h3|h5|pre)\b/iu.test(token)) {
+        if (depth++ === 0) offsetUtf16 = 0;
+      } else if (/^<\/(?:p|blockquote|li|h2|h3|h5|pre)>/iu.test(token) && depth && --depth === 0) {
+        paragraphIndex++;
+      }
+    } else {
+      const text = decodeHtmlEntities(token);
+      if (depth && scan.printed.size) {
+        let cursor = 0;
+        for (const item of text.matchAll(/\[\d{1,5}\]/gu)) {
+          const label = item[0];
+          const printed = scan.printed.get(label);
+          if (!printed) continue;
+          compact += text.slice(cursor, item.index).replace(whitespace, "").length;
+          cursor = item.index;
+          if ((scan.links.at(-1)?.span.endUtf16 ?? 0) > compact) continue;
+          scan.links.push({
+            id: null,
+            target: null,
+            explicit: true,
+            alt: "",
+            label,
+            printed,
+            sourceLocation: { paragraphIndex, offsetUtf16: offsetUtf16 + item.index },
+            span: {
+              tag: "",
+              start: 0,
+              end: 0,
+              startUtf16: compact,
+              endUtf16: compact + label.length,
+            },
+          });
+        }
+        compact += text.slice(cursor).replace(whitespace, "").length;
+      } else compact += text.replace(whitespace, "").length;
+      offsetUtf16 += text.length;
+    }
+  }
 }
 
 function attrValue(tag: string, name: string): string | null {
@@ -1035,6 +1194,7 @@ function splitChapters({ entries, opf, manifest }: EpubPackage): EpubChapter[] {
   }
 
   const chapters: EpubChapter[] = [];
+  const scans = [];
   for (const doc of rawDocs) {
     const segments = splitAtFragments(doc.body, doc.tocEntries);
     const usableDocTitle =
@@ -1044,7 +1204,8 @@ function splitChapters({ entries, opf, manifest }: EpubPackage): EpubChapter[] {
         ? doc.docTitle
         : "";
     for (const segment of segments) {
-      const html = sanitizeEpubHtml(segment.html);
+      const trace = createEpubAnnotationScan(doc.key, chapters.length + 1);
+      const html = cleanChapter(segment.html, trace);
       const images = collectImages({ html, itemHref: doc.key, manifest, entries });
       // Drop pure whitespace/empty chapters that carry neither text nor illustrations.
       if (textOf(html).length === 0 && images.length === 0) continue;
@@ -1061,6 +1222,7 @@ function splitChapters({ entries, opf, manifest }: EpubPackage): EpubChapter[] {
           ? "封面"
           : `第${chapters.length + 1}章`);
 
+      scans.push(trace.scan);
       chapters.push({
         index: chapters.length + 1,
         title: title.slice(0, 120),
@@ -1070,6 +1232,26 @@ function splitChapters({ entries, opf, manifest }: EpubPackage): EpubChapter[] {
     }
   }
   if (chapters.length === 0) throw new Error("EPUB contains no readable spine chapters");
+  // Footnotes often live in linear="no" items. Only follow direct archive
+  // references to declared XHTML. Never publish these as additional chapters.
+  const auxiliary = new Set(
+    [...manifest.values()]
+      .filter((item) => /^(?:application\/xhtml\+xml|text\/html)$/iu.test(item.mediaType))
+      .map((item) => item.href),
+  );
+  for (const doc of rawDocs) auxiliary.delete(doc.key);
+  for (const { links } of scans.slice()) {
+    for (const { target } of links) {
+      if (!target || !auxiliary.delete(target.path) || navKeys.has(target.path.toLowerCase()))
+        continue;
+      const bytes = entries.get(target.path);
+      if (!bytes) continue;
+      const trace = createEpubAnnotationScan(target.path, null);
+      cleanChapter(new TextDecoder().decode(bytes), trace);
+      scans.push(trace.scan);
+    }
+  }
+  attachEpubAnnotations(chapters, scans, separateDefinitions);
   return chapters;
 }
 

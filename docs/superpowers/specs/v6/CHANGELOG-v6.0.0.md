@@ -1,6 +1,25 @@
 # 破晓（PowlShaw）规格修订日志：V5.10.1 → V6.0
 
-> **现行演进入口指针（2026-12-23）**：本文件记录 2026-12-05 V6.0 初版立项重构日志。自 `D76–D96` 至现网 `https://powlshaw.com` `v0.2.12+`（含全仓去盲审、全站去自动章节剧透锁/折遮框、共读三态与无加密整书离线、53 表迁移 `0014`、Turso 免费额度治理与 `1,118` 项对比度审计）及下一代移动阅读器 V2 的最新有效基线，请直接查阅根目录 [`AGENTS.md`](../../../../AGENTS.md)、[`CHANGELOG.md`](../../../../CHANGELOG.md)、总纲 [`00-master.md`](./00-master.md)、现网移动端规格 [`docs/specs/mobile-app/spec.md`](../../../specs/mobile-app/spec.md) 与移动阅读器 V2 规格包 [`docs/specs/mobile-reader-v2/README.md`](../../../specs/mobile-reader-v2/README.md)。
+> **历史范围**　本文保留 2026-12-05 的 V6.0 初版记录。后续 D76–D96 修订及现行约束见 [AGENTS.md](../../../../AGENTS.md)、[总纲](./00-master.md) 和[更新日志](../../../../CHANGELOG.md)。下文早期盲审与自动剧透锁的表述按 D92、D93 修订执行。
+> 移动阅读器沿革见[旧版移动壳](../../../specs/mobile-app/spec.md)、[移动阅读器 V2](../../../specs/mobile-reader-v2/README.md) 和[客户端 V3](../../../specs/client-v3/)。
+
+## v3.10.0 阅读器与 Web 共读实现补记（2027-01-01，候选）
+
+- **Web EPUB 印刷索引**。Web 导入 EPUB 时结构化提取 `index-term`、`index-locator`、`pagebreak` 和嵌套子条目，解析同章与跨章片段引用。章节快照投影保留完整释义、印刷页码标签和 UTF-16 来源范围，不截断长词条。重复页码无法唯一定位时保留候选，缺失目标时保留原文，不自动跳章。投影将词条与页码引用保留在 `annotation` 通道，按 `indexEntries` 的层级和 `inlineRefs` 的来源位置展示。
+- **原注与读者批注分开处理**。已解析的索引和原注在居中模态卡片中完整显示，长内容可滚动，候选按出处列出。缺失时保留原注，提示文字不混入复制内容。章末注释常驻展开，已有原注避免重复排印。只有校验通过的关联才提供正文跳返，跨章同号不能充当定位依据。
+- **图像按出现位置分类**。同一资源可分别用作嵌字、注标、公式、装饰、插图。嵌字随文，注标触发注释。可交互内容图等比显示，双击放大并取消待执行的单击翻页。Web 流式正文按屏滚动，静态装饰不承诺放大。
+- **共读与存量数据**。Web 和 `POST /api/mobile/reading/book` 共享章节快照，按 `semanticsVersion` 协商下载，兼容旧请求。整章批注仍用 `paragraph_index = -1`，`private_self` 仅本人可见。个人 EPUB 按需升级，共读副本可重新下载。Web 新增 `POST /api/reading/[slug]/rebuild`，按书校验版本、每批至多四章更新派生快照，缺源保留旧内容，换版或下架停止。失败批次回滚，已提交批次可在重试时跳过。
+
+**【离线已完成并验证】** 客户端五处版本号均为 `3.10.0`，Android `versionCode = 31000`。
+
+- **Pool 1** 的 Contracts、Foliate、Web TypeScript 检查均为 0 错误，对比度 9,008 项、0 违规。六套主 Vitest 通过 112/112，印刷索引专项通过 42/42，含 EPUB 与契约的扩展回归通过 98/98。相关改动通过 ESLint 和 Prettier 检查。
+- **Pool 2** 的 Rust `ps_importer` 通过 239/239、`ps_reader_host` 通过 10/10、`ps_db` 通过 62/62，Tauri 定向测试通过 127/127。Client Vitest 通过 85/85，Client TypeScript 检查为 0 错误。
+
+各轮结果分列，不累加。Windows 主套件曾在输出全部通过的结果后异常退出，同参数复跑退出码为 0。
+
+**【待联网、真机与浏览器实点验收】** 待推送 GitHub，部署 Web 共读并在桌面和触屏浏览器实点验收，完成 Android、iOS、Windows、macOS、Linux 五端真机验收与分发，再按实际发布范围同步并回读公告。详见[发行说明](../../../handoff/v3.10.0-release-notes.md)、[核验记录](../../../../HANDOFF.md)和[发布矩阵](../../../handoff/v3.10.0-platforms.md)。
+
+## V6.0 初版记录
 
 > 修订日期：2026-12-05 ｜ 范围：`docs/superpowers/specs/v6/00-master.md` 至 `10-legacy-migration.md`（全套 11 篇终审定稿）
 > 基线对照：`docs/superpowers/specs/v5/`（V5.10.1 保留只读归档）

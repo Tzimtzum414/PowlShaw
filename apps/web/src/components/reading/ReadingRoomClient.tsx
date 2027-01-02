@@ -60,8 +60,13 @@ import {
 } from "@/lib/ui/reading-progress-beacon";
 import { BubbleNotesDrawer } from "./BubbleNotesDrawer";
 import { ExcerptShareDialog, type ExcerptShareSeed } from "./ExcerptShareDialog";
+import { ReadingAnnotationModal, ReparseAction } from "./ReadingAnnotationModal";
+import { ReadingEndnotes } from "./ReadingEndnotes";
+import { ReadingImageViewer } from "./ReadingImageViewer";
+import { readingNoteCopy } from "./readingNoteCopy";
 import { SelectionFloatBar } from "./SelectionFloatBar";
 import { TocOverlayDrawer } from "./TocOverlayDrawer";
+import { useReadingNotes } from "./useReadingNotes";
 import type { ReadingBookmarkDto } from "@/server/reading/bookmarks";
 
 const GUIDE_DISMISSED_KEY = "ps-reading-guide-dismissed";
@@ -338,11 +343,51 @@ export function ReadingRoomClient({
   const paragraphCache = useRef<readonly HTMLElement[] | null>(null);
   useLayoutEffect(() => {
     paragraphCache.current = null;
-  }, [currentChapter.chapterIndex, currentChapter.sanitizedHtml]);
+  }, [currentChapter.chapterIndex, currentChapter.sanitizedHtml, currentChapter.semantics]);
   const getParagraphs = useCallback(() => {
     if (!proseRef.current) return [];
     return (paragraphCache.current ??= collectProseParagraphs(proseRef.current));
   }, []);
+
+  const pagedBook = book.presentation === "comic" || book.presentation === "fixed";
+  const isRetiredChapter = currentChapter.sanitizedHtml.trim().length === 0;
+  const drawerOpen = tocOpen || notesOpen || shareSeed !== null;
+  const { bindProse, ...originalNotes } = useReadingNotes(proseRef, currentChapter, book);
+  const chapterMarkup = useMemo(
+    () => ({ __html: currentChapter.sanitizedHtml }),
+    [currentChapter.sanitizedHtml],
+  );
+  const viewerHost = useRef<HTMLDivElement>(null);
+  const [imageOpen, setImageOpen] = useState(false);
+  const overlayOpen = originalNotes.annotation !== null || imageOpen;
+  const readingBlocked = drawerOpen || overlayOpen;
+
+  // The viewer owns its native dialog (double tap, pinch, Enter, Escape).
+  // Observe only that dialog, including its removal on chapter replacement.
+  useLayoutEffect(() => {
+    const host = viewerHost.current;
+    if (!host) return;
+    const observer = new MutationObserver(() => setImageOpen(!!host.querySelector("dialog[open]")));
+    observer.observe(host, { childList: true, subtree: true, attributeFilter: ["open"] });
+    return () => observer.disconnect();
+  }, []);
+
+  // Global :modal / ::backdrop styles contain gestures. Also prevent late
+  // resume callbacks or an in-flight smooth scroll from moving the document.
+  useLayoutEffect(() => {
+    if (!overlayOpen) return;
+    const top = window.scrollY;
+    const left = window.scrollX;
+    const freeze = () => {
+      if (
+        document.querySelector("dialog[open]") &&
+        (window.scrollY !== top || window.scrollX !== left)
+      )
+        window.scrollTo({ top, left, behavior: "instant" });
+    };
+    window.addEventListener("scroll", freeze, { passive: true });
+    return () => window.removeEventListener("scroll", freeze);
+  }, [overlayOpen]);
 
   const measureCurrentPosition = useCallback((): {
     readonly paragraph: number;
@@ -401,6 +446,83 @@ export function ReadingRoomClient({
     `/api/reading/${encodeURIComponent(book.slug)}/workbench?chapter=${currentChapter.chapterIndex}`,
     setWorkbench,
   );
+
+  const rebuildRequest = useRef<AbortController | null>(null);
+  const { rebuildState } = currentChapter;
+  const canReparse = rebuildState?.canRequest ?? viewerEnrollment.isEnrolled;
+  const rebuildHint =
+    rebuildState?.message ??
+    (currentChapter.semanticsStatus === "pending_rebuild"
+      ? "本章排版和原注待重建。当前显示保留的旧内容，可继续阅读。"
+      : "");
+  const [reparsing, setReparsing] = useState(false);
+  const [reparseNotice, setReparseNotice] = useState("");
+  useEffect(() => () => rebuildRequest.current?.abort(), []);
+
+  async function requestRebuild() {
+    if (!canReparse || rebuildRequest.current) return;
+    const controller = new AbortController();
+    rebuildRequest.current = controller;
+    setReparsing(true);
+    setReparseNotice("正在提交重新解析请求…");
+    const failed = "重新解析失败，已保留原内容。请稍后重试。";
+    try {
+      const response = await fetch(`/api/reading/${encodeURIComponent(book.slug)}/rebuild`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chapterIndex: currentChapter.chapterIndex,
+          contentRevision: rebuildState?.contentRevision,
+        }),
+        signal: controller.signal,
+      });
+      const payload = await response.json().catch(() => null);
+      if (controller.signal.aborted) return;
+      const status = payload?.status ?? payload?.error;
+      if (response.status === 429 || status === "rate_limited") {
+        const seconds = parseRetryAfterSeconds(response, payload);
+        setReparseNotice(
+          seconds
+            ? `重新解析请求过于频繁，请在 ${seconds} 秒后重试。`
+            : "重新解析请求过于频繁，请稍后重试。",
+        );
+      } else if (status === "source_required") {
+        setReparseNotice(
+          `${readingNoteCopy.sourceUnavailable}已保留原内容和笔记，请联系共读管理员补充原书。`,
+        );
+      } else if (status === "newer_version") {
+        setReparseNotice("本书使用了新版数据，暂时无法重新解析。请更新后重试。");
+      } else if (response.status === 409 || status === "revision_changed") {
+        setReparseNotice("书籍版本已变更。本次未重新解析，请刷新页面后重试。");
+      } else if (response.ok && status === "queued") {
+        setReparseNotice("重新解析已排队。可继续阅读原内容，稍后刷新查看结果。");
+      } else if (response.ok && (status === "rebuilt" || status === "current")) {
+        const text = status === "rebuilt" ? "排版和原注已重新解析。" : "排版和原注已是最新。";
+        setReparseNotice(text);
+        setBannerNotice({ variant: "success", text });
+        await refreshWorkbench();
+      } else if (status === "unresolved") {
+        setReparseNotice("仍有原注无法定位。已保留原内容和笔记。");
+      } else if (status === "deferred") {
+        setReparseNotice("重新解析队列已满，请稍后重试。");
+      } else if (response.status === 404) {
+        setReparseNotice("书目或章节已不可用，请返回书目页。");
+      } else {
+        setReparseNotice(failed);
+      }
+    } catch {
+      if (!controller.signal.aborted) setReparseNotice(failed);
+    } finally {
+      rebuildRequest.current = null;
+      if (!controller.signal.aborted) setReparsing(false);
+    }
+  }
+  const reparse = {
+    onReparse: requestRebuild,
+    canReparse,
+    reparsing,
+    reparseNotice: canReparse ? reparseNotice : rebuildHint || "报名共读后可请求重新解析。",
+  };
 
   const buildProgressPayload = useCallback(
     (overrides?: {
@@ -614,6 +736,7 @@ export function ReadingRoomClient({
     bubbles,
     bubblesVisible,
     currentChapter.sanitizedHtml,
+    currentChapter.semantics,
     focusedParagraphIndex,
   ]);
 
@@ -622,7 +745,7 @@ export function ReadingRoomClient({
   );
 
   const handleAdvanceNextChapter = async (nextChapterIndex: number) => {
-    if (advancingChapter) return;
+    if (advancingChapter || readingBlocked || document.querySelector("dialog[open]")) return;
     setAdvancingChapter(true);
     setBannerNotice(null);
     suppressExitSaveRef.current = true;
@@ -1100,18 +1223,45 @@ export function ReadingRoomClient({
     [book.slug, p5.bookmarkOfflineError, p5.bookmarkRemovedNotice, refreshBookmarks],
   );
 
-  const pagedBook = book.presentation === "comic" || book.presentation === "fixed";
+  // Image taps in flowing text move one viewport. Only fixed pages change the
+  // chapter (and therefore write chapter completion and the next resume point).
+  const turnPage = (direction: "prev" | "next") => {
+    if (
+      readingBlocked ||
+      advancingChapter ||
+      isRetiredChapter ||
+      document.querySelector("dialog[open]")
+    )
+      return;
+    if (!pagedBook) {
+      window.scrollBy({
+        top: (direction === "prev" ? -1 : 1) * window.innerHeight * 0.85,
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          ? "instant"
+          : "smooth",
+      });
+      return;
+    }
+    if (direction === "prev") {
+      if (currentChapter.prevChapterIndex !== null)
+        router.push(`/reading/${encodeURIComponent(book.slug)}/${currentChapter.prevChapterIndex}`);
+    } else if (currentChapter.nextChapterIndex !== null) {
+      void handleAdvanceNextChapter(currentChapter.nextChapterIndex);
+    }
+  };
+
   const onPageKey = useEffectEvent((event: KeyboardEvent) => {
     if (
       event.defaultPrevented ||
+      event.isComposing ||
       event.repeat ||
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
       event.shiftKey ||
-      tocOpen ||
-      notesOpen ||
-      shareSeed ||
+      readingBlocked ||
+      isRetiredChapter ||
+      document.querySelector("dialog[open]") ||
       advancingChapter
     )
       return;
@@ -1119,26 +1269,22 @@ export function ReadingRoomClient({
       event.target instanceof HTMLElement &&
       (event.target.isContentEditable ||
         event.target.closest(
-          "input,textarea,select,button,[role=dialog],[role=slider],[role=tablist]",
+          "input,textarea,select,button,a,[role=button],[role=dialog],[role=slider],[role=tablist]",
         ))
     )
       return;
-    if (event.key === "ArrowLeft" && currentChapter.prevChapterIndex !== null) {
+    // Consume even the first/last page boundary before the shell scrolls it.
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
-      router.push(`/reading/${encodeURIComponent(book.slug)}/${currentChapter.prevChapterIndex}`);
-    }
-    if (event.key === "ArrowRight" && currentChapter.nextChapterIndex !== null) {
-      event.preventDefault();
-      void handleAdvanceNextChapter(currentChapter.nextChapterIndex);
+      turnPage(event.key === "ArrowLeft" ? "prev" : "next");
     }
   });
   useEffect(() => {
     if (!pagedBook) return;
     const handle = (event: KeyboardEvent) => onPageKey(event);
-    window.addEventListener("keydown", handle);
-    return () => window.removeEventListener("keydown", handle);
+    window.addEventListener("keydown", handle, true);
+    return () => window.removeEventListener("keydown", handle, true);
   }, [pagedBook]);
-  const isRetiredChapter = currentChapter.sanitizedHtml.trim().length === 0;
 
   const chapterNotesCount = useMemo(() => bubbles.filter((b) => b.isChapterNote).length, [bubbles]);
   const quoteBubblesCount = bubbles.length - chapterNotesCount;
@@ -1346,6 +1492,13 @@ export function ReadingRoomClient({
         </div>
       ) : null}
 
+      {!isRetiredChapter && rebuildHint && (
+        <div className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--font-ui)] text-sm font-medium text-ink-secondary">
+          <span>{rebuildHint}</span>
+          {canReparse && <ReparseAction {...reparse} />}
+        </div>
+      )}
+
       {/* Pure Single-Column Chapter Prose (`cjk_indent`, coordinated `--reading-leading`) */}
       {isRetiredChapter ? (
         <div className="my-6 border border-dashed border-[var(--border-control)] bg-[var(--bg-whisper)] p-5 font-[family-name:var(--font-ui)] text-[12.5px] font-medium leading-[1.7] text-[var(--ink-secondary)]">
@@ -1353,14 +1506,14 @@ export function ReadingRoomClient({
         </div>
       ) : pagedBook ? (
         <div className="ps-comic-stage">
-          <div
-            ref={proseRef}
-            className="ps-comic-art"
-            dangerouslySetInnerHTML={{ __html: currentChapter.sanitizedHtml }}
-          />
+          <div ref={bindProse} className="ps-comic-art" dangerouslySetInnerHTML={chapterMarkup} />
           {currentChapter.prevChapterIndex !== null && (
             <Link
               className="ps-comic-prev"
+              onClick={(event) => {
+                if (readingBlocked || advancingChapter || document.querySelector("dialog[open]"))
+                  event.preventDefault();
+              }}
               aria-label={p5.prevPageAction}
               href={`/reading/${encodeURIComponent(book.slug)}/${currentChapter.prevChapterIndex}`}
             />
@@ -1369,20 +1522,57 @@ export function ReadingRoomClient({
             <button
               className="ps-comic-next"
               type="button"
-              disabled={advancingChapter}
+              disabled={advancingChapter || readingBlocked}
               aria-label={p5.nextPageAction}
-              onClick={() => void handleAdvanceNextChapter(currentChapter.nextChapterIndex!)}
+              onClick={() => turnPage("next")}
             />
           )}
         </div>
       ) : (
         <div
-          ref={proseRef}
+          ref={bindProse}
           data-paragraph-mode="cjk_indent"
           className="ps-prose ps-reading-chapter-prose"
-          dangerouslySetInnerHTML={{ __html: currentChapter.sanitizedHtml }}
+          dangerouslySetInnerHTML={chapterMarkup}
         />
       )}
+
+      <div className="contents" ref={viewerHost}>
+        {!isRetiredChapter && !drawerOpen && !originalNotes.annotation && !advancingChapter && (
+          <ReadingImageViewer
+            proseRef={proseRef}
+            chapterKey={currentChapter.sanitizedHtml}
+            images={originalNotes.imageOccurrences}
+            onPageTurn={turnPage}
+            labels={{
+              title: "查看图片",
+              close: readingNoteCopy.close,
+              zoomIn: "放大",
+              zoomOut: "缩小",
+              reset: "还原图片",
+            }}
+          />
+        )}
+      </div>
+      <ReadingAnnotationModal
+        annotation={originalNotes.annotation}
+        trigger={originalNotes.trigger}
+        onClose={originalNotes.close}
+        {...(originalNotes.viewDefinition && { onViewOriginal: originalNotes.viewDefinition })}
+        {...reparse}
+      />
+      <ReadingEndnotes
+        notes={originalNotes.endnotes}
+        copy={{
+          title: readingNoteCopy.endnotes,
+          viewOriginal: readingNoteCopy.viewOriginal,
+          missingText: readingNoteCopy.missing,
+          missingReference: readingNoteCopy.missingReference,
+          candidates: readingNoteCopy.multipleCandidates,
+        }}
+        navigation={originalNotes.navigation}
+        {...reparse}
+      />
 
       {/* Portal-Mounted `20px` Frameless Translucent Vermilion Margin Bubble Droplets */}
       {bubblesVisible &&
@@ -1536,6 +1726,7 @@ export function ReadingRoomClient({
 
       {/* Chapter Prev / Next Navigation */}
       <nav
+        inert={readingBlocked}
         aria-label={p5.tocDrawerHeading}
         className="mt-[var(--spacing-1)] flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hair)] pt-5 font-[family-name:var(--font-ui)] text-[12.5px] font-medium"
       >
@@ -1578,7 +1769,7 @@ export function ReadingRoomClient({
         revision={currentChapter.sanitizedHtml}
         proseRef={proseRef}
         enabled={!isRetiredChapter}
-        suppressed={tocOpen || notesOpen || shareSeed !== null}
+        suppressed={readingBlocked}
         showBubbleActions={viewerEnrollment.canWriteBubbles}
         savingQuickPrivate={savingQuickPrivate}
         onCaptureChange={setLatchedSelection}

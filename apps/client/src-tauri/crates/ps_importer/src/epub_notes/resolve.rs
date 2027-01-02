@@ -139,6 +139,8 @@ struct Preview {
     candidates: Vec<serde_json::Value>,
     unavailable: bool,
     text_anchor: bool,
+    // A repeated fragment may resolve to different nodes for different backlinks.
+    occurrence: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -160,12 +162,16 @@ impl Definition {
     pub(super) fn new(text: &str, series: String, marker: String) -> Rc<Self> {
         let text = if text.contains(HEIMU) { HEIMU } else { text };
         let body: String = text.chars().take(MAX_BODY).collect();
+        let unavailable = body.trim_matches(invisible).is_empty();
         Rc::new(Self {
             truncated: body.len() < text.len(),
             body,
             series,
             marker,
-            preview: Preview::default(),
+            preview: Preview {
+                unavailable,
+                ..Preview::default()
+            },
         })
     }
 }
@@ -241,23 +247,52 @@ impl Resolved {
             if def.body.contains(HEIMU) {
                 value["hasHeimu"] = json!(true);
             } else if p.unavailable {
-                value["message"] = json!(def.body);
+                value["previewKind"] = json!("unavailable");
             } else if !def.body.is_empty() {
                 value["excerpt"] = json!(def.body.chars().take(320).collect::<String>());
+                if p.image.is_none() {
+                    value["body"] = json!(def.body);
+                    value["truncated"] = json!(def.truncated);
+                    value["previewKind"] = json!("definition");
+                }
+            }
+            if !p.unavailable && !def.body.contains(HEIMU) {
+                let label = match self.target {
+                    Some((chapter, paragraph, start)) if kind == "text" => {
+                        format!(
+                            "第 {} 章 · 第 {} 段 · 位置 {}",
+                            chapter + 1,
+                            paragraph + 1,
+                            start + 1
+                        )
+                    }
+                    _ if !self.fragment.is_empty() => format!("{}#{}", self.doc, self.fragment),
+                    _ => self.doc.clone(),
+                };
+                value["source"] = match p.occurrence {
+                    Some(n) => json!(format!("{label} · 第 {} 处", n + 1)),
+                    None => json!(label),
+                };
+                if p.printed.is_none() {
+                    value["label"] = value["source"].clone();
+                }
             }
         }
         value
     }
 
     fn add_candidate(&mut self, other: &Resolved) {
+        let Some(preview) = self.preview().filter(|p| p.candidates.len() < 128) else {
+            return;
+        };
         let next = other.candidate();
-        let first = self.candidate();
+        let first = preview.candidates.is_empty().then(|| self.candidate());
         if let Some(def) = self.definition.as_mut() {
             let candidates = &mut Rc::make_mut(def).preview.candidates;
-            if candidates.is_empty() {
+            if let Some(first) = first {
                 candidates.push(first);
             }
-            if candidates.len() < 128 && !candidates.contains(&next) {
+            if !candidates.contains(&next) {
                 candidates.push(next);
             }
         }
@@ -326,6 +361,8 @@ impl Resolved {
             // A page range and an ordinary link to its first page do not share a preview.
             let identity = if printed.is_some() || def.preview.term.is_some() {
                 (self.doc.clone(), format!("\0{link}"))
+            } else if let Some(n) = def.preview.occurrence {
+                (self.doc.clone(), format!("{}\0{n}", self.fragment))
             } else {
                 (self.doc.clone(), self.fragment.clone())
             };
@@ -338,7 +375,7 @@ impl Resolved {
                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 )?.execute(params![
                     book, generation, name, self.doc, fragment, self.kind, series, def.marker,
-                    def.body, def.truncated, key, target, para, offset
+                    if def.preview.unavailable { "" } else { &def.body }, def.truncated, key, target, para, offset
                 ])?;
                 if v5 {
                     let hidden = def.body.contains(HEIMU)
@@ -621,48 +658,115 @@ fn position(
     Some((chapter, p, start))
 }
 
+fn invisible(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}' | '\u{2060}' | '\u{00ad}')
+}
+
+fn marker_only(text: &str) -> bool {
+    let text = text.trim_matches(invisible);
+    NOTE_NUMBER
+        .find(text)
+        .is_some_and(|m| m.end() == text.len())
+}
+
 fn definition_text(
     node: Node,
     path: &str,
     entries: &archive::Entries,
     origins: &HashSet<(&str, String)>,
+    note: bool,
 ) -> String {
-    let mut target = node;
-    let mut follow = false;
-    if matches!(node.tag_name().name(), "a" | "span") && !node.has_attribute("href") {
-        let parent = node
-            .ancestors()
-            .skip(1)
-            .find(|n| matches!(n.tag_name().name(), "p" | "li" | "aside" | "dd"));
-        target = parent.unwrap_or(node);
-        follow = !target
-            .descendants()
-            .any(|n| n.is_text() && !n.text().unwrap_or_default().trim().is_empty());
+    // note_text starts after a return link and owns its paragraph continuation.
+    // Passing the parent here would also capture prose before the marker.
+    let extract = |n| note_text(n, path, entries, origins).unwrap_or_default();
+    if return_link(node, path, entries, origins) {
+        return extract(node);
     }
-    let mut text = note_text(target, path, entries, origins).unwrap_or_default();
-    if follow {
-        for next in target.next_siblings().skip(1).filter(|n| n.is_element()) {
-            if heading_level(next).is_some()
-                || identifier(next).is_some()
-                || !matches!(
-                    next.tag_name().name(),
-                    "p" | "blockquote" | "div" | "dd" | "aside" | "li"
-                )
-                || next
-                    .descendants()
-                    .any(|n| identifier(n).is_some_and(|id| conventional(id).is_some()))
-            {
-                break;
+    if !matches!(node.tag_name().name(), "a" | "span" | "sup") {
+        return extract(node);
+    }
+    let block = node.ancestors().skip(1).find(|n| {
+        matches!(
+            n.tag_name().name(),
+            "p" | "li" | "aside" | "dd" | "blockquote"
+        )
+    });
+    let own = extract(node);
+    if !note && node.has_attribute("href") {
+        return own;
+    }
+    let target = block.unwrap_or(node);
+    let empty = own.trim_matches(invisible).is_empty() || note && marker_only(&own);
+    if !empty
+        || !note
+            && block.is_some_and(|b| {
+                b.descendants().any(|n| {
+                    n.is_text()
+                        && n.text()
+                            .is_some_and(|t| !t.trim_matches(invisible).is_empty())
+                })
+            })
+    {
+        return extract(target);
+    }
+
+    // An empty anchor can sit inside a superscript, between two definitions
+    // in a paragraph or immediately before the first explanation block.
+    let mut text = String::new();
+    let mut space = false;
+    let boundary = |n: Node| identifier(n).is_some() || heading_level(n).is_some() || note_role(n);
+    for inline in node.ancestors().take_while(|&n| n != target) {
+        for next in inline.next_siblings().skip(1) {
+            if next.descendants().any(boundary) {
+                return text;
             }
-            if let Some(s) = note_text(next, path, entries, origins) {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
+            if return_link(next, path, entries, origins) {
+                continue;
+            }
+            let part = extract(next);
+            if part.contains(HEIMU) {
+                return HEIMU.into();
+            }
+            if !part.is_empty() && text.len() <= MAX_BODY * 4 {
+                if !text.is_empty()
+                    && (space
+                        || next
+                            .text()
+                            .is_some_and(|s| s.starts_with(char::is_whitespace)))
+                {
+                    text.push(' ');
                 }
-                text.push_str(&s);
+                text.push_str(&part);
             }
-            if text.len() > MAX_BODY * 4 {
-                break;
+            space = next
+                .text()
+                .is_some_and(|s| s.ends_with(char::is_whitespace));
+        }
+    }
+    if matches!(target.tag_name().name(), "li" | "aside" | "dd")
+        || !text.trim_matches(invisible).is_empty() && !note
+    {
+        return text;
+    }
+    for next in target.next_siblings().skip(1).filter(|n| n.is_element()) {
+        let standalone = matches!(next.tag_name().name(), "dd" | "aside" | "li");
+        if !(continuation(next) || standalone && text.is_empty())
+            || next.descendants().any(boundary)
+        {
+            break;
+        }
+        let part = extract(next);
+        if part.contains(HEIMU) {
+            return HEIMU.into();
+        }
+        if !part.is_empty() && text.len() <= MAX_BODY * 4 {
+            if !text.is_empty() {
+                text.push_str("\n\n");
             }
+            text.push_str(&part);
+        }
+        if standalone {
+            break;
         }
     }
     text
@@ -747,6 +851,7 @@ struct Pending<'z> {
     link: Reference<'z>,
     result: Resolved,
     landing: bool,
+    matched_return: bool,
 }
 #[derive(Default)]
 pub(crate) struct Notes<'z> {
@@ -945,6 +1050,7 @@ impl<'z> Notes<'z> {
                 link,
                 result,
                 landing: false,
+                matched_return: false,
             });
         }
         self.positions.insert(chapter, positions);
@@ -1098,6 +1204,25 @@ impl<'z> Notes<'z> {
             }
             for (id, refs) in targets {
                 let Some(nodes) = ids.get(id.as_str()) else {
+                    // Preserve a missing note in a validated document. Rejected URLs,
+                    // scripts and self-links never reach this branch.
+                    for i in refs {
+                        let p = &mut self.pending[i];
+                        if let Some(kind) = p.link.explicit
+                            && p.link.navigation.is_none()
+                            && !backlink(&p.result.label)
+                            && !self.toc.contains(&p.result.chapter)
+                            && !self.plans.contains_key(&p.result.chapter)
+                        {
+                            p.result.kind = kind;
+                            p.result.definition = Some(Definition::new(
+                                "",
+                                format!("{path}:{kind}"),
+                                p.result.label.clone(),
+                            ));
+                            valid.insert(i);
+                        }
+                    }
                     continue;
                 };
                 let origins: HashSet<_> = refs
@@ -1107,7 +1232,7 @@ impl<'z> Notes<'z> {
                         Some((l.source, l.source_id.clone()?))
                     })
                     .collect();
-                for &node in nodes {
+                for (occurrence, &node) in nodes.iter().enumerate() {
                     let picture_node = spine.and_then(|_| image_target(node));
                     if node
                         .ancestors()
@@ -1157,6 +1282,14 @@ impl<'z> Notes<'z> {
                                 .is_none()
                                 .then(|| kind(item).unwrap_or("footnote"))
                         });
+                    // A reciprocal href identifies a source even when numbering
+                    // and fragment ids restart in the same endnotes document.
+                    let returns: HashSet<_> = node
+                        .descendants()
+                        .filter(|a| a.has_tag_name("a") && !a.ancestors().any(excluded))
+                        .filter_map(|a| destination(path, a.attribute("href")?, entries))
+                        .filter(|dest| origins.contains(dest))
+                        .collect();
                     let mut definitions = HashMap::new();
                     let page_anchor = index::printed_label(node).is_some()
                         || list.get(path).is_some_and(|items| items.contains_key(&id));
@@ -1166,15 +1299,20 @@ impl<'z> Notes<'z> {
                         if l.navigation == Some("backlink") || backlink(&p.result.label) {
                             continue;
                         }
+                        let matched_return = l
+                            .source_id
+                            .as_ref()
+                            .is_some_and(|id| returns.contains(&(l.source, id.clone())));
+                        if nodes.len() > 1
+                            && !matched_return
+                            && (p.matched_return || !returns.is_empty() && l.source_id.is_some())
+                        {
+                            continue;
+                        }
                         let mut r = p.result.clone();
                         r.target = target;
                         let corroborated = l.sup
-                            && (matches!(node.tag_name().name(), "aside" | "li")
-                                || node.descendants().any(|a| {
-                                    a.attribute("href")
-                                        .and_then(|h| destination(path, h, entries))
-                                        .is_some_and(|d| origins.contains(&d))
-                                }));
+                            && (matches!(node.tag_name().name(), "aside" | "li") || matched_return);
                         let inferred = semantic.or_else(|| {
                             (corroborated
                                 || r.label.contains(['注', '註'])
@@ -1223,7 +1361,21 @@ impl<'z> Notes<'z> {
                                 {
                                     index::excerpt(line, start)
                                 } else {
-                                    definition_text(node, path, entries, &origins)
+                                    definition_text(
+                                        node,
+                                        path,
+                                        entries,
+                                        &origins,
+                                        matches!(r.kind, "footnote" | "endnote" | "annotation"),
+                                    )
+                                };
+                                let text = if text.trim_matches(invisible).is_empty()
+                                    || matches!(r.kind, "footnote" | "endnote" | "annotation")
+                                        && (marker_only(&text) || backlink(&text))
+                                {
+                                    String::new()
+                                } else {
+                                    text
                                 };
                                 let mut def = Definition::new(
                                     &text,
@@ -1232,7 +1384,8 @@ impl<'z> Notes<'z> {
                                 );
                                 let preview = &mut Rc::make_mut(&mut def).preview;
                                 preview.image = image.clone();
-                                preview.unavailable = text.is_empty() && image.is_none();
+                                preview.unavailable &= image.is_none();
+                                preview.occurrence = (nodes.len() > 1).then_some(occurrence);
                                 def
                             });
                             r.definition = Some(def.clone());
@@ -1245,14 +1398,19 @@ impl<'z> Notes<'z> {
                                 },
                             );
                         }
-                        if valid.insert(i) {
+                        if valid.insert(i)
+                            || matched_return && !p.matched_return
+                            || p.result.preview_kind() == "unavailable"
+                                && r.preview_kind() != "unavailable"
+                        {
+                            p.matched_return = matched_return;
                             p.landing = landing
                                 && nodes.len() == 1
                                 && inferred.is_none()
                                 && !page_ref
                                 && r.kind != "index";
                             p.result = r;
-                        } else {
+                        } else if r.preview_kind() != "unavailable" {
                             p.result.add_candidate(&r);
                         }
                     }
@@ -1337,6 +1495,157 @@ mod tests {
     use crate::{Mode, Partition, import};
     use std::io::Write;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn import_notes(
+        source: &str,
+        notes: &str,
+        check: impl FnOnce(&Partition) -> Result<()>,
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("targets.epub");
+        let mut zip = ZipWriter::new(File::create(&path)?);
+        for (name, content) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfile full-path="book.opf"/></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package><manifest>
+             <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+             <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+             </manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+            ),
+            ("a.xhtml", source),
+            ("b.xhtml", notes),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(content.as_bytes())?;
+        }
+        zip.finish()?;
+        let mut p = Partition::open(dir.path(), "device")?;
+        import(&mut p, &path, Mode::Link)?;
+        check(&p)
+    }
+
+    #[test]
+    fn exact_backlinks_disambiguate_reused_ids_and_local_numbers() -> Result<()> {
+        import_notes(
+            r##"<body><p>甲<a id="ref1" role="doc-noteref" href="b.xhtml#fn1">[1]</a>
+            乙<a id="ref2" role="doc-noteref" href="b.xhtml#fn1">[1]</a>
+            丙<a role="doc-noteref" href="#fn1">[1]</a></p><aside id="fn1">本章</aside></body>"##,
+            r#"<body><section role="doc-endnotes">
+            <p><a id="fn1" href="a.xhtml#ref2">[1]</a>乙的尾注</p>
+            <p><a id="fn1" href="a.xhtml#ref1"><sup>[1]</sup></a>甲的<em>尾注</em></p>
+            </section></body>"#,
+            |p| {
+                let rows = p.db.prepare("SELECT l.target_chapter,d.body_text,l.candidates_json
+                    FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)
+                    WHERE l.chapter_index=0 ORDER BY l.ordinal")?
+                    .query_map([], |r| Ok((r.get::<_,usize>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(
+                    rows,
+                    [
+                        (1, "甲的尾注".into(), None),
+                        (1, "乙的尾注".into(), None),
+                        (0, "本章".into(), None)
+                    ]
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn empty_anchor_follows_explanation_but_not_another_note_or_heading() -> Result<()> {
+        import_notes(
+            r#"<body><p>正文<a href="b.xhtml#fn1">[1]</a><a href="b.xhtml#fn2">[2]</a>
+            <a role="doc-noteref" href="b.xhtml#absent">[3]</a></p></body>"#,
+            r#"<body><a id="fn1"/><p>同级解释</p><p>[4] 别的注释</p>
+            <p><a id="fn2" role="doc-backlink" href="a.xhtml#r2">[2]</a></p>
+            <h2>另一节</h2><p>不能借用</p></body>"#,
+            |p| {
+                let rows =
+                    p.db.prepare(
+                        "SELECT l.preview_kind,d.body_text FROM epub_links l
+                    JOIN epub_definitions d USING(book_id,generation,definition_id)
+                    WHERE l.chapter_index=0 ORDER BY l.ordinal",
+                    )?
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(
+                    rows,
+                    [
+                        ("text".into(), "同级解释".into()),
+                        ("unavailable".into(), String::new()),
+                        ("unavailable".into(), String::new())
+                    ]
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn empty_inline_anchors_keep_only_their_own_text() -> Result<()> {
+        import_notes(
+            r#"<body><p>正文<a href="b.xhtml#fn1">[1]</a><a href="b.xhtml#fn2">[2]</a>
+            <a href="b.xhtml#fn3">[3]</a></p></body>"#,
+            r#"<body><p>不属于注释<sup><a id="fn1"/></sup>甲<em>乙</em><a id="fn2"/>丙</p>
+            <aside id="fn3">[3]</aside></body>"#,
+            |p| {
+                let rows =
+                    p.db.prepare(
+                        "SELECT body_text,preview_kind FROM epub_definitions
+                    ORDER BY fragment",
+                    )?
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(
+                    rows,
+                    [
+                        ("甲乙".into(), "text".into()),
+                        ("丙".into(), "text".into()),
+                        (String::new(), "unavailable".into())
+                    ]
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn candidates_keep_distinct_sources_and_full_text_beyond_the_excerpt() -> Result<()> {
+        let prefix = "𠮷".repeat(320);
+        import_notes(
+            r#"<body><p>正文<a href="b.xhtml#fn1">[1]</a></p></body>"#,
+            &format!(
+                r#"<body><p id="fn1"/><p id="fn1">{prefix}甲</p><p id="fn1">{prefix}乙</p></body>"#
+            ),
+            |p| {
+                let (body, data): (String, String) = p.db.query_row(
+                    "SELECT body_text,candidates_json FROM epub_definitions WHERE fragment='fn1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(body, format!("{prefix}甲"));
+                let values: Vec<serde_json::Value> = serde_json::from_str(&data)?;
+                assert_eq!(values.len(), 2);
+                assert_ne!(values[0]["label"], values[1]["label"]);
+                for (c, end) in values.iter().zip(["甲", "乙"]) {
+                    assert_eq!(c["source"], c["label"]);
+                    assert_eq!(c["previewKind"], "definition");
+                    assert_eq!(c["chapterIndex"], 1);
+                    assert_eq!(c["documentKey"], "b.xhtml");
+                    assert_eq!(c["fragment"], "fn1");
+                    assert_eq!(c["excerpt"], prefix);
+                    assert_eq!(c["body"], format!("{prefix}{end}"));
+                }
+                Ok(())
+            },
+        )
+    }
 
     #[test]
     fn mixed_navigation_regions_keep_semantic_previews() {
@@ -1531,7 +1840,7 @@ mod tests {
             1
         );
         assert_eq!(
-            count("l.label='217' AND l.target_chapter IS NULL AND d.body_text LIKE '%无法预览%'")?,
+            count("l.label='217' AND l.target_chapter IS NULL AND d.body_text=''")?,
             1
         );
         assert_eq!(

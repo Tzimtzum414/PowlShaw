@@ -1,10 +1,23 @@
 import type { ClientPort } from "@/ports/client-port";
-import type { ReaderChapter, ReaderWindow, ReaderWindowRequest } from "@/ports/types";
+import type {
+  ReaderAnnotationBodyLoad,
+  ReaderChapter,
+  ReaderWindow,
+  ReaderWindowRequest,
+} from "@/ports/types";
 
-type Port = Pick<ClientPort, "loadBookChapters" | "loadBookWindow" | "releaseBookWindow">;
+type Port = Pick<
+  ClientPort,
+  "loadBookChapters" | "loadBookWindow" | "loadAnnotationBody" | "releaseBookWindow"
+>;
 type Opening = Extract<ReaderWindowRequest, { mode: "open" }>;
-/** Explicit loads address a chapter. Speculation is relative to the active TOC entry. */
-export type ChapterRequest = number | { readonly from: number; readonly prefetch: -1 | 1 };
+type PreviewRequest = {
+  readonly from: number;
+  readonly preview: { readonly chapterIndex: number; readonly chapterKey: string };
+  readonly signal: AbortSignal;
+};
+export type ChapterRequest =
+  number | { readonly from: number; readonly prefetch: -1 | 1 } | PreviewRequest;
 type ChapterMiss = {
   ticket: number;
   promise: Promise<ReaderChapter | undefined>;
@@ -141,12 +154,20 @@ export class BookWindow {
     }
   }
 
+  /** A definition read never changes navigation, window residency or release order. */
+  async loadAnnotationBody(request: ReaderAnnotationBodyLoad, signal: AbortSignal) {
+    if (this.closed || signal.aborted) return;
+    const body = await this.port.loadAnnotationBody?.(this.bookId, request, signal);
+    if (!this.closed && !signal.aborted) return body;
+  }
+
   load(request: ChapterRequest): Promise<ReaderChapter | undefined> {
     if (this.closed) return Promise.resolve(undefined);
     if (this.entries.some((ch) => ch.windowInvalidated?.aborted))
       this.entries = this.entries.map(validChapter);
     if (typeof request !== "number") {
       if (request.from !== this.activeIndex) return Promise.resolve(undefined);
+      if ("preview" in request) return this.loadPreview(request);
       const ordinal = this.entries.findIndex((entry) => entry.index === request.from);
       const adjacent = this.entries[ordinal + request.prefetch];
       if (ordinal < 0 || !adjacent?.deferred) return Promise.resolve(undefined);
@@ -195,6 +216,34 @@ export class BookWindow {
       return promise;
     }
     return this.startMiss(entry, ticket);
+  }
+
+  /** A note can borrow a resident body or fill a cold slot. It must never
+   * promote speculation, invalidate a pending turn or change the return pair. */
+  private async loadPreview({ from, preview, signal }: PreviewRequest) {
+    const { chapterIndex: index, chapterKey } = preview;
+    const entry = this.entries.find((item) => item.index === index);
+    if (!entry || !chapterKey || entry.key !== chapterKey || signal.aborted) return;
+    if (!entry.deferred) return entry;
+    const ticket = this.revision;
+    const current = () =>
+      !this.closed && !signal.aborted && this.activeIndex === from && this.revision === ticket;
+    const pending = this.inFlight.get(index);
+    if (pending?.ticket === ticket) {
+      const ready = await pending.promise;
+      return current() && !ready?.windowInvalidated?.aborted ? ready : undefined;
+    }
+    if (!this.port.loadBookWindow || (this.windows.size >= 3 && this.coldest() === undefined))
+      return;
+    const result = await this.port.loadBookWindow(this.bookId, {
+      mode: "chapter",
+      chapterIndex: index,
+    });
+    if (!current() || !this.entries.includes(entry)) {
+      this.release(result.windowId);
+      return;
+    }
+    return this.install(entry, result);
   }
 
   /** Rebind only resident bodies. A refresh never claims foreground navigation. */

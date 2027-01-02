@@ -1,6 +1,70 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { hasHandles, intersect, selectionGeometry } from "./selectionGeometry";
+
+/** Dialogs live beside the stage, including the portalled inline note. Keep
+ * the frame's scrollbar and column geometry intact while stopping momentum. */
+export function useReaderOverlayLock(
+  stage: RefObject<HTMLElement | null>,
+  locked: boolean,
+  trigger: HTMLElement | null,
+) {
+  useLayoutEffect(() => {
+    const root = stage.current;
+    if (!root || !locked) return;
+    const command = root.dataset.readerCommand;
+    const opener =
+      trigger ??
+      root.querySelector<HTMLElement>('.inline-note-trigger[aria-expanded="true"]') ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const control = opener instanceof HTMLLabelElement ? opener.control : opener;
+    const inert = root.inert;
+    root.inert = true;
+    const frames = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        ".reader-frame, .reader-strip, .reader-spread[data-fit-width]",
+      ),
+      (node) => ({ node, left: node.scrollLeft, top: node.scrollTop }),
+    );
+    const hold = () => {
+      for (const { node, left, top } of frames) {
+        if (!node.isConnected || (node.scrollLeft === left && node.scrollTop === top)) continue;
+        node.scrollTo({ left, top, behavior: "instant" });
+      }
+    };
+    const block = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const capture = { capture: true, passive: false };
+    root.addEventListener("scroll", hold, capture);
+    root.addEventListener("wheel", block, capture);
+    root.addEventListener("touchmove", block, capture);
+    return () => {
+      root.removeEventListener("scroll", hold, capture);
+      root.removeEventListener("wheel", block, capture);
+      root.removeEventListener("touchmove", block, capture);
+      root.inert = inert;
+      // Native dialog.close() can restore the previous focus during unmount.
+      // Wait for that cleanup, and never focus a replaced book or another modal.
+      queueMicrotask(() => {
+        if (stage.current !== root || !root.isConnected || root.inert) return;
+        if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+        if (root.dataset.readerCommand !== command) {
+          root.focus({ preventScroll: true });
+          return;
+        }
+        hold();
+        const target = control && root.contains(control) ? control : root;
+        if (target.tabIndex < 0 && !target.hasAttribute("tabindex")) {
+          target.tabIndex = -1;
+          target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
+        }
+        target.focus({ preventScroll: true });
+      });
+    };
+  }, [stage, locked, trigger]);
+}
 
 type Props = {
   anchor: DOMRect | { range: Range; backward: boolean };

@@ -4,7 +4,7 @@ use roxmltree::Node;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 
-pub const CLASSIFIER_VERSION: i64 = 1;
+pub const CLASSIFIER_VERSION: i64 = 2;
 
 #[derive(Default)]
 pub struct Raster {
@@ -115,6 +115,8 @@ pub struct DisplayHint {
     pub in_prose: bool,
 }
 
+/// Presentation for one use of a resource. The segmenter assigns occurrence
+/// after sanitization, then bind_image_refs resolves targetRefId for that slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Classification {
     pub kind: &'static str,
@@ -309,6 +311,14 @@ fn emoji(c: char) -> bool {
     matches!(c as u32, 0x1f000..=0x1faff | 0x2600..=0x27bf | 0xfe0f | 0x20e3)
 }
 
+fn circled_number(label: &str) -> bool {
+    let mut chars = label.chars();
+    matches!(
+        chars.next(),
+        Some('①'..='⑳' | '⓪'..='⓿' | '❶'..='➓' | '㉑'..='㉟' | '㊱'..='㊿')
+    ) && chars.next().is_none()
+}
+
 #[derive(Default)]
 struct Evidence {
     reference: bool,
@@ -385,7 +395,8 @@ impl Evidence {
             | "endnoteref" | "endnote-reference" | "endnote-link" | "ednref" | "rearnoteref"
             | "footnote-reference" | "footnotereference" | "endnotereference" | "footnotemark"
             | "footnote-link" | "note-link" | "footnote-anchor" | "zhushi-ref" | "zhushi-link"
-            | "note-icon"
+            | "note-icon" | "note-marker" | "footnote-icon" | "endnote-icon"
+            | "footnote-marker" | "endnote-marker"
                 if local =>
             {
                 self.reference = true
@@ -394,6 +405,7 @@ impl Evidence {
                 self.note_label = true
             }
             "gaiji" | "glyph" | "hanzi" | "rare-char" | "rarechar" => self.glyph = true,
+            "furigana" if local => self.glyph = true,
             "inline" | "inline-image" => self.inline = true,
             _ => {}
         }
@@ -402,7 +414,7 @@ impl Evidence {
                 "math" | "mathml" | "formula" | "equation" | "latex" | "tex" => self.formula = true,
                 "emoji" | "emoticon" | "icon" | "smiley" => self.icon = true,
                 "ornament" | "seal" | "stamp" | "logo" | "signature" | "script" | "decoration"
-                | "divider" => self.ornament = true,
+                | "decorative" | "divider" => self.ornament = true,
                 _ => {}
             }
         }
@@ -466,9 +478,8 @@ impl Evidence {
             match word {
                 "math" | "formula" | "equation" | "latex" => e.math_path = true,
                 "emoji" | "emoticon" | "smiley" | "icon" => e.icon = true,
-                "seal" | "stamp" | "logo" | "ornament" | "signature" | "script" => {
-                    e.ornament = true
-                }
+                "seal" | "stamp" | "logo" | "ornament" | "signature" | "script" | "decoration"
+                | "decorative" | "divider" => e.ornament = true,
                 _ => {}
             }
         }
@@ -482,6 +493,7 @@ impl Evidence {
 struct Context {
     prose: bool,
     han: bool,
+    letter_sides: u8,
 }
 
 fn inline_container(tag: &str) -> bool {
@@ -554,6 +566,7 @@ fn context(n: Node) -> Context {
                 };
                 if let Some(c) = edge {
                     result.han |= han(c);
+                    result.letter_sides += u8::from(c.is_alphabetic());
                     break;
                 }
             } else if next.is_element()
@@ -584,7 +597,10 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
 
     let alt = n.attribute("alt").unwrap_or("").trim();
     let single_han = alt.chars().next().is_some_and(han) && alt.chars().count() == 1;
-    let pictograph = alt.chars().any(emoji) || alt.eq_ignore_ascii_case("emoji");
+    // Circled dingbat digits overlap the pictograph range. Only a compact
+    // marker with its own label can use this evidence, never a sibling's text.
+    let circled = circled_number(alt);
+    let pictograph = !circled && (alt.chars().any(emoji) || alt.eq_ignore_ascii_case("emoji"));
     let icon = e.icon || pictograph;
     let ornament = e.ornament
         || matches!(
@@ -609,12 +625,13 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
 
     // A reference is specific to this occurrence. Weak evidence cannot turn
     // illustrations in definition lists or ordinary navigation into markers.
-    let linked_note = e.link && (e.note_target || e.note_label);
+    let linked_note = e.link && (e.note_target || e.note_label) && (!wide || marker_size);
     let tiny_reference = marker_size
         && !layout.block
         && !e.glyph
         && !pictograph
         && (e.link
+            || (circled && !e.figure)
             || (e.note_label && (superscript || relative.is_some() || number))
             || (superscript && (number || relative.is_some()) && !single_han && !icon));
     let marker = !e.definition
@@ -625,7 +642,7 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
     if e.reference || marker {
         return layout.result(
             "note-icon",
-            "note-marker",
+            "note-icon",
             "inline",
             "annotation",
             if e.reference {
@@ -696,8 +713,10 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
             if e.glyph { "explicit" } else { "corroborated" },
         );
     }
+    // A paragraph can contain a caption, [1], or text beyond a line break.
+    // Only use its prose hint between adjacent letters, within the same run.
+    let between_letters = hint.in_prose && nearby.letter_sides == 2;
     if inline
-        || hint.in_prose
         || line_size
         || e.glyph
         || pictograph
@@ -705,7 +724,12 @@ pub fn classify_detailed(n: Node, r: &Raster, fixed: bool, hint: &DisplayHint) -
         || (relative.is_none()
             && !wide
             && nearby.prose
-            && (small || single_han || layout.align.is_some() || superscript || ornament))
+            && (between_letters
+                || small
+                || single_han
+                || layout.align.is_some()
+                || superscript
+                || ornament))
     {
         return layout.result(
             "inline",
@@ -754,6 +778,91 @@ mod tests {
             .find(|n| matches!(n.tag_name().name(), "img" | "image"))
             .unwrap();
         classify_detailed(n, r, false, hint)
+    }
+
+    #[test]
+    fn prose_and_adjacent_markers_do_not_shrink_plates() {
+        let plate = raster(1200, 180, false);
+        let hint = DisplayHint {
+            in_prose: true,
+            ..Default::default()
+        };
+        for xml in [
+            "<p><img/>[1]</p>",
+            "<p><sup><a href='#fn1'>①</a></sup><img/></p>",
+            "<p>甲<img alt='①'/>乙</p>",
+            "<p>图题<br/><img/><br/>正文</p>",
+        ] {
+            let result = classify_one(xml, &plate, &hint);
+            assert_eq!(
+                (
+                    result.kind,
+                    result.semantic,
+                    result.placement,
+                    result.action
+                ),
+                ("illustration", "illustration", "block", "zoom"),
+                "{xml}"
+            );
+        }
+        let formula = classify_one("<p>甲<img class='inline-math'/>乙</p>", &plate, &hint);
+        assert_eq!((formula.kind, formula.placement), ("formula", "inline"));
+    }
+
+    #[test]
+    fn note_badges_share_the_reader_contract_without_claiming_ordinary_icons() {
+        let r = raster(32, 32, true);
+        let hint = DisplayHint {
+            in_prose: true,
+            ..Default::default()
+        };
+        for xml in [
+            "<p>文<img class='note-marker'/>字</p>",
+            "<p>文<img alt='①'/>字</p>",
+            "<p>文<sup><img alt='❶'/></sup>字</p>",
+            "<p>文<a href='#fn1'><img class='note-icon'/></a>字</p>",
+        ] {
+            let result = classify_one(xml, &r, &hint);
+            assert_eq!(
+                (
+                    result.kind,
+                    result.semantic,
+                    result.placement,
+                    result.action
+                ),
+                ("note-icon", "note-icon", "inline", "annotation"),
+                "{xml}"
+            );
+        }
+        for xml in [
+            "<p>文<img class='icon' alt='1'/>字</p>",
+            "<p>文<img class='ornament' alt='①'/>字</p>",
+            "<p>文<img class='formula' alt='①'/>字</p>",
+            "<p>文<img class='note-marker-extra'/>字</p>",
+            "<nav><img alt='①'/></nav>",
+        ] {
+            assert_ne!(classify_one(xml, &r, &hint).kind, "note-icon", "{xml}");
+        }
+    }
+
+    #[test]
+    fn furigana_requires_maskable_ink_and_decorations_stay_distinct() {
+        let hint = DisplayHint::default();
+        let xml = "<span class='furigana'><img alt='かな' style='height:1em'/></span>";
+        assert_eq!(
+            classify_one(xml, &raster(32, 32, true), &hint).kind,
+            "glyph"
+        );
+        assert_ne!(
+            classify_one(xml, &raster(32, 32, false), &hint).kind,
+            "glyph"
+        );
+        let result = classify_one(
+            "<p>甲<img class='decorative'/>乙</p>",
+            &raster(32, 32, true),
+            &hint,
+        );
+        assert_eq!((result.kind, result.semantic), ("inline", "ornament"));
     }
 
     #[test]
@@ -806,7 +915,7 @@ mod tests {
         );
         assert_eq!(
             (result.kind, result.semantic, result.action),
-            ("note-icon", "note-marker", "annotation")
+            ("note-icon", "note-icon", "annotation")
         );
         assert_eq!(
             (
@@ -1017,6 +1126,45 @@ mod tests {
             assert_eq!(classify_one(&xml, &mono, &hint).semantic, "ornament");
         }
         Ok(())
+    }
+
+    #[test]
+    fn repeated_bitmap_keeps_distinct_slots_even_at_the_same_offset() {
+        let xml = "<body><p>甲<img class='glyph' src='psimg:0'/>\
+            <a href='#fn1'><img class='note-marker' src='psimg:0'/></a>\
+            <a href='#fn2'><img class='note-icon' src='psimg:0'/></a>乙</p>\
+            <figure><img src='psimg:0'/></figure></body>";
+        let doc = Document::parse(xml).unwrap();
+        let r = raster(32, 32, true);
+        let details: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("img"))
+            .map(|n| classify_detailed(n, &r, false, &DisplayHint::default()))
+            .collect();
+        let segments = ps_reader_host::classified_lines(xml, |occurrence, _| {
+            details[occurrence].placement == "inline"
+        });
+        let slots: Vec<_> = segments
+            .slots
+            .iter()
+            .map(|s| {
+                (
+                    s.image,
+                    s.occurrence,
+                    s.offset_utf16,
+                    details[s.occurrence].kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                (0, 0, Some(1), "glyph"),
+                (0, 1, Some(1), "note-icon"),
+                (0, 2, Some(1), "note-icon"),
+                (0, 3, None, "illustration"),
+            ]
+        );
     }
 
     #[test]

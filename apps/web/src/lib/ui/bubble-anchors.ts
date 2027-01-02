@@ -1,7 +1,7 @@
 /**
  * W3C Dual-Selector Text Anchor Rebinding & Non-Destructive Dotted Highlights (`07 §4 R1`, `D75`).
  *
- * - Normalizes prose paragraph text stripping `<rt>`, `<sup>`, `[data-bubble-ui]`, and `[aria-hidden]`.
+ * - Shares one prose projection across paragraph indexing, UTF-16 anchors, excerpts and highlights.
  * - Delegates rebinding strictly to frozen `@powlshaw/contracts` `rebindTextAnchor`.
  * - Applies `1px dotted` underlines via CSS Custom Highlight API (`::highlight(ps-bubble-quote)`)
  *   with zero DOM mutation and zero line-height jitter.
@@ -17,7 +17,16 @@ import {
 export const BUBBLE_QUOTE_HIGHLIGHT = "ps-bubble-quote";
 export const BUBBLE_QUOTE_ACTIVE_HIGHLIGHT = "ps-bubble-quote-active";
 
-const PARAGRAPH_SELECTOR = "p, blockquote, li, h2, h3, pre";
+const LEGACY_PARAGRAPH_SELECTOR = "p, blockquote, li, h2, h3, pre";
+const CHAPTER_PARAGRAPH_SELECTOR = LEGACY_PARAGRAPH_SELECTOR + ", h5";
+
+// The offline shelf also uses the chapter class for cached works. Only the
+// reading room opts in to the chapter rules, never a marker inside work prose.
+function isReadingChapter(proseEl?: HTMLElement): boolean {
+  if (!proseEl?.matches(".ps-reading-chapter-prose")) return false;
+  const shell = proseEl.closest("[data-shell]");
+  return !shell || shell.matches('[data-shell="book"][data-zone="core"]');
+}
 
 export interface ReboundParagraphBubble {
   readonly bubble: MarginBubbleViewDto;
@@ -28,6 +37,7 @@ export interface ReboundParagraphBubble {
 }
 
 export interface ReboundChapterBubbles {
+  readonly readingChapter?: true;
   readonly paragraphs: readonly HTMLElement[];
   readonly chapterNotes: readonly MarginBubbleViewDto[];
   readonly anchored: readonly ReboundParagraphBubble[];
@@ -96,41 +106,142 @@ interface TextSegment {
   readonly end: number;
 }
 
-function isIgnoredNode(node: Node, stopAt: HTMLElement): boolean {
-  let current: Node | null = node.parentNode;
-  while (current && current !== stopAt) {
-    if (current instanceof HTMLElement) {
-      const tag = current.tagName.toLowerCase();
-      if (
-        tag === "rt" ||
-        tag === "rp" ||
-        tag === "sup" ||
-        current.getAttribute("data-bubble-ui") === "true" ||
-        current.getAttribute("aria-hidden") === "true"
-      ) {
-        return true;
-      }
-    }
-    current = current.parentNode;
+// Keep the pre-separation rules intact for checking saved UTF-16 positions.
+function ignoredByLegacyAnchor(el: Element): boolean {
+  return (
+    /^(?:rt|rp|sup)$/i.test(el.tagName) ||
+    el.getAttribute("data-bubble-ui") === "true" ||
+    el.getAttribute("aria-hidden") === "true"
+  );
+}
+
+function ignoredByLegacySelection(el: Element): boolean {
+  return (
+    ignoredByLegacyAnchor(el) ||
+    /^(?:button|input|textarea|select|summary)$/i.test(el.tagName) ||
+    el.getAttribute("data-selection-float-bar") === "true"
+  );
+}
+
+function ignoredByLegacyExcerpt(el: Element): boolean {
+  return ignoredByLegacyAnchor(el) || /^(?:script|style|button)$/i.test(el.tagName);
+}
+
+// Only explicit note semantics count. An ordinary link, aside, numbered list or a
+// revealed .ps-block-heimu (role="button") can carry real, addressable prose.
+const NON_PROSE_ATTRIBUTES = [
+  "hidden",
+  "data-ps-skip",
+  "data-reader-ui",
+  "data-decoration",
+  "data-ps-decoration",
+  "data-note-marker",
+  "data-note-ref",
+  "data-noteref",
+  "data-footnote-ref",
+  "data-footnote-backref",
+  "data-footnote",
+  "data-footnotes",
+  "data-sidenote",
+  "data-sidenote-id",
+  "data-ps-sidenote-id",
+  "data-endnote",
+  "data-endnotes",
+  "data-original-note",
+  "data-original-notes",
+  "data-note-modal",
+  "data-reading-note-ref",
+  "data-reading-note-body",
+  "data-reading-note-dialog",
+  "data-reading-endnotes",
+  "data-ps-noteref",
+  "data-ps-note-ref",
+  "data-ps-note-marker",
+  "data-ps-footnote-ref",
+  "data-ps-footnote",
+  "data-ps-endnotes",
+  "data-ps-original-note",
+  "data-bubble-count",
+  "data-bubble-badge",
+];
+
+function isNonProse(el: Element): boolean {
+  if (ignoredByLegacySelection(el) || /^(?:dialog|script|style)$/i.test(el.tagName)) return true;
+  if (el.hasAttributes?.() === false) return false;
+  return (
+    el.getAttribute("aria-modal") === "true" ||
+    /(?:^|\s)(?:dialog|alertdialog|doc-noteref|doc-footnote|doc-endnotes?|doc-backlink)(?:\s|$)/i.test(
+      el.getAttribute("role") ?? "",
+    ) ||
+    /(?:^|\s)(?:footnotes|endnotes|ps-data-footnote|ps-data-sidenote)(?:\s|$)/.test(
+      el.getAttribute("class") ?? "",
+    ) ||
+    /(?:^|\s)(?:noteref|footnotes?|endnotes?|rearnotes?)(?:\s|$)/i.test(
+      el.getAttribute("epub:type") ?? "",
+    ) ||
+    /^(?:noteref|footnote|endnote|sidenote|decoration)$/.test(
+      el.getAttribute("data-text-role") ?? "",
+    ) ||
+    NON_PROSE_ATTRIBUTES.some((name) => el.getAttribute(name) !== null)
+  );
+}
+
+function insideNonProse(node: Node, stopAt?: HTMLElement, ignore = isNonProse): boolean {
+  let el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  while (el && el !== stopAt) {
+    if (ignore(el)) return true;
+    el = el.parentElement;
   }
   return false;
 }
 
-export function collectProseParagraphs(proseEl: HTMLElement): HTMLElement[] {
-  const raw = Array.from(proseEl.querySelectorAll<HTMLElement>(PARAGRAPH_SELECTOR));
+// A marker can be wrapped in its own <p>. Preserve existing empty and image
+// paragraphs, which may still be used as reading positions or bookmarks.
+function containsOnlyNonProse(block: HTMLElement): boolean {
+  let skipped = false;
+  function hasContent(root: Element): boolean {
+    for (let node = root.firstChild; node; node = node.nextSibling) {
+      if (node.nodeType === Node.TEXT_NODE && node.nodeValue?.trim()) return true;
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = node as Element;
+      if (isNonProse(el)) skipped = true;
+      else if (/^(?:img|svg|math|video|audio)$/i.test(el.tagName) || hasContent(el)) return true;
+    }
+    return false;
+  }
+  return !hasContent(block) && skipped;
+}
+
+function indexParagraphs(proseEl: HTMLElement, readingChapter: boolean) {
+  const selector = readingChapter ? CHAPTER_PARAGRAPH_SELECTOR : LEGACY_PARAGRAPH_SELECTOR;
+  const raw = Array.from(proseEl.querySelectorAll<HTMLElement>(selector));
   // Keep outermost text blocks so nested `p` inside `blockquote`/`li` do not double-count.
-  return raw.filter((el) => {
+  const blocks = raw.filter((el) => {
     if (el.closest('[data-bubble-ui="true"]')) return false;
     let parent = el.parentElement;
     while (parent && parent !== proseEl) {
-      if (parent.matches(PARAGRAPH_SELECTOR)) return false;
+      if (parent.matches(selector)) return false;
       parent = parent.parentElement;
     }
     return true;
   });
+  if (!readingChapter) return { paragraphs: blocks };
+  // Saved positions predate both the removal of note blocks and the addition of h5.
+  const original = blocks.filter((el) => el.localName !== "h5");
+  const paragraphs = blocks.filter(
+    (el) => !insideNonProse(el, proseEl) && !containsOnlyNonProse(el),
+  );
+  return { original, paragraphs };
 }
 
-function collectNormalizedSegments(blockEl: HTMLElement): {
+export function collectProseParagraphs(proseEl: HTMLElement): HTMLElement[] {
+  return indexParagraphs(proseEl, isReadingChapter(proseEl)).paragraphs;
+}
+
+function collectNormalizedSegments(
+  blockEl: HTMLElement,
+  ignore: (el: Element) => boolean,
+): {
   readonly text: string;
   readonly segments: readonly TextSegment[];
 } {
@@ -140,7 +251,7 @@ function collectNormalizedSegments(blockEl: HTMLElement): {
   let current = walker.nextNode();
   while (current) {
     const textNode = current as Text;
-    if (!isIgnoredNode(textNode, blockEl) && textNode.data.length > 0) {
+    if (textNode.data.length > 0 && !insideNonProse(textNode, blockEl, ignore)) {
       const len = textNode.data.length;
       segments.push({ node: textNode, start: cursor, end: cursor + len });
       cursor += len;
@@ -179,52 +290,60 @@ function buildCollapsedMapping(rawText: string): {
   return { collapsed, rawStartByCollapsed };
 }
 
-function locateDomRange(
-  blockEl: HTMLElement,
-  collapsedStart: number,
-  collapsedEnd: number,
-): Range | null {
-  const { text, segments } = collectNormalizedSegments(blockEl);
-  if (segments.length === 0) return null;
-  const { rawStartByCollapsed } = buildCollapsedMapping(text);
-  const rawStart =
-    rawStartByCollapsed[Math.max(0, Math.min(collapsedStart, rawStartByCollapsed.length - 1))] ?? 0;
-  const rawEnd =
-    rawStartByCollapsed[Math.max(0, Math.min(collapsedEnd, rawStartByCollapsed.length - 1))] ??
-    text.length;
-  if (rawEnd <= rawStart) return null;
+/**
+ * An older selection may have counted a note marker or a whole note paragraph.
+ * Translate only a verified old position on a surviving paragraph. Never search
+ * note text for candidates, guess a new paragraph, or mutate the saved quote.
+ */
+function projectLegacyAnchor(
+  block: HTMLElement,
+  paragraphIndex: number,
+  anchor: MarginBubbleViewDto["anchor"],
+) {
+  const { text, segments } = collectNormalizedSegments(block, ignoredByLegacyAnchor);
+  const { collapsed, rawStartByCollapsed } = buildCollapsedMapping(text);
+  const start = rawStartByCollapsed[anchor.start];
+  const end = rawStartByCollapsed[anchor.end];
+  if (
+    start === undefined ||
+    end === undefined ||
+    end <= start ||
+    collapsed.slice(anchor.start, anchor.end) !== anchor.exact.replace(/\s+/gu, " ")
+  )
+    return null;
 
-  let startNode: Text | null = null;
-  let startLocal = 0;
-  let endNode: Text | null = null;
-  let endLocal = 0;
-
+  let rawStart = start;
+  let rawEnd = end;
+  let prose = "";
   for (const seg of segments) {
-    if (!startNode && rawStart >= seg.start && rawStart < seg.end) {
-      startNode = seg.node;
-      startLocal = rawStart - seg.start;
-    }
-    if (rawEnd > seg.start && rawEnd <= seg.end) {
-      endNode = seg.node;
-      endLocal = rawEnd - seg.start;
-      break;
+    if (insideNonProse(seg.node, block)) {
+      rawStart -= Math.max(0, Math.min(seg.end, start) - seg.start);
+      rawEnd -= Math.max(0, Math.min(seg.end, end) - seg.start);
+    } else {
+      prose += seg.node.data;
     }
   }
-
-  if (!startNode || !endNode) return null;
-  const range = new Range();
-  range.setStart(startNode, startLocal);
-  range.setEnd(endNode, endLocal);
-  return range;
+  const projected = anchorFromRawOffsets(prose, paragraphIndex, rawStart, rawEnd);
+  if (!projected) return null;
+  return {
+    paragraphIndex,
+    start: projected.charOffsetStart,
+    end: projected.charOffsetEnd,
+    exact: projected.quoteExact,
+    prefix: projected.quotePrefix,
+    suffix: projected.quoteSuffix,
+  };
 }
 
 export function rebindChapterBubbles(
   proseEl: HTMLElement,
   bubbles: readonly MarginBubbleViewDto[],
 ): ReboundChapterBubbles {
-  const paragraphs = collectProseParagraphs(proseEl);
+  const readingChapter = isReadingChapter(proseEl);
+  const { original, paragraphs } = indexParagraphs(proseEl, readingChapter);
+  const ignore = readingChapter ? isNonProse : ignoredByLegacyAnchor;
   const paragraphTexts = paragraphs.map((el) =>
-    collectNormalizedSegments(el).text.replace(/\s+/gu, " "),
+    collectNormalizedSegments(el, ignore).text.replace(/\s+/gu, " "),
   );
 
   const chapterNotes: MarginBubbleViewDto[] = [];
@@ -237,7 +356,19 @@ export function rebindChapterBubbles(
       chapterNotes.push(bubble);
       continue;
     }
-    const result: TextAnchorResult = rebindTextAnchor(paragraphTexts, bubble.anchor, "bubble");
+    const { anchor } = bubble;
+    const block = original?.[anchor.paragraphIndex];
+    let candidate = anchor;
+    // Current coordinates win. Only check a legacy position before falling
+    // back to the contract's context / fuzzy search on clean paragraphs.
+    if (
+      block &&
+      paragraphTexts[anchor.paragraphIndex]?.slice(anchor.start, anchor.end) !== anchor.exact
+    ) {
+      const index = paragraphs.indexOf(block);
+      if (index >= 0) candidate = projectLegacyAnchor(block, index, anchor) ?? anchor;
+    }
+    const result: TextAnchorResult = rebindTextAnchor(paragraphTexts, candidate, "bubble");
     if (result.status === "chapter_note") {
       chapterNotes.push(bubble);
     } else if (
@@ -261,7 +392,14 @@ export function rebindChapterBubbles(
     }
   }
 
-  return { paragraphs, chapterNotes, anchored, byParagraph, orphaned };
+  return {
+    ...(readingChapter && { readingChapter }),
+    paragraphs,
+    chapterNotes,
+    anchored,
+    byParagraph,
+    orphaned,
+  };
 }
 
 export function clearBubbleQuoteHighlights(): void {
@@ -286,15 +424,32 @@ export function applyBubbleQuoteHighlights(
   const baseRanges: Range[] = [];
   const activeRanges: Range[] = [];
 
-  for (const item of rebound.anchored) {
-    const paraEl = rebound.paragraphs[item.paragraphIndex];
+  for (const [index, items] of rebound.byParagraph) {
+    const paraEl = rebound.paragraphs[index];
     if (!paraEl) continue;
-    const range = locateDomRange(paraEl, item.start, item.end);
-    if (!range) continue;
-    if (activeBubbleRef && item.bubble.bubbleRef === activeBubbleRef) {
-      activeRanges.push(range);
-    } else {
-      baseRanges.push(range);
+    const { text, segments } = collectNormalizedSegments(
+      paraEl,
+      rebound.readingChapter ? isNonProse : ignoredByLegacyAnchor,
+    );
+    const { rawStartByCollapsed } = buildCollapsedMapping(text);
+    for (const item of items) {
+      const start = rawStartByCollapsed[item.start];
+      const end = rawStartByCollapsed[item.end];
+      if (start === undefined || end === undefined || end <= start) continue;
+      const ranges = item.bubble.bubbleRef === activeBubbleRef ? activeRanges : baseRanges;
+      // Split only chapter highlights around excluded markers. Works keep one continuous range.
+      let range: Range | undefined;
+      for (const seg of segments) {
+        if (seg.start >= end) break;
+        if (seg.end <= start) continue;
+        if (!range || rebound.readingChapter) {
+          range = new Range();
+          range.setStart(seg.node, Math.max(0, start - seg.start));
+        }
+        if (!rebound.readingChapter && seg.end < end) continue;
+        range.setEnd(seg.node, Math.min(end, seg.end) - seg.start);
+        ranges.push(range);
+      }
     }
   }
 
@@ -329,33 +484,11 @@ const BLOCK_ELEMENT_TAGS = new Set([
   "hr",
 ]);
 
-function isSelectionInsideIgnoredContainer(node: Node | null, stopAt: HTMLElement): boolean {
-  let current: Node | null = node;
-  while (current && current !== stopAt) {
-    if (current instanceof HTMLElement) {
-      const tag = current.tagName.toLowerCase();
-      if (
-        tag === "button" ||
-        tag === "input" ||
-        tag === "textarea" ||
-        tag === "select" ||
-        tag === "summary" ||
-        tag === "rt" ||
-        tag === "rp" ||
-        tag === "sup" ||
-        current.getAttribute("data-bubble-ui") === "true" ||
-        current.getAttribute("data-selection-float-bar") === "true" ||
-        current.getAttribute("aria-hidden") === "true"
-      ) {
-        return true;
-      }
-    }
-    current = current.parentNode;
-  }
-  return false;
-}
-
-function serializeFragmentToProseText(root: Node, inPre = false): string {
+function serializeFragmentToProseText(
+  root: Node,
+  ignore: (el: Element) => boolean,
+  inPre = false,
+): string {
   let out = "";
   for (let child = root.firstChild; child !== null; child = child.nextSibling) {
     if (child.nodeType === Node.TEXT_NODE) {
@@ -371,18 +504,7 @@ function serializeFragmentToProseText(root: Node, inPre = false): string {
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
     const el = child as HTMLElement;
     const tag = el.tagName.toLowerCase();
-    if (
-      tag === "rt" ||
-      tag === "rp" ||
-      tag === "sup" ||
-      tag === "script" ||
-      tag === "style" ||
-      tag === "button" ||
-      el.getAttribute("data-bubble-ui") === "true" ||
-      el.getAttribute("aria-hidden") === "true"
-    ) {
-      continue;
-    }
+    if (ignore(el)) continue;
     if (tag === "br") {
       out += "\n";
       continue;
@@ -395,7 +517,7 @@ function serializeFragmentToProseText(root: Node, inPre = false): string {
     if (isBlock && out.length > 0 && !out.endsWith("\n\n")) {
       out += out.endsWith("\n") ? "\n" : "\n\n";
     }
-    out += serializeFragmentToProseText(el, inPre || tag === "pre");
+    out += serializeFragmentToProseText(el, ignore, inPre || tag === "pre");
     if (isBlock && out.length > 0 && !out.endsWith("\n\n")) {
       out += out.endsWith("\n") ? "\n" : "\n\n";
     }
@@ -403,15 +525,20 @@ function serializeFragmentToProseText(root: Node, inPre = false): string {
   return out;
 }
 
-export function extractCleanTextFromRange(range: Range): string {
-  const frag = range.cloneContents();
-  // cloneContents omits the wrapper when both endpoints are inside the same spoiler.
+export function extractCleanTextFromRange(range: Range, proseEl?: HTMLElement): string {
+  // cloneContents omits shared wrappers. Two distinct markers can enclose valid prose.
   const hidden = '.ps-block-heimu:not([data-revealed="true"])';
   const ancestor = range.commonAncestorContainer;
   const element =
     ancestor?.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor?.parentElement;
+  const frag = range.cloneContents();
   if (element?.closest(hidden) || frag.querySelector?.(hidden)) return "";
-  const raw = serializeFragmentToProseText(frag, false);
+  const readingChapter = isReadingChapter(proseEl);
+  if (readingChapter && element && insideNonProse(element, proseEl)) return "";
+  const raw = serializeFragmentToProseText(
+    frag,
+    readingChapter ? isNonProse : ignoredByLegacyExcerpt,
+  );
   return raw
     .replace(/[ \t]*\n[ \t]*/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
@@ -456,12 +583,10 @@ export function clipRangeToContainer(rawRange: Range, container: HTMLElement): R
 function extractAnchorFromParagraphRange(
   hostEl: HTMLElement,
   paragraphIndex: number,
-  clippedRange: Range,
+  subRange: Range,
+  ignore: (el: Element) => boolean,
 ): CapturedSelectionAnchor | null {
-  const subRange = clipRangeToContainer(clippedRange, hostEl);
-  if (!subRange) return null;
-
-  const { text, segments } = collectNormalizedSegments(hostEl);
+  const { text, segments } = collectNormalizedSegments(hostEl, ignore);
   if (segments.length === 0) return null;
 
   let rawStart = -1;
@@ -492,6 +617,15 @@ function extractAnchorFromParagraphRange(
     rawEnd = seg.start + localEnd;
   }
 
+  return anchorFromRawOffsets(text, paragraphIndex, rawStart, rawEnd);
+}
+
+function anchorFromRawOffsets(
+  text: string,
+  paragraphIndex: number,
+  rawStart: number,
+  rawEnd: number,
+): CapturedSelectionAnchor | null {
   if (rawStart < 0 || rawEnd <= rawStart) return null;
 
   const { collapsed, rawStartByCollapsed } = buildCollapsedMapping(text);
@@ -548,19 +682,20 @@ export function extractProseSelection(proseEl: HTMLElement): CapturedProseSelect
   const clipped = clipRangeToContainer(rawRange, proseEl);
   if (!clipped) return null;
 
-  // Reject selections wholly contained inside interactive or ignored UI controls.
+  const readingChapter = isReadingChapter(proseEl);
   if (
-    isSelectionInsideIgnoredContainer(clipped.startContainer, proseEl) &&
-    isSelectionInsideIgnoredContainer(clipped.endContainer, proseEl)
-  ) {
+    !readingChapter &&
+    insideNonProse(clipped.startContainer, proseEl, ignoredByLegacySelection) &&
+    insideNonProse(clipped.endContainer, proseEl, ignoredByLegacySelection)
+  )
     return null;
-  }
 
-  const quoteText = extractCleanTextFromRange(clipped);
+  const quoteText = extractCleanTextFromRange(clipped, proseEl);
   const charCount = Array.from(quoteText).length;
   if (charCount < 2 || charCount > PROSE_SELECTION_MAX_CHARS) return null;
 
-  const paragraphs = collectProseParagraphs(proseEl);
+  const { paragraphs } = indexParagraphs(proseEl, readingChapter);
+  const ignore = readingChapter ? isNonProse : ignoredByLegacyAnchor;
   let bubbleAnchor: CapturedSelectionAnchor | null = null;
   const excerptAnchors: CapturedSelectionAnchor[] = [];
   let spannedCanonicalCount = 0;
@@ -570,8 +705,10 @@ export function extractProseSelection(proseEl: HTMLElement): CapturedProseSelect
     if (!p) continue;
     const pClip = clipRangeToContainer(clipped, p);
     if (!pClip) continue;
+    const anchor = extractAnchorFromParagraphRange(p, i, pClip, ignore);
+    // A selection can start in a trailing marker without touching any prose here.
+    if (readingChapter && !anchor && !extractCleanTextFromRange(pClip, proseEl)) continue;
     spannedCanonicalCount += 1;
-    const anchor = extractAnchorFromParagraphRange(p, i, clipped);
     if (anchor) {
       bubbleAnchor ??= anchor;
       excerptAnchors.push(anchor);

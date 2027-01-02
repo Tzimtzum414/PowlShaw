@@ -3,6 +3,8 @@ use super::*;
 
 const MAX_RANGE: u32 = 128;
 const MAX_REFS: usize = 128;
+// Bound repeated term storage separately from the number of source anchors.
+const MAX_TERM_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct IndexEntry {
@@ -16,7 +18,7 @@ pub(super) struct IndexEntry {
 fn separator(c: char) -> bool {
     matches!(
         c,
-        ',' | '，' | '、' | ';' | '；' | '·' | '.' | '…' | ':' | '：'
+        ',' | '，' | '、' | ';' | '；' | '·' | '.' | '．' | '…' | ':' | '：'
     ) || c.is_whitespace()
 }
 
@@ -37,8 +39,26 @@ fn decimal(s: &str) -> Option<u32> {
     })
 }
 
+fn unwrapped(label: &str) -> &str {
+    let label = label.trim();
+    if let Some(inner) = label
+        .strip_prefix('第')
+        .and_then(|s| s.strip_suffix(['页', '頁']))
+    {
+        return inner.trim();
+    }
+    for prefix in ["page ", "pages ", "pp.", "p."] {
+        if let Some(head) = label.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return label[prefix.len()..].trim();
+        }
+    }
+    label
+}
+
 pub(super) fn labels(raw: &str) -> Vec<String> {
-    let raw = raw.trim();
+    let raw = unwrapped(raw);
     if let Some((first, last)) = raw.split_once(dash) {
         if let (Some(a), Some(b)) = (decimal(first.trim()), decimal(last.trim()))
             && b >= a
@@ -52,22 +72,12 @@ pub(super) fn labels(raw: &str) -> Vec<String> {
 }
 
 pub(super) fn is_page_reference(s: &str) -> bool {
-    let s = s.trim();
-    page_suffix(s) == Some(0) || labels(s).len() > 1
+    let s = unwrapped(s);
+    page_suffix(s) == Some(0) || s.contains(dash) && !labels(s).is_empty()
 }
 
 pub(super) fn normalize(label: &str) -> String {
-    let label = label.trim();
-    let label = label
-        .strip_prefix("Page ")
-        .or_else(|| label.strip_prefix("page "))
-        .or_else(|| {
-            label
-                .strip_prefix('第')
-                .and_then(|s| s.strip_suffix(['页', '頁']))
-        })
-        .unwrap_or(label)
-        .trim();
+    let label = unwrapped(label);
     decimal(label).map_or_else(|| label.to_ascii_lowercase(), |n| n.to_string())
 }
 
@@ -82,37 +92,54 @@ fn page_suffix(s: &str) -> Option<usize> {
     let start = s
         .trim_end_matches(|c: char| "ivxlcdmIVXLCDM".contains(c))
         .len();
-    (start < s.len() && s.len() - start <= 12).then_some(start)
+    static ROMAN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^m{0,3}(cm|cd|d?c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$").unwrap()
+    });
+    (start < s.len() && s.len() - start <= 15 && ROMAN.is_match(&s[start..])).then_some(start)
 }
 
-// Parse backwards so digits embedded in a term do not shift the page offsets.
-fn parse_line(paragraph: usize, text: &str) -> Vec<IndexEntry> {
-    let mut rest = text.trim_end();
-    // A cross-reference without a page still owns its actual source span.
-    static SEE_ALSO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(.{1,120}?)[\s,，;；:：.。]+((?:see\s+also\s+|另[见見]|[参參][见見])\s*[:：]?\s*\S.{0,119})$").unwrap()
+fn chapter_heading(term: &str) -> bool {
+    static HEADING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:第[〇零一二三四五六七八九十百千两兩0-9０-９]+[卷篇章节節部]|(?:chapter|part|section|volume|page|pages)(?:\s|$))").unwrap()
     });
-    if let Some(parts) = SEE_ALSO.captures(rest) {
-        let span = parts.get(2).unwrap();
-        return vec![IndexEntry {
-            paragraph,
-            term: parts[1].trim().to_owned(),
-            label: span.as_str().to_owned(),
-            start: rest[..span.start()].encode_utf16().count(),
-            end: rest.encode_utf16().count(),
-        }];
-    }
+    HEADING.is_match(term)
+}
+
+// Work on slices of the original paragraph. In particular, a trailing "see
+// also" is a separate source anchor, not part of the preceding term or page.
+fn parse_line(paragraph: usize, text: &str) -> Vec<IndexEntry> {
+    static SEE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[\s,，;；:：.。])((?:see(?:\s+also)?\s+|另[见見]|[参參][见見])\s*[:：]?\s*\S)").unwrap()
+    });
+    let text = text.trim_end();
+    let mut rest = text;
     let mut spans = Vec::new();
+    if let Some(parts) = SEE.captures(text) {
+        let start = parts.get(1).unwrap().start();
+        spans.push(start..text.len());
+        rest = text[..start]
+            .trim_end_matches(separator)
+            .trim_end_matches('。');
+    }
+    rest = rest.trim_end_matches(separator);
     while let Some(mut start) = page_suffix(rest) {
         let prefix = rest[..start].trim_end();
         if let Some(before) = prefix.strip_suffix(dash) {
             let left = before.trim_end();
-            if let Some(i) = page_suffix(left) {
+            if let Some(i) = page_suffix(left)
+                && (i == 0 || left[..i].ends_with(separator))
+            {
+                if labels(&rest[i..]).is_empty() {
+                    return Vec::new();
+                }
                 start = i;
             }
         }
-        let term = rest[..start].trim_end_matches(separator);
-        if term.is_empty() || term.len() == start {
+        let before = &rest[..start];
+        let term = before.trim_end_matches(separator);
+        if (!before.is_empty() && term.len() == start)
+            || (before.ends_with(['.', '．']) && term.ends_with(|c: char| c.is_ascii_digit()))
+        {
             break;
         }
         if spans.len() == MAX_REFS {
@@ -121,8 +148,14 @@ fn parse_line(paragraph: usize, text: &str) -> Vec<IndexEntry> {
         spans.push(start..rest.len());
         rest = term;
     }
+    // An empty term is only usable after an explicit continuation on the
+    // previous line. Chapter classification checks that before emitting it.
     let term = rest.trim();
-    if term.is_empty() || term.chars().count() > 120 || term.contains(['。', '！', '？', '!', '?'])
+    if spans.is_empty()
+        || term.len() > MAX_TERM_BYTES
+        || chapter_heading(term)
+        || term.contains(['。', '！', '？', '!', '?'])
+        || !term.is_empty() && !term.chars().any(char::is_alphabetic)
     {
         return Vec::new();
     }
@@ -158,79 +191,142 @@ pub(super) fn parse_index_chapter(
     explicit: bool,
     backmatter: bool,
 ) -> Option<IndexChapterPlan> {
-    if markers::notes_title(title) || lines.first().is_some_and(|s| markers::notes_title(s)) {
+    let opening = lines
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    // Bibliography dates, note numbers and TOC destinations are not printed
+    // locators. Leave their actual hyperlinks to the semantic resolver.
+    if [title, opening].into_iter().any(|s| {
+        is_toc_heading(s)
+            || markers::notes_title(s)
+            || matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "参考文献"
+                    | "參考文獻"
+                    | "参考书目"
+                    | "參考書目"
+                    | "bibliography"
+                    | "references"
+                    | "works cited"
+            )
+    }) {
         return None;
     }
     let index_title = |s: &str| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "index"
-                | "general index"
-                | "subject index"
-                | "name index"
-                | "author index"
-                | "索引"
-                | "总索引"
-                | "總索引"
-                | "人名索引"
-                | "主题索引"
-                | "主題索引"
-                | "事項索引"
-                | "术语索引"
-                | "術語索引"
-        )
+        is_index_document_heading(s) || matches!(s.trim(), "事项索引" | "词条索引" | "詞條索引")
     };
-    let titled = index_title(title) || lines.first().is_some_and(|s| index_title(s));
-    if !explicit && !titled && !backmatter {
+    let named = explicit || index_title(title) || index_title(opening);
+    if !named && !backmatter {
         return None;
     }
     let mut rows = 0;
     let mut matched = 0;
+    let mut strong = 0;
     let mut run = 0;
     let mut longest = 0;
     let mut entries = Vec::new();
+    let mut prefix = String::new();
+    let mut continuation = None;
     for (i, line) in lines.iter().enumerate() {
+        if entries.len() == MAX_REFERENCES {
+            break;
+        }
         let s = line.trim();
-        if s.is_empty() || index_title(s) || s.chars().count() == 1 {
+        if s.is_empty() || index_title(s) {
+            prefix.clear();
+            continuation = None;
+            continue;
+        }
+        let wraps = named && (s.ends_with([',', '，', '、', ';', '；']) || s.ends_with(dash));
+        // One anchor cannot span two paragraphs. Keep both printed endpoints
+        // at their own offsets when the publisher breaks a range at the dash.
+        let row = if named
+            && s.ends_with(dash)
+            && lines.get(i + 1).is_some_and(|next| {
+                next.trim_start()
+                    .starts_with(|c: char| matches!(c, '0'..='9' | '０'..='９'))
+            }) {
+            line.trim_end().trim_end_matches(dash)
+        } else {
+            line
+        };
+        let mut refs = parse_line(i, row);
+        if refs.is_empty() && wraps && prefix.len() + s.len() <= MAX_TERM_BYTES {
+            prefix.push_str(s);
+            continuation = None;
+            continue;
+        }
+        if refs.is_empty() && s.chars().count() == 1 && prefix.is_empty() {
+            continuation = None;
             continue;
         }
         rows += 1;
-        let refs = parse_line(i, line);
-        if refs.is_empty() {
+        let previous = continuation.take();
+        let Some(first) = refs.first() else {
+            prefix.clear();
+            run = 0;
+            continue;
+        };
+        prefix.push_str(&first.term);
+        let mut term = if prefix.is_empty() {
+            let Some(term) = previous else {
+                run = 0;
+                continue;
+            };
+            term
+        } else {
+            std::mem::take(&mut prefix)
+        };
+        if term.len() > MAX_TERM_BYTES || chapter_heading(&term) {
             run = 0;
             continue;
         }
+        // The reader nests rows by their printed em-dash depth. Preserve
+        // repeated siblings and normalize other unambiguous subentry marks.
+        if let Some(child) = term.strip_prefix('–').or_else(|| term.strip_prefix("- ")) {
+            term = format!("—{child}");
+        }
+        if refs.len() > 1 || labels(&first.label).len() > 1 {
+            strong += 1;
+        }
+        for entry in &mut refs {
+            entry.term.clone_from(&term);
+        }
+        continuation = wraps.then_some(term);
         matched += 1;
         run += 1;
         longest = longest.max(run);
         entries.extend(refs.into_iter().take(MAX_REFERENCES - entries.len()));
     }
-    // Untitled back matter needs stronger evidence than a named index.
-    let evidence = if explicit || titled {
+    // A backmatter flag can cover prose and numeric tables. Require repeated
+    // locator lists or ranges, rather than accepting a single numeric outlier.
+    let evidence = if named {
         longest >= 2 || rows == 1 && matched == 1
     } else {
-        longest >= 5 && entries.len() > matched
+        longest >= 5 && strong >= 2
     };
     (evidence && matched * 3 >= rows * 2).then_some(IndexChapterPlan { entries })
 }
 
 /// A printed page may restart in a later volume. Keep each distinct locator.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Page {
+pub(super) struct Page<'a> {
     pub doc: String,
     pub fragment: String,
     pub label: String,
     pub position: Position,
-    pub excerpt: String,
+    pub text: &'a str,
 }
 
 #[derive(Default)]
-pub(super) struct PrintedPages {
-    by_label: HashMap<String, Vec<Page>>,
+pub(super) struct PrintedPages<'a> {
+    by_label: HashMap<String, Vec<Page<'a>>>,
 }
 
-impl PrintedPages {
-    pub fn record(&mut self, mut page: Page) {
+impl<'a> PrintedPages<'a> {
+    pub fn record(&mut self, page: Page<'a>) {
         let key = normalize(&page.label);
         if key.is_empty() || key.len() > 64 {
             return;
@@ -240,11 +336,10 @@ impl PrintedPages {
         {
             return;
         }
-        page.excerpt = page.excerpt.chars().take(320).collect();
         bucket.push(page);
     }
 
-    pub fn lookup(&self, label: &str) -> Vec<&Page> {
+    pub fn lookup(&self, label: &str) -> Vec<&Page<'a>> {
         labels(label)
             .into_iter()
             .filter_map(|key| self.by_label.get(&key))
@@ -264,20 +359,30 @@ pub(super) fn publisher_label(id: &str) -> Option<String> {
     Some(rest.into())
 }
 
-pub(super) fn excerpt(line: &str, start_utf16: usize) -> String {
+// Page maps borrow the source. Only materialize a definition when referenced.
+fn page_text(line: &str, start_utf16: usize) -> &str {
     if line.contains(HEIMU) {
-        return HEIMU.into();
+        return HEIMU;
     }
     let mut offset = 0;
-    line.chars()
-        .skip_while(|c| {
-            offset += c.len_utf16();
-            offset <= start_utf16
-        })
-        .take(320)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    for (byte, ch) in line.char_indices() {
+        if offset == start_utf16 {
+            return line[byte..].trim();
+        }
+        offset += ch.len_utf16();
+        if offset > start_utf16 {
+            break;
+        }
+    }
+    ""
+}
+
+pub(super) fn excerpt(line: &str, start_utf16: usize) -> String {
+    // One extra character lets Definition::new report its own safety limit.
+    page_text(line, start_utf16)
+        .chars()
+        .take(MAX_BODY + 1)
+        .collect()
 }
 
 pub(super) fn visible_text(node: Node) -> String {
@@ -313,7 +418,7 @@ pub(super) fn printed_label(node: Node) -> Option<String> {
     // or an empty anchor for that ambiguous shorthand.
     if !page_break(node)
         && id.starts_with(['p', 'P'])
-        && id[1..].starts_with(|c: char| c.is_ascii_digit())
+        && decimal(id[1..].trim_start_matches(['-', '_', '.', ':'])).is_some()
         && node.children().next().is_some()
     {
         return None;
@@ -362,13 +467,13 @@ pub(super) fn collect_list<'z>(
     }
 }
 
-pub(super) fn map_pages(
-    pages: &mut PrintedPages,
+pub(super) fn map_pages<'a>(
+    pages: &mut PrintedPages<'a>,
     list: Option<&HashMap<String, Vec<String>>>,
     path: &str,
     body: Node,
     chapter: usize,
-    lines: &[String],
+    lines: &'a [String],
     positions: &BTreeMap<usize, (usize, usize)>,
 ) {
     for node in body.descendants().filter(|n| n.is_element()) {
@@ -392,14 +497,14 @@ pub(super) fn map_pages(
         let Some(line) = lines.get(pos.1) else {
             continue;
         };
-        let context = excerpt(line, pos.2);
+        let text = page_text(line, pos.2);
         for label in listed.into_iter().flatten().chain(printed.iter()) {
             pages.record(Page {
                 doc: path.to_owned(),
                 fragment: fragment.to_owned(),
                 label: label.to_owned(),
                 position: pos,
-                excerpt: context.clone(),
+                text,
             });
         }
     }
@@ -410,11 +515,7 @@ fn mapped(source: &Resolved, page: &Page) -> Resolved {
     result.doc.clone_from(&page.doc);
     result.fragment.clone_from(&page.fragment);
     result.target = Some(page.position);
-    let mut def = Definition::new(
-        &page.excerpt,
-        format!("{}:index", page.doc),
-        page.label.clone(),
-    );
+    let mut def = Definition::new(page.text, format!("{}:index", page.doc), page.label.clone());
     let preview = &mut Rc::make_mut(&mut def).preview;
     preview.printed = Some(page.label.clone());
     preview.text_anchor = true;
@@ -428,10 +529,7 @@ fn complete(
     linked: &[&Resolved],
     pages: &PrintedPages,
 ) -> Resolved {
-    let see_also = term.is_some()
-        && ["另见", "另見", "参见", "參見", "see "]
-            .iter()
-            .any(|prefix| source.label.to_ascii_lowercase().starts_with(*prefix));
+    let see_also = term.is_some() && !is_page_reference(&source.label);
     let mapped_pages = if see_also {
         Vec::new()
     } else {
@@ -449,15 +547,7 @@ fn complete(
     } else {
         source.target = None;
         source.fragment.clear();
-        source.definition = Some(Definition::new(
-            if see_also {
-                &source.label
-            } else {
-                "未找到可靠的印刷页码对应位置，无法预览。"
-            },
-            "index".into(),
-            source.label.clone(),
-        ));
+        source.definition = Some(Definition::new("", "index".into(), source.label.clone()));
         source.clone()
     };
     result.kind = source.kind;
@@ -469,8 +559,8 @@ fn complete(
         def.preview.original = Some(original);
         def.preview.term = term;
         def.preview.printed = (!see_also).then(|| source.label.clone());
-        if linked.is_empty() {
-            def.preview.unavailable = mapped_pages.is_empty();
+        if linked.is_empty() && mapped_pages.is_empty() {
+            def.preview.unavailable = true;
         }
     }
     for other in linked.iter().skip(1) {
@@ -507,10 +597,13 @@ fn complete(
         }
     }
     if ambiguous {
-        let first = result.candidate();
+        let first = result
+            .preview()
+            .filter(|p| p.candidates.is_empty())
+            .map(|_| result.candidate());
         if let Some(def) = result.definition.as_mut() {
             let def = Rc::make_mut(def);
-            if def.preview.candidates.is_empty() {
+            if let Some(first) = first {
                 def.preview.candidates.push(first);
             }
             def.body.clear();
@@ -537,7 +630,7 @@ pub(super) fn expand(
     let paths: HashMap<_, _> = chapters.iter().map(|(&path, &(c, _))| (c, path)).collect();
     let mut rows = HashMap::<_, Vec<usize>>::new();
     for (i, link) in resolved.iter().enumerate() {
-        if plans.contains_key(&link.chapter) && !link.point && link.kind == "index" {
+        if plans.contains_key(&link.chapter) && !link.point {
             rows.entry((link.chapter, link.paragraph))
                 .or_default()
                 .push(i);
@@ -549,17 +642,25 @@ pub(super) fn expand(
         let Some(&path) = paths.get(&chapter) else {
             continue;
         };
-        for entry in plan.entries {
+        'entries: for entry in plan.entries {
             let mut links = Vec::new();
             for &i in rows.get(&(chapter, entry.paragraph)).into_iter().flatten() {
                 let link = &resolved[i];
                 if link.start < entry.end
                     && link.start + link.label.encode_utf16().count() > entry.start
                 {
-                    links.push(link);
-                    consumed.insert(i);
+                    // A real chapter button, TOC or note keeps its source span.
+                    // A single broad href cannot prove every number in a list.
+                    if link.kind != "index" {
+                        continue 'entries;
+                    }
+                    if !consumed.contains(&i) {
+                        links.push(i);
+                    }
                 }
             }
+            consumed.extend(links.iter().copied());
+            let links: Vec<_> = links.into_iter().map(|i| &resolved[i]).collect();
             let source = Resolved {
                 chapter,
                 paragraph: entry.paragraph,
@@ -581,6 +682,13 @@ pub(super) fn expand(
         let keep = !consumed.contains(&i);
         i += 1;
         if keep
+            && link.kind == "index"
+            && !is_page_reference(&link.label)
+            && let Some(def) = &mut link.definition
+        {
+            // An index term can be a real href without being a printed page.
+            Rc::make_mut(def).preview.printed = None;
+        } else if keep
             && link.preview().is_some_and(|p| p.printed.is_some())
             && labels(&link.label).len() > 1
         {
@@ -612,7 +720,9 @@ pub(super) fn insert_entry(
             l.target_chapter_key,l.target_chapter,l.target_paragraph,l.target_offset_utf16,
             l.target_occurrence,l.source_range_start,l.source_range_end,?5,
             CASE WHEN d.has_heimu THEN NULL
-                 WHEN l.printed_page_label IS NULL THEN l.label
+                 WHEN l.printed_page_label IS NULL THEN
+                   CASE WHEN lower(l.label) LIKE 'see %' AND lower(l.label) NOT LIKE 'see also %'
+                        THEN 'see also ' || substr(l.label,5) ELSE l.label END
                  WHEN l.preview_kind != 'unavailable' THEN substr(d.body_text,1,320) END
          FROM epub_links l JOIN epub_definitions d USING(book_id,generation,definition_id)
          WHERE l.book_id=?1 AND l.generation=?2 AND l.link_id=?3",
@@ -635,13 +745,13 @@ mod tests {
                 fragment: format!("page_{label}"),
                 label: label.into(),
                 position: (chapter, 2, 3),
-                excerpt: excerpt("🧪 真实正文", 3),
+                text: page_text("🧪 真实正文", 3),
             });
         }
         let entries = parse_line(0, "炼金术 102–105，217");
         let targets = pages.lookup(&entries[0].label);
         assert_eq!(targets.len(), 3);
-        assert_eq!(targets[0].excerpt, "真实正文");
+        assert_eq!(targets[0].text, "真实正文");
         assert_eq!(targets[2].position, (3, 2, 3));
         assert!(pages.lookup(&entries[1].label).is_empty());
         assert_eq!(publisher_label("page-0102").as_deref(), Some("0102"));
@@ -699,5 +809,176 @@ mod tests {
         assert!(parse_index_chapter(&rows, "Chapter", false, false).is_none());
         let plan = parse_index_chapter(&rows, "索引", false, true).unwrap();
         assert_eq!(plan.entries.len(), 4);
+    }
+
+    #[test]
+    fn repeated_locators_and_see_also_keep_their_own_source_spans() {
+        let lines = [
+            "索引",
+            "𠮷，甲 12，12；另见：乙",
+            "—子项 １２；参见 丙",
+            "——次级 12，13",
+            "—别名, see also Delta",
+        ]
+        .map(String::from);
+        let plan = parse_index_chapter(&lines, "索引", false, true).unwrap();
+        assert_eq!(
+            plan.entries
+                .iter()
+                .map(|e| (e.term.as_str(), e.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("𠮷，甲", "12"),
+                ("𠮷，甲", "12"),
+                ("𠮷，甲", "另见：乙"),
+                ("—子项", "１２"),
+                ("—子项", "参见 丙"),
+                ("——次级", "12"),
+                ("——次级", "13"),
+                ("—别名", "see also Delta")
+            ]
+        );
+        for entry in &plan.entries {
+            let units: Vec<_> = lines[entry.paragraph].encode_utf16().collect();
+            assert_eq!(
+                String::from_utf16(&units[entry.start..entry.end]).unwrap(),
+                entry.label
+            );
+        }
+        assert_ne!(plan.entries[0].start, plan.entries[1].start);
+    }
+
+    #[test]
+    fn wrapped_terms_and_page_lists_keep_physical_paragraph_offsets() {
+        let long = format!("𠮷，甲–乙{}，", "长词".repeat(180));
+        let lines = [
+            long.clone(),
+            "续文—".into(),
+            "末段, 12，".into(),
+            "  13–15, 21".into(),
+        ];
+        let plan = parse_index_chapter(&lines, "Index", false, false).unwrap();
+        assert_eq!(plan.entries.len(), 3);
+        for e in &plan.entries {
+            assert_eq!(e.term, format!("{long}续文—末段"));
+        }
+        assert_eq!(plan.entries[0].paragraph, 2);
+        assert_eq!(plan.entries[1].paragraph, 3);
+        assert_eq!(plan.entries[1].start, 2);
+        assert_eq!(plan.entries[1].label, "13–15");
+
+        let split = ["词条 12–", "  15，16"].map(String::from);
+        let plan = parse_index_chapter(&split, "索引", false, false).unwrap();
+        assert_eq!(plan.entries.len(), 3);
+        assert_eq!(plan.entries[0].label, "12");
+        assert_eq!(plan.entries[1].label, "15");
+        assert_eq!(plan.entries[1].term, "词条");
+        assert_eq!((plan.entries[1].paragraph, plan.entries[1].start), (1, 2));
+    }
+
+    #[test]
+    fn explicit_navigation_and_paragraph_ids_do_not_become_index_targets() {
+        let xml = roxmltree::Document::parse(
+            "<body><p id='p12'>甲</p><p id='p-１２'>乙</p><a id='p12'/><p role='doc-pagebreak' title='12'/></body>"
+        ).unwrap();
+        let labels: Vec<_> = xml.root_element().children().map(printed_label).collect();
+        assert_eq!(labels, [None, None, Some("12".into()), Some("12".into())]);
+        let lines = ["词条 12，13".to_owned()];
+        for kind in ["toc", "chapter_nav", "nav"] {
+            let plan = parse_index_chapter(&lines, "索引", true, true).unwrap();
+            let mut links = vec![Resolved {
+                chapter: 0,
+                paragraph: 0,
+                start: 3,
+                label: "12".into(),
+                image: None,
+                point: false,
+                kind,
+                doc: "ch".into(),
+                fragment: String::new(),
+                target: Some((1, 0, 0)),
+                definition: None,
+            }];
+            expand(
+                BTreeMap::from([(0, plan)]),
+                &HashMap::from([("idx", (0, lines.as_slice()))]),
+                &PrintedPages::default(),
+                &mut links,
+            );
+            assert_eq!(links.len(), 2);
+            assert_eq!(links[0].channel(), "navigation");
+            assert_eq!(links[0].target, Some((1, 0, 0)));
+            assert_eq!(links[1].label, "13");
+            assert_eq!(links[1].channel(), "annotation");
+            assert_eq!(links[1].target, None);
+        }
+    }
+
+    #[test]
+    fn numeric_prose_catalogues_and_bibliography_years_are_not_printed_pages() {
+        let numbers = ["总计 12，13", "人数 45", "温度 35", "时间 23", "合计 60"].map(String::from);
+        assert!(parse_index_chapter(&numbers, "正文", false, true).is_none());
+        let contents = ["第一章 1", "第二章 12", "第三章 25"].map(String::from);
+        assert!(parse_index_chapter(&contents, "目录", true, true).is_none());
+        assert!(parse_index_chapter(&contents, "Index", false, true).is_none());
+        let works = ["Doe, A., 2001", "Li, B., 2002", "Wu, C., 2003"].map(String::from);
+        assert!(parse_index_chapter(&works, "参考文献", false, true).is_none());
+        for text in [
+            "正文 123",
+            "2024年",
+            "第12章",
+            "1.25",
+            "civil",
+            "IIX",
+            "12–9",
+        ] {
+            assert!(!is_page_reference(text), "{text}");
+        }
+        assert!(is_page_reference("第１２頁"));
+        assert!(is_page_reference("pp. 12–14"));
+    }
+
+    #[test]
+    fn full_definition_and_all_restarted_pages_reach_the_preview() {
+        let first = format!("𠮷{}卷一末尾", "甲".repeat(450));
+        let second = format!("{}卷二末尾", "乙".repeat(420));
+        let lines = ["词条 12，13".to_owned()];
+        let plan = parse_index_chapter(&lines, "索引", false, true).unwrap();
+        let mut pages = PrintedPages::default();
+        for (label, paragraph) in [("12", 0), ("１２", 1), ("13", 0)] {
+            let body = if paragraph == 0 { &first } else { &second };
+            pages.record(Page {
+                doc: "body".into(),
+                fragment: format!("page-{paragraph}"),
+                label: label.into(),
+                position: (1, paragraph, 0),
+                text: body,
+            });
+        }
+        let mut results = Vec::new();
+        let body = [first.clone(), second.clone()];
+        expand(
+            BTreeMap::from([(0, plan)]),
+            &HashMap::from([
+                ("idx", (0, lines.as_slice())),
+                ("body", (1, body.as_slice())),
+            ]),
+            &pages,
+            &mut results,
+        );
+        assert_eq!(results[0].target, None);
+        let candidates = &results[0].preview().unwrap().candidates;
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["body"], first);
+        assert_eq!(candidates[1]["body"], second);
+        assert_eq!(
+            candidates[0]["excerpt"].as_str().unwrap().chars().count(),
+            320
+        );
+        let def = results[1].definition.as_ref().unwrap();
+        assert_eq!(def.body, first);
+        assert!(!def.truncated);
+        assert_eq!(results[1].candidate()["body"], first);
+        assert_eq!(excerpt(&format!("{first}{HEIMU}隐"), 2), HEIMU);
     }
 }

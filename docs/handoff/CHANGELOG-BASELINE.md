@@ -4,8 +4,17 @@ Status: approved (2026-12-23)
 
 > 本文档由仓库根 `AGENTS.md` 原样迁出，用于降低每轮代理调用的常驻上下文开销。
 > 现行工程红线与目录索引见仓库根 [AGENTS.md](../../AGENTS.md)。
+> 本归档止于 2026-12-23。以下为 2027-01-01 的 v3.10.0 [候选版本](v3.10.0-release-notes.md)进度，不计入历史上线记录。
+>
+> **【离线已完成并验证】** Web EPUB 印刷索引已支持结构化提取与章节快照投影。客户端五处版本号均为 `3.10.0`，Android `versionCode = 31000`。
+>
+> - **Pool 1** 的 Contracts、Foliate、Web TypeScript 检查均为 0 错误，对比度 9,008 项、0 违规。六套主 Vitest 通过 112/112，印刷索引专项通过 42/42，含 EPUB 与契约的扩展回归通过 98/98。相关改动通过 ESLint 和 Prettier 检查。
+> - **Pool 2** 的 Rust `ps_importer` 通过 239/239、`ps_reader_host` 通过 10/10、`ps_db` 通过 62/62，Tauri 定向测试通过 127/127。Client Vitest 通过 85/85，Client TypeScript 检查为 0 错误。
+>
+> **【待联网、真机与浏览器实点验收】** 待推送 GitHub，部署 Web 共读并在桌面和触屏浏览器实点验收，完成 Android、iOS、Windows、macOS、Linux 五端真机验收与分发，再按实际发布范围同步并回读公告。详见[离线核验记录](../../HANDOFF.md)和[五端与 Web 发布矩阵](v3.10.0-platforms.md)。
 
 ---
+
 ## 2026-12-23 `v0.2.12` 后续 UI 精修与 `D92–D96` 全站规格基线统一（`550b061` + `mobile-reader-v2` V2.1）
 
 - **现网后续 UI 精修（`8572af4`、`550b061`）**：`BackToTopButton` 自动避让底部奥付栏并移除 `SearchModal` 重复焦点环；精修扉页 `GateFrameButton` 排印字重/间距并精确居中对齐菱标 `❖`；生产站点 `https://powlshaw.com` 运行于 Cloudflare `Full (strict)` → Vercel `sin1`（Node 24）+ Turso 53 表（迁移 `0014`）+ `sw.js v5` + `verify-tokens-contrast.mjs` **1,118 项** 0 违规。
@@ -87,6 +96,7 @@ Status: approved (2026-12-23)
 - **时光机 `/past` 与跨端客户端 `apps/mobile`（当时为 `v0.2.4`，当前构建版本 `v0.2.5`）**：新增 `(legacy-past)` 只读复古 WordPress 档案路由组（`/past/**`）；新增 `apps/mobile` Capacitor 8.7.1 Android/iOS 容器（默认直连 `https://powlshaw.com`、自动迁移旧 `vercel.app` 缓存配置）、`/offline` 双轨离线书架、公开静态资源 `/sw.js` (`v2`) 与 `/api/app/version` 实时更新检测。
 
 ## 2026-12-16 现网基线对齐与优先修订（`D87–D91`）
+
 以当前线上网站（`powlshaw.com`）呈现的界面与功能为后续所有修复、优化与新增功能的基础。本节与 `D76–D86` 覆盖后文所有历史冲突条款：
 
 - **工作流退役与主线单一演进**：P1–P7 双 worktree（`powlshaw-core` / `powlshaw-ui`）初建阶段已完结退役。后续全栈修复与功能演进**统一在主仓 `main` 分支单线协作并执行 `pnpm verify` + `pnpm build` 双门禁**，不再强制物理目录双树隔离。
@@ -102,6 +112,7 @@ Status: approved (2026-12-23)
 - **D91（多轮常规活动合并归档、轮次×组别×晋级标示与当期转轮校准）**：常规活动（`special_event`）支持后台新建/追加轮次，亦支持通过 `parent_event_id` 将已有独立活动（如两轮 `PawlkMon Go`）归并至同一系列主活动下；当期各自独立切换，全系列轮次结束后自动合并为单一往期活动页与统一评议卷；合并页按「轮次 → 组别/赛道」两级标题呈现，并以克制 `<Stamp>` 印章标明晋级状态/自定义结果签（盲审未揭面期隐藏）；当期 `CycleWheel` 紧凑顶对齐，消除少项顶部空槽下沉与多字名垂直偏低失真。
 
 ## 2026-12-13 生效的优先修订（`D76–D86`）
+
 以下内容和总纲 D76–D85 覆盖本文件后文及各模块冲突的 V6.0 条文，旧版断言仅保留仍适用的不变量。新功能允许同一任务在各自物理树分别完成服务端与 UI 的对应文件。路由组内既有 actions.ts 与 _data.ts 的适配归 UI 树，授权和业务逻辑归 Core。主线只冻结规格、契约与协同计划。
 
 - **D76** 活动与共读。活动五态任意切换，收稿独立于阶段和截止，删除只隐藏活动、评议、活动问答和出处，恢复保留原状态。保留作品自身可见性。共读下架可恢复，软删除另记。写作与评议截止只提醒编务及对应作者或评委、写评人。

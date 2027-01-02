@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReaderAnnotationRef, ReaderNavigationRef } from "@powlshaw/contracts";
+import { BookWindow } from "../apps/client/src/reader/book-window";
 import {
   annotationNote,
   InlineNoteBody,
@@ -18,34 +19,24 @@ import {
 
 const client = createRequire(new URL("../apps/client/package.json", import.meta.url));
 const { renderToStaticMarkup } = client("react-dom/server");
-const { createElement } = client("react");
+const { createRoot } = client("react-dom/client");
+const { act, createElement } = client("react");
 
-// Run the real input hook with synchronous layout effects in Vitest's Node host.
-const cleanups = vi.hoisted(() => [] as (() => void)[]);
-vi.mock("react", async (original) => ({
-  ...(await original<object>()),
-  useCallback: (callback: unknown) => callback,
-  useRef: (current: unknown) => ({ current }),
-  useEffect: () => {},
-  useLayoutEffect: (setup: () => (() => void) | void) => {
-    const cleanup = setup();
-    if (cleanup) cleanups.push(cleanup);
-  },
-}));
+const cleanups: (() => void)[] = [];
 
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
   vi.unstubAllGlobals();
 });
 
-function annotation(id: string, label: string, startUtf16 = 0): ReaderAnnotationRef {
+function annotation(id: string, label: string, startUtf16 = 0) {
   return {
     id,
     channel: "annotation",
     definitionId: id,
     kind: "endnote",
     anchor: { type: "text", label, startUtf16, endUtf16: startUtf16 + label.length },
-  };
+  } satisfies ReaderAnnotationRef;
 }
 
 function navigation(label: string, startUtf16 = 0): ReaderNavigationRef {
@@ -142,14 +133,31 @@ describe("inline references and copy filtering", () => {
     expect(a).not.toHaveProperty("alternatives");
   });
 
-  it("does not consume prose for stale, image, point or split-surrogate anchors", () => {
+  it("keeps a point after an astral character at its exact zero-width boundary", () => {
+    const point: ReaderAnnotationRef = {
+      ...annotation("point", "*"),
+      anchor: { type: "point", offsetUtf16: 2, label: "*" },
+    };
+    const text = "🌱文";
+    const { segments, fallback } = segmentInlineReferences(text, [point]);
+    expect(fallback).toEqual([]);
+    expect(segments.map((s) => s.text)).toEqual(["🌱", "", "文"]);
+    expect(segments[1]).toMatchObject({ start: 2, end: 2, annotations: [point], navigation: [] });
+    expect(segments.flatMap((s) => s.refs)).toEqual([point]);
+    expect(segments.map((s) => s.text).join("")).toBe(text);
+  });
+
+  it("keeps stale labels, unpositioned images and damaged UTF-16 anchors out of prose", () => {
     const base = annotation("n", "旧");
-    const refs = [
+    const refs: ReaderAnnotationRef[] = [
       base,
       annotation("broken", "\ud83c"),
       { ...base, anchor: { type: "image", occurrence: 1, label: "*" } },
-      { ...base, anchor: { type: "point", offsetUtf16: 2, label: "*" } },
-    ] as const;
+      ...[-1, 1, 2.5, 4].map((offsetUtf16): ReaderAnnotationRef => ({
+        ...annotation(String(offsetUtf16), "*"),
+        anchor: { type: "point", offsetUtf16, label: "*" },
+      })),
+    ];
     const result = segmentInlineReferences("🌱文", refs);
     expect(result.fallback).toEqual(refs);
     expect(result.segments.map((s) => s.text)).toEqual(["🌱文"]);
@@ -160,8 +168,30 @@ describe("inline references and copy filtering", () => {
     ).toBe("");
   });
 
-  it("keeps only literal run content, truncation and the exact destination offset", () => {
+  it.each(["[37]", "译注 8", "卷二插图"])("never uses image alt %s as a note heading", (label) => {
+    for (const type of ["image", "point"] as const) {
+      const ref: ReaderAnnotationRef = {
+        ...annotation("art", label),
+        anchor: { type, occurrence: 2, offsetUtf16: 0, label },
+      };
+      expect(annotationNote(ref).label).toBe("注");
+      expect(isNoteMarker(ref)).toBe(false);
+    }
+  });
+
+  it("ignores a definition and its destination when the reference points elsewhere", () => {
     const note = annotationNote(annotation("ref", "⑴"), {
+      id: "other",
+      body: "unrelated",
+      target: { type: "chapter", chapterIndex: 3, chapterKey: "c3" },
+    });
+    expect(note.body).toBe("");
+    expect(note.targetChapterIndex).toBeUndefined();
+  });
+
+  it("keeps only literal run content, truncation and the exact destination offset", () => {
+    const ref = { ...annotation("ref", "⑴"), definitionId: "definition" };
+    const note = annotationNote(ref, {
       id: "definition",
       body: "plain",
       truncated: true,
@@ -193,6 +223,53 @@ describe("inline references and copy filtering", () => {
       ),
     ).toEqual({ chapterIndex: 3, paragraphIndex: 7, startUtf16: 13, status: "attached" });
     expect(noteJumpLocation(3, 7).startUtf16).toBe(0);
+  });
+});
+
+describe("annotation body reads", () => {
+  const request = { definitionId: "d1", semanticGeneration: 7, candidateId: "choice" };
+
+  it("reads a candidate through the native port without disturbing the active chapter", async () => {
+    const body = { id: "d1", body: "完整注文", semanticGeneration: 7 };
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({ windowId: "active", chapters: [{ index: 0, key: "chapter" }] })
+      .mockResolvedValueOnce(body)
+      .mockResolvedValueOnce({ ...body, semanticGeneration: 6 });
+    vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: { invoke },
+      location: { hostname: "localhost" },
+    });
+    vi.resetModules();
+    cleanups.push(() => vi.resetModules());
+    const { getClientPort } = await import("../apps/client/src/ports/client-port");
+    const view = new BookWindow(getClientPort(), "book");
+    await view.open({ mode: "open", chapterIndex: 0 });
+    const chapters = view.chapters;
+    const { signal } = new AbortController();
+    expect(await view.loadAnnotationBody(request, signal)).toEqual(body);
+    expect(await view.loadAnnotationBody(request, signal)).toBeUndefined();
+    expect(view.chapters).toBe(chapters);
+    expect(chapters[0]?.windowInvalidated?.aborted).toBe(false);
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke.mock.calls[1]?.slice(0, 2)).toEqual([
+      "reader_load_window",
+      { bookId: "book", request: { mode: "annotationBody", ...request } },
+    ]);
+    view.close();
+    expect(chapters[0]?.windowInvalidated?.aborted).toBe(true);
+  });
+
+  it.each(["abort", "close"])("discards a late definition after %s", async (action) => {
+    const loadAnnotationBody = vi.fn(async () => ({ id: "d1", body: "原注" }));
+    const view = new BookWindow({ loadBookChapters: async () => [], loadAnnotationBody }, "book");
+    const controller = new AbortController();
+    const pending = view.loadAnnotationBody(request, controller.signal);
+    if (action === "abort") controller.abort();
+    else view.close();
+    expect(await pending).toBeUndefined();
+    expect(await view.loadAnnotationBody(request, controller.signal)).toBeUndefined();
+    expect(loadAnnotationBody).toHaveBeenCalledOnce();
   });
 });
 
@@ -253,31 +330,44 @@ describe("fragment-local hit arbitration", () => {
 });
 
 function inputs() {
-  const win = Object.assign(new EventTarget(), { getSelection: () => null });
   const doc = new EventTarget();
+  const win = Object.assign(new EventTarget(), {
+    document: doc,
+    HTMLIFrameElement: class {},
+    getSelection: () => null,
+  });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", win);
   vi.stubGlobal("document", doc);
   const preview = { reset: vi.fn(), rollback: vi.fn(), drag: vi.fn() };
   const turn = vi.fn(() => false);
   const toggle = vi.fn();
   const onInlineHit = vi.fn(() => false);
-  const handlers = useReaderInputs({
-    rtl: false,
-    swipe: true,
-    oneHand: false,
-    blocked: false,
-    volume: false,
-    queue: { interrupt: () => true } as ReturnType<
-      typeof import("../apps/client/src/reader/ReaderNavigation").useTurnQueue
-    >,
-    motion: () => preview,
-    dismissSelection: () => false,
-    back: vi.fn(),
-    zoomImage: vi.fn(),
-    turn,
-    toggle,
-    onInlineHit,
-  });
+  // Mount the hook so layout listeners run without mocking React for other test files.
+  let handlers!: ReturnType<typeof useReaderInputs>;
+  function Stage() {
+    handlers = useReaderInputs({
+      rtl: false,
+      swipe: true,
+      oneHand: false,
+      blocked: false,
+      volume: false,
+      queue: { interrupt: () => true } as Parameters<typeof useReaderInputs>[0]["queue"],
+      motion: () => preview,
+      dismissSelection: () => false,
+      back: vi.fn(),
+      zoomImage: vi.fn(),
+      turn,
+      toggle,
+      onInlineHit,
+    });
+    return null;
+  }
+  const root = createRoot(
+    Object.assign(new EventTarget(), { nodeType: 1, tagName: "DIV", ownerDocument: doc }),
+  );
+  cleanups.push(() => act(() => root.unmount()));
+  act(() => root.render(createElement(Stage)));
   const stage = {
     matches: () => true,
     closest: () => null,
